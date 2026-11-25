@@ -9,7 +9,6 @@ import inspect
 import math
 import os
 import resource
-import shutil
 import sys
 
 
@@ -117,7 +116,7 @@ class Capabilities:
         return reply["response"]
 
 
-def main(request):
+def load(check):
     if sys.version != MANIFEST["python"]:
         raise RuntimeError("compiled Policy Python version mismatch")
     sources = MANIFEST["files"]
@@ -127,7 +126,7 @@ def main(request):
             if root_name in sys.stdlib_module_names:
                 raise ValueError("Policy module shadows Python standard library: " + root_name)
     binding = MANIFEST["binding"]
-    if request.get("check") is True:
+    if check:
         # Compilation inspects syntax and binding. Evaluation loads fixed source,
         # but does not reinterpret the YAML or repeat this static check.
         for filename, source in sources.items():
@@ -158,11 +157,10 @@ def main(request):
     signature.bind({}, policy_config={}, capabilities=None)
     if inspect.iscoroutinefunction(function) or inspect.isgeneratorfunction(function):
         raise TypeError("async and generator entries are not supported")
-    if request.get("check") is True:
-        result = True
-    else:
-        result = function(request["data"], policy_config=binding["policy_config"],
-                          capabilities=Capabilities(request["request_id"]) if "request_id" in request else None)
+    return function, binding["policy_config"]
+
+
+def respond(result, request):
     json_value(result)
     if "request_id" in request:
         result = {"type": "result", "request_id": request["request_id"], "result": result}
@@ -176,77 +174,26 @@ def main(request):
 
 
 if __name__ == "__main__":
-    # Only this supervisor survives requests. No Policy code runs in it.
-    # Fork before seccomp: each child gets a pristine interpreter snapshot;
-    # child mutations cannot contaminate subsequent grants or Branches.
+    restrict()
+    entry = None
     while True:
         line = sys.stdin.buffer.readline(1024 * 1024 + 2)
         if not line:
             break
         if len(line) > 1024 * 1024 or not line.endswith(b"\n"):
             raise ValueError("input exceeds size limit")
-        # These writable mounts also survive fork. Clean them in the trusted
-        # parent, without following symlinks, before exposing a new request.
-        for directory in ("/tmp", "/dev/shm"):
-            for entry in os.scandir(directory):
-                if entry.is_dir(follow_symlinks=False):
-                    shutil.rmtree(entry.path)
-                else:
-                    os.unlink(entry.path)
         request = json.loads(line)
-        response_read, response_write = os.pipe()
-        reply_read, reply_write = os.pipe()
-        child = os.fork()
-        if child == 0:
-            # Never leave the host's duplex IPC fd accessible to Policy code.
-            os.dup2(reply_read, 0)
-            os.dup2(response_write, 3)
-            for descriptor in (response_read, response_write, reply_read, reply_write):
-                if descriptor not in (0, 3):
-                    os.close(descriptor)
-            sys.stdin = open(0, "r", closefd=False)
-            try:
-                restrict()
-                main(request)
-            except BaseException:
-                os._exit(1)
-            os._exit(0)
-        os.close(response_write)
-        os.close(reply_read)
-        def read_exact(size):
-            chunks = b""
-            while len(chunks) < size:
-                chunk = os.read(response_read, size - len(chunks))
-                if not chunk:
-                    raise RuntimeError("Policy child response closed")
-                chunks += chunk
-            return chunks
-        try:
-            while True:
-                header = read_exact(4)
-                size = int.from_bytes(header, "big")
-                if size > 1024 * 1024:
-                    raise ValueError("Policy child response exceeds limit")
-                payload = read_exact(size)
-                value = json.loads(payload)
-                capability = ("request_id" in request and type(value) is dict
-                              and value.get("type") == "capability")
-                if not capability:
-                    # Reap before publishing: the old child must never see the
-                    # next host request, even if it forges a premature result.
-                    _, status = os.waitpid(child, 0)
-                    if status != 0:
-                        raise RuntimeError("Policy evaluation child failed")
-                message = header + payload
-                while message:
-                    message = message[os.write(3, message):]
-                if not capability:
-                    break
-                reply = sys.stdin.buffer.readline(1024 * 1024 + 2)
-                if not reply or len(reply) > 1024 * 1024:
-                    raise ValueError("invalid host capability reply")
-                while reply:
-                    reply = reply[os.write(reply_write, reply):]
-        finally:
-            os.close(response_read)
-            os.close(reply_write)
+        check = request.get("check") is True
+        if entry is None:
+            entry = load(check)
+            if entry is None:
+                break  # The AST compilation probe already sent its response.
+        if check:
+            respond(True, request)
+            continue
+        function, policy_config = entry
+        capabilities = None
+        if "request_id" in request and request.get("capabilities", True):
+            capabilities = Capabilities(request["request_id"])
+        respond(function(request["data"], policy_config=policy_config,
+                         capabilities=capabilities), request)

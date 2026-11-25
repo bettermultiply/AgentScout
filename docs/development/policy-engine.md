@@ -12,7 +12,7 @@
 
 编译探针检查入口的 Python AST。`admit.opportunity_pass` 必须生成纯表达式树，否则编译返回 `InvalidInput`。其他 Decision 可在无法纯内存求值时回退到 Python 沙箱。可编译的纯表达式树随 `CompiledPolicy` 保存。`LocalPolicy` 将四个端侧 Decision 对应的树和参数交给 Node，并附带可编译的 `select`、`launch`、`predict` 表达式。Rust 和 Node 在内存中执行常量、容器、局部变量、条件、比较、基础算术、常用容器和字符串方法以及简单推导式。两端保持 Python 的真值和短路规则，并校验输入、输出与 JSON 边界。求值中遇到缺少键或类型错误时，错误直接返回给调用方。
 
-带导入、复杂语法、包入口或能力调用的绑定仍使用 Python worker。`extent` 可在简单条件中保留对模块内辅助函数的调用位置。只有执行到该表达式时才把整个 Decision 交给 Python worker 重算，遵守 Python 的短路规则。其他 Decision 遇到辅助函数调用继续使用 worker。值超出求值预算、整数或对象身份无法精确处理、Unicode 大小写规则依赖 Python 版本等情形也由 worker 求值。元数据省略时沿用 worker，已有 artifact 可继续加载，冻结 fixture 的 digest 不变。编译探针在导入 Policy 模块前检查 `admit.opportunity_pass` 中的模型能力引用，授权校验同时禁止将该 Decision 加入 `policy_model_grant.decisions`。
+带导入、复杂语法、包入口或能力调用的绑定仍使用 Python worker。`extent` 可在简单条件中保留对模块内辅助函数的调用位置。只有执行到该表达式时才把整个 Decision 交给 Python worker 重算，遵守 Python 的短路规则。其他 Decision 遇到辅助函数调用继续使用 worker。值超出求值预算、整数或对象身份无法精确处理、Unicode 大小写规则依赖 Python 版本等情形也由 worker 求值。元数据省略时沿用 worker。编译探针在导入 Policy 模块前检查 `admit.opportunity_pass` 中的模型能力引用，授权校验同时禁止将该 Decision 加入 `policy_model_grant.decisions`。
 
 已交付的工具错误仍以 `ActionFinished.status: failed` 记录，其结果同样交给 `match` 和 `dispose`。缺少权威结果时，控制面丢弃存活候选并按需释放父分支的继续执行等待。离线回归覆盖 `bash exit 1` 的两种预测结果，以及缺少权威结果时的候选回收。
 
@@ -21,7 +21,7 @@
 在真实 control plane、Pi SDK、FilesystemBackend 和 `assets/policy/coding` 上，用本机 SSE 假模型重复触发前台验证命令。每次新进程依次测首个机会、同一进程热运行的机会、空闲超过一秒后的机会。前两次错配让父分支恢复，第三次匹配并晋升。以 Chance 的 `speculation_started_at_ms` 和候选首个模型 `action_started.timestamp_ms` 为主指标。
 
 - Runtime TCP 两端启用 `TCP_NODELAY`。基线的权威 `action_started` 到 Runtime `operation_started` 为约 40 ms，符合长度头和 JSON 帧体分两次发送时 Nagle 算法与延迟 ACK 的表现。单独改 TCP 后，环境请求到就绪的 p50 从 43 ms 降到 2 ms。
-- 候选第一步继续正常求值 `extent`。编译探针保留简单条件和短路规则，执行到模块内辅助函数时用隔离 worker 重算。首步模型边界上的 coding `extent` 不需要该辅助函数。带授权的决策仍走原有授权路径。编译时保留沙箱绑定检查，已有 Policy 留档可按原版本继续恢复。
+- 候选第一步继续正常求值 `extent`。编译探针保留简单条件和短路规则，执行到模块内辅助函数时用隔离 worker 重算。首步模型边界上的 coding `extent` 不需要该辅助函数。带授权的决策仍走原有授权路径。编译时保留沙箱绑定检查。
 - 每个 AST 编译探针结束即回收。原先探针和实际脚本共用十个位置，探针会把已经检查过的 Runtime Decision worker 挤出缓存。真实脚本的绑定检查与后续调用复用原 worker，首个机会到环境请求的 p50 从 49 ms 降到 18 ms。Node worker 的一秒空闲回收不变。
 
 | Chance start → candidate `action_started`（ms） | 基线 p50 / p95 | 仅 TCP | TCP + extent | 最终 |
@@ -74,11 +74,13 @@ Pi 只在权威分支没有挂起冲突、当前批次只有一个工具调用�
 
 `CompiledPolicy` 可用 serde JSON 序列化。`script(decision)` 返回内含固定源码、该函数参数和执行入口的 Python 脚本。内容摘要覆盖源码、参数、入口、解释器标识、生成脚本使用的 runner 及声明的 `policy_model_grant`。省略授权字段时保留既有摘要算法。摘要不是来源认证，跨侧接收方仍须验证来源。当前接收方需要同版本的 AScout runner 和相同的 Python `sys.version`。这不是对标准库全部文件或动态库内容一致性的证明。
 
-`PolicyEngine::evaluate` 使用已编译结果。可在内存求值的 Decision 直接返回通过校验的结果。Python 路径最多持有十个按完整编译脚本区分的隔离 worker；同一脚本重复调用只通过有界 IPC 传递输入和结果。求值串行执行，超时、协议错误或进程退出后杀死并 wait，下一次重建；Engine 释放或池满清理时同样回收进程。Engine 不创建 Branch、不做效果操作，也不应用返回的选择。解释器身份探针仍为一次性进程。
+`PolicyEngine::evaluate` 使用已编译结果。可在内存求值的 Decision 直接返回通过校验的结果。Python 求值通过有界 IPC 传递输入和结果。Engine 不创建 Branch、不做效果操作，也不应用返回的选择。解释器身份探针仍为一次性进程。编译摘要绑定 runner 源码，旧 runner 生成的留档须使用对应版本读取，或用当前编译器从 Policy 源码重新生成。
 
-Pi `packages/pi-integration/src/local-policy.ts` 使用最多十个 worker 的固定池和串行请求队列，提供 `disposePolicyWorker` 显式释放，并在空闲一秒后释放。每个 worker 只在启动时创建 bwrap namespace。保留 1 MiB 输入和响应上限、默认 5 秒求值超时、启动前及运行中取消检查、stderr 排空，失败后杀死进程并等待 close 后清理。池满或失败当前释放整个本地池。`tests/policy-local-supervision.mjs` 覆盖重复请求计数连续、显式释放后重建、取消、超时及超大输入／输出。
+Pi `packages/pi-integration/src/local-policy.ts` 使用最多十个 worker 的固定池和串行请求队列，提供 `disposePolicyWorker` 显式释放，并在空闲一秒后释放。每个 worker 只在启动时创建 bwrap namespace。保留 1 MiB 输入和响应上限、默认 5 秒求值超时、启动前及运行中取消检查、stderr 排空，失败后杀死进程并等待 close 后清理。池满或失败当前释放整个本地池。
 
-Python 常驻进程只执行可信监督逻辑，每次请求先清理 `/tmp` 和 `/dev/shm` 的遗留文件，再 fork 求值子进程；子进程安装 seccomp 后才加载 Policy，完成后退出，由监督进程 wait 后才发布最终结果；子进程只持有内部管道，无法直接读取宿主的下一请求。`/dev` 挂载只读（单独的 `/dev/shm` 挂载仍按请求清理）。Policy 修改标准库对象不会回写监督进程，不以清理模块作为安全边界。同脚本连续两次请求复用一个 namespace／监督 PID，创建两个求值子进程；求值 PID 不复用。这是每次一次 fork 的隔离代价，不是每次启动 bwrap。标准库和动态库仍只读可见，不宣称禁止全部文件读取。`tests/policy-isolation.mjs` 验证标准库对象和两个可写挂载的数据不跨请求残留；任意自写 artifact runner 不具备该保障，正常入口必须交付宿主编译生成的脚本。
+常驻 Python worker 先安装 rlimit 与 seccomp，再从内存加载一次当前编译脚本的 Policy 模块并校验入口签名。后续求值复用该入口。Policy 函数不得改变全局状态，沙箱中的 `/tmp` 与 `/dev/shm` 都是只读目录。宿主逐次分配唯一的 `request_id` 并校验能力消息和结果。求值结束时授权立即作废，即使 Policy 保存了旧的 `capabilities` 对象也无法取得新的授权。
+
+Rust `PolicyEngine` 按完整编译脚本借出空闲 worker，空闲池的互斥锁只在借出和归还时短暂持有。进程启动、求值、模型等待与进程回收都在锁外完成。没有匹配的空闲进程时可并行启动新进程。每个引擎最多接受 64 次并发 worker 求值，超出容量立即返回错误。最多缓存 16 个空闲进程，超出时回收最早归还的进程。失败、超时或取消的 worker 会终止并等待退出。Pi 本地执行使用相同的只读挂载和请求 ID 校验。`tests/policy-isolation.mjs` 验证模块复用、只读目录、拒绝过期授权以及取消后重建进程。
 
 ### Policy 模型授权
 
@@ -209,7 +211,7 @@ def extent(data, *, policy_config, capabilities):
 
 当前支持 Linux，默认使用 `/usr/bin/python3`、`/usr/bin/bwrap` 和 5 秒 wall time；部署方可通过 `PolicyEngine::new` 指定可信的绝对程序路径与超时。所选解释器须适配当前 `/usr/lib`、`/lib`、`/lib64` 标准库及动态库布局。需要系统 `libseccomp.so.2`；缺少工具、namespace 权限或过滤支持时失败，不回退无隔离执行。
 
-- 编译加载和求值均使用全新 bubblewrap namespace；无外网、宿主工作区、home、凭证或 control plane socket，不挂载 `/proc`。只读挂载解释器、系统库、固定脚本和本次输入；根只读，`/tmp` 与 `/dev/shm` 各限 16 MiB。
+- 编译探针与每个求值 worker 各使用独立的 bubblewrap namespace。沙箱没有外网、宿主工作区、home、凭证、control plane socket 或 `/proc`。解释器、系统库、固定脚本和沙箱根目录均只读，求值输入通过进程通信传入。
 - 用户模块导入前加载 seccomp，禁止进程／线程创建、执行其他程序、网络 socket、调试其他进程及若干扩权相关系统调用。没有第三方库加载或联网安装路径。
 - 每个 worker 限制地址空间 256 MiB、单文件 1 MiB、文件描述符 32；禁用 core dump。不使用跨请求累计的 CPU 限额，逐次请求由宿主 wall deadline 监督。输入输出分别限 1 MiB；Rust 持久 worker 当前丢弃 stderr，本地 worker 排空 stderr。
 - Python 通过独立 fd 3 返回带长度前缀的 JSON；普通 stdout 重定向为诊断。Rust 检查长度、完整退出、JSON、结果结构及相应成员资格。用户代码可以伪造自己的求值结果，但不能借该通道请求系统操作；输出仍须在受信 Rust 侧检查。

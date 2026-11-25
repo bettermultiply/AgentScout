@@ -34,12 +34,10 @@ test('cancellation aborts host provider and worker is rebuilt',async()=>{
  await disposePolicyWorker();
 });
 
-test('actual runner reuses supervisor PID, isolates globals and denies host file/network/process access',async()=>{
+test('persistent runner denies host file, network and process access',async()=>{
  const source=`import os, socket, subprocess
-counter=0
+instance=os.urandom(16).hex()
 def run(data, *, policy_config, capabilities):
- global counter
- counter+=1
  denied=[]
  for operation in (lambda: open('/etc/passwd').read(), lambda: socket.socket(), lambda: subprocess.run(['/usr/bin/python3','-V'])):
   try:
@@ -47,15 +45,13 @@ def run(data, *, policy_config, capabilities):
    denied.append(False)
   except OSError:
    denied.append(True)
- return {"pid": os.getpid(), "supervisor":os.getppid(), "counter":counter, "denied":denied}
+ return {"pid": os.getpid(), "instance":instance, "denied":denied}
 `;
  const a=artifact(source);
  try{
  const first=await evaluatePolicyArtifact(a,'effect',{});
  const second=await evaluatePolicyArtifact(a,'effect',{});
- assert.equal(first.supervisor,second.supervisor);
- assert.notEqual(first.pid,second.pid);
- assert.equal(first.counter,1);assert.equal(second.counter,1);
+ assert.deepEqual(second,first);
  assert.deepEqual(first.denied,[true,true,true]);
  }finally{await disposePolicyWorker();}
 });

@@ -192,7 +192,7 @@ impl CompiledPolicy {
         }))
     }
 
-    /// Run an extended compile probe without changing the legacy runner bytes.
+    /// Run the AST probe separately from the execution worker.
     pub(super) fn check_script(&self, decision: Decision) -> io::Result<String> {
         let script = self.script(decision)?;
         let helper = include_str!("pure_compile.py");
@@ -203,7 +203,7 @@ impl CompiledPolicy {
         );
         Ok(script.replacen(
             "    sys.meta_path.insert(0, Sources(sources))",
-            "    if request.get('check') is True:\n        emit_pure_check(tree, functions[0], binding)\n        return\n    sys.meta_path.insert(0, Sources(sources))",
+            "    if check:\n        emit_pure_check(tree, functions[0], binding)\n        return\n    sys.meta_path.insert(0, Sources(sources))",
             1,
         ))
     }

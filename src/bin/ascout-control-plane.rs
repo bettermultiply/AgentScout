@@ -121,7 +121,14 @@ fn make_runtime_config(
     workspace: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = run_dir.join("runtime-config.json");
-    let value = serde_json::json!({"backend":"filesystem", "control_address":"127.0.0.1:0", "adapter_instance":"ascout-auto", "filesystem":{"state_directory":run_dir.join("fs-state"), "isolated_paths":[workspace]}});
+    let mut isolated_paths = vec![serde_json::json!(workspace)];
+    let tmp = Path::new("/tmp");
+    if !run_dir.starts_with(tmp) && !workspace.starts_with(tmp) && tmp.is_dir() {
+        let backing = run_dir.join("isolated-tmp");
+        fs::create_dir_all(&backing)?;
+        isolated_paths.push(serde_json::json!({"path": backing, "target": tmp}));
+    }
+    let value = serde_json::json!({"backend":"filesystem", "control_address":"127.0.0.1:0", "adapter_instance":"ascout-auto", "filesystem":{"state_directory":run_dir.join("fs-state"), "isolated_paths":isolated_paths}});
     fs::write(&path, serde_json::to_vec_pretty(&value)?).map_err(|e| {
         format!(
             "Cannot write generated Runtime config {}: {e}",

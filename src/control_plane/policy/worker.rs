@@ -2,7 +2,7 @@ use super::validation::invalid;
 use serde_json::Value;
 use std::{
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::net::UnixStream},
     path::Path,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -46,13 +46,9 @@ impl Worker {
                 "/lib64",
                 "--dev",
                 "/dev",
-                "--size",
-                "16777216",
-                "--tmpfs",
+                "--dir",
                 "/dev/shm",
-                "--size",
-                "16777216",
-                "--tmpfs",
+                "--dir",
                 "/tmp",
                 "--ro-bind",
             ])
@@ -67,7 +63,7 @@ impl Worker {
                 "--remount-ro",
                 "/",
                 "--chdir",
-                "/tmp",
+                "/",
                 "--",
             ])
             .arg(python)
@@ -152,7 +148,12 @@ impl Worker {
                             return Err(invalid("Policy request ID mismatch"));
                         }
                         match value.get("type").and_then(Value::as_str) {
-                            Some("result") => return Ok(value["result"].clone()),
+                            Some("result") => {
+                                return value
+                                    .get("result")
+                                    .cloned()
+                                    .ok_or_else(|| invalid("missing Policy result"));
+                            }
                             Some("capability") if value["capability"] == "model_complete" => {
                                 let response = complete(&value["request"])?;
                                 if Instant::now() >= deadline {
@@ -177,10 +178,23 @@ impl Worker {
                     return Ok(value);
                 }
             }
-            if let Some(status) = self.child.try_wait()? {
-                return Err(invalid(format!("Policy worker exited: {status}")));
+            let mut fd = libc::pollfd {
+                fd: self.pipe.as_raw_fd(),
+                events: libc::POLLIN | if sent < input.len() { libc::POLLOUT } else { 0 },
+                revents: 0,
+            };
+            let mut remaining = deadline.saturating_duration_since(Instant::now());
+            if cancelled.is_some() {
+                remaining = remaining.min(Duration::from_millis(2));
             }
-            std::thread::sleep(Duration::from_millis(2));
+            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // SAFETY: fd is a live pollfd and the borrowed UnixStream owns its descriptor.
+            if unsafe { libc::poll(&mut fd, 1, timeout_ms) } < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
         }
     }
 }

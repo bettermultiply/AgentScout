@@ -9,10 +9,19 @@ const decisions=['admit.opportunity_pass','admit.feasibility_pass','select','reb
 const sorted=value=>Array.isArray(value)?value.map(sorted):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,sorted(value[k])])):value;
 export function policyDigest(policy) {
     const bindings=Object.fromEntries(decisions.map(d=>{
-        const b=policy.decisions[d];
-        return [d,{file:b.file,function:b.function,policy_config:sorted(b.policy_config),inputs:b.inputs}];
+        const {file,function:entry,policy_config,inputs,history,outcome}=policy.decisions[d];
+        return [d,{
+            file,function:entry,policy_config:sorted(policy_config),inputs,
+            ...(history && {history:{mode:history.mode,max_entries:history.max_entries}}),
+            ...(outcome && {outcome}),
+        }];
     }));
-    return createHash('sha256').update(JSON.stringify([policy.version,policy.python,sorted(policy.files),policy.runtime,bindings,runner])).digest('hex');
+    const content=[policy.version,policy.python,sorted(policy.files),policy.runtime,bindings,runner];
+    const grant=policy.policy_model_grant;
+    const binding=grant ? {decisions:grant.decisions,models:grant.models,max_requests:grant.max_requests,timeout_ms:grant.timeout_ms} : null;
+    const builtins=sorted(policy.builtin_files ?? {});
+    const digestInput=Object.keys(builtins).length ? [content,binding,builtins] : grant ? [content,binding] : content;
+    return createHash('sha256').update(JSON.stringify(digestInput)).digest('hex');
 }
 export function savedPolicy() {
     const saved=JSON.parse(fs.readFileSync(process.env.ASCOUT_PREDICTOR_POLICY??new URL('./predictor-fact-policy.json',import.meta.url),'utf8'));

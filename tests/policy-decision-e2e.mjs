@@ -32,8 +32,8 @@ test('extent stops a candidate, survives restore, and clears on promotion', asyn
     const stopped = access.beforeAction({ ...point, actionId: 'two' });
     await suspended.promise;
     assert.deepEqual(inputs.map(state => [state.steps_completed, state.hook_count, state.resource_counters]), [
-        [0, 1, { model_inferences: 0, tool_executions: 0 }],
-        [1, 2, { model_inferences: 1, tool_executions: 0 }],
+        [0, 1, { model_inferences: 0, tool_executions: 0, failed_tools: 0 }],
+        [1, 2, { model_inferences: 1, tool_executions: 0, failed_tools: 0 }],
     ]);
     assert.equal(inputs[1].result_facts.last_action.name, 'model');
     const restored = createInterposer(options);
@@ -101,10 +101,11 @@ def predict(data, *, policy_config, capabilities):
 
 def launch(data, *, policy_config, capabilities):
     authority = data['authority_state']
-    assert set(authority) == {'branch_id', 'status', 'assumption_depth', 'turn_active'}
+    assert set(authority) == {'branch_id', 'status', 'assumption_depth', 'turn_active', 'steps_completed'}
     assert authority['branch_id'] == 'authority' and authority['turn_active']
     for branch in data['candidate_view']:
-        assert set(branch) == {'branch_id', 'chance_id', 'status', 'assumption_depth'}
+        assert set(branch) == {'branch_id', 'chance_id', 'status', 'assumption_depth',
+                               'speculation_kind', 'proposal_provenance', 'yield_only', 'active_tools'}
     return True
 
 def effect(data, *, policy_config, capabilities):
@@ -266,12 +267,16 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     const rows = events();
     assert.equal(rows.filter(e => e.message === 'speculative_admission_request' && e.branch_id === 'authority').length, 2);
     assert.ok(!rows.some(e => e.message === 'branch_suspended' && e.branch_id === 'authority' && e.reason === 'extent_reached'));
-    assert.ok(!rows.some(e => e.message === 'policy_error' || e.policy_error), `${root}\n${JSON.stringify(prompts)}`);
+    const policyErrors = rows.filter(e => e.message === 'policy_error' || e.policy_error);
+    assert.deepEqual(policyErrors, [], `${root}\n${JSON.stringify(prompts)}`);
     for (const step of [1, 2]) {
         assert.ok(prompts.includes(`predict:printf actual-${step}${failingTools ? '; exit 1' : ''}`), JSON.stringify(prompts));
         assert.ok(prompts.includes(`match:actual-${step}`), JSON.stringify(prompts));
     }
-    for (const prompt of ['extent:0:model', 'extent:1:read', 'extent:2:model']) assert.ok(prompts.includes(prompt), JSON.stringify(prompts));
+    // Tool calls stay in the current round until the next model inference.
+    for (const prompt of ['extent:0:model', 'extent:0:read', 'extent:1:model', 'extent:1:write', 'extent:2:model']) {
+        assert.ok(prompts.includes(prompt), JSON.stringify(prompts));
+    }
     if (failingTools) {
         const toolResults = rows.filter(e => e.message === 'action_finished' && /^authority-[12]$/.test(e.action_id));
         assert.deepEqual(toolResults.map(e => [e.status, e.result.details.exitCode, e.result.is_error]), [['failed', 1, true], ['failed', 1, true]]);

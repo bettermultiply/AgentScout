@@ -1,5 +1,5 @@
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -7,6 +7,10 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -17,13 +21,27 @@ use super::validation::{
     check_json, check_yaml, invalid, open_source, read_limited, require, source_path,
     validate_binding, validate_data, validate_result,
 };
+use super::worker::Worker;
 use super::{MAX_BYTES, MAX_FILES};
+
+const MAX_IDLE_WORKERS: usize = 16;
+const MAX_ACTIVE_WORKERS: usize = 64;
+static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
+
+struct ActiveWorker<'a>(&'a AtomicUsize);
+
+impl Drop for ActiveWorker<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub struct PolicyEngine {
     python: PathBuf,
     bubblewrap: PathBuf,
     timeout: Duration,
-    worker: std::sync::Mutex<BTreeMap<String, super::worker::Worker>>,
+    idle_workers: Mutex<VecDeque<(String, Worker)>>,
+    active_workers: AtomicUsize,
 }
 
 fn resolve_executable(variable: &str, name: &str, fallback: &str) -> PathBuf {
@@ -59,7 +77,8 @@ impl Default for PolicyEngine {
             },
             bubblewrap: resolve_executable("ASCOUT_POLICY_BWRAP", "bwrap", "/usr/bin/bwrap"),
             timeout: Duration::from_secs(5),
-            worker: std::sync::Mutex::new(BTreeMap::new()),
+            idle_workers: Mutex::default(),
+            active_workers: AtomicUsize::new(0),
         }
     }
 }
@@ -92,7 +111,8 @@ impl PolicyEngine {
             python,
             bubblewrap,
             timeout,
-            worker: std::sync::Mutex::new(BTreeMap::new()),
+            idle_workers: Mutex::default(),
+            active_workers: AtomicUsize::new(0),
         })
     }
 
@@ -238,7 +258,7 @@ impl PolicyEngine {
         if let Some(grant) = policy.policy_model_grant() {
             super::validation::validate_model_grant(grant)?;
         }
-        let probe = self.execute("import sys,json,os\nb=json.dumps(sys.version).encode();os.write(1,len(b).to_bytes(4,'big')+b)", &json!({}))?;
+        let probe = self.execute_once("import sys,json,os\nb=json.dumps(sys.version).encode();os.write(1,len(b).to_bytes(4,'big')+b)", &json!({}))?;
         policy.python = probe
             .as_str()
             .ok_or_else(|| invalid("invalid Python identity"))?
@@ -261,7 +281,9 @@ impl PolicyEngine {
                 return Err(super::validation::opportunity_requires_pure());
             }
             if pure.is_none() || checked.get("partial").and_then(Value::as_bool) == Some(true) {
-                self.execute(&policy.script(decision)?, &json!({"check": true}))
+                self.with_worker(policy.script(decision)?, None, |worker| {
+                    worker.evaluate(&json!({"check": true}), self.timeout)
+                })
                     .map_err(|e| io::Error::new(e.kind(), format!("{} binding: {e}", decision.as_str())))?;
             }
             if let Some(program) = pure {
@@ -281,7 +303,9 @@ impl PolicyEngine {
         validate_data(decision, binding, data)?;
         if let Some(program) = policy.pure_decision(decision) {
             if let Some(result) = super::pure::evaluate(program, data, &binding.policy_config) {
-                let result = result.map_err(|error| invalid(format!("{} evaluation: {error}", decision.as_str())))?;
+                let result = result.map_err(|error| {
+                    invalid(format!("{} evaluation: {error}", decision.as_str()))
+                })?;
                 validate_result(decision, data, &result)?;
                 return Ok(result);
             }
@@ -289,13 +313,16 @@ impl PolicyEngine {
         if decision == Decision::OpportunityPass {
             return Err(super::validation::opportunity_requires_pure());
         }
-        let result = self
-            .execute(&policy.script(decision)?, &json!({"data": data}))
-            .map_err(|e| {
-                io::Error::new(e.kind(), format!("{} evaluation: {e}", decision.as_str()))
-            })?;
-        validate_result(decision, data, &result)?;
-        Ok(result)
+        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        self.with_worker(policy.script(decision)?, None, |worker| {
+            let result = worker.evaluate(
+                &json!({"data": data, "request_id": request_id, "capabilities": false}),
+                self.timeout,
+            )?;
+            validate_result(decision, data, &result)?;
+            Ok(result)
+        })
+        .map_err(|e| io::Error::new(e.kind(), format!("{} evaluation: {e}", decision.as_str())))
     }
 
     pub fn evaluate_with_provider(
@@ -371,93 +398,96 @@ impl PolicyEngine {
         validate_data(decision, &policy.decisions[&decision], data)?;
         let deadline = Instant::now() + timeout;
         let mut remaining = requests;
-        let request_id = tempfile::NamedTempFile::new()?
-            .path()
-            .to_string_lossy()
-            .into_owned();
-        let script = policy.script(decision)?;
-        let mut workers = self
-            .worker
-            .lock()
-            .map_err(|_| invalid("Policy worker lock poisoned"))?;
-        if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
-            return Err(io::Error::new(io::ErrorKind::Interrupted, "Policy evaluation cancelled"));
-        }
-        if Instant::now() >= deadline {
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "Policy deadline exceeded"));
-        }
-        if !workers.contains_key(&script) {
-            if workers.len() >= 10 {
-                workers.clear();
-            }
-            workers.insert(
-                script.clone(),
-                super::worker::Worker::start(&script, &self.python, &self.bubblewrap)?,
-            );
-        }
-        let result = workers.get_mut(&script).unwrap().evaluate_cancellable(
-            &json!({"data":data,"request_id":request_id}),
-            deadline.saturating_duration_since(Instant::now()),
-            &mut |request| {
-                let provider = request["provider"]
-                    .as_str()
-                    .ok_or_else(|| invalid("invalid provider"))?;
-                let model = request["model"]
-                    .as_str()
-                    .ok_or_else(|| invalid("invalid model"))?;
-                let prompt = request["prompt"]
-                    .as_str()
-                    .ok_or_else(|| invalid("invalid prompt"))?;
-                let tokens = request["max_tokens"].as_u64().unwrap_or(0);
-                if remaining == 0
-                    || std::time::Instant::now() >= deadline
-                    || prompt.len() > 16384
-                    || tokens == 0
-                    || tokens > 1024
-                    || !models.contains(&format!("{provider}/{model}"))
-                {
-                    return Err(invalid("Policy capability denied"));
-                }
-                remaining -= 1;
-                complete(request, deadline)
-            },
-            cancelled,
-        );
-        let result = result.and_then(|result| {
+        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
+        self.with_worker(policy.script(decision)?, cancelled, |worker| {
+            let result = worker.evaluate_cancellable(
+                &json!({"data":data,"request_id":request_id}),
+                deadline.saturating_duration_since(Instant::now()),
+                &mut |request| {
+                    let provider = request["provider"]
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid provider"))?;
+                    let model = request["model"]
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid model"))?;
+                    let prompt = request["prompt"]
+                        .as_str()
+                        .ok_or_else(|| invalid("invalid prompt"))?;
+                    let tokens = request["max_tokens"].as_u64().unwrap_or(0);
+                    if remaining == 0
+                        || std::time::Instant::now() >= deadline
+                        || prompt.len() > 16384
+                        || tokens == 0
+                        || tokens > 1024
+                        || !models.contains(&format!("{provider}/{model}"))
+                    {
+                        return Err(invalid("Policy capability denied"));
+                    }
+                    remaining -= 1;
+                    complete(request, deadline)
+                },
+                cancelled,
+            )?;
             validate_result(decision, data, &result)?;
             Ok(result)
-        });
-        if result.is_err() {
-            workers.remove(&script);
-        }
-        result
+        })
     }
 
-    fn execute(&self, script: &str, request: &Value) -> io::Result<Value> {
-        if !script.contains("MANIFEST =") {
-            return self.execute_once(script, request);
-        }
-        let mut slot = self
-            .worker
-            .lock()
-            .map_err(|_| invalid("Policy worker lock poisoned"))?;
-        if !slot.contains_key(script) {
-            if slot.len() >= 10 {
-                slot.clear();
+    fn with_worker<T>(
+        &self,
+        script: String,
+        cancelled: Option<&AtomicBool>,
+        evaluate: impl FnOnce(&mut Worker) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let check_cancelled = || {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Policy evaluation cancelled",
+                ));
             }
-            slot.insert(
-                script.to_owned(),
-                super::worker::Worker::start(script, &self.python, &self.bubblewrap)?,
-            );
+            Ok(())
+        };
+        check_cancelled()?;
+        let count = self.active_workers.fetch_add(1, Ordering::Relaxed);
+        let _active = ActiveWorker(&self.active_workers);
+        if count >= MAX_ACTIVE_WORKERS {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Policy worker capacity reached",
+            ));
         }
-        let result = slot
-            .get_mut(script)
-            .unwrap()
-            .evaluate(request, self.timeout);
-        if result.is_err() {
-            slot.remove(script);
-        }
-        result
+        let worker = {
+            let mut idle = self
+                .idle_workers
+                .lock()
+                .map_err(|_| invalid("Policy worker lock poisoned"))?;
+            idle.iter()
+                .rposition(|(key, _)| key == &script)
+                .and_then(|index| idle.remove(index))
+        };
+        let mut worker = match worker {
+            Some((_, worker)) => worker,
+            None => Worker::start(&script, &self.python, &self.bubblewrap)?,
+        };
+        let result = evaluate(&mut worker)?;
+        check_cancelled()?;
+        let evicted = {
+            let mut idle = self
+                .idle_workers
+                .lock()
+                .map_err(|_| invalid("Policy worker lock poisoned"))?;
+            check_cancelled()?;
+            let evicted = if idle.len() == MAX_IDLE_WORKERS {
+                idle.pop_front()
+            } else {
+                None
+            };
+            idle.push_back((script, worker));
+            evicted
+        };
+        drop(evicted);
+        Ok(result)
     }
 
     fn execute_once(&self, script: &str, request: &Value) -> io::Result<Value> {
@@ -502,14 +532,6 @@ impl PolicyEngine {
                 "/lib64",
                 "--dev",
                 "/dev",
-                "--size",
-                "16777216",
-                "--tmpfs",
-                "/dev/shm",
-                "--size",
-                "16777216",
-                "--tmpfs",
-                "/tmp",
                 "--ro-bind",
             ])
             .arg(&script_path)
@@ -520,7 +542,7 @@ impl PolicyEngine {
             .arg("--ro-bind")
             .arg(&request_path)
             .arg("/request.json")
-            .args(["--remount-ro", "/", "--chdir", "/tmp", "--"])
+            .args(["--remount-ro", "/dev", "--remount-ro", "/", "--chdir", "/", "--"])
             .arg(&self.python)
             .args(["-I", "-S", "-B", "/runner.py"])
             .stdin(Stdio::null())

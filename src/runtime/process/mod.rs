@@ -170,7 +170,9 @@ impl Processes {
             cwd: PathBuf::from("/"),
             log: PathBuf::from("/dev/null"),
             instance_id: Some(format!("namespace-holder:{}", context.environment_id)),
-            env: std::collections::BTreeMap::new(),
+            env: fragment.mounts.iter().any(|entry| matches!(entry,
+                crate::runtime::launch_plan::MountEntry::Overlay { target, .. } if target == std::path::Path::new("/tmp")
+            )).then(|| ("TMPDIR".into(), "/tmp".into())).into_iter().collect(),
         };
         self.launch_with_role(context, &launch, fragment, ProcessRole::NamespaceHolder)
     }

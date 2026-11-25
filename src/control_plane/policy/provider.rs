@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     process::{Command, Stdio},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 /// Deployment config selects the executable. The service exchanges one JSON line each way.
@@ -26,9 +26,22 @@ impl ModelProviderProcess {
     ) -> io::Result<Value> {
         let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.provider");
         crate::telemetry::parent(&span, crate::telemetry::current());
-        let result = span.in_scope(|| self.complete_inner(request, deadline, cancelled));
+        let now = Instant::now();
+        // A request with its own deadline can let the Policy handle provider
+        // failure while there is still time to return a fallback decision.
+        let request_deadline = request["timeout_ms"].as_u64().filter(|ms| *ms > 0)
+            .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
+            .filter(|limit| *limit < deadline && deadline.saturating_duration_since(*limit) >= Duration::from_millis(100));
+        let result = span.in_scope(|| {
+            self.complete_inner(request, request_deadline.unwrap_or(deadline), cancelled)
+        });
         crate::telemetry::finish(&span, &result);
-        result
+        match result {
+            Err(error) if request_deadline.is_some() && error.kind() != io::ErrorKind::Interrupted => {
+                Ok(serde_json::json!({"text": null}))
+            }
+            result => result,
+        }
     }
 
     fn complete_inner(
