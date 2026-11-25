@@ -362,6 +362,10 @@ pub struct SpeculativeTree {
     pub(crate) deferred_validations: BTreeMap<String, Value>,
     // The authority model hook remains parked until pending Yield work is settled.
     model_inference_boundary: Option<(String, String, Option<String>)>,
+    #[serde(default)]
+    pub(crate) yield_boundary_results: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
+    yield_prepared_model: Option<(String, String)>,
     capability_revision: u64,
     policy_chance_revisions: BTreeMap<String, (u64, u64)>,
     policy_record_revisions: BTreeMap<String, u64>,
@@ -412,6 +416,8 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pub(crate) transcripts: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
+    pub(crate) yielded_results: BTreeMap<String, Vec<Value>>,
+    #[serde(default)]
     pub(crate) agent_launch: Option<crate::protocol::contract::AgentLaunch>,
 }
 
@@ -442,6 +448,8 @@ impl SpeculativeTree {
             policy_dependencies: BTreeMap::new(),
             deferred_validations: BTreeMap::new(),
             model_inference_boundary: None,
+            yield_boundary_results: BTreeMap::new(),
+            yield_prepared_model: None,
             capability_revision: 0,
             policy_chance_revisions: BTreeMap::new(),
             policy_record_revisions: BTreeMap::new(),
@@ -470,6 +478,7 @@ impl SpeculativeTree {
             command_queries: BTreeMap::new(),
             pending_records: Vec::new(),
             transcripts: BTreeMap::new(),
+            yielded_results: BTreeMap::new(),
             agent_launch: None,
         }
     }

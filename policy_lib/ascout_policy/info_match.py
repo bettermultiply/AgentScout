@@ -11,6 +11,7 @@ import posixpath
 import re
 import shlex
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from fractions import Fraction
 
 
@@ -243,6 +244,10 @@ def _line_ranges(name, args, cwd, *, stream=False, workspace=None):
         separate = any(flag in ('-s', '--separate') for flag, _ in options)
         if not ranges or len(paths) > 1 and not separate:
             raise ValueError('sed requires per-file line numbering')
+        if stream:
+            if paths:
+                raise ValueError('unsupported pipeline operands')
+            return ('sed', tuple(ranges))
     else:
         if name == 'nl' and args[:1] == ['-ba']:
             args = args[1:]
@@ -282,18 +287,24 @@ def _terms(pattern, dialect):
     return terms | {pattern[start:]} if not (bracket or escaped or depth) else {pattern}
 
 
-def _search(name, args, cwd, locale, workspace):
+_SEARCH_NUMERIC_OPTIONS = ('-A', '--after-context', '-B', '--before-context', '-C', '--context', '-m', '--max-count')
+
+
+def _search_options(name, args):
     flags = ('-n', '-i', '-E', '-F', '-G', '-H', '-h', '--line-number', '--ignore-case',
              '--extended-regexp', '--fixed-strings', '--basic-regexp', '--with-filename', '--no-filename',
              '-l', '--files-with-matches', '-w', '--word-regexp')
-    numeric_options = ('-A', '--after-context', '-B', '--before-context', '-C', '--context', '-m', '--max-count')
-    values = ('-e', '--regexp') + numeric_options
+    values = ('-e', '--regexp') + _SEARCH_NUMERIC_OPTIONS
     if name == 'rg':
         flags += ('--no-heading', '-S', '--smart-case')
         values += ('-g', '--glob', '-t', '--type', '--color')
     elif name != 'git grep':
         flags += ('-r', '-R', '--recursive', '--dereference-recursive')
         values += ('--include', '--exclude', '--exclude-dir', '--color')
+    return _options(args, flags, values, intermixed=name != 'git grep')
+
+
+def _search(name, args, cwd, locale, workspace):
     aliases = {'--glob': '-g', '--type': '-t', '--max-count': '-m', '--word-regexp': '-w',
                '--files-with-matches': '-l', '--smart-case': '-S'}
     git_paths = []
@@ -301,13 +312,13 @@ def _search(name, args, cwd, locale, workspace):
         args, _, git_paths = _partition(args, '--')
         if any(path.startswith(':') or any(c in path for c in '*?[') for path in git_paths):
             raise ValueError('unsupported git pathspec')
-    options, operands = _options(args, flags, values, intermixed=name != 'git grep')
+    options, operands = _search_options(name, args)
     if name == 'rg' and any(flag in ('-h', '--basic-regexp', '--extended-regexp') for flag, _ in options):
         raise ValueError('unsupported rg option')
     if name == 'git grep' and any(flag in ('--basic-regexp',) for flag, _ in options):
         raise ValueError('unsupported git grep option')
     for flag, value in options:
-        if (flag in numeric_options and not re.fullmatch(r'[0-9]+', value)
+        if (flag in _SEARCH_NUMERIC_OPTIONS and not re.fullmatch(r'[0-9]+', value)
                 or flag == '--color' and value != 'never'
                 or isinstance(value, _PathAlternatives)
                 or isinstance(value, _Glob) and flag not in ('--include', '--exclude', '--exclude-dir')):
@@ -438,7 +449,7 @@ def _shell_info(command, workspace):
             name, *args = args
         locale = tuple(word for word in assignments if word.startswith('LC_ALL='))[-1:]
         if pipeline is not None:
-            if name not in ('head', 'tail'):
+            if name not in ('head', 'tail', 'sed'):
                 raise ValueError('unsupported pipeline stage: ' + name)
             raw_pipeline, upstream, limits = pipeline
             limits += (_line_ranges(name, args, cwd, stream=True),)
@@ -560,80 +571,200 @@ def _uncovered(ranges, start, end):
 
 
 def _entry_output(entry):
-    content = (entry.get('result') or {}).get('content')
+    result = entry.get('result') or entry
+    content = result.get('content')
     if isinstance(content, str):
         return content
-    return '\n'.join(part.get('text', '') for part in (content or []) if part.get('type') == 'text')
-
-
-def _readonly_subset(calls, workspace):
-    return extract_info_set([call for call in (calls or []) if extract_info_set([call], workspace=workspace).pure_readonly],
-                            workspace=workspace)
+    if isinstance(content, list):
+        return '\n'.join(part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text')
+    return str(result.get('content') or result.get('payload') or '')
 
 
 def _search_hit(line, workspace=None):
-    match = re.fullmatch(r'(.+?):([1-9]\d*):.*', line)
+    match = re.fullmatch(r'(.+?):([1-9]\d*):(.*)', line)
     if not match:
         return None
     try:
-        return (_scope(match[1], '.', workspace), int(match[2]))
+        return (_scope(match[1], '.', workspace), int(match[2]), match[3])
     except ValueError:
         return None
 
 
-def filter_novel_readonly(candidate_entries, authority_calls, *, authority_entries=(), workspace: str | None = None):
-    """Subtract requested reads and known search hits from completed output."""
-    authority_info = _readonly_subset(authority_calls, workspace)
-    authority_hits = {hit for entry in authority_entries for line in _entry_output(entry).splitlines()
-                      if (hit := _search_hit(line, workspace))}
-    novel = []
-    for entry in candidate_entries:
+def _search_covers_path(search, path):
+    return any(path == scope or search.recursive and _under(path, scope)
+               or '*' in scope and (fnmatchcase(path, scope)
+                                    or search.recursive and fnmatchcase(path, scope + '/*'))
+               for scope in search.scopes)
+
+
+def _output_lines(entry, info, workspace):
+    result = entry.get('result') or entry
+    name, args = entry.get('tool_name'), entry.get('arguments') or {}
+    output = _entry_output(entry)
+    lines = (output if name == 'read' else output.removesuffix('\n')).split('\n')
+    details = result.get('details') or {}
+    content = result.get('content')
+    if (entry.get('status') not in (None, 'succeeded') or result.get('is_error')
+            or result.get('exit_code') not in (None, 0) or details.get('exitCode') not in (None, 0)
+            or details.get('truncated') or details.get('truncation')
+            or isinstance(content, list) and (len(content) != 1 or not isinstance(content[0], dict)
+                                               or content[0].get('type') != 'text')):
+        return [], lines
+    segments = details.get('readSegments')
+    if name == 'bash' and isinstance(segments, list) and all(isinstance(part, str) for part in segments):
+        shell = _shell_commands(args['command'].strip())
+        if (len(shell) == len(segments) > 1 and ''.join(segments) == output and all(
+                words[0] == 'sed' and separator in (';', '&&', '\n', None) for words, separator in shell)):
+            facts = []
+            for (words, _), segment in zip(shell, segments):
+                ranges = _line_ranges(words[0], words[1:], '.', workspace=workspace)
+                if len(ranges) != 1:
+                    return [], lines
+                path, start, end = ranges[0]
+                part_lines = segment.removesuffix('\n').split('\n') if segment else []
+                if end is None or len(part_lines) > end - start + 1:
+                    return [], lines
+                facts.extend((path, start + index, text) for index, text in enumerate(part_lines))
+            return facts, [text for _, _, text in facts]
+    if name == 'bash' and info.searches and not info.file_ranges and not info.tail_ranges and not info.observations:
+        shell = _shell_commands(args['command'].strip())
+        if len(shell) == 1:
+            (utility, *operands), _ = shell[0]
+            if utility not in ('rg', 'grep', 'egrep', 'fgrep'):
+                return [], lines
+            options, _ = _search_options(utility, operands)
+            flags = {flag for flag, _ in options}
+            search, = info.searches
+            if (flags & {'-n', '--line-number'} and not search.mode[-1]
+                    and not flags & {'-h', '--no-filename'}):
+                hits = [_search_hit(line, workspace) for line in lines]
+                if all(hit and _search_covers_path(search, hit[0]) for hit in hits):
+                    return hits, lines
+    ranges = [(path, start, end) for path, spans in info.file_ranges.items() for start, end in spans]
+    if len(ranges) != 1 or info.searches or info.observations or info.limited or info.tail_ranges:
+        return [], lines
+    if name == 'bash':
+        shell = [call for call in _shell_commands(args['command'].strip()) if call[0][0] != 'cd']
+        if len(shell) != 1:
+            return [], lines
+        (utility, *operands), _ = shell[0]
+        if (utility not in ('sed', 'head', 'cat') or utility == 'cat' and _options(
+                operands, ('-n', '-b'), intermixed=True)[0] or len(_line_ranges(utility, operands, '.')) != 1):
+            return [], lines
+    elif name == 'read':
+        if lines and re.fullmatch(r'\[Showing lines \d+-\d+\. Use offset=\d+ to continue\.\]', lines[-1]):
+            lines = lines[:-2] if lines[-2:-1] == [''] else lines[:-1]
+    else:
+        return [], lines
+    path, start, end = ranges[0]
+    if end is not None and len(lines) > end - start + 1:
+        return [], lines
+    return [(path, start + index, text) for index, text in enumerate(lines)], lines
+
+
+def _may_read_blocked_file(info, blocked, workspace):
+    if blocked.intersection(info.file_ranges) or blocked.intersection(info.tail_ranges):
+        return True
+    searches = info.searches | {item for kind, item, _ in info.limited if kind == 'search'}
+    if any(_search_covers_path(search, path) for search in searches for path in blocked):
+        return True
+    for item in info.observations:
+        if item[0] == 'git_diff':
+            paths = item[-1]
+            if not paths or any(_under(path, scope) for path in blocked for scope in paths):
+                return True
+        elif item[0] == 'pipeline':
+            cwd, (utility, *operands) = item[1][0]
+            if utility in _LINE_TOOLS:
+                if any(path in blocked for path, _, _ in _line_ranges(utility, operands, cwd, workspace=workspace)):
+                    return True
+            else:
+                return True
+    return False
+
+
+def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace: str | None = None,
+                          authority_after=None, authority_summaries=False):
+    """Suppress conflicting files across one candidate batch, then subtract duplicates."""
+    known_outputs, known_lines, authority_lines = set(), set(), {}
+
+    def observation(entry):
         name, args = entry.get('tool_name'), entry.get('arguments') or {}
         info = extract_info_set([{'name': name, 'arguments': args}], workspace=workspace)
-        authority = authority_info
-        if not workspace:
-            info, authority = _aligned_info(info, authority)
-        searches = info.searches | {item for kind, item, _ in info.limited if kind == 'search'}
-        new_search = any(not _search_covered(authority, search) for search in searches)
         output = _entry_output(entry)
-        lines = output.splitlines()
-        hits = [_search_hit(line, workspace) for line in lines] if new_search and not info.file_ranges else []
-        if hits and all(hits):
-            kept = []
-            for line, (path, number) in zip(lines, hits):
-                if (path, number) not in authority_hits and not any(
-                        start <= number and (end is None or number <= end)
-                        for start, end in authority.file_ranges.get(path, ())):
-                    kept.append(line)
-            if kept:
-                novel.append(dict(entry, cropped_output='\n'.join(kept)))
+        key = (name, tuple(sorted(args.items())), output) if all(
+            isinstance(value, (int, str, type(None))) for value in args.values()) else None
+        return info, output, key
+
+    for entry in authority_entries:
+        info, output, key = observation(entry)
+        if not info.pure_readonly or not output.strip():
             continue
-        slices = [(path, start, end) for path, ranges in info.file_ranges.items() for start, end in ranges]
-        missing = [(path, first, last) for path, start, end in slices
-                   for first, last in _uncovered(authority.file_ranges.get(path, ()), start, end)]
-        novel_tail = any((1, None) not in authority.file_ranges.get(path, ())
-                         and any(_uncovered(authority.tail_ranges.get(path, ()), start, end))
-                         for path, ranges in info.tail_ranges.items() for start, end in ranges)
-        if not (missing or new_search or novel_tail):
+        facts, lines = _output_lines(entry, info, workspace)
+        notification = entry.get('notification')
+        if notification is not None:
+            delivered = notification.partition('\n')[2]
+            if delivered != output:
+                # Only index a delivered line when it identifies a unique observed position.
+                delivered_lines = set(delivered.splitlines())
+                facts = [fact for fact, line in zip(facts, lines)
+                         if line in delivered_lines and lines.count(line) == 1]
+                key = None
+        elif not authority_summaries and not entry.get('source_branch_id'):
+            started = entry.get('started_at_ms')
+            if authority_after is None or started is not None and started >= authority_after:
+                authority_lines.update(((path, number), text) for path, number, text in facts)
+        if key is not None:
+            known_outputs.add(key)
+        known_lines.update(facts)
+
+    # Discover conflicts before emitting any result: another tool in the batch
+    # may contain a different range of the same file without an overlapping line.
+    observed, blocked = [], set()
+    for entry in candidate_entries:
+        info, output, key = observation(entry)
+        if not (info.pure_readonly and (info.file_ranges or info.tail_ranges or info.searches or info.limited)):
             continue
-        if missing != slices and len(slices) == 1 and not (searches or info.observations or info.tail_ranges):
-            path, start, end = slices[0]
-            # Only crop a single direct slice with a verifiable output-to-line mapping.
-            shell = _shell_commands(args['command'].strip()) if name == 'bash' else []
-            direct = name == 'read'
-            if len(shell) == 1:
-                (utility, *operands), _ = shell[0]
-                direct = utility in ('sed', 'head') and len(_line_ranges(utility, operands, '.')) == 1
-            if direct and end is not None and len(lines) == end - start + 1:
-                chunks = [(first, last, '\n'.join(lines[first - start:last - start + 1]))
-                          for _, first, last in missing]
-                chunks = [chunk for chunk in chunks if chunk[2].strip()]
-                if not chunks:
-                    continue
-                bounds = ', '.join(f'{first}..{last}' for first, last, _ in chunks)
-                entry = dict(entry, cropped_output='\n'.join(text for _, _, text in chunks),
-                             cropped_label=f'{path} (lines {bounds})',
-                             cropped_ranges=[(first, last) for first, last, _ in chunks])
+        if not output.strip():
+            continue
+        facts, lines = _output_lines(entry, info, workspace)
+        blocked.update(path for path, number, text in facts
+                       if authority_lines.get((path, number), text) != text)
+        observed.append((entry, info, key, facts, lines))
+
+    novel = []
+    for entry, info, key, facts, lines in observed:
+        if key is not None and key in known_outputs:
+            continue
+        if facts:
+            kept = [(fact, line) for fact, line in zip(facts, lines)
+                    if fact[0] not in blocked and fact not in known_lines]
+            if not kept:
+                continue
+            if len(kept) < len(facts):
+                if info.searches:
+                    entry = dict(entry, cropped_output='\n'.join(line for _, line in kept))
+                else:
+                    sections = {}
+                    for (path, number, _), line in kept:
+                        sections.setdefault(path, {})[number] = line
+                    formatted = []
+                    for path, contents in sections.items():
+                        ranges = [(first, last) for first, last in _merge([(number, number) for number in contents])]
+                        bounds = ', '.join(str(first) if first == last else f'{first}..{last}' for first, last in ranges)
+                        label = f'{path} (lines {bounds})'
+                        body = '\n'.join(contents[number] for number in sorted(contents))
+                        formatted.append((label, body, ranges))
+                    if len(formatted) == 1:
+                        label, body, ranges = formatted[0]
+                        entry = dict(entry, cropped_label=label, cropped_output=body, cropped_ranges=ranges)
+                    else:
+                        entry = dict(entry, cropped_output='\n\n'.join(f'{label}\n{body}' for label, body, _ in formatted))
+        elif blocked and _may_read_blocked_file(info, blocked, workspace):
+            continue
+        if key is not None:
+            known_outputs.add(key)
+        known_lines.update(fact for fact in facts if fact[0] not in blocked)
         novel.append(entry)
     return novel
 
@@ -886,260 +1017,26 @@ def _shell_tokens(command):
     return re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<!\S)#.*|(?P<operator>(?<!\S)2>&1|[;&|<>()\n`$])''').finditer(command)
 
 
-def _unwrap_timeout(words):
-    if not words or words[0].rsplit('/', 1)[-1] != 'timeout':
-        return words
-    duration = r'(?:\d+(?:\.\d*)?|\.\d+)[smhd]?'
-    args = iter(words[1:])
-    for option in args:
-        if option == '--':
-            break
-        if not option.startswith('-'):
-            return list(args) if re.fullmatch(duration, option) else []
-        if option in ('-v', '--verbose', '--foreground', '--preserve-status'):
-            continue
-        match = re.fullmatch(r'(--kill-after|--signal)(?:=(.*))?|(-[ks])(.*)', option)
-        if not match:
-            return []
-        long, long_value, short, short_value = match.groups()
-        value = long_value if long else short_value or None
-        if value is None:
-            value = next(args, '')
-        pattern = duration if (long or short) in ('-k', '--kill-after') else r'[A-Za-z0-9]+'
-        if not re.fullmatch(pattern, value):
-            return []
-    return list(args) if re.fullmatch(duration, next(args, '')) else []
-
-
-def _log_display(suffix):
-    """Recognize a log redirect followed by one display of the same file."""
-    operators = [token for token in _shell_tokens(suffix) if token['operator']]
-    try:
-        if operators and operators[0]['operator'] == '2>&1':
-            stderr = operators.pop(0)
-        else:
-            stderr = None
-        separator, *rest = operators
-        start = separator.end()
-        if separator['operator'] == '&' and suffix[separator.start():start + 1] == '&&':
-            if len(rest) != 1 or rest[0].start() != start:
-                return False
-            start += 1
-        elif separator['operator'] != ';' or rest:
-            return False
-        if stderr and suffix[stderr.end():separator.start()].strip():
-            return False
-        [log] = shlex.split(suffix[:stderr.start() if stderr else separator.start()], comments=True)
-        if (not re.fullmatch(r'[\w./-]+\.log', log) or '..' in log.split('/')
-                or log.startswith('-') or log.startswith('/') and not log.startswith('/tmp/')):
-            return False
-        [(words, separator)] = _shell_commands(suffix[start:].strip())
-        name, *args = words
-        if separator or name not in ('tail', 'head', 'cat'):
-            return False
-        if name == 'tail':
-            # Legacy -N has the same meaning as -n N for this display.
-            args = [part for arg in args for part in (('-n', arg[1:]) if re.fullmatch(r'-\d+', arg) else (arg,))]
-        ranges = _line_ranges(name, args, '.')
-        return {path for path, _, _ in ranges} == {_path(log)}
-    except (ValueError, IndexError):
-        return False
-
-
 def _verification_words(command, *, allow_setup=True, directories=None):
-    if not isinstance(command, str):
-        return []
-    command = command.strip()
-    if '`' in command:
-        return []
-    parts, start, redirect = [], 0, None
-    for match in _shell_tokens(command):
-        operator = match['operator']
-        if not operator or operator == '$' or match.start() < start:
-            continue
-        if operator == '2>&1':
-            suffix = command[match.end():].strip()
-            if suffix and not suffix.startswith('|'):
-                return []
-            redirect = match.start()
-            continue
-        if operator == '>':
-            if (match.start() > start and command[match.start() - 1].isdigit()
-                    or not _log_display(command[match.end():])):
-                return []
-            redirect = match.start()
-            break
-        if operator == '|':
-            try:
-                [(limiter, separator)] = _shell_commands(command[match.end():].strip())
-                if separator or limiter[0] not in ('head', 'tail'):
-                    return []
-                _line_ranges(limiter[0], limiter[1:], '.', stream=True)
-            except (ValueError, IndexError):
-                return []
-            redirect = match.start() if redirect is None else redirect
-            break
-        if operator == '&' and command.startswith('&&', match.start()) and match.start() >= start:
-            end = match.end() + 1
-        elif operator == '\n':
-            if not command[start:match.start()].strip():
-                continue
-            end = match.end()
-        elif match.start() < start:
-            continue
-        else:
-            return []
-        parts.append(command[start:match.start()])
-        start = end
-    parts.append(command[start:redirect])
-    unchecked = re.sub(r'\$\{PWD\}|\$PWD(?!\w)', lambda match: ' ' * len(match[0]), command)
-    if '$' in unchecked:
-        # Allow a simple TMPDIR reference only in a leading temp-directory assignment.
-        position = start
-        while token := _TOKEN.match(command, position):
-            raw = token.group()
-            if re.fullmatch(r'(?:TMPDIR|SPHINX_TEST_TEMPDIR)="\$(?:\{TMPDIR\}|TMPDIR)(?:/[\w./-]+)?"', raw):
-                unchecked = unchecked[:position] + ' ' * len(raw) + unchecked[token.end():]
-            elif not (raw.isspace() or raw in ('env', 'command', '--') or re.match(r'[A-Za-z_]\w*=', raw)):
-                break
-            position = token.end()
-        if '$' in unchecked:
-            return []
-    try:
-        *preambles, words = [shlex.split(part, comments=True) for part in parts]
-    except ValueError:
-        return []
-    for preamble in preambles:
-        if not (len(preamble) == 2 and preamble[0] == 'cd' and not preamble[1].startswith('-')
-                or allow_setup and len(preamble) == 3 and preamble[:2] == ['mkdir', '-p'] and not preamble[2].startswith('-')):
-            return []
-        if not preamble[-1]:
-            return []
-        if directories is not None and preamble[0] == 'cd':
-            directories.append(preamble[1])
-    while words:
-        if words[0] in ('env', 'command', '--'):
-            words.pop(0)
-            continue
-        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]):
-            break
-        words.pop(0)
-    return _unwrap_timeout(words)
-
-
-def is_verification_command(command):
-    return _is_verification_runner(_verification_words(command))
+    from .verification import _verification_words
+    return _verification_words(command, allow_setup=allow_setup, directories=directories)
 
 
 def verification_masks_exit(command):
-    """Whether a recognized verification ends in a status-masking display."""
-    return is_verification_command(command) and any(
-        token['operator'] in (';', '|') for token in _shell_tokens(command))
+    from .verification import verification_masks_exit
+    return verification_masks_exit(command)
 
 
-def _is_verification_runner(words):
-    if not words or {'--help', '-h', '--version', '--collect-only', '--fix', '--write', '-U',
-                     '--update-snapshots', '--updateSnapshot', '--snapshot-update'}.intersection(words):
-        return False
-    runners = {'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
-                'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc'}
-    targets = {
-        'cargo': {'test', 'check', 'clippy', 'build'}, 'go': {'test', 'build', 'vet'},
-        'npm': {'test', 'build', 'check', 'lint'}, 'pnpm': {'test', 'build', 'check', 'lint'},
-        'yarn': {'test', 'build', 'check', 'lint'}, 'make': {'test', 'check', 'build'},
-        'mvn': {'test', 'verify'}, 'gradle': {'test', 'check', 'build'},
-        'gradlew': {'test', 'check', 'build'}, 'node': {'--test'},
-    }
-    name, *args = words
-    name = name.rsplit('/', 1)[-1]
-    if re.fullmatch(r'python(?:[23](?:\.\d+)?)?', name):
-        if args[:1] == ['-m']:
-            args = args[1:]
-        return bool(args and args[0].rsplit('/', 1)[-1] in runners)
-    if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
-        args = args[1:]
-    return name in runners or bool(args and args[0] in targets.get(name, ()))
-
-
+def is_verification_command(command):
+    from .verification import is_verification_command
+    return is_verification_command(command)
 
 
 def normalize_verification_command(command, *, directories=None):
-    """Return a conservative runner and argument signature, or None."""
-    words = _verification_words(command, allow_setup=False, directories=directories)
-    if not _is_verification_runner(words):
-        return None
-    name, *args = words
-    if name in ('python', 'python3') and args[:2] == ['-m', 'pytest']:
-        name, args = 'pytest', args[2:]
-    elif name == 'python3':
-        name = 'python'
-    if name != 'pytest':
-        return name, tuple(args), None
-    targets, options = [], []
-    iterator = iter(args)
-    for arg in iterator:
-        if arg == '--basetemp':
-            if next(iterator, None) is None:
-                return None
-        elif arg.startswith('--basetemp=') or arg in ('-q', '-v', '--quiet', '--verbose'):
-            continue
-        elif arg in ('-k', '-m'):
-            value = next(iterator, None)
-            if value is None:
-                return None
-            options.extend((arg, value))
-        elif arg.startswith('-'):
-            # Unknown options may take a value, so they only match exact argv.
-            return name, tuple(args), None
-        else:
-            targets.append(_path(arg))
-    return name, tuple(options), frozenset(targets)
+    from .verification import normalize_verification_command
+    return normalize_verification_command(command, directories=directories)
 
 
 def match_verification_calls(candidate_calls, authority_calls):
-    """Require coverage of every Authority call and at least one verification."""
-    def signature(call):
-        try:
-            name, args = _call(call)
-        except ValueError:
-            return None
-        cwd = []
-        sig = normalize_verification_command(args.get('command'), directories=cwd) if name == 'bash' else None
-        if sig is None:
-            return None
-        directory = _path(posixpath.join(*cwd)) if cwd else None
-        name, args, targets = sig
-        if name == 'python' and args and args[0].endswith('.py'):
-            return (name, args[1:], targets), directory, _scope(args[0], directory or '.')
-        return sig, directory, None
-
-    def covers(candidate, required):
-        left, right = signature(candidate), signature(required)
-        if right is None:
-            return left is None and is_readonly_call(candidate) and match_tool_calls([candidate], [required])['matched']
-        if left is None or left[0][:2] != right[0][:2]:
-            return False
-        (left, candidate_dir, candidate_runner), (right, authority_dir, authority_runner) = left, right
-        if candidate_runner != authority_runner:
-            if not candidate_runner or not authority_runner or candidate_dir and authority_dir:
-                return False
-            absolute, relative = sorted((candidate_runner, authority_runner), key=lambda path: not path.startswith('/'))
-            if not (absolute.startswith('/') and not relative.startswith('/') and '/' in relative
-                    and absolute.endswith('/' + relative)):
-                return False
-        elif candidate_runner is None and candidate_dir and authority_dir and candidate_dir != authority_dir:
-            return False
-        a, b = left[2], right[2]
-        if a is None or b is None:
-            return a == b
-        return not a or bool(b) and a >= b
-
-    def is_readonly_call(call):
-        info = extract_info_set([call])
-        return info.pure_readonly and _has_facts(info)
-
-    candidate_calls, authority_calls = candidate_calls or [], authority_calls or []
-    return {'matched': (any(map(signature, authority_calls))
-                        and all(signature(call) or is_readonly_call(call) for call in candidate_calls)
-                        and all(any(covers(candidate, required) for candidate in candidate_calls)
-                                for required in authority_calls))}
+    from .verification import match_verification_calls
+    return match_verification_calls(candidate_calls, authority_calls)

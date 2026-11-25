@@ -128,6 +128,7 @@ const aborting = new Set();
 const modelActions = new Map();
 const modelForks = new Map();
 const yieldCandidates = new Map();
+const collectingYield = new Map();
 const modelHolds = new Map();
 const modelResultHolds = new Map();
 const toolResultHolds = new Map<string, Map<string, PromiseWithResolvers<void>>>();
@@ -255,7 +256,36 @@ function cacheCommands(session, branch) {
         await report({message:'commands_listed',branch_id:authority,request_id:'startup',commands:commandCatalog});
     }).catch(error => report({message:'branch_failed',branch_id:branch,reason:String(error)}));
 }
+function replacePredictedResults(branch, messages) {
+    if (!tree.inputs.size || !tree.accepted?.size || !messages) return;
+    const manager = tree.branches.get(branch)?.manager;
+    const authorityManager = tree.branches.get(tree.authority)?.manager;
+    const path = new Map(manager?.getBranch().map(entry => [entry.id, entry]));
+    const authorityPath = manager === authorityManager ? path : new Set(authorityManager?.getBranch().map(entry => entry.id));
+    for (const id of tree.accepted) {
+        const input = tree.inputs.get(id);
+        if (!input?.prediction || !path.has(input.pairedTail) || !authorityPath.has(input.pairedTail)) continue;
+        const native = input.realTail ? input.source?.getBranch(input.realTail) ?? [] : [];
+        const results = new Map();
+        let paired = path.get(input.pairedTail);
+        for (const operation of [...input.operations].reverse()) {
+            const actual = native.findLast(entry => entry.type === 'message'
+                && entry.message.role === 'toolResult' && entry.message.toolCallId === operation)?.message
+                ?? checkpoints.get(key(input.parent, operation))?.result;
+            if (actual && paired?.message?.toolCallId === operation) {
+                results.set(operation, {prediction: paired.message, actual});
+            }
+            paired = path.get(paired?.parentId);
+        }
+        for (const [index, message] of messages.entries()) {
+            if (message.role !== 'toolResult') continue;
+            const result = results.get(message.toolCallId);
+            if (result && message.timestamp === result.prediction.timestamp) messages[index] = result.actual;
+        }
+    }
+}
 function bindInteraction(session,branch) {
+    replacePredictedResults(branch, session.messages);
     interaction.resume(branch);
     sessions.set(branch,session);
     install(session,branch);
@@ -312,10 +342,12 @@ function syncTranscript(branch) {
     for(const payload of pending)void report(payload);
 }
 async function reportSessionHistory(branch, manager) {
-    for (const entry of manager.getBranch()) {
-        if (entry.type !== 'message') continue;
+    const entries = manager.getBranch().filter(entry => entry.type === 'message');
+    const messages = entries.map(entry => entry.message);
+    replacePredictedResults(branch, messages);
+    for (const [index, entry] of entries.entries()) {
         reportedEntries.add(entry.id);
-        await report({message:'session_history',branch_id:branch,entries:[entry.message]});
+        await report({message:'session_history',branch_id:branch,entries:[messages[index]]});
     }
 }
 const runtimeTools = JSON.parse(process.env.ASCOUT_RUNTIME_TOOLS ?? '[]');
@@ -477,6 +509,33 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     if(saving||closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
     const forkOperation = fork?.steps === 0 ? fork.operation_id : undefined;
     const actionId = forkOperation ?? `model-${nextAction++}`;
+    const waitForModel = async hold => {
+        await new Promise((resolve,reject)=>{
+            const abort=()=>reject(Error('Model admission cancelled'));
+            signal?.addEventListener('abort',abort,{once:true});
+            hold.promise.then(resolve,reject).finally(()=>signal?.removeEventListener('abort',abort));
+            if(signal?.aborted)abort();
+        });
+    };
+    if (branch === authority && [...yieldCandidates.values()].includes(branch)) {
+        const hold = Promise.withResolvers();
+        modelHolds.set(key(branch,actionId),hold);
+        const manager = tree.branches.get(branch).manager;
+        const leaf = manager.getLeafId();
+        collectingYield.set(branch,hold);
+        try {
+            await Promise.all([waitForModel(hold), report({message:'model_inference_boundary',task_id:taskId,branch_id:branch,action_id:actionId})]);
+            const entries = manager.getBranch();
+            for (const entry of entries.slice(entries.findIndex(item => item.id === leaf) + 1)) {
+                if (entry.type === 'custom_message' && entry.customType === 'notification') {
+                    context.messages.push({role:'user', content:[{type:'text', text:entry.content}], timestamp:Date.parse(entry.timestamp)});
+                }
+            }
+        } finally {
+            collectingYield.delete(branch);
+            modelHolds.delete(key(branch,actionId));
+        }
+    }
     const candidateModelAction=Boolean(fork && fork.steps < fork.maxSteps);
     const modelArguments={model:`${modelValue.provider}/${modelValue.id}`,message_count:context.messages.length};
     const contractContext={...modelArguments,runtime_capabilities:runtimeTools};
@@ -504,27 +563,31 @@ async function beforeModelInference(branch, modelValue, context, signal) {
             return !candidateBindings.has(branch) && !op.predicting;
         },
         admissionFacts:()=>{
-            const saved=Object.freeze(sessions.get(branch).messages.slice()),manager=tree.branches.get(branch).manager;
+            const saved=sessions.get(branch).messages.slice(),manager=tree.branches.get(branch).manager;
+            // The native branch index keeps its prediction entries for settlement.
+            // Bind a checkpoint ending at that batch to the original entry.
+            if (saved.at(-1)?.role === 'toolResult' && tree.accepted?.size) {
+                const recorded=manager.buildSessionContext().messages.at(-1);
+                const normalized=[recorded];
+                if (recorded?.role === 'toolResult' && recorded.toolCallId === saved.at(-1).toolCallId) {
+                    replacePredictedResults(branch,normalized);
+                    if (normalized[0] !== recorded) saved[saved.length-1]=recorded;
+                }
+            }
             const checkpoint={kind:'checkpoint',adapter:'pi',opaqueId:`${branch}:${actionId}:${saved.length}`};
-            checkpoints.set(key(branch,actionId),{saved,checkpoint,treeTail:tree.assertCheckpoint(branch,saved),manager,model:true});
+            checkpoints.set(key(branch,actionId),{saved:Object.freeze(saved),checkpoint,treeTail:tree.assertCheckpoint(branch,saved),manager,model:true});
             return {checkpoint};
         },
         admitted:Boolean(forkOperation),
         signal,
     });
-    const settleYield = disposition.kind !== 'admit' && branch === authority && yieldCandidates.size > 0
-        && [...yieldCandidates.values()].includes(branch);
-    if (settleYield) await report({message:'model_inference_boundary',task_id:taskId,branch_id:branch,action_id:actionId});
-    if(disposition.kind==='admit' || settleYield)await new Promise((resolve,reject)=>{
-        const abort=()=>reject(Error('Model admission cancelled'));
-        signal?.addEventListener('abort',abort,{once:true});
-        hold.promise.then(resolve,reject).finally(()=>signal?.removeEventListener('abort',abort));
-        if(signal?.aborted)abort();
-    });
+    if(disposition.kind==='admit')await waitForModel(hold);
     modelHolds.delete(key(branch,actionId));
     if(closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
     await pauseBoundary(signal);
     await acceptanceBoundary(branch, signal);
+    // Pi's running turn can hold a separate array captured before Promote.
+    replacePredictedResults(branch, context.messages);
     for (const input of acceptanceInputs.get(branch) ?? []) {
         if (!context.messages.some(message => message.role === 'user' && message.content === input)) {
             context.messages.push({role:'user', content:input, timestamp:Date.now()});
@@ -665,7 +728,8 @@ function install(session,branch) {
         pendingHooks.delete(key(branch,context.toolCall.id));
         const previous=await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
-        const result={role:'toolResult',toolCallId:context.toolCall.id,toolName:context.toolCall.name,content:structuredClone(content),isError,timestamp:Date.now()};
+        const details=previous?.details??context.result.details;
+        const result={role:'toolResult',toolCallId:context.toolCall.id,toolName:context.toolCall.name,content:structuredClone(content),details:structuredClone(details),isError,timestamp:Date.now()};
         const checkpoint=checkpoints.get(key(branch,context.toolCall.id));
         if(checkpoint){
             checkpoint.result=result;
@@ -677,7 +741,7 @@ function install(session,branch) {
             const resultFields = runtimeResult && typeof runtimeResult === 'object' && !Array.isArray(runtimeResult) ? runtimeResult : {};
             const actionResult={payload:runtimeResult ?? (content.length===1&&content[0].type==='text'?content[0].text:null),
                 ...resultFields,content,is_error:isError,tool_name:context.toolCall.name,arguments:context.args??{},
-                details:previous?.details??context.result?.details??null};
+                details:details??null};
             if (reportedActions.delete(resultKey)) {
                 const status = signal?.aborted ? 'cancelled' : isError ? 'failed' : 'succeeded';
                 if (status !== 'cancelled' && checkpoint.toolAdmitted && !checkpoint.speculationSkipped) {
@@ -695,6 +759,10 @@ function install(session,branch) {
         }
         if(event.type==='message_update'&&event.assistantMessageEvent.type==='text_delta')void report({message:'output',branch_id:branch,text:event.assistantMessageEvent.delta});
         if(event.type==='message_end'){
+            if(event.message.role==='toolResult'){
+                const checkpoint=checkpoints.get(key(branch,event.message.toolCallId));
+                if(checkpoint)checkpoint.result=event.message;
+            }
             const queue=transcriptQueues.get(branch)??[];
             queue.push({message:event.message});transcriptQueues.set(branch,queue);
             queueMicrotask(()=>syncTranscript(branch));
@@ -858,7 +926,11 @@ async function handle(command) {
                     const [owner,operation]=JSON.parse(id),source=sources.get(checkpoint.manager);
                     if(!source||!record.tree.branches.some(([branch])=>branch===owner))throw Error('Recovery checkpoint owner missing');
                     const entry=source.entries.find(entry=>entry.id===checkpoint.treeTail);
-                    const exact=entry?.type==='message'&&JSON.stringify(entry.message)===JSON.stringify(checkpoint.saved.at(-1));
+                    const last=checkpoint.saved.at(-1);
+                    const exact=entry?.type==='message'&&JSON.stringify(entry.message)===JSON.stringify(last)
+                        ||entry?.type==='custom_message'&&last?.role==='custom'&&last.customType===entry.customType
+                            &&JSON.stringify(last.content)===JSON.stringify(entry.content)
+                            &&JSON.stringify(last.details)===JSON.stringify(entry.details);
                     const boundOperation=checkpoint.model
                         ? checkpoint.checkpoint?.opaqueId===`${owner}:${operation}:${checkpoint.saved.length}`
                         : entry?.message?.content?.some(part=>part.type==='toolCall'&&part.id===operation);
@@ -1128,14 +1200,31 @@ async function handle(command) {
                 if (command.outcome.notification) {
                     const notification = command.outcome.notification;
                     try {
-                        await notifications.accept(sessions.get(branch), {...command, notification});
-                        if (parkedModels.has(branch)) {
-                            const inputs = acceptanceInputs.get(branch) ?? [];
-                            acceptanceInputs.set(branch, [...inputs, notification]);
+                        const session = sessions.get(branch);
+                        if (collectingYield.has(branch)) {
+                            const manager = session.sessionManager;
+                            if (!notifications.entry(manager, command.command_id)) {
+                                const details = {command_id:command.command_id};
+                                manager.appendCustomMessageEntry('notification', notification, false, details);
+                                SessionTree.persist(manager);
+                                const message = manager.buildSessionContext().messages.at(-1);
+                                session.agent.state.messages = [...session.agent.state.messages, message];
+                                const queue = transcriptQueues.get(branch) ?? [];
+                                queue.push({message});
+                                transcriptQueues.set(branch, queue);
+                            }
+                        } else {
+                            await notifications.accept(session, {...command, notification});
+                            if (parkedModels.has(branch)) {
+                                const inputs = acceptanceInputs.get(branch) ?? [];
+                                acceptanceInputs.set(branch, [...inputs, notification]);
+                            }
                         }
                         syncTranscript(branch);
                     } catch (error) {
                         await report({message:'adapter_capability_gap',branch_id:branch,capability:'notification',status:'failed',reason:`${command.command_id}: ${error}`});
+                        collectingYield.get(branch)?.reject(error);
+                        if (collectingYield.has(branch)) throw error;
                     }
                 }
                 releaseToolResults(branch, command.operation_id);
@@ -1232,6 +1321,7 @@ async function handle(command) {
             tree.accept(branch, parent, replacesAuthority);
             if (replacesAuthority) {
                 authority = branch;
+                replacePredictedResults(branch, sessions.get(branch).messages);
                 const fork = modelForks.get(branch);
                 if (fork) {
                     modelForks.delete(branch);

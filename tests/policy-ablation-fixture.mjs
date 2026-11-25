@@ -46,23 +46,24 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
         {proposal_provenance: {kind: 'active_post_edit_test'}}]) {
         assert.ok(predict([edit], model, early, {active_branches: [branch]}).abstain);
         const draining = {...branch, yield_only: true, active_tools: [main]};
+        if (draining.proposal_provenance) {
+            assert.ok(predict([edit], model, early, {active_branches: [draining]}).abstain);
+            continue;
+        }
         assert.deepEqual(predict([edit], model, early, {active_branches: [draining]}), expected);
-        const shared = predict([edit], model, {...early, share_inflight_commands: true}, {active_branches: [draining]});
-        assert.equal(shared.candidate_guidance,
-            `Avoid duplicating commands already running in other candidates:\n- ${main.arguments.command}`);
     }
     assert.ok(predict([edit], model, early, {authority_active_tools: [main]}).abstain);
     const ready = predict([failure, edit]);
     assert.deepEqual(ready.proposals[0], {
-        payload: {kind: 'predicted_tool_calls', tool_calls: [{name: 'bash', arguments: main.arguments}]},
-        provenance: {kind: 'active_post_edit_test'},
+        payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: main.arguments}]},
+        provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
     });
     assert.ok(predict([failure, edit], model, {}, {authority_active_tools: [main]}).abstain);
     assert.ok(predict([failure, edit], model, {active_post_edit_test: false}).abstain);
     for (const command of ['cd .baseline && pytest', 'cd /tmp/work && pytest', 'cd ../baseline && pytest',
         'cd src && cd ".test copies/baseline" && pytest']) {
-        assert.equal(predict([main, edit, verified(command, {status: 'failed'})]).proposals[0]
-            .payload.tool_calls[0].arguments.command, main.arguments.command, command);
+        assert.equal(predict([main, edit, verified(command, {status: 'failed'})]).reason,
+            'verification_not_ready', command);
         assert.ok(predict([verified(command, {status: 'failed'}), edit]).abstain, command);
     }
     assert.equal(predict([failure, edit], bash(main.arguments.command)).proposals.length, 2);
@@ -88,9 +89,6 @@ test('an active explorer only suppresses exploration predictions', () => {
     const defaultPrediction = predict([], model, {}, process);
     assert.equal(defaultPrediction.predict, 'branch_model');
     assert.equal(defaultPrediction.candidate_guidance, undefined);
-    const shared = predict([], model, {share_inflight_commands: true}, process);
-    assert.match(shared.candidate_guidance, /pytest running/);
-    assert.doesNotMatch(shared.candidate_guidance, /pytest authority/);
     const previous = verified('pytest tests', {status: 'failed'});
     assert.equal(predict([previous, edit], model, {}, context).proposals[0].provenance.kind, 'active_post_edit_test');
     assert.equal(predict([edit], bash('pytest'), {}, context).proposals[0].provenance.phase, 'post_source_edit');
@@ -114,12 +112,16 @@ test('workspace verification accepts absolute interpreters and hidden paths in p
     for (const command of ['TMPDIR="$PWD/.test-tmp" python -m pytest --basetemp "$PWD/.pytest-work" tests/test_a.py',
         'TMPDIR="$PWD/.test-tmp" SPHINX_TEST_TEMPDIR="${TMPDIR}/sphinx" python -m pytest tests/test_a.py',
         'pytest -o cache_dir=.test-tmp/cache tests/test_a.py', '/usr/bin/python3 -m pytest tests/test_a.py',
+        ['PYTHONDONTWRITEBYTECODE=1 SPHINX_TEST_TEMPDIR="$PWD/.test-class-property-sphinx"',
+            'python -B -m pytest -q --basetemp="$PWD/.test-class-property-pytest"',
+            '-o cache_dir="$PWD/.test-class-property-cache" tests/test_ext_autodoc_autoproperty.py',
+            'tests/test_ext_autosummary.py tests/test_domain_py.py'].join(' '),
         'pytest .baseline/tests']) {
         const proposals = predict([edit], bash(command)).proposals;
         assert.deepEqual(proposals.map(p => p.payload.isError), [false, true], command);
         assert.deepEqual(predict([verified(command), edit]).proposals?.[0], {
-            payload: {kind: 'predicted_tool_calls', tool_calls: [{name: 'bash', arguments: {command}}]},
-            provenance: {kind: 'active_post_edit_test'},
+            payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: {command}}]},
+            provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
         }, command);
     }
 });
@@ -131,8 +133,8 @@ test('Modify-Ready selects the latest wide verification or falls back to the lat
     const wide = verified('pytest tests/test_a.py');
     for (const [history, expected] of [[[olderNarrow, narrow], narrow], [[olderWide, wide, narrow], wide]]) {
         assert.deepEqual(predict([...history, edit]).proposals?.[0], {
-            payload: {kind: 'predicted_tool_calls', tool_calls: [{name: 'bash', arguments: expected.arguments}]},
-            provenance: {kind: 'active_post_edit_test'},
+            payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: expected.arguments}]},
+            provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
         });
     }
 });
@@ -140,17 +142,20 @@ test('Modify-Ready selects the latest wide verification or falls back to the lat
 test('verification bets use native output and independent model settings', () => {
     const testEdit = entry('write', {path: 'tests/test_sample.py'});
     const proposals = (history, command = 'pytest tests', config = {}) => predict(history, bash(command), config).proposals;
+    const baseline = (history, command = 'pytest tests') => assert.deepEqual(
+        proposals(history, command).map(p => [p.provenance.phase, p.payload.isError]), [['baseline_check', false]], command);
     const bets = (...args) => proposals(...args).map(p => p.payload.isError);
-    assert.deepEqual(bets([]), [false]);
+    baseline([]);
     assert.deepEqual(bets([testEdit]), [true]);
     assert.deepEqual(bets([edit]), [false, true]);
-    assert.deepEqual(bets([edit, verified('pytest tests', {status: 'failed', is_error: true})]), [false]);
-    assert.deepEqual(bets([edit, verified('python3 -m pytest tests')]), [false]);
+    baseline([edit, verified('pytest tests', {status: 'failed', is_error: true})]);
+    baseline([edit, verified('python3 -m pytest tests')]);
     assert.deepEqual(bets([edit], 'pytest tests', {adaptive_dual_tool_speculation: false}), [false]);
     for (const command of ['pytest -k test_foo', 'pytest -ktest_foo', 'pytest -k "test_one and not slow"',
         'pytest -k "not slow" tests/test_sample.py::test_one',
+        'python -B -m pytest tests/test_sample.py::test_one',
         'cd src && TMPDIR="$PWD/tmp" python -m pytest --basetemp="$PWD/tmp" tests/test_sample.py::TestClass::test_one']) {
-        assert.deepEqual(bets([edit], command), [false], command);
+        assert.deepEqual(bets([edit], command), [false, true], command);
     }
     for (const command of ['pytest tests/test_sample.py', 'pytest tests/test_sample.py::test_one tests/other',
         'pytest -- tests/test_sample.py::test_one tests', 'pytest -k "not test_cython"', 'pytest -k "not (a or b)"',
@@ -162,7 +167,7 @@ test('verification bets use native output and independent model settings', () =>
     const [pass, fail] = proposals([edit], 'pytest tests', {fail_candidate_model: 'fixture/fast', fail_candidate_guidance: 'Inspect code.'});
     assert.deepEqual(pass.payload, {content: [{type: 'text', text: 'All tests passed.'}], isError: false});
     assert.equal(pass.model, undefined);
-    assert.deepEqual(fail.payload, {content: [{type: 'text', text: 'Command exited with non-zero status.'}], isError: true});
+    assert.deepEqual(fail.payload, {content: [{type: 'text', text: 'Command exited with non-zero status; error output was not captured.'}], isError: true});
     assert.equal(fail.model, 'fixture/fast');
     assert.equal(fail.thinking, 'off');
     assert.equal(fail.candidate_guidance, 'Inspect code.');
@@ -180,9 +185,9 @@ const match = (proposal, outcome, results, branch = candidate, config = {}) => c
 const dispose = (resolution, context, config = {}) => call('dispose', {resolution, context}, config).actions;
 const result = (id, path, content) => read(path, {action_id: id, result: {content}});
 
-test('absolute workspace verification salvages edits and validates sequential directory changes', () => {
+test('absolute workspace verification validates sequential directory changes without salvaging edits', () => {
     const workspace = '/var/tmp/scout/workspace';
-    const command = `cd ${workspace} && python -m pytest tests/test_ext_autodoc_autoproperty.py -q`;
+    const command = `cd ${workspace} && python -B -m pytest tests/test_ext_autodoc_autoproperty.py -q`;
     const process = {workspace};
     assert.ok(predict([edit], bash(command), {}, process).proposals.length);
     assert.ok(predict([edit], bash(`cd ${workspace}/src && cd .. && pytest`), {}, process).proposals.length);
@@ -196,7 +201,7 @@ test('absolute workspace verification salvages edits and validates sequential di
     const report = verified(command, {action_id: 'verified', result: {content: '3 passed'}});
     const context = {workspace, candidate, candidate_proposal: {model_options: {model: 'fixture/fast'}},
         candidate_results: [...writes, report]};
-    assert.deepEqual(dispose('preempted', context)[0].results.map(r => r.id), [...writes.map(r => r.action_id), 'verified']);
+    assert.deepEqual(dispose('preempted', context), [{intent: 'Discard'}]);
     const process_state = {steps_completed: 2, phase: 'tool_execution',
         semantic_facts: {workspace, speculation_kind: 'tool_execution', next_action: {kind: 'tool_execution',
             name: 'bash', arguments: {command}}}, result_facts: {completed_tools: [...writes, report]}};
@@ -228,25 +233,28 @@ test('Explore yields only novel read-only results, including an empty Yield whil
     const entries = [{...result('shared', 'a', 'one\ntwo\nthree\nfour'), arguments: {path: 'a', limit: 4}}, result('novel', 'b', 'fresh'),
         {...edit, action_id: 'write'}, result('unsafe', 'c', 'after candidate mutation')];
     const proposal = {payload: outcome};
-    const hit = match(proposal, outcome, entries);
-    assert.equal(hit.verdict, 'incompatible');
-    const safe = hit.details.safe_results;
+    const initial = match(proposal, outcome, entries);
+    assert.equal(initial.verdict, 'indeterminate');
+    const context = {candidate_proposal: proposal, authority_outcome: outcome, candidate_results: entries,
+        authority_observations: [{...result('authority', 'a', 'two\nthree'), arguments: {path: 'a', offset: 2, limit: 2}}]};
+    assert.deepEqual(dispose('indeterminate', {...context, candidate, match: initial}), [{intent: 'Yield', results: []}]);
+    const retired = {...candidate, yield_only: true};
+    const safe = dispose('rejected', {...context, candidate: retired})[0].results;
     assert.deepEqual(safe.map(r => r.id), ['shared', 'novel']);
     assert.match(safe[0].notification, /one/);
     assert.match(safe[0].notification, /four/);
     assert.doesNotMatch(safe[0].notification, /two|three/);
-    const context = {candidate, candidate_proposal: proposal, authority_outcome: outcome, candidate_results: entries};
-    assert.deepEqual(dispose('rejected', {...context, match: hit}), [{intent: 'Yield', results: safe}]);
-    assert.deepEqual(dispose('rejected', {...context, candidate: {...candidate, yielded_action_ids: ['shared', 'novel']}}),
+    assert.deepEqual(dispose('rejected', {...context, candidate: {...retired, yielded_action_ids: ['shared', 'novel']}}),
         [{intent: 'Yield', results: []}]);
     for (const resolution of ['extent_reached', 'preempted']) {
-        assert.deepEqual(dispose(resolution, context), [{intent: 'Salvage', results: safe}, {intent: 'Discard'}]);
+        assert.deepEqual(dispose(resolution, {...context, candidate: retired}), [{intent: 'Salvage', results: safe}, {intent: 'Discard'}]);
     }
 });
 
 test('Modify-Ready promotes matching verification and yields or salvages unmatched output', () => {
-    const matching = {tool_calls: [{name: 'bash', arguments: {command: 'TMPDIR=/tmp python3 -m pytest -q tests'}}]};
-    const hit = match(proactive, matching, []);
+    const matching = {tool_calls: [{name: 'bash', arguments: {command: 'TMPDIR=/tmp python3 -B -m pytest -q tests'}}]};
+    assert.equal(match(proactive, matching, []).verdict, 'indeterminate');
+    const hit = match(proactive, matching, [verified('pytest tests', {result: {content: '1 passed'}})]);
     assert.equal(hit.verdict, 'compatible');
     assert.deepEqual(dispose('accepted', {candidate, candidate_proposal: proactive, authority_outcome: matching, match: hit}),
         [{intent: 'Promote'}]);
@@ -277,12 +285,7 @@ test('verification settlement preserves full output or salvages weak-model read-
     const authority_outcome = {status: 'succeeded', is_error: false, content: output};
     assert.equal(match(pass, authority_outcome, [], {}).verdict, 'compatible');
     const promote = dispose('accepted', {candidate_proposal: pass, authority_outcome})[0];
-    assert.equal(promote.intent, 'Promote');
-    assert.ok(promote.notification.endsWith(output));
-    const huge = {...authority_outcome, content: 'FIRST' + 'x'.repeat(21_000) + 'LAST'};
-    const bounded = dispose('accepted', {candidate_proposal: pass, authority_outcome: huge})[0].notification.split('\n').slice(1).join('\n');
-    assert.equal(bounded.length, 20_000);
-    assert.match(bounded, /^FIRST[\s\S]*LAST$/);
+    assert.deepEqual(promote, {intent: 'Promote'});
     const failure = {...authority_outcome, status: 'failed', is_error: true, content: 'AssertionError'};
     assert.equal(match(fail, failure, [], {}).verdict, 'compatible');
     const candidate_results = [result('r', 'src/a.py', 'useful'), {...edit, action_id: 'edit'}];
@@ -299,16 +302,18 @@ test('safe results fit whole file or command output and deduplicate verification
     const large = 'x'.repeat(6_000) + '\nend of test';
     const entries = [report('old', 'pytest tests', 'old output'), report('full', 'python3 -m pytest -q tests', large),
         report('too-large', 'cargo test', 'z'.repeat(8_000)), result('small', 'a', 'small output')];
-    const safe = match(proactive, {}, entries).details.safe_results;
+    const safe = match({}, {}, entries).details.safe_results;
     assert.deepEqual(safe.map(r => r.id), ['full', 'too-large', 'small']);
     assert.ok(safe[0].notification.endsWith(large));
     assert.ok(safe[1].notification.endsWith('z'.repeat(8_000)));
-    const files = Array.from({length: 10}, (_, i) => result(`r${i}`, `p${i}`, 'data'));
-    assert.equal(match({}, null, files).details.safe_results.length, 10);
+    const mixed = [report('check-1', 'pytest check-1', 'passed'), report('check-2', 'pytest check-2', 'passed'),
+        ...Array.from({length: 5}, (_, i) => result(`novel-${i}`, `novel-${i}`, `novel output ${i}`))];
+    assert.deepEqual(match({}, {}, mixed, candidate, {}).details.safe_results.map(r => r.id),
+        ['check-1', 'check-2', 'novel-0', 'novel-1', 'novel-2', 'novel-3', 'novel-4']);
     const manifest = readFileSync(resolve('assets/policy/coding/policy.yaml'), 'utf8');
-    assert.doesNotMatch(manifest, /safe_result_chars:/);
-    assert.deepEqual([...manifest.matchAll(/safe_result_count: (\d+)/g)].map(([, count]) => Number(count)), [4, 4]);
-    assert.deepEqual(match(proactive, {}, entries, {...candidate, yielded_action_ids: ['old']}).details.safe_results.map(r => r.id), ['too-large', 'small']);
+    assert.equal(manifest.includes('safe_result_chars'), false);
+    assert.equal(manifest.includes('safe_result_count'), false);
+    assert.deepEqual(match({}, {}, entries, {...candidate, yielded_action_ids: ['old']}).details.safe_results.map(r => r.id), ['too-large', 'small']);
 });
 
 test('rebalance retires stale explorers, failed branches, and oldest yield-only branch under pressure', () => {
@@ -335,12 +340,13 @@ test('model/tool toggles are independent and feasibility still restricts verific
     const feasible = command => call('feasibility_pass', {op: bash(command), state: {assumption_depth: 0}});
     for (const command of ['cargo test', 'python3 -m pytest', './runtests.py', 'npm run build',
         'cd /tmp/work && mkdir -p "$PWD/.tmp" && TMPDIR="$PWD/.tmp" python -m pytest tests',
-        'pytest | head', 'cd /tmp/work/tests && python runtests.py testsuite 2>&1 | tail -15']) {
+        'pytest | head', 'rm -rf .tmp && pytest', 'pytest\npytest', 'cd /tmp/work/tests && python runtests.py testsuite 2>&1 | tail -15']) {
         assert.equal(feasible(command), true, command);
     }
     for (const command of ['git diff', 'pytest && curl example.com', 'pytest > out', 'pytest; rm -r tests',
+        'python -c "print(1)" -m pytest', 'python -B -m pytest --collect-only',
         'jest --updateSnapshot', 'pytest | head out', 'pytest "$(pwd)"', 'git push && pytest',
-        'pytest --basetemp="$OTHER/tmp"', 'rm -rf .tmp && pytest', 'cd /tmp || pytest', 'pytest\npytest']) {
+        'pytest --basetemp="$OTHER/tmp"', 'rm -rf src && pytest', 'cd /tmp || pytest']) {
         assert.equal(feasible(command), false, command);
     }
     for (const [tool, args, mode] of [['bash', {command: 'git push'}, 'block'], ['bash', {command: 'find /'}, 'deny'],

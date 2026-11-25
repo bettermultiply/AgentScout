@@ -2,6 +2,12 @@ version: 1
 language: python
 files: [decisions.py]
 fidelity: Best-effort
+policy_model_grant:
+  decisions: [predict, dispose]
+  models: [deepseek/deepseek-flash]
+  max_requests: 1
+  timeout_ms: 10000
+
 decisions:
   admit:
     opportunity_pass:
@@ -29,7 +35,6 @@ decisions:
     history: {mode: transcript_tail, max_entries: 30}
     policy_config:
       readonly_reset_steps: 2
-      share_inflight_commands: false
       candidate_model: deepseek/deepseek-flash
       candidate_thinking: "off"
       candidate_count: 1
@@ -39,8 +44,8 @@ decisions:
       fail_candidate_model: deepseek/deepseek-flash
       fail_candidate_thinking: "off"
       fail_candidate_guidance: >-
-        The verification command failed, though its failure output has not arrived yet.
-        Treat this failure as real and do not re-run the test command before inspecting or editing code.
+        The command's error output was not captured. Inspect the code directly to find the problem.
+        Do not rerun the command.
   extent:
     file: decisions.py
     function: extent
@@ -60,11 +65,8 @@ decisions:
     file: decisions.py
     function: match_proposal
     outcome: tool_output
-    policy_config:
-      safe_result_count: 4
+    policy_config: {}
   dispose:
     file: decisions.py
     function: dispose
-    policy_config:
-      safe_result_count: 4
-      verification_output_chars: 20000
+    policy_config: {}

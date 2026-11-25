@@ -1,6 +1,14 @@
 import {StringDecoder} from 'node:string_decoder';
 import type {AscProxy} from './asc-proxy.ts';
 
+// Split only independent, literal sed reads. Other shell commands execute unchanged.
+const lineRead = /^sed[ \t]+-n[ \t]+(?:'[1-9][0-9]*(?:,[1-9][0-9]*)?p'|"[1-9][0-9]*(?:,[1-9][0-9]*)?p")[ \t]+[A-Za-z0-9_./][A-Za-z0-9_./+-]*$/;
+
+function sequentialReads(command:string){
+    const commands=command.trim().split(/(&&|;|\n)/).map(part=>part.trim());
+    return commands.length>1&&commands.every((part,index)=>index%2||lineRead.test(part))?commands:null;
+}
+
 export function environmentTools(proxy:AscProxy,branch:string,detect:(bytes:Uint8Array)=>string|null,taskId:string){
     const string={type:'string'};
     const object=(properties:Record<string,unknown>,required:string[])=>({type:'object',properties,required});
@@ -38,12 +46,35 @@ export function environmentTools(proxy:AscProxy,branch:string,detect:(bytes:Uint
             }},
         {name:'bash',label:'bash',description:'Execute bash in the bound environment; stream stdout/stderr. A nonzero exit code is command output, not a transport failure.',parameters:object({command:string,timeout:{type:'number',exclusiveMinimum:0}},['command']),
             async execute(id:string,args:{command:string;timeout?:number},signal?:AbortSignal,onUpdate?:(value:unknown)=>void){
-                let output='';const decoders:Record<string,StringDecoder>={stdout:new StringDecoder('utf8'),stderr:new StringDecoder('utf8')};
-                const result=await operation(id,'exec',{command:args.command,timeout:args.timeout},signal,event=>{if(event.bytes){output+=(decoders[event.stream]??decoders.stdout).write(Buffer.from(event.bytes));onUpdate?.(text(output));}});
-                output+=decoders.stdout.end()+decoders.stderr.end();
-                const isError=result.exit_code!==0;
-                if(isError)output+=`\n\nCommand exited with code ${result.exit_code}`;
-                return {...text(output,{exitCode:result.exit_code}),isError};
+                let output='';
+                const reads=sequentialReads(args.command),commands=reads??[args.command];
+                const started=performance.now(),segments:string[]=[];
+                let exitCode=0,complete=true;
+                for(let index=0;index<commands.length;index+=2){
+                    const decoders={stdout:new StringDecoder('utf8'),stderr:new StringDecoder('utf8')};
+                    let segment='',hasStderr=false;
+                    const timeout=reads&&args.timeout!==undefined?args.timeout-(performance.now()-started)/1000:args.timeout;
+                    if(reads&&timeout!==undefined&&timeout<=0)throw Error('Command timed out');
+                    const result=await operation(id,'exec',{command:commands[index],timeout},signal,event=>{
+                        if(!event.bytes)return;
+                        const stderr=event.stream==='stderr';
+                        hasStderr ||= stderr;
+                        segment+=(stderr?decoders.stderr:decoders.stdout).write(Buffer.from(event.bytes));
+                        onUpdate?.(text(output+segment));
+                    });
+                    segment+=decoders.stdout.end()+decoders.stderr.end();
+                    output+=segment;
+                    exitCode=result.exit_code;
+                    complete &&= exitCode===0&&!hasStderr;
+                    if(reads)segments.push(segment);
+                    if(exitCode!==0&&commands[index+1]==='&&'){
+                        // Bash skips the rest of a failed && chain, then resumes at ; or newline.
+                        while(commands[index+1]==='&&')index+=2;
+                    }
+                }
+                const isError=exitCode!==0;
+                if(isError)output+=`\n\nCommand exited with code ${exitCode}`;
+                return {...text(output,{exitCode,...(reads&&complete?{readSegments:segments}:{})}),isError};
             }},
     ];
 }

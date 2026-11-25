@@ -420,6 +420,7 @@ pub struct Session {
     input_error: Option<String>,
     pending_model: Option<String>,
     model_changing: bool,
+    independent_launch: bool,
 }
 
 impl Session {
@@ -442,7 +443,38 @@ impl Session {
             input_error: None,
             pending_model: model,
             model_changing: false,
+            independent_launch: false,
         }
+    }
+
+    pub(super) fn with_policy(mut self, policy: &CompiledPolicy) -> Self {
+        fn ignores_candidates(value: &Value, argument: &Value) -> bool {
+            let Some(parts) = value.as_array() else { return true };
+            let input = |node: &Value| node[0] == "var" && &node[1] == argument;
+            if input(value) {
+                return false;
+            }
+            let receiver = match parts.first().and_then(Value::as_str) {
+                Some("index") => Some(1),
+                Some("method") if parts.get(1).is_some_and(|method| method == "get") => Some(2),
+                _ => None,
+            };
+            if let Some(receiver) = receiver
+                && parts.get(receiver).is_some_and(input)
+            {
+                let key = &value[receiver + 1];
+                return key[0] == "const"
+                    && key[1].as_str().is_some_and(|key| {
+                        matches!(key, "chance_context" | "authority_state" | "scheduling_context")
+                    })
+                    && parts[receiver + 2..].iter().all(|part| ignores_candidates(part, argument));
+            }
+            parts.iter().all(|part| ignores_candidates(part, argument))
+        }
+        self.independent_launch = policy.pure_decision(Decision::Launch).is_some_and(|program| {
+            program.get("argument").is_some_and(|argument| ignores_candidates(&program["body"], argument))
+        });
+        self
     }
 
     pub fn interaction(
@@ -601,7 +633,7 @@ impl Session {
             if !tree.recovering() && (self.model_changing || self.pending_model.is_some()) {
                 ControlActions::default()
             } else {
-                tree.progress(capabilities)?
+                tree.progress_with_launch(capabilities, self.independent_launch)?
             };
         actions.commands.extend(progress.commands);
         let mut ui_commands = tree.drain_ui_commands();

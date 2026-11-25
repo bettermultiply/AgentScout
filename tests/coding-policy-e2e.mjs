@@ -141,6 +141,8 @@ async function fixture(t, respond, prepare, {
         const release = await recoveryBarrier();
         await wait(event => event.disposition === 'Promote', 'candidate promotion before save');
         assert.equal((await post('pause')).status, 202);
+        await waitFor(() => fs.readdirSync(runPath(root, '.')).some(name => name.startsWith('recovery-')),
+            'control plane accepted pause');
         release();
         await wait(event => event.message === 'recovery_complete', 'candidate session saved');
         child.kill('SIGKILL');
@@ -197,7 +199,7 @@ function assertSharedCacheKey(root, requests, branchIds) {
     assert.equal(files.size, branchIds.length + 1);
 }
 
-function modelPolicy(root, write, {fast = true, tools = false} = {}) {
+function modelPolicy(root, write, {fast = true, tools = false, precheck = false} = {}) {
     write('value.txt', 'one\ntwo\nthree\nfour\n');
     write('other.txt', 'different\n');
     const dir = join(root, 'policy');
@@ -206,7 +208,15 @@ function modelPolicy(root, write, {fast = true, tools = false} = {}) {
     const config = fs.readFileSync(manifest, 'utf8')
         .replace('fast_model_speculation: true', `fast_model_speculation: ${fast}`)
         .replace('tool_speculation: true', `tool_speculation: ${tools}`)
-        .replaceAll('candidate_model: deepseek/deepseek-flash', 'candidate_model: fixture/candidate');
+        .replaceAll('candidate_model: deepseek/deepseek-flash', 'candidate_model: fixture/candidate')
+        .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, precheck
+            ? 'policy_model_grant:\n  decisions: [predict, dispose]\n  models: [fixture/precheck]\n  max_requests: 1\n  timeout_ms: 10000\n'
+            : '');
+    if (precheck) {
+        const source = join(dir, 'decisions.py');
+        fs.writeFileSync(source, fs.readFileSync(source, 'utf8')
+            .replace("'provider': 'deepseek', 'model': 'deepseek-flash'", "'provider': 'fixture', 'model': 'precheck'"));
+    }
     fs.writeFileSync(manifest, config);
     return manifest;
 }
@@ -219,29 +229,53 @@ async function waitFor(predicate, label) {
     assert.fail(label);
 }
 
-for (const failure of [false, true]) test(`Verify ${failure ? 'Fail salvages verified edits' : 'Pass promotes with complete output'}`, {timeout: 45000}, async t => {
+for (const scenario of ['pass', 'fail', 'recovery']) test(`Verify ${scenario === 'fail' ? 'Fail salvages only the read'
+    : scenario === 'recovery' ? 'Pass restores the actual result after Promote' : 'Pass promotes with complete output'}`, {timeout: 45000}, async t => {
+    const failure = scenario === 'fail';
+    const recovering = scenario === 'recovery';
+    let promotedRequest = false, recoveredRequest = false;
+    const resumeRequest = Promise.withResolvers();
     const command = failure ? './pytest > .pytest.log 2>&1; tail -500 .pytest.log' : './pytest';
     const realOutput = `START_OF_TEST\n${'test output line\n'.repeat(420)}END_OF_TEST${failure ? '\n1 failed' : ''}`;
-    const expected = failure ? 'Command exited with non-zero status.' : 'All tests passed.';
-    const {done, rows, root, shutdown} = await fixture(t, (messages, model, root) => {
+    const expected = failure ? 'Command exited with non-zero status; error output was not captured.' : 'All tests passed.';
+    const {done, rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const last = lastTool(messages);
         const id = last?.tool_call_id?.split('|')[0];
         const input = JSON.stringify(messages);
         assert.doesNotMatch(input, /Predicted verification result:/);
         if (!id) return failure ? tool('test-edit', 'write', {path: 'test_app.py', content: 'assert value == 1'})
-            : tool('verify', 'bash', {command});
+            : {tool_calls: [...tool('verify', 'bash', {command}).tool_calls,
+                {...tool('verify-sibling', 'read', {path: 'other.txt'}).tool_calls[0], index: 1}]};
         if (id === 'test-edit') return tool('verify', 'bash', {command});
-        if (id === 'verify' && last.content === expected) {
+        const verification = messages.find(message => message.role === 'tool' && message.tool_call_id?.split('|')[0] === 'verify');
+        if (['verify', 'verify-sibling'].includes(id) && verification?.content === expected) {
             assert.equal(model, failure ? 'candidate' : 'agent');
             if (failure) assert.deepEqual(messages.at(-1), {role: 'user', content:
-                'The verification command failed, though its failure output has not arrived yet. '
-                + 'Treat this failure as real and do not re-run the test command before inspecting or editing code.'});
+                "The command's error output was not captured. Inspect the code directly to find the problem. "
+                + 'Do not rerun the command.'});
             return tool('inspect', 'read', {path: 'app.py'});
         }
         if (id === 'inspect') return tool('candidate-edit', 'write', {path: 'app.py', content: 'value = 1\n'});
         if (id === 'candidate-edit') {
             fs.writeFileSync(join(root, 'candidate-ready'), '');
             return tool('candidate-retest', 'bash', {command: './pytest second'});
+        }
+        if (!failure && (id === 'candidate-retest' || id === 'before-save')) {
+            assert.equal(verification.content, `${realOutput}\n`);
+            assert.equal(messages.filter(message => message.role === 'tool'
+                && message.tool_call_id?.split('|')[0] === 'verify').length, 1);
+            assert.match(messages.find(message => message.role === 'tool'
+                && message.tool_call_id?.split('|')[0] === 'verify-sibling').content, /different/);
+            assert.doesNotMatch(input, /Additional message for reference:|All tests passed\./);
+            if (id === 'before-save') {
+                recoveredRequest = true;
+                return {content: 'Recovered actual result'};
+            }
+            if (recovering && id === 'candidate-retest') {
+                promotedRequest = true;
+                await resumeRequest.promise;
+                return tool('before-save', 'read', {path: 'app.py'});
+            }
         }
         if (id === 'candidate-retest') {
             assert.match(last.content, /CANDIDATE_VERIFIED/);
@@ -253,7 +287,7 @@ for (const failure of [false, true]) test(`Verify ${failure ? 'Fail salvages ver
             assert.match(input, /read app\.py/);
             assert.match(input, /END_OF_TEST/);
             assert.doesNotMatch(input, /Start with high-confidence checks/);
-            assert.match(input, /CANDIDATE_VERIFIED/);
+            assert.doesNotMatch(input, /CANDIDATE_VERIFIED/);
         } else {
             assert.fail(`unexpected continuation after ${id}`);
         }
@@ -268,10 +302,19 @@ def initial_verification_only(data, *, policy_config, capabilities):
     return data['op'].get('arguments', {}).get('command') == ${JSON.stringify(command)}
 `);
         fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: feasibility_pass', 'function: initial_verification_only'));
+            .replace('function: feasibility_pass', 'function: initial_verification_only')
+            .replace('max_steps: 12', 'max_steps: 3'));
         return manifest;
-    }, {modelIds: ['agent', 'candidate']});
+    }, {modelIds: ['agent', 'candidate'], recoveryBarrier: recovering ? async () => {
+        await waitFor(() => promotedRequest, 'candidate receives the actual result before save');
+        return resumeRequest.resolve;
+    } : undefined});
     const events = rows();
+    if (recovering) {
+        assert.equal(recoveredRequest, true);
+        const loaded = events.findIndex(e => e.message === 'recovery_loaded');
+        assert.ok(loaded >= 0 && loaded < events.findIndex(e => e.action_id === 'before-save' && e.message === 'action_finished'));
+    }
     assert.ok(!events.some(e => e.policy_error || e.message === 'policy_error'));
     if (failure) {
         assert.equal(events.find(e => e.message === 'action_finished' && e.branch_id === 'authority'
@@ -284,10 +327,10 @@ def initial_verification_only(data, *, policy_config, capabilities):
     const edited = events.findIndex(e => e.action_id?.startsWith('candidate-edit') && e.message === 'action_finished');
     const retest = events.findIndex(e => e.action_id?.startsWith('candidate-retest') && e.message === 'action_finished');
     assert.ok(edited >= 0 && retest > edited);
-    assert.equal(fs.readFileSync(runPath(root, 'workspace/app.py'), 'utf8'), 'value = 1\n');
+    assert.equal(fs.readFileSync(runPath(root, 'workspace/app.py'), 'utf8'), failure ? 'value = 0\n' : 'value = 1\n');
     if (!failure) {
         const notices = rows('session.jsonl').filter(e => e.customType === 'notification');
-        assert.ok(notices.some(e => e.content.includes(realOutput)));
+        assert.equal(notices.length, 0);
     }
     await shutdown();
 });
@@ -299,9 +342,9 @@ test('Explore yields novel reads before inference and retires after an Authority
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
         if (model === 'candidate') {
             if (!id) {
-                assert.deepEqual(messages.at(-1), {role: 'user', content: [
-                    {type: 'text', text: 'Verify the software and report the outcome.'},
-                ]});
+                assert.ok(messages.some(message => message.role === 'user' &&
+                    JSON.stringify(message.content).includes('Verify the software and report the outcome.')));
+                assert.doesNotMatch(JSON.stringify(messages.at(-1).content), /Run a focused regression check/);
                 return tool('candidate-read', 'read', {path: 'other.txt'});
             }
             if (id === 'candidate-read') return tool('candidate-write', 'write', {path: 'value.txt', content: 'candidate only'});
@@ -330,7 +373,7 @@ test('Explore yields novel reads before inference and retires after an Authority
     }, {modelIds: ['agent', 'candidate']});
     assert.equal(done.branch_id, 'authority');
     const events = rows();
-    const yielded = events.find(e => e.disposition === 'Yield');
+    const yielded = events.find(e => e.disposition === 'Yield' && e.part.results.length);
     assert.ok(yielded);
     assert.equal(yielded.part.results.length, 1);
     assert.ok(!events.some(e => e.disposition === 'Promote' || e.policy_error));
@@ -338,26 +381,83 @@ test('Explore yields novel reads before inference and retires after an Authority
     await shutdown();
 });
 
+test('Yield delivers the complete novel part of a compound file read', {timeout: 45000}, async t => {
+    const command = "sed -n '1,2p' a.py; sed -n '1,2p' b.py";
+    let candidateFinished = false;
+    const {rows, shutdown} = await fixture(t, async (messages, model) => {
+        const id = lastTool(messages)?.tool_call_id?.split('|')[0];
+        if (model === 'candidate') {
+            if (!id) return tool('compound-read', 'bash', {command});
+            if (id === 'compound-read') candidateFinished = true;
+            return {content: 'Candidate done'};
+        }
+        if (!id) {
+            await waitFor(() => candidateFinished, 'candidate compound read completes');
+            return tool('authority-a', 'read', {path: 'a.py', limit: 2});
+        }
+        assert.equal(id, 'authority-a');
+        const notices = messages.filter(message => message.role === 'user' &&
+            JSON.stringify(message.content).includes('Additional message for reference:'));
+        assert.equal(notices.length, 1);
+        const notice = typeof notices[0].content === 'string' ? notices[0].content : notices[0].content[0].text;
+        assert.match(notice, /b\.py \(lines 1\.\.2\)/);
+        assert.equal(notice.split('\n').slice(1).join('\n'), 'same\nunique to b');
+        assert.doesNotMatch(notice, /a\.py/);
+        return {content: 'Authority done'};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write);
+        write('a.py', 'same\n');
+        write('b.py', 'same\nunique to b\n');
+        return manifest;
+    }, {modelIds: ['agent', 'candidate']});
+    const reads = rows().filter(event => event.branch_id === 'authority' && event.message === 'action_finished' &&
+        event.result?.tool_name === 'read');
+    assert.deepEqual(reads.map(event => event.action_id), ['authority-a']);
+    await shutdown();
+});
+
 for (const admit of [false, true]) test(`Yield batches results before ${admit ? 'a fresh' : 'a locally denied'} model opportunity`, {timeout: 45000}, async t => {
-    let candidateWaiting = false;
+    let candidateWaiting = false, exploring = false;
     let authorityAdvanced = false;
-    const workspace = '[Speculative workspace output collected on current files]: read other.txt';
+    const workspace = 'Additional message for reference: read other.txt';
+    const stopped = 'STOPPED_CANDIDATE_RESULT';
+    const last = 'TOOL_COMPLETED_AFTER_BOUNDARY';
     const first = 'YIELD_FIRST_COMPLETED';
     const second = 'YIELD_SECOND_COMPLETED';
+    let authorityReferences, candidateReferences;
+    const references = messages => messages.filter(message => message.role === 'user' &&
+        JSON.stringify(message.content).includes('Additional message for reference:')).map(message =>
+        typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('\n'));
     const log = root => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8').split('\n').slice(0, -1).map(JSON.parse);
     const {rows, done, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
-        if (model === 'candidate' && !id) return {tool_calls: [
-            ...tool('yield-shared', 'read', {path: 'value.txt', limit: 2}).tool_calls,
-            {...tool('yield-novel', 'read', {path: 'other.txt'}).tool_calls[0], index: 1},
-        ]};
-        if (model === 'candidate' && id === 'yield-authority-work') return {content: 'Fresh exploration'};
+        if (model === 'candidate' && !id) {
+            if (exploring) return {tool_calls: [
+                ...tool('yield-stopped', 'read', {path: 'stopped.txt'}).tool_calls,
+                {...tool('yield-stopped-shared', 'read', {path: 'other.txt'}).tool_calls[0], index: 1},
+            ]};
+            exploring = true;
+            return {tool_calls: [
+                ...tool('yield-shared', 'read', {path: 'value.txt', limit: 2}).tool_calls,
+                {...tool('yield-novel', 'read', {path: 'other.txt'}).tool_calls[0], index: 1},
+            ]};
+        }
+        if (model === 'candidate' && id?.startsWith('yield-stopped')) return {content: 'Stopped after gathering evidence'};
+        if (model === 'candidate' && id === 'yield-authority-read') return {content: 'Fresh exploration'};
+        if (model === 'candidate' && id === 'yield-authority-work') {
+            const input = JSON.stringify(messages);
+            assert.ok(input.includes(workspace) && input.includes(first) && input.includes(second), input);
+            assert.ok(input.includes(stopped) && !input.includes(last), input);
+            candidateReferences = references(messages);
+            return {content: 'Fresh exploration'};
+        }
         if (model === 'candidate' && !id.startsWith('yield-late')) {
             candidateWaiting = true;
             await waitFor(() => authorityAdvanced, 'Authority should continue after the initial Yield');
             return {tool_calls: [
                 ...tool('yield-late-first', 'read', {path: 'late-first.txt'}).tool_calls,
                 {...tool('yield-late-second', 'read', {path: 'late-second.txt'}).tool_calls[0], index: 1},
+                {...tool('yield-late-tool', 'bash', {command: `cat '${join(root, 'candidate-read-fifo')}'`}).tool_calls[0], index: 2},
             ]};
         }
         if (model === 'candidate') {
@@ -367,27 +467,46 @@ for (const admit of [false, true]) test(`Yield batches results before ${admit ? 
         }
         if (!id) {
             await waitFor(() => candidateWaiting, 'candidate should be waiting in its second inference');
+            if (admit) await waitFor(() => log(root).some(event => event.message === 'turn_completed'
+                && log(root).some(read => read.action_id === 'yield-stopped' && read.branch_id === event.branch_id)),
+            'the second candidate already stopped');
             return tool('yield-authority-read', 'read', {path: 'value.txt', limit: 4});
         }
         const input = JSON.stringify(messages);
         if (id === 'yield-authority-read') {
             assert.ok(input.includes(workspace), input);
             assert.ok(!input.includes(first), input);
+            assert.equal(input.includes(stopped), admit);
             authorityAdvanced = true;
-            void waitFor(() => log(root).some(e => e.message === 'action_finished' && e.action_id === 'yield-late-second'),
-                'both late reads should finish').then(() => fs.promises.writeFile(join(root, 'authority-read-fifo'), 'ready'));
-            return tool('yield-authority-work', 'bash', {command: `cat '${join(root, 'authority-read-fifo')}'`});
+            void waitFor(() => ['yield-late-first', 'yield-late-second', 'yield-authority-side'].every(id =>
+                log(root).some(event => event.message === 'action_finished' && event.action_id === id)),
+            'the parallel reads should finish before the slow authority tool')
+                .then(() => fs.promises.writeFile(join(root, 'authority-read-fifo'), 'ready'));
+            return {tool_calls: [
+                ...tool('yield-authority-side', 'read', {path: 'value.txt'}).tool_calls,
+                {...tool('yield-authority-work', 'bash', {command: `cat '${join(root, 'authority-read-fifo')}'`}).tool_calls[0], index: 1},
+            ]};
         }
         assert.equal(input.split(workspace).length - 1, 1, input);
         assert.equal(input.split(first).length - 1, 1, input);
         assert.equal(input.split(second).length - 1, 1, input);
-        if (id === 'yield-authority-work') return tool('yield-authority-edit', 'write', {path: 'value.txt', content: 'edited after Yield'});
+        if (id === 'yield-authority-work') {
+            authorityReferences = references(messages);
+            assert.doesNotMatch(input, new RegExp(last));
+            await fs.promises.writeFile(join(root, 'candidate-read-fifo'), last);
+            await waitFor(() => log(root).some(event => event.message === 'action_finished' && event.action_id === 'yield-late-tool'),
+                'the in-flight candidate tool should return without cancellation');
+            return tool('yield-authority-follow', 'read', {path: 'value.txt'});
+        }
+        assert.equal(input.split(last).length - 1, 1);
+        if (id === 'yield-authority-follow') return tool('yield-authority-edit', 'write', {path: 'value.txt', content: 'edited after Yield'});
         assert.equal(id, 'yield-authority-edit');
         return {content: 'Authority finished.'};
     }, (root, write) => {
-        execFileSync('mkfifo', [join(root, 'authority-read-fifo')]);
+        execFileSync('mkfifo', [join(root, 'authority-read-fifo'), join(root, 'candidate-read-fifo')]);
         write('late-first.txt', first);
         write('late-second.txt', second);
+        write('stopped.txt', stopped);
         const manifest = modelPolicy(root, write);
         const dir = join(root, 'policy');
         fs.appendFileSync(join(dir, 'decisions.py'), `
@@ -401,50 +520,133 @@ def feasibility_next_explore(data, *, policy_config, capabilities):
 def extent_keep_running(data, *, policy_config, capabilities):
     return 'continue'
 `);
-        const config = fs.readFileSync(manifest, 'utf8').replace('function: extent', 'function: extent_keep_running');
+        let config = fs.readFileSync(manifest, 'utf8').replace('function: extent', 'function: extent_keep_running');
+        if (admit) config = config.replace('candidate_count: 1', 'candidate_count: 2');
         fs.writeFileSync(manifest, config.replace('function: feasibility_pass', admit ? 'function: feasibility_next_explore' : 'function: feasibility_initial_only'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     assert.ok(authorityAdvanced);
     assert.equal(done.status, 'succeeded');
     const events = rows();
-    const candidate = events.find(event => event.disposition === 'Yield').branch_id;
+    const candidate = events.find(event => event.action_id === 'yield-novel' && event.message === 'action_finished').branch_id;
     const yields = events.filter(event => event.disposition === 'Yield' && event.branch_id === candidate);
-    assert.equal(yields.length, 2);
-    assert.equal(yields[1].branch_id, candidate);
-    const completed = events.filter(event => event.message === 'action_finished' && event.action_id.startsWith('yield-late'));
+    const [initial] = yields;
+    const firstYield = events.find(event => event.part?.results.some(result => ['yield-novel', 'yield-stopped-shared'].includes(result.id)));
+    const lateYield = yields.find(event => event.part.results.some(result => result.id === 'yield-late-first'));
+    const nextYield = yields.find(event => event.part.results.some(result => result.id === 'yield-late-tool'));
+    assert.deepEqual(initial.part.results, []);
+    const completed = events.filter(event => event.message === 'action_finished'
+        && ['yield-late-first', 'yield-late-second'].includes(event.action_id));
     assert.deepEqual(completed.map(event => event.status), ['succeeded', 'succeeded']);
-    const boundary = events.slice(events.indexOf(completed[1]) + 1).find(event => admit
-        ? event.message === 'speculative_admission_request' && event.branch_id === 'authority'
-        : event.message === 'model_inference_boundary' && event.branch_id === 'authority');
+    const boundary = events.slice(events.indexOf(completed[1]) + 1).find(event =>
+        event.message === 'model_inference_boundary' && event.branch_id === 'authority');
     assert.ok(boundary, 'the next Authority boundary must settle Yield before inference');
+    const milestones = [boundary, lateYield];
     if (admit) {
+        assert.deepEqual(candidateReferences, authorityReferences);
+        const admission = events.find(event => event.message === 'speculative_admission_request' && event.action_id === boundary.action_id);
+        assert.ok(events.indexOf(lateYield) < events.indexOf(admission));
         const chance = events.find(event => event.observation?.event === 'chance_created'
             && event.observation.parent_branch_id === 'authority' && event.observation.operation_id === boundary.action_id);
         assert.ok(chance, 'the batched Yield boundary admits a Chance');
-        assert.ok(events.some(event => event.message === 'candidate_created'
-            && event.chance_id === chance.observation.chance_id && event.branch_id !== candidate));
+        const fresh = events.find(event => event.message === 'candidate_created'
+            && event.chance_id === chance.observation.chance_id && event.branch_id !== candidate);
+        const started = events.find(event => event.message === 'action_started' && event.action_id === boundary.action_id
+            && event.branch_id === 'authority');
+        const fork = events.find(event => event.message === 'branch_started' && event.branch_id === fresh?.branch_id);
+        assert.ok(fresh && fork && started && events.indexOf(admission) < events.indexOf(fresh)
+            && events.indexOf(fresh) < events.indexOf(fork) && events.indexOf(fork) < events.indexOf(started));
+        milestones.push(admission, fresh, fork, started);
     }
     if (!admit) assert.equal(events.filter(event => event.message === 'candidate_created').length, 1);
-    assert.ok(events.indexOf(yields[0]) < events.indexOf(completed[0]));
-    assert.ok(events.indexOf(completed[1]) < events.indexOf(boundary));
-    assert.ok(events.indexOf(boundary) < events.indexOf(yields[1]));
-    assert.equal(yields[1].part.results.length, 2);
+    assert.ok(events.indexOf(firstYield) < events.indexOf(completed[0]));
+    assert.ok(!events.some(event => event.part?.results.some(result => result.id === 'yield-shared')));
+    const slow = events.find(event => event.message === 'action_finished' && event.action_id === 'yield-authority-work');
+    const parallel = events.find(event => event.message === 'action_finished' && event.action_id === 'yield-authority-side');
+    assert.ok(events.indexOf(parallel) < events.indexOf(slow));
+    assert.ok(events.indexOf(completed[1]) < events.indexOf(slow));
+    assert.ok(events.indexOf(slow) < events.indexOf(boundary));
+    assert.ok(events.indexOf(boundary) < events.indexOf(lateYield));
+    assert.equal(lateYield.part.results.length, 2);
     const edit = events.find(event => event.message === 'action_finished' && event.action_id === 'yield-authority-edit');
     assert.equal(edit?.status, 'succeeded');
     const inference = events.find(event => event.message === 'action_finished' && event.branch_id === 'authority'
         && event.action_id === boundary.action_id);
-    assert.equal(inference?.result.tool_calls?.[0]?.id, 'yield-authority-edit');
-    assert.ok(events.indexOf(yields[1]) < events.indexOf(inference) && events.indexOf(inference) < events.indexOf(edit));
+    assert.equal(inference?.result.tool_calls?.[0]?.id, 'yield-authority-follow');
+    const completedLateTool = events.find(event => event.message === 'action_finished' && event.action_id === 'yield-late-tool');
+    assert.equal(completedLateTool?.status, 'succeeded');
+    assert.deepEqual(nextYield.part.results.map(result => result.id), ['yield-late-tool']);
+    assert.ok(events.indexOf(lateYield) < events.indexOf(completedLateTool));
+    assert.ok(events.indexOf(inference) < events.indexOf(nextYield) && events.indexOf(nextYield) < events.indexOf(edit));
     assert.equal(fs.readFileSync(runPath(root, 'workspace/value.txt'), 'utf8'), 'edited after Yield');
     const cleaned = events.findIndex(event => event.message === 'command_result' && event.branch_id === candidate
         && event.operation === 'cleanup' && event.status === 'applied');
-    assert.ok(cleaned > events.indexOf(yields[1]) && cleaned < events.findIndex(event => event.message === 'materialization_started'));
+    assert.ok(cleaned > events.indexOf(lateYield) && cleaned < events.findIndex(event => event.message === 'materialization_started'));
     assert.ok(!events.some(event => event.policy_error));
+    milestones.push(parallel, slow);
+    if (admit) {
+        const stoppedRead = events.find(event => event.action_id === 'yield-stopped' && event.message === 'action_finished');
+        const stoppedBranch = stoppedRead.branch_id;
+        const stoppedTurn = events.find(event => event.branch_id === stoppedBranch && event.message === 'turn_completed');
+        const delivered = events.find(event => event.branch_id === stoppedBranch
+            && event.part?.results.some(result => result.id === 'yield-stopped'));
+        assert.ok(events.indexOf(stoppedRead) < events.indexOf(stoppedTurn)
+            && events.indexOf(stoppedTurn) < events.indexOf(delivered));
+        const shared = events.flatMap(event => event.part?.results ?? []).filter(result =>
+            ['yield-novel', 'yield-stopped-shared'].includes(result.id));
+        assert.equal(shared.length, 1);
+        milestones.push(stoppedTurn, delivered);
+    }
+    milestones.push(inference, completedLateTool, nextYield);
+    t.diagnostic(milestones.filter(Boolean).sort((a, b) => events.indexOf(a) - events.indexOf(b))
+        .map(event => `${events.indexOf(event)} ${event.action_id ?? event.branch_id} ${event.message ?? event.disposition}`).join(' → '));
     await shutdown();
 });
 
-for (const conflict of [false, true]) test(`draining Yield salvages verified files (${conflict ? 'conflict' : 'clean transfer'})`, {timeout: 45000}, async t => {
+test('Authority can finish a tool round while the original candidate is still inferring', {timeout: 45000}, async t => {
+    const pending = Promise.withResolvers();
+    let candidateStarted = false, candidateAborted = false;
+    const {rows, shutdown} = await fixture(t, async (messages, model, root, _thinking, onAbort) => {
+        const id = lastTool(messages)?.tool_call_id;
+        if (model === 'candidate') {
+            if (id) return {content: 'Candidate completed'};
+            candidateStarted = true;
+            onAbort(() => { candidateAborted = true; pending.resolve(); });
+            await pending.promise;
+            return tool('late-original-read', 'read', {path: 'other.txt'});
+        }
+        if (!id) {
+            await waitFor(() => candidateStarted, 'candidate first inference should be running');
+            return tool('first-authority-read', 'read', {path: 'value.txt'});
+        }
+        if (id === 'first-authority-read') {
+            assert.equal(candidateAborted, false);
+            pending.resolve();
+            await waitFor(() => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8').split('\n').slice(0, -1)
+                .map(JSON.parse).some(event => event.action_id === 'late-original-read' && event.message === 'action_finished'),
+            'the original candidate should still execute its read');
+            return tool('second-authority-read', 'read', {path: 'value.txt'});
+        }
+        assert.match(JSON.stringify(messages), /Additional message for reference: read other\.txt.*different/);
+        return {content: 'Authority completed'};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write);
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `
+
+def first_round_only(data, *, policy_config, capabilities):
+    return data['state']['steps_completed'] == 0
+`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('function: feasibility_pass', 'function: first_round_only'));
+        return manifest;
+    }, {modelIds: ['agent', 'candidate']});
+    const events = rows();
+    assert.equal(candidateAborted, false);
+    assert.ok(events.some(event => event.part?.results.some(result => result.id === 'late-original-read')));
+    assert.ok(!events.some(event => event.disposition === 'Promote'));
+    await shutdown();
+});
+
+for (const conflict of [false, true]) test(`draining Yield discards candidate edits (${conflict ? 'authority writes' : 'authority preserves file'})`, {timeout: 45000}, async t => {
     const command = root => `cd ${join(root, 'workspace')} && timeout 15 ./pytest drain > .pytest.log 2>&1 && cat .pytest.log`;
     const waitForEvent = (root, predicate, label) => waitFor(() => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8')
         .split('\n').slice(0, -1).map(JSON.parse).some(predicate), label);
@@ -460,8 +662,6 @@ for (const conflict of [false, true]) test(`draining Yield salvages verified fil
                 {...tool('drain-last-tool', 'read', {path: 'last.txt'}).tool_calls[0], index: 1},
             ]};
             assert.equal(id, 'drain-authority-read', 'draining candidate must park before another inference');
-            assert.match(input, /Avoid duplicating commands already running in other candidates/);
-            assert.match(input, /pytest drain/);
             fresh = true;
             return {content: 'Fresh exploration finished'};
         }
@@ -480,9 +680,7 @@ for (const conflict of [false, true]) test(`draining Yield salvages verified fil
             return tool('drain-authority-work', 'bash', {command: './settle'});
         }
         assert.equal(id, 'drain-authority-work');
-        assert.match(input, /fast speculative candidate.*VERIFIED_DRAIN/);
-        if (conflict) assert.doesNotMatch(input, /Accepted result: value.txt/);
-        else assert.match(input, /Accepted result: value.txt.*candidate fix/);
+        assert.doesNotMatch(input, /candidate fix|VERIFIED_DRAIN/);
         return {content: 'Authority finished'};
     }, (root, write) => {
         write('last.txt', 'last tool output');
@@ -497,8 +695,7 @@ def first_two_rounds(data, *, policy_config, capabilities):
     return data['state']['steps_completed'] < 2
 `);
         fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: feasibility_pass', 'function: first_two_rounds')
-            .replace('share_inflight_commands: false', 'share_inflight_commands: true'));
+            .replace('function: feasibility_pass', 'function: first_two_rounds'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     await parked;
@@ -509,20 +706,18 @@ def first_two_rounds(data, *, policy_config, capabilities):
     const branch = yielded.branch_id;
     const freshBranch = events.find(e => e.message === 'candidate_created' && e.branch_id !== branch);
     const blocked = events.find(e => e.branch_id === branch && e.message === 'branch_suspended' && e.reason === 'extent_reached');
-    const salvaged = events.find(e => e.branch_id === branch && e.disposition === 'Salvage');
-    assert.ok(freshBranch && blocked && salvaged);
+    assert.ok(freshBranch && blocked);
+    assert.ok(!events.some(e => e.branch_id === branch && e.disposition === 'Salvage'));
     assert.ok(events.indexOf(yielded) < events.indexOf(freshBranch) && events.indexOf(freshBranch) < events.indexOf(blocked));
     for (const id of ['drain-verify', 'drain-last-tool']) {
         const finished = events.find(e => e.action_id === id && e.message === 'action_finished');
         assert.equal(finished?.status, 'succeeded');
         assert.ok(events.indexOf(finished) < events.indexOf(blocked));
     }
-    assert.ok(events.indexOf(blocked) < events.indexOf(salvaged));
-    assert.equal(salvaged.accepted, false);
     assert.ok(!events.some(e => e.branch_id === branch && e.disposition === 'Promote'));
     assert.ok(events.some(e => e.branch_id === branch && e.operation === 'cleanup' && e.status === 'applied'));
     assert.ok(!requests.some(request => request.model === 'candidate' && request.toolId === 'drain-verify'));
-    assert.equal(fs.readFileSync(runPath(root, 'workspace/value.txt'), 'utf8'), conflict ? 'authority update' : 'candidate fix');
+    assert.equal(fs.readFileSync(runPath(root, 'workspace/value.txt'), 'utf8'), conflict ? 'authority update' : 'one\ntwo\nthree\nfour\n');
     await shutdown();
 });
 
@@ -645,42 +840,62 @@ for (const scenario of ['running', 'finished', 'yield', 'salvage', 'recovery']) 
                 .split('\n').slice(0, -1).map(JSON.parse).find(predicate), label);
             return found;
         }
-        let continuation, aborted, release, predictedExecution, releaseRunning;
+        let continuation, release, predictedExecution, releasePolicy, policyStarted, runningYield;
         const pending = new Promise(resolve => { release = resolve; });
-        const {done, rows, root, requests, shutdown} = await fixture(t, async (messages, model, root, thinking, onAbort) => {
+        const policyPending = new Promise(resolve => { releasePolicy = resolve; });
+        const {done, rows, root, requests, shutdown} = await fixture(t, async (messages, model, root) => {
+            if (model === 'precheck') {
+                const prompt = messages.findLast(message => message.role === 'user').content;
+                assert.match(JSON.stringify(prompt), /value\.txt/);
+                policyStarted = true;
+                await policyPending;
+                return {content: JSON.stringify(command)};
+            }
             const id = lastTool(messages)?.tool_call_id?.split('|')[0];
             if (JSON.stringify(messages).includes('Confirm the recovered verification.')) {
                 assert.match(JSON.stringify(messages), /POST_EDIT_RESULT/);
                 return {content: 'Recovered verification confirmed'};
             }
             if (model === 'candidate') return {content: 'No speculative work'};
+            if (id === 'candidate-step' && scenario === 'recovery') {
+                continuation = true;
+                await pending;
+                return tool('recovery-step', 'read', {path: 'value.txt'});
+            }
+            if (id === 'recovery-step' && scenario === 'recovery') return {content: 'Candidate verification finished'};
             if (id?.startsWith('pred-')) {
                 assert.equal(model, authorityModel);
                 assert.match(lastTool(messages).content, /POST_EDIT_RESULT/);
+                if (scenario === 'recovery') return tool('candidate-step', 'read', {path: 'value.txt'});
                 continuation = true;
-                if (scenario === 'recovery') {
-                    onAbort(() => { aborted = true; release(); });
-                    await pending;
-                }
                 return {content: 'Candidate verification finished'};
             }
             if (!id) return tool('baseline', 'bash', {command});
             if (id === 'baseline') return tool('source-write', 'write', {path: 'value.txt', content: 'edited'});
             if (id === 'source-write') {
-                {
-                    predictedExecution = await waitEvent(root, toolStarted, 'predicted test should start while Authority is waiting');
-                    if (running) {
-                        // Runtime can finish transferring only after the in-flight tool returns.
-                        releaseRunning = waitEvent(root, event => event.observation?.branch_id === predictedExecution.branch_id
-                            && event.observation.event === 'status_changed' && event.observation.status === 'promoting',
-                            'promotion requested while verification is running')
-                            .then(() => fs.writeFileSync(join(root, 'release-test'), ''));
-                        releaseRunning.catch(() => {});
-                    } else if (!yielding) {
-                        await waitEvent(root, event => event.branch_id === predictedExecution.branch_id && parked(event),
-                            'candidate should park before inference while Authority is waiting');
-                    }
+                if (running) {
+                    // This request reaches Authority while the Policy request is still held.
+                    await waitFor(() => policyStarted, 'parallel Policy request');
+                    releasePolicy();
+                }
+                predictedExecution = await waitEvent(root, toolStarted, 'predicted test overlaps Authority');
+                if (scenario === 'running') {
+                    runningYield = waitEvent(root, event => event.branch_id === predictedExecution.branch_id
+                        && event.disposition === 'Yield' && event.part.results.length === 0, 'initial empty Yield')
+                        .then(() => fs.writeFileSync(join(root, 'release-test'), ''));
+                    runningYield.catch(() => {});
+                } else if (scenario === 'recovery') {
+                    fs.writeFileSync(join(root, 'release-test'), '');
+                    await waitEvent(root, event => event.branch_id === predictedExecution.branch_id && parked(event),
+                        'candidate finishes its verification before Authority requests the result');
                     assert.equal(continuation, undefined);
+                } else if (salvage) {
+                    await waitEvent(root, event => event.branch_id === predictedExecution.branch_id && parked(event),
+                        'failed check stops before candidate model inference');
+                } else if (scenario === 'finished') {
+                    await waitEvent(root, event => event.branch_id === predictedExecution.branch_id
+                        && event.message === 'turn_completed', 'successful check allows one model round');
+                    assert.equal(continuation, true);
                 }
                 return diverges ? tool('authority-read', 'read', {path: 'other.txt'})
                     : tool('authority-test', 'bash', {command});
@@ -693,32 +908,62 @@ for (const scenario of ['running', 'finished', 'yield', 'salvage', 'recovery']) 
                 await waitEvent(root, event => event.branch_id === predictedExecution.branch_id && parked(event), 'park after verification');
                 return tool('authority-confirm', 'read', {path: 'value.txt'});
             }
+            if (scenario === 'running' && id === 'authority-test') {
+                assert.match(lastTool(messages).content, /POST_EDIT_RESULT/);
+                assert.doesNotMatch(JSON.stringify(messages), /Additional message for reference:|Candidate verification finished/);
+                return {content: 'Authority finished'};
+            }
             assert.ok((yielding ? ['authority-confirm'] : ['authority-read', 'authority-debug']).includes(id));
-            assert.match(JSON.stringify(messages), /\[Speculative verification output.*POST_EDIT_RESULT/);
-            assert.doesNotMatch(JSON.stringify(messages), /Candidate verification finished/);
+            const input = JSON.stringify(messages);
+            assert.match(input, /Additional message for reference: bash .*POST_EDIT_RESULT/);
+            if (salvage) assert.ok(input.includes('DIAGNOSTIC_HEAD' + 'x'.repeat(16000) + 'DIAGNOSTIC_TAIL'));
+            assert.doesNotMatch(input, /Candidate verification finished/);
             if (salvage && id === 'authority-read') return tool('authority-debug', 'bash', {command: 'ls value.txt'});
             return {content: 'Authority finished'};
         }, (root, write) => {
-            const policy = modelPolicy(root, write);
+            const policy = modelPolicy(root, write, {precheck: running});
             fs.appendFileSync(join(root, 'policy', 'decisions.py'), `
 
 def after_source_edit_only(data, *, policy_config, capabilities):
-    return data['state']['steps_completed'] ${salvage ? '>=' : '=='} 2
+    state = data['state']
+    return state['steps_completed'] ${salvage ? '>=' : '=='} 2${scenario === 'recovery'
+        ? " and not any(action['name'] == 'read' for action in state['recent_actions'])" : ''}
 `);
             fs.writeFileSync(policy, fs.readFileSync(policy, 'utf8')
                 .replace('function: feasibility_pass', 'function: after_source_edit_only'));
             write('pytest', '#!/bin/sh\nif [ "$(cat value.txt)" != edited ]; then echo BASELINE; exit; fi\n'
                 + (running || yielding ? `while [ ! -f '${join(root, 'release-test')}' ]; do sleep 0.05; done\n` : '')
-                + 'echo POST_EDIT_RESULT\n' + (diverges ? 'exit 1\n' : ''), true);
+                + 'echo POST_EDIT_RESULT\n'
+                + (salvage ? `echo DIAGNOSTIC_HEAD${'x'.repeat(16000)}DIAGNOSTIC_TAIL\n` : '')
+                + (diverges ? 'exit 1\n' : ''), true);
             return policy;
-        }, {authorityModel, modelIds: [authorityModel, 'candidate'], responses: true, recoveryBarrier: scenario === 'recovery' ? async () => {
+        }, {authorityModel, modelIds: [authorityModel, 'candidate', ...(running ? ['precheck'] : [])], responses: true,
+            recoveryBarrier: scenario === 'recovery' ? async () => {
             await waitFor(() => continuation, 'promoted candidate should reach its next inference');
             return release;
         } : undefined});
-        await releaseRunning;
+        await runningYield;
         const events = rows();
         const execution = events.find(toolStarted);
         assert.ok(execution);
+        if (scenario === 'running') {
+            const candidateEvents = events.filter(e => e.branch_id === execution.branch_id);
+            const yieldEvent = candidateEvents.find(e => e.disposition === 'Yield');
+            const authorityTest = events.find(e => e.message === 'action_started' && e.action_id.startsWith('authority-test'));
+            const candidateFinish = candidateEvents.find(e => e.message === 'action_finished' && e.action_id === execution.action_id);
+            assert.deepEqual(yieldEvent?.part.results, []);
+            assert.equal(yieldEvent.verdict, 'indeterminate');
+            assert.ok(candidateFinish && events.indexOf(yieldEvent) < events.indexOf(candidateFinish));
+            assert.ok(authorityTest && events.indexOf(yieldEvent) < events.indexOf(authorityTest));
+            assert.ok(!candidateEvents.some(e => e.disposition === 'Promote' || e.disposition === 'Salvage'));
+            assert.deepEqual(events.filter(e => e.observation?.branch_id === execution.branch_id
+                && e.observation.event === 'settlement').map(e => e.observation.disposition), ['Discard']);
+            assert.ok(!candidateEvents.some(e => e.message === 'action_started' && e.action_kind === 'model_inference'));
+            assert.equal(done.branch_id, 'authority');
+            assertSharedCacheKey(root, requests.filter(request => request.model !== 'precheck'), ['authority']);
+            await shutdown();
+            return;
+        }
         const finished = events.find(e => e.message === 'action_finished' && e.action_id === execution.action_id);
         assert.ok(finished);
         const candidate = execution.branch_id;
@@ -728,15 +973,10 @@ def after_source_edit_only(data, *, policy_config, capabilities):
         const extent = events.find(e => e.branch_id === candidate && parked(e));
         if (!diverges) {
             assert.equal(continuation, true);
-            if (running) {
-                const promoting = events.findIndex(e => e.observation?.branch_id === candidate
-                    && e.observation.event === 'status_changed' && e.observation.status === 'promoting');
-                assert.ok(promoting > events.indexOf(execution) && promoting < events.indexOf(finished));
-            }
+            assert.ok(events.indexOf(finished) < events.indexOf(disposition));
             if (scenario === 'finished') {
-                assert.ok(extent);
-                assert.ok(events.indexOf(finished) < events.indexOf(extent));
-                assert.ok(events.indexOf(extent) < events.indexOf(disposition));
+                const continued = events.find(e => e.branch_id === candidate && e.message === 'turn_completed');
+                assert.ok(continued && events.indexOf(continued) < events.indexOf(disposition));
             }
             assert.equal(done.branch_id, candidate);
             assert.ok(!events.some(e => e.message === 'action_started' && e.action_id.startsWith('authority-test')));
@@ -765,7 +1005,7 @@ def after_source_edit_only(data, *, policy_config, capabilities):
             assert.equal(events.filter(toolStarted).length, 1);
             assert.equal(rows('session.jsonl').filter(e => e.customType === 'notification'
                 && e.content.includes('POST_EDIT_RESULT')).length, 1);
-            assert.ok(requests.some(request => request.model === 'candidate' && request.toolId === 'authority-debug'));
+            assert.ok(requests.some(request => request.model === authorityModel && request.toolId === 'authority-debug'));
         }
         {
             const postTestRequests = requests.filter(request => request.toolId === execution.action_id
@@ -774,13 +1014,15 @@ def after_source_edit_only(data, *, policy_config, capabilities):
             const modelStarts = events.filter(e => e.branch_id === candidate && e.message === 'action_started'
                 && e.action_kind === 'model_inference');
             if (scenario !== 'recovery') assert.equal(modelStarts.length, diverges ? 0 : 1);
-            if (!diverges) assert.ok(modelStarts[0] && events.indexOf(disposition) < events.indexOf(modelStarts[0]));
+            if (!diverges) assert.ok(modelStarts[0] && events.indexOf(finished) < events.indexOf(modelStarts[0]));
         }
         if (scenario === 'recovery') {
             assert.equal(events.filter(e => e.message === 'action_started' && e.action_id === execution.action_id).length, 1);
-            assert.equal(new Set(requests.map(request => request.cacheKey)).size, 1);
+            assert.equal(new Set(requests.filter(request => request.model !== 'precheck')
+                .map(request => request.cacheKey)).size, 1);
         } else {
-            assertSharedCacheKey(root, requests, diverges ? ['authority'] : ['authority', candidate]);
+            assertSharedCacheKey(root, requests.filter(request => request.model !== 'precheck'),
+                diverges ? ['authority'] : ['authority', candidate]);
         }
         await shutdown();
     });

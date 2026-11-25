@@ -1,0 +1,578 @@
+"""Recognize and compare verification commands without executing shell or Python."""
+
+import ast
+import posixpath
+import re
+import shlex
+from dataclasses import dataclass, field
+
+from . import info_match as shell
+
+_PYTHON = r'python(?:[23](?:\.\d+)?)?'
+_HEREDOC = re.compile(rf'''(?m)^(?P<head>[^\n]*\b{_PYTHON}[ \t]+(?:-B[ \t]+)?-)[ \t]*<<[ \t]*(['"])(\w+)\2[ \t]*\n(?P<body>[\s\S]*?)^\3[ \t]*$''')
+_ENVIRONMENT_NOISE = {'TMPDIR', 'PYTHONDONTWRITEBYTECODE', 'PYXIMPORT_BUILD_DIR',
+                      'SPHINX_TEST_TEMPDIR', 'LC_ALL', 'PYTHONPYCACHEPREFIX', 'HOME'}
+
+
+@dataclass
+class Batch:
+    checks: list = field(default_factory=list)
+    observations: list = field(default_factory=list)
+    masks_exit: bool = False
+    short_circuits: bool = False
+    masks_short_circuit: bool = False
+    checks_first_in_chain: bool = True
+
+
+def _unwrap_timeout(words):
+    if not words or words[0].rsplit('/', 1)[-1] != 'timeout':
+        return words
+    duration = r'(?:\d+(?:\.\d*)?|\.\d+)[smhd]?'
+    args = iter(words[1:])
+    for option in args:
+        if option == '--':
+            break
+        if not option.startswith('-'):
+            return list(args) if re.fullmatch(duration, option) else []
+        if option in ('-v', '--verbose', '--foreground', '--preserve-status'):
+            continue
+        match = re.fullmatch(r'(--kill-after|--signal)(?:=(.*))?|(-[ks])(.*)', option)
+        if not match:
+            return []
+        long, long_value, short, short_value = match.groups()
+        value = long_value if long else short_value or None
+        if value is None:
+            value = next(args, '')
+        pattern = duration if (long or short) in ('-k', '--kill-after') else r'[A-Za-z0-9]+'
+        if not re.fullmatch(pattern, value):
+            return []
+    return list(args) if re.fullmatch(duration, next(args, '')) else []
+
+
+def _log_display(suffix):
+    """Recognize a log redirect followed by one display of the same file."""
+    operators = [token for token in shell._shell_tokens(suffix) if token['operator']]
+    try:
+        if operators and operators[0]['operator'] == '2>&1':
+            stderr = operators.pop(0)
+        else:
+            stderr = None
+        separator, *rest = operators
+        start = separator.end()
+        if separator['operator'] == '&' and suffix[separator.start():start + 1] == '&&':
+            if len(rest) != 1 or rest[0].start() != start:
+                return False
+            start += 1
+        elif separator['operator'] != ';' or rest:
+            return False
+        if stderr and suffix[stderr.end():separator.start()].strip():
+            return False
+        [log] = shlex.split(suffix[:stderr.start() if stderr else separator.start()], comments=True)
+        if (not re.fullmatch(r'[\w./-]+\.log', log) or '..' in log.split('/')
+                or log.startswith('-') or log.startswith('/') and not log.startswith('/tmp/')):
+            return False
+        [(words, separator)] = shell._shell_commands(suffix[start:].strip())
+        name, *args = words
+        if separator or name not in ('tail', 'head', 'cat'):
+            return False
+        if name == 'tail':
+            # Legacy -N has the same meaning as -n N for this display.
+            args = [part for arg in args for part in (('-n', arg[1:]) if re.fullmatch(r'-\d+', arg) else (arg,))]
+        ranges = shell._line_ranges(name, args, '.')
+        return {path for path, _, _ in ranges} == {shell._path(log)}
+    except (ValueError, IndexError):
+        return False
+
+
+def _verification_words(command, *, allow_setup=True, directories=None):
+    if not isinstance(command, str):
+        return []
+    command = command.strip()
+    if '`' in command:
+        return []
+    parts, start, redirect = [], 0, None
+    for match in shell._shell_tokens(command):
+        operator = match['operator']
+        if not operator or operator == '$' or match.start() < start:
+            continue
+        if operator == '2>&1':
+            suffix = command[match.end():].strip()
+            if suffix and not suffix.startswith('|'):
+                return []
+            redirect = match.start()
+            continue
+        if operator == '>':
+            if (match.start() > start and command[match.start() - 1].isdigit()
+                    or not _log_display(command[match.end():])):
+                return []
+            redirect = match.start()
+            break
+        if operator == '|':
+            try:
+                [(limiter, separator)] = shell._shell_commands(command[match.end():].strip())
+                if separator or limiter[0] not in ('head', 'tail'):
+                    return []
+                shell._line_ranges(limiter[0], limiter[1:], '.', stream=True)
+            except (ValueError, IndexError):
+                return []
+            redirect = match.start() if redirect is None else redirect
+            break
+        if operator == '&' and command.startswith('&&', match.start()) and match.start() >= start:
+            end = match.end() + 1
+        elif operator == '\n':
+            if not command[start:match.start()].strip():
+                continue
+            end = match.end()
+        elif match.start() < start:
+            continue
+        else:
+            return []
+        parts.append(command[start:match.start()])
+        start = end
+    parts.append(command[start:redirect])
+    unchecked = re.sub(r'\$\{PWD\}|\$PWD(?!\w)', lambda match: ' ' * len(match[0]), command)
+    if '$' in unchecked:
+        # Allow a simple TMPDIR reference only in a leading temp-directory assignment.
+        position = start
+        while token := shell._TOKEN.match(command, position):
+            raw = token.group()
+            if re.fullmatch(r'(?:TMPDIR|SPHINX_TEST_TEMPDIR|PYXIMPORT_BUILD_DIR)="\$(?:\{TMPDIR\}|TMPDIR)(?:/[\w./-]+)?"', raw):
+                unchecked = unchecked[:position] + ' ' * len(raw) + unchecked[token.end():]
+            elif not (raw.isspace() or raw in ('env', 'command', '--') or re.match(r'[A-Za-z_]\w*=', raw)):
+                break
+            position = token.end()
+        if '$' in unchecked:
+            return []
+    try:
+        *preambles, words = [shlex.split(part, comments=True) for part in parts]
+    except ValueError:
+        return []
+    for preamble in preambles:
+        if not (len(preamble) == 2 and preamble[0] == 'cd' and not preamble[1].startswith('-')
+                or allow_setup and len(preamble) == 3 and preamble[:2] == ['mkdir', '-p'] and not preamble[2].startswith('-')):
+            return []
+        if not preamble[-1]:
+            return []
+        if directories is not None and preamble[0] == 'cd':
+            directories.append(preamble[1])
+    while words:
+        if words[0] in ('env', 'command', '--'):
+            words.pop(0)
+            continue
+        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]):
+            break
+        words.pop(0)
+    words = _unwrap_timeout(words)
+    if (len(words) >= 4 and re.fullmatch(r'python(?:[23](?:\.\d+)?)?', words[0].rsplit('/', 1)[-1])
+            and words[1] == '-B' and words[2] == '-m'):
+        # -B only disables writing Python bytecode caches.
+        del words[1]
+    return words
+
+
+def _is_verification_runner(words):
+    if not words or {'--help', '-h', '--version', '--collect-only', '--collectonly', '--co', '--dry-run',
+                     '--fix', '--write', '-U', '--update-snapshots', '--updateSnapshot',
+                     '--snapshot-update'}.intersection(words):
+        return False
+    runners = {'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
+                'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc'}
+    targets = {
+        'cargo': {'test', 'check', 'clippy', 'build'}, 'go': {'test', 'build', 'vet'},
+        'npm': {'test', 'build', 'check', 'lint'}, 'pnpm': {'test', 'build', 'check', 'lint'},
+        'yarn': {'test', 'build', 'check', 'lint'}, 'make': {'test', 'check', 'build'},
+        'mvn': {'test', 'verify'}, 'gradle': {'test', 'check', 'build'},
+        'gradlew': {'test', 'check', 'build'}, 'node': {'--test'},
+    }
+    name, *args = words
+    name = name.rsplit('/', 1)[-1]
+    if re.fullmatch(r'python(?:[23](?:\.\d+)?)?', name):
+        if args[:1] == ['-m']:
+            args = args[1:]
+            if len(args) > 1 and args[0] in ('py_compile', 'compileall'):
+                return True
+        return bool(args and args[0].rsplit('/', 1)[-1] in runners)
+    if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
+        args = args[1:]
+    return name in runners or bool(args and args[0] in targets.get(name, ()))
+
+
+
+
+def _dotted_name(node):
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        receiver = _dotted_name(node.value)
+        return f'{receiver}.{node.attr}' if receiver else None
+    return None
+
+
+def _inline_argv(source):
+    """Accept a small, straight-line subset with no arbitrary evaluation."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    modules, values = set(), {}
+
+    def glob(node):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ('sorted', 'list') and len(node.args) == 1 and not node.keywords):
+            node = node.args[0]
+        match node:
+            case ast.Call(func=ast.Attribute(value=ast.Call(func=constructor,
+                          args=[ast.Constant(value=str(directory))], keywords=[]), attr='glob'),
+                          args=[ast.Constant(value=str(pattern))], keywords=[]):
+                namespace = {'Path': 'Path', 'pathlib.Path': 'pathlib'}.get(_dotted_name(constructor))
+                if namespace in modules and re.fullmatch(r'[\w./*?+-]+', pattern) and not pattern.startswith('/'):
+                    return posixpath.join(directory, pattern)
+        return None
+
+    def argv(node):
+        match node:
+            case ast.Constant(value=str(value)):
+                return value
+            case ast.Name(id=name):
+                return values.get(name)
+            case ast.List(elts=items) | ast.Tuple(elts=items):
+                words = []
+                for item in items:
+                    if isinstance(item, ast.Starred):
+                        expanded = argv(item.value)
+                        if not isinstance(expanded, list):
+                            return None
+                        words.extend(expanded)
+                    else:
+                        word = argv(item)
+                        if not isinstance(word, str):
+                            return None
+                        words.append(word)
+                return words
+            case ast.BinOp(left=left, op=ast.Add(), right=right):
+                a, b = argv(left), argv(right)
+                if isinstance(a, list) and isinstance(b, list):
+                    return a + b
+            case ast.ListComp(elt=ast.Call(func=ast.Name(id='str'), args=[ast.Name(id=name)], keywords=[]),
+                              generators=[ast.comprehension(target=ast.Name(id=target), iter=source,
+                                                           ifs=[], is_async=0)]) if name == target:
+                if pattern := glob(source):
+                    return [pattern]
+            case _:
+                if pattern := glob(node):
+                    return [pattern]
+        return None
+
+    for statement in tree.body[:-1]:
+        match statement:
+            case ast.Import(names=names) if all(n.name in {'pathlib', 'pytest', 'subprocess', 'sys'} and not n.asname for n in names):
+                modules.update(n.name for n in names)
+            case ast.ImportFrom(module='pathlib', names=[ast.alias(name='Path', asname=None)], level=0):
+                modules.add('Path')
+            case ast.Assign(targets=[ast.Name(id=name)], value=value) if name not in (
+                    modules | {'str', 'sorted', 'list', 'SystemExit', 'Path', 'pathlib', 'pytest',
+                               'subprocess', 'sys', '__builtins__'}):
+                if (words := argv(value)) is None:
+                    return None
+                values[name] = words
+            case _:
+                return None
+    if not tree.body:
+        return None
+    match tree.body[-1]:
+        case ast.Expr(value=call):
+            pass
+        case ast.Raise(exc=ast.Call(func=ast.Name(id='SystemExit'), args=[call], keywords=[]), cause=None):
+            pass
+        case _:
+            return None
+    if (isinstance(call, ast.Call) and not call.keywords and len(call.args) == 1
+            and isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+            and call.func.value.id == 'sys' and 'sys' in modules and call.func.attr == 'exit'):
+        call = call.args[0]
+    match call:
+        case ast.Call(func=ast.Attribute(value=ast.Name(id='pytest'), attr='main'), args=[args], keywords=[]) if 'pytest' in modules:
+            words = argv(args)
+            return ['pytest', *words] if isinstance(words, list) else None
+        case ast.Call(func=ast.Attribute(value=ast.Name(id='subprocess'), attr=('run' | 'call' | 'check_call')),
+                      args=[args], keywords=keywords) if 'subprocess' in modules:
+            if all(k.arg == 'check' and isinstance(k.value, ast.Constant) and k.value.value is True for k in keywords):
+                words = argv(args)
+                if isinstance(words, list) and words and words[0] in ('pytest', 'py.test'):
+                    return words
+    return None
+
+
+def _normalize(words, environment=()):
+    if not _is_verification_runner(words):
+        return None
+    name, *args = words
+    if re.fullmatch(_PYTHON, name) or re.fullmatch(_PYTHON, posixpath.basename(name)) and name.startswith('/'):
+        if args[:2] == ['-m', 'pytest'] and name in ('python', 'python3'):
+            name, args = 'pytest', args[2:]
+        elif args and posixpath.basename(args[0]) == 'runtests.py':
+            name = 'python'
+    if name == 'py.test':
+        name = 'pytest'
+    django = name == 'python' and args and posixpath.basename(args[0]) == 'runtests.py' or name in ('runtests.py', 'runtests')
+    if name != 'pytest' and not django:
+        return name, tuple(args), None, environment
+
+    options, targets = [], []
+    values = list(reversed(args))
+    while values:
+        arg = values.pop()
+        flag, equal, value = arg.partition('=')
+        if flag == '--':
+            targets.extend(shell._path(word) if name == 'pytest' else word for word in reversed(values))
+            break
+        if name == 'pytest':
+            if re.fullmatch(r'-[qv]+', flag) or flag in {'--quiet', '--verbose', '--disable-warnings', '-s'}:
+                continue
+            if flag in {'--tb', '--basetemp', '--color', '--capture', '-W'}:
+                if not equal and (not values or not values.pop()):
+                    return None
+                continue
+            if flag.startswith('-W'):
+                continue
+            if flag in {'-p', '-o', '--override-ini', '-k', '-m', '-c', '--rootdir', '--maxfail', '--import-mode'}:
+                value = value if equal else values.pop() if values else None
+                if value is None:
+                    return None
+                if (flag, value) == ('-p', 'no:cacheprovider') or flag in {'-o', '--override-ini'} and value.startswith('cache_dir='):
+                    continue
+                options.extend((flag, value))
+                continue
+            if flag.startswith(('-k', '-m')) and not flag.startswith('--'):
+                options.extend((arg[:2], arg[2:].removeprefix('=')))
+                continue
+        elif flag in {'--verbosity', '-v', '--parallel'}:
+            if not equal and flag == '--parallel':
+                if values and (values[-1].isdigit() or values[-1] == 'auto'):
+                    values.pop()
+            elif not equal and (not values or not values.pop()):
+                return None
+            continue
+        if arg.startswith('-'):
+            # An unrecognized option may take a value. Keep the argument order.
+            return name, tuple(args), None, environment
+        targets.append(shell._path(arg) if name == 'pytest' else arg)
+    if django:
+        return name, tuple(targets), None, environment
+    return name, tuple(options), frozenset(targets), environment
+
+
+def _signature(command, directories=None):
+    prefix = next((part for part, _ in _parts(command.strip()) if not re.match(r'^cd\s', part)), '')
+    try:
+        first = shlex.split(prefix, comments=True)
+    except ValueError:
+        return None
+    environment = []
+    index = 0
+    for word in first:
+        if word not in ('env', 'command', '--'):
+            if not re.match(r'[A-Za-z_]\w*=', word):
+                break
+            if word.partition('=')[0] not in _ENVIRONMENT_NOISE:
+                environment.append(word)
+        index += 1
+    argv = first[index:]
+    if argv and re.fullmatch(_PYTHON, argv[0]) and argv[1:3] == ['-B', '-c']:
+        del argv[1]
+    if argv and re.fullmatch(_PYTHON, argv[0]) and argv[1:2] == ['-c']:
+        if (prefix != command.strip() or len(argv) != 3
+                or any(token['operator'] or token[0].startswith('"') and re.search(r'(?<!\\)[$`]', token[0])
+                       for token in shell._shell_tokens(prefix))):
+            return None
+        return _normalize(_inline_argv(argv[-1]) or [], tuple(environment))
+    return _normalize(_verification_words(command, allow_setup=False, directories=directories), tuple(environment))
+
+
+def _scratch(path):
+    path = re.sub(r'^\$(?:\{PWD\}|PWD)/', '', path)
+    if not re.fullmatch(r'[\w./-]+', path) or '..' in path.split('/'):
+        return False
+    path = posixpath.normpath(path)
+    first = path.split('/')[0]
+    return path.startswith('/tmp/') or bool(re.match(
+        r'^\.(?:tmp|temp|scratch|pytest|sphinx|test|baseline|cache)(?:$|[_.-])', first))
+
+
+def _parts(command):
+    start = 0
+    for token in shell._shell_tokens(command):
+        if token.start() < start:
+            continue
+        operator = token['operator']
+        if operator in (';', '\n') or operator == '&' and command.startswith('&&', token.start()):
+            yield command[start:token.start()].strip(), operator
+            start = token.start() + (2 if operator == '&' else 1)
+    yield command[start:].strip(), None
+
+
+def _command(command):
+    if not isinstance(command, str) or not command.strip() or '\0' in command:
+        return None
+    directories = []
+    if signature := _signature(command, directories):
+        parts = list(_parts(command.strip()))
+        preamble = any(separator == '&' and part.startswith('cd ') for part, separator in parts[:-1])
+        return Batch([(signature, tuple(directories))], masks_exit=_masked_command(command),
+                     short_circuits=preamble, checks_first_in_chain=not preamble)
+
+    wrappers = {}
+
+    def substitute(match):
+        head = match['head']
+        python, _ = list(_parts(head))[-1]
+        if not re.fullmatch(rf'{_PYTHON}[ \t]+(?:-B[ \t]+)?-', python):
+            raise ValueError('unsupported heredoc command')
+        key = f'\0{len(wrappers)}\0'
+        wrappers[key] = _normalize(_inline_argv(match['body']) or [])
+        return head[:head.rfind(python)] + key
+
+    try:
+        command = _HEREDOC.sub(substitute, command)
+    except ValueError:
+        return None
+    batch = Batch()
+    cwd = []
+    parts = list(_parts(command.strip()))
+    if len(parts) > 1 and parts[-2][1] == '&' and not parts[-1][0]:
+        return None
+    for index, (part, separator) in enumerate(parts):
+        if not part:
+            if separator == '&':
+                return None
+            continue
+        batch.masks_short_circuit |= (batch.short_circuits and separator in (';', '\n')
+                                      and any(p for p, _ in parts[index + 1:]))
+        batch.short_circuits |= separator == '&'
+        try:
+            words = shlex.split(part)
+        except ValueError:
+            return None
+        if (len(words) == 2 and words[0] == 'cd' and separator == '&'
+                and re.fullmatch(r'[\w./-]+', words[1])):
+            cwd.append(words[1])
+        elif (words[:2] in (['mkdir', '-p'], ['rm', '-rf']) and len(words) > 2
+              and all(_scratch(path) for path in words[2:])):
+            if any(token['operator'] and token['operator'] != '$'
+                   for token in shell._shell_tokens(part)):
+                return None
+        elif check := wrappers.get(part) or _signature(part):
+            batch.checks_first_in_chain &= index == 0
+            batch.checks.append((check, tuple(cwd)))
+            batch.masks_exit |= (part in wrappers or _masked_command(part)
+                                 or separator in (';', '\n') and any(p for p, _ in parts[index + 1:]))
+        else:
+            observed = ' && '.join([*(f'cd {shlex.quote(path)}' for path in cwd), part])
+            args = {'command': observed}
+            if not shell.is_readonly_action('bash', args):
+                return None
+            batch.observations.append({'name': 'bash', 'arguments': args})
+    return batch if batch.checks or batch.observations or not cwd else None
+
+
+def _masked_command(command):
+    return (bool(re.search(rf'\b{_PYTHON}\s+(?:-B\s+)?-c\s', command))
+            or any(token['operator'] in (';', '|') for token in shell._shell_tokens(command)))
+
+
+def verification_masks_exit(command):
+    batch = _command(command)
+    return bool(batch and batch.checks and batch.masks_exit)
+
+
+def is_verification_command(command):
+    batch = _command(command)
+    return bool(batch and batch.checks)
+
+
+def verification_ran_all_commands(command, succeeded):
+    """Check whether a shell result can cover every request in its batch."""
+    batch = _command(command)
+    return bool(batch and batch.checks and (not batch.short_circuits
+        or not batch.masks_short_circuit and (succeeded or batch.checks_first_in_chain
+                                              and len(batch.checks) == 1 and not batch.observations)))
+
+
+def verification_directories(command):
+    batch = _command(command)
+    return [directories for _, directories in batch.checks] if batch else []
+
+
+def normalize_verification_command(command, *, directories=None):
+    batch = _command(command)
+    if not batch or len(batch.checks) != 1 or batch.observations:
+        return None
+    (name, args, targets, environment), paths = batch.checks[0]
+    if directories is not None:
+        directories.extend(paths)
+    return name, args, targets if not environment else (targets, environment)
+
+
+def _batch(calls):
+    batch = Batch()
+    for call in calls or []:
+        try:
+            name, args = shell._call(call)
+        except ValueError:
+            return None
+        if name == 'bash' and (parts := _command(args.get('command'))):
+            batch.checks.extend(parts.checks)
+            batch.observations.extend(parts.observations)
+        elif shell.is_readonly_action(name, args):
+            batch.observations.append(call)
+        else:
+            return None
+    return batch
+
+
+def _directory(paths, workspace):
+    cwd = workspace or '.'
+    for path in paths:
+        path = re.sub(r'^\$(?:\{PWD\}|PWD)(?=/|$)', '.', path)
+        cwd = posixpath.normpath(posixpath.join(cwd, path))
+    return cwd
+
+
+def _covers(candidate, required, workspace):
+    (name, args, targets, env), dirs = candidate
+    (required_name, required_args, required_targets, required_env), required_dirs = required
+    if name != required_name or env != required_env:
+        return False
+    cwd, required_cwd = (_directory(paths, workspace) for paths in (dirs, required_dirs))
+    if name == 'python' and args and required_args and args[0].endswith('.py') and required_args[0].endswith('.py'):
+        script = posixpath.normpath(posixpath.join(cwd, args[0]))
+        required_script = posixpath.normpath(posixpath.join(required_cwd, required_args[0]))
+        if script != required_script:
+            absolute, relative = sorted((script, required_script), key=lambda path: not path.startswith('/'))
+            if (workspace or dirs and required_dirs or not absolute.startswith('/') or relative.startswith('/')
+                    or '/' not in relative or not absolute.endswith('/' + relative)):
+                return False
+        args, required_args = args[1:], required_args[1:]
+    elif cwd != required_cwd:
+        if workspace or dirs and required_dirs or not (cwd.startswith('/') or required_cwd.startswith('/')):
+            return False
+    if args != required_args:
+        return False
+    if targets is None or required_targets is None:
+        return targets == required_targets
+    return not targets or bool(required_targets) and targets >= required_targets
+
+
+def match_verification_calls(candidate_calls, authority_calls, *, workspace=None):
+    """Explain which verification and observation requests remain uncovered."""
+    candidate, authority = _batch(candidate_calls), _batch(authority_calls)
+    if candidate is None or authority is None:
+        return {'matched': False, 'details': {'unsupported_batch': True}}
+    missing_checks = sum(not any(_covers(got, check, workspace) for got in candidate.checks)
+                         for check in authority.checks)
+    observed = shell.extract_info_set(candidate.observations, workspace=workspace)
+    missing_observations = [call for call in authority.observations if not shell._match_info(
+        observed, shell.extract_info_set([call], workspace=workspace))['matched']]
+    return {'matched': bool(authority.checks and not missing_checks and not missing_observations),
+            'details': {'missing_verifications': missing_checks, 'missing_readonly': missing_observations}}

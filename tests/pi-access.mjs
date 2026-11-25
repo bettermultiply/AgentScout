@@ -32,6 +32,7 @@ test(`runtime result commands and graceful shutdown at ${shutdownAt}`, async t =
  export const ModelRuntime = {}, resolveCliModel = () => ({});
 export async function createAgentSession(options) {
     const tool = options.customTools.find(tool=>tool.name==='runtime_tool');
+    const messages = options.sessionManager.buildSessionContext().messages;
     const controller = new AbortController();
     let subscriber = () => {};
     const session = {
@@ -42,10 +43,12 @@ export async function createAgentSession(options) {
         promptTemplates:[], resourceLoader:{getSkills:()=>({skills:[]})},
         getCommands() { if(session.catalogRead) throw Error('catalog read twice'); session.catalogRead=true; return session.promptTemplates; },
         extensionRunner:{hasHandlers:()=>true,async emit(event){if(event.type==='session_shutdown'){await new Promise(r=>setImmediate(r));options.sessionManager.appendCustomEntry('shutdown-final',{reason:event.reason})}}},
-         agent: {}, sessionManager:options.sessionManager, messages: options.sessionManager ? options.sessionManager.buildSessionContext().messages : [], subscribe(fn) {subscriber=fn}, dispose() {}, async abort() {controller.abort()},
+         agent: {state: {messages}}, sessionManager:options.sessionManager, messages, subscribe(fn) {subscriber=fn}, dispose() {}, async abort() {controller.abort()},
         async continue() { return session.prompt('candidate'); },
         async prompt() {
-             const isCandidate = options.sessionManager?.buildSessionContext().messages.some(m => m.role === 'toolResult');
+             const prediction = session.messages.find(m => m.role === 'toolResult');
+             const isCandidate = Boolean(prediction);
+             if (isCandidate && (prediction.content[0].text !== 'guess' || !prediction.isError)) throw Error('Missing prediction before Promote');
              const toolCall = {id:isCandidate?'operation-2':'operation-1',name:'runtime_tool'};
             const finishModelInference = await options.beforeModelInference?.(
                 {provider:'test',id:'test'},
@@ -59,9 +62,15 @@ export async function createAgentSession(options) {
             options.sessionManager.appendMessage(message);
             await finishModelInference?.('succeeded');
             await session.agent.beforeToolCall({toolCall,args:{}}, controller.signal);
-            const result = await tool.execute(toolCall.id, {}, controller.signal);
+            if (isCandidate) {
+                const results = session.agent.state.messages.filter(m => m.role === 'toolResult' && m.toolCallId === 'operation-1');
+                const actual = results[0];
+                if (results.length !== 1 || !actual.content[0].text.includes('real-result') || actual.isError || actual.details?.source !== 'fixture') throw Error('Missing native result after Promote');
+                if (session.agent.state.messages.some(m => m.role === 'custom')) throw Error('Unexpected Promote notification');
+            }
+            const result = {...await tool.execute(toolCall.id, {}, controller.signal), details:{source:'fixture'}};
             await session.agent.afterToolCall({toolCall,result,isError:false});
-            const toolResult={role:'toolResult',toolCallId:toolCall.id,toolName:toolCall.name,content:result.content,isError:false,timestamp:Date.now()};
+            const toolResult={role:'toolResult',toolCallId:toolCall.id,toolName:toolCall.name,content:result.content,details:result.details,isError:false,timestamp:Date.now()};
             session.messages.push(toolResult);subscriber({type:'message_end',message:toolResult});options.sessionManager.appendMessage(toolResult);
         }
     };
@@ -204,7 +213,8 @@ export async function createAgentSession(options) {
     if (shutdownAt === 'tool_wait') return finish(['authority']);
     // Vary JSON key order to match Rust and check that candidate setup leaves the queue free.
     send({command:'start_candidate',branch_id:'candidate',parent_branch_id:'authority',
-        workspace:root,operation_id:'operation-1',tool_name:'runtime_tool',prediction:'guess',
+        workspace:root,operation_id:'operation-1',tool_name:'runtime_tool',
+        prediction:{content:[{type:'text',text:'guess'}],isError:true,details:{source:'prediction'}},
         checkpoint:{adapter:pending.checkpoint.adapter,kind:pending.checkpoint.kind,opaqueId:pending.checkpoint.opaqueId},
         generation:2,command_id:'start-candidate',environment_id:candidateAccess.environment_id,execution_access:candidateAccess});
     await expectMessage(m => m.message === 'branch_started' && m.branch_id === 'candidate');

@@ -27,9 +27,12 @@ test('real result is on source checkpoint path, never a later off-path predictio
     parent.branch(call);const wrong=parent.appendMessage(result('off-path guess'));parent.branch(real);
     const candidate=tree.createBranch('candidate',directory,parent,call);
     const prediction=tree.append('candidate',result('guess'));
-    const next=tree.append('candidate',{role:'assistant',content:[{type:'text',text:'continue'}],stopReason:'stop'});
     tree.inputs.set('candidate',{source:parent,checkpoint:call,pairedTail:prediction,operations:['op']});
     tree.accepted=new Set(['candidate']);tree.promote('candidate');tree.settle();
+    assert.equal(tree.manager.getBranch().findLast(entry=>entry.type==='message').id,real);
+    assert.equal(candidate.getLeafId(),prediction);
+    const next=tree.append('candidate',{role:'assistant',content:[{type:'text',text:'continue'}],stopReason:'stop'});
+    tree.settle();
     assert.equal(tree.manager.getEntry(next).parentId,real);
     assert.equal(candidate.getEntry(next).parentId,prediction);
 `));

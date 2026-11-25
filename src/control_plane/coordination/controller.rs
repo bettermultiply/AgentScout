@@ -133,13 +133,16 @@ impl SpeculationCoordinator {
             .as_ref()
             .and_then(|id| tree.chances.get(id))
             .ok_or("candidate Chance is missing")?;
-        let Some(proposal) = tree.branch_proposal(candidate) else {
-            return Ok(ControlResult::Disposition(
-                false,
-                "incompatible".into(),
-                None,
-                None,
-            ));
+        let pending = ProposalRecord {
+            proposal_id: format!("proposal-{candidate}"),
+            payload: Value::Null,
+            provenance: None,
+            model_options: Value::Null,
+        };
+        let proposal = match tree.branch_proposal(candidate) {
+            Some(proposal) => proposal,
+            None if chance.speculation_kind == Some(ActionKind::ModelInference) => &pending,
+            None => return Ok(ControlResult::Disposition(false, "incompatible".into(), None, None)),
         };
         self.disposition_for_resolution(
             policy,
@@ -746,17 +749,28 @@ impl SpeculationCoordinator {
             .take_while(|(candidate, parent)| candidate == parent)
             .count();
         let candidate_execution = &candidate_execution[inherited..];
-        data["match_context"]["candidate_results"] =
-            Value::Array(candidate_results(tree, candidate_id, candidate_execution));
+        let boundary = tree.yield_boundary_results.get(candidate_id);
+        data["match_context"]["candidate"]["round_boundary"] = json!(boundary.is_some());
+        data["match_context"]["candidate_results"] = Value::Array(
+            candidate_results(tree, candidate_id, candidate_execution).into_iter().filter(|entry| {
+                boundary.is_none_or(|ids| entry["action_id"].as_str().is_some_and(|id| ids.contains(id)))
+            }).collect());
         data["match_context"]["workspace"] = json!(tree.workspace());
         if declares_input(policy, Decision::Predict, "history") {
             if let Some(parent) = parent {
                 data["match_context"]["authority_history"] =
                     json!(branch_history(tree, parent, "", policy.history_max_entries()));
+                let mut observations = candidate_results(tree, parent, &[]);
+                observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
+                observations.extend(tree.yielded_results.get(parent).into_iter().flatten().cloned());
+                data["match_context"]["authority_observations"] = json!(observations);
             }
         }
         if resolution.is_none() {
             result = self.evaluate(engine, policy, Decision::Match, &data)?;
+            if tree.branch_proposal(candidate_id).is_none() && result["verdict"] == "compatible" {
+                result["verdict"] = json!("indeterminate");
+            }
         }
         let yield_only = branch.yield_only;
         let verdict = result["verdict"]
@@ -787,7 +801,8 @@ impl SpeculationCoordinator {
                     "candidate": data["match_context"]["candidate"],
                     "candidate_execution": candidate_execution,
                     "candidate_results": data["match_context"]["candidate_results"],
-                    "authority_history": data["match_context"]["authority_history"]
+                    "authority_history": data["match_context"]["authority_history"],
+                    "authority_observations": data["match_context"]["authority_observations"]
                 }
             }),
         )?;

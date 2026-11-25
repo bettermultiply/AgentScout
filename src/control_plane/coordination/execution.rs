@@ -888,7 +888,7 @@ impl Execution<'_> {
             started: Instant::now(),
             draining: false,
             delivery_failed: false,
-            control: Session::new(run_dir, resume_model),
+            control: Session::new(run_dir, resume_model).with_policy(policy),
         };
         let result = thread::scope(|scope| {
             let completed = events.clone();

@@ -191,7 +191,9 @@ export class SessionTree {
     settle() {
         if(this.readOnlyUntilPrompt)return;
         if(this.branches.size===0){
-            const tail=this.tail(this.authority);if(!tail)return;
+            const rawTail=this.tail(this.authority),input=this.inputs.get(this.authority);
+            const tail=input?.pairedTail===rawTail?input?.realTail??rawTail:rawTail;
+            if(!tail)return;
             const last=this.manager.getEntries().at(-1);
             if(last?.customType==='authority'&&last.data?.branch_id===this.authority&&last.data?.parentId===tail)return;
             this.manager.branch(tail);this.manager.appendCustomEntry('authority',{branch_id:this.authority,parentId:tail});return;
@@ -213,6 +215,7 @@ export class SessionTree {
             if(entry.type==='custom'&&entry.customType==='rollback-snapshot'&&entry.data?.targetId&&!entries.has(entry.data.targetId))throw Error(`Missing rollback target ${entry.data.targetId} for ${id}`);
         }
         this.originalEntries=new Map(entries);
+        let authorityTail=this.tail(this.authority);
         for(const branchId of this.accepted??[]){
             const input=this.inputs.get(branchId);if(!input)continue;
             const source=input.source??this.branches.get(input.parent)?.manager;
@@ -246,6 +249,7 @@ export class SessionTree {
                     }
                 }
             }
+            if(input.realTail&&authorityTail===input.pairedTail)authorityTail=input.realTail;
             const candidate=this.branches.get(branchId)?.manager;
             const candidatePath=path(candidate,candidate?.getLeafId()??this.tail(branchId));
             const first=input.first?entries.get(input.first):candidatePath.find(e=>e.parentId===input.pairedTail);
@@ -261,7 +265,7 @@ export class SessionTree {
                 path.add(current.id);current=entries.get(current.parentId);
             }
         }
-        const tail=this.tail(this.authority),marker={type:'custom',customType:'authority',id:randomUUID(),parentId:tail,timestamp:new Date().toISOString(),data:{branch_id:this.authority,parentId:tail}};
+        const marker={type:'custom',customType:'authority',id:randomUUID(),parentId:authorityTail,timestamp:new Date().toISOString(),data:{branch_id:this.authority,parentId:authorityTail}};
         SessionTree.write(this.manager.getSessionFile(),this.manager.getHeader(),[...entries.values(),marker]);
         this.manager=this.manager.constructor.open(this.manager.getSessionFile());
         for(const [branchId,branch] of this.branches)if(branch.stopped){

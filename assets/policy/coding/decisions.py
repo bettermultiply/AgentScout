@@ -2,41 +2,20 @@
 
 def _narrow_verification(command):
     import re
-    from ascout_policy.info_match import _verification_words
+    from ascout_policy.verification import normalize_verification_command
 
-    name, *args = _verification_words(command)
-    if re.fullmatch(r'python(?:[23](?:\.\d+)?)?', name.rsplit('/', 1)[-1]):
-        if args[:1] == ['-m']:
-            args = args[1:]
-        if not args:
-            return False
-        name, *args = args
-    if name.rsplit('/', 1)[-1] not in ('pytest', 'py.test'):
+    signature = normalize_verification_command(command)
+    if not signature or signature[0] != 'pytest' or not isinstance(signature[2], frozenset):
         return False
-
-    value_options = {'--basetemp', '-p', '-c', '-o', '--override-ini', '--tb', '--rootdir',
-                     '-m', '--maxfail', '--color', '--capture', '--import-mode', '--log-level'}
-    paths, options = [], iter(args)
-    keyword = ''
-    for arg in options:
-        if arg == '--':
-            paths.extend(options)
-            break
-        if arg == '-k':
-            keyword = next(options, '')
-        elif arg.startswith('-k'):
-            keyword = arg[2:].removeprefix('=')
-        elif arg in value_options:
-            next(options, None)
-        elif not arg.startswith('-'):
-            paths.append(arg)
-    # A leading exclusion does not identify a small set of tests.
-    return bool((keyword.strip() and not re.match(r'[\s(]*not(?=[\s(]|$)', keyword))
-                or paths and all(re.search(r'::(?:[^:]+::)*test_[^:]+$', path) for path in paths))
+    _, options, targets = signature
+    keyword = next((value for flag, value in zip(options[::2], options[1::2]) if flag == '-k'), '')
+    # Exclusions alone do not identify a focused test.
+    return bool(keyword.strip() and not re.match(r'[\s(]*not(?=[\s(]|$)', keyword)
+                or targets and all(re.search(r'::(?:[^:]+::)*test_[^:]+$', path) for path in targets))
 
 
 def _verification_entry(entry):
-    from ascout_policy.info_match import is_verification_command
+    from ascout_policy.verification import is_verification_command
 
     return entry.get('tool_name') == 'bash' and is_verification_command(
         (entry.get('arguments') or {}).get('command'))
@@ -44,35 +23,34 @@ def _verification_entry(entry):
 
 def _workspace_verification(command, workspace=None):
     from posixpath import normpath
-    from ascout_policy.info_match import _verification_words
+    from ascout_policy.verification import verification_directories
 
-    directories = []
-    if not _verification_words(command, directories=directories):
-        return False
-    root = normpath(workspace).rstrip('/') if workspace else None
-    cwd = []
-    for path in directories:
-        for variable in ('$PWD', '${PWD}'):
-            if path == variable or path.startswith(variable + '/'):
-                path = '.' + path[len(variable):]
-                break
-        if path.startswith('~') or any(char in path for char in '$*?[]{}'):
-            return False
-        if path.startswith('/'):
-            if root is None or not (path == root or path.startswith(root + '/')):
+    checks = verification_directories(command)
+    root = normpath(workspace) if workspace else None
+    for directories in checks:
+        cwd = []
+        for path in directories:
+            for variable in ('$PWD', '${PWD}'):
+                if path == variable or path.startswith(variable + '/'):
+                    path = '.' + path[len(variable):]
+                    break
+            if path.startswith('~') or any(char in path for char in '$*?[]{}'):
                 return False
-            cwd = []
-            path = path[len(root):].lstrip('/')
-        for component in path.split('/'):
-            if component == '..':
-                if not cwd:
+            if path.startswith('/'):
+                if root is None or not (path == root or path.startswith(root.rstrip('/') + '/')):
                     return False
-                cwd.pop()
-            elif component and component != '.':
-                if component.startswith('.'):
-                    return False
-                cwd.append(component)
-    return True
+                cwd = []
+                path = path[len(root):].lstrip('/')
+            for component in path.split('/'):
+                if component == '..':
+                    if not cwd:
+                        return False
+                    cwd.pop()
+                elif component and component != '.':
+                    if component.startswith('.'):
+                        return False
+                    cwd.append(component)
+    return bool(checks)
 
 
 def _succeeded(entry):
@@ -208,7 +186,10 @@ def _mutation(entry, workspace):
     from ascout_policy.info_match import is_readonly_action
 
     tool, args = entry.get('tool_name'), entry.get('arguments') or {}
-    if not _succeeded(entry) or _verification_entry(entry):
+    if tool == 'bash' and entry.get('status') in ('succeeded', 'failed') and not _verification_entry(entry):
+        if not is_readonly_action(tool, args) and _shell_writes(args.get('command'), workspace):
+            return 'source'
+    if not _succeeded(entry):
         return None
     if tool in ('edit', 'write') and isinstance(path := args.get('path'), str):
         if _scratch_path(path, workspace, False):
@@ -218,41 +199,77 @@ def _mutation(entry, workspace):
                 or re.search(r'^test[_\.]|(?:_test|_spec|\.test|\.spec)\.', name)):
             return 'test'
         return 'source'
-    if tool == 'bash' and not is_readonly_action(tool, args) and _shell_writes(args.get('command'), workspace):
-        return 'source'
     return None
 
 
-_VERIFICATION_HEADER = '[Speculative verification output collected on current files]: bash '
+_REFERENCE_HEADER = 'Additional message for reference:'
 
 
 def _completed_verification(entry, workspace=None):
     return (entry.get('status') in ('succeeded', 'failed') and _verification_entry(entry)
             and _workspace_verification(entry['arguments']['command'], workspace)
-            and not _invocation_error(entry.get('result') or entry))
+            and not _invocation_error(entry.get('result') or entry)
+            and not _empty_verification(_output(entry.get('result') or entry)))
+
+
+def _compound_verification(entry, workspace):
+    """Extract a completed pytest trailer for history, never for command reuse."""
+    import re
+    from ascout_policy.info_match import _shell_tokens, _verification_words, is_verification_command
+
+    command = (entry.get('arguments') or {}).get('command')
+    if entry.get('tool_name') != 'bash' or not isinstance(command, str) or entry.get('status') not in ('succeeded', 'failed'):
+        return None
+    # A quoted Python heredoc is a single foreground command. Restrict the
+    # trailer to pytest itself so later writes and baseline checks cannot count.
+    match = re.match(r"[ \t]*python(?:[23](?:\.\d+)?)?[ \t]+-[ \t]*<<[ \t]*(['\"])(\w+)\1[ \t]*\n"
+                     r"(?P<body>[\s\S]*?)^\2\n", command, re.M)
+    if not match:
+        return None
+    check = command[match.end():].strip()
+    if ('\n' in check or not is_verification_command(check)
+            or any(token['operator'] == '>' for token in _shell_tokens(check))):
+        return None
+    directories = []
+    words = _verification_words(check, allow_setup=False, directories=directories)
+    if directories or not words or not (words[0] in ('pytest', 'py.test') or
+            re.fullmatch(r'python(?:[23](?:\.\d+)?)?', words[0]) and words[1:3] == ['-m', 'pytest']):
+        return None
+    if not _python_writes(match['body'], workspace):
+        return None
+    output = _output(entry.get('result') or entry)
+    failed = re.search(r'^=*[ \t]*[1-9]\d* failed(?:, \d+ [a-z ]+)*(?: in [\d.]+s)?[ \t]*=*[ \t]*$',
+                       re.sub(r'\x1b\[[0-9;]*m', '', output), re.M)
+    if _invocation_error(entry.get('result') or entry) or not (failed or _pytest_success_summary(output)):
+        return None
+    return {'tool_name': 'bash', 'arguments': {'command': check}, 'started_at_ms': entry.get('timestamp_ms')}
 
 
 def _history_verifications(entry, workspace):
     import re
-    from ascout_policy.info_match import is_verification_command
+    from ascout_policy.verification import is_verification_command
 
     if _completed_verification(entry, workspace):
         yield entry
+    elif compound := _compound_verification(entry, workspace):
+        yield compound
     if entry.get('role') == 'custom' and entry.get('custom_type') == 'notification':
-        for match in re.finditer(r'(?m)^(?:Accepted result: )?' + re.escape(_VERIFICATION_HEADER) + r'([^\n]+)',
-                                 _output(entry)):
+        # Recover verification history from sessions saved before the title changed.
+        headers = (_REFERENCE_HEADER + ' bash ', '[Speculative verification output collected on current files]: bash ')
+        prefix = '|'.join(map(re.escape, headers))
+        for match in re.finditer(r'(?m)^(?:Accepted result: )?(?:' + prefix + r')([^\n]+)', _output(entry)):
             command = match[1]
             if is_verification_command(command) and _workspace_verification(command, workspace):
                 yield {'tool_name': 'bash', 'arguments': {'command': command}}
 
 
-def _covers_verification(entry, command):
-    from ascout_policy.info_match import match_verification_calls
+def _covers_verification(entry, command, workspace=None):
+    from ascout_policy.verification import match_verification_calls
 
     previous = entry['arguments']['command']
     return previous == command or match_verification_calls(
         [{'name': 'bash', 'arguments': {'command': previous}}],
-        [{'name': 'bash', 'arguments': {'command': command}}])['matched']
+        [{'name': 'bash', 'arguments': {'command': command}}], workspace=workspace)['matched']
 
 
 def _started_after(entry, edited):
@@ -261,7 +278,8 @@ def _started_after(entry, edited):
 
 
 def _detect_stage(history, current_op, readonly_reset_steps, workspace):
-    from ascout_policy.info_match import is_readonly_action, is_verification_command
+    from ascout_policy.info_match import is_readonly_action
+    from ascout_policy.verification import is_verification_command
 
     command = (current_op.get('arguments') or {}).get('command')
     verifying = is_verification_command(command)
@@ -272,7 +290,7 @@ def _detect_stage(history, current_op, readonly_reset_steps, workspace):
     required = command if verifying else main_command
     edits, covering = set(), []
     for entry, checks in reversed(list(zip(history, verifications))):
-        covering.extend(check for check in checks if required and _covers_verification(check, required))
+        covering.extend(check for check in checks if required and _covers_verification(check, required, workspace))
         if mutation := _mutation(entry, workspace):
             if any(_started_after(check, entry.get('timestamp_ms')) for check in covering):
                 break
@@ -298,7 +316,7 @@ def opportunity_pass(data, *, policy_config, capabilities):
 
 
 def feasibility_pass(data, *, policy_config, capabilities):
-    from ascout_policy.info_match import is_verification_command
+    from ascout_policy.verification import is_verification_command
 
     if data['state']['assumption_depth'] >= policy_config.get('max_assumption_depth', 1):
         return False
@@ -322,24 +340,45 @@ def _candidate_settings(config, prefix):
     if not model:
         return {}
     thinking = config.get(prefix + 'candidate_thinking', defaults.get('candidate_thinking', 'off'))
-    settings = {'model': model, 'thinking': 'off' if thinking is False else thinking}
-    guidance = config.get(prefix + 'candidate_guidance')
-    if guidance:
-        settings['candidate_guidance'] = guidance
-    return settings
+    return {'model': model, 'thinking': 'off' if thinking is False else thinking}
+
+def _fast_model_text(capabilities, prompt, max_tokens):
+    try:
+        return capabilities.model_complete({'provider': 'deepseek', 'model': 'deepseek-flash',
+                                            'prompt': prompt, 'max_tokens': max_tokens,
+                                            'timeout_ms': 3500})['text']
+    except (AttributeError, KeyError, OSError, RuntimeError, ValueError):
+        return None
 
 
-def _share_commands(prediction, branches, config):
-    if config.get('share_inflight_commands', False):
-        commands = dict.fromkeys(
-            command for branch in branches for tool in branch.get('active_tools', [])
-            if isinstance(command := (tool.get('arguments') or {}).get('command'), str) and command.strip())
-        if commands:
-            listing = '\n'.join(f'- {command[:240]}' for command in list(commands)[:8])
-            guidance = prediction.get('candidate_guidance', '')
-            prediction['candidate_guidance'] = (
-                f'{guidance}\n\nAvoid duplicating commands already running in other candidates:\n{listing}').strip()
-    return prediction
+def _predict_verification(history, main_command, workspace, capabilities):
+    import json
+
+    recent = []
+    for entry in history[-12:]:
+        if entry.get('tool_name'):
+            args = entry.get('arguments') or {}
+            recent.append({'tool': entry['tool_name'], 'status': entry.get('status'),
+                           'path': str(args.get('path', ''))[:300],
+                           'command': str(args.get('command', ''))[:500]})
+        elif entry.get('role') == 'assistant':
+            recent.append({'assistant': _output(entry)[:500]})
+    reply = _fast_model_text(capabilities,
+        'Predict whether the coding agent has finished editing for this round and is about to run a '
+        'test, build, or type check. If it is still reading or editing, return JSON null. Otherwise '
+        'return a JSON string with the likely verification command in the current workspace. '
+        'Use the following as history data only.\n' + json.dumps({'recent': recent, 'known_check': main_command}), 256)
+    if reply is None:
+        return False, None
+    try:
+        command = json.loads(reply)
+    except (TypeError, ValueError):
+        return False, None
+    if command is None:
+        return True, None
+    if isinstance(command, str) and _workspace_verification(command, workspace):
+        return True, command
+    return False, None
 
 
 def predict(data, *, policy_config, capabilities):
@@ -352,42 +391,47 @@ def predict(data, *, policy_config, capabilities):
         command = chance['arguments']['command']
         if not _workspace_verification(command, process.get('workspace')):
             return {'abstain': True, 'reason': 'non_workspace_verification'}
-        phase, failures = 'baseline_check', [False]
-        if not _narrow_verification(command):
-            if edits == {'test'}:
-                phase, failures = 'tdd_repro', [True]
-            elif 'source' in edits:
-                phase = 'post_source_edit'
-                if policy_config.get('adaptive_dual_tool_speculation', True):
-                    failures.append(True)
+        if not edits:
+            phase, failures = 'baseline_check', [False]
+        elif edits == {'test'}:
+            phase, failures = 'tdd_repro', [True]
+        else:
+            phase, failures = 'post_source_edit', [False]
+            if policy_config.get('adaptive_dual_tool_speculation', True):
+                failures.append(True)
         proposals = [_verification_proposal(failure, phase, policy_config) for failure in failures]
-        for proposal in proposals:
-            if proposal.get('candidate_guidance'):
-                _share_commands(proposal, branches, policy_config)
         return {'generation': 'batch', 'proposals': proposals}
 
     if chance.get('kind') not in ('model_inference', 'modelinference'):
         return {'abstain': True, 'reason': 'unrecognized_command'}
-    if stage == 'modify_ready':
-        if (not policy_config.get('active_post_edit_test', True)
-                or any(map(_verification_entry, process.get('authority_active_tools', [])))
+    if stage in ('modify_ready', 'modify_early'):
+        if (any(map(_verification_entry, process.get('authority_active_tools', [])))
                 or any((branch.get('proposal_provenance') or {}).get('kind') == 'active_post_edit_test'
                        for branch in branches)):
-            return {'abstain': True, 'reason': 'verification_disabled_or_running'}
-        return {'generation': 'batch', 'proposals': [{
-            'payload': {'kind': 'predicted_tool_calls', 'tool_calls': [
-                {'name': 'bash', 'arguments': {'command': main_command}}]},
-            'provenance': {'kind': 'active_post_edit_test'},
-        }]}
+            return {'abstain': True, 'reason': 'verification_running'}
+        history = data.get('history') or []
+        workspace = process.get('workspace')
+        if policy_config.get('active_post_edit_test', True):
+            predicted, command = _predict_verification(history, main_command, workspace, capabilities)
+            latest_tool = next((entry for entry in reversed(history) if entry.get('tool_name')), {})
+            if not predicted and main_command and _mutation(latest_tool, workspace):
+                command = main_command
+            if command:
+                return {'generation': 'batch', 'proposals': [{
+                    'payload': {'kind': 'predicted_tool_calls', 'active_post_edit_test': True,
+                                'tool_calls': [{'name': 'bash', 'arguments': {'command': command}}]},
+                    'provenance': {'kind': 'active_post_edit_test', 'code_modified_by_fast_model': False},
+                }]}
+            if predicted or stage == 'modify_ready':
+                return {'abstain': True, 'reason': 'verification_not_ready'}
+        elif stage == 'modify_ready':
+            return {'abstain': True, 'reason': 'verification_disabled'}
     if stage == 'modify_early':
         if not policy_config.get('speculate_early_modify', False):
             return {'abstain': True, 'reason': stage}
-        if (any(map(_verification_entry, process.get('authority_active_tools', [])))
-                or any(not branch.get('yield_only') and (
-                    branch.get('speculation_kind') == 'model_inference'
-                    or (branch.get('proposal_provenance') or {}).get('kind') == 'active_post_edit_test')
-                       for branch in branches)):
-            return {'abstain': True, 'reason': 'verification_disabled_or_running'}
+        if any(not branch.get('yield_only') and branch.get('speculation_kind') == 'model_inference'
+               for branch in branches):
+            return {'abstain': True, 'reason': 'active_modify_branch'}
     if stage == 'explore' and any(
             not branch.get('yield_only') and branch.get('speculation_kind') == 'model_inference'
             and (branch.get('proposal_provenance') or {}).get('kind') != 'active_post_edit_test'
@@ -399,13 +443,15 @@ def predict(data, *, policy_config, capabilities):
     result = {'predict': 'branch_model', **settings}
     if policy_config.get('candidate_count', 1) > 1:
         result['candidates'] = policy_config['candidate_count']
-    return _share_commands(result, branches, policy_config)
+    return result
 
 
 def _verification_proposal(failure, phase, config):
-    kind, message = ('expected_test_failure', 'Command exited with non-zero status.') if failure else (
+    kind, message = ('expected_test_failure', 'Command exited with non-zero status; error output was not captured.') if failure else (
         'verification_pass', 'All tests passed.')
     settings = _candidate_settings(config, 'fail_') if failure else {}
+    if failure and settings and (guidance := config.get('fail_candidate_guidance')):
+        settings['candidate_guidance'] = guidance
     return {
         'payload': {'content': [{'type': 'text', 'text': message}], 'isError': failure},
         'provenance': {'kind': kind, 'phase': phase, 'uses_candidate_model': bool(settings)},
@@ -427,6 +473,11 @@ def extent(data, *, policy_config, capabilities):
         return 'stop'
     completed = state.get('result_facts', {}).get('completed_tools', [])
     if facts.get('prediction_kind') == 'predicted_tool_calls' and model_boundary:
+        if facts.get('active_post_edit_test') is True:
+            if state['steps_completed'] == 1:
+                checks = [entry for entry in completed if _verification_entry(entry)]
+                if checks and all(_passed_verification(entry, facts.get('workspace')) for entry in checks):
+                    return 'continue'
         return 'stop'
     if facts.get('speculation_kind') == 'tool_execution' and kind == 'tool_execution':
         if _verification_entry({'tool_name': next_action.get('name'), 'arguments': next_action.get('arguments')}):
@@ -532,7 +583,7 @@ def _result_key(entry):
         command = args['command']
         signature = normalize_verification_command(command, directories=directories)
         return 'verification', normpath(join('.', *directories)), signature or command
-    return name, args.get('command') or args.get('path'), args.get('offset'), args.get('limit')
+    return name, args.get('command') or args.get('path'), args.get('offset'), args.get('limit'), _output(entry.get('result') or entry)
 
 
 def _safe_results(entries, config, yielded):
@@ -547,12 +598,7 @@ def _safe_results(entries, config, yielded):
         latest[key] = entry
 
     results = []
-    remaining, count = (config.get(key) for key in ('safe_result_chars', 'safe_result_count'))
-    remaining = remaining if type(remaining) is int and remaining > 0 else None
-    count = count if type(count) is int and count > 0 else None
     for key, entry in latest.items():
-        if count is not None and len(results) >= count:
-            break
         if entry['action_id'] in yielded or (key[0] == 'verification' and key in seen):
             continue
         output = entry['cropped_output'] if 'cropped_output' in entry else _entry_output(entry)
@@ -566,17 +612,12 @@ def _safe_results(entries, config, yielded):
             if bounds:
                 label += f" ({', '.join(bounds)})"
         label = entry.get('cropped_label', label)
-        header = _VERIFICATION_HEADER + target if key[0] == 'verification' else (
-            f'[Speculative workspace output collected on current files]: {label}')
-        notification = f'{header}\n{output}'
-        if remaining is None or len(notification) <= remaining:
-            results.append({'id': entry['action_id'], 'files': [], 'notification': notification})
-            if remaining is not None:
-                remaining -= len(notification)
+        notification = f'{_REFERENCE_HEADER} {label}\n{output}'
+        results.append({'id': entry['action_id'], 'files': [], 'notification': notification})
     return results
 
 
-def _readonly_results(actions, authority_calls, workspace):
+def _readonly_results(actions, workspace, authority_entries, *, authority_after=None, authority_summaries=False):
     from ascout_policy.info_match import filter_novel_readonly, is_readonly_action
 
     readonly = []
@@ -584,26 +625,112 @@ def _readonly_results(actions, authority_calls, workspace):
         # Results after a candidate-only write can describe files Authority has never seen.
         if _mutation(entry, workspace):
             break
-        if _succeeded(entry) and is_readonly_action(entry['tool_name'], entry.get('arguments')):
+        if is_readonly_action(entry['tool_name'], entry.get('arguments')):
             readonly.append(entry)
-    return filter_novel_readonly(readonly, authority_calls, workspace=workspace)
+    return filter_novel_readonly(readonly, authority_entries, workspace=workspace,
+                                 authority_after=authority_after, authority_summaries=authority_summaries)
+
+
+def _verification_exit_code(result):
+    import re
+
+    code = result.get('exit_code')
+    if type(code) is not int and isinstance(result.get('details'), dict):
+        code = result['details'].get('exitCode')
+    if type(code) is int:
+        return code
+    match = re.search(r'(?m)^Command exited with code (-?\d+)\s*$', _output(result))
+    return int(match[1]) if match else None
+
+
+def _failed_verification(entry):
+    import re
+    from ascout_policy.verification import normalize_verification_command
+
+    result = entry.get('result') or entry
+    output = _output(result)
+    if _invocation_error(result):
+        return False
+    code = _verification_exit_code(result)
+    signature = normalize_verification_command(entry['arguments']['command'])
+    if code is not None and (code < 0 or code >= 124 or signature and signature[0] == 'pytest' and code not in (0, 1)):
+        return False
+    return (_reported_test_failure(output) or code not in (None, 0)
+            or bool(re.search(r'(?im)^(?:error(?:\[[^]]+\])?:|[^\n]+:\s*error:|AssertionError)', output)))
+
+
+def _precheck_failure(entry):
+    command = entry['arguments']['command']
+    output = _output(entry.get('result') or entry)
+    return {'id': entry['action_id'], 'files': [], 'notification':
+            f'{_REFERENCE_HEADER} bash {command}\n{output}'}
+
+
+def _fixture_experiments(actions, yielded):
+    import re
+    import shlex
+    from ascout_policy.verification import normalize_verification_command
+
+    edits, reports = {}, []
+    for entry in actions:
+        args = entry['arguments']
+        command = args.get('command') or ''
+        if _succeeded(entry):
+            if entry['tool_name'] in ('write', 'edit'):
+                path = args.get('path') or ''
+                if path.startswith('tests/'):
+                    edits[path] = entry['tool_name']
+            for path in re.findall(r'(?m)^cat\s+>>?\s+(tests/[\w./-]+)\s*<<', command):
+                edits[path] = 'bash fixture edit'
+        if not edits or not command or entry['action_id'] in yielded:
+            continue
+        check = command.split('|', 1)[0].strip().removesuffix('2>&1').rstrip()
+        signature = normalize_verification_command(check)
+        if not signature or signature[0] != 'pytest':
+            continue
+        tested = set(shlex.split(check))
+        if edits.keys().isdisjoint(tested):
+            continue
+        output = _output(entry.get('result') or entry)
+        if not re.search(r'(?m)^\s*(?:E\s+.*AssertionError|FAILED\s+.*)', output):
+            continue
+        changes = ', '.join(f'{verb} {path}' for path, verb in edits.items())
+        reports.append({'id': entry['action_id'], 'files': [], 'notification':
+            f'{_REFERENCE_HEADER} candidate fixture experiment (reference only)\n'
+            f'Candidate changes: {changes}\nCommand: {command}\n{output}'})
+    return reports
 
 
 def _match_model(proposal, outcome, context, config):
-    from ascout_policy.info_match import match_verification_calls
+    from ascout_policy.verification import match_verification_calls, verification_ran_all_commands
 
     candidate = context.get('candidate') or {}
     calls = outcome.get('tool_calls') if isinstance(outcome, dict) else None
     actions = [entry for entry in context.get('candidate_results', []) if entry.get('tool_name')]
     predicted = (proposal.get('payload') or {}).get('tool_calls') or []
     proactive = (proposal.get('provenance') or {}).get('kind') == 'active_post_edit_test'
+    workspace = context.get('workspace')
+    coverage = {}
     if proactive and not candidate.get('yield_only'):
         if outcome is None:
             return {'verdict': 'indeterminate'}
-        if match_verification_calls(predicted, calls)['matched']:
-            return {'verdict': 'compatible', 'score': 1.0, 'details': {'matched_tool_calls': True}}
+        coverage = match_verification_calls(predicted, calls, workspace=workspace)
+        if coverage['matched']:
+            completed = []
+            for entry in actions[:len(predicted)]:
+                tool, args = entry['tool_name'], entry['arguments']
+                if _verification_entry(entry):
+                    if (not _completed_verification(entry, workspace)
+                            or not verification_ran_all_commands(args['command'], _succeeded(entry))):
+                        continue
+                elif not _succeeded(entry):
+                    continue
+                completed.append({'name': tool, 'arguments': args})
+            if match_verification_calls(completed, calls, workspace=workspace)['matched']:
+                return {'verdict': 'compatible', 'score': 1.0, 'details': {'matched_tool_calls': True}}
+            if len(actions) < len(predicted):
+                return {'verdict': 'indeterminate'}
 
-    workspace = context.get('workspace')
     verification = []
     current_checks, last_edit = [], None
     for entry in reversed(context.get('authority_history') or []):
@@ -611,18 +738,39 @@ def _match_model(proposal, outcome, context, config):
             last_edit = entry.get('timestamp_ms')
             break
         current_checks.extend(_history_verifications(entry, workspace))
-    for entry in actions:
+    for entry in actions[:len(predicted)] if proactive and predicted else actions:
         if _mutation(entry, workspace):
             break
         if _completed_verification(entry, workspace):
             command = entry['arguments']['command']
             if (_started_after(entry, last_edit)
-                    and not any(_started_after(check, last_edit) and _covers_verification(check, command)
+                    and not any(_started_after(check, last_edit) and _covers_verification(check, command, workspace)
                                 for check in current_checks)):
                 verification.append(entry)
-    safe = _safe_results(verification + _readonly_results(actions, calls, workspace), config,
-                         set(candidate.get('yielded_action_ids') or []))
-    return {'verdict': 'incompatible', 'score': 0.0, 'details': {'safe_results': safe}}
+    yielded = set(candidate.get('yielded_action_ids') or [])
+    details = coverage.get('details', {})
+    if not proactive and not candidate.get('yield_only') and calls:
+        return {'verdict': 'indeterminate', 'details': {'defer_references': True}}
+    if proactive:
+        failures = [entry for entry in verification
+                    if entry['action_id'] not in yielded and _failed_verification(entry)]
+        details['safe_results'] = [_precheck_failure(entry) for entry in failures]
+    else:
+        observations = context.get('authority_observations')
+        details['safe_results'] = _safe_results(
+            verification + _readonly_results(
+                actions, workspace, observations if observations is not None else context.get('authority_history') or [],
+                authority_after=last_edit, authority_summaries=observations is None), config, yielded)
+        details['safe_results'].extend(_fixture_experiments(actions, yielded))
+    source = (candidate.get('pairing') or {}).get('branch_id')
+    if source:
+        for result in details['safe_results']:
+            header, _, output = result['notification'].partition('\n')
+            result['notification'] = f"{header} [source: {source}, action: {result['id']}]\n{output}"
+    # A reference result supplies evidence for the next round. It does not
+    # establish whether the candidate's whole continuation can be accepted.
+    verdict = 'incompatible' if proactive or isinstance(outcome, dict) and calls == [] else 'indeterminate'
+    return {'verdict': verdict, 'score': 0.0, 'details': details}
 
 
 def match_proposal(data, *, policy_config, capabilities):
@@ -668,11 +816,26 @@ def _reported_test_failure(output):
         r'\bCommand exited with code [1-9]\d*\b', output, re.MULTILINE))
 
 
+def _pytest_success_summary(output):
+    import re
+
+    lines = re.sub(r'\x1b\[[0-9;]*m', '', output).strip().splitlines()
+    return bool(lines and re.fullmatch(
+        r'=*\s*(?:[1-9]\d* passed(?:, \d+ [a-z ]+)*(?: in [\d.]+s)?)\s*=*', lines[-1])
+        and not _reported_test_failure(output))
+
+
+def _empty_verification(output):
+    import re
+
+    return bool(re.search(r'(?im)\bno tests ran\b|\bcollected 0 items\b', output))
+
+
 def _verification_pass_reported(command, output):
     import re
     from ascout_policy.info_match import verification_masks_exit
 
-    if _reported_test_failure(output):
+    if _reported_test_failure(output) or _empty_verification(output):
         return False
     if not verification_masks_exit(command):
         return True
@@ -683,66 +846,15 @@ def _verification_pass_reported(command, output):
         lines[-1]))
 
 
+def _passed_verification(entry, workspace=None):
+    result = entry.get('result') or entry
+    return (_completed_verification(entry, workspace) and _succeeded(entry)
+            and _verification_exit_code(result) in (None, 0) and not _failed_verification(entry)
+            and _verification_pass_reported(entry['arguments']['command'], _output(result)))
+
+
 def _passing_verification(entry, mutation, workspace=None):
-    return (_started_after(entry, mutation.get('timestamp_ms')) and _completed_verification(entry, workspace)
-            and _succeeded(entry) and _verification_pass_reported(
-                entry['arguments']['command'], _output(entry.get('result') or entry)))
-
-
-def _verified_files(actions, workspace, config):
-    from posixpath import isabs, normpath, relpath
-    from textwrap import shorten
-
-    latest, mutation, verification = {}, None, None
-    for entry in actions:
-        name, args = entry['tool_name'], entry.get('arguments') or {}
-        if name in ('edit', 'write') and not _succeeded(entry):
-            return []
-        if _mutation(entry, workspace):
-            mutation, verification = entry, None
-            if name in ('edit', 'write'):
-                path = normpath(args['path'])
-                if isabs(path):
-                    if not workspace:
-                        continue
-                    path = relpath(path, workspace)
-                if path != '..' and not path.startswith('../'):
-                    latest[path] = entry
-        elif mutation and _passing_verification(entry, mutation, workspace):
-            verification = entry
-    if not latest or verification is None:
-        return []
-
-    def preview(value):
-        return shorten(str(value or ''), width=160, placeholder='…')
-
-    results = []
-    for path, entry in latest.items():
-        args = entry['arguments']
-        if entry['tool_name'] == 'edit':
-            edits = args.get('edits') or [args]
-            change = '; '.join(f'{preview(edit.get("oldText"))!r} → {preview(edit.get("newText"))!r}'
-                               for edit in edits[:3])
-        else:
-            change = f'wrote {preview(args.get("content"))!r}'
-        results.append({'id': entry['action_id'], 'notification': f'{path}: {change}'})
-    command = verification['arguments']['command']
-    output = _verification_notification(verification.get('result') or verification,
-                                        config.get('verification_output_chars', 20_000))
-    results.append({'id': verification['action_id'], 'files': [], 'notification':
-                    'Changes produced by a fast speculative candidate passed local workspace verification. '
-                    'Review logic and edge cases before finalizing.\n' + command + '\n' + output})
-    return results
-
-
-def _verification_notification(outcome, limit):
-    output = _output(outcome)
-    if len(output) > limit:
-        marker = '\n…\n'
-        budget = max(0, limit - len(marker))
-        head, tail = budget // 2, budget - budget // 2
-        output = output[:head] + marker + (output[-tail:] if tail else '')
-    return 'Real verification output:\n' + output
+    return _started_after(entry, mutation.get('timestamp_ms')) and _passed_verification(entry, workspace)
 
 
 def dispose(data, *, policy_config, capabilities):
@@ -758,16 +870,16 @@ def dispose(data, *, policy_config, capabilities):
     fast = model != authority_model if model else bool(provenance.get('uses_candidate_model'))
     accepted = resolution == 'accepted'
     if accepted and not fast:
-        action = {'intent': 'Promote'}
-        if isinstance(outcome, dict) and not details.get('matched_tool_calls'):
-            action['notification'] = _verification_notification(
-                outcome, policy_config.get('verification_output_chars', 20_000))
-        return {'actions': [action]}
+        return {'actions': [{'intent': 'Promote'}]}
 
     if resolution in ('extent_reached', 'indeterminate') and outcome is None and not candidate.get('yield_only'):
         return {'actions': []}
 
-    actions = [entry for entry in context.get('candidate_results', []) if entry.get('tool_name')]
+    if outcome is None:
+        # A stopped pre-check can still have a useful diagnostic at final settlement.
+        outcome = {} if resolution in ('preempted', 'extent_reached', 'rejected') else None
+    if details.get('defer_references'):
+        return {'actions': [{'intent': 'Yield', 'results': []}]}
     safe = details.get('safe_results')
     if safe is None:
         safe = _match_model(proposal, outcome, context, policy_config).get('details', {}).get('safe_results', [])
@@ -775,13 +887,13 @@ def dispose(data, *, policy_config, capabilities):
     stopped = (resolution in ('preempted', 'extent_reached')
                or branch.get('status') == {'blocked': 'extent_reached'}
                or (branch.get('execution_state') or {}).get('turn_active') is False)
-    if not accepted and not stopped and candidate.get('speculation_kind') == 'model_inference':
-        explore = provenance.get('kind') != 'active_post_edit_test'
-        active_test = any(map(_verification_entry, candidate.get('active_tools') or []))
-        if explore or candidate.get('yield_only') or active_test:
+    if not accepted and provenance.get('kind') == 'active_post_edit_test':
+        if not stopped and any(map(_verification_entry, candidate.get('active_tools') or [])):
             return {'actions': [{'intent': 'Yield', 'results': safe}]}
-    files = _verified_files(actions, context.get('workspace'), policy_config) if fast else []
-    results = files + safe
-    if not results:
+        return {'actions': ([{'intent': 'Salvage', 'results': safe}] if safe else []) + [discard]}
+    if not accepted and candidate.get('speculation_kind') == 'model_inference' and (
+            not stopped or candidate.get('round_boundary')):
+        return {'actions': [{'intent': 'Yield', 'results': safe}]}
+    if not safe:
         return {'actions': [discard]}
-    return {'actions': [{'intent': 'Salvage', 'results': results}] + ([] if accepted else [discard])}
+    return {'actions': [{'intent': 'Salvage', 'results': safe}] + ([] if accepted else [discard])}

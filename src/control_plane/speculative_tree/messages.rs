@@ -460,6 +460,9 @@ impl SpeculativeTree {
                     &mut pending_commands,
                 )?;
             }
+            (ActionKind::ModelInference, status) => {
+                self.fail_model_outcome(&branch_id, &action_id, status, &mut pending_commands)?;
+            }
             _ => {}
         }
         self.finish_action(&branch_id, &action_id, action_kind, status, timestamp_ms)?;
@@ -515,6 +518,53 @@ impl SpeculativeTree {
         Ok(())
     }
 
+    fn fail_model_outcome(
+        &mut self,
+        branch_id: &str,
+        action_id: &str,
+        status: ActionStatus,
+        pending_commands: &mut Vec<AgentCommand>,
+    ) -> io::Result<()> {
+        let waiting = self.branch(branch_id)?.pending_operations.iter().any(|op| {
+            op.kind == OperationKind::Tool
+                && op.operation_id == action_id
+                && op.status == OperationStatus::Requested
+        });
+        let mut actions = ControlActions::default();
+        let mut release = false;
+        let ids: Vec<_> = self.chances.values().filter(|chance| {
+            chance.parent_branch_id == branch_id
+                && chance.operation_id == action_id
+                && matches!(chance.authority, AuthorityState::NotRequested | AuthorityState::Fetching)
+        }).map(|chance| chance.chance_id.clone()).collect();
+        let reason = format!("Authority model inference {status:?}");
+        for id in ids {
+            let chance = self.chance(&id)?;
+            release |= chance.authority == AuthorityState::Fetching && self.chance_waiting_live(chance);
+            let terminal = chance.stage.is_terminal();
+            self.change_authority_state(&id, AuthorityState::Unavailable)?;
+            if !terminal {
+                self.change_chance_stage(&id, ChanceStage::Discarded(DiscardedReason::Failed), &reason)?;
+                self.discard_chance_candidates(&id, DiscardedReason::Failed, &reason, &mut actions)?;
+            }
+        }
+        if waiting {
+            self.complete_operation(branch_id, Some(action_id), OperationStatus::Failed)?;
+        }
+        if self.model_inference_boundary.as_ref().is_some_and(|(parent, operation, _)| {
+            parent == branch_id && operation == action_id
+        }) {
+            self.model_inference_boundary = None;
+            self.yield_boundary_results.clear();
+        }
+        if release {
+            // A failed stream can leave the adapter's post-inference hold in place.
+            actions.commands.push(self.resolve_pending(branch_id, action_id, serde_json::json!({"phase":"continue"}))?);
+        }
+        pending_commands.extend(actions.commands);
+        Ok(())
+    }
+
     fn handle_model_outcome(
         &mut self,
         branch_id: &str,
@@ -544,13 +594,14 @@ impl SpeculativeTree {
                 continue;
             }
             self.change_chance_stage(&id, ChanceStage::Resolving, "Model authority arrived")?;
-            // Authority arrival closes the model Proposal window before later completions.
+            let has_tools = result["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
+            // Without an Authority tool round there is no boundary for a late model to feed.
             let unfinished: Vec<_> = self
                 .chance(&id)?
                 .branch_ids
                 .iter()
                 .filter(|candidate| {
-                    self.branch_proposal(candidate).is_none()
+                    !has_tools && self.branch_proposal(candidate).is_none()
                         && self.branches.get(*candidate).is_some_and(|branch| {
                             branch.status.is_live_candidate()
                                 && branch.pending_operations.iter().any(|operation| {
@@ -689,6 +740,11 @@ impl SpeculativeTree {
     ) -> io::Result<Vec<AgentCommand>> {
         if task_id != self.execution_id {
             return Err(invalid_input("action task does not match tree"));
+        }
+        if action_kind == ActionKind::ModelInference && self.yield_prepared_model.as_ref()
+            .is_some_and(|(parent, operation)| parent == branch_id && operation == &action_id)
+        {
+            self.yield_prepared_model = None;
         }
         let commands = self.register_action(branch_id, action_id, ActionRecord {
             action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms),

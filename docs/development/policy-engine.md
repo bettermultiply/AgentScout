@@ -244,6 +244,7 @@ def extent(data, *, policy_config, capabilities):
 
 每次求值新建 namespace 已被否定，替代机制未选，现有 bubblewrap 路径仍是未替换的原型。
 control plane 入口仍内嵌 Pi 启动参数；目标是入口不内嵌产品启动参数，由 UI 提供，通道尚未实现。
+读取阶段的轮次级权威历史更新、候选继承和旧候选取消时序尚未完成完整端到端验证。当前已验证 Policy 对伪造工具事件按 Authority 请求、Authority 实际输出和候选已见内容去重，并按文件范围裁剪部分重合读取。Coding 策略已删除字符数和结果项数限制。
 
 ## 配置目录与启动检查
 
@@ -255,7 +256,7 @@ Policy 不新增 backend 列表。`PolicyEngine::confirm_backends` 读取该 Pol
 
 调用方迁移：主入口、回放入口和五份本地 fixture 已切换到配置/session 路径，fixture 使用私有 HOME 配置、不写用户主目录。fixture 在启动 Runtime 前同步复制 workspace，消除 stderr 通知后的复制竞态。恢复中的 `launch evaluation: Broken pipe` 根因是缓存 worker 的 `--die-with-parent` 随创建线程退出杀死进程；由 Worker 的 Drop 负责清理后，新增线程退出回归测试通过（原实现先复现失败，日志 `/tmp/ascout-worker-before.log`）。最终 `cargo check --all-targets`、当时的 Rust 测试集 通过；`node --test tests/recovery-active.mjs tests/recovery-filesystem.mjs` 6/6 通过，日志 `/tmp/ascout-recovery-final.log`。回放新 session 必须选 `--policy NAME`，不加载源 session artifact；下游外部脚本仍需按新接口核查。
 
-`predict.chance_context` 携带工具参数，`process_context` 携带工作区路径 `workspace`、`observation`、`steps_completed`、`authority_active_tools` 和与 `select.scheduling_context.active_branches` 同构的 `active_branches`。策略可用 `history: {mode: transcript_tail, max_entries: 30}` 声明历史投影，或用 `match.outcome: tool_output` 声明真实输出。历史保留自定义消息的 `custom_type`，供 Policy 区分已交付的通知与普通消息；声明历史后，`match` 和 `dispose` 也可读取同样有界的 `authority_history`。`rebalance` 的分支视图另提供 `started_at_ms`（毫秒整数）与 `speculation_kind`（`model_inference` 或 `tool_execution`）。`scheduling_context.authority_recent_actions` 复用有界的最近已完成动作摘要，包含 `timestamp_ms`、已知时的 `started_at_ms`、`tool_name`、`arguments` 和 `status`。`authority_active_tools` 仅列出正在运行的工具及其 `tool_name` 和 `arguments`。阶段识别和是否抢占由 Policy 决定。工具完成会刷新调度事实，即使分支状态没有变化。
+`predict.chance_context` 携带工具参数，`process_context` 携带工作区路径 `workspace`、`observation`、`steps_completed`、`authority_active_tools` 和与 `select.scheduling_context.active_branches` 同构的 `active_branches`。策略可用 `history: {mode: transcript_tail, max_entries: 30}` 声明历史投影，或用 `match.outcome: tool_output` 声明真实输出。历史保留自定义消息的 `custom_type`，供 Policy 区分已交付的通知与普通消息。声明历史后，`match` 和 `dispose` 可读取同样有界的 `authority_history`，以及来自工具完成事实和已交付候选结果的 `authority_observations`。后者保留请求与输出，供 Policy 比较内容；`source_branch_id` 区分候选通知，`notification` 是当时交付的文字。候选夹具实验可带校验命令和断言差异作为参考，不进入权威验证。`rebalance` 的分支视图另提供 `started_at_ms`（毫秒整数）与 `speculation_kind`（`model_inference` 或 `tool_execution`）。`scheduling_context.authority_recent_actions` 复用有界的最近已完成动作摘要，包含 `timestamp_ms`、已知时的 `started_at_ms`、`tool_name`、`arguments` 和 `status`。`authority_active_tools` 仅列出正在运行的工具及其 `tool_name` 和 `arguments`。阶段识别和是否抢占由 Policy 决定。工具完成会刷新调度事实，即使分支状态没有变化。
 
 `match` 和 `dispose` 的 `candidate_results` 为已完成动作提供 `action_id`、`action_kind`、`status`、`timestamp_ms` 和 `result`，已知时也包含 `started_at_ms`。工具项另提供工具名称、参数和相关详情，模型推理项的 `result.content` 可包含文本和思考内容。Policy 可用 `Salvage` 或 `Yield` 选择交付工具结果和成功的模型推理输出。模型项必须显式传入 `files: []`，`Yield` 的所有项均使用空文件列表。文件级 `Salvage` 仅交付 Runtime 回执确认的结果，即使原 Chance 已结束也可向原 Authority 结算停止的 `yield_only` 候选，且无需改变 Chance 的赢家。
 
@@ -263,22 +264,28 @@ Policy 不新增 backend 列表。`PolicyEngine::confirm_backends` 读取该 Pol
 
 ### Coding 策略的三阶段循环
 
-`explore` 默认启动快模型候选，直接沿用 Authority 的 session 历史进行推理，不注入任务引导。活跃的探索候选会使同类预测弃权。进入 `yield_only` 后，候选继续执行本轮剩余工具，在下一次模型推理前由 `extent` 停下。Authority 的下一轮可同时启动新的探索候选。停止候选在下一次 Authority 模型边界或任务收尾时用 `Salvage + Discard` 结算。工具失败阈值、工作区进展和容量仍由 `rebalance` 处理。
+`explore` 默认启动快模型候选，沿用 Authority 的 session 历史进行推理。活跃的探索候选会使同类预测弃权。进入 `yield_only` 后，候选继续执行本轮剩余工具，在下一次模型推理前由 `extent` 停下。Authority 的下一轮可同时启动新的探索候选。停止候选在下一次 Authority 模型边界或任务收尾时用 `Salvage + Discard` 结算。工具失败阈值、工作区进展和容量仍由 `rebalance` 处理。抢占后的 `dispose` 求值若因分支状态变化而过期，控制面用最新状态重新评估 `rebalance`。
 
-`predict.policy_config.share_inflight_commands` 默认为 `false`。开启时，Policy 可将其他候选正在运行的命令附在新候选的 `candidate_guidance` 中。Pi 在候选推理请求的消息数组末尾追加一条 `user` 消息，让提示紧邻 Proposal 或最新消息，并保留与 Authority 共享的提示缓存前缀。提示不会写入 session 或 transcript，`Promote` 后的请求也不会携带提示。
+`modify_early` 与 `modify_ready` 都可以在工作区有未验证修改时启动改后测试。`predict` 把最近动作、文件路径和已知主验证命令交给授权的辅助模型，让模型判断 Authority 是否即将验证并给出验证命令。同类候选或 Authority 验证在途时不重复启动。示例策略为每次求值授权一笔 `deepseek/deepseek-flash` 请求，求值期限 10 秒，单笔模型请求期限 3.5 秒，以便模型服务不可用时仍能返回回退结果。没有授权或调用失败时，`modify_ready` 仅在最近一个工具动作完成修改时复用已知命令。`modify_early` 按 `speculate_early_modify` 回退，可通过 `early_modify_candidate_model` 和 `early_modify_candidate_thinking` 覆盖默认候选设置。
 
-`modify_early` 在已修改工作区且尚未识别主验证命令时，默认启动快模型候选，直接沿用 Authority 的 session 历史进行推理，不注入任务引导。可通过 `early_modify_candidate_model` 和 `early_modify_candidate_thinking` 覆盖默认候选设置。Authority 已在运行验证，或有未进入 `yield_only` 的模型推理候选或主动改后测试候选时，策略弃权。
+Coding Policy 的 `launch` 恒为 `True`，控制面可在 `predict` 等待辅助模型时启动 Authority。编译后能确认不依赖 `candidate_view` 的 `launch` 可使用同一调度路径。预测弃权或失败后，控制面仍会释放已启动 Authority 的结果等待点。
 
-`modify_ready` 可用已知工作区主验证命令启动改后测试，工具批次完成后停在下一次模型推理前。只有源代码或测试文件的修改才会重新触发改后测试。重定向到 `/dev/null`、写入工作区外的 `/tmp` 或工作区顶层隐藏目录下的临时文件，不算源代码修改，也不会阻止交付后续只读结果。
+改后测试直接把预测的验证命令注入候选，验证结束后的第一次模型边界检查工具退出状态和输出。成功时允许候选再运行一轮 Authority 模型推理，包含这一轮的工具或纯文本。验证失败或调用出错时在第一次边界停止。重定向到 `/dev/null`、写入工作区外的 `/tmp` 或工作区顶层已识别的隐藏临时目录仍按临时环境处理。
 
 最后一次修改后的工作区验证覆盖当前命令或主验证命令时，无论测试通过还是失败，Authority 接下来的只读排查都回到 `explore`。调用错误不算完成验证。已交付的推测验证通知也计入历史；已有改后测试候选在运行时不再启动同类候选，文件未变且已有覆盖该命令的结果时不重复交付。再次修改后可以启动新的验证。
 
-任何 `model_inference` 候选在自身首次修改工作区之前取得的有效工作区验证输出，无论通过还是失败，都可通过 `Yield` 或 `Salvage` 交付。验证须在 Authority 最近一次修改之后开始。Authority 已有覆盖该命令的结果、该结果已交付，或同批中有更新的相同命令结果时，策略去重。候选修改后的验证仅作为终止时移交已验证文件的依据。
+探索和修改候选在自身首次修改工作区之前取得的有效验证输出，可通过 `Yield` 或 `Salvage` 原样交付。验证须在 Authority 最近一次修改之后开始。Authority 已有覆盖该命令的结果、输出已经交付，或同批已有更新的相同命令结果时，策略去重。候选修改后的输出留在该候选会话内。
 
-`verify` 识别带有 `TMPDIR`、`SPHINX_TEST_TEMPDIR` 等环境变量前缀的验证命令，临时目录赋值也可使用加双引号的 `$TMPDIR` 路径。`timeout` 包装以及将输出重定向到日志后用 `tail`、`head` 或 `cat` 显示同一文件的命令，会按底层测试命令识别和匹配。管道接 `tail` 或 `head` 也使用同一签名。分号或管道末尾的显示命令可能掩盖测试退出码。策略检查输出中的失败标记，有明确失败的报告仍可交付为已完成的失败验证。显示命令掩盖退出码时，策略要求输出末尾有可识别的成功摘要，才允许依据结果晋升候选或移交文件。
+提前验证候选只有在实际完成的工具调用覆盖 Authority 的整批请求时才可晋升。未匹配的成功验证直接丢弃。候选发现真实测试或编译失败，且 Authority 期间没有再次修改工作区时，策略以结果的 `action_id` 去重，交付验证命令和完整的实际输出。Coding Policy 的只读和验证通知以 `Additional message for reference:` 为标题，后接工具与目标，以及取得的输出。
+
+`verify` 使用内置 `ascout_policy.verification` 比较测试、编译和类型检查命令，也支持 `-k` 和单测。匹配忽略已知的展示、缓存、临时路径以及环境准备差异，保留影响验证范围的参数。复合命令和多工具批次分别核对验证与只读观察，缺少 `git diff` 等 Authority 请求的观察时便不晋升。模块也识别可静态确认的 `pytest.main` 和运行 pytest 的 `subprocess` 内联包装，支持 `Path.glob` 与 shell glob 的覆盖比较。`timeout` 和已知的日志显示包装保留原命令执行，匹配使用底层检查。退出码可能被显示命令或内联包装掩盖时，策略结合失败标记和明确的成功摘要判断验证结果。
 
 Policy 逐步解析验证命令的 `cd`，识别工作区绝对根路径及其可见子目录。策略对进入隐藏目录或离开工作区的比较验证弃权，原命令继续由 Authority 执行。`extent` 从 `process_state.semantic_facts.workspace` 读取工作区路径。只读结果去重将工作区内的绝对 `cd` 和文件参数转换为工作区相对路径，例如 `cd <workspace> && sed ...` 的文件范围可以与 Authority 的相对路径读取合并。
 
-工作区验证的候选可继续推理和修改。`fail_candidate_guidance` 仅用于 `Fail` 预测占位，告知候选验证已失败、真实输出尚未到达，并要求候选将失败视为真实，在检查或编辑代码之前不重跑验证命令。若从未修改文件，或最后一次修改之后已有成功的工作区验证，`extent` 会在新的验证命令前停止。修改后尚未通过验证的候选可以运行工作区测试。范围上限默认是 12 个完整轮次。
+工作区验证的候选可继续推理和修改。`Fail` 的原生工具结果占位标记命令以非零状态退出。`fail_candidate_guidance` 说明错误输出未取得，并要求候选直接检查问题、不要重跑该命令。若从未修改文件，或最后一次修改之后已有成功的工作区验证，`extent` 会在新的验证命令前停止。修改后尚未通过验证的候选可以运行工作区测试。范围上限默认是 12 个完整轮次。
 
-使用 Authority 模型的候选在 `accepted` 裁决下仍可 `Promote`。快模型候选的 `Yield` 仅交付通知。终止的快模型候选只有在至少一次 `edit` 或 `write` 成功、没有失败的 `edit` 或 `write`，且最后一次修改后有成功并无调用错误的工作区验证时，才可通过 `Salvage` 移交文件。Policy 按路径选择最新的成功修改，附上改动摘要，以及通过的验证命令和输出，提醒 Authority 在定稿前审查逻辑与边界情况。Runtime 逐结果检查文件冲突并保留 Authority 的冲突改动。未满足验收标准时，只回收适用的只读或诊断通知。适用的修改前只读结果扣除 Authority 已请求部分后按完整输出交付。Coding 策略每批最多 4 项，不设字符上限；其他配置可显式指定正整数 `safe_result_chars` 或 `safe_result_count`。
+使用 Authority 模型的候选在 `accepted` 裁决下仍可 `Promote`。验证结果命中时，Pi 使用原生工具结果替换候选会话中的占位。快模型候选的 `Yield` 和 `Salvage` 使用 `files: []`，只交付适用的只读结果或诊断。
+
+只读交付沿用候选首次工作区修改前的结果。交付前扫描该候选的整批结果：如果一次读取或带文件路径和行号的搜索命中与 Authority 的同一行原文不同，就屏蔽该文件在批次中所有输出，包括冲突前后取得的不重叠范围。可逐行确认出处的搜索可保留其他文件；可能包含冲突文件的不可分复合输出整条不发；独立结果继续去重和交付。判断冲突只使用 Authority 自己的实际工具输出，不使用历史摘要、候选参考或诊断；按策略已知的 Authority 最近一次工作区修改划分实际读取版本。已交付参考仍可用于去重。
+
+Pi 对仅含连续、独立的 `sed -n` 字面文件行范围读取的命令，在同一工具调用内分别执行各段并记录边界。策略用各段的真实输出和命令参数定位文件，短文件和重复文本不影响归属；交付不重新读取文件。其他复合 shell 命令仍走原执行路径，不从混合文本猜边界。失败、截断或无法可靠定位到文件行号的输出不建立冲突证据；已知文件冲突时仍按命令范围屏蔽可能包含该文件的不可分输出。

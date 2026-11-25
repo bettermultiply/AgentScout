@@ -33,6 +33,130 @@ fn selection_tree() -> SpeculativeTree {
 }
 
 #[test]
+fn independent_launch_releases_authority_once_when_predict_produces_no_candidate() {
+    for kind in [ActionKind::ToolExecution, ActionKind::ModelInference] {
+        for authority_first in [false, true] {
+            for predict_failed in [false, true] {
+                let mut tree = selection_tree();
+                let capabilities = RuntimeCapabilities::default();
+                admit(&mut tree, "op", kind);
+                let (select, _) = tree.progress(&capabilities).unwrap().operations.into_iter()
+                    .find(|(_, work)| matches!(work, ControlOperation::Select(_))).unwrap();
+                let (predict, _) = tree.complete_work(select, Ok(ControlResult::Selected(vec!["chance-1".into()])))
+                    .unwrap().operations.into_iter()
+                    .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap();
+                let is_launch = |(_, work): &(u64, ControlOperation)| matches!(work, ControlOperation::Launch(_));
+                assert!(!tree.progress(&capabilities).unwrap().operations.iter().any(is_launch));
+                let (launch, _) = tree.progress_with_launch(&capabilities, true).unwrap().operations
+                    .into_iter().find(is_launch).unwrap();
+                assert!(!tree.progress_with_launch(&capabilities, true).unwrap().operations.iter().any(is_launch));
+                let mut commands = tree.complete_work(launch, Ok(ControlResult::Launch(true))).unwrap().commands;
+                assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Fetching);
+                tree.handle_message(AgentMessage::ActionStarted {
+                    task_id: "task-1".into(), branch_id: "authority".into(), action_id: "op".into(),
+                    action_kind: kind, name: "test".into(), arguments: json!({}),
+                    parent_action_id: None, checkpoint: None, timestamp_ms: 2,
+                }).unwrap();
+                let finish = |tree: &mut SpeculativeTree| tree.handle_message(AgentMessage::ActionFinished {
+                    task_id: "task-1".into(), branch_id: "authority".into(), action_id: "op".into(),
+                    action_kind: kind, status: ActionStatus::Succeeded, result: json!({"tool_calls": []}),
+                    evidence: None, timestamp_ms: 3,
+                }).unwrap();
+                if authority_first {
+                    commands.extend(finish(&mut tree));
+                    commands.extend(tree.progress_with_launch(&capabilities, true).unwrap().commands);
+                }
+                let prediction = if predict_failed { Err("predict failed".into()) }
+                    else { Ok(ControlResult::Abstain(None)) };
+                commands.extend(tree.complete_work(predict, prediction).unwrap().commands);
+                if !authority_first {
+                    commands.extend(finish(&mut tree));
+                }
+                assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Arrived);
+                for _ in 0..2 {
+                    commands.extend(tree.progress_with_launch(&capabilities, true).unwrap().commands);
+                }
+                let phases: Vec<_> = commands.iter().filter_map(|command| match command {
+                    AgentCommand::ResolvePending { operation_id, outcome: Some(value), .. }
+                        if operation_id == "op" => Some(value.clone()),
+                    _ => None,
+                }).collect();
+                assert_eq!(phases, [json!({"phase":"execute"}), json!({"phase":"continue"})],
+                    "{kind:?}, authority_first={authority_first}, predict_failed={predict_failed}");
+            }
+        }
+    }
+}
+
+#[test]
+fn terminal_model_inference_retires_its_deadline() {
+    for status in [ActionStatus::Failed, ActionStatus::Cancelled] {
+        let mut tree = selection_tree();
+        admit(&mut tree, "model-23", ActionKind::ModelInference);
+        tree.change_chance_stage("chance-1", ChanceStage::Running, "test setup")
+            .unwrap();
+        let AgentCommand::StartCandidate { branch_id: candidate, .. } =
+            tree.start_candidate("chance-1", json!("guess")).unwrap()
+        else {
+            unreachable!()
+        };
+        tree.change_authority_state("chance-1", AuthorityState::Fetching)
+            .unwrap();
+        let started = |id: &str| AgentMessage::ActionStarted {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: id.into(),
+            action_kind: ActionKind::ModelInference, name: "model".into(),
+            arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 36_899,
+        };
+        tree.handle_message(started("model-23")).unwrap();
+        let finished = AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-23".into(),
+            action_kind: ActionKind::ModelInference, status, result: json!({"tool_calls": []}),
+            evidence: None, timestamp_ms: 51_052,
+        };
+        // Recovery cancellation ends the model stream, even while runtime tools
+        // may have separate receipts to replay.
+        if status == ActionStatus::Cancelled {
+            tree.load_recovery();
+        }
+        let commands = tree.handle_message(finished.clone()).unwrap();
+        tree.continue_recovery(60_000);
+        assert!(tree.handle_message(finished).unwrap().is_empty());
+
+        let expire = |tree: &mut SpeculativeTree, id: &str| {
+            tree.branch_mut("authority").unwrap().pending_operations.iter_mut()
+                .find(|op| op.operation_id == id).unwrap().deadline_at = Some(0);
+        };
+        expire(&mut tree, "model-23");
+        tree.check_command_deadlines().unwrap();
+        assert!(tree.branches["authority"].pending_operations.iter().any(|op|
+            op.operation_id == "model-23" && op.status == OperationStatus::Failed));
+        assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Unavailable);
+        assert_eq!(tree.chances["chance-1"].stage, ChanceStage::Discarded(DiscardedReason::Failed));
+        assert!(tree.chances["chance-1"].authority_outcome.is_none());
+        assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarding);
+        assert!(commands.iter().any(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == &candidate)));
+        assert!(commands.iter().any(|cmd| matches!(cmd, AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
+            if operation_id == "model-23" && *outcome == json!({"phase":"continue"}))));
+
+        admit(&mut tree, "model-24", ActionKind::ModelInference);
+        tree.change_authority_state("chance-2", AuthorityState::Fetching).unwrap();
+        tree.handle_message(started("model-24")).unwrap();
+        expire(&mut tree, "model-24");
+        let error = tree.check_command_deadlines().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "Tool model-24 timed out for authority");
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-24".into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            result: json!("real retry result"), evidence: None, timestamp_ms: 65_000,
+        }).unwrap();
+        assert_eq!(tree.chances["chance-2"].authority, AuthorityState::Arrived);
+        assert_eq!(tree.chances["chance-2"].authority_outcome, Some(json!("real retry result")));
+        assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Unavailable);
+    }
+}
+
+#[test]
 fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
     for kind in [ActionKind::ToolExecution, ActionKind::ModelInference] {
         let mut tree = selection_tree();

@@ -72,7 +72,7 @@ Branch cancellation 与 Execute 使用同一 admission 锁：开始取消时推�
 2. Hook 通过当前 Policy 的 `admit.opportunity_pass`／`admit.feasibility_pass` 判断是否有机会。Policy 的 `predict` 返回 `branch_model` 及候选模型（当前实现从 Policy artifact 的场景选择该模型），而不是由 control plane 或 Pi 硬编码模型选择。
 3. control plane 先按该等待点建立候选 Branch，再让候选使用指定模型继续推理；候选模型产生的 assistant 结果中，完整的 `tool_calls` 列表是比较输入。当前语义不是先创建一个只作占位的 Proposal 再补候选产出：候选先启动，模型完成后才以完整调用列表形成可比较的结果。
 4. 完整列表参与匹配：调用名称、参数以及调用数量／顺序均属于候选与权威模型调用列表的比较范围；不能只比较第一个调用，也不能用普通文本、思考文本或其他 assistant 输出判定命中。未满足确定等价规则的调用列表不能 Promote。
-5. `branch_model` 的 `predict` 可以返回 `candidate_guidance`。Pi 只将该文本加入候选模型的单次请求，不把它写入公共提示或会话历史。候选恢复为权威模型后（包括 Promote），后续推理不再附带该文本。
+5. `predict` 可以为候选返回 `candidate_guidance`。Pi 只将该文本加入候选模型的单次请求，不把它写入公共提示或会话历史。候选恢复为权威模型后（包括 Promote），后续推理不再附带该文本。
 6. 候选的模型推理和工具调用在 Promote 前仍受候选生命周期约束。候选不能把工具效果写入权威路径；Promote 只保留一个胜者并切换后续权威会话，旧 Parent 与其他候选按既有清理流程处置；Discard 取消并清理该候选，未验证输出不进入主对话。
 
 上述语义只说明当前已接通的模型投机接缝，不表示已经解决所有模型投机策略问题。调用列表等价的规范化／语义相似规则、多模型成本与失败回退仍由 `Discussion.md` 第 40 项保留为未决问题。
@@ -143,7 +143,7 @@ Policy 的 `predict` 通过现有 proposal `payload` 交付预测值。Pi 在实
 - rollback 的跨仓库 Git ref／object 与 NLE 外部运行资源迁移暂不在当前范围，同仓库快照关联与恢复已验证；最终 session 能恢复对话历史不等于已证明工具、环境和外部资源可完整继续。
 - 历史重挂后，系统外导出按原生 session/events 还原请求关系；正常运行不计算或保存回放专用键，还原算法与验证边界见 [回放](replay.md)。
 
-原始运行上下文与整理后恢复上下文可能不同，是用户接受的历史含义变化，不把二者相同列为验收承诺。是否向 winner 追加真实结果通知交由 Policy，默认完全不追加，不发送空消息；既有 dispose／Promote 承载可选 `notification`，不新增 Policy 名称或类别。
+工具结果预测命中并晋升为 Authority 时，Pi 按 `toolCallId` 在候选内存会话和等待推理的请求中替换该批结果，使用原 Authority 的原生 `toolResult`，保留 `content`、`isError` 和 `details`。历史整理沿用原生 entry ID 和父引用，恢复时从该批真实结果重建上下文。Coding Policy 的工具结果晋升使用这条路径。其他 Policy 仍可通过 `dispose`／`Promote` 提供可选的 `notification`。
 
 2026-11-13 实现进展：Pi 分支现在由独立的原生持久 `SessionManager` 文件承载，复制原生 entry 后在独立 manager 选择 checkpoint，保留原生 entry ID 及 compaction/custom 等非 message entry。Pi 的 `createBranchedSession` 会修改 receiver 并重建 label ID，不能在活跃 manager 上调用；此处保留完整索引以免丢失旁支引用。候选在待决工具 checkpoint 建立，不等待整个 turn。`message_end` 只在 Pi 已落盘后读取对应 native entry，避免重复写入 message。Instrumentation 先校验父引用，再写入临时汇总文件并替换最终文件；源分支失败时保留，活跃 winner 不删除。回放导出不能直接使用重挂后的父链。
 
@@ -151,7 +151,11 @@ Policy 的 `predict` 通过现有 proposal `payload` 交付预测值。Pi 在实
 
 后续审查已补上同仓库独立真实 Pi 文件任务继续及临时 Git 实际 rollback 恢复，并修复结果误选、候选重挂路径、独立重开位置和异步 shutdown 记录遗漏。跨仓库 Git ref/object、NLE 外部资源迁移不在当前范围（暂缓），不能把复制 session 文件当作完整 `pi-code-rollback` 支持。compaction 摘要已确认保留原文，不阻塞汇总或满足其他条件后的源清理，不重新生成摘要。
 
-### 4.1 Promote notification
+### 4.1 Yield 与 Promote 通知
+
+Pi 在权威工具结果完整配对后的 `beforeModelInference` 上报 `model_inference_boundary`。控制面以收到边界时的完成结果为准，依次评估同一 Authority 的候选。Pi 在等待边界完成时将 `Yield` 持久化为原生 `custom_message`，然后把相同内容加到当前模型请求。准入 checkpoint 读取写入后的 session，候选据此建立自己的原生会话。控制面在该轮先处理新候选的建立，再放行权威模型。边界等待的是已完成结果的结算，旧候选的模型和工具可继续执行。
+
+模拟 OpenAI Responses 请求对比使用原生 Authority 的 session ID 作为 `prompt_cache_key` 和 `session_id`。晋升前后键可相同，真实工具结果替换预测值时，序列从该工具输出起分歧。模拟请求可核对键和序列，provider 的缓存命中由实际服务决定。
 
 `Notifications` 跟踪已接受但未确认原生落盘的通知，以 `command_id` 关联 pending 与原生 details。发送使用 `triggerTurn:false`，不是 prompt／steer。读取源文件核对完整原生 entry 后才移除 pending 并报告 transcript；stopSession 在停止和 idle 后重试检查，失败不删除源文件、不报告 released。EOF 失败非零退出。Promote 已完成后通知失败报告既有 `adapter_capability_gap`，不伪称 Promote Failed。pending 只在进程内，不提供跨崩溃恢复保证。
 
@@ -159,7 +163,7 @@ Policy 的 `predict` 通过现有 proposal `payload` 交付预测值。Pi 在实
 
 2026-11-13 独立 adapter 审查新增 `tests/pi-notification-adapter.mjs`：真实 `main.ts` 子进程、Unix 帧协议和原生 `SessionManager`，SDK double 只模拟 `triggerTurn:false` 的运行中队列、abort、idle 及落盘事件，不模拟真实推理。9 项覆盖排队后的 cleanup／EOF／abort／自然 turn_end、缺省零通知、完整相同 `command_id` 重传（交付前后）及冲突 payload 拒绝；空闲与排队两种写失败均核对源文件保留、无通知 transcript、无虚假 released、EOF 非零退出，空闲接收失败另核对 `adapter_capability_gap(notification, failed)` 而 Promote 仍 Applied。正常 Promote 不 abort，不增加模型执行；通知重开核对正文、原生 ID 和 command_id。联合原五组共 24 项通过。Rust 协调层 8 项通过，新增两个 Chance 的 outcome／evidence 不串用检查；真实 Policy 的 context 输入与 Runtime 失败不交付沿用现有测试。本轮未发现需要生产代码修复的问题。
 
-边界：SDK double 的 shutdown／故障注入不是完整原生 Pi adapter 端到端验收；原生 Pi 双工具队列与自然下一请求由独立 SDK 测试覆盖。没有验证跨崩溃去重、全系统恢复、跨仓库／外部环境资源迁移。`display:false` 只关闭 Pi 本地展示，不阻止模型上下文或 transcript 持久化；已记录目标语义未要求强制 display=true，本轮未改动。关于 `dispose.context.authority_outcome` 的批准来源，早先“已确认”的表述缺乏独立批准依据；2026-11-13 本轮用户明确回复“同意”，批准保留该字段，向 Policy 提供对应 Chance／operation 的真实结果，不自动给模型追加消息。此批准不追认早先已确认；本轮仅文档收尾，不改实现、不重跑测试，见 `decisions.md`。
+边界：SDK double 的 shutdown／故障注入不是完整原生 Pi adapter 端到端验收；原生 Pi 双工具队列与自然下一请求由独立 SDK 测试覆盖。没有验证跨崩溃去重、全系统恢复、跨仓库／外部环境资源迁移。`display:false` 只关闭 Pi 本地展示，不阻止模型上下文或 transcript 持久化；已记录目标语义未要求强制 display=true，本轮未改动。关于 `dispose.context.authority_outcome` 的批准来源，早先“已确认”的表述缺乏独立批准依据；2026-11-13 本轮用户明确回复“同意”，批准保留该字段，向 Policy 提供对应 Chance／operation 的真实结果。此批准不追认早先已确认；本轮仅文档收尾，不改实现、不重跑测试，见 `decisions.md`。
 
 上述审查的全量 `cargo test --lib` 为 144 通过、1 失败：无关的 `send_dump_drains_large_send_stderr` 在启动临时可执行文件时报 `Text file busy (os error 26)`；立即单项复跑通过。未修改该测试或声称上述审查全量全过。`Discussion.md` 保留既有验证记录，批准来源待核对项已由本轮明确批准收敛；该文件当前被 Git 忽略，未强制纳入版本控制。
 

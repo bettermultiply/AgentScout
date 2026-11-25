@@ -88,6 +88,7 @@ type BranchProgress = {
     failedTools?: number;
     speculationKind?: 'model_inference' | 'tool_execution';
     predictionKind?: 'predicted_tool_calls' | 'branch_model' | 'tool_result';
+    activePostEditTest?: boolean;
     lastAction?: ActionSummary;
     parentStepsCompleted?: number;
     completedTools?: CompletedTool[];
@@ -252,6 +253,7 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
                         speculation_kind: branch.speculationKind,
                         yield_only: branch.yieldOnly === true,
                         prediction_kind: branch.predictionKind,
+                        active_post_edit_test: branch.activePostEditTest,
                         parent_steps_completed: branch.parentStepsCompleted,
                         next_action: {kind: point.actionKind, name: point.name, arguments: point.arguments ?? {}},
                         next_action_kind: point.actionKind, next_action_name: point.name, arguments: point.arguments ?? {},
@@ -392,7 +394,8 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
                     if (parentPolicy) policies.set(branch, parentPolicy);
                     if (!progress.has(branch)) {
                         const candidate = newProgress(progress.get(parent)?.state, true);
-                        const prediction = command.prediction as {predict?: string; kind?: string} | undefined;
+                        const prediction = command.prediction as {predict?: string; kind?: string; active_post_edit_test?: boolean} | undefined;
+                        candidate.activePostEditTest = prediction?.active_post_edit_test === true;
                         candidate.predictionKind = prediction?.predict === 'branch_model' ? 'branch_model'
                             : prediction?.kind === 'predicted_tool_calls' ? 'predicted_tool_calls' : 'tool_result';
                         candidate.speculationKind = candidate.predictionKind === 'tool_result' ? 'tool_execution' : 'model_inference';

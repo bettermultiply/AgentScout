@@ -18,6 +18,10 @@ def read(path, **args):
     return {'name': 'read', 'arguments': {'path': path, **args}}
 
 
+def observed(action, content, **fields):
+    return {'tool_name': action['name'], 'arguments': action['arguments'], 'content': content, **fields}
+
+
 class InfoMatchTests(unittest.TestCase):
     def compare(self, candidate, authority, kind, coverage):
         result = match_tool_calls(candidate, authority)
@@ -120,8 +124,9 @@ class InfoMatchTests(unittest.TestCase):
         self.compare(authority, candidate, 'info_equivalent', 1)
         self.compare([read(absolute)], [read('pkg/sub/module.py')], 'info_equivalent', 1)
         self.assertTrue(match_cumulative_info(candidate, authority)['matched'])
-        entry = {'tool_name': 'read', 'arguments': {'path': absolute}}
-        self.assertEqual(filter_novel_readonly([entry], [read('pkg/sub/module.py')]), [])
+        entry = observed(read(absolute), 'value')
+        self.assertEqual(filter_novel_readonly([entry], [observed(read('pkg/sub/module.py'), 'value')],
+                                              workspace='/tmp/run/workspace'), [])
         self.compare([read(absolute), read('/etc/hosts'), read('~/pkg/sub/module.py')],
                      [read('pkg/sub/module.py'), read('hosts')], 'partial_info', 0.5)
         self.compare([read('/one/pkg/a'), read('/two/pkg/b')],
@@ -163,12 +168,15 @@ class InfoMatchTests(unittest.TestCase):
             self.assertFalse(extract_info_set([bash(command)]).pure_readonly, command)
 
     def test_filter_novel_readonly(self):
-        candidate = [{'tool_name': 'read', 'arguments': {'path': 'same'}},
-                     {'tool_name': 'read', 'arguments': {'path': 'extra', 'limit': 3}}]
-        self.assertEqual(filter_novel_readonly(candidate, [read('same')]), [candidate[1]])
-        full = [{'tool_name': 'read', 'arguments': {'path': 'f'}}]
-        self.assertEqual(filter_novel_readonly(full, [read('f', limit=2)]), full)
-        self.assertEqual(filter_novel_readonly(full, [bash('cargo test')]), full)
+        candidate = [observed(read('same'), 'same'), observed(read('extra', limit=3), 'extra')]
+        self.assertEqual(filter_novel_readonly(candidate, [read('same')]), candidate)
+        self.assertEqual(filter_novel_readonly(candidate, [observed(read('same'), 'same')]), [candidate[1]])
+        changed = observed(read('same'), 'changed')
+        self.assertEqual(filter_novel_readonly([changed], [candidate[0]]), [])
+        self.assertEqual(filter_novel_readonly([changed, changed]), [changed])
+        compound = observed(bash("sed -n '1p' same; cat extra | sed -n '1,60p'; grep absent same"),
+                            'same\nextra\nCommand exited with code 1', status='failed')
+        self.assertEqual(filter_novel_readonly([compound], [candidate[0]]), [compound])
 
     def test_interval_difference_crops_output(self):
         for start, end, covered_start, covered_end, first, last in (
@@ -177,24 +185,68 @@ class InfoMatchTests(unittest.TestCase):
                            bash(f"sed -n '{start},{end}p' f")):
                 entry = {'tool_name': action['name'], 'arguments': action['arguments'],
                          'result': {'content': '\n'.join(map(str, range(start, end + 1)))}}
-                authority = [read('f', offset=covered_start, limit=covered_end - covered_start + 1)]
+                authority = [observed(read('f', offset=covered_start, limit=covered_end - covered_start + 1),
+                                      '\n'.join(map(str, range(covered_start, covered_end + 1))))]
                 result, = filter_novel_readonly([entry], authority)
                 self.assertEqual(result['cropped_ranges'], [(first, last)])
                 self.assertEqual(result['cropped_output'].splitlines(), list(map(str, range(first, last + 1))))
-                self.assertEqual(filter_novel_readonly([entry], [read('f')]), [])
+                self.assertEqual(filter_novel_readonly([entry], [observed(action, entry['result']['content'])]), [])
 
     def test_search_hit_difference(self):
         command = bash('rg -n needle src')
         entry = {'tool_name': 'bash', 'arguments': command['arguments'],
                  'result': {'content': 'src/f:1:needle\nsrc/f:5:needle\nsrc/g:9:needle'}}
-        result, = filter_novel_readonly([entry], [read('src/f', limit=1)],
-                                      authority_entries=[{'result': {'content': 'src/g:9:needle'}}])
-        self.assertEqual(result['cropped_output'], 'src/f:5:needle')
-        self.assertEqual(filter_novel_readonly([entry], [command]), [])
+        authority = [observed(read('src/f', limit=1), 'needle'),
+                     observed(command, 'src/f:5:other value')]
+        result, = filter_novel_readonly([entry], authority)
+        self.assertEqual(result['cropped_output'], 'src/g:9:needle')
+        self.assertEqual(filter_novel_readonly([entry], [command]), [entry])
+
+    def test_conflict_suppresses_whole_file_across_batch(self):
+        authority = [observed(read('src/f', offset=2), 'authority')]
+        conflict = observed(bash('grep -Hn candidate src/f'), 'src/f:2:candidate')
+        other_range = observed(read('./src/f', offset=4), 'not an overlapping line')
+        opaque = observed(bash('cat src/g src/f'), 'independent\nconflicting file')
+        opaque_search = observed(bash('rg candidate src'), 'src/f:candidate')
+        pipeline = observed(bash('cat src/f | head -1; cat src/h'), 'conflicting file\nother')
+        independent = observed(read('src/g'), 'independent')
+        batch = [other_range, opaque, opaque_search, pipeline, conflict, independent]
+        for entries in (batch, list(reversed(batch))):
+            self.assertEqual(filter_novel_readonly(entries, authority), [independent])
+
+    def test_compound_read_delivers_only_novel_file_with_provenance(self):
+        command = "sed -n '1,2p' a.py; sed -n '1,2p' b.py"
+        a = observed(read('a.py', limit=2), 'same')
+        parts = ['same\n', 'same\nnew b line\n']
+        entry = observed(bash(command), ''.join(parts), details={'readSegments': parts})
+        result, = filter_novel_readonly([entry], [a])
+        self.assertEqual(result['cropped_label'], 'b.py (lines 1..2)')
+        self.assertEqual(result['cropped_output'], 'same\nnew b line')
+        conflict = observed(read('a.py', limit=2), 'different')
+        result, = filter_novel_readonly([entry], [conflict])
+        self.assertEqual(result['cropped_label'], 'b.py (lines 1..2)')
+        self.assertEqual(result['cropped_output'], 'same\nnew b line')
+
+    def test_reference_and_failed_read_do_not_establish_conflict(self):
+        candidate = observed(read('f'), 'authority')
+        reference = observed(read('f'), 'reference', source_branch_id='sibling',
+                             notification='Additional message for reference: read f\nreference')
+        failed = observed(bash('rg -n reference .'), 'f:1:reference', status='failed')
+        self.assertEqual(filter_novel_readonly([candidate], [reference, failed]), [candidate])
+        self.assertEqual(filter_novel_readonly([observed(read('f'), 'reference')], [reference]), [])
+
+    def test_authority_output_deduplicates_search_hits(self):
+        command = bash('rg -n needle src')
+        candidate = {'tool_name': 'bash', 'arguments': command['arguments'],
+                     'result': {'content': 'src/f:1:needle\nsrc/f:5:needle'}}
+        authority = [{'tool_name': 'bash', 'arguments': command['arguments'],
+                      'content': 'src/f:1:needle'}]
+        self.assertEqual(filter_novel_readonly([candidate], authority), [
+            {**candidate, 'cropped_output': 'src/f:5:needle'}])
 
     def test_absolute_workspace_read_deduplication(self):
         workspace = '/var/tmp/scout/workspace'
-        authority = [bash('cat src/f.py')]
+        authority = [observed(bash('cat src/f.py'), 'a\nb')]
         for command in (f"cd {workspace} && sed -n '1,2p' src/f.py",
                         f"sed -n '1,2p' {workspace}/src/f.py",
                         f"cd {workspace}/src && sed -n '1,2p' f.py"):
@@ -244,6 +296,46 @@ class InfoMatchTests(unittest.TestCase):
         self.assertFalse(matches('mkdir -p temp && ' + plain, plain))
         self.assertFalse(match_verification_calls([bash(plain)], [bash(plain), bash('git diff --check')])['matched'])
 
+    def test_verification_batch_covers_checks_and_observations(self):
+        from ascout_policy.verification import match_verification_calls
+
+        pytest = 'pytest tests/test_example.py -k smoke'
+        wrapped = ('mkdir -p .pytest-tmp && rm -rf .pytest-tmp/old\n'
+                   'LC_ALL=C PYXIMPORT_BUILD_DIR=/tmp/build python -B -m pytest -vv --tb=short '
+                   '--disable-warnings -W ignore -p no:cacheprovider -o cache_dir=.pytest-tmp/cache '
+                   '--basetemp=.pytest-tmp --color=no --capture=sys tests/test_example.py -k smoke')
+        compile_check = 'cargo check -p example'
+        primary = [bash(f'{pytest}; git diff --check\n{compile_check}')]
+        checks = [bash(wrapped), bash(compile_check)]
+        missing = match_verification_calls(checks, primary)
+        self.assertEqual(missing['details']['missing_verifications'], 0)
+        self.assertEqual(missing['details']['missing_readonly'], [bash('git diff --check')])
+        self.assertFalse(missing['matched'])
+        for cmd in ('git diff --check; touch src.py', 'git diff --check; rm -rf .git'):
+            self.assertFalse(match_verification_calls(checks + [bash(cmd)], primary)['matched'])
+        self.assertTrue(match_verification_calls(checks + [bash('git diff --check')], primary)['matched'])
+        self.assertTrue(match_verification_calls(
+            [bash('python3 tests/runtests.py --verbosity 2 --parallel auto suite')],
+            [bash('python tests/runtests.py suite')])['matched'])
+
+    def test_inline_verification_requires_a_static_side_effect_free_script(self):
+        from ascout_policy.verification import is_verification_command, match_verification_calls
+
+        command = 'pytest tests/test_ext_autodoc*.py'
+        script = ('from pathlib import Path\nimport pytest\n'
+                  'args = [str(path) for path in sorted(Path("tests").glob("test_ext_autodoc*.py"))]\n'
+                  'raise SystemExit(pytest.main(["-q", *args]))')
+        heredoc = "python - <<'PY'\n" + script + '\nPY'
+        self.assertTrue(match_verification_calls([bash(heredoc)], [bash(command)])['matched'])
+        self.assertTrue(match_verification_calls(
+            [bash('python -c \'import subprocess; subprocess.check_call(["pytest", "tests/test_a.py"])\'')],
+            [bash('pytest tests/test_a.py')])['matched'])
+        for extra in ('Path("src.py").write_text("new")', 'exec("something")', 'other.main([])',
+                      'subprocess.run(["touch", "src.py"])'):
+            rejected = heredoc.replace('args =', extra + '\nargs =')
+            self.assertFalse(is_verification_command(rejected), extra)
+        self.assertFalse(is_verification_command(heredoc + '\nrm -rf src'))
+
     def test_workspace_temp_environment_verification(self):
         from ascout_policy.info_match import is_verification_command
 
@@ -281,7 +373,7 @@ class InfoMatchTests(unittest.TestCase):
                         status='failed', result={'content': 'verification report'})]
         candidate = {'speculation_kind': 'model_inference', 'yield_only': True,
                      'active_tools': [entries[1]], 'yielded_action_ids': []}
-        proposal = {'provenance': {'kind': 'active_post_edit_test'}}
+        proposal = {'provenance': {'kind': 'branch_model'}}
         data = {'proposal': proposal, 'outcome': outcome, 'match_context': {
             'candidate': candidate, 'candidate_results': entries}}
         for intent, resolution in (('Salvage', 'preempted'), ('Yield', 'rejected')):
@@ -316,8 +408,7 @@ class InfoMatchTests(unittest.TestCase):
     def test_filter_drops_observations_and_keeps_novel_reads_and_searches(self):
         observations = [{'tool_name': 'bash', 'arguments': {'command': command}}
                         for command in ('git status', 'ls', 'git log', 'python --version')]
-        novel = [{'tool_name': 'read', 'arguments': {'path': 'extra'}},
-                 {'tool_name': 'bash', 'arguments': {'command': 'rg token src'}}]
+        novel = [observed(read('extra'), 'output'), observed(bash('rg token src'), 'src/a:1:token')]
         for authority in ([read('same')], [bash('cargo test')]):
             with self.subTest(authority=authority):
                 self.assertEqual(filter_novel_readonly(observations + novel, authority), novel)
@@ -351,6 +442,78 @@ class CodingPolicyTests(unittest.TestCase):
         return {'action_id': id, 'tool_name': name, 'arguments': args, 'status': status,
                 'result': {'content': output}}
 
+    def test_precheck_prediction_uses_local_fake_capability_and_falls_back(self):
+        class Fake:
+            def __init__(self, reply):
+                self.reply = reply
+                self.calls = []
+
+            def model_complete(self, request):
+                self.calls.append(request)
+                if self.reply is None:
+                    raise PermissionError('fixture model unavailable')
+                return {'text': self.reply}
+
+        def predict(history, fake, **process):
+            return self.decisions['predict']({'history': history, 'chance_context': {'kind': 'model_inference'},
+                                              'process_context': process},
+                                             policy_config={'speculate_early_modify': True}, capabilities=fake)
+
+        edit = self.action('edit', 'edit', {'path': 'src.py'})
+        baseline = self.action('baseline', 'bash', {'command': 'pytest tests'}, '1 passed')
+        fake = Fake('"pytest tests/test_a.py -k smoke"')
+        result = predict([edit], fake)['proposals'][0]
+        self.assertEqual(result['payload']['tool_calls'][0], bash('pytest tests/test_a.py -k smoke'))
+        self.assertIs(result['provenance']['code_modified_by_fast_model'], False)
+        self.assertEqual(len(fake.calls), 1)
+        self.assertIn('src.py', fake.calls[0]['prompt'])
+        self.assertEqual(predict([baseline, edit], Fake('null'))['reason'], 'verification_not_ready')
+        self.assertEqual(predict([baseline, edit], Fake(None))['proposals'][0]['payload']['tool_calls'][0],
+                         bash('pytest tests'))
+        self.assertEqual(predict([edit], Fake(None))['predict'], 'branch_model')
+        fake = Fake('"pytest"')
+        self.assertTrue(predict([edit], fake, authority_active_tools=[baseline])['abstain'])
+        self.assertEqual(fake.calls, [])
+
+    def test_precheck_extent_and_missed_results(self):
+        command = 'pytest tests'
+        proposal = {'provenance': {'kind': 'active_post_edit_test'}, 'payload': {'tool_calls': [bash(command)]}}
+        passed = {**self.action('test', 'bash', {'command': command}, '1 passed'), 'started_at_ms': 10}
+        failed = {**passed, 'status': 'failed', 'result': {
+            'content': 'DIAGNOSTIC HEAD\n' + 'x' * 16000 + '\nFAILED tests/test_a.py\n1 failed\nDIAGNOSTIC TAIL'}}
+        invocation = {**failed, 'result': {'content': 'pytest: command not found', 'exit_code': 127}}
+        false_pass = {**passed, 'result': {'content': '1 failed'}}
+
+        def extent(entry, steps):
+            return self.decisions['extent']({'process_state': {'steps_completed': steps, 'phase': 'model_inference',
+                'semantic_facts': {'prediction_kind': 'predicted_tool_calls', 'active_post_edit_test': True},
+                'result_facts': {'completed_tools': [entry]}}}, policy_config={}, capabilities={})
+
+        self.assertEqual(extent(passed, 1), 'continue')
+        self.assertEqual(extent(passed, 2), 'stop')
+        for entry in (failed, invocation, false_pass):
+            self.assertEqual(extent(entry, 1), 'stop')
+
+        def dispose(entry, history=None, yielded=None):
+            return self.decisions['dispose']({'resolution': 'rejected', 'context': {
+                'candidate_proposal': proposal, 'candidate_results': [entry],
+                'authority_outcome': {'tool_calls': [bash('git diff')]}, 'authority_history': history or [],
+                'candidate': {'speculation_kind': 'model_inference', 'yielded_action_ids': yielded or []},
+            }}, policy_config={}, capabilities={})['actions']
+
+        discard = [{'intent': 'Discard'}]
+        self.assertEqual(dispose(passed), discard)
+        self.assertEqual(dispose(invocation), discard)
+        self.assertEqual(dispose(failed, [{'tool_name': 'edit', 'status': 'succeeded',
+                                          'arguments': {'path': 'src.py'}, 'timestamp_ms': 20}]), discard)
+        self.assertEqual(dispose(failed, yielded=['test']), discard)
+        salvage, discarded = dispose(failed)
+        self.assertEqual([salvage['intent'], discarded['intent']], ['Salvage', 'Discard'])
+        result, = salvage['results']
+        self.assertEqual((result['id'], result['files']), ('test', []))
+        self.assertEqual(result['notification'], 'Additional message for reference: bash '
+                         + failed['arguments']['command'] + '\n' + failed['result']['content'])
+
     def test_scratch_writes_do_not_hide_later_reads(self):
         action = self.action
         after = action('read', 'read', {'path': 'sphinx/ext/autodoc.py'}, 'novel source')
@@ -363,7 +526,7 @@ class CodingPolicyTests(unittest.TestCase):
             with self.subTest(command=command):
                 scratch = action('scratch', 'bash', {'command': command})
                 self.assertIsNone(self.decisions['_mutation'](scratch, None))
-                self.assertEqual(self.decisions['_readonly_results']([scratch, after], [], None), [after])
+                self.assertEqual(self.decisions['_readonly_results']([scratch, after], None, []), [after])
         for path in ('./.test-tmp/file', '/tmp/sphinx/file'):
             for tool_name in ('edit', 'write'):
                 self.assertIsNone(self.decisions['_mutation'](action('scratch', tool_name, {'path': path}), None))
@@ -371,14 +534,34 @@ class CodingPolicyTests(unittest.TestCase):
                         'cat > .scratch/../src.py', 'rm /tmp/a src.py', 'cat > .scratch.txt'):
             self.assertEqual(self.decisions['_mutation'](action('write', 'bash', {'command': command}), None), 'source')
 
+    def test_readonly_conflicts_use_full_current_authority_observations(self):
+        action = self.action
+        candidate = action('candidate', 'read', {'path': 'f'}, 'candidate text')
+        old = {**action('old', 'read', {'path': 'f'}, 'old authority text'), 'started_at_ms': 10}
+        edit = {**action('edit', 'write', {'path': 'f'}), 'timestamp_ms': 20}
+        current = {**old, 'action_id': 'current', 'started_at_ms': 30}
+        context = {'candidate': {'speculation_kind': 'model_inference'}, 'candidate_results': [candidate],
+                   'authority_history': [old, edit], 'authority_observations': [old]}
+        data = {'proposal': {}, 'outcome': {'tool_calls': []}, 'match_context': context}
+
+        def results():
+            return self.decisions['match_proposal'](data, policy_config={}, capabilities={})['details']['safe_results']
+
+        self.assertEqual([result['id'] for result in results()], ['candidate'])
+        context['authority_observations'].append(current)
+        self.assertEqual(results(), [])
+        context.pop('authority_observations')
+        context['authority_history'].append(current)
+        self.assertEqual([result['id'] for result in results()], ['candidate'])
+        context['candidate_results'].insert(0, edit)
+        self.assertEqual(results(), [])
+
     def test_large_readonly_outputs_are_delivered_whole(self):
         entries = [self.action(str(n), 'read', {'path': f'src/{n}.py'}, 'x' * n) for n in (9500, 15000)]
         result = self.decisions['_safe_results']
-        for config in ({}, {'safe_result_chars': None, 'safe_result_count': None}):
+        for config in ({},):
             self.assertEqual([item['notification'].partition('\n')[2] for item in result(entries, config, set())],
                              [entry['result']['content'] for entry in entries])
-        self.assertEqual(result(entries, {'safe_result_chars': 8000}, set()), [])
-        self.assertEqual(len(result(entries, {'safe_result_count': 1}, set())), 1)
 
     def test_failed_or_delivered_verification_covers_unchanged_files(self):
         action = self.action
@@ -386,14 +569,17 @@ class CodingPolicyTests(unittest.TestCase):
         edit = {**action('edit', 'edit', {'path': 'src.py'}), 'timestamp_ms': 50}
         failed = action('failed', 'bash', {'command': 'pytest tests'}, 'AssertionError: expected value\n1 failed', 'failed')
         notice = {'role': 'custom', 'custom_type': 'notification', 'content':
-                  'Accepted result: [Speculative verification output collected on current files]: bash pytest tests\n1 failed'}
+                  'Accepted result: Additional message for reference: bash pytest tests\n1 failed'}
         debug = action('rg', 'bash', {'command': 'rg broken src.py'})
 
         def predict(history, chance=None, process=None):
             return self.decisions['predict']({'history': history, 'chance_context': chance or {'kind': 'model_inference'},
                                               'process_context': process or {}}, policy_config={}, capabilities={})
 
-        for verification in (failed, notice):
+        bare_notice = {**notice, 'content': notice['content'].removeprefix('Accepted result: ')}
+        saved_notice = {**notice, 'content': notice['content'].replace(
+            'Additional message for reference:', '[Speculative verification output collected on current files]:')}
+        for verification in (failed, notice, bare_notice, saved_notice):
             history = [baseline, edit, verification, debug]
             self.assertEqual(predict(history).get('predict'), 'branch_model')
             self.assertEqual(predict(history + [edit])['proposals'][0]['provenance']['kind'], 'active_post_edit_test')
@@ -412,10 +598,30 @@ class CodingPolicyTests(unittest.TestCase):
                         {**failed, 'started_at_ms': 40, 'timestamp_ms': 60},
                         {**failed, 'arguments': {'command': 'pytest -k smoke'}},
                         {**notice, 'role': 'assistant'}):
-            self.assertEqual(predict([baseline, edit, invalid, debug])['proposals'][0]['provenance']['kind'],
+            self.assertEqual(predict([baseline, edit, invalid, debug])['reason'], 'verification_not_ready')
+            self.assertEqual(predict([baseline, edit, invalid, edit])['proposals'][0]['provenance']['kind'],
                              'active_post_edit_test')
         live = {'proposal_provenance': {'kind': 'active_post_edit_test'}}
         self.assertTrue(predict([baseline, edit], process={'active_branches': [live]})['abstain'])
+
+    def test_completed_compound_verification_covers_its_own_edit(self):
+        action = self.action
+        compound = "python - <<'PY'\nfrom pathlib import Path\nPath('src.py').write_text('new')\nPY\npytest tests"
+        earlier = action('baseline', 'bash', {'command': 'pytest tests'}, '1 passed')
+        edited = {**action('compound', 'bash', {'command': compound}, '1 passed'),
+                  'started_at_ms': 20, 'timestamp_ms': 30}
+        later = {**action('later', 'edit', {'path': 'src.py'}), 'timestamp_ms': 40}
+        detect_stage = self.decisions['_detect_stage']
+        kind = {'kind': 'model_inference'}
+        self.assertEqual(detect_stage([earlier, edited], kind, 2, None), ('explore', 'pytest tests', set()))
+        self.assertEqual(detect_stage([edited, later], kind, 2, None), ('modify_ready', 'pytest tests', {'source'}))
+        for bad in (compound + '\nprintf done', compound.replace('pytest tests', 'cd .baseline && pytest tests')):
+            unchecked = {**edited, 'arguments': {'command': bad}}
+            self.assertEqual(detect_stage([earlier, unchecked], kind, 2, '/workspace')[0], 'modify_ready')
+        unchecked = {**edited, 'status': 'failed', 'result': {'content': 'pytest: command not found'}}
+        self.assertEqual(detect_stage([earlier, unchecked], kind, 2, None)[0], 'modify_ready')
+        failed = {**edited, 'status': 'failed', 'result': {'content': '1 failed, 2 passed in 0.23s'}}
+        self.assertEqual(detect_stage([earlier, failed], kind, 2, None), ('explore', 'pytest tests', set()))
 
     def test_model_candidate_delivers_pre_mutation_verification_once(self):
         def check(id, command, output, status='succeeded', started=60):
@@ -468,7 +674,7 @@ class CodingPolicyTests(unittest.TestCase):
         state['phase'] = 'model_inference'
         self.assertEqual(self.decisions['extent']({'process_state': state}, policy_config={}, capabilities={}), 'stop')
 
-    def test_fast_write_salvage_requires_verification_after_last_edit(self):
+    def test_fast_write_salvages_only_results_from_before_edits(self):
         def action(id, name, args, output='', status='succeeded'):
             return {'action_id': id, 'tool_name': name, 'arguments': args, 'status': status,
                     'result': {'content': output}}
@@ -490,7 +696,9 @@ class CodingPolicyTests(unittest.TestCase):
                 context['candidate'] = {**base['candidate'], **candidate}
             return self.decisions['dispose']({'resolution': resolution, 'context': context}, policy_config={}, capabilities={})['actions']
 
+        bash_edit = action('bash-edit', 'bash', {'command': "printf '%s' new > other.py"})
         for entries in ([first], [first, passed, latest], [first, bad_invocation],
+                        [first, bash_edit, passed],
                         [first, failed_edit, passed], [first, outside_test],
                         [first, {**passed, 'started_at_ms': 9, 'timestamp_ms': 11}]):
             with self.subTest(entries=entries):
@@ -501,14 +709,30 @@ class CodingPolicyTests(unittest.TestCase):
         for resolution in ('accepted', 'extent_reached'):
             actions = dispose(resolution, [first, latest, passed], {'yield_only': resolution != 'accepted'})
             self.assertEqual([item['intent'] for item in actions], ['Salvage'] + (['Discard'] if resolution != 'accepted' else []))
-            file, verification, readonly = actions[0]['results']
-            self.assertEqual(file['id'], 'edit')
-            self.assertNotIn('files', file)
-            self.assertIn("'before' → 'after'", file['notification'])
-            self.assertEqual(verification['files'], [])
-            self.assertIn('3 passed', verification['notification'])
-            self.assertEqual(readonly['files'], [])
+            readonly, = actions[0]['results']
+            self.assertEqual((readonly['id'], readonly['files']), ('read', []))
         self.assertEqual(dispose('rejected', [first, latest, passed])[0]['results'][0]['id'], 'read')
+
+    def test_modified_fixture_assertions_are_only_reference_output(self):
+        command = "python -m pytest tests/test_fixture.py -q 2>&1 | grep -E '^E ' | head -40"
+        entries = [observed(bash("cat > tests/roots/fixture.py <<'EOF'\nfixture\nEOF"), '',
+                            action_id='fixture-edit', status='succeeded'),
+                   observed(bash("cat >> tests/test_fixture.py <<'EOF'\nassert expected\nEOF"), '',
+                            action_id='test-edit', status='succeeded'),
+                   observed(bash(command), 'E       AssertionError\nE         At index 3 diff: available != expected',
+                            action_id='experiment', status='succeeded'),
+                   observed(bash('pytest tests/test_fixture.py -k missing'), 'no tests ran in 0.01s',
+                            action_id='empty', status='failed')]
+        props = {'candidate': {'yield_only': True, 'speculation_kind': 'model_inference',
+                               'pairing': {'branch_id': 'candidate-7'}}, 'candidate_results': entries}
+        match = self.decisions['match_proposal']({'proposal': {}, 'outcome': {}, 'match_context': props},
+                                                 policy_config={}, capabilities={})
+        self.assertEqual(match['verdict'], 'indeterminate')
+        report, = match['details']['safe_results']
+        self.assertEqual((report['id'], report['files']), ('experiment', []))
+        for text in ('candidate-7', 'reference only', 'tests/roots/fixture.py', command, 'available != expected'):
+            self.assertIn(text, report['notification'])
+        self.assertFalse(self.decisions['_verification_pass_reported']('pytest tests/test_fixture.py', 'no tests ran in 0.01s'))
 
     def assert_thinking_off(self, config):
         result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
@@ -524,15 +748,13 @@ class CodingPolicyTests(unittest.TestCase):
         policy = yaml.safe_load((CODING_POLICY / 'policy.yaml').read_text(encoding='utf-8'))
         config = policy['decisions']['predict']['policy_config']
         self.assertEqual(config['candidate_thinking'], 'off')
-        self.assertIs(config['share_inflight_commands'], False)
         self.assertIs(config['speculate_early_modify'], True)
-        self.assertNotIn('candidate_guidance', config)
-        self.assertNotIn('early_modify_candidate_guidance', config)
         self.assertEqual(config['fail_candidate_guidance'],
-                         'The verification command failed, though its failure output has not arrived yet. '
-                         'Treat this failure as real and do not re-run the test command before inspecting or editing code.')
+                         "The command's error output was not captured. Inspect the code directly to find the problem. "
+                         'Do not rerun the command.')
         for decision in ('match', 'dispose'):
             self.assertNotIn('safe_result_chars', policy['decisions'][decision]['policy_config'])
+            self.assertNotIn('safe_result_count', policy['decisions'][decision]['policy_config'])
         self.assert_thinking_off(config)
 
     def test_predict_normalizes_yaml_boolean_false(self):
