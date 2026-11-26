@@ -4,7 +4,7 @@ use super::*;
 impl SpeculativeTree {
     pub fn handle_message(&mut self, message: AgentMessage) -> io::Result<Vec<AgentCommand>> {
         match message {
-            AgentMessage::SessionHistory { .. } => Ok(Vec::new()),
+            AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. } => Ok(Vec::new()),
             AgentMessage::UiPromptRequested {
                 branch_id,
                 prompt_id,
@@ -571,7 +571,7 @@ impl SpeculativeTree {
         action_id: &str,
         result: Value,
         evidence: Option<&Value>,
-        pending_commands: &mut Vec<AgentCommand>,
+        _pending_commands: &mut Vec<AgentCommand>,
     ) -> io::Result<()> {
         let ids: Vec<_> = self
             .chances
@@ -594,40 +594,6 @@ impl SpeculativeTree {
                 continue;
             }
             self.change_chance_stage(&id, ChanceStage::Resolving, "Model authority arrived")?;
-            let has_tools = result["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty());
-            // Without an Authority tool round there is no boundary for a late model to feed.
-            let unfinished: Vec<_> = self
-                .chance(&id)?
-                .branch_ids
-                .iter()
-                .filter(|candidate| {
-                    !has_tools && self.branch_proposal(candidate).is_none()
-                        && self.branches.get(*candidate).is_some_and(|branch| {
-                            branch.status.is_live_candidate()
-                                && branch.pending_operations.iter().any(|operation| {
-                                    operation.kind == OperationKind::StartCandidate
-                                        && operation.status == OperationStatus::Succeeded
-                                })
-                        })
-                })
-                .cloned()
-                .collect();
-            let mut cancellation_commands = Vec::new();
-            for candidate in unfinished {
-                self.pending_records.push(serde_json::json!({
-                    "branch_id": candidate,
-                    "hypothesis": Value::Null,
-                    "verdict": "incompatible",
-                    "policy_error": Value::Null,
-                    "disposition": "Discard"
-                }));
-                cancellation_commands.extend(self.discard_candidate(
-                    &candidate,
-                    DiscardedReason::Failed,
-                    "Authority value arrived before Candidate Proposal was ready",
-                )?);
-            }
-            pending_commands.extend(cancellation_commands);
         }
         let candidate_chance = self.branch(branch_id)?.chance_id.clone();
         if let Some(id) = candidate_chance {
@@ -637,7 +603,6 @@ impl SpeculativeTree {
                 && chance.speculation_kind == Some(ActionKind::ModelInference)
                 && !chance.stage.is_terminal()
                 && self.branch(branch_id)?.status.is_live_candidate()
-                && chance.authority != AuthorityState::Arrived
             {
                 let proposal_id = format!("proposal-{branch_id}");
                 self.chance_mut(&id)?.proposals.push(ProposalRecord {
@@ -741,36 +706,9 @@ impl SpeculativeTree {
         if task_id != self.execution_id {
             return Err(invalid_input("action task does not match tree"));
         }
-        if action_kind == ActionKind::ModelInference && self.yield_prepared_model.as_ref()
-            .is_some_and(|(parent, operation)| parent == branch_id && operation == &action_id)
-        {
-            self.yield_prepared_model = None;
-        }
-        let commands = self.register_action(branch_id, action_id, ActionRecord {
+        self.register_action(branch_id, action_id, ActionRecord {
             action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms),
-        })?;
-        if action_kind == ActionKind::ModelInference
-            && let Some(chance_id) = self.branch(branch_id)?.chance_id.clone()
-            && self.chance(&chance_id)?.authority == AuthorityState::Arrived
-            && self.branch_proposal(branch_id).is_none()
-            && self.branch(branch_id)?.role == BranchRole::Candidate
-            && self.branch(branch_id)?.status.is_live_candidate()
-        {
-            // The real start fact lets cancellation and usage be observed even for a late call.
-            self.pending_records.push(serde_json::json!({
-                "branch_id": branch_id,
-                "hypothesis": Value::Null,
-                "verdict": "incompatible",
-                "policy_error": Value::Null,
-                "disposition": "Discard"
-            }));
-            return self.discard_candidate(
-                branch_id,
-                DiscardedReason::Failed,
-                "Authority value arrived before Candidate Proposal was ready",
-            );
-        }
-        Ok(commands)
+        })
     }
 
     pub(crate) fn register_action(
@@ -1084,12 +1022,19 @@ impl SpeculativeTree {
                         self.record_accepted_chance(branch_id, "Salvage applied")?;
                     }
                     self.queue_disposition_settlement(branch_id, accepted, "Salvage")?;
-                    let mut commands = self.discard_candidate_subtree(
+                    // This Promote already applied the salvaged notification and files.
+                    // Release the target before the salvaged candidate's discard and
+                    // cleanup, which can outlast the transfer by seconds.
+                    let mut commands = Vec::new();
+                    if !self.stopping {
+                        commands.push(self.make_cancel_acceptance(&old)?);
+                    }
+                    commands.extend(self.discard_candidate_subtree(
                         branch_id,
                         if accepted { DiscardedReason::NotSelected } else { DiscardedReason::MatchRejected },
                         "Salvage",
                         true,
-                    )?;
+                    )?);
                     let siblings: Vec<_> = self
                         .pending_candidates()
                         .into_iter()
@@ -1103,9 +1048,6 @@ impl SpeculativeTree {
                             DiscardedReason::NotSelected,
                             "Part acceptance selected another candidate",
                         )?);
-                    }
-                    if !self.stopping {
-                        commands.push(self.make_cancel_acceptance(&old)?);
                     }
                     return Ok(commands);
                 }

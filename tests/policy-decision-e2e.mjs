@@ -22,7 +22,7 @@ test('extent stops a candidate, survives restore, and clears on promotion', asyn
         now: () => 1000,
     };
     const access = createInterposer(options);
-    access.setPolicy('authority', { digest: 'fixture', decisions: {}, decision_inputs: { extent: [
+    access.setPolicy('authority', { digest: 'fixture', script: 'unused', decision_inputs: { extent: [
         'process_state.hook_count', 'process_state.resource_counters', 'process_state.result_facts',
     ] } });
     await access.control({ command: 'start_candidate', branch_id: 'candidate', parent_branch_id: 'authority' });

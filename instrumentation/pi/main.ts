@@ -125,6 +125,7 @@ function pruneCommands(){
     for(const [id,item] of commands)if(item.settled&&commandSequence(id)!==undefined&&commandSequence(id)<=floor)commands.delete(id);
 }
 const activeActions = new Map(), reportedActions = new Set();
+const candidatePhases = new Map<string, {phase: string; startedAt: number}>();
 const aborting = new Set();
 const modelActions = new Map();
 const modelForks = new Map();
@@ -366,8 +367,12 @@ let authority = tree.authority, closing = false;
 await ascProxy.open(socketPath);
 let transportError;
 const report = payload => {
-    if(payload.message==='action_started'){activeActions.set(key(payload.branch_id,payload.action_id),payload);reportedActions.add(key(payload.branch_id,payload.action_id));}
+    let phaseTiming: Record<string, unknown> | undefined;
+    if(payload.message==='action_started'){
+        activeActions.set(key(payload.branch_id,payload.action_id),payload);reportedActions.add(key(payload.branch_id,payload.action_id));
+    }
     if(payload.message==='action_finished'){
+        const receivedAt = Date.now();
         const id=key(payload.branch_id,payload.action_id);
         const started=activeActions.get(id);
         activeActions.delete(id);
@@ -376,14 +381,36 @@ const report = payload => {
             result:payload.result,startedAt:started.timestamp_ms,finishedAt:payload.timestamp_ms,
             hasToolCalls:payload.result?.tool_calls?.length > 0,
             isError:payload.status==='failed'||payload.result?.is_error===true});
+        phaseTiming = {branch_id:payload.branch_id, action_id:payload.action_id,
+            phase:'control_action_finished', started_at_ms:receivedAt, ended_at_ms:Math.max(receivedAt, Date.now())};
+    }
+    const candidate = candidatePhases.get(payload.branch_id);
+    if (candidate) {
+        const next = payload.message === 'branch_created' ? 'candidate_start'
+            : payload.message === 'branch_started' ? 'candidate_ready' : undefined;
+        if (next || payload.message === 'branch_ready') {
+            const timestamp = Math.max(candidate.startedAt, payload.timestamp_ms ?? Date.now());
+            phaseTiming = {branch_id:payload.branch_id, phase:candidate.phase,
+                started_at_ms:candidate.startedAt, ended_at_ms:timestamp};
+            if (next) candidatePhases.set(payload.branch_id, {phase:next, startedAt:timestamp});
+            else candidatePhases.delete(payload.branch_id);
+        } else if (['branch_failed', 'branch_released', 'agent_session_released'].includes(payload.message)) {
+            candidatePhases.delete(payload.branch_id);
+        }
     }
     if(payload.message==='turn_completed' && !saving)access.completeTurn(payload.branch_id);
     payload={source:'agent_adapter',...payload};
-    return sendWire({kind:'message',payload,trace_context:telemetry.observe(payload)});
+    const sent = sendWire({kind:'message',payload,trace_context:telemetry.observe(payload)});
+    if (phaseTiming) reportPhase(phaseTiming);
+    return sent;
 };
 const sendWire = wire => ascProxy.send(wire);
+const reportPhase = (payload: Record<string, unknown>) => {
+    void sendWire({kind:'message', payload:{...payload, message:'phase_timing', task_id:taskId}});
+};
 let policyModelRuntime;
-const access = createInterposer({taskId,report,traceEvaluation:telemetry.evaluate,evaluate:(artifact, decision, data, signal) => telemetry.evaluate(decision, 'sandbox', async () => {
+ascProxy.phase = reportPhase;
+const access = createInterposer({taskId,report,reportPhase,traceEvaluation:telemetry.evaluate,evaluate:(artifact, decision, data, signal) => telemetry.evaluate(decision, 'sandbox', async () => {
     const grant = artifact.policy_model_grant;
     if (!grant?.decisions.includes(decision)) return evaluatePolicyArtifact(artifact, decision, data, signal);
     const runtime = modelRuntime ?? await (policyModelRuntime ??= ModelRuntime.create());
@@ -569,7 +596,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 const current=sessions.get(branch).model ?? modelValue;
                 contractContext.model=modelArguments.model=op.arguments.model=`${current.provider}/${current.id}`;
             }
-            return !candidateBindings.has(branch) && !op.predicting;
+            return !candidateBindings.has(branch) && !op.predicting && !fork?.baseline;
         },
         admissionFacts:()=>{
             const saved=sessions.get(branch).messages.slice(),manager=tree.branches.get(branch).manager;
@@ -908,7 +935,7 @@ async function handle(command) {
                     suspendedHooks:[...suspendedHooks],candidateSetups:[...candidateSetups],
                     candidateBindings:[...candidateBindings.keys()],
                     yieldCandidates:[...yieldCandidates],
-                    modelForks:[...modelForks].map(([branch,fork])=>[branch,{authorityModel:fork.authorityModel,authorityThinking:fork.authorityThinking,candidateModel:fork.candidateModel,candidateThinking:fork.candidateThinking,candidateGuidance:fork.candidateGuidance,maxSteps:fork.maxSteps,steps:fork.steps,operation_id:fork.operation_id}]),
+                    modelForks:[...modelForks].map(([branch,fork])=>[branch,{authorityModel:fork.authorityModel,authorityThinking:fork.authorityThinking,candidateModel:fork.candidateModel,candidateThinking:fork.candidateThinking,candidateGuidance:fork.candidateGuidance,baseline:fork.baseline,maxSteps:fork.maxSteps,steps:fork.steps,operation_id:fork.operation_id}]),
                     interruptedBranches:[...interruptedBranches],
                     modelResultHolds:[...modelResultHolds].map(([branch, hold]) => [branch, hold.operation]),
                     toolResultHolds:[...toolResultHolds].map(([branch, holds]) => [branch, [...holds.keys()]]),
@@ -1101,13 +1128,15 @@ async function handle(command) {
             if(!continuing)executeTurn(session,branch,()=>session.prompt(command.prompt,{streamingBehavior:'followUp'}));return;
         }
         case 'start_candidate': {
+            candidatePhases.set(branch,{phase:'candidate_create',startedAt:Date.now()});
             if(!command.local){
                 environments.set(branch,command.environment_id);
                 ascProxy.bind(branch,command.execution_access);
             }
             candidateSetups.set(branch,structuredClone(command));
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
-            if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its registered checkpoint');
+            const baseline = command.prediction?.kind === 'baseline_verification';
+            if(!parent||(!baseline&&(!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)))throw Error('Candidate requires its parent and registered checkpoint');
             const modelPrediction = command.prediction?.predict === 'branch_model';
             const options = modelPrediction ? command.prediction : command.model_options;
             const createCandidateSession = async manager => {
@@ -1127,12 +1156,26 @@ async function handle(command) {
                 bindInteraction(session,branch);
                 if (options && !closing && !cancelled.has(branch)) {
                     modelForks.set(branch,{authorityModel:parent.model,authorityThinking:parent.thinkingLevel,
-                        candidateModel,candidateThinking,candidateGuidance:options.candidate_guidance,
+                        candidateModel,candidateThinking,candidateGuidance:baseline ? undefined : options.candidate_guidance, baseline,
                         maxSteps:options.max_candidate_model_steps ?? Infinity,
                         steps:0,operation_id:modelPrediction ? command.operation_id : undefined,session});
                 }
                 return session;
             };
+            if (baseline) {
+                syncTranscript(command.parent_branch_id);
+                const source = tree.branches.get(command.parent_branch_id).manager;
+                const manager = tree.createBranch(branch, command.workspace, source, source.getLeafId(), false);
+                const session = await createCandidateSession(manager);
+                if (closing || cancelled.has(branch)) { await stopSession(branch); return; }
+                candidateSetups.delete(branch);
+                await report({message:'branch_created',branch_id:branch});
+                await report({message:'branch_started',branch_id:branch});
+                await report({message:'branch_ready',branch_id:branch});
+                if (!saving && !recoveryPaused) executeTurn(session, branch, () => session.prompt(options.candidate_guidance));
+                else interruptedBranches.add(branch);
+                return;
+            }
             if(modelPrediction){
                 const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,checkpoint.manager,checkpoint.treeTail,false);
                 const session = await createCandidateSession(manager);

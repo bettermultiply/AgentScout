@@ -180,9 +180,8 @@ export async function createAgentSession(options) {
         toolResultInjection: true,
     });
     {
-        const runner = 'import sys,json\nfor line in sys.stdin.buffer:\n payload=json.dumps({"type":"result","request_id":json.loads(line)["request_id"],"result":True}).encode()\n sys.stdout.buffer.write(len(payload).to_bytes(4,"big")+payload)\n sys.stdout.buffer.flush()\n';
-        send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',has_predictor:true,decisions:{
-            'admit.opportunity_pass':'import json,sys\nfor line in sys.stdin.buffer:\n request=json.loads(line)\n payload=json.dumps({"type":"result","request_id":request["request_id"],"result":request["data"]["op"]["kind"]!="model_inference"}).encode()\n sys.stdout.buffer.write(len(payload).to_bytes(4,"big")+payload)\n sys.stdout.buffer.flush()\n','admit.feasibility_pass':runner,'extent':runner,'effect':runner}});
+        const script = 'import json,sys\nfor line in sys.stdin.buffer:\n request=json.loads(line)\n result=request["decision"]!="admit.opportunity_pass" or request["data"]["op"]["kind"]!="model_inference"\n payload=json.dumps({"type":"result","request_id":request["request_id"],"result":result}).encode()\n sys.stdout.buffer.write(len(payload).to_bytes(4,"big")+payload)\n sys.stdout.buffer.flush()\n';
+        send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',has_predictor:true,script});
     }
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',environment_id:authorityAccess.environment_id,execution_access:authorityAccess});
     await expectMessage(m => m.message === 'branch_started');
@@ -398,7 +397,7 @@ for (const injected of [false, true]) test(`round counting survives recovery (${
         },
     };
     let access = createInterposer(options);
-    access.setPolicy('authority', {digest: 'test', decisions: {}, decision_inputs: {
+    access.setPolicy('authority', {digest: 'test', script: 'unused', decision_inputs: {
         extent: ['process_state.semantic_facts', 'process_state.resource_counters'],
     }});
     await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority',

@@ -1029,6 +1029,75 @@ def dispose(data, *, policy_config, capabilities):
 }
 
 #[test]
+fn match_decides_without_the_run_history_that_only_dispose_reads() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("policy.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+fidelity: Best-effort
+decisions:
+  admit:
+    opportunity_pass: {file: decisions.py, function: opportunity_pass}
+    feasibility_pass: {file: decisions.py, function: unused}
+  select: {file: decisions.py, function: unused}
+  rebalance: {file: decisions.py, function: unused}
+  extent: {file: decisions.py, function: unused}
+  predict: {file: decisions.py, function: unused, history: {mode: transcript_tail, max_entries: 30}}
+  launch: {file: decisions.py, function: unused}
+  effect: {file: decisions.py, function: unused}
+  match: {file: decisions.py, function: match_proposal, outcome: tool_output}
+  dispose: {file: decisions.py, function: dispose}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def opportunity_pass(data, *, policy_config, capabilities):
+    return {"admit": False}
+def unused(data, *, policy_config, capabilities):
+    raise AssertionError("unexpected policy decision")
+def match_proposal(data, *, policy_config, capabilities):
+    assert "authority_history" not in data["match_context"]
+    assert "authority_observations" not in data["match_context"]
+    return {"verdict": "compatible"}
+def dispose(data, *, policy_config, capabilities):
+    assert "authority_history" in data["context"]
+    assert "authority_observations" in data["context"]
+    return {"actions": [{"intent": "Promote"}]}
+"#,
+    )
+    .unwrap();
+    let policy = PolicyEngine::default()
+        .compile(&root.path().join("policy.yaml"))
+        .unwrap();
+    let engine = PolicyEngine::default();
+    let (mut tree, _workspace) = task();
+    tree.speculative_admission(waiting()).unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } =
+        tree.start_candidate("chance-1", json!("guess")).unwrap()
+    else {
+        unreachable!()
+    };
+    let result = SpeculationCoordinator::default()
+        .disposition(
+            &policy,
+            &engine,
+            &tree,
+            &branch_id,
+            tree.branch_proposal(&branch_id).unwrap(),
+            "op",
+            &json!({"verifier":"evidence"}),
+            &json!({"actual":"Policy authoritative text"}),
+        )
+        .unwrap();
+    assert_eq!(result.1, "compatible");
+}
+
+#[test]
 fn branch_cannot_be_archived_while_its_environment_is_still_being_created() {
     let (mut tree, _root) = task();
     let chance = tree

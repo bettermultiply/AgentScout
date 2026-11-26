@@ -89,6 +89,71 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
 }
 
 #[test]
+fn authority_boundary_releases_before_select_predict_and_candidate_setup() {
+    let mut tree = selection_tree();
+    let capabilities = RuntimeCapabilities::default();
+    tree.model_inference_boundary("task-1", "authority", "next-model").unwrap();
+    let is_release = |command: &AgentCommand| matches!(command,
+        AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
+            if operation_id == "next-model" && outcome["phase"] == "execute");
+    assert!(tree.progress_with_launch(&capabilities, true).unwrap().commands.iter().any(is_release));
+
+    admit(&mut tree, "next-model", ActionKind::ModelInference);
+    let scheduled = tree.progress_with_launch(&capabilities, true).unwrap();
+    let select = scheduled.operations.iter()
+        .find(|(_, work)| matches!(work, ControlOperation::Select(_))).unwrap().0;
+
+    let selected = tree.complete_work(select, Ok(ControlResult::Selected(vec!["chance-1".into()]))).unwrap();
+    let predict = selected.operations.iter()
+        .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap().0;
+    assert!(!selected.commands.iter().any(is_release));
+    let predicted = tree.complete_work(predict, Ok(ControlResult::BranchModel(json!({"predict":"branch_model"})))).unwrap();
+    let (establish, candidate) = predicted.operations.iter().find_map(|(id, work)| match work {
+        ControlOperation::Establish(AgentCommand::StartCandidate { branch_id, .. }) => Some((*id, branch_id)),
+        _ => None,
+    }).unwrap();
+    assert_eq!(tree.branches[candidate].status, BranchStatus::Created);
+    assert!(!predicted.commands.iter().any(is_release));
+    let established = tree.complete_work(establish, Ok(ControlResult::Environment("candidate-env".into(), None))).unwrap();
+    assert!(matches!(established.commands.as_slice(), [AgentCommand::StartCandidate { branch_id, .. }] if branch_id == candidate));
+    // Pi has yet to create its session or send any readiness receipt.
+    assert!(tree.progress_with_launch(&capabilities, true).unwrap().commands.is_empty());
+}
+
+#[test]
+fn late_model_candidate_is_validated_after_authority_continues() {
+    let mut tree = selection_tree();
+    admit(&mut tree, "model-op", ActionKind::ModelInference);
+    tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
+    let AgentCommand::StartCandidate { branch_id: candidate, .. } =
+        tree.start_model_candidate("chance-1", json!({"predict":"branch_model"})).unwrap()
+    else { unreachable!() };
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: candidate.clone() }).unwrap();
+    tree.change_authority_state("chance-1", AuthorityState::Fetching).unwrap();
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
+        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+        parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
+        action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+        result: json!({"tool_calls": []}), evidence: None, timestamp_ms: 2,
+    }).unwrap();
+    assert!(tree.branch_proposal(&candidate).is_none());
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
+        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+        parent_action_id: None, checkpoint: None, timestamp_ms: 3,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
+        action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+        result: json!({"candidate":"late"}), evidence: None, timestamp_ms: 4,
+    }).unwrap();
+    assert!(tree.branch_proposal(&candidate).is_some());
+}
+#[test]
 fn terminal_model_inference_retires_its_deadline() {
     for status in [ActionStatus::Failed, ActionStatus::Cancelled] {
         let mut tree = selection_tree();
@@ -285,6 +350,98 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
         assert_eq!(tree.chances["chance-2"].authority, AuthorityState::Fetching);
         assert!(actions.commands.is_empty());
     }
+}
+
+#[test]
+fn pure_discard_releases_wait_once_before_discard_receipt() {
+    let mut tree = selection_tree();
+    let chance = tree
+        .admit_chance("authority", "op", "tool", json!({}), None, None)
+        .unwrap();
+    let AgentCommand::StartCandidate { branch_id: candidate, .. } = tree
+        .start_candidate(&chance, json!("guess"))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    tree.handle_message(AgentMessage::BranchStarted {
+        branch_id: candidate.clone(),
+    })
+    .unwrap();
+    tree.record_authority_outcome(&chance, json!("actual"), None)
+        .unwrap();
+    tree.change_authority_state(&chance, AuthorityState::Arrived)
+        .unwrap();
+    tree.chance_mut(&chance).unwrap().tool_continuation_pending = true;
+    let mut scheduled = ControlActions::default();
+    tree.schedule(
+        ControlOperation::Dispose(candidate.clone(), "mismatch".into()),
+        &mut scheduled,
+    );
+    let validation = scheduled
+        .operations
+        .into_iter()
+        .find_map(|(id, operation)| {
+            matches!(operation, ControlOperation::Dispose(branch, _) if branch == candidate)
+                .then_some(id)
+        })
+        .unwrap();
+
+    let actions = tree
+        .complete_work(
+            validation,
+            Ok(ControlResult::Disposition(
+                false,
+                "mismatch".into(),
+                None,
+                Some(1),
+            )),
+        )
+        .unwrap();
+    assert!(actions.commands.iter().any(|command| matches!(
+        command,
+        AgentCommand::Discard { branch_id, .. } if branch_id == &candidate
+    )));
+    assert_eq!(
+        actions
+            .commands
+            .iter()
+            .filter(|command| matches!(
+                command,
+                AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
+                    if operation_id == "op" && outcome["phase"] == "continue"
+            ))
+            .count(),
+        1
+    );
+
+    let discard = actions
+        .commands
+        .iter()
+        .find_map(|command| match command {
+            AgentCommand::Discard {
+                command_id,
+                generation,
+                ..
+            } => Some((command_id.clone(), *generation)),
+            _ => None,
+        })
+        .unwrap();
+    let after_discard = tree
+        .handle_message(AgentMessage::CommandResult {
+            command_id: discard.0,
+            branch_id: candidate.clone(),
+            operation_id: None,
+            operation: CommandOperation::Discard,
+            status: CommandStatus::Applied,
+            generation: discard.1,
+            reason: None,
+        })
+        .unwrap();
+    assert!(!after_discard.iter().any(|command| matches!(
+        command,
+        AgentCommand::ResolvePending { operation_id, .. } if operation_id == "op"
+    )));
 }
 
 #[test]

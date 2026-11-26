@@ -157,8 +157,22 @@ impl CompiledPolicy {
         self.runtime.as_deref()
     }
 
-    pub fn script(&self, decision: Decision) -> io::Result<String> {
+    pub fn shared_script(&self) -> io::Result<String> {
         self.validate()?;
+        let mut sources = self.files.clone();
+        sources.extend(self.builtin_files.clone());
+        let manifest = json!({
+            "version": self.version, "python": self.python, "files": sources,
+            "decisions": self.decisions, "digest": self.digest,
+        });
+        Ok(format!(
+            "import os,json\nos.dup2(1,3)\nos.dup2(2,1)\nMANIFEST = json.loads({})\n{}",
+            serde_json::to_string(&manifest.to_string())?,
+            RUNNER
+        ))
+    }
+
+    pub fn script(&self, decision: Decision) -> io::Result<String> {
         let mut sources = self.files.clone();
         sources.extend(self.builtin_files.clone());
         let manifest = json!({

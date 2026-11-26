@@ -315,6 +315,7 @@ pub fn start(
         })?;
         if !baseline.environment_id.is_empty() && baseline.environment_id != environment {
             tree.baseline_environment = Some(baseline.environment_id);
+            tree.baseline_execution_access = baseline.execution_access;
         }
         if baseline.status != ResultStatus::Completed || tree.baseline_environment.is_none() {
             return Err("Runtime failed to reserve the initial baseline Environment".into());
@@ -400,20 +401,13 @@ pub fn connected(
         grant.decisions.retain(|decision| local.contains(decision) || fast.contains(decision));
         (!grant.decisions.is_empty()).then_some(grant)
     });
-    let decisions = local.into_iter()
-    .map(|decision| {
-        Ok((
-            decision.as_str().to_string(),
-            json!(policy.script(decision)?),
-        ))
-    })
-    .collect::<Result<serde_json::Map<_, _>, Box<dyn std::error::Error>>>()?;
+    let script = policy.shared_script()?;
     Ok(vec![
         AgentCommand::LocalPolicy {
             branch_id: authority,
             policy_digest: policy.digest().into(),
             has_predictor: policy.has_decision(Decision::Predict),
-            decisions: Value::Object(decisions),
+            script,
             pure: local.into_iter().chain(fast).filter_map(|decision| {
                 Some((decision.as_str().to_owned(), policy.local_pure_decision(decision)?))
             }).collect(),

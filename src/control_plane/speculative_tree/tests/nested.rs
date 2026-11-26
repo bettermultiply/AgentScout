@@ -363,6 +363,12 @@ fn nested_transfer_preserves_outer_choice_and_descendants() {
         }
         let commands = accept_transfer(&mut tree, &child, &parent, "chance-2", full);
         let continuation = if full { &child } else { &parent };
+        // A salvaged transfer already applied its notification and files, so the
+        // target is released ahead of the discarded candidate's session cleanup.
+        assert_eq!(
+            matches!(commands.first(), Some(AgentCommand::CancelAcceptance { branch_id, .. }) if branch_id == continuation),
+            !full
+        );
         assert_eq!(tree.authority_branch_id(), Some("authority"));
         assert!(!tree.chances["chance-1"].stage.is_terminal());
         assert!(matches!(
@@ -528,9 +534,14 @@ fn check_stopped_yield_batch(finishing: bool) {
         if outcome["notification"] == "first output\nsecond output"));
     assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::Discard { branch_id, .. }
         if branch_id == &candidate)));
-    let actions = tree.progress(&capabilities).unwrap();
-    assert_eq!(actions.commands.iter().any(|op| matches!(op, AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
+    // The salvaged candidate was the last pending yield, so its discard releases
+    // Authority in the same batch instead of waiting for the discard receipt.
+    assert_eq!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::ResolvePending {
+        operation_id, outcome: Some(outcome), .. }
         if operation_id == "next-model" && *outcome == json!({"phase":"execute", "speculation_skipped":true}))), !finishing);
+    let actions = tree.progress(&capabilities).unwrap();
+    assert!(!actions.commands.iter().any(|command| matches!(command, AgentCommand::ResolvePending { operation_id, .. }
+        if operation_id == "next-model")));
     assert!(!tree.candidate_due(&candidate));
 }
 

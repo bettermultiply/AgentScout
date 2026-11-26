@@ -14,6 +14,27 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from fractions import Fraction
 
+_CACHE_LIMIT = 512
+_SHELL_SEQUENCES = {}
+_READONLY_INFO = {}
+_IMMUTABLE_ARGUMENTS = ('command', 'path', 'offset', 'limit', 'timeout')
+
+
+def _cached(cache, key, compute):
+    """Bound the parse of one immutable input across Decisions in this worker."""
+    try:
+        cached = cache.pop(key)
+    except KeyError:
+        pass
+    else:
+        cache[key] = cached
+        return cached
+    value = compute()
+    while len(cache) >= _CACHE_LIMIT:
+        del cache[next(iter(cache))]
+    cache[key] = value
+    return value
+
 
 @dataclass(frozen=True)
 class Search:
@@ -92,6 +113,24 @@ def _command_prefix(command):
 
 
 def _shell_commands(command):
+    """Tokenized shell sequence, shared across Decisions by command text.
+
+    The sequence is read-only for every caller.
+    """
+    parts, error = _cached(_SHELL_SEQUENCES, command, lambda: _tokenize_shell(command))
+    if error:
+        raise ValueError(error)
+    return parts
+
+
+def _tokenize_shell(command):
+    try:
+        return _parse_shell_commands(command), None
+    except ValueError as error:
+        return (), str(error)
+
+
+def _parse_shell_commands(command):
     parts, words, position = [], [], 0
     while position < len(command):
         token = _TOKEN.match(command, position)
@@ -507,6 +546,24 @@ def _merge(ranges):
     return tuple(merged)
 
 
+def _readonly_info(name, arguments, workspace):
+    """Readonly structure of one Tool call, keyed by its immutable call facts.
+
+    The same history entry is analyzed by every candidate disposition of a run,
+    so the parse is shared and read-only.
+    """
+    values = []
+    for field in _IMMUTABLE_ARGUMENTS:
+        value = arguments.get(field) if isinstance(arguments, dict) else None
+        if value is not None and type(value) not in (str, int):
+            return extract_info_set([{'name': name, 'arguments': arguments}], workspace=workspace)
+        values.append(value)
+    key = (workspace, name, tuple(values),
+           tuple(sorted(arguments)) if isinstance(arguments, dict) else None)
+    return _cached(_READONLY_INFO, key, lambda: extract_info_set(
+        [{'name': name, 'arguments': arguments}], workspace=workspace))
+
+
 def extract_info_set(calls, *, workspace: str | None = None):
     """Return merged file ranges, search intents and observations for a batch.
 
@@ -727,8 +784,8 @@ def _shell_parts(entry, workspace, mutation):
                 part['_opaque'] = True
             # An unrecognized command may alter the candidate's environment.
             # Keep later observations in the list as diagnostics in that case.
-            changed |= writes or not extract_info_set(
-                [{'name': 'bash', 'arguments': arguments}], workspace=workspace).pure_readonly
+            changed |= writes or not _readonly_info(
+                'bash', arguments, workspace).pure_readonly
         parts.append(part)
     return parts
 
@@ -741,7 +798,7 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
 
     def observation(entry):
         name, args = entry.get('tool_name'), entry.get('arguments') or {}
-        info = extract_info_set([{'name': name, 'arguments': args}], workspace=workspace)
+        info = _readonly_info(name, args, workspace)
         output = _entry_output(entry)
         key = (name, tuple(sorted(args.items())), output) if all(
             isinstance(value, (int, str, type(None))) for value in args.values()) else None

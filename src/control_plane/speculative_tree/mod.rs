@@ -330,6 +330,10 @@ pub struct SpeculativeTree {
     pub(crate) baseline_environment: Option<String>,
     #[serde(default)]
     pub(crate) baseline_verification_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) baseline_execution_access: Option<crate::protocol::contract::ExecutionAccess>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_branch: Option<String>,
     pub(crate) branches: BTreeMap<String, BranchRecord>,
     #[serde(default)]
     pub(crate) chances: BTreeMap<String, ChanceRecord>,
@@ -368,8 +372,6 @@ pub struct SpeculativeTree {
     model_inference_boundary: Option<(String, String, Option<String>)>,
     #[serde(default)]
     pub(crate) yield_boundary_results: BTreeMap<String, BTreeSet<String>>,
-    #[serde(default)]
-    yield_prepared_model: Option<(String, String)>,
     capability_revision: u64,
     policy_chance_revisions: BTreeMap<String, (u64, u64)>,
     policy_record_revisions: BTreeMap<String, u64>,
@@ -435,6 +437,8 @@ impl SpeculativeTree {
             authority_branch_id: None,
             baseline_environment: None,
             baseline_verification_used: false,
+            baseline_execution_access: None,
+            baseline_branch: None,
             branches: BTreeMap::new(),
             chances: BTreeMap::new(),
             active_actions: BTreeMap::new(),
@@ -455,7 +459,6 @@ impl SpeculativeTree {
             deferred_validations: BTreeMap::new(),
             model_inference_boundary: None,
             yield_boundary_results: BTreeMap::new(),
-            yield_prepared_model: None,
             capability_revision: 0,
             policy_chance_revisions: BTreeMap::new(),
             policy_record_revisions: BTreeMap::new(),

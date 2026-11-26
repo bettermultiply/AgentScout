@@ -3,7 +3,8 @@ import { evaluatePureDecision, type PureDecision } from './pure-policy.ts';
 export type PolicyArtifact = {
     readonly digest: string;
     readonly has_predictor?: boolean;
-    readonly decisions: Readonly<Record<string, string>>;
+    /** Shared Python runner for every Decision; sandbox workers are pooled by digest. */
+    readonly script: string;
     readonly pure?: Readonly<Record<string, PureDecision>>;
     readonly decision_inputs?: Readonly<Record<string, readonly string[]>>;
     readonly policy_model_grant?: {
@@ -80,6 +81,7 @@ type BranchState = {
 };
 
 type BranchProgress = {
+    baselineMaxSteps?: number;
     state: BranchState;
     startedAt: number;
     hookCount: number;
@@ -118,6 +120,7 @@ type Hold = { promise: Promise<void>; release: () => void };
 type Options = {
     taskId: string;
     report: (message: Record<string, unknown>) => Promise<void>;
+    reportPhase?: (message: Record<string, unknown>) => void;
     evaluate: EvaluatePolicy;
     now?: () => number;
     traceEvaluation?: <T>(decision: string, path: string, run: () => T) => T;
@@ -138,7 +141,26 @@ async function waitFor(hold: Hold, signal: AbortSignal | undefined, message: str
     });
 }
 
-export function createInterposer({ taskId, report, evaluate: sandbox, now = Date.now, traceEvaluation = (_decision, _path, run) => run() }: Options): Interposer {
+export function createInterposer({ taskId, report, reportPhase, evaluate: sandbox, now = Date.now, traceEvaluation = (_decision, _path, run) => run() }: Options): Interposer {
+    const reportEvaluation = (branch: string, decision: string, actionId: string | undefined, startedAt: number) =>
+        reportPhase?.({message: 'phase_timing', task_id: taskId, branch_id: branch, action_id: actionId,
+            phase: 'policy_evaluation', decision, started_at_ms: startedAt, ended_at_ms: Math.max(startedAt, now())});
+    const timed = async <T>(branch: string, decision: string, actionId: string | undefined, run: () => Promise<T>): Promise<T> => {
+        const startedAt = now();
+        try {
+            return await run();
+        } finally {
+            reportEvaluation(branch, decision, actionId, startedAt);
+        }
+    };
+    const timedSync = <T>(branch: string, decision: string, actionId: string | undefined, run: () => T): T => {
+        const startedAt = now();
+        try {
+            return run();
+        } finally {
+            reportEvaluation(branch, decision, actionId, startedAt);
+        }
+    };
     const inMemory: EvaluatePolicy = async (artifact, decision, data, signal) => pure(artifact, decision, data, signal)?.result;
     function pure(artifact: PolicyArtifact, decision: string, data: unknown, signal?: AbortSignal) {
         const binding = artifact.pure?.[decision];
@@ -183,7 +205,8 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
             if (!binding || artifact.policy_model_grant?.decisions.includes(decision) || !localInputs(binding, roots)) return;
             const inputs = artifact.decision_inputs?.[decision] ?? [];
             if (inputs.some(path => !roots.includes(path.split('.')[0]))) return;
-            return traceEvaluation(decision, 'local_fast', () => evaluatePureDecision(binding, decision, data, inputs, point.signal))?.result;
+            return timedSync(point.branch, decision, point.actionId, () =>
+                traceEvaluation(decision, 'local_fast', () => evaluatePureDecision(binding, decision, data, inputs, point.signal))?.result);
         };
         const chance = {chance_id: request.chanceId, tool_name: point.name, arguments: point.arguments ?? {}};
         try {
@@ -253,6 +276,7 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
                         speculation_kind: branch.speculationKind,
                         yield_only: branch.yieldOnly === true,
                         prediction_kind: branch.predictionKind,
+                        baseline_max_steps: branch.baselineMaxSteps,
                         active_post_edit_test: branch.activePostEditTest,
                         parent_steps_completed: branch.parentStepsCompleted,
                         next_action: {kind: point.actionKind, name: point.name, arguments: point.arguments ?? {}},
@@ -261,7 +285,7 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
                     break;
             }
         }
-        if (await evaluate(artifact, 'extent', {process_state}, point.signal) !== 'stop'
+        if (await timed(point.branch, 'extent', point.actionId, () => evaluate(artifact, 'extent', {process_state}, point.signal)) !== 'stop'
             || !branch.state.is_candidate || point.signal?.aborted || progress.get(point.branch) !== branch) return;
         const existing = extentHolds.get(point.branch);
         const hold = existing ?? makeHold();
@@ -276,7 +300,7 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
         const artifact = policies.get(point.branch);
         let detail: string | undefined;
         if (artifact) {
-            const plan = await evaluate(
+            const plan = await timed(point.branch, 'effect', point.actionId, () => evaluate(
                 artifact,
                 'effect',
                 {
@@ -288,7 +312,7 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
                     context: { branch_id: point.branch, capabilities:point.contractContext },
                 },
                 point.signal,
-            );
+            ));
             const effect = plan as {mode?: string; reason?: string} | null;
             if (effect?.mode === 'allow' && (point.contractContext as any)?.isolated === true) return;
             if (effect?.mode === 'stage' || effect?.mode === 'simulate') {
@@ -327,15 +351,16 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
             }
             return sandbox(artifact, decision, data, point.signal);
         };
-        if (await admit('admit.opportunity_pass', {op:point.op}) !== true) return {admitted:false, pure:entirelyLocal};
-        const feasibility = await admit('admit.feasibility_pass', {
+        if (await timed(point.branch, 'admit.opportunity_pass', point.actionId,
+            () => admit('admit.opportunity_pass', {op:point.op})) !== true) return {admitted:false, pure:entirelyLocal};
+        const feasibility = await timed(point.branch, 'admit.feasibility_pass', point.actionId, () => admit('admit.feasibility_pass', {
             op:point.op, state:branchProgress(point.branch).state, contract_context:point.contractContext ?? {},
-        });
+        }));
         return {admitted:feasibility === true, pure:entirelyLocal};
     }
 
     function setPolicy(branch: string, artifact: PolicyArtifact) {
-        if (typeof artifact.digest !== 'string' || !artifact.decisions || typeof artifact.decisions !== 'object') {
+        if (typeof artifact.digest !== 'string' || typeof artifact.script !== 'string') {
             throw Error('Invalid local Policy artifact');
         }
         policies.set(branch, { ...artifact, has_predictor: artifact.has_predictor === true });
@@ -381,7 +406,7 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
                     setPolicy(branch, {
                         digest: command.policy_digest as string,
                         has_predictor: command.has_predictor === true,
-                        decisions: command.decisions as Record<string, string>,
+                        script: command.script as string,
                         pure: command.pure as PolicyArtifact['pure'],
                         decision_inputs: command.decision_inputs as PolicyArtifact['decision_inputs'],
                         policy_model_grant: command.policy_model_grant as PolicyArtifact['policy_model_grant'],
@@ -394,8 +419,9 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
                     if (parentPolicy) policies.set(branch, parentPolicy);
                     if (!progress.has(branch)) {
                         const candidate = newProgress(progress.get(parent)?.state, true);
-                        const prediction = command.prediction as {predict?: string; kind?: string; active_post_edit_test?: boolean} | undefined;
+                        const prediction = command.prediction as {predict?: string; kind?: string; max_steps?: number; active_post_edit_test?: boolean} | undefined;
                         candidate.activePostEditTest = prediction?.active_post_edit_test === true;
+                        candidate.baselineMaxSteps = prediction?.kind === 'baseline_verification' ? prediction.max_steps : undefined;
                         candidate.predictionKind = prediction?.predict === 'branch_model' ? 'branch_model'
                             : prediction?.kind === 'predicted_tool_calls' ? 'predicted_tool_calls' : 'tool_result';
                         candidate.speculationKind = candidate.predictionKind === 'tool_result' ? 'tool_execution' : 'model_inference';
@@ -510,7 +536,7 @@ export function createInterposer({ taskId, report, evaluate: sandbox, now = Date
 
             const admit = typeof point.admit === 'function' ? point.admit() : point.admit;
             const artifact = policies.get(point.branch);
-            if (!admit || !artifact || point.op.has_predictor === false) return { kind: 'allow' };
+            if (branch.baselineMaxSteps !== undefined || !admit || !artifact || point.op.has_predictor === false) return { kind: 'allow' };
             const admission = await localAdmission(point);
             if (!admission.admitted) return { kind: 'allow' };
             const facts = typeof point.admissionFacts === 'function'

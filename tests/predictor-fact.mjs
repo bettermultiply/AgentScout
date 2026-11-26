@@ -9,10 +9,10 @@ import {evaluatePolicyArtifact} from '../../pi/packages/pi-integration/src/local
 const saved=savedPolicy();
 const python=execFileSync('/usr/bin/python3',['-c','import sys; print(sys.version)'],{encoding:'utf8'}).trim();
 const localDecisions=['admit.opportunity_pass','admit.feasibility_pass','extent','effect'];
-const artifact={digest:saved.digest,has_predictor:Object.hasOwn(saved.decisions,'predict'),decisions:Object.fromEntries(Object.entries(saved.decisions).filter(([decision])=>localDecisions.includes(decision)).map(([decision,binding])=>{
-    const manifest={version:saved.version,python,files:{...saved.files,...saved.builtin_files},binding,decision,digest:saved.digest};
-    return [decision,`import os,json\nos.dup2(1,3)\nos.dup2(2,1)\nMANIFEST = json.loads(${JSON.stringify(JSON.stringify(manifest))})\n${runner}`];
-}))};
+const manifest={version:saved.version,python,files:{...saved.files,...saved.builtin_files},
+    decisions:Object.fromEntries(Object.entries(saved.decisions).filter(([decision])=>localDecisions.includes(decision))),digest:saved.digest};
+const artifact={digest:saved.digest,has_predictor:Object.hasOwn(saved.decisions,'predict'),
+    script:`import os,json\nos.dup2(1,3)\nos.dup2(2,1)\nMANIFEST = json.loads(${JSON.stringify(JSON.stringify(manifest))})\n${runner}`};
 
 for(const kind of ['model_inference','nle_action'])test(`saved Policy receives predictor fact before ${kind} admission`,async()=>{
     const decisions=[],reports=[];
@@ -33,7 +33,7 @@ test('predictor availability follows delivery, inheritance, restore and cleanup;
     const calls=[];
     const access=createInterposer({taskId:'facts',report:async()=>{},evaluate:async(_a,d)=>{calls.push(d);return false}});
     assert.equal(await access.hasPredictor('authority'),false);
-    await access.control({command:'local_policy',branch_id:'authority',policy_digest:artifact.digest,has_predictor:true,decisions:artifact.decisions});
+    await access.control({command:'local_policy',branch_id:'authority',policy_digest:artifact.digest,has_predictor:true,script:artifact.script});
     assert.equal(await access.hasPredictor('authority'),true);
     await access.control({command:'start_candidate',branch_id:'candidate',parent_branch_id:'authority'});
     assert.equal(await access.hasPredictor('candidate'),true);
@@ -45,6 +45,6 @@ test('predictor availability follows delivery, inheritance, restore and cleanup;
     assert.deepEqual(calls,['admit.opportunity_pass']);
     await access.control({command:'cleanup',branch_id:'candidate'});
     assert.equal(await access.hasPredictor('candidate'),false);
-    access.setPolicy('no-predict',{digest:'manual',decisions:{'admit.opportunity_pass':'unused'}});
+    access.setPolicy('no-predict',{digest:'manual',script:'unused'});
     assert.equal(await access.hasPredictor('no-predict'),false);
 });

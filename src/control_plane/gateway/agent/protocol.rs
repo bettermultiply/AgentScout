@@ -164,7 +164,8 @@ pub enum AgentCommand {
         branch_id: String,
         policy_digest: String,
         has_predictor: bool,
-        decisions: Value,
+        /// Shared runner for every Decision handed to the local Policy sandbox.
+        script: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         pure: BTreeMap<String, Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +417,19 @@ pub enum AgentMessage {
         evidence: Option<Value>,
         /// Instrumentation 观察到的结果到达时刻（Unix 毫秒）。
         timestamp_ms: u64,
+    },
+    PhaseTiming {
+        task_id: String,
+        branch_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        action_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        decision: Option<String>,
+        phase: String,
+        started_at_ms: u64,
+        ended_at_ms: u64,
     },
     Usage {
         branch_id: String,

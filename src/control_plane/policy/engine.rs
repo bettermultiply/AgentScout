@@ -281,9 +281,8 @@ impl PolicyEngine {
                 return Err(super::validation::opportunity_requires_pure());
             }
             if pure.is_none() || checked.get("partial").and_then(Value::as_bool) == Some(true) {
-                self.with_worker(policy.script(decision)?, None, |worker| {
-                    worker.evaluate(&json!({"check": true}), self.timeout)
-                })
+                Worker::start(&policy.script(decision)?, &self.python, &self.bubblewrap)
+                    .and_then(|mut worker| worker.evaluate(&json!({"check": true}), self.timeout))
                     .map_err(|e| io::Error::new(e.kind(), format!("{} binding: {e}", decision.as_str())))?;
             }
             if let Some(program) = pure {
@@ -314,9 +313,9 @@ impl PolicyEngine {
             return Err(super::validation::opportunity_requires_pure());
         }
         let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        self.with_worker(policy.script(decision)?, None, |worker| {
+        self.with_worker(policy, None, |worker| {
             let result = worker.evaluate(
-                &json!({"data": data, "request_id": request_id, "capabilities": false}),
+                &json!({"decision": decision.as_str(), "data": data, "request_id": request_id, "capabilities": false}),
                 self.timeout,
             )?;
             validate_result(decision, data, &result)?;
@@ -399,9 +398,9 @@ impl PolicyEngine {
         let deadline = Instant::now() + timeout;
         let mut remaining = requests;
         let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        self.with_worker(policy.script(decision)?, cancelled, |worker| {
+        self.with_worker(policy, cancelled, |worker| {
             let result = worker.evaluate_cancellable(
-                &json!({"data":data,"request_id":request_id}),
+                &json!({"decision": decision.as_str(), "data":data,"request_id":request_id}),
                 deadline.saturating_duration_since(Instant::now()),
                 &mut |request| {
                     let provider = request["provider"]
@@ -414,14 +413,20 @@ impl PolicyEngine {
                         .as_str()
                         .ok_or_else(|| invalid("invalid prompt"))?;
                     let tokens = request["max_tokens"].as_u64().unwrap_or(0);
-                    if remaining == 0
-                        || std::time::Instant::now() >= deadline
-                        || prompt.len() > 16384
-                        || tokens == 0
-                        || tokens > 1024
-                        || !models.contains(&format!("{provider}/{model}"))
-                    {
-                        return Err(invalid("Policy capability denied"));
+                    if remaining == 0 {
+                        return Err(invalid("Policy request budget exhausted"));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(invalid("Policy deadline exceeded"));
+                    }
+                    if prompt.len() > 131072 {
+                        return Err(invalid("Policy prompt exceeds 128 KiB limit"));
+                    }
+                    if tokens == 0 || tokens > 1024 {
+                        return Err(invalid("Policy max_tokens must be between 1 and 1024"));
+                    }
+                    if !models.contains(&format!("{provider}/{model}")) {
+                        return Err(invalid("Policy model is not granted"));
                     }
                     remaining -= 1;
                     complete(request, deadline)
@@ -435,7 +440,7 @@ impl PolicyEngine {
 
     fn with_worker<T>(
         &self,
-        script: String,
+        policy: &CompiledPolicy,
         cancelled: Option<&AtomicBool>,
         evaluate: impl FnOnce(&mut Worker) -> io::Result<T>,
     ) -> io::Result<T> {
@@ -457,18 +462,19 @@ impl PolicyEngine {
                 "Policy worker capacity reached",
             ));
         }
+        let key = policy.digest().to_owned();
         let worker = {
             let mut idle = self
                 .idle_workers
                 .lock()
                 .map_err(|_| invalid("Policy worker lock poisoned"))?;
             idle.iter()
-                .rposition(|(key, _)| key == &script)
+                .rposition(|(worker_key, _)| worker_key == &key)
                 .and_then(|index| idle.remove(index))
         };
         let mut worker = match worker {
             Some((_, worker)) => worker,
-            None => Worker::start(&script, &self.python, &self.bubblewrap)?,
+            None => Worker::start(&policy.shared_script()?, &self.python, &self.bubblewrap)?,
         };
         let result = evaluate(&mut worker)?;
         check_cancelled()?;
@@ -483,7 +489,7 @@ impl PolicyEngine {
             } else {
                 None
             };
-            idle.push_back((script, worker));
+            idle.push_back((key, worker));
             evicted
         };
         drop(evicted);

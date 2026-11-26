@@ -3,11 +3,12 @@ use super::*;
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
 use crate::control_plane::policy::ModelProviderProcess;
 use std::{
+    cell::RefCell,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 impl SpeculationCoordinator {
@@ -46,18 +47,6 @@ impl SpeculationCoordinator {
             }
             ControlOperation::Dispose(candidate, resolution) => {
                 self.perform_validate_or_dispose(tree, policy, engine, candidate, Some(resolution))
-            }
-            ControlOperation::BaselineVerification { environment, command } => {
-                let run = runtime.call(environment, Operation::OperateEnvironment {
-                    command: vec!["bash".into(), "-c".into(), command.clone()],
-                    cwd: Some(tree.workspace()),
-                    agent: None,
-                });
-                let cleanup = super::execution::release_baseline(runtime, environment);
-                let output = run.map_err(|error| error.to_string()).and_then(|result| {
-                    result.output.ok_or_else(|| format!("Baseline command produced no output: {:?}", result.reason))
-                });
-                Ok(ControlResult::BaselineOutput(output, cleanup.err().map(|error| error.to_string())))
             }
             ControlOperation::Establish(command) => {
                 Self::perform_establish(tree, runtime, capabilities, command)
@@ -200,6 +189,15 @@ impl SpeculationCoordinator {
         else {
             return Err("Establish requires a StartCandidate command".into());
         };
+        if let AgentCommand::StartCandidate { environment_id: Some(environment), prediction, .. } = command
+            && prediction["kind"] == "baseline_verification"
+        {
+            let launch = tree.agent_launch_for(branch_id).ok_or("Baseline has no agent launch configuration")?;
+            let result = super::execution::runtime_call(runtime, environment, Operation::OperateEnvironment {
+                command: Vec::new(), cwd: None, agent: Some(launch),
+            }).map_err(|error| error.to_string())?;
+            return Ok(ControlResult::Environment(environment.clone(), result.execution_access));
+        }
         let parent = Self::environment_for(tree, parent_branch_id)?;
         let result = runtime
             .branch(parent, tree.agent_launch_for(branch_id))
@@ -379,6 +377,8 @@ impl SpeculationCoordinator {
 pub struct SpeculationCoordinator {
     provider: Option<Arc<ModelProviderProcess>>,
     cancelled: Arc<AtomicBool>,
+    // Each operation runs on its own clone, so it can return timings with its result.
+    phase_timings: RefCell<Vec<Value>>,
 }
 
 impl SpeculationCoordinator {
@@ -387,6 +387,10 @@ impl SpeculationCoordinator {
             provider: Some(Arc::new(provider)),
             ..Self::default()
         }
+    }
+
+    pub(super) fn take_phase_timings(&mut self) -> Vec<Value> {
+        std::mem::take(self.phase_timings.get_mut())
     }
 
     pub(super) fn cancel(&self) {
@@ -409,7 +413,10 @@ impl SpeculationCoordinator {
             decision = decision.as_str(), result = tracing::field::Empty, allowed = tracing::field::Empty,
             result_count = tracing::field::Empty);
         crate::telemetry::parent(&span, crate::telemetry::current());
+        let started_at_ms = super::execution::now_ms();
+        let started = Instant::now();
         let result = span.in_scope(|| self.evaluate_inner(engine, policy, decision, data));
+        let ended_at_ms = started_at_ms + started.elapsed().as_millis() as u64;
         if let Ok(value) = &result {
             if let Some(allowed) = value.as_bool() { span.record("allowed", allowed); }
             if let Some(items) = value.as_array() { span.record("result_count", items.len()); }
@@ -420,6 +427,14 @@ impl SpeculationCoordinator {
             }
         }
         crate::telemetry::finish(&span, &result);
+        self.phase_timings.borrow_mut().push(json!({
+            "message": "phase_timing",
+            "source": "control_plane",
+            "decision": decision.as_str(),
+            "phase": "policy_evaluation",
+            "started_at_ms": started_at_ms,
+            "ended_at_ms": ended_at_ms,
+        }));
         result
     }
 
@@ -560,8 +575,7 @@ impl SpeculationCoordinator {
         let Some(Value::Array(proposals)) = result.remove("proposals") else {
             return Err("Predict result is missing a proposals array".into());
         };
-        Ok(ControlResult::Predictions(proposals, result.remove("baseline_verification")
-            .and_then(|command| command.as_str().map(str::to_owned))))
+        Ok(ControlResult::Predictions(proposals, result.remove("baseline_verification")))
     }
 
     pub(super) fn launch_allowed(
@@ -798,15 +812,16 @@ impl SpeculationCoordinator {
                 boundary.is_none_or(|ids| entry["action_id"].as_str().is_some_and(|id| ids.contains(id)))
             }).collect());
         data["match_context"]["workspace"] = json!(tree.workspace());
-        if declares_input(policy, Decision::Predict, "history") {
-            if let Some(parent) = parent {
-                data["match_context"]["authority_history"] =
-                    json!(branch_history(tree, parent, "", policy.history_max_entries()));
-                let mut observations = candidate_results(tree, parent, &[]);
-                observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
-                observations.extend(tree.yielded_results.get(parent).into_iter().flatten().cloned());
-                data["match_context"]["authority_observations"] = json!(observations);
-            }
+        // Dispositions read the run history. Match only decides the verdict, so
+        // the history stays out of its input and its payload.
+        let mut authority_history = Value::Null;
+        let mut authority_observations = Value::Null;
+        if declares_input(policy, Decision::Predict, "history") && let Some(parent) = parent {
+            authority_history = json!(branch_history(tree, parent, "", policy.history_max_entries()));
+            let mut observations = candidate_results(tree, parent, &[]);
+            observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
+            observations.extend(tree.yielded_results.get(parent).into_iter().flatten().cloned());
+            authority_observations = json!(observations);
         }
         if resolution.is_none() {
             result = self.evaluate(engine, policy, Decision::Match, &data)?;
@@ -843,8 +858,8 @@ impl SpeculationCoordinator {
                     "candidate": data["match_context"]["candidate"],
                     "candidate_execution": candidate_execution,
                     "candidate_results": data["match_context"]["candidate_results"],
-                    "authority_history": data["match_context"]["authority_history"],
-                    "authority_observations": data["match_context"]["authority_observations"]
+                    "authority_history": authority_history,
+                    "authority_observations": authority_observations
                 }
             }),
         )?;
@@ -1067,12 +1082,34 @@ fn summary(text: &str) -> &str {
 }
 
 fn content(value: &Value) -> String {
+    // Share the text budget across parts so multipart entries stay within the same limit.
+    const MAX_BYTES: usize = 8 * 1024;
     if let Some(text) = value.as_str() {
-        return summary(text).to_owned();
+        return text[..text.floor_char_boundary(MAX_BYTES)].to_owned();
     }
-    value.as_array().into_iter().flatten().take(4)
+    let mut content = String::new();
+    for (index, text) in value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(16)
         .filter_map(|part| part["text"].as_str())
-        .map(summary).collect::<Vec<_>>().join("\n")
+        .enumerate()
+    {
+        if content.len() == MAX_BYTES {
+            break;
+        }
+        if index > 0 {
+            content.push('\n');
+        }
+        let remaining = MAX_BYTES - content.len();
+        let end = text.floor_char_boundary(remaining);
+        content.push_str(&text[..end]);
+        if end < text.len() {
+            break;
+        }
+    }
+    content
 }
 
 fn recent_completed_actions(tree: &SpeculativeTree, branch: &str, operation: &str, max_entries: usize) -> Vec<Value> {
@@ -1091,6 +1128,7 @@ fn recent_completed_actions(tree: &SpeculativeTree, branch: &str, operation: &st
             "timestamp_ms": fact.timestamp_ms, "started_at_ms": fact.started_at_ms, "status": fact.status,
             "tool_name": result["tool_name"].as_str().map(summary),
             "arguments": result.get("arguments"), "is_error": result.get("is_error"),
+            "exit_code": result["exit_code"].as_i64().or_else(|| result["details"]["exitCode"].as_i64()),
             "content": content(result.get("content").unwrap_or(&result["payload"]))})
     }).collect()
 }

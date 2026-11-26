@@ -1,6 +1,22 @@
+## 2026-11-30：裁决间隙不再为 Authority 增加等待
+
+第四轮运行里 `tool -> model` 的中位耗时是 214 ms，并出现一次 2056 ms 的尖峰，串行基线只有 3-5 ms。取证显示等待来自三处与裁决无关的开销：`match` 为了替 `dispose` 预算 `safe_results` 而接收整份 `authority_history` 和 `authority_observations`，同一份大数据被串行化两次；被 Salvage 的候选只有在它的 `discard`、`cleanup` 命令之后才按命令队列顺序到达目标分支的恢复；`model_inference_boundary` 的释放点只在 `progress` 里，丢弃候选的那一批命令本身不放行。
+
+现在 `match` 只判定 `verdict`、`score` 与裁决级细节，不再计算 `safe_results`；`dispose` 只在确实要输出 `Yield` 或 `Salvage` 时，按 `candidate_results` 去重解析参考结果，`Promote`、`wait_for_*` 和空结果集都不解析。控制面不再把历史放进 `match` 输入，只交给 `dispose`。常驻 Policy worker 按不可变的调用事实缓存命令解析与单次 readonly 提取（上限 512 项），使同一份历史在后续裁决里不再重新解析。丢弃候选即视为它不再有待交付的 Yield：`discard_candidate_and_release` 在同一批命令里释放挂起的模型推理边界，不等待 `discarded` 回执。Part 接受在已应用通知与转移文件后，先发出目标分支的 `CancelAcceptance`，再丢弃被 Salvage 的候选，Authority 的下一轮推理不再排在候选 session 的停止与清理之后。
+
+不变的约束：仍有待交付 Yield 或文件交付未完成时不释放 Authority；`resolve_pending` 每个 operation 只发一次。实现细节见 [Policy Engine 开发说明](policy-engine.md)。
+
+## 2026-11-26：Node 侧本地 Policy 求值复用常驻 worker
+
+Rust 侧按 Policy digest 复用共享编译脚本的常驻 worker 之后，Node 侧的本地 Decision 仍按每个 Decision 各下发一份脚本并在每次求值时冷启动 bwrap 与 python3，`admit.feasibility_pass` 与 `effect` 的中位耗时停在 60 ms 以上。
+
+现在 `LocalPolicy` 只下发一份共享脚本，Node 侧按 Policy digest 复用常驻 worker：每次求值借出一个空闲 worker，没有空闲就新启动一个；发送 Decision、输入、请求 ID 和能力开关，读取长度前缀的 JSON 响应并校验请求 ID 与 `result` 类型；成功后把 worker 归还空闲池。失败、超时或取消只杀死该 worker 并等待回收，之后按需重建。两侧的空闲上限（16）与并发上限（64）一致。空闲 worker 不再阻止 Node 进程退出，退出处理器同步杀死进程并删除临时目录。
+
 ## Coding policy 的基线测试与预测测试准入
 
-启用 `baseline_verification` 时，Runtime 在 Authority 启动前隔离并保存初始工作区。Policy 识别到具体的工作区验证命令后，控制循环领取整次 run 唯一的执行机会。Authority 已编辑工作区或工具预测已经过期时，验证仍可以在初始工作区执行。命令、stdout、stderr 和退出码原样记入账本并交付当前 Authority。基线环境的文件随环境清理。
+启用 `baseline_verification` 时，Filesystem Runtime 在 Authority 启动前保留隔离的初始工作区。首次识别到工作区验证或产生 `active_post_edit_test` 预测时，Policy 可返回包含模型、指导和步数上限的基线分支配置。该分支继承当前 Authority 会话历史，但直接使用初始快照，独立选择验证命令，不隶属于触发它的 Chance，也不参与 `Promote` 或阻塞 Authority。分支在完成验证后的推理边界、达到步数上限、结束当轮或任务停止时退出；账本记录启动与完成或失败，已完成的 bash 命令、退出码和输出作为基线通知交付，分支环境随即回收。
+
+预测当前工作区的验证命令时，Policy 按时间顺序提供助手文本和最近一次已知验证之后的变更。历史命令即使掩盖了退出码，也可用于识别已知验证；裁决通过或失败则只接受可靠的退出码 0 或 1。无法识别为只读或验证的已结束 bash 调用保守地视为源文件变更。
 
 同一次快模型调用可以返回已就绪的验证命令，也可以判断剩余源码修改是否足够明确且简单。后者在 `speculate_early_modify` 启用时允许快模型候选继续编辑。没有明确肯定的模型判断时，不开修改候选。模型不可用时，刚完成编辑的 Authority 仍可复用已知命令启动改后测试。
 
@@ -179,7 +195,7 @@ SDK 模型完成回调现在在终态事件及 `result()` 交付前等待，避�
 
 已确认每个 worker 启动时建立一次 bwrap namespace 并持续复用，不能移除文件、网络、环境和 fd 隔离。`model_complete` 必须由宿主按当前请求身份、Decision、模型允许列表、额度和取消状态校验，凭证留在宿主；终态撤销授权，真实模型请求不自动重试。Node 显式授权入口已接 Pi `Models.complete`，实际 runner 假 provider 往返和一次 deepseek/deepseek-flash 请求通过；Rust 新增显式 grant 回调入口。跨 Branch 恶意模块状态隔离、Rust 同步 provider 强制取消及正常启动配置的 grant 接线仍有差距，不能宣称完整验收。细节与验证记录见 `docs/development/policy-engine.md`。
 
-Rust 和 Pi 本地均已接入有界常驻 worker 池，同一编译脚本的请求通过 IPC 串行求值；超时及协议失败后杀死并回收，后续重建。Python 每次重新导入声明模块，不把命名空间当安全边界。删除会跨请求累计的 CPU 限额，保留逐次 wall deadline。Pi 保留原监督修复并提供显式释放和空闲回收。没有发出真实模型请求，不能宣称完整任务或 capability 验收已完成。验证与具体限制见 [Policy Engine](policy-engine.md)。
+Rust 和 Pi 本地均已接入有界常驻 worker 池，两侧都按完整编译脚本复用 worker，同一 worker 同时只服务一个请求；超时及协议失败后杀死并回收该 worker，后续重建。Python 每次重新导入声明模块，不把命名空间当安全边界。删除会跨请求累计的 CPU 限额，保留逐次 wall deadline。Pi 保留原监督修复并提供显式释放。没有发出真实模型请求，不能宣称完整任务或 capability 验收已完成。验证与具体限制见 [Policy Engine](policy-engine.md)。
 
 ## 2026-11-16：信号唤醒与物化错误补验
 

@@ -30,9 +30,9 @@ def run(data, *, policy_config, capabilities):
             assert error.errno == errno.EROFS, error
     return {'instance': instance, 'saved': saved is not None}
 `;
-    const manifest = { python, files: { 'policy.py': source }, binding: { file: 'policy.py', function: 'run', policy_config: {} } };
+    const manifest = { version: 1, python, files: { 'policy.py': source }, decisions: { effect: { file: 'policy.py', function: 'run', policy_config: {} } } };
     const runner = readFileSync(new URL('../src/control_plane/policy/runner.py', import.meta.url), 'utf8');
-    const artifact = { digest: 'isolation', decisions: { effect: `import os,json\nos.dup2(1,3)\nos.dup2(2,1)\nMANIFEST = json.loads(${JSON.stringify(JSON.stringify(manifest))})\n${runner}` } };
+    const artifact = { digest: 'isolation', script: `import os,json\nos.dup2(1,3)\nos.dup2(2,1)\nMANIFEST = json.loads(${JSON.stringify(JSON.stringify(manifest))})\n${runner}` };
     let completions = 0;
     const grant = {
         decision: 'effect', models: ['fixture/small'], requests: 1,

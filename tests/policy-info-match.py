@@ -1,3 +1,4 @@
+import json
 import runpy
 import sys
 import unittest
@@ -281,6 +282,20 @@ class InfoMatchTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertFalse(is_verification_command(command))
 
+    def test_log_filter_tails_preserve_recognition_not_status(self):
+        from ascout_policy.verification import is_verification_command, verification_masks_exit
+
+        redirect = 'pytest tests > .test-tmp/r.log 2>&1'
+        display = "rg 'FAILED|passed' .test-tmp/r.log | tail -25"
+        for separator in ('; ', '\n', ' && '):
+            command = redirect + separator + display
+            self.assertTrue(is_verification_command(command))
+            self.assertTrue(verification_masks_exit(command))
+        preserving = f'{redirect}; rc=$?; {display}; exit "$rc"'
+        self.assertTrue(is_verification_command(preserving))
+        self.assertFalse(verification_masks_exit(preserving))
+        self.assertFalse(is_verification_command(redirect + '; ' + display.replace('r.log', 'other.log')))
+
     def test_verification_equivalence(self):
         from ascout_policy.info_match import match_verification_calls, normalize_verification_command
 
@@ -387,8 +402,10 @@ class InfoMatchTests(unittest.TestCase):
             for entry in plan['actions'][0]['results']:
                 self.assertNotIn('read-only', entry['notification'].splitlines()[0])
         candidate['yielded_action_ids'] = ['read']
-        result = policy['match_proposal'](data, policy_config={}, capabilities={})
-        self.assertEqual(result['details']['safe_results'], [])
+        plan = policy['dispose']({'resolution': 'rejected', 'context': {
+            'authority_outcome': outcome, 'candidate': candidate, 'candidate_results': entries}},
+            policy_config={}, capabilities={})
+        self.assertEqual(plan['actions'], [{'intent': 'Yield', 'results': []}])
 
     def test_observable_degradation(self):
         from ascout_policy.degradation import should_stop_degraded
@@ -440,7 +457,28 @@ class CodingPolicyTests(unittest.TestCase):
     @staticmethod
     def action(id, name, args, output='', status='succeeded'):
         return {'action_id': id, 'tool_name': name, 'arguments': args, 'status': status,
-                'result': {'content': output}}
+                'result': {'content': output, **({'is_error': status == 'failed'} if name == 'bash' else {})}}
+
+    def test_effect_tracks_workspace_directory_stack(self):
+        effect = self.decisions['effect']
+        def bash_effect(command):
+            return effect({'effect_descriptor': {'tool': 'bash', 'arguments': {'command': command}}},
+                          policy_config={}, capabilities={})
+
+        allowed = '( cd .test-tmp/baseline || exit; TMPDIR="$PWD/.." python ../run-tests.py --basetemp "$PWD/../baseline-pytest" ... > ../baseline.log 2>&1 )'
+        self.assertEqual(bash_effect(allowed), {'mode': 'allow'})
+        self.assertEqual(bash_effect('cd a && cat ../file > ../result'), {'mode': 'allow'})
+        self.assertEqual(bash_effect('cd /tmp/ws && ./pytest > .pytest.log 2>&1 && cat .pytest.log'),
+                         {'mode': 'allow'})
+        self.assertEqual(bash_effect('cd /var/tmp/ws && ./pytest > /dev/null 2>&1'), {'mode': 'allow'})
+        self.assertEqual(bash_effect('pytest > /tmp/report.log'), {'mode': 'allow'})
+        for command in ('cd .. && cat ../file', 'cd ../outside && ls', 'cd /tmp/ws/../secret && ls',
+                        'cd sub && cat ../../secret', 'pytest > ../report.log',
+                        'cd /tmp/ws && cat ../secret > out.log'):
+            with self.subTest(command=command):
+                self.assertEqual(bash_effect(command), {'mode': 'deny', 'reason': 'outside_workspace_boundary'})
+        self.assertEqual(bash_effect('cd "$TARGET" && cat ../file'),
+                         {'mode': 'deny', 'reason': 'outside_workspace_boundary'})
 
     def test_precheck_prediction_requires_local_fake_capability_to_provide_command(self):
         class Fake:
@@ -454,10 +492,10 @@ class CodingPolicyTests(unittest.TestCase):
                     raise PermissionError('fixture model unavailable')
                 return {'text': self.reply}
 
-        def predict(history, fake, **process):
+        def predict(history, fake, *, early_modify=True, **process):
             return self.decisions['predict']({'history': history, 'chance_context': {'kind': 'model_inference'},
                                               'process_context': process},
-                                             policy_config={'speculate_early_modify': True}, capabilities=fake)
+                                             policy_config={'speculate_early_modify': early_modify}, capabilities=fake)
 
         edit = self.action('edit', 'edit', {'path': 'src.py'})
         baseline = self.action('baseline', 'bash', {'command': 'pytest tests'}, '1 passed')
@@ -467,8 +505,23 @@ class CodingPolicyTests(unittest.TestCase):
         self.assertIs(result['provenance']['code_modified_by_fast_model'], False)
         self.assertEqual(len(fake.calls), 1)
         self.assertIn('src.py', fake.calls[0]['prompt'])
+        command = "printf '%s' '" + 'x' * 900 + "' > src.py"
+        output = 'a' * 1000 + 'output end'
+        shell_edit = self.action('shell-edit', 'bash', {'command': command, 'timeout': 7}, output)
+        reads = [self.action(str(i), 'bash', {'command': 'cat src.py'}, 'readonly') for i in range(14)]
+        fake = Fake('{"simple_remaining":true}')
+        intent = {'role': 'assistant', 'content': [{'type': 'text', 'text': 'Adjust a second file.'}]}
+        self.assertTrue(predict([dict(edit), baseline, shell_edit, intent, *reads, edit], fake, early_modify=False)['abstain'])
+        self.assertNotIn('timeout_ms', fake.calls[0])
+        instructions, context = fake.calls[0]['prompt'].rsplit('\n', 1)
+        self.assertNotIn('simple_remaining', instructions)
+        self.assertEqual(json.loads(context)['events'], [
+            {'kind': 'mutation', 'tool': 'bash', 'status': 'succeeded', 'arguments': shell_edit['arguments'], 'output': output},
+            {'kind': 'assistant_text', 'text': 'Adjust a second file.'},
+            {'kind': 'mutation', 'tool': 'edit', 'status': 'succeeded', 'arguments': edit['arguments'], 'output': ''},
+        ])
         result = predict([edit], Fake('"pytest tests"'), baseline_verification_available=True)
-        self.assertEqual(result['baseline_verification'], 'pytest tests')
+        self.assertEqual(result['baseline_verification']['model'], 'deepseek/deepseek-flash')
         self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash('pytest tests')])
         many_edits = [self.action(str(i), 'write', {'path': f'src{i}.py'}) for i in range(6)]
         for history in ([edit], many_edits, [baseline, edit]):
@@ -483,7 +536,7 @@ class CodingPolicyTests(unittest.TestCase):
                 'history': [edit], 'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
                 'process_context': {'baseline_verification_available': available}},
                 policy_config={}, capabilities=Fake(None))
-            self.assertEqual(result.get('baseline_verification'), 'pytest tests' if available else None)
+            self.assertEqual('baseline_verification' in result, available)
         self.assertEqual(predict([edit], Fake(None))['reason'], 'verification_not_ready')
         fake = Fake('"pytest"')
         self.assertTrue(predict([edit], fake, authority_active_tools=[baseline])['abstain'])
@@ -523,25 +576,52 @@ class CodingPolicyTests(unittest.TestCase):
         self.assertEqual(dispose(failed, yielded=['test']), discard)
         self.assertEqual(dispose(failed), discard)
 
-    def test_scratch_writes_do_not_hide_later_reads(self):
+    def test_mutation_uses_conservative_bash_classification(self):
         action = self.action
-        after = action('read', 'read', {'path': 'sphinx/ext/autodoc.py'}, 'novel source')
-        for command in ('ls sphinx/ext/autodoc/ 2>/dev/null && python -V', 'cd var 2>/dev/null',
-                        'ls >/dev/null', 'ls 1> /dev/null', 'ls &>/dev/null', 'ls >> /dev/null',
-                        'mkdir -p .test-tmp /tmp/sphinx; rm -rf .baseline/old /tmp/sphinx/old',
-                        "cat > '.scratch/notes' <<'EOF'\n> this is data\nEOF",
-                        'cat <<EOF >/tmp/sphinx-notes\ntext\nEOF',
-                        'python -c \'from pathlib import Path; Path(".pytest-work/notes").write_text("ok")\''):
-            with self.subTest(command=command):
-                scratch = action('scratch', 'bash', {'command': command})
-                self.assertIsNone(self.decisions['_mutation'](scratch, None))
-                self.assertEqual(self.decisions['_readonly_results']([scratch, after], None, []), [after])
+        for command in ('cat src.py', 'git diff', 'pytest tests > test.log; tail test.log'):
+            self.assertIsNone(self.decisions['_mutation'](action('bash', 'bash', {'command': command}), None))
         for path in ('./.test-tmp/file', '/tmp/sphinx/file'):
             for tool_name in ('edit', 'write'):
                 self.assertIsNone(self.decisions['_mutation'](action('scratch', tool_name, {'path': path}), None))
-        for command in ('ls > output 2>/dev/null', 'mkdir -p .scratch src',
+        for command in ('ls > output 2>/dev/null', 'mkdir -p .scratch', 'python -c "print(1)"',
                         'cat > .scratch/../src.py', 'rm /tmp/a src.py', 'cat > .scratch.txt'):
-            self.assertEqual(self.decisions['_mutation'](action('write', 'bash', {'command': command}), None), 'source')
+            for status in ('succeeded', 'failed'):
+                self.assertEqual(self.decisions['_mutation'](action('bash', 'bash', {'command': command}, status=status), None), 'source')
+
+    def test_baseline_spec_is_independent_of_verification_command(self):
+        plain = 'pytest tests/test_a.py'
+        noisy = f'TMPDIR="$PWD/.test-tmp" {plain} --basetemp=.test-tmp/pytest'
+        logged = f'{noisy} > .test-tmp/r.log 2>&1; tail .test-tmp/r.log'
+        preserving = logged.replace('; tail', '; rc=$?; tail') + '; exit "$rc"'
+
+        class Fake:
+            def model_complete(self, request):
+                self.prompt = request['prompt']
+                return {'text': json.dumps(logged)}
+
+        edit = self.action('edit', 'edit', {'path': 'src.py'})
+        history = self.action('baseline', 'bash', {'command': preserving})
+        process = {'baseline_verification_available': True}
+        result = self.decisions['predict'](
+            {'history': [edit], 'chance_context': {'kind': 'bash', 'arguments': {'command': logged}},
+             'process_context': process}, policy_config={}, capabilities={})
+        expected = result['baseline_verification']
+        self.assertEqual(expected['max_steps'], 4)
+        self.assertNotIn(plain, expected['candidate_guidance'])
+        data = {'history': [history, edit], 'chance_context': {'kind': 'model_inference'}, 'process_context': process}
+        result = self.decisions['predict_from_history'](data, policy_config={}, capabilities={})
+        self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash(preserving)])
+        self.assertEqual(result['baseline_verification'], expected)
+        fake = Fake()
+        result = self.decisions['predict'](data, policy_config={}, capabilities=fake)
+        self.assertEqual(json.loads(fake.prompt.rsplit('\n', 1)[-1])['known_check'], preserving)
+        self.assertIn('Prefer covering the relevant modified or affected test files or modules', fake.prompt)
+        self.assertNotIn('without log-file redirects', fake.prompt)
+        self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash(logged)])
+        self.assertEqual(result['baseline_verification'], expected)
+        history['arguments']['command'] = logged
+        self.assertEqual(self.decisions['predict_from_history'](data, policy_config={}, capabilities={})
+                         ['proposals'][0]['payload']['tool_calls'], [bash(logged)])
 
     def test_readonly_conflicts_use_full_current_authority_observations(self):
         action = self.action
@@ -551,10 +631,11 @@ class CodingPolicyTests(unittest.TestCase):
         current = {**old, 'action_id': 'current', 'started_at_ms': 30}
         context = {'candidate': {'speculation_kind': 'model_inference'}, 'candidate_results': [candidate],
                    'authority_history': [old, edit], 'authority_observations': [old]}
-        data = {'proposal': {}, 'outcome': {'tool_calls': []}, 'match_context': context}
 
         def results():
-            return self.decisions['match_proposal'](data, policy_config={}, capabilities={})['details']['safe_results']
+            return self.decisions['dispose']({'resolution': 'rejected', 'context': {
+                **context, 'authority_outcome': {'tool_calls': []}}}, policy_config={},
+                capabilities={})['actions'][0]['results']
 
         self.assertEqual([result['id'] for result in results()], ['candidate'])
         context['authority_observations'].append(current)
@@ -601,33 +682,28 @@ class CodingPolicyTests(unittest.TestCase):
             self.assertEqual(self.decisions['match_proposal'](data, policy_config={}, capabilities={})['verdict'], 'incompatible')
             context['authority_history'] = history + [edit]
             self.assertEqual(self.decisions['match_proposal'](data, policy_config={}, capabilities={})['verdict'], 'incompatible')
-        for invalid in ({**failed, 'result': {'content': 'pytest: command not found'}},
+        for invalid in ({**failed, 'result': {'exit_code': 127, 'content': 'pytest: command not found'}},
                         {**failed, 'started_at_ms': 40, 'timestamp_ms': 60},
-                        {**failed, 'arguments': {'command': 'pytest -k smoke'}},
                         {**notice, 'role': 'assistant'}):
             self.assertEqual(predict([baseline, edit, invalid, debug])['reason'], 'verification_not_ready')
             self.assertEqual(predict([baseline, edit, invalid, edit])['reason'], 'verification_not_ready')
         live = {'proposal_provenance': {'kind': 'active_post_edit_test'}}
         self.assertTrue(predict([baseline, edit], process={'active_branches': [live]})['abstain'])
 
-    def test_completed_compound_verification_covers_its_own_edit(self):
-        action = self.action
-        compound = "python - <<'PY'\nfrom pathlib import Path\nPath('src.py').write_text('new')\nPY\npytest tests"
-        earlier = action('baseline', 'bash', {'command': 'pytest tests'}, '1 passed')
-        edited = {**action('compound', 'bash', {'command': compound}, '1 passed'),
-                  'started_at_ms': 20, 'timestamp_ms': 30}
-        later = {**action('later', 'edit', {'path': 'src.py'}), 'timestamp_ms': 40}
-        detect_stage = self.decisions['_detect_stage']
-        kind = {'kind': 'model_inference'}
-        self.assertEqual(detect_stage([earlier, edited], kind, 2, None), ('explore', 'pytest tests', set()))
-        self.assertEqual(detect_stage([edited, later], kind, 2, None), ('modify_ready', 'pytest tests', {'source'}))
-        for bad in (compound + '\nprintf done', compound.replace('pytest tests', 'cd .baseline && pytest tests')):
-            unchecked = {**edited, 'arguments': {'command': bad}}
-            self.assertEqual(detect_stage([earlier, unchecked], kind, 2, '/workspace')[0], 'modify_ready')
-        unchecked = {**edited, 'status': 'failed', 'result': {'content': 'pytest: command not found'}}
-        self.assertEqual(detect_stage([earlier, unchecked], kind, 2, None)[0], 'modify_ready')
-        failed = {**edited, 'status': 'failed', 'result': {'content': '1 failed, 2 passed in 0.23s'}}
-        self.assertEqual(detect_stage([earlier, failed], kind, 2, None), ('explore', 'pytest tests', set()))
+    def test_compound_verification_supplies_history_but_keeps_possible_mutation(self):
+        check = 'pytest tests > result.log; rg FAILED result.log | tail -25'
+        history = self.decisions['_history_verifications']
+        cwd = '/workspace'
+        for prefix in ('patch -p1 < fix.diff; ', 'patch -p1 < fix.diff && ',
+                       "python - <<'PY'\nprint('setup')\nPY\n"):
+            entry = self.action('compound', 'bash', {'command': prefix + check})
+            self.assertEqual([item['arguments']['command'] for item in history(entry, cwd)], [check])
+            self.assertEqual(self.decisions['_detect_stage']([entry], {'kind': 'model_inference'}, 2, cwd),
+                             ('modify_ready', check, {'source'}))
+            for code in (2, 3, 4, 5, 127):
+                self.assertEqual(list(history({**entry, 'result': {'exit_code': code}}, cwd)), [])
+        outside = self.action('outside', 'bash', {'command': 'echo setup; cd /tmp && pytest'})
+        self.assertEqual(list(history(outside, cwd)), [])
 
     def test_model_candidate_suppresses_pre_mutation_verification(self):
         def check(id, command, output, status='succeeded', started=60):
@@ -659,7 +735,7 @@ class CodingPolicyTests(unittest.TestCase):
             'speculation_kind': 'tool_execution', 'next_action': bash('pytest')}}
         mutation = {'tool_name': 'edit', 'arguments': {'path': 'src.py'}, 'status': 'succeeded'}
         passed = {'tool_name': 'bash', 'arguments': {'command': 'pytest'}, 'status': 'succeeded',
-                  'result': {'content': '1 passed'}}
+                  'result': {'exit_code': 0, 'content': 'ImportError'}}
         for entries, expected in (([], 'stop'), ([mutation], 'continue'),
                                   ([mutation, passed], 'stop'), ([passed, mutation], 'continue')):
             state['result_facts'] = {'completed_tools': entries}
@@ -726,7 +802,9 @@ class CodingPolicyTests(unittest.TestCase):
         match = self.decisions['match_proposal']({'proposal': {}, 'outcome': {}, 'match_context': props},
                                                  policy_config={}, capabilities={})
         self.assertEqual(match['verdict'], 'indeterminate')
-        report, = match['details']['safe_results']
+        report, = self.decisions['dispose']({'resolution': 'rejected', 'context': {
+            'candidate': props['candidate'], 'candidate_results': entries}},
+            policy_config={}, capabilities={})['actions'][0]['results']
         self.assertEqual((report['id'], report['files']), ('experiment', []))
         import json
         expected = f"Reference\nCommand:\nedit\n{json.dumps(edit, indent=2)}\nOutput:\n{entries[0]['content']}\n\n"
@@ -744,10 +822,9 @@ class CodingPolicyTests(unittest.TestCase):
             context = {**props, 'authority_observations': [delivered],
                        'candidate': {**props['candidate'], 'pairing': {'branch_id': branch_id},
                                      'yielded_action_ids': yielded}}
-            again = self.decisions['match_proposal']({'proposal': {}, 'outcome': {}, 'match_context': context},
-                                                     policy_config={}, capabilities={})
-            self.assertFalse(again['details']['safe_results'])
-        self.assertFalse(self.decisions['_verification_pass_reported']('pytest tests/test_fixture.py', 'no tests ran in 0.01s'))
+            again = self.decisions['dispose']({'resolution': 'rejected', 'context': context},
+                                              policy_config={}, capabilities={})
+            self.assertFalse(again['actions'][0].get('results'))
 
     def assert_thinking_off(self, config):
         result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
@@ -763,7 +840,7 @@ class CodingPolicyTests(unittest.TestCase):
         policy = yaml.safe_load((CODING_POLICY / 'policy.yaml').read_text(encoding='utf-8'))
         config = policy['decisions']['predict']['policy_config']
         self.assertEqual(config['candidate_thinking'], 'off')
-        self.assertIs(config['speculate_early_modify'], True)
+        self.assertIs(config['speculate_early_modify'], False)
         self.assertEqual(config['fail_candidate_guidance'],
                          'The command failed. Do not rerun it. '
                          'Inspect the source code you think may have caused the test failure.')
@@ -815,37 +892,30 @@ class CodingPolicyTests(unittest.TestCase):
         self.assertEqual(self.extent('model_inference', {'kind': 'model_inference'},
                                      prediction_kind='branch_model'), 'continue')
 
-    def match_verification(self, kind, output, *, is_error):
-        data = {
-            'evidence': {'outcome': {'is_error': is_error, 'content': [{'type': 'text', 'text': output}]}},
-            'proposal': {'provenance': {'kind': kind}},
-            'match_context': {'candidate': {'speculation_kind': 'tool_execution'},
-                              'authority': {'status': 'failed' if is_error else 'succeeded'}},
-        }
-        return self.decisions['match_proposal'](data, policy_config={}, capabilities={})['verdict']
+    def test_verification_matching_uses_only_structured_outcome(self):
+        def verdict(kind, outcome, command='pytest tests'):
+            data = {
+                'evidence': {'outcome': outcome},
+                'proposal': {'provenance': {'kind': kind}},
+                'match_context': {'candidate': {'speculation_kind': 'tool_execution'},
+                                  'authority': {'arguments': {'command': command}}},
+            }
+            return self.decisions['match_proposal'](data, policy_config={}, capabilities={})['verdict']
 
-    def test_launcher_and_collection_errors_do_not_match_verification(self):
-        diagnostics = (
-            "python: can't open file 'runtests.py': [Errno 2] No such file or directory",
-            'OSError: No such file or directory',
-            'bash: pytest: command not found',
-            'bash: ./runtests.py: Permission denied',
-            'ERROR collecting tests/test_cookie.py',
-            'pytest: error: unrecognized arguments: --fake',
-            "ModuleNotFoundError: No module named 'tests.responses'",
-            'SyntaxError: invalid syntax',
-            'ImportError: cannot import name test_cookie',
-            'Usage: runtests.py [options]',
-        )
-        for output in diagnostics:
-            for kind, is_error in (('expected_test_failure', True), ('verification_pass', False)):
-                with self.subTest(output=output, kind=kind):
-                    self.assertEqual(self.match_verification(kind, output, is_error=is_error), 'incompatible')
-
-    def test_assertion_failure_and_pass_still_match(self):
-        output = 'AssertionError: cookie was not deleted\nFAILED tests/test_cookie.py\n1 failed'
-        self.assertEqual(self.match_verification('expected_test_failure', output, is_error=True), 'compatible')
-        self.assertEqual(self.match_verification('verification_pass', '1 passed', is_error=False), 'compatible')
+        for fields, expected in (
+                ({'exit_code': 0, 'status': 'failed', 'is_error': True}, 'verification_pass'),
+                ({'details': {'exitCode': 1}, 'status': 'succeeded', 'is_error': False}, 'expected_test_failure'),
+                ({'status': 'succeeded', 'is_error': False}, None),
+                ({'status': 'failed'}, None),
+                ({'is_error': True}, None),
+                ({'status': 'succeeded'}, None),
+                ({}, None),
+                *(({'exit_code': code, 'is_error': True}, None) for code in (-1, 2, 3, 4, 5, 101, 124, 126, 127))):
+            for kind in ('verification_pass', 'expected_test_failure'):
+                with self.subTest(fields=fields, kind=kind):
+                    outcome = {**fields, 'content': 'ImportError\nno tests ran\nCommand exited with code 127'}
+                    self.assertEqual(verdict(kind, outcome), 'compatible' if kind == expected else 'incompatible')
+                    self.assertEqual(verdict(kind, outcome, 'pytest > out.log; tail out.log'), 'incompatible')
 
 
 if __name__ == '__main__':

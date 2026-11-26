@@ -111,7 +111,7 @@ pub enum Event {
     Interaction(Request, mpsc::Sender<Result<(), String>>),
     Agent(io::Result<Option<AgentMessage>>, Option<Carrier>),
     Request(Request),
-    Completed(u64, Result<ControlResult, String>),
+    Completed(u64, Result<ControlResult, String>, Vec<Value>),
     Materialized(Result<OperationResult, String>),
     Delivered(AgentCommand, io::Result<()>),
     Timer,
@@ -613,7 +613,7 @@ impl<'a> Task<'a, '_> {
         let capabilities = self.capabilities;
         for (id, operation) in operations {
             let tree_state = self.tree.clone();
-            let coordinator = coordinator.clone();
+            let mut coordinator = coordinator.clone();
             let sender = events.clone();
             let context = incoming
                 .filter(|context| context.has_active_span())
@@ -635,8 +635,13 @@ impl<'a> Task<'a, '_> {
                     )
                 }))
                 .unwrap_or_else(|_| Err("Control operation panicked".into()));
+                let mut phase_timings = coordinator.take_phase_timings();
+                for timing in &mut phase_timings {
+                    timing["task_id"] = json!(tree_state.execution_id());
+                    timing["run_id"] = json!(tree_state.run_id());
+                }
                 telemetry::finish(&span, &result);
-                let _ = sender.send(Event::Completed(id, result));
+                let _ = sender.send(Event::Completed(id, result, phase_timings));
             });
         }
     }
@@ -760,7 +765,12 @@ impl<'a> Task<'a, '_> {
                 }
             }
             Event::Request(request) => self.control.request(self.tree, request, now_ms())?,
-            Event::Completed(id, result) => self.tree.complete_work(id, result)?,
+            Event::Completed(id, result, timings) => {
+                for timing in timings {
+                    self.record(timing)?;
+                }
+                self.tree.complete_work(id, result)?
+            }
             Event::Materialized(result) => {
                 self.control.materialized(result);
                 ControlActions::default()
@@ -927,6 +937,13 @@ impl Execution<'_> {
                 }
                 loop {
                     let event = task.next_event(&receiver)?;
+                    if let Event::Agent(Ok(Some(message @ AgentMessage::PhaseTiming { .. })), _) = &event {
+                        let mut timing = serde_json::to_value(message)?;
+                        timing["source"] = json!("agent_adapter");
+                        timing["run_id"] = json!(task.tree.run_id());
+                        task.record(timing)?;
+                        continue;
+                    }
                     if matches!(&event, Event::Delivered(..)) {
                         outstanding = outstanding.saturating_sub(1);
                     }
@@ -1090,7 +1107,7 @@ fn queue_deliveries(
     Ok(())
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

@@ -237,7 +237,7 @@ for (const scenario of ['pass', 'fail', 'recovery']) test(`Verify ${scenario ===
     const recovering = scenario === 'recovery';
     let promotedRequest = false, recoveredRequest = false;
     const resumeRequest = Promise.withResolvers();
-    const command = failure ? './pytest > .pytest.log 2>&1; tail -500 .pytest.log' : './pytest';
+    const command = failure ? './pytest > .pytest.log 2>&1; rc=$?; tail -500 .pytest.log; exit "$rc"' : './pytest';
     const realOutput = `START_OF_TEST\n${'test output line\n'.repeat(420)}END_OF_TEST${failure ? '\n1 failed' : ''}`;
     const expected = failure ? 'The command failed. Do not rerun it. Inspect the source code you think may have caused the test failure.' : 'All tests passed.';
     const {done, rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
@@ -319,7 +319,7 @@ def initial_verification_only(data, *, policy_config, capabilities):
     assert.ok(!events.some(e => e.policy_error || e.message === 'policy_error'));
     if (failure) {
         assert.equal(events.find(e => e.message === 'action_finished' && e.branch_id === 'authority'
-            && e.action_id.startsWith('verify'))?.status, 'succeeded');
+            && e.action_id.startsWith('verify'))?.status, failure ? 'failed' : 'succeeded');
     }
     const settlement = events.find(e => e.observation?.event === 'settlement')?.observation;
     assert.equal(settlement.disposition, failure ? 'Salvage' : 'Promote');
@@ -384,16 +384,16 @@ test('Explore yields novel reads before inference and retires after an Authority
 
 test('Yield keeps the novel read and suppresses a test from the same shell call', {timeout: 45000}, async t => {
     const command = "sed -n '1,2p' a.py; ./pytest > .pytest.log; tail .pytest.log; sed -n '1,2p' b.py";
-    let candidateFinished = false;
-    const {rows, root, shutdown} = await fixture(t, async (messages, model) => {
+    const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
         if (model === 'candidate') {
             if (!id) return tool('compound-read', 'bash', {command});
-            if (id === 'compound-read') candidateFinished = true;
             return {content: 'Candidate done'};
         }
         if (!id) {
-            await waitFor(() => candidateFinished, 'candidate compound read completes');
+            await waitFor(() => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8').split('\n').slice(0, -1)
+                .map(JSON.parse).some(event => event.message === 'action_finished' && event.action_id === 'compound-read'),
+            'candidate compound read completes');
             return tool('authority-a', 'read', {path: 'a.py', limit: 2});
         }
         assert.equal(id, 'authority-a');
@@ -663,7 +663,7 @@ def extent_keep_running(data, *, policy_config, capabilities):
             && event.branch_id === 'authority');
         const fork = events.find(event => event.message === 'branch_started' && event.branch_id === fresh?.branch_id);
         assert.ok(fresh && fork && started && events.indexOf(admission) < events.indexOf(fresh)
-            && events.indexOf(fresh) < events.indexOf(fork) && events.indexOf(fork) < events.indexOf(started));
+            && events.indexOf(fresh) < events.indexOf(fork) && events.indexOf(admission) < events.indexOf(started));
         milestones.push(admission, fresh, fork, started);
     }
     if (!admit) assert.equal(events.filter(event => event.message === 'candidate_created').length, 1);
@@ -958,7 +958,8 @@ def after_first_edit(data, *, policy_config, capabilities):
     return data['state']['steps_completed'] == 1
 `);
         fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: feasibility_pass', 'function: after_first_edit'));
+            .replace('function: feasibility_pass', 'function: after_first_edit')
+            .replace('speculate_early_modify: false', 'speculate_early_modify: true'));
         return manifest;
     }, {modelIds: ['agent', 'candidate', 'precheck']});
     assert.equal(predictions, 1);
@@ -1083,10 +1084,17 @@ for (const scenario of ['success', 'test failure', 'multiple scopes']) test(`par
 test('concurrent verification requests execute once on the initial baseline', {timeout: 45000}, async t => {
     const first = './pytest first';
     const second = './pytest second';
+    const baseline = './pytest independent';
     const eventRows = root => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8')
         .split('\n').slice(0, -1).map(JSON.parse);
+    let awaitingBaseline = false, baselineBoundaries = 0;
     const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
+        if (model === 'candidate' && JSON.stringify(messages).includes('run baseline tests covering')) {
+            assert.match(JSON.stringify(messages), /edit-source/);
+            assert.doesNotMatch(JSON.stringify(messages.at(-1).content), /unmodified initial repository/);
+            return tool('independent-check', 'bash', {command: baseline});
+        }
         if (!id) return tool('edit-source', 'write', {path: 'value.txt', content: 'edited'});
         if (id === 'edit-source') return {tool_calls: [
             ...tool('check-first', 'bash', {command: first}).tool_calls,
@@ -1103,13 +1111,22 @@ test('concurrent verification requests execute once on the initial baseline', {t
             if (!JSON.stringify(messages).includes('Initial baseline verification')) {
                 await waitFor(() => eventRows(root).some(event => event.message === 'baseline_verification_completed'),
                     'baseline finished');
-                return tool('confirm-delivery', 'read', {path: 'value.txt'});
+                awaitingBaseline = true;
             }
         }
+        // The ledger records completion before the Authority session applies the
+        // notification, so keep model boundaries open until it reaches the session.
+        if (awaitingBaseline && !JSON.stringify(messages).includes('Initial baseline verification')) {
+            assert.ok(baselineBoundaries++ < 20, 'baseline verification must reach the Authority session');
+            return tool(`await-baseline-${baselineBoundaries}`, 'read', {path: 'value.txt'});
+        }
         const input = JSON.stringify(messages);
-        assert.match(input, /Initial baseline verification \(exit 7\)/);
-        assert.match(input, /Command: \.\/pytest (first|second)/);
-        assert.match(input, /BASELINE_STDOUT (first|second)/);
+        assert.match(input, /Initial baseline verification:/);
+        assert.match(input, /Exit code: 7/);
+        assert.match(input, /isolated unmodified initial-repository snapshot/);
+        assert.match(input, /does not reflect your edits and does not touch your workspace/);
+        assert.match(input, /Command: \.\/pytest independent/);
+        assert.match(input, /BASELINE_STDOUT independent/);
         assert.match(input, /BASELINE_STDERR/);
         return {content: 'Baseline received'};
     }, (root, write) => {
@@ -1136,13 +1153,11 @@ exit 7
     const completed = events.filter(event => event.message === 'baseline_verification_completed');
     assert.equal(started.length, 1);
     assert.equal(completed.length, 1);
-    assert.equal(completed[0].command, started[0].command);
-    const label = started[0].command.split(' ').at(-1);
-    assert.deepEqual(completed[0].output, {exit_code: 7, stdout: `BASELINE_STDOUT ${label}\n`, stderr: 'BASELINE_STDERR\n'});
-    assert.equal(completed[0].cleanup_error, null);
-    const executions = events.filter(({event}) => event?.environment_id === started[0].environment_id
-        && event.payload.event === 'operation_started' && event.payload.operation.operation === 'operate_environment');
-    assert.equal(executions.length, 1);
+    assert.equal(completed[0].branch_id, started[0].branch_id);
+    assert.equal(completed[0].outputs.length, 1);
+    assert.equal(completed[0].outputs[0].command, baseline);
+    assert.equal(completed[0].outputs[0].output.details.exitCode, 7);
+    assert.equal(events.some(event => event.branch_id === started[0].branch_id && event.message === 'promoted'), false);
     assert.equal(fs.existsSync(join(root, 'workspace', 'baseline-only')), false);
     await shutdown();
 });
@@ -1152,7 +1167,8 @@ for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'r
         const staticHistory = scenario === 'static-history';
         const salvage = scenario === 'salvage';
         const yielding = scenario === 'yield';
-        const diverges = salvage || yielding || scenario === 'changed' || scenario === 'different-timeout';
+        const diverges = salvage || yielding || scenario === 'changed';
+        const diagnostic = `DIAGNOSTIC_HEAD${'x'.repeat(16000)}DIAGNOSTIC_TAIL`;
         const running = scenario === 'running' || yielding;
         const fails = salvage || yielding || scenario === 'failure';
         const command = './pytest';
@@ -1223,17 +1239,26 @@ for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'r
                 return tool('authority-test', 'bash', {command, ...(scenario === 'different-timeout' ? {timeout: 8} : {})});
             }
             const input = JSON.stringify(messages);
-            assert.doesNotMatch(input, /Additional message for reference:|Candidate verification finished|DIAGNOSTIC_HEAD/);
+            assert.doesNotMatch(input, /Candidate verification finished/);
+            if (salvage) {
+                const references = messages.filter(message => message.role === 'user')
+                    .flatMap(message => typeof message.content === 'string' ? [message.content] : message.content.map(part => part.text))
+                    .filter(text => text.includes('Additional message for reference:'));
+                assert.equal(references.length, 1);
+                assert.ok(references[0].includes(`bash ${command}\nPOST_EDIT_RESULT\n${diagnostic}\n`));
+            } else {
+                assert.doesNotMatch(input, /Additional message for reference:|DIAGNOSTIC_HEAD/);
+            }
             if (id === 'authority-write') {
                 assert.doesNotMatch(input, /POST_EDIT_RESULT/);
                 return tool('authority-test', 'bash', {command});
             }
             if (id === 'authority-test') {
-                assert.ok(['changed', 'different-timeout'].includes(scenario));
-                assert.equal(lastTool(messages).content, scenario === 'changed' ? 'UPDATED_RESULT\n' : 'POST_EDIT_RESULT\n');
+                assert.equal(scenario, 'changed');
+                assert.equal(lastTool(messages).content, 'UPDATED_RESULT\n');
             } else {
                 assert.equal(id, 'authority-read');
-                assert.doesNotMatch(input, /POST_EDIT_RESULT/);
+                if (!salvage) assert.doesNotMatch(input, /POST_EDIT_RESULT/);
                 if (yielding) fs.writeFileSync(join(root, 'release-test'), '');
             }
             return {content: 'Authority finished'};
@@ -1252,7 +1277,7 @@ def after_source_edit_only(data, *, policy_config, capabilities):
                 + 'case "$(cat value.txt)" in edited) ;; "edited again") echo UPDATED_RESULT; exit ;; *) echo BASELINE; exit ;; esac\n'
                 + (running ? `while [ ! -f '${join(root, 'release-test')}' ]; do sleep 0.05; done\n` : '')
                 + 'printf accepted > test-artifact\necho POST_EDIT_RESULT\n'
-                + (salvage ? `echo DIAGNOSTIC_HEAD${'x'.repeat(16000)}DIAGNOSTIC_TAIL\n` : '')
+                + (salvage ? `echo ${diagnostic}\n` : '')
                 + (fails ? 'exit 1\n' : ''), true);
             return policy;
         }, {authorityModel, modelIds: [authorityModel, 'candidate', 'precheck'], responses: true,
@@ -1267,12 +1292,18 @@ def after_source_edit_only(data, *, policy_config, capabilities):
         const candidate = execution.branch_id;
         const runs = fs.readFileSync(join(root, 'test-executions'), 'utf8').split('\n')
             .filter(line => line.startsWith('edited'));
-        assert.deepEqual(runs, scenario === 'changed' ? ['edited', 'edited again']
-            : scenario === 'different-timeout' ? ['edited', 'edited'] : ['edited']);
+        assert.deepEqual(runs, scenario === 'changed' ? ['edited', 'edited again'] : ['edited']);
         const candidateDispositions = events.filter(e => e.branch_id === candidate && e.disposition);
         if (diverges) {
             assert.equal(done.branch_id, 'authority');
-            assert.ok(candidateDispositions.every(e => !['Yield', 'Salvage', 'Promote'].includes(e.disposition)));
+            assert.ok(candidateDispositions.every(e => !['Yield', 'Promote'].includes(e.disposition)));
+            const salvaged = candidateDispositions.filter(e => e.disposition === 'Salvage');
+            assert.equal(salvaged.length, Number(salvage));
+            if (salvage) {
+                assert.deepEqual(salvaged[0].part.results.map(({id, files}) => ({id, files})),
+                    [{id: execution.action_id, files: []}]);
+                assert.equal(fs.existsSync(join(root, 'workspace', 'test-artifact')), false);
+            }
             assert.equal(requests.filter(request => request.toolId === execution.action_id).length, 0);
         } else {
             const finished = events.find(e => e.message === 'action_finished' && e.action_id === execution.action_id);

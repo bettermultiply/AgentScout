@@ -25,7 +25,7 @@ decisions:
     file: decisions.py
     function: select
     policy_config:
-      max_active_candidates: 2
+      max_active_candidates: 6
   launch:
     file: decisions.py
     function: launch
@@ -36,14 +36,14 @@ decisions:
     policy_config:
       readonly_reset_steps: 2
       candidate_model: deepseek/deepseek-flash
-      candidate_thinking: "off"
+      candidate_thinking: "low"
       candidate_count: 1
-      speculate_early_modify: true
+      speculate_early_modify: false
       active_post_edit_test: true
       baseline_verification: true
       adaptive_dual_tool_speculation: true
       fail_candidate_model: deepseek/deepseek-flash
-      fail_candidate_thinking: "off"
+      fail_candidate_thinking: "low"
       fail_candidate_guidance: >-
         The command failed. Do not rerun it.
         Inspect the source code you think may have caused the test failure.
@@ -60,7 +60,7 @@ decisions:
     file: decisions.py
     function: rebalance
     policy_config:
-      max_active_candidates: 2
+      max_active_candidates: 6
       preempt_failed_tools: 2
   match:
     file: decisions.py

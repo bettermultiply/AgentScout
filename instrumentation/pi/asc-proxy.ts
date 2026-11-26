@@ -3,6 +3,7 @@ import { carrier } from './telemetry.ts';
 import {executionMessages, operationBody, writeExecution} from './execution-wire.ts';
 type Access = {transport:string;address:string;environment_id:string};
 export class AscProxy {
+    phase?: (payload: Record<string, unknown>) => void;
     private control?:ReturnType<typeof connect>;
     private outgoing=Promise.resolve();
     error?:unknown;
@@ -97,7 +98,9 @@ export class AscProxy {
         this.active.set(identity,active);
         const sequence=(this.sequences.get(environment)??0)+1;
         this.sequences.set(environment,sequence);
-        const result=this.request(access,operation,'execute',{request_id:`req-${sequence}`,generation:this.generations.get(environment)??0,...(environmentOperation?{operation:environmentOperation}:{tool}),arguments:args,context},accept,output);
+        const requestId = `req-${sequence}`;
+        const phaseStartedAt = Date.now();
+        const result=this.request(access,operation,'execute',{request_id:requestId,generation:this.generations.get(environment)??0,...(environmentOperation?{operation:environmentOperation}:{tool}),arguments:args,context},accept,output);
         void result.catch(failAcceptance);
         const abort=()=>{active.cancel??=active.accepted.then(()=>this.request(access,operation,'cancel'));void active.cancel.catch(()=>{})};
         signal?.addEventListener('abort',abort,{once:true});
@@ -122,7 +125,13 @@ export class AscProxy {
             const value = JSON.parse(body.subarray(0, event.stdout_length).toString('utf8'));
             if(value?.result===undefined)throw Error('Runtime result missing');
             return value;
-        } finally {signal?.removeEventListener('abort',abort);this.active.delete(identity)}
+        } finally {
+            signal?.removeEventListener('abort',abort);this.active.delete(identity);
+            const identityContext = context as {tool_call_id?: string} | undefined;
+            this.phase?.({branch_id: branch,
+                action_id: identityContext?.tool_call_id ?? operation, request_id: requestId, phase: 'runtime_request',
+                started_at_ms: phaseStartedAt, ended_at_ms: Math.max(phaseStartedAt, Date.now())});
+        }
     }
     operation(branch:string,toolCall:string,operation:string,args:unknown,context:unknown,signal?:AbortSignal,output?:(value:any)=>void){
         const identity=JSON.stringify([toolCall,++this.operationSequence]);

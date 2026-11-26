@@ -116,16 +116,7 @@ class Capabilities:
         return reply["response"]
 
 
-def load(check):
-    if sys.version != MANIFEST["python"]:
-        raise RuntimeError("compiled Policy Python version mismatch")
-    sources = MANIFEST["files"]
-    for filename in sources:
-        if filename.endswith(".py"):
-            root_name = filename.split("/")[0].removesuffix(".py")
-            if root_name in sys.stdlib_module_names:
-                raise ValueError("Policy module shadows Python standard library: " + root_name)
-    binding = MANIFEST["binding"]
+def load_binding(binding, sources, check):
     if check:
         # Compilation inspects syntax and binding. Evaluation loads fixed source,
         # but does not reinterpret the YAML or repeat this static check.
@@ -137,15 +128,12 @@ def load(check):
                      and node.name == binding["function"] and not node.decorator_list]
         if len(functions) != 1:
             raise ValueError("entry must be one top-level undecorated synchronous function")
-        # No namespace packages and no implicit package files: all imports must
-        # resolve through the declared files or the deployment standard library.
         for filename in sources:
             if filename.endswith(".py"):
                 parts = filename.split("/")
                 for index in range(1, len(parts)):
                     if "/".join(parts[:index]) + "/__init__.py" not in sources:
                         raise ValueError("missing declared __init__.py for " + filename)
-    sys.meta_path.insert(0, Sources(sources))
     module_name = binding["file"][:-3].replace("/", ".")
     if module_name.endswith(".__init__"):
         module_name = module_name[:-9]
@@ -158,6 +146,37 @@ def load(check):
     if inspect.iscoroutinefunction(function) or inspect.isgeneratorfunction(function):
         raise TypeError("async and generator entries are not supported")
     return function, binding["policy_config"]
+
+
+def load(check):
+    if sys.version != MANIFEST["python"]:
+        raise RuntimeError("compiled Policy Python version mismatch")
+    sources = MANIFEST["files"]
+    for filename in sources:
+        if filename.endswith(".py"):
+            root_name = filename.split("/")[0].removesuffix(".py")
+            if root_name in sys.stdlib_module_names:
+                raise ValueError("Policy module shadows Python standard library: " + root_name)
+    if "decisions" not in MANIFEST and check:
+        binding = MANIFEST["binding"]
+        for filename, source in sources.items():
+            if filename.endswith(".py"):
+                ast.parse(source, filename="/policy/" + filename)
+        tree = ast.parse(sources[binding["file"]])
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name == binding["function"] and not node.decorator_list]
+        if len(functions) != 1:
+            raise ValueError("entry must be one top-level undecorated synchronous function")
+        for filename in sources:
+            if filename.endswith(".py"):
+                parts = filename.split("/")
+                for index in range(1, len(parts)):
+                    if "/".join(parts[:index]) + "/__init__.py" not in sources:
+                        raise ValueError("missing declared __init__.py for " + filename)
+    sys.meta_path.insert(0, Sources(sources))
+    if "decisions" in MANIFEST:
+        return sources, {}
+    return sources, {MANIFEST["decision"]: load_binding(MANIFEST["binding"], sources, check)}
 
 
 def respond(result, request):
@@ -176,6 +195,8 @@ def respond(result, request):
 if __name__ == "__main__":
     restrict()
     entry = None
+    sources = None
+    entries = {}
     while True:
         line = sys.stdin.buffer.readline(1024 * 1024 + 2)
         if not line:
@@ -184,14 +205,22 @@ if __name__ == "__main__":
             raise ValueError("input exceeds size limit")
         request = json.loads(line)
         check = request.get("check") is True
-        if entry is None:
-            entry = load(check)
-            if entry is None:
+        if sources is None:
+            sources, entries = load(check)
+            if "decisions" not in MANIFEST:
+                entry = entries[MANIFEST["decision"]]
+            if check and entry is None:
                 break  # The AST compilation probe already sent its response.
         if check:
             respond(True, request)
             continue
-        function, policy_config = entry
+        if "decisions" in MANIFEST:
+            decision = request.get("decision")
+            if decision not in entries:
+                entries[decision] = load_binding(MANIFEST["decisions"][decision], sources, False)
+            function, policy_config = entries[decision]
+        else:
+            function, policy_config = entry
         capabilities = None
         if "request_id" in request and request.get("capabilities", True):
             capabilities = Capabilities(request["request_id"])

@@ -454,8 +454,14 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                     && result.as_object().is_some_and(|m| m.keys().all(|key| {
                         ["generation", "proposals", "baseline_verification"].contains(&key.as_str())
                     }))
-                    && result.get("baseline_verification").is_none_or(|command| {
-                        command.as_str().is_some_and(|command| !command.trim().is_empty() && !command.contains('\0'))
+                    && result.get("baseline_verification").is_none_or(|spec| {
+                        spec.as_object().is_some_and(|object| {
+                            object.keys().all(|key| ["model", "thinking", "candidate_guidance", "max_steps"].contains(&key.as_str()))
+                                && spec.get("model").is_some_and(nonblank)
+                                && valid_candidate_model(spec)
+                                && spec.get("candidate_guidance").is_some_and(nonblank)
+                                && spec.get("max_steps").is_none_or(|steps| steps.as_u64().is_some_and(|steps| steps >= 1))
+                        })
                     })
                     && result["proposals"].as_array().is_some_and(|items| {
                         !items.is_empty() && items.iter().all(|p| {
