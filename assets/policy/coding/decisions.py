@@ -441,7 +441,7 @@ def extent(data, *, policy_config, capabilities):
     completed = state.get('result_facts', {}).get('completed_tools', [])
     if (limit := facts.get('baseline_max_steps')) is not None:
         return 'stop' if model_boundary and (state['steps_completed'] >= limit or any(
-            _verification_entry(entry) for entry in completed)) else 'continue'
+            _completed_verification(entry, facts.get('workspace')) for entry in completed)) else 'continue'
     if facts.get('yield_only') is True:
         return 'stop' if model_boundary else 'continue'
     if state['steps_completed'] >= policy_config.get('max_steps', 12):
@@ -669,6 +669,7 @@ def _safe_results(entries, config, yielded):
         latest.pop(key, None)
         latest[key] = entry
 
+    max_chars = config.get('max_notification_chars', 12000)
     results = []
     for key, entry in latest.items():
         if entry['action_id'] in yielded or (key[0] == 'verification' and key in seen):
@@ -688,6 +689,15 @@ def _safe_results(entries, config, yielded):
             label = 'candidate shell observation (candidate workspace)'
             output = f"Original command:\n{target}\n\n{output}"
         notification = f'{_REFERENCE_HEADER} {label}\n{output}'
+        if max_chars is not None and len(notification) > max_chars:
+            marker = '\n... [truncated {} chars] ...\n'
+            kept = max_chars - len(marker.format(len(notification)))
+            if kept >= 2:
+                head = (kept + 1) // 2
+                tail = kept // 2
+                notification = notification[:head] + marker.format(len(notification) - kept) + notification[-tail:]
+            else:
+                notification = '...'[:max(0, max_chars)]
         results.append({'id': entry['action_id'], 'files': [], 'notification': notification})
     return results
 

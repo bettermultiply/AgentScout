@@ -1085,6 +1085,7 @@ test('concurrent verification requests execute once on the initial baseline', {t
     const first = './pytest first';
     const second = './pytest second';
     const baseline = './pytest independent';
+    const retry = './pytest retry';
     const eventRows = root => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8')
         .split('\n').slice(0, -1).map(JSON.parse);
     let awaitingBaseline = false, baselineBoundaries = 0;
@@ -1093,7 +1094,8 @@ test('concurrent verification requests execute once on the initial baseline', {t
         if (model === 'candidate' && JSON.stringify(messages).includes('run baseline tests covering')) {
             assert.match(JSON.stringify(messages), /edit-source/);
             assert.doesNotMatch(JSON.stringify(messages.at(-1).content), /unmodified initial repository/);
-            return tool('independent-check', 'bash', {command: baseline});
+            return id === 'independent-check' ? tool('baseline-retry', 'bash', {command: retry})
+                : tool('independent-check', 'bash', {command: baseline});
         }
         if (!id) return tool('edit-source', 'write', {path: 'value.txt', content: 'edited'});
         if (id === 'edit-source') return {tool_calls: [
@@ -1122,11 +1124,12 @@ test('concurrent verification requests execute once on the initial baseline', {t
         }
         const input = JSON.stringify(messages);
         assert.match(input, /Initial baseline verification:/);
-        assert.match(input, /Exit code: 7/);
+        assert.match(input, /Exit code: 1/);
+        assert.doesNotMatch(input, /Exit code: 2|BASELINE_COLLECTION_ERROR/);
         assert.match(input, /isolated unmodified initial-repository snapshot/);
         assert.match(input, /does not reflect your edits and does not touch your workspace/);
-        assert.match(input, /Command: \.\/pytest independent/);
-        assert.match(input, /BASELINE_STDOUT independent/);
+        assert.match(input, /Command: \.\/pytest retry/);
+        assert.match(input, /BASELINE_STDOUT retry/);
         assert.match(input, /BASELINE_STDERR/);
         return {content: 'Baseline received'};
     }, (root, write) => {
@@ -1142,9 +1145,13 @@ for i in {1..200}; do
     [[ -f ${JSON.stringify(join(root, 'release-baseline'))} ]] && break
     sleep .05
 done
+if [[ $1 == independent ]]; then
+    echo BASELINE_COLLECTION_ERROR >&2
+    exit 2
+fi
 printf 'BASELINE_STDOUT %s\\n' "$1"
 printf 'BASELINE_STDERR\\n' >&2
-exit 7
+exit 1
 `, true);
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
@@ -1154,9 +1161,8 @@ exit 7
     assert.equal(started.length, 1);
     assert.equal(completed.length, 1);
     assert.equal(completed[0].branch_id, started[0].branch_id);
-    assert.equal(completed[0].outputs.length, 1);
-    assert.equal(completed[0].outputs[0].command, baseline);
-    assert.equal(completed[0].outputs[0].output.details.exitCode, 7);
+    assert.deepEqual(completed[0].outputs.map(({command, output}) => [command, output.details.exitCode]),
+        [[baseline, 2], [retry, 1]]);
     assert.equal(events.some(event => event.branch_id === started[0].branch_id && event.message === 'promoted'), false);
     assert.equal(fs.existsSync(join(root, 'workspace', 'baseline-only')), false);
     await shutdown();
@@ -1245,7 +1251,9 @@ for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'r
                     .flatMap(message => typeof message.content === 'string' ? [message.content] : message.content.map(part => part.text))
                     .filter(text => text.includes('Additional message for reference:'));
                 assert.equal(references.length, 1);
-                assert.ok(references[0].includes(`bash ${command}\nPOST_EDIT_RESULT\n${diagnostic}\n`));
+                assert.match(references[0], /bash \.\/pytest\nPOST_EDIT_RESULT\nDIAGNOSTIC_HEAD/);
+                assert.match(references[0], /\n\.\.\. \[truncated \d+ chars\] \.\.\.\n/);
+                assert.match(references[0], /DIAGNOSTIC_TAIL/);
             } else {
                 assert.doesNotMatch(input, /Additional message for reference:|DIAGNOSTIC_HEAD/);
             }

@@ -572,10 +572,11 @@ impl SpeculativeTree {
                 && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed))
             .filter_map(|fact| {
                 let output = fact.result.as_ref()?;
-                (output["tool_name"] == "bash").then_some((fact, output))
+                let exit = output["exit_code"].as_i64().or_else(|| output["details"]["exitCode"].as_i64());
+                (output["tool_name"] == "bash").then_some((fact, output, exit))
             }).collect();
-        results.sort_by_key(|(fact, _)| fact.timestamp_ms);
-        let outputs: Vec<_> = results.iter().map(|(_, output)| json!({
+        results.sort_by_key(|(fact, _, _)| fact.timestamp_ms);
+        let outputs: Vec<_> = results.iter().map(|(_, output, _)| json!({
             "command":output["arguments"]["command"], "output":output,
         })).collect();
         if outputs.is_empty() {
@@ -587,10 +588,12 @@ impl SpeculativeTree {
                 "environment_id":branch.environment_id, "outputs":outputs}));
             if !self.stopping && let Some(authority) = self.authority_branch_id.clone() {
                 let mut notification = String::from("Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, so it does not reflect your edits and does not touch your workspace.\n");
-                for (_, output) in results {
+                let has_verification = results.iter().any(|(_, _, exit)| matches!(exit, Some(0 | 1)));
+                for (_, output, exit) in results.into_iter()
+                    .filter(|(_, _, exit)| !has_verification || matches!(exit, Some(0 | 1)))
+                {
                     use std::fmt::Write;
                     let command = output["arguments"]["command"].as_str().unwrap_or("");
-                    let exit = output["exit_code"].as_i64().or_else(|| output["details"]["exitCode"].as_i64());
                     let _ = write!(notification, "\nCommand: {command}\nExit code: {}\nOutput:\n",
                         exit.map_or_else(|| "unavailable".into(), |code| code.to_string()));
                     for block in output["content"].as_array().into_iter().flatten() {

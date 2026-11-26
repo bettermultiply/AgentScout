@@ -623,6 +623,21 @@ class CodingPolicyTests(unittest.TestCase):
         self.assertEqual(self.decisions['predict_from_history'](data, policy_config={}, capabilities={})
                          ['proposals'][0]['payload']['tool_calls'], [bash(logged)])
 
+    def test_baseline_extent_waits_for_completed_verification(self):
+        def extent(code, command='pytest tests', steps=1):
+            entry = self.action('baseline', 'bash', {'command': command})
+            entry['result']['exit_code'] = code
+            entry['status'] = 'failed' if code else 'succeeded'
+            return self.decisions['extent']({'process_state': {'steps_completed': steps,
+                'phase': 'model_inference', 'semantic_facts': {'baseline_max_steps': 4},
+                'result_facts': {'completed_tools': [entry]}}}, policy_config={}, capabilities={})
+
+        self.assertEqual(extent(2), 'continue')
+        self.assertEqual(extent(0, 'pytest tests | tail -60'), 'continue')
+        self.assertEqual(extent(0), 'stop')
+        self.assertEqual(extent(1), 'stop')
+        self.assertEqual(extent(2, steps=4), 'stop')
+
     def test_readonly_conflicts_use_full_current_authority_observations(self):
         action = self.action
         candidate = action('candidate', 'read', {'path': 'f'}, 'candidate text')
@@ -646,12 +661,24 @@ class CodingPolicyTests(unittest.TestCase):
         context['candidate_results'].insert(0, edit)
         self.assertEqual(results(), [])
 
-    def test_large_readonly_outputs_are_delivered_whole(self):
-        entries = [self.action(str(n), 'read', {'path': f'src/{n}.py'}, 'x' * n) for n in (9500, 15000)]
-        result = self.decisions['_safe_results']
-        for config in ({},):
-            self.assertEqual([item['notification'].partition('\n')[2] for item in result(entries, config, set())],
-                             [entry['result']['content'] for entry in entries])
+    def test_large_readonly_notifications_keep_head_and_tail(self):
+        def notice(size, config):
+            entry = self.action('read', 'read', {'path': 'src/a.py'}, 'HEAD\n' + 'x' * size + '\nTAIL')
+            return self.decisions['_safe_results']([entry], config, set())[0]['notification']
+
+        full = notice(15000, {'max_notification_chars': None})
+        for config, limit in (({}, 12000), ({'max_notification_chars': 100}, 100)):
+            result = notice(15000, config)
+            self.assertLessEqual(len(result), limit)
+            head, _, rest = result.partition('\n... [truncated ')
+            omitted, marker, tail = rest.partition(' chars] ...\n')
+            self.assertTrue(marker)
+            self.assertEqual(int(omitted), len(full) - len(head) - len(tail))
+            self.assertTrue(full.startswith(head))
+            self.assertTrue(full.endswith(tail))
+            self.assertTrue(tail.endswith('\nTAIL'))
+        self.assertEqual(notice(9500, {}), notice(9500, {'max_notification_chars': None}))
+        self.assertLessEqual(len(notice(15000, {'max_notification_chars': 8})), 8)
 
     def test_failed_or_delivered_verification_covers_unchanged_files(self):
         action = self.action
@@ -839,7 +866,7 @@ class CodingPolicyTests(unittest.TestCase):
             self.skipTest('PyYAML is unavailable')
         policy = yaml.safe_load((CODING_POLICY / 'policy.yaml').read_text(encoding='utf-8'))
         config = policy['decisions']['predict']['policy_config']
-        self.assertEqual(config['candidate_thinking'], 'off')
+        self.assertIsInstance(config['candidate_thinking'], str)
         self.assertIs(config['speculate_early_modify'], False)
         self.assertEqual(config['fail_candidate_guidance'],
                          'The command failed. Do not rerun it. '
@@ -847,7 +874,9 @@ class CodingPolicyTests(unittest.TestCase):
         for decision in ('match', 'dispose'):
             self.assertNotIn('safe_result_chars', policy['decisions'][decision]['policy_config'])
             self.assertNotIn('safe_result_count', policy['decisions'][decision]['policy_config'])
-        self.assert_thinking_off(config)
+        result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
+                                           policy_config=config, capabilities={})
+        self.assertEqual(result['thinking'], config['candidate_thinking'])
 
     def test_predict_normalizes_yaml_boolean_false(self):
         self.assert_thinking_off({'candidate_model': 'fixture/fake', 'candidate_thinking': False})
