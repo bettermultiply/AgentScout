@@ -11,7 +11,17 @@ test('native notification waits for the full tool batch, persists once, and neve
         import {mkdirSync,writeFileSync} from 'node:fs';
         import http from 'node:http';
         import {createAgentSession,SessionManager,ModelRuntime,resolveCliModel} from '${pi}/packages/coding-agent/src/index.ts';
-        import {Notifications} from '${resolve('instrumentation/pi/notification.ts')}';
+        import {Notifications, cleanLegacyNotifications} from '${resolve('instrumentation/pi/notification.ts')}';
+        const legacy='Additional message for reference: bash pytest [source: candidate-9, action: call_old]\\nactual output';
+        const historical={type:'custom_message',customType:'notification',content:legacy,timestamp:new Date(1).toISOString()};
+        const messages=[{role:'user',timestamp:1,content:[{type:'text',text:legacy}]},
+            {role:'user',timestamp:2,content:legacy},{role:'toolResult',timestamp:1,toolCallId:'call_old',content:legacy}];
+        cleanLegacyNotifications(messages,[historical]);
+        assert.equal(messages[0].content[0].text,'Additional message for reference: bash pytest\\nactual output');
+        assert.equal(messages[1].content,legacy);
+        assert.equal(messages[2].toolCallId,'call_old');
+        assert.equal(messages[2].content,legacy);
+        assert.equal(historical.content,legacy);
         import {SessionTree} from '${resolve('instrumentation/pi/session-tree.ts')}';
         import {requestKey,messageBody} from '${resolve('tools/replay/normalize.ts')}';
         const directory=process.argv[1],agentDir=directory+'/agent';mkdirSync(agentDir);

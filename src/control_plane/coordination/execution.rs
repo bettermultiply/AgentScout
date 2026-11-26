@@ -59,11 +59,24 @@ fn runtime_cleanup(
     Ok(())
 }
 
+pub(super) fn release_baseline(
+    runtime: &dyn Runtime,
+    environment: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    runtime_call(runtime, environment, Operation::TerminateEnvironment)?;
+    runtime_call(runtime, environment, Operation::CleanupEnvironment)?;
+    Ok(())
+}
+
 pub fn cleanup(
     runtime: &dyn Runtime,
     _capabilities: &RuntimeCapabilities,
     tree: &mut SpeculativeTree,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if !tree.recovering() && let Some(environment) = &tree.baseline_environment {
+        release_baseline(runtime, environment)?;
+        tree.baseline_environment = None;
+    }
     if tree.recovering() || tree.task_finishing() || tree.authority_branch_id.is_none() {
         return Ok(());
     }
@@ -198,7 +211,7 @@ pub fn execute<Guard>(
     let result = (|| {
         let context = execution.trace_context.clone().attach();
         let (mut connection, commands) =
-            execution.connect(&mut tree, runtime, launch, generation, listener, &policy)?;
+            execution.connect(&mut tree, runtime, launch, generation, listener, &policy, capabilities)?;
         drop(context);
         let _guard = before_run()?;
         execution.run(
@@ -291,8 +304,11 @@ impl<'a> Execution<'a> {
         recovery_generation: Option<&Path>,
         listener: &agent::Listener,
         policy: &CompiledPolicy,
+        capabilities: &RuntimeCapabilities,
     ) -> Result<(agent::Connection, Vec<AgentCommand>), Box<dyn std::error::Error>> {
-        let command = session::start(tree, runtime, launch, recovery_generation)?;
+        let command = session::start(tree, runtime, launch, recovery_generation,
+            capabilities.branch_environment && capabilities.backends.iter().any(|backend| backend == "filesystem")
+                && policy.baseline_verification_enabled())?;
         let connection = listener.accept("agent", Duration::from_secs(30))?;
         let commands = session::connected(tree, policy, command)?;
         let _ = self.flush_observations(tree);

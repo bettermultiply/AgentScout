@@ -6,7 +6,7 @@ import * as telemetry from './telemetry.ts';
 import { loadModelRuntime } from './model-runtime.ts';
 import { createInterposer } from '../core/index.ts';
 import { SessionTree } from './session-tree.ts';
-import { Notifications } from './notification.ts';
+import { Notifications, cleanLegacyNotification, cleanLegacyNotifications } from './notification.ts';
 import { symlinkSync, renameSync, realpathSync, statSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {save as saveRecovery,load as loadRecovery,checksum} from './recovery.ts';
@@ -91,6 +91,7 @@ const environments=new Map<string,string>();
 const ascProxy=new AscProxy();
 const executionResults=new Map();
 const toolHolds=new Map();
+const reusedToolResults = new Map<string, ToolResultMessage>();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
 let modelPattern, modelsPath, additionalModels;
@@ -454,7 +455,15 @@ function tools(branch) {
             return telemetry.toolContext(branch,args[1],()=>ascProxy.operation(...args));
         },
     };
-    const builtins=environmentTools(execution,branch,detect,taskId);
+    const builtins=environmentTools(execution,branch,detect,taskId).map(tool => ({...tool,
+        execute: (operation, args, signal, onUpdate) => {
+            const actionKey = key(branch, operation);
+            const result = reusedToolResults.get(actionKey);
+            if (!result) return tool.execute(operation, args, signal, onUpdate);
+            executionResults.set(actionKey, {evidence: {reused_tool_result: true}});
+            return Promise.resolve(structuredClone(result));
+        },
+    }));
     return [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
         await acceptanceBoundary(branch, signal);
         const value=await telemetry.toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
@@ -590,10 +599,11 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     replacePredictedResults(branch, context.messages);
     for (const input of acceptanceInputs.get(branch) ?? []) {
         if (!context.messages.some(message => message.role === 'user' && message.content === input)) {
-            context.messages.push({role:'user', content:input, timestamp:Date.now()});
+            context.messages.push({role:'user', content:cleanLegacyNotification(input), timestamp:Date.now()});
         }
     }
     acceptanceInputs.delete(branch);
+    cleanLegacyNotifications(context.messages, tree.branches.get(branch).manager.getBranch());
     if (fork && branch === authority && !modelForks.has(branch)) {
         const session=sessions.get(branch);
         promotedRequests.set(context,{model:session.model,
@@ -678,7 +688,7 @@ function install(session,branch) {
             arguments:context.args,
             op:{kind:context.toolCall.name,name:context.toolCall.name,produces_result:true,result_pending:true,arguments:context.args??{},authority:branch===authority,has_predictor:await access.hasPredictor(branch)},
             contractContext:{arguments:context.args,runtime_capabilities:runtimeTools,isolated:!runtimeTools.some(t=>t.name===context.toolCall.name)},
-            admit:()=>branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name),
+            admit:()=>!reusedToolResults.has(hookKey) && (branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name)),
             admissionFacts:()=>{
                 const checkpoint = prepareCheckpoint();
                 checkpoints.get(hookKey).toolAdmitted = true;
@@ -726,14 +736,14 @@ function install(session,branch) {
     session.agent.afterToolCall=async(context,signal)=>{
         if(saving&&signal?.aborted)return;
         pendingHooks.delete(key(branch,context.toolCall.id));
-        const previous=await after?.(context,signal);
+        const resultKey = key(branch,context.toolCall.id);
+        const previous=reusedToolResults.has(resultKey) ? undefined : await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
         const details=previous?.details??context.result.details;
         const result={role:'toolResult',toolCallId:context.toolCall.id,toolName:context.toolCall.name,content:structuredClone(content),details:structuredClone(details),isError,timestamp:Date.now()};
         const checkpoint=checkpoints.get(key(branch,context.toolCall.id));
         if(checkpoint){
             checkpoint.result=result;
-            const resultKey=key(branch,context.toolCall.id);
             for(const resolve of resultWaiters.get(resultKey)??[])resolve(result);
             resultWaiters.delete(resultKey);
             const execution=executionResults.get(resultKey);executionResults.delete(resultKey);
@@ -760,8 +770,10 @@ function install(session,branch) {
         if(event.type==='message_update'&&event.assistantMessageEvent.type==='text_delta')void report({message:'output',branch_id:branch,text:event.assistantMessageEvent.delta});
         if(event.type==='message_end'){
             if(event.message.role==='toolResult'){
-                const checkpoint=checkpoints.get(key(branch,event.message.toolCallId));
+                const resultKey = key(branch,event.message.toolCallId);
+                const checkpoint=checkpoints.get(resultKey);
                 if(checkpoint)checkpoint.result=event.message;
+                reusedToolResults.delete(resultKey);
             }
             const queue=transcriptQueues.get(branch)??[];
             queue.push({message:event.message});transcriptQueues.set(branch,queue);
@@ -816,6 +828,17 @@ async function runCheckpointTools(session, branch, assistant) {
     } finally {
         reconnectControllers.delete(branch);
     }
+}
+
+function reusedToolResult(branch, parent, mapping): ToolResultMessage {
+    const {source_action_id, target_action_id, model_action_id} = mapping;
+    const source = checkpoints.get(key(branch, source_action_id))?.result;
+    const target = sessions.get(parent)?.messages.at(-1)?.content?.find?.(
+        part => part.type === 'toolCall' && part.id === target_action_id);
+    if (modelResultHolds.get(parent)?.operation !== model_action_id || !source
+        || source.isError !== (mapping.is_error === true)
+        || !target || target.name !== source.toolName) throw Error('Accepted tool result pairing unavailable');
+    return source;
 }
 
 async function run(session,branch,operation) {
@@ -879,6 +902,7 @@ async function handle(command) {
                     executionConfig:{model:model??null,modelPattern:modelPattern??null,thinkingLevel,runtimeTools},
                     additionalModels:additionalModels??null, promptCacheSessionId,
                     access:access.snapshot(),generations:[...generations],results:[...results],acceptanceInputs:[...acceptanceInputs],
+                    reusedToolResults:[...reusedToolResults],
                     cancelled:[...cancelled],reportedEntries:[...reportedEntries],commands:commandRecords,
                     commandPrefix,commandAhead:[...commandAhead],
                     suspendedHooks:[...suspendedHooks],candidateSetups:[...candidateSetups],
@@ -886,6 +910,7 @@ async function handle(command) {
                     yieldCandidates:[...yieldCandidates],
                     modelForks:[...modelForks].map(([branch,fork])=>[branch,{authorityModel:fork.authorityModel,authorityThinking:fork.authorityThinking,candidateModel:fork.candidateModel,candidateThinking:fork.candidateThinking,candidateGuidance:fork.candidateGuidance,maxSteps:fork.maxSteps,steps:fork.steps,operation_id:fork.operation_id}]),
                     interruptedBranches:[...interruptedBranches],
+                    modelResultHolds:[...modelResultHolds].map(([branch, hold]) => [branch, hold.operation]),
                     toolResultHolds:[...toolResultHolds].map(([branch, holds]) => [branch, [...holds.keys()]]),
                     checkpoints:[...checkpoints].map(([id,c])=>[id,{...c,manager:sourceFiles.get(c.manager.getSessionFile())}])});
             }catch(reason){error=String(reason)}
@@ -945,6 +970,7 @@ async function handle(command) {
                 access.restore(record.access);
                 for(const [id,value] of record.generations)generations.set(id,value);
                 for(const [id,value] of record.results)results.set(id,value);
+                for(const [id,value] of record.reusedToolResults??[])reusedToolResults.set(id,value);
                 for(const [id,inputs] of record.acceptanceInputs??[])acceptanceInputs.set(id,inputs);
                 for(const value of record.cancelled)cancelled.add(value);
                 for(const value of record.reportedEntries)reportedEntries.add(value);
@@ -965,6 +991,9 @@ async function handle(command) {
                     const execution_access=command.execution_accesses?.[id];
                     if(!execution_access&&!setup.local)throw Error('Recovered candidate execution access missing');
                     candidateSetups.set(id,{...setup,execution_access});
+                }
+                for(const [branch, operation] of record.modelResultHolds??[]) {
+                    modelResultHolds.set(branch, {operation, ...Promise.withResolvers()});
                 }
                 for(const [branch, operations] of record.toolResultHolds??[]) {
                     for(const operation of operations) holdToolResult(branch, operation);
@@ -1042,8 +1071,10 @@ async function handle(command) {
                             const outcome=await runToolCall(hook.toolCall,{tools:target.agent.state.tools,assistantMessage:hook.assistantMessage,context:{messages:target.messages,tools:target.agent.state.tools},signal:controller.signal,
                                 beforeToolCall:target.agent.beforeToolCall,afterToolCall:target.agent.afterToolCall});
                             if(saving)return;
-                            const message={role:'toolResult',toolCallId:hook.toolCall.id,toolName:hook.toolCall.name,content:outcome.result.content,isError:outcome.isError,timestamp:Date.now()};
+                            const message={role:'toolResult',toolCallId:hook.toolCall.id,toolName:hook.toolCall.name,content:outcome.result.content,
+                                details:outcome.result.details,isError:outcome.isError,timestamp:Date.now()};
                             const entry=tree.append(owner,message);target.agent.state.messages=tree.context(owner).messages;
+                            reusedToolResults.delete(id);
                             suspendedHooks.delete(id);pendingHooks.delete(id);
                             await report({message:'transcript',branch_id:owner,entry:message,session_entry_id:entry});
                         }));
@@ -1245,6 +1276,14 @@ async function handle(command) {
             if (parent === branch || [parent, branch].some(id => cancelled.has(id) || !sessions.has(id))) {
                 throw Error('Acceptance sessions unavailable');
             }
+            if (command.reuse_tool_result) {
+                const hasToolHooks = [parent, branch].some(id => {
+                    const runner = sessions.get(id).extensionRunner;
+                    return runner?.hasHandlers('tool_call') || runner?.hasHandlers('tool_result');
+                });
+                if (hasToolHooks) throw Error('Tool result reuse requires unmodified tool calls and results');
+                reusedToolResult(branch, parent, command.reuse_tool_result);
+            }
             if (!command.target_suspended) {
                 if ([parent, branch].some(id => acceptancePauses.has(id))) throw Error('Acceptance already pending');
                 for (const id of [parent, branch]) acceptancePauses.set(id, Promise.withResolvers());
@@ -1281,6 +1320,11 @@ async function handle(command) {
             const parent = command.parent_branch_id ?? authority;
             if (command.part) {
                 if (!sessions.has(parent) || !acceptancePauses.has(parent)) throw Error('Target acceptance pause missing');
+                if (command.reuse_tool_result) {
+                    const source = reusedToolResult(branch, parent, command.reuse_tool_result);
+                    const target = command.reuse_tool_result.target_action_id;
+                    reusedToolResults.set(key(parent, target), {...structuredClone(source), toolCallId: target});
+                }
                 if (command.notification) {
                     try {
                         await notifications.accept(sessions.get(parent), command);
@@ -1382,7 +1426,9 @@ async function handle(command) {
             await setupTasks.get(branch)?.catch(()=>{});
             await stopSession(branch);
             await finishActions(branch,'cancelled');
-            for(const id of checkpoints.keys())if(JSON.parse(id)[0]===branch)checkpoints.delete(id);
+            for(const records of [checkpoints, reusedToolResults])for(const id of records.keys())if(JSON.parse(id)[0]===branch)records.delete(id);
+            modelResultHolds.get(branch)?.resolve();
+            modelResultHolds.delete(branch);
             await report({message:'agent_session_released',branch_id:branch});
             await report({message:'branch_released',branch_id:branch});tree.settle();return;
         default:throw Error(`Unknown command ${command.command}`);

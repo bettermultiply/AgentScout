@@ -4,6 +4,50 @@ use super::support::*;
 use crate::protocol::contract::RuntimeCapabilities;
 use serde_json::json;
 
+#[test]
+fn held_batch_waits_for_the_matching_write_and_rechecks_completed_effects() {
+    let mut tree = tree();
+    tree.create_authority("authority", "").unwrap();
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+    let chance = tree.admit_chance("authority", "model", "model", json!({}), None, Some(1)).unwrap();
+    tree.chance_mut(&chance).unwrap().speculation_kind = Some(ActionKind::ModelInference);
+    let args = json!({"path":"a.txt", "content":"changed"});
+    let AgentCommand::StartCandidate { branch_id: child, .. } = tree.start_candidate(&chance,
+        json!({"kind":"predicted_tool_calls","tool_calls":[{"name":"write","arguments":args}]})).unwrap()
+    else { unreachable!() };
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: child.clone() }).unwrap();
+    let batch = json!({"tool_calls":[{"id":"authority-write","name":"write","arguments":args},
+        {"id":"authority-read","name":"read","arguments":{"path":"b.txt"}}]});
+    tree.record_authority_outcome(&chance, batch, None).unwrap();
+    tree.action_facts.entry("authority".into()).or_default().insert("model".into(), ActionFinishedFact {
+        action_id: "model".into(), action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+        timestamp_ms: 2, started_at_ms: Some(1), result: None, evidence: None, tool_calls: None,
+    });
+    tree.register_action(&child, "candidate-write".into(), ActionRecord {
+        action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args.clone()),
+        parent_action_id: None, started_at_ms: Some(3),
+    }).unwrap();
+    assert_eq!(tree.reusable_tool_result(&tree.branches[&child]), Some(json!({"running":true})));
+
+    tree.active_actions.get_mut(&child).unwrap().clear();
+    let fact = ActionFinishedFact {
+        action_id: "candidate-write".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Cancelled,
+        timestamp_ms: 4, started_at_ms: Some(3), tool_calls: None, evidence: None,
+        result: Some(json!({"is_error":false,"tool_name":"write","arguments":args})),
+    };
+    let facts = tree.action_facts.entry(child.clone()).or_default();
+    facts.insert(fact.action_id.clone(), fact.clone());
+    assert_eq!(tree.reusable_tool_result(&tree.branches[&child]), None);
+    tree.action_facts.get_mut(&child).unwrap().get_mut(&fact.action_id).unwrap().status = ActionStatus::Succeeded;
+    assert_eq!(tree.reusable_tool_result(&tree.branches[&child]), Some(json!({
+        "source_action_id":"candidate-write","target_action_id":"authority-write","model_action_id":"model",
+    })));
+    tree.action_facts.get_mut(&child).unwrap().insert("later-write".into(), ActionFinishedFact {
+        action_id: "later-write".into(), ..fact
+    });
+    assert_eq!(tree.reusable_tool_result(&tree.branches[&child]), None);
+}
+
 fn nested_tree() -> (SpeculativeTree, String, String) {
     let mut tree = tree();
     tree.execution_id = "task-1".into();

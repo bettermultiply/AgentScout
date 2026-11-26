@@ -1,5 +1,31 @@
 
 use super::*;
+use serde_json::json;
+use std::path::Path;
+
+fn workspace_relative(path: &Path) -> bool {
+    path.to_str().is_some_and(|path| {
+        !path.contains('\0') && path.split('/').all(|component| !matches!(component, "" | "." | ".."))
+    })
+}
+
+fn pytest_call(call: &Value) -> bool {
+    if call["name"] != "bash" {
+        return false;
+    }
+    let Some(command) = call["arguments"]["command"].as_str() else { return false };
+    // Only literal invocations. Shell setup, expansion and pipelines have their own effects.
+    if !command.bytes().all(|byte| byte.is_ascii_alphanumeric() || b" \t_./-:=,".contains(&byte)) {
+        return false;
+    }
+    let mut words = command.split_ascii_whitespace();
+    let Some(program) = words.next().and_then(|program| program.rsplit('/').next()) else { return false };
+    let python = program.strip_prefix("python").is_some_and(|version| {
+        version.is_empty() || version.starts_with('3') && version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
+    });
+    let pytest = program == "pytest" || python && words.next() == Some("-m") && words.next() == Some("pytest");
+    pytest && words.any(|word| !word.starts_with('-') && word.split("::").next().is_some_and(|path| path.ends_with(".py")))
+}
 
 impl SpeculativeTree {
     pub fn start_candidate(
@@ -349,6 +375,115 @@ impl SpeculativeTree {
                 && !self.ancestor_assumptions_unresolved(candidate)).then_some(parent);
         }
         self.acceptance_target(candidate).filter(|_| self.acceptance_progress_compatible(candidate))
+    }
+
+    /// Check exact call pairing again after both sessions have been parked.
+    pub(crate) fn reusable_tool_result(&self, candidate: &BranchRecord) -> Option<Value> {
+        let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
+        let parent = self.transfer_target(candidate, false)?;
+        if chance.speculation_kind != Some(ActionKind::ModelInference)
+            || chance.authority != AuthorityState::Arrived
+            || self.authority_branch_id.as_deref() != Some(parent)
+        {
+            return None;
+        }
+        let proposal = self.branch_proposal(&candidate.branch_id)?;
+        let [prediction] = proposal.payload["tool_calls"].as_array()?.as_slice() else {
+            return None;
+        };
+        let args = prediction["arguments"].as_object()?;
+        let single_scope = pytest_call(prediction);
+        let write_path = if single_scope {
+            let start = chance.speculation_started_at_ms?;
+            if candidate.deferred_environment || candidate.environment_id.as_ref()? == self.branches.get(parent)?.environment_id.as_ref()?
+                || self.active_actions.get(parent).is_some_and(|actions| actions.values().any(|action| action.action_kind == ActionKind::ToolExecution))
+                || self.action_facts.get(parent).is_some_and(|facts| facts.values().any(|fact| {
+                    fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start
+                        && fact.result.as_ref().is_none_or(|result| result["tool_name"] != "read")
+                }))
+            {
+                return None;
+            }
+            None
+        } else {
+            let path = Path::new(args.get("path")?.as_str()?);
+            if prediction["name"] != "write" || args.len() != 2
+                || !args.get("content")?.is_string() || !workspace_relative(path)
+            {
+                return None;
+            }
+            Some(path)
+        };
+        let outcome = self.candidate_outcome(&candidate.branch_id)?;
+        let calls = outcome["tool_calls"].as_array()?;
+        if single_scope && (calls.len() != 2 || calls[0]["arguments"] != prediction["arguments"]
+            || !pytest_call(&calls[1]) || calls[1]["arguments"] == prediction["arguments"])
+        {
+            return None;
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut target = None;
+        for call in calls {
+            let id = call["id"].as_str().filter(|id| !id.is_empty())?;
+            if !ids.insert(id) {
+                return None;
+            }
+            if call["name"] == prediction["name"] && call["arguments"] == prediction["arguments"] && target.is_none() {
+                target = Some(id);
+                continue;
+            }
+            if let Some(path) = write_path {
+                let other = Path::new(call["arguments"]["path"].as_str()?);
+                if call["name"] != "read" || !workspace_relative(other)
+                    || path.starts_with(other) || other.starts_with(path)
+                {
+                    return None;
+                }
+            }
+        }
+        let target = target.filter(|_| calls.len() > 1)?;
+        if self.branches.values().any(|branch| self.chance_parent(branch) == Some(&candidate.branch_id)) {
+            return None;
+        }
+        let mut finished = self.action_facts.get(&candidate.branch_id).into_iter()
+            .flat_map(|facts| facts.values())
+            .filter(|fact| fact.action_kind == ActionKind::ToolExecution);
+        let mut active = self.active_actions.get(&candidate.branch_id).into_iter()
+            .flat_map(|actions| actions.values())
+            .filter(|action| action.action_kind == ActionKind::ToolExecution);
+        match (finished.next(), active.next()) {
+            (Some(fact), None) if finished.next().is_none() => {
+                let result = fact.result.as_ref()?;
+                let is_error = match fact.status {
+                    ActionStatus::Succeeded if result["is_error"] == false => false,
+                    ActionStatus::Failed if single_scope && result["is_error"] == true => true,
+                    _ => return None,
+                };
+                if single_scope && result["details"]["exitCode"].as_i64() != Some(i64::from(is_error)) {
+                    return None;
+                }
+                (result["tool_name"] == prediction["name"] && result["arguments"] == prediction["arguments"]).then(|| {
+                    let mut mapping = json!({
+                        "source_action_id": fact.action_id,
+                        "target_action_id": target,
+                        "model_action_id": chance.operation_id,
+                    });
+                    if single_scope {
+                        mapping["single_scope"] = json!(true);
+                        mapping["is_error"] = json!(is_error);
+                    }
+                    mapping
+                })
+            }
+            (None, Some(action)) if active.next().is_none()
+                && action.started_at_ms.is_some()
+                && prediction["name"] == action.name
+                && action.arguments.as_ref() == Some(&prediction["arguments"]) =>
+            {
+                Some(json!({"running": true}))
+            }
+            _ => None,
+        }
     }
 
     pub(crate) fn pending_partial_acceptance(&self, candidate: &str) -> bool {

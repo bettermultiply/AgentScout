@@ -5,14 +5,21 @@ import { test } from 'node:test';
 import { resolve } from 'node:path';
 
 const policy = resolve('assets/policy/coding/decisions.py');
-function call(functionName, data, config = {}) {
+function call(functionName, data, config = {}, reply = null) {
     const script = `import importlib.util, json, sys
 s = importlib.util.spec_from_file_location('decisions', sys.argv[1])
 m = importlib.util.module_from_spec(s)
 s.loader.exec_module(m)
-print(json.dumps(getattr(m, sys.argv[2])(json.loads(sys.argv[3]), policy_config=json.loads(sys.argv[4]), capabilities={})))`;
+class Model:
+    def model_complete(self, request):
+        if sys.argv[5] == '':
+            raise PermissionError('model unavailable')
+        if sys.argv[5] == 'known_check':
+            return {'text': json.dumps(json.loads(request['prompt'].rsplit('\\n', 1)[-1])['known_check'])}
+        return {'text': sys.argv[5]}
+print(json.dumps(getattr(m, sys.argv[2])(json.loads(sys.argv[3]), policy_config=json.loads(sys.argv[4]), capabilities=Model())))`;
     return JSON.parse(execFileSync('python3', ['-c', script, policy, functionName,
-        JSON.stringify(data), JSON.stringify(config)], {encoding: 'utf8',
+        JSON.stringify(data), JSON.stringify(config), reply ?? ''], {encoding: 'utf8',
         env: {...process.env, PYTHONPATH: resolve('policy_lib'), PYTHONDONTWRITEBYTECODE: '1'}}));
 }
 
@@ -22,8 +29,8 @@ const entry = (tool_name, arguments_, extra = {}) => ({tool_name, arguments: arg
 const read = (path, extra) => entry('read', {path}, extra);
 const edit = entry('edit', {path: 'src/sample.py'}, {timestamp_ms: 50});
 const verified = (command, extra) => entry('bash', {command}, extra);
-const predict = (history, chance_context = model, config = {}, process_context = {}) =>
-    call('predict', {chance_context, history, process_context}, config);
+const predict = (history, chance_context = model, config = {}, process_context = {}, reply) =>
+    call('predict', {chance_context, history, process_context}, config, reply);
 
 test('shared information matcher', () => {
     execFileSync('python3', ['-B', 'tests/policy-info-match.py'], {
@@ -39,9 +46,10 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
     assert.deepEqual(predict([edit]), {abstain: true, reason: 'modify_early'});
     const early = {...config, speculate_early_modify: true, candidate_thinking: 'low'};
     const expected = {predict: 'branch_model', model: 'fixture/fast', thinking: 'low'};
-    assert.deepEqual(predict([edit], model, early), expected);
+    const simple = '{"simple_remaining":true}';
+    assert.deepEqual(predict([edit], model, early, {}, simple), expected);
     assert.deepEqual(predict([edit], model, {...early, early_modify_candidate_model: 'fixture/verify',
-        early_modify_candidate_thinking: false}), {...expected, model: 'fixture/verify', thinking: 'off'});
+        early_modify_candidate_thinking: false}, {}, simple), {...expected, model: 'fixture/verify', thinking: 'off'});
     for (const branch of [{speculation_kind: 'model_inference'},
         {proposal_provenance: {kind: 'active_post_edit_test'}}]) {
         assert.ok(predict([edit], model, early, {active_branches: [branch]}).abstain);
@@ -50,10 +58,11 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
             assert.ok(predict([edit], model, early, {active_branches: [draining]}).abstain);
             continue;
         }
-        assert.deepEqual(predict([edit], model, early, {active_branches: [draining]}), expected);
+        assert.deepEqual(predict([edit], model, early, {active_branches: [draining]}, simple), expected);
     }
     assert.ok(predict([edit], model, early, {authority_active_tools: [main]}).abstain);
-    const ready = predict([failure, edit]);
+    assert.equal(predict([failure, edit]).reason, 'verification_not_ready');
+    const ready = predict([failure, edit], model, {}, {}, JSON.stringify(main.arguments.command));
     assert.deepEqual(ready.proposals[0], {
         payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: main.arguments}]},
         provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
@@ -90,7 +99,7 @@ test('an active explorer only suppresses exploration predictions', () => {
     assert.equal(defaultPrediction.predict, 'branch_model');
     assert.equal(defaultPrediction.candidate_guidance, undefined);
     const previous = verified('pytest tests', {status: 'failed'});
-    assert.equal(predict([previous, edit], model, {}, context).proposals[0].provenance.kind, 'active_post_edit_test');
+    assert.equal(predict([previous, edit], model, {}, context, '"pytest tests"').proposals[0].provenance.kind, 'active_post_edit_test');
     assert.equal(predict([edit], bash('pytest'), {}, context).proposals[0].provenance.phase, 'post_source_edit');
 });
 
@@ -119,23 +128,23 @@ test('workspace verification accepts absolute interpreters and hidden paths in p
         'pytest .baseline/tests']) {
         const proposals = predict([edit], bash(command)).proposals;
         assert.deepEqual(proposals.map(p => p.payload.isError), [false, true], command);
-        assert.deepEqual(predict([verified(command), edit]).proposals?.[0], {
+        assert.deepEqual(predict([verified(command), edit], model, {}, {}, JSON.stringify(command)).proposals?.[0], {
             payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: {command}}]},
             provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
         }, command);
     }
 });
 
-test('Modify-Ready selects the latest wide verification or falls back to the latest narrow verification', () => {
+test('Modify-Ready gives the predictor the latest wide or narrow verification without starting it', () => {
     const olderNarrow = verified('pytest tests/test_a.py::test_two');
     const narrow = verified('pytest tests/test_a.py::test_one');
     const olderWide = verified('pytest tests');
     const wide = verified('pytest tests/test_a.py');
     for (const [history, expected] of [[[olderNarrow, narrow], narrow], [[olderWide, wide, narrow], wide]]) {
-        assert.deepEqual(predict([...history, edit]).proposals?.[0], {
-            payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: expected.arguments}]},
-            provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
-        });
+        const data = [...history, edit];
+        assert.equal(predict(data).reason, 'verification_not_ready');
+        const confirmed = predict(data, model, {}, {}, 'known_check');
+        assert.deepEqual(confirmed.proposals[0].payload.tool_calls, [{name: 'bash', arguments: expected.arguments}]);
     }
 });
 
@@ -143,7 +152,7 @@ test('verification bets use native output and independent model settings', () =>
     const testEdit = entry('write', {path: 'tests/test_sample.py'});
     const proposals = (history, command = 'pytest tests', config = {}) => predict(history, bash(command), config).proposals;
     const baseline = (history, command = 'pytest tests') => assert.deepEqual(
-        proposals(history, command).map(p => [p.provenance.phase, p.payload.isError]), [['baseline_check', false]], command);
+        proposals(history, command).map(p => [p.provenance.phase, p.payload.isError]), [['pre_edit', false]], command);
     const bets = (...args) => proposals(...args).map(p => p.payload.isError);
     baseline([]);
     assert.deepEqual(bets([testEdit]), [true]);
@@ -167,17 +176,20 @@ test('verification bets use native output and independent model settings', () =>
     const [pass, fail] = proposals([edit], 'pytest tests', {fail_candidate_model: 'fixture/fast', fail_candidate_guidance: 'Inspect code.'});
     assert.deepEqual(pass.payload, {content: [{type: 'text', text: 'All tests passed.'}], isError: false});
     assert.equal(pass.model, undefined);
-    assert.deepEqual(fail.payload, {content: [{type: 'text', text: 'Command exited with non-zero status; error output was not captured.'}], isError: true});
+    const failurePayload = {content: [{type: 'text', text:
+        'The command failed. Do not rerun it. Inspect the source code you think may have caused the test failure.'}], isError: true};
+    assert.deepEqual(fail.payload, failurePayload);
     assert.equal(fail.model, 'fixture/fast');
     assert.equal(fail.thinking, 'off');
     assert.equal(fail.candidate_guidance, 'Inspect code.');
     assert.equal(fail.provenance.uses_candidate_model, true);
     const [mainFail] = proposals([testEdit], 'pytest tests', {fail_candidate_model: ''});
+    assert.deepEqual(mainFail.payload, failurePayload);
     assert.equal(mainFail.provenance.uses_candidate_model, false);
     assert.equal(mainFail.model, undefined);
 });
 
-const candidate = {speculation_kind: 'model_inference'};
+const candidate = {speculation_kind: 'model_inference', full_acceptance_eligible: true};
 const proactive = {provenance: {kind: 'active_post_edit_test'}, payload: {tool_calls: [{name: 'bash', arguments: {command: 'pytest tests'}}]}};
 const match = (proposal, outcome, results, branch = candidate, config = {}) => call('match_proposal', {
     proposal, outcome, match_context: {candidate: branch, candidate_results: results},
@@ -208,7 +220,7 @@ test('absolute workspace verification validates sequential directory changes wit
     assert.equal(call('extent', {process_state}), 'stop');
 });
 
-test('successful display exit still delivers the failed verification and prevents promotion and file salvage', () => {
+test('successful display exit recognizes reported verification failure', () => {
     const command = 'python -m pytest tests > .pytest.log 2>&1; tail -100 .pytest.log';
     const outcome = {is_error: false, status: 'succeeded', content: '===== FAILURES =====\nFAILED tests/test_f.py\n1 failed'};
     const matchTool = (kind, content, wrapped = command) => call('match_proposal', {
@@ -223,7 +235,7 @@ test('successful display exit still delivers the failed verification and prevent
     assert.equal(matchTool('verification_pass', '===== 3 passed, 1 warning in 0.24s ====='), 'compatible');
     const report = verified(command, {action_id: 'failed', result: outcome});
     const proposal = {provenance: {kind: 'active_post_edit_test'}, model_options: {model: 'fixture/fast'}};
-    assert.deepEqual(match(proposal, {}, [report, edit]).details.safe_results.map(r => r.id), ['failed']);
+    assert.equal(match(proposal, {}, [report, edit]).verdict, 'incompatible');
     assert.deepEqual(dispose('preempted', {candidate, candidate_proposal: proposal,
         candidate_results: [{...edit, action_id: 'write'}, report]}), [{intent: 'Discard'}]);
 });
@@ -251,18 +263,33 @@ test('Explore yields only novel read-only results, including an empty Yield whil
     }
 });
 
-test('Modify-Ready promotes matching verification and yields or salvages unmatched output', () => {
-    const matching = {tool_calls: [{name: 'bash', arguments: {command: 'TMPDIR=/tmp python3 -B -m pytest -q tests'}}]};
-    assert.equal(match(proactive, matching, []).verdict, 'indeterminate');
-    const hit = match(proactive, matching, [verified('pytest tests', {result: {content: '1 passed'}})]);
+test('Modify-Ready waits for a matching verification and suppresses unmatched output', () => {
+    const matching = {tool_calls: proactive.payload.tool_calls};
+    const running = {...candidate, active_tools: [verified('pytest tests')]};
+    const pending = match(proactive, matching, [], running);
+    assert.equal(pending.verdict, 'indeterminate');
+    assert.deepEqual(dispose('indeterminate', {candidate: running, candidate_proposal: proactive,
+        authority_outcome: matching, match: pending}), []);
+    assert.equal(match(proactive, matching, []).verdict, 'incompatible');
+    assert.equal(match(proactive, matching, [], {...running, full_acceptance_eligible: false}).verdict, 'incompatible');
+    const actual = verified('pytest tests', {result: {content: '1 passed'}});
+    const hit = match(proactive, matching, [actual]);
     assert.equal(hit.verdict, 'compatible');
+    const collectionFailure = {...actual, status: 'failed', result: {
+        exit_code: 2, content: 'ERROR collecting tests/test_util_inspect.py\nInterrupted: 1 error during collection',
+    }};
+    assert.equal(match(proactive, matching, [collectionFailure]).verdict, 'incompatible');
+    assert.equal(match(proactive, {tool_calls: [...matching.tool_calls, {name: 'read', arguments: {path: 'src.py'}}]},
+        [actual]).verdict, 'incompatible');
+    for (const command of ['TMPDIR=/tmp python3 -B -m pytest -q tests', 'cd src && pytest tests', 'pytest tests/test_one.py']) {
+        assert.equal(match(proactive, {tool_calls: [{name: 'bash', arguments: {command}}]}, [actual]).verdict, 'incompatible');
+    }
     assert.deepEqual(dispose('accepted', {candidate, candidate_proposal: proactive, authority_outcome: matching, match: hit}),
         [{intent: 'Promote'}]);
-    const context = {candidate: {...candidate, active_tools: [verified('pytest tests')]}, candidate_proposal: proactive,
-        authority_outcome: {tool_calls: []}};
-    assert.deepEqual(dispose('rejected', context), [{intent: 'Yield', results: []}]);
+    const context = {candidate: running, candidate_proposal: proactive, authority_outcome: {tool_calls: []}};
     const report = verified('pytest tests', {status: 'failed', action_id: 'test', result: {content: '1 failed'}});
-    assert.match(dispose('rejected', {...context, candidate, candidate_results: [report]})[0].results[0].notification, /1 failed$/);
+    assert.deepEqual(dispose('rejected', context), [{intent: 'Discard'}]);
+    assert.deepEqual(dispose('rejected', {...context, candidate, candidate_results: [report]}), [{intent: 'Discard'}]);
 });
 
 test('verification runs multiple inferences and allows edits until the next verification', () => {
@@ -297,23 +324,21 @@ test('verification settlement preserves full output or salvages weak-model read-
     assert.equal(dispose('accepted', {candidate_proposal: mainFail, authority_outcome: failure})[0].intent, 'Promote');
 });
 
-test('safe results fit whole file or command output and deduplicate verification by signature', () => {
+test('safe results preserve whole reads and suppress unrequested verification', () => {
     const report = (id, command, content) => verified(command, {action_id: id, result: {content}});
     const large = 'x'.repeat(6_000) + '\nend of test';
     const entries = [report('old', 'pytest tests', 'old output'), report('full', 'python3 -m pytest -q tests', large),
         report('too-large', 'cargo test', 'z'.repeat(8_000)), result('small', 'a', 'small output')];
     const safe = match({}, {}, entries).details.safe_results;
-    assert.deepEqual(safe.map(r => r.id), ['full', 'too-large', 'small']);
-    assert.ok(safe[0].notification.endsWith(large));
-    assert.ok(safe[1].notification.endsWith('z'.repeat(8_000)));
+    assert.deepEqual(safe.map(r => r.id), ['small']);
     const mixed = [report('check-1', 'pytest check-1', 'passed'), report('check-2', 'pytest check-2', 'passed'),
         ...Array.from({length: 5}, (_, i) => result(`novel-${i}`, `novel-${i}`, `novel output ${i}`))];
     assert.deepEqual(match({}, {}, mixed, candidate, {}).details.safe_results.map(r => r.id),
-        ['check-1', 'check-2', 'novel-0', 'novel-1', 'novel-2', 'novel-3', 'novel-4']);
+        ['novel-0', 'novel-1', 'novel-2', 'novel-3', 'novel-4']);
     const manifest = readFileSync(resolve('assets/policy/coding/policy.yaml'), 'utf8');
     assert.equal(manifest.includes('safe_result_chars'), false);
     assert.equal(manifest.includes('safe_result_count'), false);
-    assert.deepEqual(match({}, {}, entries, {...candidate, yielded_action_ids: ['old']}).details.safe_results.map(r => r.id), ['too-large', 'small']);
+    assert.deepEqual(match({}, {}, entries, {...candidate, yielded_action_ids: ['old']}).details.safe_results.map(r => r.id), ['small']);
 });
 
 test('rebalance retires stale explorers, failed branches, and oldest yield-only branch under pressure', () => {

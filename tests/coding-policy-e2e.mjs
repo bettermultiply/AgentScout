@@ -30,7 +30,7 @@ async function freePort() {
 
 async function fixture(t, respond, prepare, {
     checkUiNotice = false, modelIds = ['agent'], reasoning = false, authorityModel = 'agent', responses = false, cliModel = true,
-    recoveryBarrier,
+    recoveryBarrier, extraIsolatedPaths = [], allowPassthrough = true,
 } = {}) {
     const root = fs.mkdtempSync(join(tmpdir(), 'ascout-coding-'));
     for (const dir of ['workspace', 'pi']) fs.mkdirSync(join(root, dir));
@@ -88,7 +88,8 @@ async function fixture(t, respond, prepare, {
     }}}));
     fs.writeFileSync(runtime, JSON.stringify({backend: 'filesystem', control_address: `127.0.0.1:${runtimePort}`,
         adapter_instance: 'coding-fixture', filesystem: {state_directory: join(root, 'fs'),
-            isolated_paths: [join(root, 'workspace')], passthrough_rw: [root]}}));
+            isolated_paths: [join(root, 'workspace'), ...extraIsolatedPaths.map(path => join(root, path))],
+            passthrough_rw: allowPassthrough ? [root] : []}}));
     const start = (resume = false) => spawnControl(binary, [root, resolve('../pi'), policy,
         '--web', address, ...(cliModel ? ['--model', `fixture/${authorityModel}`, '--models', models] : []),
         '--thinking', reasoning ? 'medium' : 'off', ...(resume ? ['--resume'] : [])], {
@@ -199,7 +200,7 @@ function assertSharedCacheKey(root, requests, branchIds) {
     assert.equal(files.size, branchIds.length + 1);
 }
 
-function modelPolicy(root, write, {fast = true, tools = false, precheck = false} = {}) {
+function modelPolicy(root, write, {fast = true, tools = false, precheck = false, baseline = false} = {}) {
     write('value.txt', 'one\ntwo\nthree\nfour\n');
     write('other.txt', 'different\n');
     const dir = join(root, 'policy');
@@ -208,6 +209,7 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false}
     const config = fs.readFileSync(manifest, 'utf8')
         .replace('fast_model_speculation: true', `fast_model_speculation: ${fast}`)
         .replace('tool_speculation: true', `tool_speculation: ${tools}`)
+        .replace('baseline_verification: true', `baseline_verification: ${baseline}`)
         .replaceAll('candidate_model: deepseek/deepseek-flash', 'candidate_model: fixture/candidate')
         .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, precheck
             ? 'policy_model_grant:\n  decisions: [predict, dispose]\n  models: [fixture/precheck]\n  max_requests: 1\n  timeout_ms: 10000\n'
@@ -237,7 +239,7 @@ for (const scenario of ['pass', 'fail', 'recovery']) test(`Verify ${scenario ===
     const resumeRequest = Promise.withResolvers();
     const command = failure ? './pytest > .pytest.log 2>&1; tail -500 .pytest.log' : './pytest';
     const realOutput = `START_OF_TEST\n${'test output line\n'.repeat(420)}END_OF_TEST${failure ? '\n1 failed' : ''}`;
-    const expected = failure ? 'Command exited with non-zero status; error output was not captured.' : 'All tests passed.';
+    const expected = failure ? 'The command failed. Do not rerun it. Inspect the source code you think may have caused the test failure.' : 'All tests passed.';
     const {done, rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const last = lastTool(messages);
         const id = last?.tool_call_id?.split('|')[0];
@@ -250,9 +252,7 @@ for (const scenario of ['pass', 'fail', 'recovery']) test(`Verify ${scenario ===
         const verification = messages.find(message => message.role === 'tool' && message.tool_call_id?.split('|')[0] === 'verify');
         if (['verify', 'verify-sibling'].includes(id) && verification?.content === expected) {
             assert.equal(model, failure ? 'candidate' : 'agent');
-            if (failure) assert.deepEqual(messages.at(-1), {role: 'user', content:
-                "The command's error output was not captured. Inspect the code directly to find the problem. "
-                + 'Do not rerun the command.'});
+            if (failure) assert.deepEqual(messages.at(-1), {role: 'user', content: expected});
             return tool('inspect', 'read', {path: 'app.py'});
         }
         if (id === 'inspect') return tool('candidate-edit', 'write', {path: 'app.py', content: 'value = 1\n'});
@@ -286,6 +286,7 @@ for (const scenario of ['pass', 'fail', 'recovery']) test(`Verify ${scenario ===
             assert.equal(model, 'agent');
             assert.match(input, /read app\.py/);
             assert.match(input, /END_OF_TEST/);
+            assert.ok(!input.includes(expected));
             assert.doesNotMatch(input, /Start with high-confidence checks/);
             assert.doesNotMatch(input, /CANDIDATE_VERIFIED/);
         } else {
@@ -381,10 +382,10 @@ test('Explore yields novel reads before inference and retires after an Authority
     await shutdown();
 });
 
-test('Yield delivers the complete novel part of a compound file read', {timeout: 45000}, async t => {
-    const command = "sed -n '1,2p' a.py; sed -n '1,2p' b.py";
+test('Yield keeps the novel read and suppresses a test from the same shell call', {timeout: 45000}, async t => {
+    const command = "sed -n '1,2p' a.py; ./pytest > .pytest.log; tail .pytest.log; sed -n '1,2p' b.py";
     let candidateFinished = false;
-    const {rows, shutdown} = await fixture(t, async (messages, model) => {
+    const {rows, root, shutdown} = await fixture(t, async (messages, model) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
         if (model === 'candidate') {
             if (!id) return tool('compound-read', 'bash', {command});
@@ -400,19 +401,125 @@ test('Yield delivers the complete novel part of a compound file read', {timeout:
             JSON.stringify(message.content).includes('Additional message for reference:'));
         assert.equal(notices.length, 1);
         const notice = typeof notices[0].content === 'string' ? notices[0].content : notices[0].content[0].text;
-        assert.match(notice, /b\.py \(lines 1\.\.2\)/);
-        assert.equal(notice.split('\n').slice(1).join('\n'), 'same\nunique to b');
-        assert.doesNotMatch(notice, /a\.py/);
+        assert.doesNotMatch(JSON.stringify(messages), /UNREQUESTED_TEST_RESULT/);
+        assert.doesNotMatch(notice, /\[source:|action: compound-read/);
+        assert.ok(notice.includes(`Original command:\n${command}\n`));
+        assert.equal(notice.split('\n\n')[1].trimEnd(), "Command: sed -n '1,2p' b.py\nExit status: 0\nsame\nunique to b");
         return {content: 'Authority done'};
     }, (root, write) => {
         const manifest = modelPolicy(root, write);
         write('a.py', 'same\n');
         write('b.py', 'same\nunique to b\n');
+        write('pytest', `#!/bin/sh\necho run >> '${join(root, 'compound-test-runs')}'\necho UNREQUESTED_TEST_RESULT\n`, true);
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
+    assert.equal(fs.readFileSync(join(root, 'compound-test-runs'), 'utf8'), 'run\n');
     const reads = rows().filter(event => event.branch_id === 'authority' && event.message === 'action_finished' &&
         event.result?.tool_name === 'read');
     assert.deepEqual(reads.map(event => event.action_id), ['authority-a']);
+    const delivery = rows().find(event => event.disposition === 'Yield' && event.part.results.some(result => result.id === 'compound-read'));
+    assert.equal(delivery.branch_id, rows().find(event => event.message === 'action_finished' && event.action_id === 'compound-read').branch_id);
+    await shutdown();
+});
+
+test('Authority accepts the sole matching verification from exploration', {timeout: 45000}, async t => {
+    const command = './pytest';
+    const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
+        const id = lastTool(messages)?.tool_call_id?.split('|')[0];
+        if (model === 'candidate') {
+            return id ? {content: 'No further candidate work'} : tool('explore-test', 'bash', {command});
+        }
+        if (!id) {
+            await waitFor(() => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8').split('\n')
+                .some(line => line.includes('"message":"branch_suspended"') && line.includes('"reason":"extent_reached"')),
+            'exploration parks with the original result');
+            return tool('authority-test', 'bash', {command});
+        }
+        assert.equal(id, 'explore-test');
+        assert.equal(lastTool(messages).content, 'EXPLORE_RESULT\n');
+        assert.equal(messages.filter(message => message.role === 'tool' && message.content === 'EXPLORE_RESULT\n').length, 1);
+        return {content: 'Authority done'};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write);
+        write('pytest', `#!/bin/sh\necho run >> '${join(root, 'explore-test-runs')}'\necho EXPLORE_RESULT\n`, true);
+        return manifest;
+    }, {modelIds: ['agent', 'candidate']});
+    assert.equal(fs.readFileSync(join(root, 'explore-test-runs'), 'utf8'), 'run\n');
+    assert.ok(rows().some(event => event.disposition === 'Promote'));
+    assert.ok(!rows().some(event => event.message === 'action_started' && event.action_id === 'authority-test'));
+    await shutdown();
+});
+
+test('Yield delivers archived experiment commands and results verbatim to the provider', {
+    timeout: 45000, skip: !process.env.ASCOUT_EXPERIMENT_REPLAY,
+}, async t => {
+    const archive = fs.readFileSync(process.env.ASCOUT_EXPERIMENT_REPLAY, 'utf8').trimEnd().split('\n').map(JSON.parse);
+    const facts = archive.filter(event => event.branch_id === 'candidate-9' && event.message === 'action_finished'
+        && event.result?.tool_name === 'bash').map(event => ({action_id: event.action_id, result: event.result,
+        arguments: event.result.arguments, tool_name: 'bash', status: event.status}));
+    assert.equal(facts.length, 3);
+    const expected = 'Reference\n' + facts.map(({arguments: args, result}) =>
+        `Command:\n${args.command}\nOutput:\n${result.content[0].text}`).join('\n\n');
+    let candidateDone = false, seen = 0;
+    const {rows, done, shutdown} = await fixture(t, async (messages, model) => {
+        const id = lastTool(messages)?.tool_call_id?.split('|')[0];
+        if (model === 'candidate') {
+            const next = id ? facts.findIndex(fact => fact.action_id === id) + 1 : 0;
+            if (facts[next]) return tool(facts[next].action_id, 'bash', {command: 'true'});
+            candidateDone = true;
+            return {content: 'Candidate done'};
+        }
+        if (!id) {
+            await waitFor(() => candidateDone, 'recorded candidate calls finished');
+            return tool('experiment-authority-read', 'read', {path: 'value.txt'});
+        }
+        const notices = messages.filter(message => message.role === 'user').map(message =>
+            typeof message.content === 'string' ? message.content : message.content.map(part => part.text).join('\n'))
+            .filter(content => content.startsWith('Reference\n'));
+        assert.deepEqual(notices, [expected]);
+        ++seen;
+        if (id === 'experiment-authority-read') return tool('experiment-authority-follow', 'read', {path: 'value.txt'});
+        assert.equal(id, 'experiment-authority-follow');
+        return {content: 'Authority done'};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write);
+        // Replay the original tool facts at the Policy boundary. The carrier calls execute only true.
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `
+
+def _replay_context(context):
+    import json
+    facts = {fact['action_id']: fact for fact in json.loads(${JSON.stringify(JSON.stringify(facts))})}
+    entries = [{**entry, **facts.get(entry.get('action_id'), {})} for entry in context.get('candidate_results', [])]
+    return {**context, 'candidate_results': entries}
+
+def match_replay(data, *, policy_config, capabilities):
+    return match_proposal({**data, 'match_context': _replay_context(data['match_context'])},
+                          policy_config=policy_config, capabilities=capabilities)
+
+def dispose_replay(data, *, policy_config, capabilities):
+    return dispose({**data, 'context': _replay_context(data['context'])},
+                   policy_config=policy_config, capabilities=capabilities)
+
+def feasibility_initial_replay(data, *, policy_config, capabilities):
+    return data['state']['steps_completed'] == 0
+
+def extent_replay(data, *, policy_config, capabilities):
+    return 'continue'
+`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
+            .replace('function: extent', 'function: extent_replay')
+            .replace('function: match_proposal', 'function: match_replay')
+            .replace('function: dispose', 'function: dispose_replay')
+            .replace('function: feasibility_pass', 'function: feasibility_initial_replay'));
+        return manifest;
+    }, {modelIds: ['agent', 'candidate']});
+    assert.equal(done.status, 'succeeded');
+    assert.equal(seen, 2);
+    const finalId = facts.at(-1).action_id;
+    const events = rows();
+    const delivered = events.filter(event => event.disposition === 'Yield' && event.part.results.some(result => result.id === finalId));
+    assert.equal(delivered.length, 1);
+    assert.equal(delivered[0].branch_id, events.find(event => event.message === 'action_finished' && event.action_id === finalId).branch_id);
     await shutdown();
 });
 
@@ -544,6 +651,7 @@ def extent_keep_running(data, *, policy_config, capabilities):
     const milestones = [boundary, lateYield];
     if (admit) {
         assert.deepEqual(candidateReferences, authorityReferences);
+        for (const reference of candidateReferences) assert.doesNotMatch(reference, /\[source:.*action:/);
         const admission = events.find(event => event.message === 'speculative_admission_request' && event.action_id === boundary.action_id);
         assert.ok(events.indexOf(lateYield) < events.indexOf(admission));
         const chance = events.find(event => event.observation?.event === 'chance_created'
@@ -801,7 +909,7 @@ def match_partial(data, *, policy_config, capabilities):
 
 def dispose_partial(data, *, policy_config, capabilities):
     assert data['context']['match']['details']['partial'] is True
-    assert data['branch']['proposal']['provenance']['phase'] == 'baseline_check'
+    assert data['branch']['proposal']['provenance']['phase'] == 'pre_edit'
     result = next(item for item in data['context']['candidate_results'] if item.get('tool_name') == 'write')
     action = {'intent': 'Salvage', 'results': [{'id': result['action_id'], 'notification': 'Selected artifact transferred.'}]}
     return {'actions': [action${!accepted ? ", {'intent': 'Discard'}" : ''}]}
@@ -824,12 +932,229 @@ def dispose_partial(data, *, policy_config, capabilities):
     await shutdown();
 });
 
-for (const scenario of ['running', 'finished', 'yield', 'salvage', 'recovery']) {
+test('a single fast prediction admits remaining edits without a known check', {timeout: 45000}, async t => {
+    let predictions = 0;
+    const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
+        const id = lastTool(messages)?.tool_call_id?.split('|')[0];
+        if (model === 'precheck') {
+            predictions += 1;
+            assert.match(JSON.stringify(messages), /authority.txt/);
+            return {content: '{"simple_remaining":true}'};
+        }
+        if (!id) return tool('source', 'write', {path: 'authority.txt', content: 'first edit'});
+        if (model === 'candidate') {
+            if (id === 'source') return tool('remaining-edit', 'write', {path: 'candidate.txt', content: 'remaining work'});
+            return {content: 'Candidate done'};
+        }
+        await waitFor(() => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8').split('\n').slice(0, -1)
+            .map(JSON.parse).some(event => event.action_id === 'remaining-edit' && event.status === 'succeeded'),
+            'fast candidate completed a real write');
+        return {content: 'Authority done'};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write, {precheck: true});
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `
+
+def after_first_edit(data, *, policy_config, capabilities):
+    return data['state']['steps_completed'] == 1
+`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
+            .replace('function: feasibility_pass', 'function: after_first_edit'));
+        return manifest;
+    }, {modelIds: ['agent', 'candidate', 'precheck']});
+    assert.equal(predictions, 1);
+    assert.ok(rows().some(event => event.action_id === 'remaining-edit' && event.branch_id !== 'authority'
+        && event.status === 'succeeded'));
+    assert.equal(fs.existsSync(join(root, 'workspace', 'candidate.txt')), false);
+    await shutdown();
+});
+
+for (const scenario of ['matching write', 'different arguments', 'unsupported file transfer']) test(`partial tool batch with ${scenario}`, {timeout: 45000}, async t => {
+    const args = {path: 'selected.txt', content: 'candidate value'};
+    const exact = scenario !== 'different arguments';
+    const reused = scenario === 'matching write';
+    let continuation;
+    const {done, rows, shutdown} = await fixture(t, async (messages, model, root) => {
+        assert.equal(model, 'agent');
+        const id = lastTool(messages)?.tool_call_id?.split('|')[0];
+        if (id === 'after-batch') {
+            assert.equal(lastTool(messages).content.trim(), exact ? args.content : 'authority value');
+            return {content: 'Authority continued'};
+        }
+        if (id) {
+            const results = messages.filter(message => message.role === 'tool');
+            assert.deepEqual(results.map(message => message.tool_call_id.split('|')[0]), ['batch-write', 'batch-read']);
+            assert.match(results[0].content, /selected\.txt/);
+            assert.equal(results[1].content.trim(), 'different');
+            continuation = true;
+            return tool('after-batch', 'read', {path: args.path});
+        }
+        await waitFor(() => {
+            const path = runPath(root, 'events.jsonl');
+            return fs.existsSync(path) && fs.readFileSync(path, 'utf8').includes('"reason":"extent_reached"');
+        }, 'candidate stops after the predicted write');
+        return {tool_calls: [tool('batch-write', 'write', exact ? args : {...args, content: 'authority value'}).tool_calls[0],
+            {...tool('batch-read', 'read', {path: 'other.txt'}).tool_calls[0], index: 1}]};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write, {fast: true, tools: false});
+        if (scenario === 'unsupported file transfer') fs.symlinkSync('value.txt', join(root, 'workspace', args.path));
+        const source = join(root, 'policy', 'decisions.py');
+        fs.appendFileSync(source, `\ndef predict_batch_fixture(data, *, policy_config, capabilities):\n    chance = data['chance_context']\n    if chance.get('kind') not in ('model_inference', 'modelinference') or any(entry.get('role') in ('toolResult', 'tool') for entry in data.get('history', [])):\n        return {'abstain': True}\n    return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'write', 'arguments': ${JSON.stringify(args)}}]}}]}\n`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/function: predict(?:_from_history)?\b/, 'function: predict_batch_fixture'));
+        return manifest;
+    });
+    assert.ok(continuation);
+    assert.equal(done.branch_id, 'authority');
+    assert.ok(!rows().some(event => event.disposition === 'Promote'));
+    const completed = rows().filter(event => event.message === 'action_finished' && event.status === 'succeeded');
+    const executed = completed.filter(event => !event.evidence?.reused_tool_result);
+    assert.equal(executed.filter(({result}) => result?.tool_name === 'write' && result.arguments.path === args.path).length, reused ? 1 : 2);
+    assert.equal(executed.filter(({result}) => result?.tool_name === 'read' && result.arguments.path === 'other.txt').length, 1);
+    const authorityWrite = completed.find(event => event.action_id === 'batch-write');
+    assert.equal(authorityWrite.evidence?.reused_tool_result === true, reused);
+    if (reused) {
+        const candidateWrite = completed.find(event => event.action_id.startsWith('pred-'));
+        assert.deepEqual(authorityWrite.result, candidateWrite.result);
+    }
+    assert.equal(rows().filter(event => event.disposition === 'Salvage' && event.accepted === true).length, reused ? 1 : 0);
+    if (scenario === 'unsupported file transfer') assert.ok(rows().some(event => event.runtime_promote_error));
+    assert.ok(rows().some(event => event.branch_id === 'authority' && event.action_id === 'after-batch' && event.status === 'succeeded'));
+    await shutdown();
+});
+
+for (const scenario of ['success', 'test failure', 'multiple scopes']) test(`partial pytest batch with ${scenario}`, {timeout: 45000}, async t => {
+    const failed = scenario === 'test failure';
+    const reused = scenario !== 'multiple scopes';
+    const pytest = process.env.ASCOUT_TEST_PYTEST ?? 'pytest';
+    try {
+        execFileSync(pytest, ['--version']);
+    } catch (error) {
+        if (process.env.ASCOUT_TEST_PYTEST || error.code !== 'ENOENT') throw error;
+        t.skip('Local pytest is required. Set ASCOUT_TEST_PYTEST to its executable.');
+        return;
+    }
+    const a = {command: `${pytest} -q -s -p no:cacheprovider test_a.py`};
+    const b = {command: `${pytest} -q -s -p no:cacheprovider test_b.py`};
+    const {done, rows, root, shutdown} = await fixture(t, async (messages, _model, root) => {
+        const results = messages.filter(message => message.role === 'tool');
+        if (results.length) {
+            assert.deepEqual(results.map(message => message.tool_call_id.split('|')[0]), ['pytest-a', 'pytest-b']);
+            assert.match(results[0].content, failed ? /REPORT_WRITTEN[\s\S]*1 failed/ : /REPORT_WRITTEN[\s\S]*1 passed/);
+            assert.match(results[1].content, /REPORT_READ[\s\S]*1 passed/);
+            return {content: 'Both tests finished'};
+        }
+        await waitFor(() => {
+            const path = runPath(root, 'events.jsonl');
+            return fs.existsSync(path) && fs.readFileSync(path, 'utf8').includes('"reason":"extent_reached"');
+        }, 'candidate stops after pytest A');
+        return {tool_calls: [tool('pytest-a', 'bash', a).tool_calls[0],
+            {...tool('pytest-b', 'bash', b).tool_calls[0], index: 1}]};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write);
+        write('old.txt', 'old');
+        if (!reused) fs.mkdirSync(join(root, 'scratch'));
+        write('test_a.py', `from pathlib import Path\n\ndef test_write_report():\n    report = Path('reports/result.txt')\n    report.parent.mkdir()\n    report.write_text('report')\n    Path('old.txt').unlink()\n    print('REPORT_WRITTEN')\n${failed ? '    assert False, "expected failure"\n' : ''}${reused ? '' : `    Path(${JSON.stringify(join(root, 'scratch/proof'))}).write_text('second mount')\n`}`);
+        write('test_b.py', `from pathlib import Path\nfrom time import sleep\n\ndef test_read_report():\n    report = Path('reports/result.txt')\n${reused ? '' : `    second = Path(${JSON.stringify(join(root, 'scratch/proof'))})\n    for _ in range(200):\n        if second.exists():\n            break\n        sleep(.01)\n    assert second.read_text() == 'second mount'\n`}    assert report.read_text() == 'report'\n    assert not Path('old.txt').exists()\n    print('REPORT_READ')\n`);
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef predict_pytest_batch(data, *, policy_config, capabilities):\n    if data['chance_context'].get('kind') not in ('model_inference', 'modelinference') or any(entry.get('role') in ('toolResult', 'tool') for entry in data.get('history', [])):\n        return {'abstain': True}\n    return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'bash', 'arguments': ${JSON.stringify(a)}}]}}]}\n`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/function: predict(?:_from_history)?\b/, 'function: predict_pytest_batch'));
+        return manifest;
+    }, {allowPassthrough: false, extraIsolatedPaths: reused ? [] : ['scratch']});
+    assert.equal(done.branch_id, 'authority');
+    assert.equal(fs.readFileSync(join(root, 'workspace/reports/result.txt'), 'utf8'), 'report');
+    assert.equal(fs.existsSync(join(root, 'workspace/old.txt')), false);
+    const executed = rows().filter(event => event.message === 'action_finished' && !event.evidence?.reused_tool_result);
+    assert.equal(executed.filter(event => event.result?.arguments?.command === a.command).length, reused ? 1 : 2);
+    assert.equal(executed.filter(event => event.result?.arguments?.command === b.command).length, 1);
+    const result = rows().find(event => event.message === 'action_finished' && event.action_id === 'pytest-a');
+    assert.equal(result.evidence?.reused_tool_result === true, reused);
+    assert.equal(result.status, failed ? 'failed' : 'succeeded');
+    assert.equal(result.result.is_error, failed);
+    if (reused) {
+        assert.deepEqual(result.result, executed.find(event => event.result?.arguments?.command === a.command).result);
+        const accepted = rows().filter(event => event.disposition === 'Salvage' && event.accepted === true);
+        assert.equal(accepted.length, 1);
+        assert.deepEqual(accepted[0].outcome, {part: {scopes: ['workspace']}});
+    } else {
+        assert.ok(rows().some(event => event.runtime_promote_error?.includes('exactly one managed mount')));
+    }
+    assert.ok(!rows().some(event => event.disposition === 'Promote'));
+    await shutdown();
+});
+
+test('concurrent verification requests execute once on the initial baseline', {timeout: 45000}, async t => {
+    const first = './pytest first';
+    const second = './pytest second';
+    const eventRows = root => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8')
+        .split('\n').slice(0, -1).map(JSON.parse);
+    const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
+        const id = lastTool(messages)?.tool_call_id?.split('|')[0];
+        if (!id) return tool('edit-source', 'write', {path: 'value.txt', content: 'edited'});
+        if (id === 'edit-source') return {tool_calls: [
+            ...tool('check-first', 'bash', {command: first}).tool_calls,
+            {...tool('check-second', 'bash', {command: second}).tool_calls[0], index: 1},
+        ]};
+        if (id === 'check-second') {
+            await waitFor(() => eventRows(root).some(event => event.message === 'baseline_verification_started'),
+                'baseline started during the edited authority turn');
+            fs.writeFileSync(join(root, 'release-baseline'), '');
+            return tool('check-isolation', 'bash', {command: 'test ! -e baseline-only && cat value.txt'});
+        }
+        if (id === 'check-isolation') {
+            assert.equal(lastTool(messages).content.trim(), 'edited');
+            if (!JSON.stringify(messages).includes('Initial baseline verification')) {
+                await waitFor(() => eventRows(root).some(event => event.message === 'baseline_verification_completed'),
+                    'baseline finished');
+                return tool('confirm-delivery', 'read', {path: 'value.txt'});
+            }
+        }
+        const input = JSON.stringify(messages);
+        assert.match(input, /Initial baseline verification \(exit 7\)/);
+        assert.match(input, /Command: \.\/pytest (first|second)/);
+        assert.match(input, /BASELINE_STDOUT (first|second)/);
+        assert.match(input, /BASELINE_STDERR/);
+        return {content: 'Baseline received'};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write, {fast: false, tools: true, baseline: true});
+        write('pytest', `#!/bin/bash
+if [[ $(<value.txt) == edited ]]; then
+    echo '1 passed'
+    exit 0
+fi
+printf 'baseline side effect' > baseline-only
+[[ $(<baseline-only) == 'baseline side effect' ]] || exit 8
+for i in {1..200}; do
+    [[ -f ${JSON.stringify(join(root, 'release-baseline'))} ]] && break
+    sleep .05
+done
+printf 'BASELINE_STDOUT %s\\n' "$1"
+printf 'BASELINE_STDERR\\n' >&2
+exit 7
+`, true);
+        return manifest;
+    }, {modelIds: ['agent', 'candidate']});
+    const events = rows();
+    const started = events.filter(event => event.message === 'baseline_verification_started');
+    const completed = events.filter(event => event.message === 'baseline_verification_completed');
+    assert.equal(started.length, 1);
+    assert.equal(completed.length, 1);
+    assert.equal(completed[0].command, started[0].command);
+    const label = started[0].command.split(' ').at(-1);
+    assert.deepEqual(completed[0].output, {exit_code: 7, stdout: `BASELINE_STDOUT ${label}\n`, stderr: 'BASELINE_STDERR\n'});
+    assert.equal(completed[0].cleanup_error, null);
+    const executions = events.filter(({event}) => event?.environment_id === started[0].environment_id
+        && event.payload.event === 'operation_started' && event.payload.operation.operation === 'operate_environment');
+    assert.equal(executions.length, 1);
+    assert.equal(fs.existsSync(join(root, 'workspace', 'baseline-only')), false);
+    await shutdown();
+});
+
+for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'recovery', 'changed', 'different-timeout', 'static-history']) {
     test('post-edit verification ' + scenario, {timeout: 45000}, async t => {
+        const staticHistory = scenario === 'static-history';
         const salvage = scenario === 'salvage';
         const yielding = scenario === 'yield';
-        const diverges = salvage || yielding;
-        const running = scenario === 'running' || scenario === 'recovery';
+        const diverges = salvage || yielding || scenario === 'changed' || scenario === 'different-timeout';
+        const running = scenario === 'running' || yielding;
+        const fails = salvage || yielding || scenario === 'failure';
         const command = './pytest';
         const authorityModel = 'gpt-6.2-sol';
         const toolStarted = event => event.message === 'action_started' && event.action_id.startsWith('pred-candidate');
@@ -840,7 +1165,7 @@ for (const scenario of ['running', 'finished', 'yield', 'salvage', 'recovery']) 
                 .split('\n').slice(0, -1).map(JSON.parse).find(predicate), label);
             return found;
         }
-        let continuation, release, predictedExecution, releasePolicy, policyStarted, runningYield;
+        let continuation, release, predictedExecution, releasePolicy, policyStarted, runningRelease;
         const pending = new Promise(resolve => { release = resolve; });
         const policyPending = new Promise(resolve => { releasePolicy = resolve; });
         const {done, rows, root, requests, shutdown} = await fixture(t, async (messages, model, root) => {
@@ -865,7 +1190,10 @@ for (const scenario of ['running', 'finished', 'yield', 'salvage', 'recovery']) 
             if (id === 'recovery-step' && scenario === 'recovery') return {content: 'Candidate verification finished'};
             if (id?.startsWith('pred-')) {
                 assert.equal(model, authorityModel);
-                assert.match(lastTool(messages).content, /POST_EDIT_RESULT/);
+                assert.equal(lastTool(messages).content, fails
+                    ? 'POST_EDIT_RESULT\n\n\nCommand exited with code 1' : 'POST_EDIT_RESULT\n');
+                assert.equal(messages.filter(message => message.role === 'tool' && message.content.includes('POST_EDIT_RESULT')).length, 1);
+                assert.doesNotMatch(JSON.stringify(messages), /Additional message for reference:/);
                 if (scenario === 'recovery') return tool('candidate-step', 'read', {path: 'value.txt'});
                 continuation = true;
                 return {content: 'Candidate verification finished'};
@@ -873,148 +1201,94 @@ for (const scenario of ['running', 'finished', 'yield', 'salvage', 'recovery']) 
             if (!id) return tool('baseline', 'bash', {command});
             if (id === 'baseline') return tool('source-write', 'write', {path: 'value.txt', content: 'edited'});
             if (id === 'source-write') {
-                if (running) {
-                    // This request reaches Authority while the Policy request is still held.
+                if (!staticHistory) {
                     await waitFor(() => policyStarted, 'parallel Policy request');
                     releasePolicy();
                 }
                 predictedExecution = await waitEvent(root, toolStarted, 'predicted test overlaps Authority');
                 if (scenario === 'running') {
-                    runningYield = waitEvent(root, event => event.branch_id === predictedExecution.branch_id
-                        && event.disposition === 'Yield' && event.part.results.length === 0, 'initial empty Yield')
+                    // Release only after Authority submitted the same call and is waiting.
+                    runningRelease = waitEvent(root, event => event.branch_id === predictedExecution.branch_id
+                        && event.message === 'policy_audit' && JSON.stringify(event.audit).includes('waiting for matching candidate verification'),
+                        'Authority waits for the running candidate verification')
                         .then(() => fs.writeFileSync(join(root, 'release-test'), ''));
-                    runningYield.catch(() => {});
-                } else if (scenario === 'recovery') {
-                    fs.writeFileSync(join(root, 'release-test'), '');
+                    runningRelease.catch(() => {});
+                } else if (!yielding) {
                     await waitEvent(root, event => event.branch_id === predictedExecution.branch_id && parked(event),
-                        'candidate finishes its verification before Authority requests the result');
+                        'candidate parks after its verification');
                     assert.equal(continuation, undefined);
-                } else if (salvage) {
-                    await waitEvent(root, event => event.branch_id === predictedExecution.branch_id && parked(event),
-                        'failed check stops before candidate model inference');
-                } else if (scenario === 'finished') {
-                    await waitEvent(root, event => event.branch_id === predictedExecution.branch_id
-                        && event.message === 'turn_completed', 'successful check allows one model round');
-                    assert.equal(continuation, true);
                 }
-                return diverges ? tool('authority-read', 'read', {path: 'other.txt'})
-                    : tool('authority-test', 'bash', {command});
+                if (scenario === 'changed') return tool('authority-write', 'write', {path: 'value.txt', content: 'edited again'});
+                if (salvage || yielding) return tool('authority-read', 'read', {path: 'other.txt'});
+                return tool('authority-test', 'bash', {command, ...(scenario === 'different-timeout' ? {timeout: 8} : {})});
             }
-            if (yielding && id === 'authority-read') {
-                await waitEvent(root, event => event.branch_id === predictedExecution.branch_id
-                    && event.disposition === 'Yield' && event.part.results.length === 0, 'initial empty Yield');
-                assert.doesNotMatch(JSON.stringify(messages), /POST_EDIT_RESULT/);
-                fs.writeFileSync(join(root, 'release-test'), '');
-                await waitEvent(root, event => event.branch_id === predictedExecution.branch_id && parked(event), 'park after verification');
-                return tool('authority-confirm', 'read', {path: 'value.txt'});
-            }
-            if (scenario === 'running' && id === 'authority-test') {
-                assert.match(lastTool(messages).content, /POST_EDIT_RESULT/);
-                assert.doesNotMatch(JSON.stringify(messages), /Additional message for reference:|Candidate verification finished/);
-                return {content: 'Authority finished'};
-            }
-            assert.ok((yielding ? ['authority-confirm'] : ['authority-read', 'authority-debug']).includes(id));
             const input = JSON.stringify(messages);
-            assert.match(input, /Additional message for reference: bash .*POST_EDIT_RESULT/);
-            if (salvage) assert.ok(input.includes('DIAGNOSTIC_HEAD' + 'x'.repeat(16000) + 'DIAGNOSTIC_TAIL'));
-            assert.doesNotMatch(input, /Candidate verification finished/);
-            if (salvage && id === 'authority-read') return tool('authority-debug', 'bash', {command: 'ls value.txt'});
+            assert.doesNotMatch(input, /Additional message for reference:|Candidate verification finished|DIAGNOSTIC_HEAD/);
+            if (id === 'authority-write') {
+                assert.doesNotMatch(input, /POST_EDIT_RESULT/);
+                return tool('authority-test', 'bash', {command});
+            }
+            if (id === 'authority-test') {
+                assert.ok(['changed', 'different-timeout'].includes(scenario));
+                assert.equal(lastTool(messages).content, scenario === 'changed' ? 'UPDATED_RESULT\n' : 'POST_EDIT_RESULT\n');
+            } else {
+                assert.equal(id, 'authority-read');
+                assert.doesNotMatch(input, /POST_EDIT_RESULT/);
+                if (yielding) fs.writeFileSync(join(root, 'release-test'), '');
+            }
             return {content: 'Authority finished'};
         }, (root, write) => {
-            const policy = modelPolicy(root, write, {precheck: running});
+            const policy = modelPolicy(root, write, {precheck: !staticHistory});
             fs.appendFileSync(join(root, 'policy', 'decisions.py'), `
 
 def after_source_edit_only(data, *, policy_config, capabilities):
     state = data['state']
-    return state['steps_completed'] ${salvage ? '>=' : '=='} 2${scenario === 'recovery'
+    return state['steps_completed'] == 2${scenario === 'recovery'
         ? " and not any(action['name'] == 'read' for action in state['recent_actions'])" : ''}
 `);
-            fs.writeFileSync(policy, fs.readFileSync(policy, 'utf8')
-                .replace('function: feasibility_pass', 'function: after_source_edit_only'));
-            write('pytest', '#!/bin/sh\nif [ "$(cat value.txt)" != edited ]; then echo BASELINE; exit; fi\n'
-                + (running || yielding ? `while [ ! -f '${join(root, 'release-test')}' ]; do sleep 0.05; done\n` : '')
-                + 'echo POST_EDIT_RESULT\n'
+            const config = fs.readFileSync(policy, 'utf8').replace('function: feasibility_pass', 'function: after_source_edit_only');
+            fs.writeFileSync(policy, staticHistory ? config.replace('function: predict\n', 'function: predict_from_history\n') : config);
+            write('pytest', `#!/bin/sh\ncat value.txt >> '${join(root, 'test-executions')}'; echo >> '${join(root, 'test-executions')}'\n`
+                + 'case "$(cat value.txt)" in edited) ;; "edited again") echo UPDATED_RESULT; exit ;; *) echo BASELINE; exit ;; esac\n'
+                + (running ? `while [ ! -f '${join(root, 'release-test')}' ]; do sleep 0.05; done\n` : '')
+                + 'printf accepted > test-artifact\necho POST_EDIT_RESULT\n'
                 + (salvage ? `echo DIAGNOSTIC_HEAD${'x'.repeat(16000)}DIAGNOSTIC_TAIL\n` : '')
-                + (diverges ? 'exit 1\n' : ''), true);
+                + (fails ? 'exit 1\n' : ''), true);
             return policy;
-        }, {authorityModel, modelIds: [authorityModel, 'candidate', ...(running ? ['precheck'] : [])], responses: true,
+        }, {authorityModel, modelIds: [authorityModel, 'candidate', 'precheck'], responses: true,
             recoveryBarrier: scenario === 'recovery' ? async () => {
             await waitFor(() => continuation, 'promoted candidate should reach its next inference');
             return release;
         } : undefined});
-        await runningYield;
+        await runningRelease;
         const events = rows();
         const execution = events.find(toolStarted);
         assert.ok(execution);
-        if (scenario === 'running') {
-            const candidateEvents = events.filter(e => e.branch_id === execution.branch_id);
-            const yieldEvent = candidateEvents.find(e => e.disposition === 'Yield');
-            const authorityTest = events.find(e => e.message === 'action_started' && e.action_id.startsWith('authority-test'));
-            const candidateFinish = candidateEvents.find(e => e.message === 'action_finished' && e.action_id === execution.action_id);
-            assert.deepEqual(yieldEvent?.part.results, []);
-            assert.equal(yieldEvent.verdict, 'indeterminate');
-            assert.ok(candidateFinish && events.indexOf(yieldEvent) < events.indexOf(candidateFinish));
-            assert.ok(authorityTest && events.indexOf(yieldEvent) < events.indexOf(authorityTest));
-            assert.ok(!candidateEvents.some(e => e.disposition === 'Promote' || e.disposition === 'Salvage'));
-            assert.deepEqual(events.filter(e => e.observation?.branch_id === execution.branch_id
-                && e.observation.event === 'settlement').map(e => e.observation.disposition), ['Discard']);
-            assert.ok(!candidateEvents.some(e => e.message === 'action_started' && e.action_kind === 'model_inference'));
-            assert.equal(done.branch_id, 'authority');
-            assertSharedCacheKey(root, requests.filter(request => request.model !== 'precheck'), ['authority']);
-            await shutdown();
-            return;
-        }
-        const finished = events.find(e => e.message === 'action_finished' && e.action_id === execution.action_id);
-        assert.ok(finished);
         const candidate = execution.branch_id;
-        const disposition = events.find(e => e.branch_id === candidate
-            && e.disposition === (yielding ? 'Yield' : salvage ? 'Salvage' : 'Promote'));
-        assert.ok(disposition);
-        const extent = events.find(e => e.branch_id === candidate && parked(e));
-        if (!diverges) {
+        const runs = fs.readFileSync(join(root, 'test-executions'), 'utf8').split('\n')
+            .filter(line => line.startsWith('edited'));
+        assert.deepEqual(runs, scenario === 'changed' ? ['edited', 'edited again']
+            : scenario === 'different-timeout' ? ['edited', 'edited'] : ['edited']);
+        const candidateDispositions = events.filter(e => e.branch_id === candidate && e.disposition);
+        if (diverges) {
+            assert.equal(done.branch_id, 'authority');
+            assert.ok(candidateDispositions.every(e => !['Yield', 'Salvage', 'Promote'].includes(e.disposition)));
+            assert.equal(requests.filter(request => request.toolId === execution.action_id).length, 0);
+        } else {
+            const finished = events.find(e => e.message === 'action_finished' && e.action_id === execution.action_id);
+            const promoted = candidateDispositions.find(e => e.disposition === 'Promote');
+            assert.ok(finished && promoted && events.indexOf(finished) < events.indexOf(promoted));
             assert.equal(continuation, true);
-            assert.ok(events.indexOf(finished) < events.indexOf(disposition));
-            if (scenario === 'finished') {
-                const continued = events.find(e => e.branch_id === candidate && e.message === 'turn_completed');
-                assert.ok(continued && events.indexOf(continued) < events.indexOf(disposition));
-            }
             assert.equal(done.branch_id, candidate);
+            assert.equal(fs.readFileSync(join(root, 'workspace', 'test-artifact'), 'utf8'), 'accepted');
             assert.ok(!events.some(e => e.message === 'action_started' && e.action_id.startsWith('authority-test')));
             const session = rows('session.jsonl');
             const call = session.find(e => e.message?.content?.some?.(p => p.id === execution.action_id));
             const result = session.find(e => e.message?.toolCallId === execution.action_id);
             assert.equal(result.parentId, call.id);
-        } else if (yielding) {
-            assert.equal(done.branch_id, 'authority');
-            const yields = events.filter(e => e.branch_id === candidate && e.disposition === 'Yield');
-            assert.deepEqual(yields.map(e => e.part.results), [[]]);
-            const salvage = events.find(e => e.branch_id === candidate && e.disposition === 'Salvage');
-            assert.match(salvage.part.results[0].notification, /POST_EDIT_RESULT/);
-            const cleanup = events.findIndex(e => e.branch_id === candidate && e.message === 'command_result'
-                && e.operation === 'cleanup' && e.status === 'applied');
-            assert.ok(extent);
-            assert.ok(events.indexOf(yields[0]) < events.indexOf(finished));
-            assert.ok(events.indexOf(finished) < events.indexOf(extent));
-            assert.ok(events.indexOf(extent) < events.indexOf(salvage));
-            assert.ok(events.indexOf(salvage) < cleanup);
-            assert.ok(cleanup < events.findIndex(e => e.message === 'materialization_started'));
-        } else {
-            assert.equal(done.branch_id, 'authority');
-            assert.ok(events.some(e => e.observation?.branch_id === candidate && e.observation.status === 'discarded'));
-            assert.ok(disposition.part.results.every(result => result.files.length === 0));
-            assert.equal(events.filter(toolStarted).length, 1);
-            assert.equal(rows('session.jsonl').filter(e => e.customType === 'notification'
-                && e.content.includes('POST_EDIT_RESULT')).length, 1);
-            assert.ok(requests.some(request => request.model === authorityModel && request.toolId === 'authority-debug'));
-        }
-        {
-            const postTestRequests = requests.filter(request => request.toolId === execution.action_id
-                && request.model === authorityModel);
-            if (scenario !== 'recovery') assert.equal(postTestRequests.length, diverges ? 0 : 1);
-            const modelStarts = events.filter(e => e.branch_id === candidate && e.message === 'action_started'
-                && e.action_kind === 'model_inference');
-            if (scenario !== 'recovery') assert.equal(modelStarts.length, diverges ? 0 : 1);
-            if (!diverges) assert.ok(modelStarts[0] && events.indexOf(finished) < events.indexOf(modelStarts[0]));
+            if (scenario !== 'recovery') {
+                assert.equal(requests.filter(request => request.toolId === execution.action_id).length, 1);
+            }
         }
         if (scenario === 'recovery') {
             assert.equal(events.filter(e => e.message === 'action_started' && e.action_id === execution.action_id).length, 1);

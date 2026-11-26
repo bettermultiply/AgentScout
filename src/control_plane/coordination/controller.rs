@@ -47,6 +47,18 @@ impl SpeculationCoordinator {
             ControlOperation::Dispose(candidate, resolution) => {
                 self.perform_validate_or_dispose(tree, policy, engine, candidate, Some(resolution))
             }
+            ControlOperation::BaselineVerification { environment, command } => {
+                let run = runtime.call(environment, Operation::OperateEnvironment {
+                    command: vec!["bash".into(), "-c".into(), command.clone()],
+                    cwd: Some(tree.workspace()),
+                    agent: None,
+                });
+                let cleanup = super::execution::release_baseline(runtime, environment);
+                let output = run.map_err(|error| error.to_string()).and_then(|result| {
+                    result.output.ok_or_else(|| format!("Baseline command produced no output: {:?}", result.reason))
+                });
+                Ok(ControlResult::BaselineOutput(output, cleanup.err().map(|error| error.to_string())))
+            }
             ControlOperation::Establish(command) => {
                 Self::perform_establish(tree, runtime, capabilities, command)
             }
@@ -232,14 +244,21 @@ impl SpeculationCoordinator {
         let target = Self::environment_for(tree, parent)?;
         let transfer = || {
             let full = record["full"] == true;
-            if tree.transfer_target(branch, !full) != Some(parent) {
+            if tree.transfer_target(branch, !full) != Some(parent)
+                || record["part"].get("reuse_tool_result").is_some_and(|reuse| {
+                    tree.reusable_tool_result(branch).as_ref() != Some(reuse)
+                })
+            {
                 return Ok(ControlResult::Acceptance(
                     None,
                     None,
                     Some("acceptance target is no longer eligible".into()),
                 ));
             }
-            let part = if let Some(results) = record["part"]["results"].as_array() {
+            let part = if record["part"]["reuse_tool_result"]["single_scope"] == true {
+                use crate::protocol::contract::PathScope;
+                Some(PartSelection::SingleScope { single_scope: vec![PathScope::Workspace, PathScope::Tmp] })
+            } else if let Some(results) = record["part"]["results"].as_array() {
                 let results = results
                     .iter()
                     .map(|result| {
@@ -276,13 +295,25 @@ impl SpeculationCoordinator {
             match result.status {
                 ResultStatus::Completed if result.environment_id == target => {
                     let filesystem = result.filesystem.ok_or("Runtime acceptance data missing")?;
+                    if let Some(PartSelection::SingleScope { single_scope }) = &part {
+                        let valid = match &filesystem.acceptance {
+                            None => !filesystem.confirmation.published,
+                            Some(Acceptance::Part { scopes }) => filesystem.confirmation.published
+                                && matches!(scopes.as_slice(), [scope] if single_scope.contains(scope)),
+                            _ => false,
+                        };
+                        if !valid {
+                            return Err("Runtime returned an invalid single-scope acceptance receipt".into());
+                        }
+                    }
                     match &filesystem.acceptance {
                         Some(Acceptance::Full) if !full => {
                             return Err("Runtime returned unapproved full acceptance".into());
                         }
                         Some(Acceptance::Part { scopes })
                             if !matches!(&part, Some(PartSelection::Scopes(approved))
-                                if scopes.iter().all(|scope| approved.contains(scope))) =>
+                                if scopes.iter().all(|scope| approved.contains(scope)))
+                                && !matches!(&part, Some(PartSelection::SingleScope { .. })) =>
                         {
                             return Err("Runtime returned unapproved part acceptance".into());
                         }
@@ -312,6 +343,9 @@ impl SpeculationCoordinator {
                     ))
                 }
                 ResultStatus::Failed | ResultStatus::Unsupported | ResultStatus::NotApplicable => {
+                    if result.filesystem.as_ref().is_some_and(|filesystem| filesystem.confirmation.published || filesystem.acceptance.is_some()) {
+                        return Err("Runtime reported a failed acceptance with published state".into());
+                    }
                     Ok(ControlResult::Acceptance(None, None, result.reason))
                 }
                 _ => Err(format!(
@@ -498,6 +532,9 @@ impl SpeculationCoordinator {
                     "active_branches": tree.pending_candidates().iter()
                         .map(|id| candidate_summary(tree, &tree.branches[id])).collect::<Vec<_>>(),
                     "authority_active_tools": active_tools(tree, tree.authority_branch_id.as_deref()),
+                    "baseline_verification_available": tree.baseline_environment.is_some()
+                        && !tree.baseline_verification_used
+                        && tree.authority_branch_id.as_deref() == Some(tool.branch_id.as_str()),
                     "steps_completed": completed_rounds(tree, &tool.branch_id),
                 },
                 "assumption_set": assumptions,
@@ -523,7 +560,8 @@ impl SpeculationCoordinator {
         let Some(Value::Array(proposals)) = result.remove("proposals") else {
             return Err("Predict result is missing a proposals array".into());
         };
-        Ok(ControlResult::Predictions(proposals))
+        Ok(ControlResult::Predictions(proposals, result.remove("baseline_verification")
+            .and_then(|command| command.as_str().map(str::to_owned))))
     }
 
     pub(super) fn launch_allowed(
@@ -689,6 +727,10 @@ impl SpeculationCoordinator {
                     "candidate": match_facts(tree, Some(candidate_id), operation_id, Some(&proposal.payload)),
                 }
         });
+        data["match_context"]["candidate"]["full_acceptance_eligible"] =
+            json!(tree.transfer_target(branch, false).is_some());
+        data["match_context"]["candidate"]["reusable_tool_result"] =
+            json!(tree.reusable_tool_result(branch));
         if let Some(chance) = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id)) {
             data["match_context"]["authority"]["arguments"] = chance.arguments.clone();
         }
@@ -809,7 +851,30 @@ impl SpeculationCoordinator {
         let action = &disposition["actions"][0];
         let notification = action["notification"].as_str().map(str::to_owned);
         let full = action["intent"] == "Promote";
-        let part = resolve_partial_acceptance(tree, candidate_id, action, notification.as_deref(), accepted)?;
+        let reuse = (accepted && result["details"]["reuse_tool_result"] == true)
+            .then(|| tree.reusable_tool_result(branch)).flatten();
+        let scope_reuse = reuse.as_ref().filter(|reuse| {
+            reuse["single_scope"] == true && action["intent"] == "Salvage"
+                && matches!(action["results"].as_array().map(Vec::as_slice), Some([item])
+                    if item["id"] == reuse["source_action_id"])
+        });
+        let mut part = if let Some(reuse) = scope_reuse {
+            let mut part = action.clone();
+            part["reuse_tool_result"] = reuse.clone();
+            Some(part)
+        } else {
+            resolve_partial_acceptance(tree, candidate_id, action, notification.as_deref(), accepted)?
+        };
+        if let Some(reuse) = reuse.filter(|reuse| reuse["single_scope"] != true)
+            && let Some(part) = part.as_mut()
+            && part["intent"] == "Salvage"
+            && part["results"].as_array().is_some_and(|results| {
+                matches!(results.as_slice(), [result] if result["id"] == reuse["source_action_id"]
+                    && result["files"].as_array().is_some_and(|files| files.len() == 1))
+            })
+        {
+            part["reuse_tool_result"] = reuse;
+        }
         let verdict = if explicit_resolution && action.is_null() {
             "wait".into()
         } else if explicit_resolution && part.is_none() {

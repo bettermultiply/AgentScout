@@ -1,5 +1,6 @@
 
 use super::*;
+use crate::runtime::backend::BackendExecution;
 
 impl FilesystemBackend {
     fn transition_state(
@@ -272,12 +273,62 @@ impl Backend for FilesystemBackend {
         .map(|_| ())
     }
 
+    fn branch_with_context(
+        &self,
+        context: &BackendContext,
+        parent: &str,
+        child: &str,
+    ) -> Result<(), BackendError> {
+        self.branch(parent, child)?;
+        let Some(workspace) = &context.workspace else { return Ok(()) };
+        let workspace = self.config.sandbox_target(workspace).unwrap_or_else(|| workspace.clone());
+        let mut environment = self.lock()?.environments[child].clone();
+        let covering = environment.mounts.values()
+            .filter(|mount| workspace.starts_with(&mount.target))
+            .max_by_key(|mount| mount.target.components().count())
+            .ok_or_else(|| BackendError::new("workspace is outside the isolated mounts"))?;
+        if covering.target != workspace {
+            let relative = workspace.strip_prefix(&covering.target).map_err(error)?;
+            let base = covering.base.as_ref().unwrap_or(&covering.target).join(relative);
+            let key = workspace.display().to_string();
+            let layer_key = format!("workspace/{}", short_hash(&key));
+            let mount = MountUnit {
+                target: workspace.clone(), base: Some(base), saved_base: None,
+                upper: environment.root.join(&layer_key).join("upper"),
+                work: environment.root.join(&layer_key).join("work"),
+                lower: Vec::new(), layer_key, volume_is_subvolume: false,
+            };
+            Self::prepare_mount_dirs(std::slice::from_ref(&mount))?;
+            environment.mounts.insert(key, mount);
+        }
+        for mount in environment.mounts.values_mut().filter(|mount| mount.target.starts_with(&workspace)) {
+            let source = mount.saved_base.as_ref().or(mount.base.as_ref()).unwrap_or(&mount.target);
+            let saved = environment.root.join(&mount.layer_key).join("initial-base");
+            clone_upper(source, &saved, self.reflink_available)?;
+            mount.saved_base = Some(saved);
+        }
+        self.persist_environment(&environment)?;
+        self.lock()?.environments.insert(child.into(), environment);
+        Ok(())
+    }
+
     fn operate(
         &self,
         id: &str,
         command: &[String],
         cancel: &CancelHandle,
     ) -> Result<crate::protocol::contract::CommandOutput, BackendError> {
+        self.operate_with_context(&BackendContext::new(id), command, cancel)?
+            .single_output().ok_or_else(|| BackendError::new("filesystem command produced no output"))
+    }
+
+    fn operate_with_context(
+        &self,
+        context: &BackendContext,
+        command: &[String],
+        cancel: &CancelHandle,
+    ) -> Result<BackendExecution, BackendError> {
+        let id = &context.environment_id;
         if cancel.is_cancelled() {
             return Err(BackendError::interrupted());
         }
@@ -301,7 +352,9 @@ impl Backend for FilesystemBackend {
             )));
         }
         let mut spec = MountSpec {
-            chdir: Some(PathBuf::from("/")),
+            chdir: Some(context.workspace.as_ref().map_or_else(|| PathBuf::from("/"), |workspace| {
+                self.config.sandbox_target(workspace).unwrap_or_else(|| workspace.clone())
+            })),
             json_status_fd: None,
             ..MountSpec::default()
         };
@@ -343,11 +396,11 @@ impl Backend for FilesystemBackend {
         spec.apply(&mut wrapped);
         wrapped.arg("--").args(command);
         let output = wrapped.output().map_err(error)?;
-        Ok(crate::protocol::contract::CommandOutput {
+        Ok(BackendExecution::single(self.backend_id(), crate::protocol::contract::CommandOutput {
             exit_code: output.status.code().unwrap_or(-1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        })
+        }))
     }
 
     fn drain_acceptance(&self, source: &str) -> Result<(), BackendError> {

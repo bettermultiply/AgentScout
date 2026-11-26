@@ -555,6 +555,10 @@ impl SpeculativeTree {
             authority_branch_id,
             target_suspended,
             part,
+            reuse_tool_result: self.pending_acceptance.as_ref()
+                .filter(|(candidate, _)| candidate == branch_id)
+                .and_then(|(_, record)| record["part"].get("reuse_tool_result"))
+                .cloned(),
             command_id,
             generation,
         })
@@ -579,6 +583,7 @@ impl SpeculativeTree {
             parent_branch_id: None,
             execution_access: None,
             part,
+            reuse_tool_result: None,
             command_id,
             generation,
         })

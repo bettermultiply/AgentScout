@@ -198,8 +198,10 @@ impl BaseRuntime {
             ..Default::default()
         };
         let mut result = (|| {
-            for connection in &isolated {
-                connection.backend.drain_acceptance(source)?;
+            if !matches!(part, Some(PartSelection::SingleScope { .. })) {
+                for connection in &isolated {
+                    connection.backend.drain_acceptance(source)?;
+                }
             }
             if !full && let Some(selection) = results_only {
                 Ok(receipt(selection))

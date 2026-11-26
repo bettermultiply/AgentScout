@@ -250,6 +250,7 @@ pub fn start(
     runtime: &dyn Runtime,
     launch: AgentLaunch,
     recovery_generation: Option<&Path>,
+    baseline_verification: bool,
 ) -> Result<AgentCommand, Box<dyn std::error::Error>> {
     tree.set_agent_launch(launch.clone());
     let mut command = if let Some(path) = recovery_generation {
@@ -305,16 +306,26 @@ pub fn start(
             *execution_access = established.execution_access;
         }
     }
-    let environment = tree
-        .branch(&authority)?
-        .environment_id
-        .as_deref()
+    let environment = tree.branch(&authority)?.environment_id.clone()
         .ok_or("authority Environment missing")?;
+    if recovery_generation.is_none() && baseline_verification {
+        let baseline = runtime.call(&environment, Operation::BranchEnvironment {
+            agent: None,
+            preserve_workspace: Some(tree.workspace()),
+        })?;
+        if !baseline.environment_id.is_empty() && baseline.environment_id != environment {
+            tree.baseline_environment = Some(baseline.environment_id);
+        }
+        if baseline.status != ResultStatus::Completed || tree.baseline_environment.is_none() {
+            return Err("Runtime failed to reserve the initial baseline Environment".into());
+        }
+    }
     let started = runtime_call(
         runtime,
-        environment,
+        &environment,
         Operation::OperateEnvironment {
             command: Vec::new(),
+            cwd: None,
             agent: Some(launch.clone()),
         },
     )?;
@@ -348,6 +359,7 @@ pub fn start(
                     .ok_or("live Branch Environment missing")?,
                 Operation::OperateEnvironment {
                     command: Vec::new(),
+                    cwd: None,
                     agent: Some(launch.clone()),
                 },
             )?;

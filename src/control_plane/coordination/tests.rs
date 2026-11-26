@@ -696,7 +696,7 @@ fn interrupt_invalidates_a_prediction_already_in_flight() {
     let actions = tree
         .complete_work(
             predict,
-            Ok(ControlResult::Predictions(vec![json!({"payload":"guess"})])),
+            Ok(ControlResult::Predictions(vec![json!({"payload":"guess"})], None)),
         )
         .unwrap();
     assert!(actions.operations.is_empty());
@@ -1296,7 +1296,7 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
         Some(calls[0].0.as_str()),
         tree.branches["authority"].environment_id.as_deref()
     );
-    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None });
+    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, preserve_workspace: None });
     session.shutdown().unwrap();
     client.join().unwrap();
 }

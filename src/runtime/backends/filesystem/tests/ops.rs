@@ -270,6 +270,56 @@ fn accept_replay_rolls_back_every_injected_failure() {
 }
 
 #[test]
+fn single_scope_accept_rejects_target_changes_and_rolls_back_replay() {
+    use crate::protocol::contract::{Acceptance, PartSelection};
+
+    let root = temp();
+    let workspace = root.path().join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    let mut config = overlapping_state_config(root.path().join("state"));
+    config.force_overlay = true;
+    config.isolated_paths = Some(vec![workspace.clone()]);
+    let backend = FilesystemBackend::new(config).unwrap();
+    backend.establish("root").unwrap();
+    let old = workspace.join("old.txt");
+    let report = workspace.join("reports/result.txt");
+    let authority = workspace.join("authority.txt");
+    backend.lock().unwrap().environments.get_mut("root").unwrap().workspace_root = Some(workspace.clone());
+    write_upper(&backend, "root", &old, "old");
+    backend.fork("root", "child", &[]).unwrap();
+    write_upper(&backend, "child", &report, "report");
+    create_whiteout(&upper_at(&backend, "child", &workspace), "old.txt").unwrap();
+    write_upper(&backend, "root", &authority, "authority change");
+    backend.suspend("root").unwrap();
+
+    let target = BackendContext::new("root");
+    let selection = PartSelection::SingleScope { single_scope: vec![PathScope::Workspace, PathScope::Tmp] };
+    let accept = || backend.accept_environment_state(&target, "child", false, Some(&selection));
+    let assert_unpublished = || {
+        assert_eq!(fs::read_to_string(upper_at(&backend, "root", &old)).unwrap(), "old");
+        assert!(!upper_at(&backend, "root", &workspace.join("reports")).exists());
+    };
+    assert!(accept().unwrap_err().message.contains("target changed since fork"));
+    assert_unpublished();
+    let authority_upper = upper_at(&backend, "root", &authority);
+    assert_eq!(fs::read_to_string(&authority_upper).unwrap(), "authority change");
+    backend.resume("root").unwrap();
+    fs::remove_file(authority_upper).unwrap();
+    backend.suspend("root").unwrap();
+    backend.inject_replay_failure_after(Some(1));
+    let failure = accept().unwrap_err();
+    assert!(!failure.is_partial(), "{failure}");
+    assert!(failure.message.contains("rollback restored"), "{failure}");
+    assert_unpublished();
+    backend.inject_replay_failure_after(None);
+    let receipt = accept().unwrap();
+    assert_eq!(receipt.acceptance, Some(Acceptance::Part { scopes: vec![PathScope::Workspace] }));
+    assert!(receipt.confirmation.published);
+    assert_eq!(fs::read_to_string(upper_at(&backend, "root", &report)).unwrap(), "report");
+    assert!(read_upper_layer_at(&backend, "root", &workspace)["old.txt"].is_whiteout());
+}
+
+#[test]
 fn full_accept_overwrites_candidate_delta_and_preserves_target_only_paths() {
     let root = temp();
     let workspace = root.path().join("workspace");

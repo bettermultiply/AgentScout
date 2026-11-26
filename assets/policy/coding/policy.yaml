@@ -40,12 +40,13 @@ decisions:
       candidate_count: 1
       speculate_early_modify: true
       active_post_edit_test: true
+      baseline_verification: true
       adaptive_dual_tool_speculation: true
       fail_candidate_model: deepseek/deepseek-flash
       fail_candidate_thinking: "off"
       fail_candidate_guidance: >-
-        The command's error output was not captured. Inspect the code directly to find the problem.
-        Do not rerun the command.
+        The command failed. Do not rerun it.
+        Inspect the source code you think may have caused the test failure.
   extent:
     file: decisions.py
     function: extent

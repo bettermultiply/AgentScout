@@ -326,6 +326,10 @@ pub struct SpeculativeTree {
     pub(crate) history_root_branch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) authority_branch_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) baseline_environment: Option<String>,
+    #[serde(default)]
+    pub(crate) baseline_verification_used: bool,
     pub(crate) branches: BTreeMap<String, BranchRecord>,
     #[serde(default)]
     pub(crate) chances: BTreeMap<String, ChanceRecord>,
@@ -429,6 +433,8 @@ impl SpeculativeTree {
             run_id: None,
             history_root_branch_id: None,
             authority_branch_id: None,
+            baseline_environment: None,
+            baseline_verification_used: false,
             branches: BTreeMap::new(),
             chances: BTreeMap::new(),
             active_actions: BTreeMap::new(),

@@ -58,10 +58,10 @@ pub(crate) fn walk_layer(
     current: &Path,
     nodes: &mut View,
 ) -> Result<(), BackendError> {
-    let mut entries: Vec<_> = fs::read_dir(current)
+    let mut entries = fs::read_dir(current)
         .map_err(error)?
-        .filter_map(Result::ok)
-        .collect();
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(error)?;
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
         let path = entry.path();
@@ -69,8 +69,9 @@ pub(crate) fn walk_layer(
         let relative = path
             .strip_prefix(root)
             .map_err(|_| BackendError::new("filesystem layer path escaped its root"))?
-            .to_string_lossy()
-            .into_owned();
+            .to_str()
+            .ok_or_else(|| BackendError::new("filesystem layer entry is not UTF-8"))?
+            .to_owned();
         let file_type = metadata.file_type();
         let node = node_from_metadata(&path, &metadata)?;
         nodes.insert(relative, node);

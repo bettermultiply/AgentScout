@@ -441,6 +441,9 @@ fn validate(tree: &SpeculativeTree, generation: &Path) -> io::Result<()> {
     }
     let mut sets = Vec::new();
     environments(&generation.join("runtime.json"), &mut sets)?;
+    if tree.baseline_environment.as_ref().is_some_and(|env| !sets.iter().any(|s| s.contains(env))) {
+        return Err(fail("baseline Environment missing"));
+    }
     for branch in tree.branches.values() {
         if matches!(
             branch.status,

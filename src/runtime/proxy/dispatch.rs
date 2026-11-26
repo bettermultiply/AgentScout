@@ -14,6 +14,11 @@ fn operation_context(environment_id: &str, request: &OperationRequest) -> Backen
         task_id: request.task_id.clone(),
         environment_id: environment_id.to_string(),
         parent_environment_id: None,
+        workspace: match &request.operation {
+            Operation::BranchEnvironment { preserve_workspace, .. } => preserve_workspace.clone(),
+            Operation::OperateEnvironment { cwd, .. } => cwd.clone(),
+            _ => None,
+        },
         target_mount_pid: None,
         target_mount_namespace: None,
     }
@@ -170,7 +175,7 @@ impl Shared {
             Operation::EstablishEnvironment => {
                 self.execute_establish(environment_id, request, state, &context)
             }
-            Operation::OperateEnvironment { command, agent } => self.execute_operate(
+            Operation::OperateEnvironment { command, agent, .. } => self.execute_operate(
                 environment_id,
                 request,
                 state,
@@ -179,7 +184,7 @@ impl Shared {
                 agent.as_ref(),
                 cancel,
             ),
-            Operation::BranchEnvironment { agent } => {
+            Operation::BranchEnvironment { agent, .. } => {
                 self.execute_branch(environment_id, request, state, &context, agent.as_ref())
             }
             Operation::PromoteEnvironment => {

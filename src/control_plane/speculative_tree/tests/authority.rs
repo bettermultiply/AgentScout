@@ -273,7 +273,7 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
         let result = if kind == ActionKind::ModelInference {
             ControlResult::BranchModel(json!({}))
         } else {
-            ControlResult::Predictions(vec![json!({"payload": "guess"})])
+            ControlResult::Predictions(vec![json!({"payload": "guess"})], None)
         };
         let actions = tree.complete_work(*predict, Ok(result)).unwrap();
         assert!(

@@ -235,6 +235,8 @@ pub enum AgentCommand {
         target_suspended: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         part: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reuse_tool_result: Option<Value>,
         command_id: String,
         generation: u64,
     },
@@ -253,6 +255,8 @@ pub enum AgentCommand {
         execution_access: Option<crate::protocol::contract::ExecutionAccess>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         part: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reuse_tool_result: Option<Value>,
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
