@@ -1144,7 +1144,7 @@ async function handle(command) {
                 actions.release(branch, command.operation_id);
                 return;
             }
-            if (command.outcome?.phase === 'continue') {
+            if (command.outcome?.phase === 'continue' || command.outcome?.phase === 'notify') {
                 if (command.outcome.yield_candidate && !cancelled.has(command.outcome.yield_candidate)) {
                     yieldCandidates.set(command.outcome.yield_candidate, branch);
                 }
@@ -1186,7 +1186,9 @@ async function handle(command) {
                         }
                     }
                 }
-                gate.release(branch, 'result_arbitration', command.operation_id);
+                if (command.outcome?.phase === 'continue') {
+                    gate.release(branch, 'result_arbitration', command.operation_id);
+                }
             }
             return;
         }

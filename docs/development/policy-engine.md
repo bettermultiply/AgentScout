@@ -217,11 +217,11 @@ Policy 不新增 backend 列表。`PolicyEngine::confirm_backends` 读取该 Pol
 
 `match` 和 `dispose` 的 `candidate_results` 为已完成动作提供 `action_id`、`action_kind`、`status`、`timestamp_ms` 和 `result`，已知时也包含 `started_at_ms`。工具项另提供工具名称、参数和相关详情，模型推理项的 `result.content` 可包含文本和思考内容。Policy 可用 `Salvage` 或 `Yield` 选择交付工具结果和成功的模型推理输出。模型项必须显式传入 `files: []`，`Yield` 的所有项均使用空文件列表。文件级 `Salvage` 仅交付 Runtime 回执确认的结果，即使原 Chance 已结束也可向原 Authority 结算停止的 `yield_only` 候选，且无需改变 Chance 的赢家。
 
-未被 `Select` 选中的 Chance 在 Authority 取值期间保持 `Pending`，`Fetching` 时仍计入可选前沿。`rebalance` 因此能看到等待的 Chance，并按策略抢占占用容量的 `yield_only` 候选。容量释放后，`Select` 会重新评估等待的 Chance。调度状态未变化时只运行一次 `Select`，已经开始的 Authority 操作也只执行一次。如果 Authority 模型先完成且 Chance 没有候选，Chance 以 `Discarded(NotSelected)` 结算并释放等待。
+未被 `Select` 选中的 Chance 在 Authority 取值期间保持 `Pending`，`Fetching` 时仍计入可选前沿。`rebalance` 因此能看到等待的 Chance，并按策略抢占占用容量的 `yield_only` 候选。容量释放后，`Select` 会重新评估等待的 Chance。调度状态未变化时只运行一次 `Select`，已经开始的 Authority 操作也只执行一次。如果 Authority 模型先完成且 Chance 没有候选，Chance 以 `Discarded(NotSelected)` 结算。模型和工具的结果裁决只等待仍可替换结果的候选；最后一个这样的候选退出后立即放行，不等待 `yield_only` 候选或清理回执。
 
 ### Coding 策略的三阶段循环
 
-`explore` 默认启动快模型候选，沿用 Authority 的 session 历史进行推理。活跃的探索候选会使同类预测弃权。进入 `yield_only` 后，候选继续执行本轮剩余工具，在下一次模型推理前由 `extent` 停下。Authority 的下一轮可同时启动新的探索候选。停止候选在下一次 Authority 模型边界或任务收尾时用 `Salvage + Discard` 结算。工具失败阈值、工作区进展和容量仍由 `rebalance` 处理。抢占后的 `dispose` 求值若因分支状态变化而过期，控制面用最新状态重新评估 `rebalance`。
+`explore` 默认启动快模型候选，沿用 Authority 的 session 历史进行推理。活跃的探索候选会使同类预测弃权。进入 `yield_only` 后，候选继续执行本轮剩余工具，在下一次模型推理前由 `extent` 停下。Authority 的下一轮可同时启动新的探索候选。运行中的候选仍可在下一次 Authority 模型边界或任务收尾时批量交付。`yield_only` 候选达到 `extent_reached` 或结束当轮后，有待交付结果时可直接求值 `dispose`，不必等 Authority 进入下一轮；通知本身不放行仍有候选可替换结果的裁决。工具失败阈值、工作区进展和容量仍由 `rebalance` 处理。抢占后的 `dispose` 求值若因分支状态变化而过期，控制面用最新状态重新评估 `rebalance`。
 
 `modify_early` 与 `modify_ready` 都可以在工作区有未验证修改时启动改后测试。默认 `predict` 把近期对话、工具动作及其输出片段和已知验证命令交给授权的辅助模型。只有模型明确预测下一步是验证并返回可解析的具体工作区命令时，才会预跑。也可通过 Policy 的 `predict.function` 选择 `predict_from_history`，直接使用历史中选定的工作区验证命令，选命令时无需调用模型。两种策略共用执行、匹配和交付。模型还可以判断剩余修改足够简单，允许快模型候选继续编辑。静态历史策略在没有启动测试且允许快模型修改时，只询问剩余修改的判断。同类候选或 Authority 验证在途时不重复启动。示例策略每次求值授权一笔 `deepseek/deepseek-flash` 请求，求值期限 10 秒，单笔模型请求期限 3.5 秒。`speculate_early_modify` 控制是否采纳快模型对剩余修改的判断，`early_modify_candidate_model` 和 `early_modify_candidate_thinking` 可覆盖候选设置。
 

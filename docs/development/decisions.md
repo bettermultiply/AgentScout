@@ -16,7 +16,7 @@ Speculative Tree 托管分支便签和交付事实，控制面校验 `policy_sta
 
 现在 `match` 只判定 `verdict`、`score` 与裁决级细节，不再计算 `safe_results`；`dispose` 只在确实要输出 `Yield` 或 `Salvage` 时，按 `candidate_results` 去重解析参考结果，`Promote`、`wait_for_*` 和空结果集都不解析。控制面不再把历史放进 `match` 输入，只交给 `dispose`。常驻 Policy worker 按不可变的调用事实缓存命令解析与单次 readonly 提取（上限 512 项），使同一份历史在后续裁决里不再重新解析。丢弃候选即视为它不再有待交付的 Yield：`discard_candidate_and_release` 在同一批命令里释放挂起的模型推理边界，不等待 `discarded` 回执。Part 接受在已应用通知与转移文件后，先发出目标分支的 `CancelAcceptance`，再丢弃被 Salvage 的候选，Authority 的下一轮推理不再排在候选 session 的停止与清理之后。
 
-不变的约束：仍有待交付 Yield 或文件交付未完成时不释放 Authority；`resolve_pending` 每个 operation 只发一次。实现细节见 [Policy Engine 开发说明](policy-engine.md)。
+结果裁决与下一次模型准入是两个等待点。结果裁决只等待仍可替换结果的候选；下一次模型准入仍先批量交付边界时已有的结果。通知可在原结果放行后独立送达，不再次放行该结果，也不提前放行仍有可替换候选的裁决。候选到达步数上限时，若仍能参与当前结果裁决，则先走正常匹配；已经只负责通知的候选可直接结算。抢占不能在模型准入或任务收尾前拆开已停止候选的待交付批次。`r-refactor-D2` / `r-refactor-D3` 的离线回归覆盖仅有 `yield_only` 候选、最后一个普通候选被丢弃、以及提前返回空 `Yield` 后候选到达步数上限或结束当轮的情形。见 [Policy Engine 开发说明](policy-engine.md)。
 
 ## 2026-11-26：Node 侧本地 Policy 求值复用常驻 worker
 

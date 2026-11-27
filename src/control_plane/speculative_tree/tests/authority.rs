@@ -435,6 +435,100 @@ fn pure_discard_releases_wait_once_before_discard_receipt() {
 }
 
 #[test]
+fn model_result_does_not_wait_for_notification_only_candidates() {
+    for with_sibling in [false, true] {
+        let (mut tree, baseline) = model_chance_with_baseline();
+        let sibling = with_sibling.then(|| {
+            let AgentCommand::StartCandidate { branch_id, .. } =
+                tree.start_candidate("chance-1", json!("guess")).unwrap()
+            else { unreachable!() };
+            tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
+            branch_id
+        });
+        tree.change_authority_state("chance-1", AuthorityState::Fetching).unwrap();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+            parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+        }).unwrap();
+        let mut commands = tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            result: json!({"tool_calls":[{"name":"read"}]}), evidence: None, timestamp_ms: 2,
+        }).unwrap();
+        let capabilities = RuntimeCapabilities::default();
+        let ControlActions { commands: first, operations, .. } = tree.progress(&capabilities).unwrap();
+        commands.extend(first);
+        let releases = |commands: &[AgentCommand]| commands.iter().filter(|command| matches!(command,
+            AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
+                if operation_id == "model-op" && outcome["phase"] == "continue"
+        )).count();
+        if let Some(sibling) = sibling {
+            assert_eq!(releases(&commands), 0, "a replacement is still possible");
+            let (id, _) = operations.into_iter().find(|(_, work)|
+                matches!(work, ControlOperation::Validate(branch) if branch == &sibling)).unwrap();
+            commands.extend(tree.complete_work(id, Ok(ControlResult::Disposition(
+                false, "incompatible".into(), None, None,
+            ))).unwrap().commands);
+        }
+        commands.extend(tree.progress(&capabilities).unwrap().commands);
+        assert_eq!(releases(&commands), 1, "with replacement sibling: {with_sibling}");
+        assert_eq!(tree.branches[&baseline].status, BranchStatus::Running);
+        assert!(tree.chances["chance-1"].wait.is_none());
+    }
+}
+
+#[test]
+fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundary() {
+    for extent_reached in [true, false] {
+        let (mut tree, baseline) = model_chance_with_baseline();
+        tree.record_authority_outcome("chance-1", json!("actual"), None).unwrap();
+        tree.finish_chance_wait("chance-1").unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: baseline.clone(), action_id: "check".into(),
+            action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+            result: json!({"tool_name":"bash","exit_code":0}), evidence: None, timestamp_ms: 3,
+        }).unwrap();
+        // The earlier, running snapshot has already returned an empty Yield.
+        let mut scheduled = ControlActions::default();
+        tree.schedule(ControlOperation::Dispose(baseline.clone(), "rejected".into()), &mut scheduled);
+        let early = tree.complete_work(scheduled.operations[0].0, Ok(ControlResult::AcceptanceDisposition(
+            false, "indeterminate".into(), None, None, false,
+            Some(json!({"intent":"Yield","results":[]})), None,
+        ))).unwrap();
+        assert!(early.commands.is_empty());
+        tree.handle_message(if extent_reached {
+            AgentMessage::BranchSuspended { branch_id: baseline.clone(), reason: BlockedReason::ExtentReached, detail: None }
+        } else {
+            AgentMessage::TurnCompleted { branch_id: baseline.clone() }
+        }).unwrap();
+        let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+        let (id, _) = actions.operations.into_iter().find(|(_, work)|
+            matches!(work, ControlOperation::Dispose(branch, _) if branch == &baseline))
+            .unwrap_or_else(|| panic!("stopped candidate was not disposed: extent_reached={extent_reached}"));
+        let delivery = tree.complete_work(id, Ok(ControlResult::AcceptanceDisposition(
+            false, "indeterminate".into(), None, None, false,
+            Some(json!({"intent":"Salvage","results":[{"id":"check","files":[],"notification":"baseline passed"}]})), None,
+        ))).unwrap();
+        assert!(matches!(delivery.commands.as_slice(), [
+            AgentCommand::ResolvePending { outcome: Some(outcome), .. }, AgentCommand::Discard { branch_id, .. }
+        ] if outcome["notification"] == "baseline passed" && outcome["phase"] == "notify"
+            && branch_id == &baseline));
+    }
+}
+
+fn model_chance_with_baseline() -> (SpeculativeTree, String) {
+    let mut tree = selection_tree();
+    admit(&mut tree, "model-op", ActionKind::ModelInference);
+    tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate("chance-1", &json!({
+        "yield_only":true, "workspace_base":"initial", "provenance":{"kind":"baseline_verification"},
+    })).unwrap() else { unreachable!() };
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
+    (tree, branch_id)
+}
+
+#[test]
 fn model_authority_arrival_discards_unselected_chance_and_releases_wait() {
     let mut tree = selection_tree();
     let capabilities = RuntimeCapabilities::default();

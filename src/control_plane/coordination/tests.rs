@@ -537,6 +537,124 @@ fn materialization_is_single_flight_and_waits_for_abort_receipt_before_next_task
 }
 
 #[test]
+fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
+    let (mut tree, _root) = task();
+    let mut lifecycle = task::Task::default();
+    lifecycle.fail(&mut tree);
+    lifecycle.exit_requested = true;
+    let mut records = Vec::new();
+    let mut record = |value| {
+        records.push(value);
+        Ok(())
+    };
+    let environment = lifecycle
+        .start_materialization(&tree, &mut record)
+        .unwrap()
+        .unwrap();
+    lifecycle.materialized(Ok(serde_json::from_value(json!({
+        "request_id": "materialize",
+        "environment_id": environment,
+        "status": "completed",
+        "can_accept_operations": true,
+        "follow_up": [],
+        "resources": [],
+        "remaining": [],
+        "filesystem": {"confirmation": {"published": true}}
+    }))
+    .unwrap()));
+    let (cleanup_commands, _, result) = lifecycle
+        .materialize(&mut tree, false, &mut record)
+        .unwrap()
+        .unwrap();
+    result.unwrap();
+    let [
+        AgentCommand::Cleanup {
+            command_id,
+            generation,
+            ..
+        },
+    ] = cleanup_commands.as_slice()
+    else {
+        panic!("expected authority cleanup after publication");
+    };
+    tree.handle_message(AgentMessage::CommandResult {
+        branch_id: "authority".into(),
+        command_id: command_id.clone(),
+        generation: *generation,
+        operation: CommandOperation::Cleanup,
+        operation_id: None,
+        status: CommandStatus::Applied,
+        reason: None,
+    })
+    .unwrap();
+    let capabilities = RuntimeCapabilities {
+        branch_environment: true,
+        ..Default::default()
+    };
+    let termination = tree.progress(&capabilities).unwrap();
+    let [(terminate, ControlOperation::Terminate(_))] = termination.operations.as_slice() else {
+        panic!("expected environment termination");
+    };
+
+    // The external Shutdown arrives while the authority environment is being terminated.
+    let commands = lifecycle.cancel(&mut tree, true).unwrap();
+    for command in &commands {
+        let AgentCommand::Abort {
+            command_id,
+            generation,
+            ..
+        } = command
+        else {
+            panic!("unexpected shutdown command: {command:?}");
+        };
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: "authority".into(),
+            command_id: command_id.clone(),
+            generation: *generation,
+            operation: CommandOperation::Abort,
+            operation_id: None,
+            status: CommandStatus::Applied,
+            reason: None,
+        })
+        .unwrap();
+    }
+    let cleanup = tree
+        .complete_work(*terminate, Ok(ControlResult::Completed))
+        .unwrap();
+    let [(clean, ControlOperation::Cleanup(_))] = cleanup.operations.as_slice() else {
+        panic!("expected environment cleanup");
+    };
+    tree.complete_work(*clean, Ok(ControlResult::Completed))
+        .unwrap();
+    assert_eq!(
+        tree.branches["authority"].execution_state.runtime,
+        RuntimeExecutionState::Cleaned
+    );
+
+    assert_eq!(
+        lifecycle.start_materialization(&tree, &mut record).unwrap(),
+        None
+    );
+    assert!(commands.is_empty());
+    assert!(lifecycle.cancel(&mut tree, false).unwrap().is_empty());
+    assert!(lifecycle.cancel(&mut tree, true).unwrap().is_empty());
+    assert!(!tree.task_finishing());
+    assert!(lifecycle.finish_ready(&mut tree).unwrap());
+    assert_eq!(
+        records
+            .iter()
+            .map(|value| value["message"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "materialization_started",
+            "materialization_completed",
+            "task_completed"
+        ]
+    );
+    assert_eq!(records[2]["status"], "failed");
+}
+
+#[test]
 fn continue_command_is_not_a_chat_prompt_and_pause_cannot_block_termination() {
     use crate::control_plane::gateway::ui::Request;
     let (mut tree, root) = task();

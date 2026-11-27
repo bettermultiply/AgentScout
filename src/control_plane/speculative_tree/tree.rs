@@ -208,9 +208,15 @@ impl SpeculativeTree {
         ) {
             self.cancel_ui_prompts(Some(id), "Branch is closing");
         }
-        let current = self.branch(id)?;
+        let current = self.branch(id)?.clone();
         if current.status == status {
             return Ok(());
+        }
+        let clear_yield_boundary = current.role == BranchRole::Candidate && current.yield_only
+            && (status == BranchStatus::Blocked(BlockedReason::ExtentReached)
+                || status == BranchStatus::Finished && !current.execution_state.turn_active);
+        if clear_yield_boundary {
+            self.yield_boundary_results.remove(id);
         }
         if current.role == BranchRole::Candidate && current.chance_id.is_some()
             && !current.status.is_live_candidate() && status.is_live_candidate()

@@ -40,6 +40,10 @@ impl Task {
         exit: bool,
     ) -> io::Result<Vec<AgentCommand>> {
         self.exit_requested |= exit;
+        // Pending cleanup is part of shutdown and must not reopen the task.
+        if tree.is_stopping() {
+            return Ok(Vec::new());
+        }
         if self.terminating {
             self.retry_materialization();
             return Ok(Vec::new());

@@ -820,6 +820,7 @@ impl SpeculationCoordinator {
         data["match_context"]["task_prompt"] = json!(task_prompt);
         data["match_context"]["sibling_candidate_count"] = json!(sibling_candidate_count);
         let candidate_execution = tree.transcript_delta(candidate_id, parent);
+        // Terminal disposal sees all results, including work completed after an Authority boundary.
         let boundary = tree.yield_boundary_results.get(candidate_id);
         data["match_context"]["candidate"]["round_boundary"] = json!(boundary.is_some());
         data["match_context"]["candidate_results"] = Value::Array(

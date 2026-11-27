@@ -375,7 +375,7 @@ impl SpeculativeTree {
             }
             if let ChanceStage::Discarded(reason) = self.chance(&id)?.stage {
                 self.discard_chance_candidates(&id, reason, "Chance discarded", actions)?;
-                self.release_tool_continuation(&id, actions)?;
+                self.release_authority_continuation(&id, actions)?;
             }
         }
         let removable: Vec<String> = self
