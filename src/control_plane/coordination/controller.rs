@@ -129,11 +129,10 @@ impl SpeculationCoordinator {
         resolution: Option<&str>,
     ) -> Result<ControlResult, String> {
         let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
-        let chance = branch
-            .chance_id
-            .as_ref()
-            .and_then(|id| tree.chances.get(id))
-            .ok_or("candidate Chance is missing")?;
+        let Some(chance_id) = branch.chance_id.as_ref() else {
+            return Ok(ControlResult::Disposition(false, "incompatible".into(), None, None));
+        };
+        let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
         let pending = ProposalRecord {
             proposal_id: format!("proposal-{candidate}"),
             payload: Value::Null,
@@ -645,7 +644,7 @@ impl SpeculationCoordinator {
         let candidates = || {
             tree.branches
                 .values()
-                .filter(|branch| branch.role == BranchRole::Candidate)
+                .filter(|branch| branch.role == BranchRole::Candidate && branch.chance_id.is_some())
         };
         let active: Vec<_> = candidates()
             .filter(|branch| branch.is_running_candidate())

@@ -3,6 +3,30 @@ use super::*;
 use crate::protocol::contract::RuntimeCapabilities;
 use serde_json::json;
 
+const BASELINE_NOTIFICATION_LIMIT: usize = 12_000;
+
+fn truncate_baseline_notification(text: &str) -> String {
+    let len = text.chars().count();
+    if len <= BASELINE_NOTIFICATION_LIMIT {
+        return text.to_owned();
+    }
+    let mut marker = String::new();
+    let (head, tail) = loop {
+        let available = BASELINE_NOTIFICATION_LIMIT - marker.len();
+        let head = available / 2;
+        let tail = available - head;
+        let omitted = len - head - tail;
+        let next_marker = format!("\n... [truncated {omitted} chars] ...\n");
+        if next_marker == marker {
+            break (head, tail);
+        }
+        marker = next_marker;
+    };
+    let head_end = text.char_indices().nth(head).unwrap().0;
+    let tail_start = text.char_indices().rev().nth(tail - 1).unwrap().0;
+    format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPending {
     pub chance_id: String,
@@ -603,7 +627,7 @@ impl SpeculativeTree {
                     }
                 }
                 actions.commands.push(self.resolve_pending(&authority, "baseline-verification",
-                    json!({"phase":"continue", "notification":notification}))?);
+                    json!({"phase":"continue", "notification":truncate_baseline_notification(&notification)}))?);
             }
         }
         let id = self.baseline_branch.take().unwrap();
@@ -1161,11 +1185,10 @@ impl SpeculativeTree {
                 _ => return Err(io::Error::other("unexpected validation result")),
             };
         let branch = self.branch(&candidate)?;
+        let Some(chance_id) = branch.chance_id.clone() else {
+            return Ok(());
+        };
         let proposal = self.branch_proposal(&candidate).cloned();
-        let chance_id = branch
-            .chance_id
-            .clone()
-            .ok_or_else(|| io::Error::other("candidate Chance is missing"))?;
         let salvage = part
             .as_ref()
             .is_some_and(|part| part["intent"] == "Salvage");
@@ -1797,9 +1820,10 @@ impl SpeculativeTree {
                     .values()
                     .any(|work| matches!(work, ControlOperation::Rebalance))
                 && self.branches.values().any(|branch| {
-                    branch.is_running_candidate()
-                        || branch.role == BranchRole::Candidate
-                            && branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced)
+                    branch.chance_id.is_some()
+                        && (branch.is_running_candidate()
+                            || branch.role == BranchRole::Candidate
+                                && branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
                 })
             {
                 self.rebalance_epoch = Some(self.epoch);
@@ -1843,5 +1867,37 @@ impl SpeculativeTree {
             }
         }
         Ok(actions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_validate_ignores_chance_less_baseline_during_disposal() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.workspace_root = PathBuf::from("/memory");
+        tree.start_baseline("authority", "runtime".into(), json!({})).unwrap();
+        let baseline = tree.baseline_branch.clone().unwrap();
+        tree.branch_mut(&baseline).unwrap().status = BranchStatus::Running;
+        tree.finish_task();
+        let mut actions = ControlActions::default();
+        tree.schedule(ControlOperation::Dispose(baseline, "preempted".into()), &mut actions);
+        let (work_id, _) = actions.operations.pop().unwrap();
+        tree.complete_work(work_id, Err("candidate Chance is missing".into())).unwrap();
+    }
+
+    #[test]
+    fn baseline_notification_truncation_preserves_utf8_head_and_tail() {
+        let output = format!("{}{}{}", "头".repeat(8_000), "中".repeat(8_000), "尾".repeat(8_000));
+        let truncated = truncate_baseline_notification(&output);
+
+        assert_eq!(truncated.chars().count(), BASELINE_NOTIFICATION_LIMIT);
+        assert!(truncated.starts_with("头头头"));
+        assert!(truncated.ends_with("尾尾尾"));
+        let marker = truncated.lines().nth(1).unwrap();
+        let omitted = output.chars().count() - BASELINE_NOTIFICATION_LIMIT + marker.len() + 2;
+        assert_eq!(marker, format!("... [truncated {omitted} chars] ..."));
     }
 }

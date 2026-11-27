@@ -35,8 +35,10 @@ decisions:
     history: {mode: transcript_tail, max_entries: 30}
     policy_config:
       readonly_reset_steps: 2
-      candidate_model: deepseek/deepseek-flash
+      candidate_model: ""
       candidate_thinking: "low"
+      baseline_candidate_model: deepseek/deepseek-flash
+      baseline_candidate_thinking: "low"
       candidate_count: 1
       speculate_early_modify: false
       active_post_edit_test: true

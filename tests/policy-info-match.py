@@ -876,7 +876,15 @@ class CodingPolicyTests(unittest.TestCase):
             self.assertNotIn('safe_result_count', policy['decisions'][decision]['policy_config'])
         result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
                                            policy_config=config, capabilities={})
-        self.assertEqual(result['thinking'], config['candidate_thinking'])
+        self.assertEqual(result['reason'], 'candidate_model_disabled')
+        verification = self.decisions['predict']({
+            'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
+            'process_context': {'baseline_verification_available': True},
+        }, policy_config=config, capabilities={})
+        baseline = verification['baseline_verification']
+        self.assertEqual(baseline['model'], config['baseline_candidate_model'])
+        self.assertEqual(baseline['thinking'], config['baseline_candidate_thinking'])
+        self.assertIsInstance(baseline['thinking'], str)
 
     def test_predict_normalizes_yaml_boolean_false(self):
         self.assert_thinking_off({'candidate_model': 'fixture/fake', 'candidate_thinking': False})

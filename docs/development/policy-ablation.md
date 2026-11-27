@@ -59,3 +59,11 @@ No Django arm was fully accepted, so the frozen Sphinx policy used the preserved
 Compared with Sphinx serial, the frozen policy increased wall time by 301.178 seconds and cost by 0.433337192. It did not produce an accepted Sphinx result, so no speed or quality benefit is claimed. The only failed campaign launch attempt was the pre-session-20 harness argument error. It created no session or model launch and was corrected before the real session. The campaign used exactly five real sessions, 16 through 20, with no retries.
 
 The reusable frozen-policy location is `/var/tmp/ascout-bench/sphinx-1920/policies/coding`. Reproduce the Sphinx frozen run with the prepared root, `model-preflight --arm 7`, then `model-arm --arm 7 --session 20` using `ascout-swebench/run-django-ablation.py`.
+
+## Sphinx `sphinx-doc__sphinx-9461` policy choice
+
+The default coding policy disables exploration-stage model speculation with `candidate_model: ""`. The independent baseline branch uses `baseline_candidate_model: deepseek/deepseek-flash` with `baseline_candidate_thinking: "low"`. Active post-edit testing and tool speculation stay enabled.
+
+In Phase 2B, the two runs with exploration disabled averaged 5.5 Authority read turns before the first edit, matching the two runs with the independent baseline disabled. Compared with the two full-policy runs, they delivered 83% fewer notification characters and cost $0.508 per run versus $0.610. Authority skipped a separate baseline in both runs with exploration disabled. These measurements cover one task and two runs per configuration.
+
+The single confirmation run (`r-1126-211739`, `run-OtpQ3B`) published a workspace and then exited with `Agent execution/shutdown: candidate Chance is missing`. The benchmark marked the run failed and skipped acceptance. The measured wall time was 202.643 s, and two delivered notifications totaled 198,502 characters. The baseline branch had been eligible for speculative preemption even though it had no Chance. The control plane now excludes that branch from rebalance, ignores any late disposition for it, and limits baseline notifications to 12,000 characters.
