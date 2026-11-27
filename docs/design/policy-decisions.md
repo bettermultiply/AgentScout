@@ -249,7 +249,9 @@ dispose(branch, resolution, context) -> DispositionPlan
 
 `context.match` 原样提供比较结果（包括 `details`），`context.authority_outcome` 提供对应 Chance／operation 的真实返回值。`match.proposal`、`branch.proposal` 与 `context.candidate_proposal` 提供同一份 `{id, payload, provenance}`。
 
-`Promote` 仅接受可选 `notification`。`Salvage` 选择 `results: [{id, notification}, ...]` 或 `scopes: [path, ...]`，后者可附 `notification`。结果项可显式使用 `files: []` 只交付通知。控制面验证结果身份及其已知文件依赖，Runtime 以父环境和候选环境的共同祖先为基准检查冲突。反馈只覆盖实际移交的成果。Full `Promote` 的同路径覆盖属于机制层，Runtime 只应用候选相对分叉基线的增量。
+`Promote` 仅接受可选 `notification`。`Salvage` 选择 `results: [{id, notification, files}, ...]` 或 `scopes: [path, ...]`，后者可附 `notification`。结果项可以指定精确文件列表，`files: []` 表示只交付输出。控制面验证结果身份，Runtime 检查文件冲突。具名 scope 在全部冲突检查通过后统一合入。反馈只覆盖实际移交的成果。Full `Promote` 的同路径覆盖属于机制层，Runtime 只应用候选相对分叉基线的增量。
+
+`Salvage` 可追加 `reuse_tool_result` 列表。每条映射指定已完成的 `source_action_id` 和 Authority 挂起批次中的 `target_action_id`。整条复用直接返回候选结果，包含失败状态。部分复用同时指定剩余调用的 `arguments` 和候选输出位置 `output_position`（`before` 或 `after`）。若新执行的前置段失败，直接返回其结果。按 `results` 转移时，源动作必须在接受回执中出现。控制面在提交前复核动作身份和 Authority 等待点，Policy 决定参数与效果是否匹配。
 
 `resolution` 表示为什么进入处置，而不是具体怎么处置：
 `resolution =[accepted, rejected, indeterminate, error, cancelled, preempted, extent_reached, failed]`

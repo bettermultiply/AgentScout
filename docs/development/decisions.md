@@ -1,6 +1,18 @@
 ## 2026-11-30：裁决间隙不再为 Authority 增加等待
 
-第四轮运行里 `tool -> model` 的中位耗时是 214 ms，并出现一次 2056 ms 的尖峰，串行基线只有 3-5 ms。取证显示等待来自三处与裁决无关的开销：`match` 为了替 `dispose` 预算 `safe_results` 而接收整份 `authority_history` 和 `authority_observations`，同一份大数据被串行化两次；被 Salvage 的候选只有在它的 `discard`、`cleanup` 命令之后才按命令队列顺序到达目标分支的恢复；`model_inference_boundary` 的释放点只在 `progress` 里，丢弃候选的那一批命令本身不放行。
+## 问题 4：Policy 常驻求值与分支便签
+
+控制面与端侧各复用一个多线程 Python 进程，普通同步函数继续使用原有调用签名。`admit.opportunity_pass` 使用 YAML 查表。此次删除两套手写解释器和 Policy 沙箱进程池，策略源按可信代码部署。外部模型仍通过宿主按请求授权。`launch.independent` 显式保留与预测并行启动 Authority 的调度选择。
+
+Speculative Tree 托管分支便签和交付事实，控制面校验 `policy_state_patch` 并写回对应分支。Coding 策略用已交付的结构化 Bash 事实判断覆盖。暂停恢复保存便签，分支丢弃及归档清理便签。下方旧执行方案和性能数据是历史记录，现行接口以 [Policy Engine 原型](policy-engine.md) 为准。
+
+验证通过的批次包括 Rust 库与假模型授权 120 项、Python 策略 54 项、Node 策略和接入 34 项、Coding 及其他端到端场景 40 项、NLE 端到端 8 项、暂停和恢复 8 项。暂停恢复用例检查便签写入、分支继承及恢复后的保留。所有模型调用均使用本地替身。
+
+## 统一端侧等待和模型边界请求
+
+端侧用 Branch Gate 保存活跃的阻塞原因，用 Action Hold 保存每个待决动作的回执状态。两者随 Interposer 快照保存。工具结果裁决只阻塞下一次模型推理，因此同批工具可以继续完成。模型边界复用准入请求，允许省略 Policy 摘要以单独收集 `Yield`。控制面先结算边界时已完成的结果，再处理投机准入和放行。Pi 收到通知后更新同一动作的原生 checkpoint。
+
+第四轮运行里 `tool -> model` 的中位耗时是 214 ms，并出现一次 2056 ms 的尖峰，串行基线只有 3-5 ms。取证显示等待涉及重复的历史序列化、Salvage 的命令顺序，以及最后一个候选被丢弃后权威模型放行的时机。
 
 现在 `match` 只判定 `verdict`、`score` 与裁决级细节，不再计算 `safe_results`；`dispose` 只在确实要输出 `Yield` 或 `Salvage` 时，按 `candidate_results` 去重解析参考结果，`Promote`、`wait_for_*` 和空结果集都不解析。控制面不再把历史放进 `match` 输入，只交给 `dispose`。常驻 Policy worker 按不可变的调用事实缓存命令解析与单次 readonly 提取（上限 512 项），使同一份历史在后续裁决里不再重新解析。丢弃候选即视为它不再有待交付的 Yield：`discard_candidate_and_release` 在同一批命令里释放挂起的模型推理边界，不等待 `discarded` 回执。Part 接受在已应用通知与转移文件后，先发出目标分支的 `CancelAcceptance`，再丢弃被 Salvage 的候选，Authority 的下一轮推理不再排在候选 session 的停止与清理之后。
 
@@ -110,7 +122,7 @@ Policy 通过 `Promote` 请求全量移交，采用候选会话与后代。Runti
 
 ## 2026-11-18 Tree 异步操作归属
 
-`src/control_plane/speculative_tree/actions.rs` 负责登记操作、识别过期反馈、应用完成结果和推进 `progress`。Tree 与 `SpeculationCoordinator` 共用 `ControlOperation`、`ControlResult`、`ControlActions` 和 `ToolPending`。Coordinator 继续组织 Policy 求值及 Runtime 操作。Tree 内部维护操作编号、反馈指纹、Policy 上下文和推进状态。`coordination` 保留共享类型的既有导入路径，Tree 快照沿用原字段、枚举名称与序列化规则。
+`src/control_plane/speculative_tree/actions.rs` 负责登记操作、识别过期反馈、应用完成结果和推进 `progress`。Tree 与 `SpeculationCoordinator` 共用 `ControlOperation`、`ControlResult`、`ControlActions` 和 `ToolPending`。Coordinator 继续组织 Policy 求值及 Runtime 操作。异步结果按 Branch、Chance 和全局整数版本检查；反馈指纹仅用于识别同一操作编号的重复回执。`pending_work` 记录内部任务，`pending_commands` 记录未确认外部命令，Chance 记录投机等待和截止时间。恢复格式与兼容范围见 [恢复](recovery.md)。
 
 Tree 在重开已结束 run 时初始化 run 与 task 身份并恢复 Policy、Runtime、capability 和本地 Policy 绑定，也负责校验暂停 task 与 run id 的关联。恢复层负责读取 Ledger 和 Pi 引用及附件，并校验这些记录与 Tree 的关联。
 
@@ -743,7 +755,7 @@ Chance 现在是 Tree 中 `admit` 通过时创建、拥有不透明 id 并持有
 - “`launch=false` 等于不创建候选”。现在 `launch` 只决定是否暂不取得权威值，Proposal 与 candidate Branch 仍按 `predict` 创建。
 - “`select` 只收单机会”。现在 `select` 接收全部 Pending Chance 的有序子集；未被选中的 Chance 保持待选，并在权威值返回后按 `NotSelected` 收敛。
 - Proposal 内嵌在 `BranchRecord` 中。Proposal 现在属于 `ChanceRecord`，Branch 只保存不可变候选执行与 `chance_id`。
-- 验证依据借存于 `StartCandidate` 的 pending operation。权威结果与 Runtime 证据现在挂在 Chance 上，`PendingOperation` 只保存操作身份和状态。
+- 权威结果与 Runtime 证据挂在 Chance 上，投机等待的起始时间及截止时间也由该 Chance 持有。
 
 ## 2026-11-10：模型用量不得静默丢弃，`action_id` 可为 null
 
@@ -1338,6 +1350,10 @@ Branch 只在 control plane 与 Instrumentation 中用于查找 Environment。Ru
 启用 `fast_model_speculation` 后，`active_post_edit_test` 默认只在辅助模型明确返回下一步要运行的验证命令时预跑。静态策略可选用历史验证命令，选命令时无需模型。候选从模型 checkpoint 执行工具调用，随后停在模型边界。候选未修改测试前提时，只有 Authority 实际发出匹配请求，且候选状态仍符合接受条件，才交接原始结果及可接受的效果。在途测试优先等待已有执行。`Yield` 和 `Salvage` 可交付有明确输出边界的非测试观察。候选修改前提后的实验保留原有交付方式。实现范围见 [Policy 原型](policy-engine.md)。
 
 快模型探索默认关闭 thinking。候选范围由连续失败、重复操作、只读探索没有新增信息，以及 `max_steps: 12` 约束。源代码修改后的宽范围验证若已有覆盖当前修改的等效或更广验证，无论通过还是失败，都不再预测失败分支。通用 Python Policy 模块自动加入编译产物及其摘要。
+
+### 工具结果复用与范围接受
+
+Coding Policy 决定工具结果是否可整条复用或与剩余调用的输出拼接。控制面复核动作身份、Authority 等待点和接受回执。Pi 按映射执行剩余调用并组合结果。`Scopes` 将选中的挂载一起校验和发布，`Results` 仍按文件清单接受。引用去重只处理候选信息。Authority 已返回工具批次时，Policy 可在原候选仍推理期间裁决是否放行当前批次。参见 [Policy 决策](../design/policy-decisions.md) 和 [Policy 原型](policy-engine.md)。
 
 ### Sphinx `spx-s4-2` 回归
 

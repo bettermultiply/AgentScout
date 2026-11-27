@@ -66,13 +66,15 @@ control plane 组件提供 Decision 输入
 
 求值按照 Policy 定义的算法执行，不附加另一套策略，也不自行读取调用方拥有的状态。
 
-系统按每类 Decision 的输入约定提供允许读取的数据值或快照，而不是 control plane 内部对象、可变系统引用或任意查询入口。算法可以修改自己的输入副本和中间结果，但不能因此修改系统真实状态；如需模型等外部能力，也只能在明确授权范围内使用。数据可见范围和执行权限必须由系统实际落实，不能仅依赖函数参数、声明格式或静态检查。
+系统按每类 Decision 的输入约定提供允许读取的数据值或快照，而不是 control plane 内部对象、可变系统引用或任意查询入口。算法可以修改自己的输入副本和中间结果，但不能因此修改系统真实状态；如需模型等外部能力，也只能在明确授权范围内使用。控制面的输入投影和模型授权由宿主落实。部署者只加载可信的 Python 策略。
 
 Policy 可在自身定义的 `policy_model_grant` 中声明外部模型使用范围。宿主加载选定 Policy 时采纳该声明，并在每次求值中按该 Decision、模型允许列表、请求上限和超时检查每个 `capabilities.model_complete(request)` 请求。宿主将能力消息与求值结果分别处理，并校验自己生成的当前请求 ID。求值结束、取消或超时后，授权立即失效，取消须传播到宿主 provider。凭证始终由宿主持有。部署与隔离实现见 [开发说明](../../development/policy-engine.md)。
 
 求值结果须按该 Decision 的输出约定进行检查。相关状态的拥有组件仍须根据当前事实复核并落实决定，不能把算法返回的选择当成已经发生的状态变化。
 
-每个隔离执行进程只服务同一个已编译的 Decision，在启用隔离限制后加载一次 Policy 模块和入口函数，并重复调用该入口。不同 Policy 或不同编译脚本各用独立进程。Policy 求值是无状态纯函数，不能修改模块或标准库的全局状态，也不能写入沙箱文件系统。宿主拥有并限制进程数量，每次求值独占借用一个进程，输入、输出和运行时间均有上限。求值失败、超时或取消时，宿主须终止并回收该进程。只读标准库属于部署环境，Policy 无权读取宿主工作区或凭证。
+同一宿主的 Python 求值共享常驻多线程进程。模型能力等待与本地求值分别分配线程。宿主限制消息大小、请求数量和等待期限，并按请求撤销授权。模块全局变量不得承载跨请求策略状态。
+
+分支策略便签是 Speculative Tree 托管的 JSON 对象。控制面将相关分支便签的快照作为 `policy_state` 传入。Decision 可在输出中附带 `policy_state_patch`，由控制面验证，并且只在求值所依赖的状态版本仍有效时写入。分支创建时复制父分支的便签，丢弃或归档时清理，随暂停快照持久化。便签更新不改变提交与丢弃资格，也不替代可见的交付回执。
 
 ### 3.2 决定的落实
 
@@ -82,7 +84,7 @@ Policy Engine 返回的只是本次 Policy Decision，不是已经完成的状�
 
 ## 4. 跨侧运行与组件边界
 
-Policy Engine 编译全部 Decision。会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的 Decision（包括 `predict`），由 control plane 调用 Policy Engine 求值并落实，所缺的本地事实由 Instrumentation 计算后提交；control plane 经 Gateway 交付端侧 `admit.opportunity_pass`、`admit.feasibility_pass`、`extent` 和 `effect` 的编译结果、声明的输入及适用的模型授权。Instrumentation 按相同语义求值。`admit.opportunity_pass` 必须编译为纯内存表达式。Instrumentation 不能自行加载、编译或修改 Policy。
+Policy Engine 编译全部 Decision。会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的 Decision（包括 `predict`），由 control plane 调用 Policy Engine 求值并落实，所缺的本地事实由 Instrumentation 计算后提交；control plane 经 Gateway 交付端侧 `admit.opportunity_pass`、`admit.feasibility_pass`、`extent` 和 `effect` 的编译结果、声明的输入及适用的模型授权。Instrumentation 按相同语义求值。`admit.opportunity_pass` 依据 YAML 声明的规则在端侧本地匹配。其余本地 Decision 使用同一 Python runner。Instrumentation 不能自行加载、编译或修改 Policy。
 
 各组件围绕这两项职责与 Policy Engine 协作：
 

@@ -2,9 +2,9 @@
 
 The coding policy keeps the historical strategy when all ablation switches are false. The switches are in `assets/policy/coding/policy.yaml` and are passed to the corresponding policy decisions.
 
-- `fast_model_speculation` admits model-inference opportunities.
+- The `model_inference` rule in `admit.opportunity_pass.rules` admits authority model-inference opportunities.
 - `candidate_thinking` selects its independent thinking level. The authority keeps its own thinking level.
-- `max_candidate_model_steps` limits completed Flash model inferences per candidate branch when `fast_model_speculation` is enabled. `0` prevents a model candidate from starting, `1` permits one Flash inference, and larger values permit that many consecutive Flash inferences. Once the limit is reached, the candidate continues with the authority model until it is Promoted or Discarded. When the field is absent, the historical fast-speculation behavior is preserved.
+- `max_candidate_model_steps` limits completed Flash model inferences per candidate branch when model-inference opportunities are enabled. `0` prevents a model candidate from starting, `1` permits one Flash inference, and larger values permit that many consecutive Flash inferences. Once the limit is reached, the candidate continues with the authority model until it is Promoted or Discarded. When the field is absent, the historical fast-speculation behavior is preserved.
 - `partial_accept_salvage` permits independently verified results to use `Salvage`. The policy emits `Discard` after the salvage when `partial_accept_discard` is true.
 - `skip_authority_after_independent_verification` makes `launch` return false only for recognized, non-external verification commands. The candidate result must also contain a successful observable `bash` verification result with no recognized failure marker. A candidate's text claiming success is not sufficient.
 

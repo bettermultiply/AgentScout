@@ -95,7 +95,7 @@ cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/open
 printf '%s\n' '{"process_state":{"steps_completed":5,"hook_count":5,"phase":"reasoning"}}' | cargo run --example policy -- evaluate /tmp/opencode/policy.json extent -
 ```
 
-需要 Linux、Python 3、bubblewrap 和 libseccomp。当前接口、支持范围及未完成能力见 [Policy Engine 原型](docs/development/policy-engine.md)；这条路径不等同于完整 Branch 生命周期接入。
+Policy 求值需要 Linux 和 Python 3，只加载可信策略。当前接口、支持范围及未完成能力见 [Policy Engine 原型](docs/development/policy-engine.md)；这条路径不等同于完整 Branch 生命周期接入。
 
 - 新实现使用 Rust。具体 crate、模块、进程和部署边界按 Instrumentation、control plane 与 Runtime 的责任和所有权决定（D-024-I）。
 - 扩展点的职责语义已确认：Execution、Workspace、Input、Effect 和 Outcome 属于 Runtime；Interposer 属于 Instrumentation，统一负责识别 pending-result boundary、保证真实 operation 只执行一次并自动发布 outcome。

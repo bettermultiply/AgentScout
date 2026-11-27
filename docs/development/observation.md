@@ -50,7 +50,7 @@ Tree 在 `insert_branch` 收到准入投机的起点时建立内部 `Speculation
 
 当前数据缺口（因此这些情况不产生伪造值）：
 
-- 未命中的时间项没有可靠测量。已知延迟来源是：权威路径在工具 Hook 处可能多等一次本地 Policy 求值（沙箱内 Python 子进程），以及所有报告共用一条串行发送队列、control plane 读取慢时会拖住后续报告。二者都没有 Instrumentation 时间戳，control plane 也不记录“候选决定丢弃”之外的可靠对照，因此不输出候选存活时长，也不输出 0。
+- 未命中的时间项没有可靠测量。已知延迟来源是：权威路径在工具 Hook 处可能多等一次本地 Policy 求值（常驻 Python 进程），以及所有报告共用一条串行发送队列、control plane 读取慢时会拖住后续报告。二者都没有 Instrumentation 时间戳，control plane 也不记录“候选决定丢弃”之外的可靠对照，因此不输出候选存活时长，也不输出 0。
 - “简单校验失败而必须再跑权威模型时，时间为负的估计值（浪费 = 快速模型耗时 + 校验耗时）”尚未实现：校验耗时没有测量，只用快速模型耗时会遗漏一半浪费，也属于本设计明确不统计的“白耗”。接入校验计时后才能实现该规则。
 - Pi 的模型推理前 Hook 已按本地 Decision 发送 `SpeculativeAdmissionRequest`，替代模型候选沿既有 Chance／operation 关联运行；不得把机制接通视为所有收益估计均已验证。
 - “有权威模型校验”按父 Branch 同一 `operation_id` 的 `Usage` 判断；候选同时有多条模型用量且无法对应到被投机的 operation 时，快速侧视为无数据。
@@ -77,7 +77,7 @@ Pi 接入在每个 Branch 内保存模型 action 队列：模型推理前把 `ac
 
 时钟实现：Instrumentation 用 `Date.now()` 产生 Unix 毫秒墙钟时间戳；模型结束时间优先用 SDK 以单调时钟测得的 `durationMs` 锚定在请求开始时刻，缺少时才退回结束时的墙钟。Action 耗时使用两个墙钟时间戳相减，因此墙钟回退时不填写而不是给出负值。上述时间表示 Instrumentation 观察到的请求开始、结果到达或提交时刻，不是 control plane 收到消息的时刻。
 
-当前已知限制（属于原型实现，不是目标语义）：权威路径在工具 Hook 处可能需要等待一次本地 Policy 求值；该求值在沙箱内启动 Python 子进程，所有报告共用 Pi integration 的一条串行发送队列，control plane 读取较慢时会拖住后续报告。对话正文仍由接入事件实时带来；持久化时 transcript 保存消息引用，正文由权威 session 文件保存，继承关系由记录父链表达。文件位置与引用是内部记录，不直接加入公共观察事件。原生 compaction 可随 SessionManager 汇总保留，未持久化的扩展上下文改写不能还原，见[记录与回放](replay.md)。
+当前已知限制（属于原型实现，不是目标语义）：权威路径在工具 Hook 处可能需要等待一次本地 Policy 求值；该求值复用常驻 Python 进程，所有报告共用 Pi integration 的一条串行发送队列，control plane 读取较慢时会拖住后续报告。对话正文仍由接入事件实时带来；持久化时 transcript 保存消息引用，正文由权威 session 文件保存，继承关系由记录父链表达。文件位置与引用是内部记录，不直接加入公共观察事件。原生 compaction 可随 SessionManager 汇总保留，未持久化的扩展上下文改写不能还原，见[记录与回放](replay.md)。
 
 Tree 在 `admit` 通过时创建 Chance；`branch_created` 的 `chance_id` 与 `chance_created` 使用同一个不透明 id，初始权威 Branch 为 null。speculation_kind 在创建入口按父 action 的现有 ActionKind 填写，无法关联时为 null。没有 Runtime 嵌套身份报告，parent_environment 为 null，不能拿逻辑 Parent 冒充环境嵌套。Branch 的 Environment 绑定由 control plane 和 Runtime 生命周期真实维护，不能由内部资源共享推导。Failed 不足以判断独立 Instance 是否仍存在，返回 null；Cleaned 表示该 Branch 已不拥有独立 Instance。
 

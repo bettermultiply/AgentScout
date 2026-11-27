@@ -18,6 +18,8 @@ Chance／Proposal 关联直接保存失败，沿既有失败路径保持暂停�
 新增回归先证明旧实现会把不一致组件发布为完成，再验证拒绝发布。
 Ledger 现在追加 `recovery_complete`：包含完整控制快照、Agent／Runtime 附件路径及 SHA-256；agent 附件记录分支、checkpoint、hook 状态和 Pi session 引用。加载直接从完成记录的 control 重建 Tree，不再生成或要求 tree.json；旧代携带的 tree.json 也不作为恢复依据。附件与关联检查成功后，直接附件和保存目录同步，再在共享写入器内追加并同步完成记录。recovery.json 仅保留兼容索引，替换失败通过系统运行日志警告，已持久化完成不误报失败。加载从 Ledger 倒序选择最新 task 的有效保存。保存错误可以回查同一 task 的较早有效保存。遇到 task 开始或结束边界时停止回查。若 task 已结束，打开其权威历史。
 
+分支策略便签和各级版本随控制快照保存。新建子分支继承当时的便签，归档与丢弃清理对应条目。恢复格式为 v2；v1 暂停代不升级，也不会以空等待状态继续。已结束任务仍从其权威历史打开。编译产物格式变动和兼容范围见 [Policy Engine 原型](policy-engine.md#5-分支策略便签)。
+
 同一进程中，同一规范路径的 Ledger::open 复用原写入器及失败状态；普通追加、观察序号发布、归档重试、完成记录追加／sync／回退在同一互斥边界内完成。等待观察事件只持 reader，不持写入锁；写入器锁不跨 Runtime 调用或附件准备。此处不增加跨进程多写者支持。故障回归先复现第二句柄绕过部分写入失败，再检查共享失败和 durable 回退期间另一句柄的成功追加不会被截断。
 
 保存保证以已校验附件的进程重启恢复为范围。直接 agent.json、runtime.json、保存目录、运行目录和 Ledger 调用 sync_all；这不等于递归同步 Pi 引用的每个文件、Runtime 外部资源、Git 对象或所有后端的保存数据。因此不承诺任意断电后全部引用仍在；加载仍须校验引用，缺失或损坏时回退合法旧代或拒绝，不能宣称全链路 fsync 保证。兼容索引无需构成恢复依据。
@@ -212,11 +214,13 @@ control plane 的 Pause 等待下一拦截点并收齐已开始调用的真实�
 
 ### 活动工具与候选等待（2026-11-13）
 
-`SuspendRecovery` 先令 Pi 原生取消，`RecoverySuspended` 确认后，control plane 继续接收既有异步操作结果及 Promote／ResolvePending／Discard／Cleanup 回执；这些动作不盲重做。待 pending work 和 pending commands 均清空才发送 Save。正在执行的真实 Runtime 动作收齐结果再保存，不承诺无限阻塞的 Runtime 能立即退出。尚未发出的动作保存 Chance 后由继续调度启动。
+`SuspendRecovery` 先令 Pi 原生取消，`RecoverySuspended` 确认后，control plane 继续接收既有异步操作结果及 Promote／ResolvePending／Discard／Cleanup 回执；这些动作不盲重做。`pending_work` 只跟踪控制面异步任务，`pending_commands` 只跟踪外部命令的在途回执与截止时间。两者均清空才发送 Save。正在执行的真实 Runtime 动作收齐结果再保存，不承诺无限阻塞的 Runtime 能立即退出。Branch 记录生命周期、启动就绪与清理状态；尚未释放的投机等待由 Chance 保存。继续时顺延仍有效的截止时间，不改写等待的起始时间，也不推进状态版本。
 
 Instrumentation 保存 `suspendedHooks`（Branch、toolCall 身份、原 assistant 与参数、是否已准入）、`candidateSetups`（原 StartCandidate 命令及 sibling 配对关系）、中断中的 Branch 集合，以及原有 checkpoint/results/access holds。没有序列化 Promise。原生工具取消的 toolResult 仍保存在原生记录中；保存期间的取消 ActionFinished 不将 control plane 工具等待置为 Failed，不丢弃 Chance。已开始的非 Runtime 原生工具遵循 Pi 取消终态，不重放外部副作用；未开始的工具可重新过原 hook。
 
-用户显式继续后，Instrumentation 重新建立 Runtime result waiters 与 sibling result waiters，使用 Pi `runToolCall` 接回工具边界；已准入工具保留 effect/pause/extent 等待但不重复准入或计数。Runtime execute 只等待／取已保存结果，不重新发出真实动作。一个 assistant 的未完成工具并行重连，避免“先等待预测工具导致 sibling 永远未启动”的死锁。工具完成后在原生历史追加真实结果，当前模型上下文仅保留该调用最新结果；候选配对完成后原生 continue，所有分支只在用户继续后推进。暂停期间的工具及候选启动截止时间顺延。
+`/pause` 在 Branch Gate 加入全局阻塞原因。快照保存活跃的全局及分支阻塞原因，以及 Action Hold 中待决动作的标识和回执状态。加载后继续应用这些阻塞原因，显式 `/continue` 解除全局阻塞。运行中的工具可以完成到下一拦截点。工具结果的裁决只阻塞后续模型推理，同批工具仍可完成。
+
+用户显式继续后，Instrumentation 重新建立 Runtime 和 sibling 的结果等待，使用 Pi `runToolCall` 接回工具边界。已准入动作沿用原动作 ID，等待缺少的回执，无需重复发送准入请求或重复计数。Runtime execute 只等待或读取已保存结果。同一 assistant 的未完成工具并行重连，避免预测工具和 sibling 相互等待。工具完成后在原生历史追加真实结果，当前模型上下文仅保留该调用最新结果。候选配对完成后使用原生 continue。暂停期间的工具及候选启动截止时间顺延。
 
 已经释放的 Branch 仍可能被 checkpoint／后代输入引用。保存时若其原生源已由成功汇总清理，则从仍保留的原生 SessionManager 完整 entries/header 生成保存副本；其内容校验仍按保存副本计算，恢复继续复制成独立可写源。
 

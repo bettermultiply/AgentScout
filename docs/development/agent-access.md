@@ -88,15 +88,17 @@ Branch cancellation 与 Execute 使用同一 admission 锁：开始取消时推�
 
 | 方法 | 用途 |
 | --- | --- |
-| `beforeAction(point)` | 产品在真实执行前调用。执行 effect 闸门、rebalance pause、`admit`、`extent` 与相应上报，最后返回 `allow` 或 `admit` 处置 |
-| `control(command)` | 按 control plane 命令维护 hold、本地 Policy 和 extent 计数；产品适配在命令处理入口调用 |
-| `releaseAll()` | 进程退出时释放全部 hold |
+| `beforeAction(point)` | 产品在真实执行前调用。通用层检查分支阻塞原因，求值 `extent`、`effect` 与 `admit`，并可等待控制面的执行回执。 |
+| `gate`（Branch Gate） | 按全局或 Branch 记录阻塞原因。`waitUntilClear` 等待适用于当前执行点的原因全部解除，支持取消。 |
+| `actions`（Action Hold） | 按 Branch 和操作 ID 等待执行回执，支持分支中断和恢复重连。 |
+| `control(command)` | 按控制面命令更新阻塞原因、本地 Policy 和分支进度。 |
+| `releaseAll()` | 进程退出时取消待决动作并清空分支阻塞。 |
 
 `ExecutionPoint` 只承载通用事实：`branch`、`actionId`、`actionKind`、`name`、`arguments`、Policy 的 `op` 与 `contractContext`、是否允许准入、附加的 admission facts、取消信号。产品用函数形式的 `admit` / `admissionFacts` 表达“等到闸门放行后再判断是否是权威路径”和“准入成立时才生成产品事实”。
 
 ## 3. 当前覆盖
 
-- `admit.opportunity_pass` 与 `admit.feasibility_pass` 在通用层求值；准入成立时上报 `speculative_admission_request`。
+- `admit.opportunity_pass` 与 `admit.feasibility_pass` 在通用层求值。`speculative_admission_request` 携带 Policy 摘要表示申请准入。权威模型只需收集 `Yield` 时使用同一请求，省略 Policy 摘要。
 - `extent` 按 Branch 和 action identity 计数，在工具与模型执行前求值；结果为 `stop` 时上报 `branch_suspended(extent_reached)` 并等待 `resolve_pending` 或取消释放。
 - `effect` 只对 `tool_execution` 执行点求值；`deny` 直接抛错，`block` 上报 `branch_suspended(effect_gate)` 并等待 Promote、Discard 或清理释放。模型推理是 PURE 步骤，不经过 effect 闸门。
 - `rebalance` 的 pause/resume 与 extent/effect hold 都由通用层保存和释放；`branch_suspended` / `branch_resumed` 由通用层上报。
@@ -148,7 +150,7 @@ Policy 的 `predict` 通过现有 proposal `payload` 交付预测值。Pi 在实
 
 ### 4.1 Yield 与 Promote 通知
 
-Pi 在权威工具结果完整配对后的 `beforeModelInference` 上报 `model_inference_boundary`。控制面以收到边界时的完成结果为准，依次评估同一 Authority 的候选。Pi 在等待边界完成时将 `Yield` 持久化为原生 `custom_message`，然后把相同内容加到当前模型请求。准入 checkpoint 读取写入后的 session，候选据此建立自己的原生会话。控制面在该轮先处理新候选的建立，再放行权威模型。边界等待的是已完成结果的结算，旧候选的模型和工具可继续执行。
+权威工具批次完整配对后，Pi 在 `beforeModelInference` 最多发送一次 `speculative_admission_request`。控制面以收件时已完成的结果为准，先结算同一 Authority 的候选 `Yield`，再处理这次请求的投机准入和执行放行。仅收集 `Yield` 时，结算后直接批准执行。Pi 在同一次等待期间把通知持久化为原生 `custom_message`，更新本次请求注册的 checkpoint，并把通知加入当前模型上下文。新候选从更新后的 checkpoint 建立会话。在途候选模型和工具可继续执行。
 
 模拟 OpenAI Responses 请求对比使用原生 Authority 的 session ID 作为 `prompt_cache_key` 和 `session_id`。晋升前后键可相同，真实工具结果替换预测值时，序列从该工具输出起分歧。模拟请求可核对键和序列，provider 的缓存命中由实际服务决定。
 

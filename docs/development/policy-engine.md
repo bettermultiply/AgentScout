@@ -8,43 +8,11 @@
 
 ## 1. 已实现的路径
 
-### 纯表达式内存求值与工具错误裁决
+### 求值进程
 
-编译探针检查入口的 Python AST。`admit.opportunity_pass` 必须生成纯表达式树，否则编译返回 `InvalidInput`。其他 Decision 可在无法纯内存求值时回退到 Python 沙箱。可编译的纯表达式树随 `CompiledPolicy` 保存。`LocalPolicy` 将四个端侧 Decision 对应的树和参数交给 Node，并附带可编译的 `select`、`launch`、`predict` 表达式。Rust 和 Node 在内存中执行常量、容器、局部变量、条件、比较、基础算术、常用容器和字符串方法以及简单推导式。两端保持 Python 的真值和短路规则，并校验输入、输出与 JSON 边界。求值中遇到缺少键或类型错误时，错误直接返回给调用方。
+控制面每个 Policy Engine 复用一个 Python 进程。编译固定来源文件并检查语法、入口及函数签名。启动时加载模块，后续调用普通同步函数。Instrumentation 在本地匹配 `admit.opportunity_pass.rules`，其余三个端侧 Decision 使用同一份 Python runner，在 Agent 宿主上复用一个进程，由 Pi 的 `packages/pi-integration/src/policy-worker.ts` 管理。
 
-带导入、复杂语法、包入口或能力调用的绑定仍使用 Python worker。`extent` 可在简单条件中保留对模块内辅助函数的调用位置。只有执行到该表达式时才把整个 Decision 交给 Python worker 重算，遵守 Python 的短路规则。其他 Decision 遇到辅助函数调用继续使用 worker。值超出求值预算、整数或对象身份无法精确处理、Unicode 大小写规则依赖 Python 版本等情形也由 worker 求值。元数据省略时沿用 worker。编译探针在导入 Policy 模块前检查 `admit.opportunity_pass` 中的模型能力引用，授权校验同时禁止将该 Decision 加入 `policy_model_grant.decisions`。
-
-已交付的工具错误仍以 `ActionFinished.status: failed` 记录，其结果同样交给 `match` 和 `dispose`。缺少权威结果时，控制面丢弃存活候选并按需释放父分支的继续执行等待。离线回归覆盖 `bash exit 1` 的两种预测结果，以及缺少权威结果时的候选回收。
-
-### 端到端投机启动耗时
-
-在真实 control plane、Pi SDK、FilesystemBackend 和 `assets/policy/coding` 上，用本机 SSE 假模型重复触发前台验证命令。每次新进程依次测首个机会、同一进程热运行的机会、空闲超过一秒后的机会。前两次错配让父分支恢复，第三次匹配并晋升。以 Chance 的 `speculation_started_at_ms` 和候选首个模型 `action_started.timestamp_ms` 为主指标。
-
-- Runtime TCP 两端启用 `TCP_NODELAY`。基线的权威 `action_started` 到 Runtime `operation_started` 为约 40 ms，符合长度头和 JSON 帧体分两次发送时 Nagle 算法与延迟 ACK 的表现。单独改 TCP 后，环境请求到就绪的 p50 从 43 ms 降到 2 ms。
-- 候选第一步继续正常求值 `extent`。编译探针保留简单条件和短路规则，执行到模块内辅助函数时用隔离 worker 重算。首步模型边界上的 coding `extent` 不需要该辅助函数。带授权的决策仍走原有授权路径。编译时保留沙箱绑定检查。
-- 每个 AST 编译探针结束即回收。原先探针和实际脚本共用十个位置，探针会把已经检查过的 Runtime Decision worker 挤出缓存。真实脚本的绑定检查与后续调用复用原 worker，首个机会到环境请求的 p50 从 49 ms 降到 18 ms。Node worker 此后也改为按 Policy digest 复用共享编译脚本的常驻池，不再按 Decision 各自启动进程。
-
-| Chance start → candidate `action_started`（ms） | 基线 p50 / p95 | 仅 TCP | TCP + extent | 最终 |
-| --- | ---: | ---: | ---: | ---: |
-| 首个机会 | 134 / 136 | 95 / 96 | 56 / 56 | 24 / 26 |
-| 热运行 | 68 / 115 | 31 / 52 | 26 / 34 | 22 / 69 |
-| 空闲后 | 104 / 105 | 63 / 64 | 23 / 25 | 23 / 25 |
-
-每组 5 次，按最近秩计算 p95。最终热运行有一次 Runtime 环境操作耗时 47 ms。临时探针中，Pi extension 绑定等待为 0 ms，`session.continue()` 到模型 hook 为 0–1 ms，基线冷／空闲后的 `extent` worker 请求往返约 36 ms。模型动作到假 provider 的 p50 为 2 ms，错配后从权威工具结束到父分支请求到达 provider 的 p50 为 40 ms。进程启动到权威 `branch_ready` 的 p50 从 1,900 ms 降到 1,846 ms，p95 从 2,052 ms 升到 2,648 ms。按 250 ms 采样，进程树的峰值进程数从 46 降到 37，每次运行的峰值 RSS 合计中位数从约 507 MiB 降到 446 MiB，合计包含共享页。Django `run-S90Enb` 的账本用于定位，表内全部为隔离的 coding fixture 实测。
-
-证据及复现脚本位于 `/var/tmp/ascout-startup.euUADp/`，其中 `summary.json` 包含分阶段原始样本，`ab-*` 保留账本、假 provider 到达时间、工具进程启动时间、进程采样和探针日志。可在仓库根目录运行以下命令。`baseline-bin` 包含修改前的一组 release 二进制。
-
-```sh
-p=/var/tmp/ascout-startup.euUADp
-node "$p/make-bench.mjs" "$p"
-cargo build --offline --release --bins
-mkdir "$p/replay-before" "$p/replay-after"
-BENCH_BIN="$p/baseline-bin/ascout-control-plane" node "$p/bench.mjs" "$p/replay-before"
-node "$p/bench.mjs" "$p/replay-after"
-node "$p/summarize.mjs" "$p/replay-before" "$p/replay-after" > "$p/replay-summary.json"
-```
-
-串行 Rust 测试通过 230 项，Node 离线测试通过 40 项，另有 Filesystem 恢复测试通过。临时 `gate-check.mjs` 使用真实 Pi 与 FilesystemBackend，分别验证首步 `extent` 短路得到 `stop`、调用沙箱辅助函数得到 `stop`，以及 `effect` 阻止候选写入；三项均通过。原始验证命令和日志见同目录的 `verify.sh`、`rust-final-serial.log`、`node-final-serial.log`、`recovery-final.log` 和 `gate-verify.log`。
+宿主在标准输入发送逐行 JSON，Python 通过独立的协议输出返回带长度前缀的 JSON 帧。请求 ID 区分各求值和能力往返。Python 为普通求值和有模型授权的求值分别保留 4 与 16 个线程，各最多接收 32 个未完成请求。模型等待在后台线程进行，普通决策可以同时完成。函数输入和配置为每次调用独有的数据，禁止通过模块全局变量跨请求保存状态。
 
 ### Django 原仓离线回放
 
@@ -64,21 +32,7 @@ node "$p/summarize.mjs" "$p/replay-before" "$p/replay-after" > "$p/replay-summar
 
 原实现通过 `admit.opportunity_pass` 计算 `has_predictor`，构成循环依赖；模型首次请求和工具首次调用都可复现。修复没有改示例 Policy、预测算法、默认配置、control plane 裁决、single-winner 或 commit/discard，没有捕获并转换 Policy 异常。已交付 Policy 的继承、恢复和清理直接决定该事实，无额外缓存。
 
-回归 `tests/predictor-fact.mjs` 使用失败 session 留档 Policy 的完整 files/binding/config 和当前正式 runner 构造端侧脚本，通过真实隔离求值复现两个入口；还检查查询不求值、准入拒绝、空预测、继承/恢复/清理、缺少 predict 入口及异常继续传播。`tests/pi-access.mjs` 的手工 admission fixture 补全 predict 入口，避免把只有 admit/extent 的不完整 fixture 当成具有预测手段。默认 fixture 为 `tests/fixtures/predictor-fact-policy.json`，可通过 `ASCOUT_PREDICTOR_POLICY` 指定同一留档的其它位置。
-
-先红日志 `/tmp/opencode/predictor-fact-fix-20261116/red.log`：原实现 0/3，模型与工具均 `Policy evaluation failed`；首次修复后 `green.log` 3/3。最终命令、短 E2E 和已知未通过检查见 [验证 Workload](reference-workload.md) 的同日修复记录。原真实运行失败记录保留，尚未真实模型 E2E 通过。
-
-`src/control_plane/policy/` 导出的 `PolicyEngine` 可以读取 YAML，检查九类 Decision 的十个函数入口（`admit` 有两个），固定声明的文件内容和各函数的参数，在隔离环境中检查 Python 语法及函数入口，生成 `CompiledPolicy`。纯表达式绑定通过 AST 检查。其他绑定的签名检查会在隔离环境中执行模块顶层代码。编译阶段不调用 Decision 函数体。
-
-`CompiledPolicy` 可用 serde JSON 序列化。`script(decision)` 返回内含固定源码、该函数参数和执行入口的 Python 脚本；`shared_script()` 返回同一 runner 加全部 Decision 绑定的单份脚本，两侧常驻 worker 都用它启动，Node 端按 Decision 字段选择入口。内容摘要覆盖源码、参数、入口、解释器标识、生成脚本使用的 runner 及声明的 `policy_model_grant`。省略授权字段时保留既有摘要算法。摘要不是来源认证，跨侧接收方仍须验证来源。当前接收方需要同版本的 AScout runner 和相同的 Python `sys.version`。这不是对标准库全部文件或动态库内容一致性的证明。
-
-`PolicyEngine::evaluate` 使用已编译结果。可在内存求值的 Decision 直接返回通过校验的结果。Python 求值通过有界 IPC 传递输入和结果。Engine 不创建 Branch、不做效果操作，也不应用返回的选择。解释器身份探针仍为一次性进程。编译摘要绑定 runner 源码，旧 runner 生成的留档须使用对应版本读取，或用当前编译器从 Policy 源码重新生成。
-
-Pi `packages/pi-integration/src/local-policy.ts` 按 Policy digest 复用同一份共享编译脚本的常驻 worker，与 Rust 一致：最多缓存 16 个空闲 worker、最多 64 次并发求值，没有匹配的空闲 worker 时新启动一个，超出并发上限立即报错，超出空闲上限时回收最早归还的 worker。空闲 worker 解引用后不阻止 Node 事件循环退出，进程退出处理器同步杀死进程并删除临时目录，`disposePolicyWorker` 显式释放全部 worker。每个 worker 只在启动时创建 bwrap namespace。保留 1 MiB 输入和响应上限、默认 5 秒求值超时、启动前及运行中取消检查、stderr 排空；失败、超时或取消只杀死该 worker 并等待 close 后清理，其他 worker 不受影响。
-
-常驻 Python worker 先安装 rlimit 与 seccomp，再从内存加载一次当前编译脚本的 Policy 模块并校验入口签名。后续求值复用该入口。Policy 函数不得改变全局状态，沙箱中的 `/tmp` 与 `/dev/shm` 都是只读目录。宿主逐次分配唯一的 `request_id` 并校验能力消息和结果。求值结束时授权立即作废，即使 Policy 保存了旧的 `capabilities` 对象也无法取得新的授权。
-
-Rust `PolicyEngine` 按完整编译脚本借出空闲 worker，空闲池的互斥锁只在借出和归还时短暂持有。进程启动、求值、模型等待与进程回收都在锁外完成。没有匹配的空闲进程时可并行启动新进程。每个引擎最多接受 64 次并发 worker 求值，超出容量立即返回错误。最多缓存 16 个空闲进程，超出时回收最早归还的进程。失败、超时或取消的 worker 会终止并等待退出。Pi 本地执行使用相同的只读挂载和请求 ID 校验。`tests/policy-isolation.mjs` 验证模块复用、只读目录、拒绝过期授权以及取消后重建进程。
+回归 `tests/predictor-fact.mjs` 覆盖已交付的 predictor 事实、查表准入、Python 可行性判断，以及继承、恢复和清理。交付的端侧 runner 只绑定 `admit.feasibility_pass`、`extent` 和 `effect`。
 
 ### Policy 模型授权
 
@@ -98,7 +52,7 @@ policy_model_grant:
 
 真实请求的既有证据 `/tmp/ascout-real.log` 仍可查阅。本轮未运行该脚本，剩余真实请求额度为 0。当时的脚本手工构造 runner 且返回 `{ok:true}`，只证明调用链 smoke，不证明正常 Effect schema 或完整 E2E。
 
-`tests/policy_provider.rs` 覆盖正常 YAML 编译、真实隔离 runner、Rust 进程 IPC、Pi provider 桥及 fake Models。`tests/policy-decision-e2e.mjs` 通过真实 control plane、Pi 与 Filesystem Runtime，使用 loopback OpenAI-compatible SSE 验证两侧授权和 Decision 输入。
+`tests/policy_provider.rs` 覆盖正常 YAML 编译、Python runner、Rust 进程 IPC、Pi provider 桥及 fake Models。`tests/policy-decision-e2e.mjs` 通过真实 control plane、Pi 与 Filesystem Runtime，使用 loopback OpenAI-compatible SSE 验证两侧授权和 Decision 输入。
 
 离线回归通过 `cargo check --all-targets`、`cargo build --bins`、当时的 Rust 测试集 和项目的 Node 离线测试集。Rust 使用 `RUST_TEST_THREADS=1` 串行运行涉及挂载的测试。端到端回归使用本机假模型，其中一笔 `predict` 请求延迟超过 5 秒，以验证声明的超时生效。真实模型请求次数为 0。
 
@@ -112,7 +66,7 @@ control plane 在启动 Adapter 前保存 run 内 `policy.json`，复用 `Compil
 
 `--resume` 无 Policy 参数时读取 run 内 artifact，不重新编译外部源。有显式 Policy 参数时先编译核对 digest，仍使用留档版本；artifact 存在但损坏或绑定不符直接失败。artifact 缺失时要求显式提供 YAML，原 digest 与 Runtime 路径/内容检查通过才保存补充的 artifact，不回退默认策略。现有无 `policy_model_grant` 的产物仍可按原摘要加载。
 
-Runtime 环境变量仍是显式覆盖入口；恢复未指定时使用保存的 Runtime binding，照旧校验路径、内容和能力。普通启动的 Policy Runtime 相对路径仍按启动 cwd 解析，artifact 中另存解析路径，避免误改为 run 目录或 YAML 目录。Runtime 配置文件及环境仍需保留；本轮不复制完整 Runtime。自包含范围为 YAML 与已声明文件，不包括 Python 可执行文件、标准库、动态库、第三方服务或未声明动态依赖；现有隔离与明确拒绝规则不变。
+Runtime 环境变量仍是显式覆盖入口；恢复未指定时使用保存的 Runtime binding，照旧校验路径、内容和能力。普通启动的 Policy Runtime 相对路径仍按启动 cwd 解析，artifact 中另存解析路径，避免误改为 run 目录或 YAML 目录。Runtime 配置文件及环境仍需保留；本轮不复制完整 Runtime。自包含范围为 YAML 与已声明文件，不包括 Python 可执行文件、标准库、动态库、第三方服务或未声明动态依赖。
 
 验证：`cargo check --all-targets`、`cargo build --bins --example policy`、当时的 Policy 集成检查（1/1）、Policy 模块已有测试（3/3）、`node --test tests/recovery-active.mjs`（4/4）通过，无真实模型请求。手构造 `/tmp/opencode/check-policy-record.py` 验证原 YAML/源码逐字一致、声明包相对导入、源删除后求值、已有 artifact 不覆盖及临时文件清理；删除 `/tmp/opencode/recovery-active-owpWLQ/policy` 后不传 Policy/Runtime 覆盖，真实恢复并再次保存通过；追加验证 artifact 篡改、缺失、显式策略 digest 变化、已有运行保护与源码缺失时不发布 artifact/不启动基础设施均通过，最终证据 `/tmp/opencode/policy-record-o7sd7v9d`。该脚本前两轮在恢复握手完成前请求 Shutdown 超时，最终等待本轮 recovery_loaded 后通过；不据此声称启动期退出竞态已修复。
 
@@ -207,20 +161,21 @@ def extent(data, *, policy_config, capabilities):
 
 ## 4. 执行与失败边界
 
-当前支持 Linux，默认使用 `/usr/bin/python3`、`/usr/bin/bwrap` 和 5 秒 wall time；部署方可通过 `PolicyEngine::new` 指定可信的绝对程序路径与超时。所选解释器须适配当前 `/usr/lib`、`/lib`、`/lib64` 标准库及动态库布局。需要系统 `libseccomp.so.2`；缺少工具、namespace 权限或过滤支持时失败，不回退无隔离执行。
+默认使用 `/usr/bin/python3` 和 5 秒求值期限。可用 `ASCOUT_POLICY_PYTHON` 或 `PolicyEngine::new` 选择可信的 Python 解释器。Python 以清空的环境启动并拥有宿主账号的文件和网络权限。只加载可信的 Policy 源码。授权边界控制宿主提供的模型通道，Runtime 的 Branch 环境隔离独立配置。
 
-- 编译探针与每个求值 worker 各使用独立的 bubblewrap namespace。沙箱没有外网、宿主工作区、home、凭证、control plane socket 或 `/proc`。解释器、系统库、固定脚本和沙箱根目录均只读，求值输入通过进程通信传入。
-- 用户模块导入前加载 seccomp，禁止进程／线程创建、执行其他程序、网络 socket、调试其他进程及若干扩权相关系统调用。没有第三方库加载或联网安装路径。
-- 每个 worker 限制地址空间 256 MiB、单文件 1 MiB、文件描述符 32；禁用 core dump。不使用跨请求累计的 CPU 限额，逐次请求由宿主 wall deadline 监督。输入输出分别限 1 MiB；Rust 持久 worker 当前丢弃 stderr，本地 worker 排空 stderr。
-- Python 通过独立 fd 3 返回带长度前缀的 JSON；普通 stdout 重定向为诊断。Rust 检查长度、完整退出、JSON、结果结构及相应成员资格。用户代码可以伪造自己的求值结果，但不能借该通道请求系统操作；输出仍须在受信 Rust 侧检查。
-- 超时、进程崩溃、Python 异常、输入／输出不合法均显式报错，不转换成 `false`、空候选或“安全默认”。超时或超大输出时终止 bubblewrap 并等待退出，其 PID namespace 随之回收。
-- 当前没有异步取消 API、cgroup 总量统计、固定标准库内容摘要、最小动态库文件集或外部能力代理。只读 `/usr/lib` 仍暴露部署方系统库，不适合作为恶意多租户的强化隔离承诺。错误文本可能包含作者主动输出的数据，调用方须限制输入中的敏感内容并控制日志访问。
+每条 IPC 消息上限为 1 MiB。失败、超时或取消撤销本次请求的授权，并解除等待能力响应的 Python 线程。其他请求继续执行。运行中的任意同步 Python 代码无法安全强制中断，持续占用线程会消耗执行容量。解释器退出后，下一次调用会重新建立进程。控制面关闭时回收自己的解释器。
 
-## 5. 验证记录
+## 5. 分支策略便签
 
-2026-10-23 在当前 Linux 主机上完成真实示例验证：九类 Decision 的十个入口均执行 Python；改变 YAML 参数影响结果；原始源码被修改、YAML 被移除后，固定产物仍可求值；重复键、全局参数、别名、缺失 Decision、越界路径、不支持能力和 Fidelity 被拒绝；文件、网络和进程访问探针受限；`print` 不破坏结果管道；无限循环被 CPU 限制终止，长时间 sleep 被 wall time 限制终止；声明的包和文本资源可实际导入及读取。这些不是完整安全审计或性能结论。
+控制面向每次 Policy 求值传入顶层 `data["policy_state"]` 对象。Select 和 Rebalance 使用 Authority 的便签，Predict 和 Launch 使用 Chance 所属分支的便签，Match 和 Dispose 使用正在结算的 Chance 父分支的便签。端侧 Decision 使用原有输入。
 
-实际遇到 bubblewrap 不支持 `--preserve-fds` 的兼容性问题后，通过 Policy 编译复现失败，再改为借标准输出传递结果管道、由可信 bootstrap 分离协议与诊断。测试使用真实 bubblewrap 和 Python，不替换 backend。
+可返回 `{"result": <通常的结果>, "policy_state_patch": {"key": <JSON 值>}}`。控制面验证结果和补丁后，在工作结果有效时对目标分支按键写入。`null` 是普通值。便签的实际变更推进分支版本；基于旧版本的结果及其补丁一同被拒绝，即使便签已改回原值。Coding 的初始基线预测写入当前 task 标识，避免并发机会重复启动同一基线。分支创建时复制父分支便签，丢弃或归档时清理，`/pause` 随 Tree 保存并在恢复时加载。
+
+异步任务只登记与该任务有关的整数版本。验证记录 Authority 身份以及候选、父分支和 Chance 的版本；等待新事实的裁决复用同一组版本。Select、Rebalance 分别按 Chance 或分支过滤过期条目，保留未变更条目。Predict 允许真实动作并行推进：检查 Authority 身份、Runtime 能力和发起分支的角色、假设与便签版本，并要求 Chance 仍处于运行阶段。纯调度标记（例如 Launch 的尝试轮次）不推进 Chance 版本。
+
+`delivered_results` 由控制面维护，记录 Yield 已排入交付和 Part 已应用回执的 Bash 结果，每分支保留最近 32 条。Coding 策略根据结构化命令、执行时间和退出码判断测试覆盖，通知标题只用于呈现。验证启动早于最新编辑时，不能覆盖该编辑。独立的候选实验继续以参考消息交付。
+
+旧 Python `opportunity_pass` 需迁为 YAML `rules`，空列表拒绝全部。每条规则的字段须全部相等，任一规则命中即通过。允许的字段为 `kind`、`name`、`authority`、`produces_result`、`result_pending`、`has_predictor`。更复杂的判断写在 `feasibility_pass`。旧 AST 格式的 `policy.json` 与当前编译产物不兼容，旧快照无法直接跨此版本恢复。
 
 ## Chance id 的当前实现
 
@@ -272,30 +227,26 @@ Coding Policy 可追加 `yield_only: true`、`workspace_base: "initial"` 的 Pro
 
 预测当前工作区的验证命令时，Policy 按时间顺序提供助手文本和最近一次已知验证之后的变更。历史命令即使掩盖了退出码，也可用于识别已知验证；裁决通过或失败则只接受可靠的退出码 0 或 1。无法识别为只读或验证的已结束 bash 调用保守地视为源文件变更。
 
-Coding Policy 的 `launch` 恒为 `True`，控制面可在 `predict` 等待辅助模型时启动 Authority。编译后能确认不依赖 `candidate_view` 的 `launch` 可使用同一调度路径。预测弃权或失败后，控制面仍会释放已启动 Authority 的结果等待点。
+Coding Policy 的 `launch` 恒为 `True`，控制面可在 `predict` 等待辅助模型时启动 Authority。当 `launch` 无需等待本次候选列表时，策略可用 `launch.independent: true` 声明允许并行。预测弃权或失败后，控制面仍会释放已启动 Authority 的结果等待点。
 
 基线分支独立选择验证命令并在完成验证后停止，Authority 的候选仍按原路径执行预测命令并停在下一次模型推理前。候选只有一个验证工具请求，且 Authority 实际发出的整批请求与之完全相同（包括命令、目录及环境准备、工具超时），才可通过完整接受转移原始工具结果和 Runtime 支持的文件效果。控制面在匹配前检查原等待点仍符合接受条件，并在提交时复查。匹配时测试仍在运行，Authority 等待其结果。验收失败时 Authority 运行自己的请求。探索候选若唯一的后续动作是相同的验证调用，且其模型输出只包含该调用，也能使用这条路径。
 
 最后一次修改后的工作区验证覆盖当前命令或主验证命令时，无论测试通过还是失败，Authority 接下来的只读排查都回到 `explore`。调用错误不算完成验证。阶段识别也读取历史记录中旧版已经交付的验证通知。
 
-候选自己修改测试前提之前取得的验证输出由匹配的 Authority 请求获得。对可拆分的复合 Shell 工具结果，`Yield` 和 `Salvage` 仍可交付符合条件的非测试观察。无法安全拆分的输出留在候选历史。候选修改后的实验继续通过既有 `Reference` 路径交付。Pi 支持在权威模型的原批次仍被挂起时，经 `Salvage` 复用其中一项。结构化路径要求权威工具与候选唯一的 `write` 及参数完全一致，其余调用均为路径不重叠的结构化 `read`。Runtime 用已有普通文件检查和冲突检查交付所选文件，并返回 `PartResults`。候选尚在执行时，复用只等待已开始且满足同一匹配约束的调用。
+Coding Policy 可在 Authority 的模型结果仍被挂起时，通过 `Salvage` 复用批次中的一项或多项已完成工具结果。Policy 根据候选已完成、正在执行的工具事实和 Authority 自己的 `tool_calls` 配对。直接 pytest 调用按原参数匹配，并且只能复用批次开头在候选中已执行的连续调用。结构化写入要求完全匹配，并检查同批读取的路径是否重叠，随后只合入所选文件。Authority 可以等待已经开始的匹配工具。
 
-pytest 路径要求 Authority 的原批次按列表顺序包含两个不同的直接 pytest 调用，候选在独立环境中只执行第一个调用。命令与超时等参数按原值匹配。原型识别带 Python 测试路径的字面 `pytest` 或 `python -m pytest` 调用。控制面复查 Authority 的工具事实及候选唯一的调用，Pi 核对挂起的模型等待点、源结果与目标调用。退出码 0 和 1 的原始成功或失败结果均可绑定。
+`ascout_policy.shell_observations` 只为可确认无副作用的字面 `&&` 列表提供部分复用。候选命中失败的前置段时直接返回失败结果。前置段成功时执行剩余段并在候选输出后拼接结果。命中末段时先执行前置段，成功才拼接候选输出。Pi 按 Policy 指定的参数执行并拼接。原型只识别有限的字面只读命令。
 
-Filesystem Runtime 挂起 Authority 并关闭两端的执行准入，在同一次接受操作中检查两端的写入者、Authority 的分叉基线和所有受管挂载的候选变化。只有全部可确认变化落在同一个有已批准 Scope 的挂载上时才通过已有合并与回滚日志发布。可写直通、多个挂载、未覆盖的范围、未排除的写入者和无法确认的状态在发布前拒绝。可信的单 Scope 回执交给 Pi 后，Pi 用 Authority 自己的调用 ID 返回候选的 `content`、`details` 和失败状态，并继续执行 B。Authority session 与 Chance 的唯一赢家语义保持一致。Runtime 明确拒绝或回滚完成时，Authority 继续原批次。发布或回滚结果不确定时，控制面报错并停止交付。
+Runtime 在两端停放后执行文件合并。它先检查所有选中 scope 的冲突，通过后使用同一回滚日志发布。按结果指定的文件依赖使用精确文件列表。控制面按接受回执确认可交付的映射，Pi 使用 Authority 的调用 ID 返回结果。Runtime 明确拒绝或成功回滚时，Authority 继续原批次。发布结果不确定时，控制面停止交付。
 
 `ascout_policy.verification` 识别测试、编译和类型检查命令，也支持 `-k`、单测、可静态确认的 `pytest.main` 和执行 pytest 的 `subprocess` 内联包装。阶段识别可用底层检查和目标范围判断历史命令是否覆盖当前工作，并识别已知的展示、缓存和临时目录包装。接管原始工具结果时使用实际调用参数进行精确匹配。验证命令的退出码被掩盖时，历史识别仍可提取其中的检查命令，但结果不参与验证匹配或已完成验证的判定。其余结果只接受数字退出码 `0` 或 `1`，其他值不计为已完成验证。
 
-Policy 逐步解析验证命令的 `cd`，识别工作区绝对根路径及其可见子目录。策略对进入隐藏目录或离开工作区的比较验证弃权，原命令继续由 Authority 执行。`extent` 从 `process_state.semantic_facts.workspace` 读取工作区路径。只读结果去重将工作区内的绝对 `cd` 和文件参数转换为工作区相对路径，例如 `cd <workspace> && sed ...` 的文件范围可以与 Authority 的相对路径读取合并。
+Policy 逐步解析验证命令的 `cd`，识别工作区绝对根路径及其可见子目录。策略对进入隐藏目录或离开工作区的比较验证弃权，原命令继续由 Authority 执行。`extent` 从 `process_state.semantic_facts.workspace` 读取工作区路径。结构化 `read` 的行比较统一使用工作区内的规范化路径。
 
 工作区验证的候选可继续推理和修改。`Fail` 的预测工具结果本身说明命令失败，要求候选不要重跑该命令，并检查自己认为可能导致测试失败的源码。默认 `fail_candidate_guidance` 使用同一措辞。若从未修改文件，或最后一次修改之后已有成功的工作区验证，`extent` 会在新的验证命令前停止。修改后尚未通过验证的候选可以运行工作区测试。范围上限默认是 12 个完整轮次。
 
 使用 Authority 模型的候选在 `accepted` 裁决下仍可 `Promote`。验证结果命中时，Pi 使用原生工具结果替换候选会话中的占位。快模型候选的 `Yield` 和 `Salvage` 使用 `files: []`，只交付适用的只读结果或诊断。
 
-交付前扫描候选的整批结果。如果一次读取或带文件路径和行号的搜索命中与 Authority 的同一行原文不同，就屏蔽该文件在批次中的所有输出，包括冲突前后取得的不重叠范围。可逐行确认出处的搜索可保留其他文件；可能包含冲突文件的不可分复合输出整条不发；独立结果继续去重和交付。判断冲突只使用 Authority 自己的实际工具输出，并按策略已知的 Authority 最近一次工作区修改划分实际读取版本。确认候选已修改工作区后，Bash 仍可交付标有候选环境的诊断。该诊断不参与文件行比较。
+候选参考信息交付前，Policy 用 Authority 的历史建立只读索引。结构化 `read` 以文件路径和行号去重，可裁剪重叠区间。如果同一行原文冲突，候选批次中该文件的所有结构化读取都不交付。判断冲突时只用 Authority 自己在当前文件版本取得的读取。Authority 的历史保持原样。
 
-Pi 对可观测的 Bash 命令列表在一个 Bash 进程内使用 `DEBUG` trap 标记源码行、上一条退出状态和两个输出流的边界。标记从工具输出移除。结果 `details.shellMarks` 仅存行号、状态和原输出中的 UTF-8 字节区间，无需额外传输输出副本或展开后的参数。`ascout_policy.shell_observations` 对照原命令和这些边界识别实际执行的平面列表，把管道归为一个单元，并区分标准错误和标准输出。行覆盖仍由 `info_match` 从实际输出判断。比如 `2>/dev/null` 后仍可核对 stdout，`>/dev/null` 则不产生可核对的文件内容。
-
-当前实现对可能改变或观察 Bash 跟踪行为的命令跳过标记。复杂控制结构、异步命令、无法匹配的标记以及只有合并输出的历史事件仍按整条调用处理。候选参考筛选会跳过可识别的环境变量倾倒和凭证变量查询。这是基于命令文字的过滤，无法识别任意脚本输出中的秘密。历史的 `readSegments` 兼容路径仍接受原有格式。混合 stdout 与 stderr 的到达顺序遵循现有传输，不能据其推断跨流的写入先后。`node tests/pi-shell-observations.mjs` 用真实 Bash 和本地文件覆盖连续读取去重、临时脚本实验、短路、目录与变量状态、管道和重定向。
-
-Pi 对仅含连续、独立的 `sed -n` 字面文件行范围读取的命令，在同一工具调用内分别执行各段并记录边界。策略用各段的真实输出和命令参数定位文件，短文件和重复文本不影响归属；交付不重新读取文件。其他复合 shell 命令仍走原执行路径，不从混合文本猜边界。失败、截断或无法可靠定位到文件行号的输出不建立冲突证据；已知文件冲突时仍按命令范围屏蔽可能包含该文件的不可分输出。
+Pi 原样执行 Bash 命令。Policy 用整条命令和完整输出去重。含未请求验证且无法安全分离的候选输出留在候选历史。候选修改后的实验仍走 `Reference` 交付。Policy 的文本过滤会跳过可识别的环境变量倾倒和凭证变量查询。
