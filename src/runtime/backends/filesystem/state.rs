@@ -13,8 +13,6 @@ pub(crate) struct MountUnit {
     /// Host lower and publication target. None uses the mount target itself.
     #[serde(default)]
     pub(crate) base: Option<PathBuf>,
-    #[serde(default)]
-    pub(crate) saved_base: Option<PathBuf>,
     pub(crate) upper: PathBuf,
     pub(crate) work: PathBuf,
     /// Immutable lowers in bottom-to-top order, each containing `layer_key/upper`.
@@ -204,7 +202,6 @@ impl EnvironmentMetadata {
                         work: root.join(key).join("work"),
                         target: target.clone(),
                         base: None,
-                        saved_base: None,
                         lower: layers.clone(),
                         layer_key: key.clone(),
                         volume_is_subvolume: true,

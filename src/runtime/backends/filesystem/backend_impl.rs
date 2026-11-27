@@ -199,7 +199,6 @@ impl Backend for FilesystemBackend {
                 MountUnit {
                     target: sandbox.clone(),
                     base: (sandbox != target).then_some(target),
-                    saved_base: None,
                     upper: root.join(&layer_key).join("upper"),
                     work: root.join(&layer_key).join("work"),
                     lower: Vec::new(),
@@ -279,37 +278,12 @@ impl Backend for FilesystemBackend {
         parent: &str,
         child: &str,
     ) -> Result<(), BackendError> {
-        self.branch(parent, child)?;
-        let Some(workspace) = &context.workspace else { return Ok(()) };
-        let workspace = self.config.sandbox_target(workspace).unwrap_or_else(|| workspace.clone());
-        let mut environment = self.lock()?.environments[child].clone();
-        let covering = environment.mounts.values()
-            .filter(|mount| workspace.starts_with(&mount.target))
-            .max_by_key(|mount| mount.target.components().count())
-            .ok_or_else(|| BackendError::new("workspace is outside the isolated mounts"))?;
-        if covering.target != workspace {
-            let relative = workspace.strip_prefix(&covering.target).map_err(error)?;
-            let base = covering.base.as_ref().unwrap_or(&covering.target).join(relative);
-            let key = workspace.display().to_string();
-            let layer_key = format!("workspace/{}", short_hash(&key));
-            let mount = MountUnit {
-                target: workspace.clone(), base: Some(base), saved_base: None,
-                upper: environment.root.join(&layer_key).join("upper"),
-                work: environment.root.join(&layer_key).join("work"),
-                lower: Vec::new(), layer_key, volume_is_subvolume: false,
-            };
-            Self::prepare_mount_dirs(std::slice::from_ref(&mount))?;
-            environment.mounts.insert(key, mount);
+        if context.workspace_base == crate::protocol::contract::WorkspaceBase::Parent
+            && context.base_mark_id.is_none()
+        {
+            return self.branch(parent, child);
         }
-        for mount in environment.mounts.values_mut().filter(|mount| mount.target.starts_with(&workspace)) {
-            let source = mount.saved_base.as_ref().or(mount.base.as_ref()).unwrap_or(&mount.target);
-            let saved = environment.root.join(&mount.layer_key).join("initial-base");
-            clone_upper(source, &saved, self.reflink_available)?;
-            mount.saved_base = Some(saved);
-        }
-        self.persist_environment(&environment)?;
-        self.lock()?.environments.insert(child.into(), environment);
-        Ok(())
+        self.fork_from_base(parent, child, context.workspace_base, context.base_mark_id.as_deref())
     }
 
     fn operate(

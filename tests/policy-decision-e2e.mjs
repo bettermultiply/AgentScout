@@ -220,7 +220,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
         adapter_instance: 'decision-fixture', filesystem: { state_directory: join(root, 'fs'), isolated_paths: [join(root, 'workspace')], passthrough_rw: [root] } }));
     const piDir = join(root, 'pi');
     const agentDir = nativeModels ? relative(process.cwd(), piDir) : piDir;
-    const child = spawnControl(resolve('target/debug/ascout-control-plane'), [root, resolve('../pi'), policyPath,
+    const child = spawnControl(resolve('target/debug/ascout-control-plane'), [root, resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), policyPath,
         '--web', address, '--model', `${provider}/agent`, ...(nativeModels ? [] : ['--models', models]), '--thinking', 'off'], {
         env: { ...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: agentDir, ASCOUT_RUNTIME_CONFIG: runtime }, stdio: ['ignore', 'pipe', 'pipe'],
     });

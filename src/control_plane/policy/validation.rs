@@ -440,35 +440,25 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
             })
         }
         Decision::Predict => {
-            result.get("predict") == Some(&Value::String("branch_model".into()))
-                && result.get("model").is_some_and(Value::is_string)
-                && result.as_object().is_some_and(|object| object.keys().all(|key| ["predict", "model", "thinking", "candidates", "candidate_guidance", "max_candidate_model_steps"].contains(&key.as_str())))
-                && result.get("max_candidate_model_steps").is_none_or(|steps| {
-                    steps.as_u64().is_some_and(|steps| steps >= 1)
-                })
-                && valid_candidate_model(result)
-                && result.get("candidates").is_none_or(|count| {
-                    count.as_u64().is_some_and(|count| (1..=4).contains(&count))
-                })
-                || (result["generation"] == "batch"
+            (result["generation"] == "batch"
                     && result.as_object().is_some_and(|m| m.keys().all(|key| {
-                        ["generation", "proposals", "baseline_verification"].contains(&key.as_str())
+                        ["generation", "proposals"].contains(&key.as_str())
                     }))
-                    && result.get("baseline_verification").is_none_or(|spec| {
-                        spec.as_object().is_some_and(|object| {
-                            object.keys().all(|key| ["model", "thinking", "candidate_guidance", "max_steps"].contains(&key.as_str()))
-                                && spec.get("model").is_some_and(nonblank)
-                                && valid_candidate_model(spec)
-                                && spec.get("candidate_guidance").is_some_and(nonblank)
-                                && spec.get("max_steps").is_none_or(|steps| steps.as_u64().is_some_and(|steps| steps >= 1))
-                        })
-                    })
                     && result["proposals"].as_array().is_some_and(|items| {
                         !items.is_empty() && items.iter().all(|p| {
                             p.as_object().is_some_and(|m| {
-                                m.contains_key("payload")
-                                    && m.keys()
-                                        .all(|k| ["payload", "provenance", "model", "thinking", "candidate_guidance"].contains(&k.as_str()))
+                                m.keys().all(|k| ["payload", "provenance", "model", "thinking", "candidate_guidance", "max_candidate_model_steps", "yield_only", "workspace_base"].contains(&k.as_str()))
+                                    && match m.get("payload") {
+                                        Some(payload) => !payload.is_null(),
+                                        None => ["model", "thinking", "candidate_guidance"].iter().any(|key| m.contains_key(*key)),
+                                    }
+                                    && m.get("max_candidate_model_steps").is_none_or(|v| v.as_u64().is_some_and(|n| n >= 1))
+                                    && m.get("yield_only").is_none_or(Value::is_boolean)
+                                    && match m.get("workspace_base").map(Value::as_str) {
+                                        None | Some(Some("parent")) => true,
+                                        Some(Some("initial")) => p["yield_only"] == true,
+                                        _ => false,
+                                    }
                             }) && valid_candidate_model(p)
                         })
                     }))
@@ -569,7 +559,7 @@ fn nonblank(value: &Value) -> bool {
 }
 
 fn valid_candidate_model(value: &Value) -> bool {
-    value.get("model").is_none_or(Value::is_string)
+    value.get("model").is_none_or(nonblank)
         && value.get("thinking").is_none_or(|level| {
             matches!(level.as_str(), Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh"))
         })
@@ -652,15 +642,15 @@ mod tests {
     }
 
     #[test]
-    fn branch_model_step_limit_is_optional_and_positive() {
-        let mut prediction = json!({"predict": "branch_model", "model": "fixture/candidate"});
+    fn proposal_model_step_limit_is_optional_and_positive() {
+        let mut prediction = json!({"generation": "batch", "proposals": [{"model": "fixture/candidate"}]});
         assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_ok());
         for limit in [json!(1), json!(4), json!(i64::MAX)] {
-            prediction["max_candidate_model_steps"] = limit;
+            prediction["proposals"][0]["max_candidate_model_steps"] = limit;
             assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_ok());
         }
         for limit in [json!(0), json!(-1), json!(1.5), json!("1"), json!(true), Value::Null] {
-            prediction["max_candidate_model_steps"] = limit;
+            prediction["proposals"][0]["max_candidate_model_steps"] = limit;
             assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_err());
         }
     }

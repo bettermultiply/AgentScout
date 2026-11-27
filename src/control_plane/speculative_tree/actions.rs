@@ -3,30 +3,6 @@ use super::*;
 use crate::protocol::contract::RuntimeCapabilities;
 use serde_json::json;
 
-const BASELINE_NOTIFICATION_LIMIT: usize = 12_000;
-
-fn truncate_baseline_notification(text: &str) -> String {
-    let len = text.chars().count();
-    if len <= BASELINE_NOTIFICATION_LIMIT {
-        return text.to_owned();
-    }
-    let mut marker = String::new();
-    let (head, tail) = loop {
-        let available = BASELINE_NOTIFICATION_LIMIT - marker.len();
-        let head = available / 2;
-        let tail = available - head;
-        let omitted = len - head - tail;
-        let next_marker = format!("\n... [truncated {omitted} chars] ...\n");
-        if next_marker == marker {
-            break (head, tail);
-        }
-        marker = next_marker;
-    };
-    let head_end = text.char_indices().nth(head).unwrap().0;
-    let tail_start = text.char_indices().rev().nth(tail - 1).unwrap().0;
-    format!("{}{marker}{}", &text[..head_end], &text[tail_start..])
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolPending {
     pub chance_id: String,
@@ -41,6 +17,8 @@ pub enum ControlOperation {
     Select(Vec<String>),
     Predict(ToolPending),
     Launch(ToolPending),
+    Mark(ToolPending),
+    ReleaseMark(String, String),
     Establish(AgentCommand),
     Validate(String),
     Dispose(String, String),
@@ -61,7 +39,8 @@ impl ControlOperation {
     pub fn branch(&self) -> Option<&str> {
         match self {
             Self::Select(_) | Self::Rebalance => None,
-            Self::Predict(tool) | Self::Launch(tool) => Some(&tool.branch_id),
+            Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.branch_id),
+            Self::ReleaseMark(branch, _) => Some(branch),
             Self::Establish(command) => Some(command.branch_id()),
             Self::Validate(id) | Self::Dispose(id, _) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
             | Self::Promote(id, _) | Self::Terminate(id) | Self::Cleanup(id) => {
@@ -72,7 +51,7 @@ impl ControlOperation {
 
     pub fn chance_id(&self) -> Option<&str> {
         match self {
-            Self::Predict(tool) | Self::Launch(tool) => Some(&tool.chance_id),
+            Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.chance_id),
             _ => None,
         }
     }
@@ -81,10 +60,10 @@ impl ControlOperation {
 #[derive(Serialize)]
 pub enum ControlResult {
     Selected(Vec<String>),
-    Predictions(Vec<Value>, Option<Value>),
+    Predictions(Vec<Value>),
     Abstain(Option<String>),
-    BranchModel(Value),
     Launch(bool),
+    Mark(Option<String>),
     Outcome(Value, Value),
     Disposition(bool, String, Option<String>, Option<u64>),
     AcceptanceDisposition(
@@ -342,7 +321,6 @@ impl SpeculativeTree {
             action_kind,
             parent_action_id,
             timestamp_ms,
-            fast_start,
         } = message
         else {
             return Err(io::Error::new(
@@ -369,7 +347,7 @@ impl SpeculativeTree {
         let branch = self.branch(&branch_id)?;
         // Admission can cross the acceptance pause in transit. The Agent
         // still waits for acceptance before executing this action.
-        if self.baseline_branch.as_deref() == Some(&branch_id) || branch.yield_only || branch.status == BranchStatus::Promoting {
+        if branch.yield_only || branch.status == BranchStatus::Promoting {
             actions.commands.push(self.resolve_pending(
                 &branch_id, &operation_id, json!({"phase":"execute", "speculation_skipped":true}),
             )?);
@@ -387,38 +365,15 @@ impl SpeculativeTree {
         {
             return Ok(actions);
         }
-        let local_id = if let Some(fast) = &fast_start {
-            let id = fast["chance_id"].as_str().filter(|id| {
-                id.strip_prefix("chance-local-").is_some_and(|suffix| {
-                    suffix.len() == 32 && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-                })
-            }).ok_or_else(|| invalid_input("invalid local Chance identity"))?;
-            if action_kind != ActionKind::ToolExecution || checkpoint.is_none()
-                || fast.get("prediction").is_none() || self.chances.contains_key(id)
-                || self.authority_branch_id.as_deref() != Some(&branch_id)
-                || !self.pending_candidates().is_empty() || self.acceptance_in_flight()
-            {
-                return Err(invalid_input("local speculation crossed a conflicting action"));
-            }
-            Some(id.to_owned())
-        } else {
-            None
-        };
         self.mark_operation_requested(&branch_id, &operation_id, OperationKind::Tool)?;
-        let id = self.admit_chance_with_id(
+        self.admit_chance(
             &branch_id,
             &operation_id,
             &tool_name,
             arguments,
             checkpoint,
             Some(timestamp_ms),
-            local_id,
         )?;
-        if let Some(fast) = fast_start {
-            self.change_chance_stage(&id, ChanceStage::Running, "Selected by Agent Adapter")?;
-            self.change_authority_state(&id, AuthorityState::Fetching)?;
-            self.complete_predict(self.tool_pending(&id)?, Ok(ControlResult::Predictions(vec![json!({"payload":fast["prediction"], "provenance":fast["provenance"]})], None)), &mut actions)?;
-        }
         Ok(actions)
     }
 
@@ -448,18 +403,6 @@ impl SpeculativeTree {
         while self.completed_work.len() > 256 {
             self.completed_work.pop_first();
         }
-        // The independent baseline is useful even if the originating opportunity expired.
-        if let (ControlOperation::Predict(tool), Ok(ControlResult::Predictions(_, Some(spec)))) = (&work, &result)
-            && !self.baseline_verification_used && !self.stopping && !self.task_finishing
-            && self.authority_branch_id.as_deref() == Some(tool.branch_id.as_str())
-            && let Some(environment) = self.baseline_environment.take()
-        {
-            let command = self.start_baseline(&tool.branch_id, environment, spec.clone())?;
-            actions.records.push(json!({"message":"baseline_verification_started",
-                "environment_id":self.branches[command.branch_id()].environment_id,
-                "branch_id":command.branch_id()}));
-            self.schedule(ControlOperation::Establish(command), &mut actions);
-        }
         let context = self.policy_work_context.remove(&id);
         if self.work_context_expired(id, &work, context.as_ref()) {
             self.discard_expired_validation(&work, &mut actions)?;
@@ -475,6 +418,26 @@ impl SpeculativeTree {
             }
             ControlOperation::Launch(tool) => {
                 self.complete_launch(tool, result, &mut actions)?;
+            }
+            ControlOperation::Mark(tool) => {
+                match result {
+                    Ok(ControlResult::Mark(mark)) => self.chance_mut(&tool.chance_id)?.base_mark_id = mark,
+                    Err(reason) => {
+                        actions.records.push(json!({"message":"runtime_operation_failed", "chance_id":tool.chance_id,"reason":reason}));
+                        if !self.chance(&tool.chance_id)?.stage.is_terminal() {
+                            self.change_chance_stage(&tool.chance_id, ChanceStage::Discarded(DiscardedReason::Failed), "Cannot mark Environment")?;
+                        }
+                    }
+                    _ => unreachable!(),
+                }
+                if self.chance_waiting_live(self.chance(&tool.chance_id)?) {
+                    self.authorize_authority(&tool.chance_id, &mut actions)?;
+                }
+            }
+            ControlOperation::ReleaseMark(branch, _) => {
+                if let Err(reason) = result {
+                    actions.records.push(json!({"message":"runtime_operation_failed", "branch_id":branch,"reason":reason}));
+                }
             }
             ControlOperation::Rebalance => {
                 self.complete_rebalance(result, &mut actions)?;
@@ -551,91 +514,6 @@ impl SpeculativeTree {
             }
         }
         Ok(actions)
-    }
-
-    fn start_baseline(&mut self, parent: &str, environment: String, mut spec: Value) -> io::Result<AgentCommand> {
-        let branch = format!("candidate-{}-baseline", self.next_generation);
-        self.insert_branch(&branch, None, BranchRole::Candidate, BranchStatus::Created,
-            None, (Some(ActionKind::ModelInference), None))?;
-        self.bind_environment(&branch, environment.clone())?;
-        self.record_runtime_state(&branch, RuntimeExecutionState::EnvironmentRequested)?;
-        let operation_id = "baseline-verification";
-        self.mark_operation_requested(&branch, operation_id, OperationKind::StartCandidate)?;
-        let state = &mut self.branch_mut(&branch)?.execution_state;
-        state.agent = AgentExecutionState::StartRequested;
-        state.turn_active = true;
-        let history = self.transcripts.get(parent).cloned().unwrap_or_default();
-        self.transcripts.insert(branch.clone(), history.clone());
-        let max_steps = spec.as_object_mut().and_then(|spec| spec.remove("max_steps")).unwrap_or(json!(4));
-        self.baseline_verification_used = true;
-        self.baseline_branch = Some(branch.clone());
-        Ok(AgentCommand::StartCandidate {
-            generation: self.branches[&branch].generation,
-            command_id: format!("start-{branch}"), branch_id: branch,
-            environment_id: Some(environment), execution_access: self.baseline_execution_access.take(),
-            parent_branch_id: parent.into(), operation_id: operation_id.into(), tool_name: "model".into(),
-            workspace: self.workspace(), prediction: json!({"kind":"baseline_verification", "max_steps":max_steps}),
-            model_options: spec, checkpoint: None, history,
-        })
-    }
-
-    fn finish_baseline(&mut self, actions: &mut ControlActions) -> io::Result<()> {
-        let Some(id) = self.baseline_branch.as_deref() else { return Ok(()) };
-        let branch = &self.branches[id];
-        if self.pending_work.values().any(|work| work.branch() == Some(id) && matches!(work, ControlOperation::Establish(_))) {
-            return Ok(());
-        }
-        if !self.stopping && !self.task_finishing && branch.status.is_live_candidate()
-            && branch.execution_state.turn_active && !matches!(branch.status,
-                BranchStatus::Blocked(BlockedReason::ExtentReached | BlockedReason::EffectGate))
-        {
-            return Ok(());
-        }
-        let mut results: Vec<_> = self.action_facts.get(id).into_iter().flat_map(|facts| facts.values())
-            .filter(|fact| fact.action_kind == ActionKind::ToolExecution
-                && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed))
-            .filter_map(|fact| {
-                let output = fact.result.as_ref()?;
-                let exit = output["exit_code"].as_i64().or_else(|| output["details"]["exitCode"].as_i64());
-                (output["tool_name"] == "bash").then_some((fact, output, exit))
-            }).collect();
-        results.sort_by_key(|(fact, _, _)| fact.timestamp_ms);
-        let outputs: Vec<_> = results.iter().map(|(_, output, _)| json!({
-            "command":output["arguments"]["command"], "output":output,
-        })).collect();
-        if outputs.is_empty() {
-            actions.records.push(json!({"message":"baseline_verification_failed", "branch_id":id,
-                "environment_id":branch.environment_id,
-                "reason":branch.execution_state.failure.as_deref().unwrap_or("Baseline stopped without completed bash output")}));
-        } else {
-            actions.records.push(json!({"message":"baseline_verification_completed", "branch_id":id,
-                "environment_id":branch.environment_id, "outputs":outputs}));
-            if !self.stopping && let Some(authority) = self.authority_branch_id.clone() {
-                let mut notification = String::from("Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, so it does not reflect your edits and does not touch your workspace.\n");
-                let has_verification = results.iter().any(|(_, _, exit)| matches!(exit, Some(0 | 1)));
-                for (_, output, exit) in results.into_iter()
-                    .filter(|(_, _, exit)| !has_verification || matches!(exit, Some(0 | 1)))
-                {
-                    use std::fmt::Write;
-                    let command = output["arguments"]["command"].as_str().unwrap_or("");
-                    let _ = write!(notification, "\nCommand: {command}\nExit code: {}\nOutput:\n",
-                        exit.map_or_else(|| "unavailable".into(), |code| code.to_string()));
-                    for block in output["content"].as_array().into_iter().flatten() {
-                        if let Some(text) = block["text"].as_str() {
-                            let _ = writeln!(notification, "{text}");
-                        }
-                    }
-                }
-                actions.commands.push(self.resolve_pending(&authority, "baseline-verification",
-                    json!({"phase":"continue", "notification":truncate_baseline_notification(&notification)}))?);
-            }
-        }
-        let id = self.baseline_branch.take().unwrap();
-        if self.branches[&id].status.is_live_candidate() {
-            actions.commands.extend(self.discard_candidate(&id, DiscardedReason::NotSelected,
-                "Baseline verification finished")?);
-        }
-        Ok(())
     }
 
     fn work_context_expired(
@@ -792,34 +670,14 @@ impl SpeculativeTree {
             return Ok(());
         }
         match result {
-            Ok(ControlResult::BranchModel(mut prediction)) => {
-                let count = prediction.get("candidates").and_then(Value::as_u64).unwrap_or(1).clamp(1, 4);
-                if let Some(fields) = prediction.as_object_mut() {
-                    fields.remove("candidates");
-                }
-                for _ in 0..count {
-                    let command = self.start_model_candidate(chance_id, prediction.clone())?;
-                    if let AgentCommand::StartCandidate { branch_id, .. } = &command {
-                        actions.records.push(json!({"message":"candidate_created","branch_id":branch_id,"parent":tool.branch_id,"chance_id":chance_id,"fork_at":self.branches[branch_id].execution_position.transcript_index}));
-                    }
-                    self.schedule(ControlOperation::Establish(command), actions);
-                }
-            }
             Ok(ControlResult::Abstain(reason)) => {
                 self.change_chance_stage(chance_id, ChanceStage::Discarded(DiscardedReason::NotSelected),
                     reason.as_deref().unwrap_or("Policy abstained"))?;
                 self.authorize_authority(chance_id, actions)?;
             }
-            Ok(ControlResult::Predictions(predictions, _)) => {
+            Ok(ControlResult::Predictions(predictions)) => {
                 for prediction in predictions {
-                    let model_options = Value::Object(["model", "thinking", "candidate_guidance"].into_iter()
-                        .filter_map(|key| prediction.get(key).map(|value| (key.into(), value.clone())))
-                        .collect());
-                    let model_options = if model_options.as_object().is_some_and(|options| options.is_empty()) {
-                        Value::Null
-                    } else { model_options };
-                    let command = self.start_candidate_with_provenance(chance_id,
-                        prediction["payload"].clone(), prediction.get("provenance").cloned(), model_options)?;
+                    let command = self.create_candidate(chance_id, &prediction)?;
                     let child = match &command {
                         AgentCommand::StartCandidate { branch_id, .. } => branch_id.clone(),
                         _ => unreachable!(),
@@ -831,8 +689,9 @@ impl SpeculativeTree {
                         "chance_id": chance_id,
                         "fork_at": self.branches[&child].execution_position.transcript_index
                     }));
-                    if !self.chance(&chance_id)?.deferred_environment {
-                        self.schedule(ControlOperation::Establish(command), actions);
+                    actions.commands.push(command);
+                    if prediction["payload"]["kind"] == "predicted_tool_calls" {
+                        self.establish_candidate(&child, actions)?;
                     }
                 }
             }
@@ -865,7 +724,11 @@ impl SpeculativeTree {
             && self.chance_waiting_live(chance);
         match result {
             Ok(ControlResult::Launch(true)) if still_waiting => {
-                self.authorize_authority(chance_id, actions)?;
+                if chance.speculation_kind == Some(ActionKind::ToolExecution) {
+                    self.schedule(ControlOperation::Mark(tool), actions);
+                } else {
+                    self.authorize_authority(chance_id, actions)?;
+                }
             }
             Ok(ControlResult::Launch(_)) => {}
             Err(error) => actions
@@ -989,14 +852,12 @@ impl SpeculativeTree {
                 }
                 self.record_runtime_state(branch, RuntimeExecutionState::Ready)?;
                 let candidate = self.branch(branch)?;
-                if !self.stopping && candidate.deferred_environment && candidate.status.is_live_candidate()
+                if !self.stopping && candidate.status.is_live_candidate()
                 {
                     if let AgentCommand::StartCandidate { operation_id, execution_access, .. } = command {
                         actions.commands.push(self.resolve_pending(branch, &operation_id,
                             json!({"phase":"bind_environment", "environment_id":environment_id, "execution_access":execution_access}))?);
                     }
-                } else if !self.stopping && self.branches[branch].status == BranchStatus::Created {
-                    actions.commands.push(command);
                 }
             }
             Err(reason) => {
@@ -1099,7 +960,14 @@ impl SpeculativeTree {
         let parent = chance.parent_branch_id.clone();
         let operation = chance.operation_id.clone();
         let parent_retired = self.branch(&parent)?.status.is_discarding_or_later();
-        if parent_retired || chance.stage.is_terminal() {
+        let can_replace = chance.branch_ids.iter().any(|id| {
+            self.branches.get(id).is_some_and(|branch| {
+                !branch.yield_only && (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
+            })
+        });
+        if parent_retired || chance.stage.is_terminal()
+            || (chance.authority == AuthorityState::Arrived && !can_replace)
+        {
             if !parent_retired {
                 actions.commands.push(self.resolve_pending(
                     &parent,
@@ -1112,8 +980,8 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    fn establish_local_candidate(&mut self, branch: &str, actions: &mut ControlActions) -> io::Result<()> {
-        let prediction = self.branch_proposal(branch).ok_or_else(|| invalid_input("missing local Proposal"))?.payload.clone();
+    fn establish_candidate(&mut self, branch: &str, actions: &mut ControlActions) -> io::Result<()> {
+        let prediction = self.branch_proposal(branch).ok_or_else(|| invalid_input("missing Proposal"))?.payload.clone().unwrap_or(Value::Null);
         let command = self.candidate_start_command(branch, prediction)?;
         self.record_runtime_state(branch, RuntimeExecutionState::EnvironmentRequested)?;
         self.schedule(ControlOperation::Establish(command), actions);
@@ -1193,6 +1061,7 @@ impl SpeculativeTree {
             .as_ref()
             .is_some_and(|part| part["intent"] == "Salvage");
         let yield_only = branch.yield_only;
+        let unbound = branch.environment_id.is_none();
         let compatible = compatible && !yield_only;
         let stopped = self.yield_candidate_stopped(branch)
             && self.yield_boundary_results.get(&candidate).is_none_or(|ids| {
@@ -1236,7 +1105,7 @@ impl SpeculativeTree {
             return Ok(());
         }
         // A retired candidate can still hand off notifications without reopening acceptance.
-        let retired_salvage = if yield_only && !compatible {
+        let retired_salvage = if (yield_only && !compatible) || unbound {
             part.as_ref().filter(|part| {
                 part["intent"] == "Salvage" && part["results"].as_array().is_some_and(|results| {
                     results.iter().all(|result| result["files"] == json!([]))
@@ -1352,13 +1221,13 @@ impl SpeculativeTree {
     ) -> io::Result<()> {
         let branch = self.branch(&candidate)?;
         let previous_status = branch.status;
-        let unbound_local = branch.deferred_environment && branch.environment_id.is_none();
+        let unbound_local = branch.environment_id.is_none();
         let salvage = part
             .as_ref()
             .is_some_and(|part| part["intent"] == "Salvage");
         if unbound_local && transfer == Some(false) {
-            self.establish_local_candidate(&candidate, actions)?;
-            return Ok(());
+            return self.discard_candidate_and_release(&candidate, DiscardedReason::MatchRejected,
+                "Candidate has no Environment from which to transfer files", actions);
         }
         if let Some(validation_id) = validation_id {
             self.chance_mut(chance_id)?.validation_id = Some(validation_id);
@@ -1707,7 +1576,7 @@ impl SpeculativeTree {
                     parent == &chance.parent_branch_id && operation == &chance.operation_id
                 })
                 || self.pending_work.values().any(|work| match work {
-                    ControlOperation::Launch(tool) => tool.chance_id == id,
+                    ControlOperation::Launch(tool) | ControlOperation::Mark(tool) => tool.chance_id == id,
                     _ => false,
                 })
             {
@@ -1750,7 +1619,6 @@ impl SpeculativeTree {
             return Ok(actions);
         }
         self.check_command_deadlines()?;
-        self.finish_baseline(&mut actions)?;
         if self.stopping {
             actions.commands.extend(self.shutdown_cleanup()?);
         } else if let Some((candidate, record)) = self.pending_acceptance.as_mut() {
@@ -1790,11 +1658,13 @@ impl SpeculativeTree {
                     self.discard_candidate_and_release(&candidate, DiscardedReason::MatchRejected, "Candidate has no remaining results", &mut actions)?;
                     continue;
                 }
-                if branch.deferred_environment
-                    && branch.environment_id.is_none()
+                if branch.environment_id.is_none()
                     && branch.execution_state.runtime == RuntimeExecutionState::EnvironmentRequested
+                    && !self.pending_work.values().any(|work| matches!(work,
+                        ControlOperation::Mark(tool) | ControlOperation::Launch(tool)
+                            if branch.chance_id.as_deref() == Some(&tool.chance_id)))
                 {
-                    self.establish_local_candidate(&candidate, &mut actions)?;
+                    self.establish_candidate(&candidate, &mut actions)?;
                 } else if self.candidate_due(&candidate) {
                     // Apply each verdict before checking the next sibling's live count.
                     let chance = &branch.chance_id;
@@ -1867,37 +1737,5 @@ impl SpeculativeTree {
             }
         }
         Ok(actions)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn complete_validate_ignores_chance_less_baseline_during_disposal() {
-        let mut tree = SpeculativeTree::new("agent-1".into());
-        tree.workspace_root = PathBuf::from("/memory");
-        tree.start_baseline("authority", "runtime".into(), json!({})).unwrap();
-        let baseline = tree.baseline_branch.clone().unwrap();
-        tree.branch_mut(&baseline).unwrap().status = BranchStatus::Running;
-        tree.finish_task();
-        let mut actions = ControlActions::default();
-        tree.schedule(ControlOperation::Dispose(baseline, "preempted".into()), &mut actions);
-        let (work_id, _) = actions.operations.pop().unwrap();
-        tree.complete_work(work_id, Err("candidate Chance is missing".into())).unwrap();
-    }
-
-    #[test]
-    fn baseline_notification_truncation_preserves_utf8_head_and_tail() {
-        let output = format!("{}{}{}", "头".repeat(8_000), "中".repeat(8_000), "尾".repeat(8_000));
-        let truncated = truncate_baseline_notification(&output);
-
-        assert_eq!(truncated.chars().count(), BASELINE_NOTIFICATION_LIMIT);
-        assert!(truncated.starts_with("头头头"));
-        assert!(truncated.ends_with("尾尾尾"));
-        let marker = truncated.lines().nth(1).unwrap();
-        let omitted = output.chars().count() - BASELINE_NOTIFICATION_LIMIT + marker.len() + 2;
-        assert_eq!(marker, format!("... [truncated {omitted} chars] ..."));
     }
 }

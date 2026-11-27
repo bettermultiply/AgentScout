@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 test('native notification waits for the full tool batch, persists once, and never starts a turn',()=>{
-    const pi=resolve('../pi'),directory=mkdtempSync('/var/tmp/pi-notification-');
+    const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'),directory=mkdtempSync('/tmp/pi-notification-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',`
         import assert from 'node:assert/strict';

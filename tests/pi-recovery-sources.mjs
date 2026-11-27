@@ -5,7 +5,7 @@ import {join,resolve} from 'node:path';
 import {test} from 'node:test';
 
 test('native recovery sources remain independently restorable after original and restored execution',()=>{
-    const pi=resolve('../pi');
+    const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
     const script=`
         import assert from 'node:assert/strict';
         import {mkdirSync,readFileSync,unlinkSync} from 'node:fs';
@@ -34,7 +34,7 @@ test('native recovery sources remain independently restorable after original and
         unlinkSync(snapshot.sources[0].file);
         assert.throws(()=>SessionTree.restore(snapshot,SessionManager,directory+'/missing.jsonl'),/ENOENT/);
     `;
-    const directory=mkdtempSync('/var/tmp/pi-recovery-sources-');
+    const directory=mkdtempSync('/tmp/pi-recovery-sources-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',script,directory],{encoding:'utf8',env:{...process.env,PI_CODING_AGENT_DIR:join(directory,'agent'),JITI_FS_CACHE:'false'}});
     } finally {

@@ -34,7 +34,6 @@ export type ExecutionPoint = {
     contractContext?: unknown;
     admit: boolean | (() => boolean);
     admissionFacts?: Record<string, unknown> | (() => Record<string, unknown>);
-    fastStart?: { chanceId: string; start: (prediction: unknown) => void };
     signal?: AbortSignal;
     /** Reconnect an already admitted hook; do not count or admit it twice. */
     admitted?: boolean;
@@ -81,7 +80,8 @@ type BranchState = {
 };
 
 type BranchProgress = {
-    baselineMaxSteps?: number;
+    proposalProvenance?: unknown;
+    workspaceBase?: unknown;
     state: BranchState;
     startedAt: number;
     hookCount: number;
@@ -89,7 +89,7 @@ type BranchProgress = {
     toolExecutions: number;
     failedTools?: number;
     speculationKind?: 'model_inference' | 'tool_execution';
-    predictionKind?: 'predicted_tool_calls' | 'branch_model' | 'tool_result';
+    predictionKind?: 'predicted_tool_calls' | 'tool_result';
     activePostEditTest?: boolean;
     lastAction?: ActionSummary;
     parentStepsCompleted?: number;
@@ -183,47 +183,6 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
     const progress = new Map<string, BranchProgress>();
     const countedHooks = new Set<string>();
 
-    function localInputs(binding: PureDecision, roots: string[]) {
-        const argument = binding.program.argument;
-        function allowed(node: unknown): boolean {
-            if (!Array.isArray(node)) return true;
-            if (node[0] === 'var' && node[1] === argument) return false;
-            if (node[0] === 'index' && Array.isArray(node[1]) && node[1][0] === 'var' && node[1][1] === argument) {
-                const key = node[2];
-                return Array.isArray(key) && key[0] === 'const' && roots.includes(key[1]);
-            }
-            return node.every(allowed);
-        }
-        return allowed(binding.program.body);
-    }
-
-    function fastPrediction(artifact: PolicyArtifact, point: ExecutionPoint) {
-        const request = point.fastStart;
-        if (!request || point.op.authority !== true || [...progress.values()].some(value => value.state.is_candidate)) return;
-        const run = (decision: string, data: unknown, roots: string[]) => {
-            const binding = artifact.pure?.[decision];
-            if (!binding || artifact.policy_model_grant?.decisions.includes(decision) || !localInputs(binding, roots)) return;
-            const inputs = artifact.decision_inputs?.[decision] ?? [];
-            if (inputs.some(path => !roots.includes(path.split('.')[0]))) return;
-            return timedSync(point.branch, decision, point.actionId, () =>
-                traceEvaluation(decision, 'local_fast', () => evaluatePureDecision(binding, decision, data, inputs, point.signal))?.result);
-        };
-        const chance = {chance_id: request.chanceId, tool_name: point.name, arguments: point.arguments ?? {}};
-        try {
-            const selection = run('select', {frontier_view: [chance]}, ['frontier_view']);
-            if (!Array.isArray(selection) || selection.length !== 1 || selection[0] !== request.chanceId) return;
-            if (run('launch', {chance_context: {chance_id: chance.chance_id, tool_name: chance.tool_name}}, ['chance_context']) !== true) return;
-            const result = run('predict', {chance_context: {...chance, kind: 'toolexecution'}, process_context: {}}, ['chance_context']);
-            const proposals = (result as {proposals?: {payload: unknown; provenance?: unknown}[]; abstain?: boolean} | undefined);
-            if (proposals?.abstain === true) return {abstain: true} as const;
-            if (proposals?.proposals?.length === 1) {
-                const proposal = proposals.proposals[0];
-                if (['model', 'thinking', 'candidate_guidance'].every(field => !(field in proposal))) return proposal;
-            }
-        } catch {
-        }
-    }
-
     function newProgress(parent?: BranchState, candidate = false): BranchProgress {
         return {
             state: {
@@ -276,7 +235,8 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                         speculation_kind: branch.speculationKind,
                         yield_only: branch.yieldOnly === true,
                         prediction_kind: branch.predictionKind,
-                        baseline_max_steps: branch.baselineMaxSteps,
+                        proposal_provenance: branch.proposalProvenance,
+                        workspace_base: branch.workspaceBase,
                         active_post_edit_test: branch.activePostEditTest,
                         parent_steps_completed: branch.parentStepsCompleted,
                         next_action: {kind: point.actionKind, name: point.name, arguments: point.arguments ?? {}},
@@ -419,12 +379,14 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                     if (parentPolicy) policies.set(branch, parentPolicy);
                     if (!progress.has(branch)) {
                         const candidate = newProgress(progress.get(parent)?.state, true);
-                        const prediction = command.prediction as {predict?: string; kind?: string; max_steps?: number; active_post_edit_test?: boolean} | undefined;
+                        const prediction = command.prediction as {kind?: string; active_post_edit_test?: boolean} | undefined;
                         candidate.activePostEditTest = prediction?.active_post_edit_test === true;
-                        candidate.baselineMaxSteps = prediction?.kind === 'baseline_verification' ? prediction.max_steps : undefined;
-                        candidate.predictionKind = prediction?.predict === 'branch_model' ? 'branch_model'
-                            : prediction?.kind === 'predicted_tool_calls' ? 'predicted_tool_calls' : 'tool_result';
-                        candidate.speculationKind = candidate.predictionKind === 'tool_result' ? 'tool_execution' : 'model_inference';
+                        candidate.proposalProvenance = command.proposal_provenance;
+                        candidate.workspaceBase = command.workspace_base;
+                        candidate.yieldOnly = command.yield_only === true;
+                        candidate.speculationKind = command.speculation_kind as BranchProgress["speculationKind"];
+                        candidate.predictionKind = prediction == null ? undefined
+                            : prediction.kind === 'predicted_tool_calls' ? 'predicted_tool_calls' : 'tool_result';
                         progress.set(branch, candidate);
                     }
                     if (!effectHolds.has(branch)) effectHolds.set(branch, makeHold());
@@ -536,15 +498,13 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
 
             const admit = typeof point.admit === 'function' ? point.admit() : point.admit;
             const artifact = policies.get(point.branch);
-            if (branch.baselineMaxSteps !== undefined || !admit || !artifact || point.op.has_predictor === false) return { kind: 'allow' };
+            if (branch.yieldOnly === true || !admit || !artifact || point.op.has_predictor === false) return { kind: 'allow' };
             const admission = await localAdmission(point);
             if (!admission.admitted) return { kind: 'allow' };
             const facts = typeof point.admissionFacts === 'function'
                 ? point.admissionFacts()
                 : point.admissionFacts;
-            const prediction = admission.pure ? fastPrediction(artifact, point) : undefined;
-            if (prediction && 'abstain' in prediction) return {kind: 'allow'};
-            const sent = report({
+            await report({
                 message: 'speculative_admission_request',
                 task_id: taskId,
                 policy_digest: artifact.digest,
@@ -554,15 +514,8 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                 name: point.name,
                 arguments: point.arguments,
                 ...facts,
-                ...(prediction && 'payload' in prediction && {fast_start:{chance_id:point.fastStart!.chanceId, prediction:prediction.payload, provenance:prediction.provenance}}),
                 timestamp_ms: now(),
             });
-            if (prediction && 'payload' in prediction) {
-                void sent;
-                point.fastStart!.start(prediction.payload);
-                return { kind: 'allow' };
-            }
-            await sent;
             return { kind: 'admit', policyDigest: artifact.digest };
         },
 

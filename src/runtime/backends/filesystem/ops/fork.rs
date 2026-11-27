@@ -122,6 +122,58 @@ impl FilesystemBackend {
         Ok(result)
     }
 
+    pub(in crate::runtime::backends::filesystem) fn fork_from_base(
+        &self, parent: &str, child: &str, workspace_base: crate::protocol::contract::WorkspaceBase, mark_id: Option<&str>,
+    ) -> Result<(), BackendError> {
+        use crate::protocol::contract::WorkspaceBase;
+        validate_component(child)?;
+        let mut state = self.lock()?;
+        let parent = Self::resolve_environment(&state, parent)?;
+        let mark = match (workspace_base, mark_id) {
+            (WorkspaceBase::Initial, None) => None,
+            (WorkspaceBase::Parent, Some(id)) if parent.marks.values().any(|value| value == id) => {
+                Some(state.snapshots.get(id).filter(|mark| mark.read_only)
+                    .ok_or_else(|| BackendError::new("missing read-only base mark"))?)
+            }
+            _ => return Err(BackendError::new("invalid branch workspace base")),
+        };
+        let root = self.environments_root().join(child);
+        let mut mounts = parent.mounts.clone();
+        for mount in mounts.values_mut() {
+            mount.lower = mark.map_or_else(Vec::new, |mark| Self::snapshot_mount_layers(mark, &parent, mount));
+            mount.upper = root.join(&mount.layer_key).join("upper");
+            mount.work = root.join(&mount.layer_key).join("work");
+            mount.volume_is_subvolume = self.mechanism == FilesystemMechanism::Btrfs;
+        }
+        let environment = Environment {
+            id: child.into(), root: root.clone(), state: EnvironmentState::Available,
+            snapshot_id: Self::snapshot_id_for_child(child), parent_snapshot_id: Some(parent.snapshot_id),
+            base_snapshot_id: mark.map(|mark| mark.snapshot_id.clone()), scopes: parent.scopes,
+            mounts, marks: BTreeMap::new(), workspace_root: parent.workspace_root,
+        };
+        if state.environments.contains_key(child) || path_exists(&root) {
+            return Err(BackendError::new("filesystem environment already exists"));
+        }
+        let units: Vec<_> = environment.mounts.values().cloned().collect();
+        let created = (|| {
+            fs::create_dir_all(&root).map_err(error)?;
+            for mount in units.iter().filter(|mount| mount.volume_is_subvolume) {
+                let volume = mount.volume()?;
+                fs::create_dir_all(volume.parent().unwrap()).map_err(error)?;
+                self.btrfs_create(volume)?;
+            }
+            Self::prepare_mount_dirs(&units)?;
+            self.persist_environment(&environment)
+        })();
+        if let Err(failure) = created {
+            let _ = remove_path(&self.config.btrfs_path, &root, self.uses_btrfs_storage());
+            return Err(failure);
+        }
+        state.environments.insert(child.into(), environment);
+        self.refresh_references(&mut state)?;
+        Ok(())
+    }
+
     fn load_fork_parent(
         &self,
         parent: &str,
@@ -236,7 +288,6 @@ impl FilesystemBackend {
                 let unit = MountUnit {
                     target: mount.target.clone(),
                     base: mount.base.clone(),
-                    saved_base: mount.saved_base.clone(),
                     upper: child_root.join(&mount.layer_key).join("upper"),
                     work: child_root.join(&mount.layer_key).join("work"),
                     lower,

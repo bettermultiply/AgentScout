@@ -6,7 +6,7 @@
 
 Instrumentation 是围绕 Agent 执行环境提供本地管理的责任边界，不另设“端侧管理节点”这一并列组件。它负责管理由 Agent 主进程及其 sub-agent 组成的执行实体，以及这些进程产生的执行活动。Agent 与随附 Instrumentation 在 Branch 隔离环境外的可信宿主运行，由 Runtime 管理生命周期；每个 Agent 在启动时接入该侧，并持有独立的 Agent 执行上下文；每个上下文再通过 Branch 上下文区分不同的逻辑执行延续，并依据 Agent、Branch、operation 归属和 capability 处理事件与控制命令。
 
-Instrumentation 与 control plane 共同完成投机执行：它观察和拦截 Agent 行为，在本侧处理属于本地范围的 Policy Decision，并将依赖全局控制状态或生命周期的决策交由 control plane。Branch 在尚未建立独立 Environment 时只存在于 control plane 视图；一旦建立环境，Branch 的工作区访问、shell、受管子程序和效果在该独占环境执行；Agent 与 Instrumentation 管理上下文留在环境外的可信宿主，由 Runtime 管理生命周期。
+Instrumentation 与 control plane 共同完成投机执行：它观察和拦截 Agent 行为，在本侧处理属于本地范围的 Policy Decision，并将依赖全局控制状态或生命周期的决策交由 control plane。Branch 在尚未绑定独立 Environment 时可以启动会话和模型推理；一旦建立环境，Branch 的工作区访问、shell、受管子程序和效果在该独占环境执行；Agent 与 Instrumentation 管理上下文留在环境外的可信宿主，由 Runtime 管理生命周期。
 
 ### 1.1 职责
 
@@ -16,7 +16,7 @@ Instrumentation 在 Agent 执行过程中落实 Policy Decision 对投机执行�
 
 Instrumentation 负责观察和拦截 Agent 的执行行为，识别 operation 的开始、`pending-result boundary`、完成和 outcome，并处理 Agent 主进程及其 sub-agent 产生的可观察执行活动。它根据本地 Decision 或 control plane 返回结果，允许真实 operation 继续、在执行前挂起或取消，并管理候选 session 的独立执行与接替。
 
-Instrumentation 负责在 Branch-local 状态或受纳管 Effect 发生前识别相应边界，并保持 Branch 管理上下文、事件和控制命令的正确归属。Branch 在尚未建立独立 Environment 时只存在于 control plane 视图，各 Branch 仍保持独立的管理上下文。当某个 Branch 需要独立执行环境时，Instrumentation 向 control plane 请求建立该 Branch 独占的环境，该 Branch 的文件访问和受管进程使用该环境，Agent 与 Instrumentation 不随环境迁入或因挂载切换重启。识别到共享、外部或 Policy 要求纳管的 Effect 时，Instrumentation 在 Effect 发生前将相关请求交给 control plane 处理。真实 operation 保持 once-only，完成后的 outcome 自动归属对应 Branch 并发布到控制路径。
+Instrumentation 负责在 Branch-local 状态或受纳管 Effect 发生前识别相应边界，并保持 Branch 管理上下文、事件和控制命令的正确归属。Branch 在尚未绑定独立 Environment 时可以启动会话和模型推理，各 Branch 仍保持独立的管理上下文。当某个 Branch 需要独立执行环境时，Instrumentation 向 control plane 请求建立该 Branch 独占的环境，该 Branch 的文件访问和受管进程使用该环境，Agent 与 Instrumentation 不随环境迁入或因挂载切换重启。识别到共享、外部或 Policy 要求纳管的 Effect 时，Instrumentation 在 Effect 发生前将相关请求交给 control plane 处理。真实 operation 保持 once-only，完成后的 outcome 自动归属对应 Branch 并发布到控制路径。
 
 ## 2. 接入组件
 
@@ -68,7 +68,7 @@ Interposer 是 Instrumentation 中介入 Agent 执行接缝并落实本地 AScou
 
 属于本地范围的 Decision 由 Interposer 结合当前执行事实直接判断和执行；依赖全局控制状态、资源或 Branch lifecycle 的 Decision，则由 Interposer 通过 ASC-Proxy 将相关事实和请求提交 control plane，并等待 control plane 返回结果或命令。
 
-工具与模型推理都支持 eager 和 speculative-first 两种顺序。eager 在候选运行的同时放行原权威调用；speculative-first 将原权威调用保持在执行前，由独立候选 session 使用预测输入或替代模型先行推进。Policy 根据真实结果或明确的可接受性依据裁决。Full 接受候选 session 作为该 Chance 的后续执行，Part 则保留父 session。全部候选不可接受、预测失败或没有候选时，放行原调用一次。取消与重复命令不能导致重复执行。
+工具与模型推理都支持 eager 和 speculative-first 两种顺序。选中工具机会且放行父工具时，先固定父环境的只读增量基准，再放行；模型推理不等待标记。候选从 checkpoint 启动，首次环境工具等待绑定。没有独立 Environment 的 Full 胜者直接接替父 Environment 的独占绑定。eager 在候选运行的同时放行原权威调用；speculative-first 将原权威调用保持在执行前，由独立候选 session 使用预测输入或替代模型先行推进。Policy 根据真实结果或明确的可接受性依据裁决。Full 接受候选 session 作为该 Chance 的后续执行，Part 则保留父 session。全部候选不可接受、预测失败或没有候选时，放行原调用一次。取消与重复命令不能导致重复执行。
 
 Interposer 还负责在 Branch-local 状态或受纳管 Effect 发生前识别相应边界。需要独立 Branch-local 状态时，它通过 ASC-Proxy 向 control plane 请求建立相应的独立执行环境；识别到共享、外部或 Policy 要求纳管的 Effect 时，它在 Effect 发生前将相关请求提交 control plane。真实 operation 保持 once-only；继续执行时，Interposer 从原调用返回路径取得成功、失败或取消结果，将 outcome 归属对应 Branch 并通过 ASC-Proxy 提交 control plane。Interposer 同时记录本地 Decision 的输入事实、求值内容、Policy 版本、结果和执行上下文。
 

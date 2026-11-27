@@ -132,19 +132,24 @@ ProposalSet = {
 
 显式 `abstain` 将 Chance 收尾为 `Discarded(NotSelected)`，随后真实操作照常执行。批量预测缺少 Proposal 属于 `policy_error`。
 
-每个 `Proposal` 至少包含一个当前 Chance 边界的候选输入：
+每个 `Proposal` 只允许以下字段：
 
 ```text
 Proposal = {
-    payload,
-    provenance?,
-    model?: string,
+    payload?: non-null JSON,
+    provenance?: JSON,
+    model?: nonblank string,
     thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh",
-    candidate_guidance?: nonblank string
+    candidate_guidance?: nonblank string,
+    max_candidate_model_steps?: integer >= 1,
+    yield_only?: boolean = false,
+    workspace_base?: "parent" | "initial" = "parent"
 }
 ```
 
-`payload` 可以是原子值或结构化值；`provenance` 可选，用于记录候选来自模型、规则、历史轨迹或外部系统等来源。结构化计划仍只是边界上的候选输入，实际展开由 candidate Branch 完成。输出可以是单候选、有限候选集、带 Policy 元数据的候选集，或增量生成的候选序列。
+给定 `payload` 时，候选把它当作被拦截动作的假定输出，跳过该动作。省略 `payload` 时，必须提供 `model`、`thinking` 或 `candidate_guidance` 中至少一项；候选自行推理，`match` 从其首个已完成的模型动作读取实际输出，不回填 Proposal。`provenance` 记录候选来源等策略信息。候选从创建起就携带自己的 `(chance_id, proposal_id)` 假设。
+
+`yield_only` 候选不参与 `Promote`。`initial` 表示从本轮开始时的工作区派生，必须同时设置 `yield_only: true`；这类候选只移交通知，不移交文件。
 
 `model`、`thinking`、`candidate_guidance` 配置该候选的推理，模型与思考档位缺省时继承父分支。`Promote` 后恢复权威模型和思考档位，后续推理移除候选指引。
 

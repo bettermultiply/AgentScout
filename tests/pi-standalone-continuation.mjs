@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 test('standalone real Pi resumes assembled history and completes a built-in write tool task using a local fake model',()=>{
-    const pi=resolve('../pi');
+    const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
     const script=`
         import assert from 'node:assert/strict';
         import http from 'node:http';
@@ -57,7 +57,7 @@ test('standalone real Pi resumes assembled history and completes a built-in writ
             assert.ok(SessionManager.open(directory+'/session.jsonl').getEntries().some(e=>e.customType==='async-shutdown-fixture'&&e.data.complete));
         } finally {await session?.abort();session?.dispose();server.closeAllConnections();await new Promise(r=>server.close(r))}
     `;
-    const directory=mkdtempSync('/var/tmp/pi-standalone-');
+    const directory=mkdtempSync('/tmp/pi-standalone-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',script,directory],{encoding:'utf8',timeout:30000,env:{...process.env,PI_CODING_AGENT_DIR:join(directory,'agent'),JITI_FS_CACHE:'false'}});
     } finally {

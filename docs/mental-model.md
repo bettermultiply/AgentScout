@@ -50,7 +50,7 @@ Instrumentation 的 ASC-Proxy 是进程内受管 Unix socket 客户端，管理�
 
 AScout 用三个支撑模型承接不同投机执行策略在预测、验证、拓扑和处置等方面的差异：
 
-- **投机过程与 Policy Decisions**：Edge 是描述投机如何进行的抽象模型，给出通用过程形状，九类 Policy Decision 定义在它之上；它不是运行时对象，没有 id。Edge 的具体实例 Chance 是被 `admit` 接纳的投机机会：从 `admit` 通过时获得 id，直到验证后被接受或抛弃、过程收敛为止；一个 Chance 下可有多个 Proposal 和多个 Branch，运行时 Decision 作用于 Chance。候选 Branch 上再次被接纳的机会与无嵌套时同理，仍是 Chance 模型的具体实例。Branch 承载某次具体执行，Candidate 只是 Branch 角色。开发者可以根据任务、上下文、资源和 Runtime 能力，通过组合 Policy Decision 设计可替换的决策 Policy，并处理多次投机的组合与嵌套。
+- **投机过程与 Policy Decisions**：Edge 是描述投机如何进行的抽象模型，给出通用过程形状，九类 Policy Decision 定义在它之上；它不是运行时对象，没有 id。Edge 的具体实例 Chance 是被 `admit` 接纳的投机机会：从 `admit` 通过时获得 id，直到验证后被接受或抛弃、过程收敛为止；一个 Chance 下可有多个 Proposal 和多个 Branch，候选 Branch 创建时即引用不可变 Proposal；有假定输出时注入它，无假定输出时由候选自行执行。运行时 Decision 作用于 Chance。候选 Branch 上再次被接纳的机会与无嵌套时同理，仍是 Chance 模型的具体实例。Branch 承载某次具体执行，Candidate 只是 Branch 角色。开发者可以根据任务、上下文、资源和 Runtime 能力，通过组合 Policy Decision 设计可替换的决策 Policy，并处理多次投机的组合与嵌套。
 - **状态与效果**：把投机执行过程中需要保护的文件、进程、输入、结果和外部服务交互放入统一的管理框架。Agent Session 内部状态由 Instrumentation 管理；Runtime 提供动作承载和效果边界，根据需要组合隔离、暂存、延迟、阻塞、补偿或清理能力。External Effect Coordinator 属于 Runtime，与 network backend 协同处理本机隔离覆盖不到的外部 API。真实请求先暂存在本机；可模拟时返回明确标记来源的临时结果，不能模拟时在效果边界阻塞 Branch 并保留进展，待其成为权威后发出真实请求并继续，丢弃或前提失效则取消。control plane 只通知相应暂存请求释放或取消，Coordinator 无需为跨 Branch 命令去重掌握整棵树。
 - **Speculation Contract**：约束 Policy、control plane 与 Runtime 之间语义对齐的契约；runtime proxy 负责把 Runtime 的能力、结果和事件接入这条可检查、可执行的路径，并让拒绝或降级原因可见。
 
@@ -81,7 +81,7 @@ Policy Action -> control plane 编排 -> Gateway 送达 -> runtime proxy 接入 
 
 Runtime 内部由 runtime proxy 接入 control plane，backend registry 登记可用 backend 实现、接口与能力声明并核对标准接口，base runtime 创建及回收实例，关联 Environment，管理宿主和环境的启停、保存恢复及操作结果。control plane 按所需能力匹配 Policy 并作出投机裁决。环境保证需要独立验证。agent supervisor 管理 run 唯一的 Agent 与 Instrumentation 宿主，External Effect Coordinator 管理跨出本机隔离边界的外部 API 效果。各组件的责任见 [Runtime 设计](design/runtime.md#runtime-的组件职责)。
 
-Runtime 创建 Environment 并返回身份，control plane 独占绑定 `Branch -> Environment`，每个 Environment 只属于一个 Branch。建立初始环境不预定身份，派生仅指定父 Environment；创建前 Branch 可以无绑定。Instrumentation 把 Branch 映射为 Environment。执行、结果和取消按 Environment 与 operation 关联。Runtime 以独立的 `BackendConnection.id` 标识各实例，使用同一套登记、路由和生命周期管理内置与外部 backend，并维护 Environment 与 Backend instance 的多对多关联。因而不同 Environment 可以分别选择 `fs1/process1` 与 `fs1/process2/network1`，而不把共享的 Backend 内部世界误认为共享 Environment 生命周期。Candidate 建立、Promote、暂停与恢复使用实际返回并保存的 Environment identity，不能以 Branch 或 authority 常量替代。
+Runtime 创建 Environment 并返回身份，control plane 独占绑定 `Branch -> Environment`，每个 Environment 只属于一个 Branch。建立初始环境不预定身份，派生指定父 Environment 和所用基准；候选可先启动会话和模型推理，首次环境工具前绑定。Instrumentation 把 Branch 映射为 Environment。执行、结果和取消按 Environment 与 operation 关联。Runtime 以独立的 `BackendConnection.id` 标识各实例，使用同一套登记、路由和生命周期管理内置与外部 backend，并维护 Environment 与 Backend instance 的多对多关联。因而不同 Environment 可以分别选择 `fs1/process1` 与 `fs1/process2/network1`，而不把共享的 Backend 内部世界误认为共享 Environment 生命周期。Candidate 建立、Promote、暂停与恢复使用实际返回并保存的 Environment identity，不能以 Branch 或 authority 常量替代。
 
 ### 4.2 核心对象与所有权
 

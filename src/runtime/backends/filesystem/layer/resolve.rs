@@ -190,9 +190,7 @@ pub(crate) fn resolve_path_in_layers(
     }
     match resolve_path_in_upper(
         mount
-            .saved_base
-            .as_deref()
-            .or(mount.base.as_deref())
+            .base.as_deref()
             .unwrap_or(&mount.target),
         &lookup,
     )? {

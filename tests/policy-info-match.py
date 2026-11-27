@@ -388,7 +388,7 @@ class InfoMatchTests(unittest.TestCase):
                         status='failed', result={'content': 'verification report'})]
         candidate = {'speculation_kind': 'model_inference', 'yield_only': True,
                      'active_tools': [entries[1]], 'yielded_action_ids': []}
-        proposal = {'provenance': {'kind': 'branch_model'}}
+        proposal = {'model_options': {'thinking': 'low'}}
         data = {'proposal': proposal, 'outcome': outcome, 'match_context': {
             'candidate': candidate, 'candidate_results': entries}}
         for intent, resolution in (('Salvage', 'preempted'), ('Yield', 'rejected')):
@@ -520,13 +520,13 @@ class CodingPolicyTests(unittest.TestCase):
             {'kind': 'assistant_text', 'text': 'Adjust a second file.'},
             {'kind': 'mutation', 'tool': 'edit', 'status': 'succeeded', 'arguments': edit['arguments'], 'output': ''},
         ])
-        result = predict([edit], Fake('"pytest tests"'), baseline_verification_available=True)
-        self.assertEqual(result['baseline_verification']['model'], 'deepseek/deepseek-flash')
+        result = predict([edit], Fake('"pytest tests"'), is_authority=True, runtime_backends=['filesystem'])
+        self.assertEqual(result['proposals'][-1]['model'], 'deepseek/deepseek-flash')
         self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash('pytest tests')])
         many_edits = [self.action(str(i), 'write', {'path': f'src{i}.py'}) for i in range(6)]
         for history in ([edit], many_edits, [baseline, edit]):
             fake = Fake('{"simple_remaining":true}')
-            self.assertEqual(predict(history, fake)['predict'], 'branch_model')
+            self.assertEqual(predict(history, fake)['generation'], 'batch')
             self.assertEqual(len(fake.calls), 1)
             self.assertEqual(predict(history, Fake('null'))['reason'], 'verification_not_ready')
         for no_prediction in (None, 'null', 'pytest tests', '"ls"'):
@@ -534,9 +534,9 @@ class CodingPolicyTests(unittest.TestCase):
         for available in (True, False):
             result = self.decisions['predict']({
                 'history': [edit], 'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
-                'process_context': {'baseline_verification_available': available}},
+                'process_context': {'is_authority': available, 'runtime_backends': ['filesystem']}},
                 policy_config={}, capabilities=Fake(None))
-            self.assertEqual('baseline_verification' in result, available)
+            self.assertEqual(any(p.get('workspace_base') == 'initial' for p in result.get('proposals', [])), available)
         self.assertEqual(predict([edit], Fake(None))['reason'], 'verification_not_ready')
         fake = Fake('"pytest"')
         self.assertTrue(predict([edit], fake, authority_active_tools=[baseline])['abstain'])
@@ -601,24 +601,24 @@ class CodingPolicyTests(unittest.TestCase):
 
         edit = self.action('edit', 'edit', {'path': 'src.py'})
         history = self.action('baseline', 'bash', {'command': preserving})
-        process = {'baseline_verification_available': True}
+        process = {'is_authority': True, 'runtime_backends': ['filesystem']}
         result = self.decisions['predict'](
             {'history': [edit], 'chance_context': {'kind': 'bash', 'arguments': {'command': logged}},
              'process_context': process}, policy_config={}, capabilities={})
-        expected = result['baseline_verification']
-        self.assertEqual(expected['max_steps'], 4)
+        expected = result['proposals'][-1]
+        self.assertEqual(expected['provenance']['max_steps'], 4)
         self.assertNotIn(plain, expected['candidate_guidance'])
         data = {'history': [history, edit], 'chance_context': {'kind': 'model_inference'}, 'process_context': process}
         result = self.decisions['predict_from_history'](data, policy_config={}, capabilities={})
         self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash(preserving)])
-        self.assertEqual(result['baseline_verification'], expected)
+        self.assertEqual(result['proposals'][-1], expected)
         fake = Fake()
         result = self.decisions['predict'](data, policy_config={}, capabilities=fake)
         self.assertEqual(json.loads(fake.prompt.rsplit('\n', 1)[-1])['known_check'], preserving)
         self.assertIn('Prefer covering the relevant modified or affected test files or modules', fake.prompt)
         self.assertNotIn('without log-file redirects', fake.prompt)
         self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash(logged)])
-        self.assertEqual(result['baseline_verification'], expected)
+        self.assertEqual(result['proposals'][-1], expected)
         history['arguments']['command'] = logged
         self.assertEqual(self.decisions['predict_from_history'](data, policy_config={}, capabilities={})
                          ['proposals'][0]['payload']['tool_calls'], [bash(logged)])
@@ -629,7 +629,7 @@ class CodingPolicyTests(unittest.TestCase):
             entry['result']['exit_code'] = code
             entry['status'] = 'failed' if code else 'succeeded'
             return self.decisions['extent']({'process_state': {'steps_completed': steps,
-                'phase': 'model_inference', 'semantic_facts': {'baseline_max_steps': 4},
+                'phase': 'model_inference', 'semantic_facts': {'proposal_provenance': {'kind': 'baseline_verification', 'max_steps': 4}},
                 'result_facts': {'completed_tools': [entry]}}}, policy_config={}, capabilities={})
 
         self.assertEqual(extent(2), 'continue')
@@ -667,11 +667,11 @@ class CodingPolicyTests(unittest.TestCase):
         for predict in ('predict', 'predict_from_history'):
             decision = self.decisions[predict]
             original = decision(data, policy_config=config, capabilities={})
-            self.assertEqual(original['predict'], 'branch_model')
-            self.assertNotIn('candidate_guidance', original)
+            self.assertEqual(original['generation'], 'batch')
+            self.assertNotIn('candidate_guidance', original['proposals'][0])
             guided = {**config, 'explore_candidate_guidance': 'Inspect unread files.'}
             self.assertEqual(decision(data, policy_config=guided, capabilities={}),
-                             {**original, 'candidate_guidance': 'Inspect unread files.'})
+                             {**original, 'proposals': [{**original['proposals'][0], 'candidate_guidance': 'Inspect unread files.'}]})
             verify = {'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}}}
             self.assertEqual(decision(verify, policy_config=guided, capabilities={}),
                              decision(verify, policy_config=config, capabilities={}))
@@ -725,7 +725,7 @@ class CodingPolicyTests(unittest.TestCase):
             'Additional message for reference:', '[Speculative verification output collected on current files]:')}
         for verification in (failed, notice, bare_notice, saved_notice):
             history = [baseline, edit, verification, debug]
-            self.assertEqual(predict(history).get('predict'), 'branch_model')
+            self.assertEqual(predict(history).get('generation'), 'batch')
             self.assertEqual(predict(history + [edit])['reason'], 'verification_not_ready')
             self.assertEqual(predict(history + [edit], {'kind': 'bash', 'arguments': failed['arguments']})
                              ['proposals'][0]['provenance']['phase'], 'post_source_edit')
@@ -883,8 +883,8 @@ class CodingPolicyTests(unittest.TestCase):
     def assert_thinking_off(self, config):
         result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
                                            policy_config=config, capabilities={})
-        self.assertEqual(result['thinking'], 'off')
-        self.assertIsInstance(result['thinking'], str)
+        self.assertEqual(result['proposals'][0]['thinking'], 'off')
+        self.assertIsInstance(result['proposals'][0]['thinking'], str)
 
     def test_yaml_candidate_thinking_is_a_string(self):
         try:
@@ -903,15 +903,15 @@ class CodingPolicyTests(unittest.TestCase):
             self.assertNotIn('safe_result_count', policy['decisions'][decision]['policy_config'])
         result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
                                            policy_config=config, capabilities={})
-        self.assertEqual(result['model'], config['candidate_model'])
-        self.assertEqual(result['thinking'], config['candidate_thinking'])
-        self.assertEqual(result['candidate_guidance'], config['explore_candidate_guidance'])
+        self.assertEqual(result['proposals'][0]['model'], config['candidate_model'])
+        self.assertEqual(result['proposals'][0]['thinking'], config['candidate_thinking'])
+        self.assertEqual(result['proposals'][0]['candidate_guidance'], config['explore_candidate_guidance'])
         self.assertEqual(policy['decisions']['dispose']['policy_config']['max_batch_chars'], 24000)
         verification = self.decisions['predict']({
             'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
-            'process_context': {'baseline_verification_available': True},
+            'process_context': {'is_authority': True, 'runtime_backends': ['filesystem']},
         }, policy_config=config, capabilities={})
-        baseline = verification['baseline_verification']
+        baseline = verification['proposals'][-1]
         self.assertEqual(baseline['model'], config['baseline_candidate_model'])
         self.assertEqual(baseline['thinking'], config['baseline_candidate_thinking'])
         self.assertIsInstance(baseline['thinking'], str)
@@ -957,7 +957,7 @@ class CodingPolicyTests(unittest.TestCase):
                 self.assertEqual(self.extent('model_inference', action, prediction_kind='predicted_tool_calls',
                                              phase=phase), expected)
         self.assertEqual(self.extent('model_inference', {'kind': 'model_inference'},
-                                     prediction_kind='branch_model'), 'continue')
+                                     prediction_kind=None), 'continue')
 
     def test_verification_matching_uses_only_structured_outcome(self):
         def verdict(kind, outcome, command='pytest tests'):

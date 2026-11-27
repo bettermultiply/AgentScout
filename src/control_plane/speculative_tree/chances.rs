@@ -26,29 +26,13 @@ impl SpeculativeTree {
         checkpoint: Option<Value>,
         speculation_started_at_ms: Option<u64>,
     ) -> io::Result<String> {
-        self.admit_chance_with_id(parent, operation_id, tool_name, arguments, checkpoint, speculation_started_at_ms, None)
-    }
-
-    pub(super) fn admit_chance_with_id(
-        &mut self,
-        parent: &str,
-        operation_id: &str,
-        tool_name: &str,
-        arguments: Value,
-        checkpoint: Option<Value>,
-        speculation_started_at_ms: Option<u64>,
-        local_id: Option<String>,
-    ) -> io::Result<String> {
         let parent_chance_id = self.branch(parent)?.chance_id.clone();
         let speculation_kind = self
             .active_actions
             .get(parent)
             .and_then(|actions| actions.get(operation_id))
             .map(|action| action.action_kind);
-        let deferred_environment = local_id.is_some();
-        let chance_id = if let Some(id) = local_id {
-            id
-        } else if let Some(scope) = self.reopened_execution_scope() {
+        let chance_id = if let Some(scope) = self.reopened_execution_scope() {
             format!("chance-{scope}-{}", self.next_chance)
         } else {
             format!("chance-{}", self.next_chance)
@@ -77,9 +61,9 @@ impl SpeculativeTree {
                 validation_id: None,
                 speculation_kind,
                 tool_continuation_pending: false,
-                deferred_environment,
                 continuation_released_by_yield: false,
                 launch_epoch: None,
+                base_mark_id: None,
             },
         );
         self.epoch += 1;
@@ -185,21 +169,6 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn ancestor_assumptions_unresolved(&self, branch: &BranchRecord) -> bool {
-        // A model Branch can block descendant commit before it has a Proposal to record.
-        let mut parent = branch.parent_branch_id.as_deref();
-        while let Some(id) = parent {
-            let Some(ancestor) = self.branches.get(id) else {
-                break;
-            };
-            // A retired authority has Candidate role for history but no unresolved Chance.
-            if ancestor.role == BranchRole::Candidate
-                && ancestor.chance_id.is_some()
-                && self.branch_proposal(id).is_none()
-            {
-                return true;
-            }
-            parent = ancestor.parent_branch_id.as_deref();
-        }
         branch.assumption_set.iter().any(|assumption| {
             Some(&assumption.chance_id) != branch.chance_id.as_ref()
                 && !self.assumption_confirmed(assumption)
@@ -367,6 +336,28 @@ impl SpeculativeTree {
                     ChanceStage::Discarded(DiscardedReason::Failed),
                     "Waiting point is no longer live",
                 )?;
+            }
+            let chance = self.chance(&id)?;
+            let mark_needed = self.pending_work.values().any(|work| {
+                work.chance_id() == Some(&id) || matches!(work, ControlOperation::Establish(
+                    AgentCommand::StartCandidate { branch_id, .. }
+                ) if chance.branch_ids.contains(branch_id))
+            }) || chance.branch_ids.iter().any(|branch_id| {
+                    self.branches.get(branch_id).is_some_and(|branch| {
+                        (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
+                            && branch.environment_id.is_none()
+                            && self.branch_proposal(branch_id).is_some_and(|proposal| {
+                                proposal.workspace_base == crate::protocol::contract::WorkspaceBase::Parent
+                            })
+                    })
+                });
+            if !mark_needed && chance.base_mark_id.is_some() {
+                let chance = self.chance_mut(&id)?;
+                let parent = chance.parent_branch_id.clone();
+                let mark = chance.base_mark_id.take().unwrap();
+                if self.branches.get(&parent).is_some_and(|branch| branch.environment_id.is_some()) {
+                    self.schedule(ControlOperation::ReleaseMark(parent, mark), actions);
+                }
             }
             if let ChanceStage::Discarded(reason) = self.chance(&id)?.stage {
                 self.discard_chance_candidates(&id, reason, "Chance discarded", actions)?;

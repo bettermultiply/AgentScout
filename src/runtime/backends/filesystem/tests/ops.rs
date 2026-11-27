@@ -6,6 +6,39 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 
 #[test]
+fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
+    use crate::protocol::contract::WorkspaceBase;
+
+    let root = temp();
+    let backend = new_backend(root.path());
+    backend.establish("root").unwrap();
+    let base = root.path().join("base");
+    fs::create_dir_all(&base).unwrap();
+    write(&base, "a.txt", "host");
+    let parent_file = upper_at(&backend, "root", &base.join("a.txt"));
+    fs::create_dir_all(parent_file.parent().unwrap()).unwrap();
+    fs::write(&parent_file, "before").unwrap();
+    let mark = backend.mark("root", "chance-1", &[]).unwrap().snapshot_id.unwrap();
+    fs::write(&parent_file, "after").unwrap();
+    backend.fork_from_base("root", "marked", WorkspaceBase::Parent, Some(&mark)).unwrap();
+    backend.fork_from_base("root", "initial", WorkspaceBase::Initial, None).unwrap();
+    backend.discard(&mark, &[]).unwrap();
+    let state = backend.lock().unwrap();
+    let marked = &state.environments["marked"];
+    assert_eq!(marked.base_snapshot_id.as_deref(), Some(mark.as_str()));
+    assert_eq!(marked.parent_snapshot_id.as_deref(), Some(state.environments["root"].snapshot_id.as_str()));
+    assert!(state.environments["root"].marks.is_empty());
+    assert!(state.snapshots.contains_key(&mark));
+    let (mount, relative) = marked.mounts.values().filter_map(|mount| {
+        base.join("a.txt").strip_prefix(&mount.target).ok().map(|path| (mount, path.to_path_buf()))
+    }).max_by_key(|(mount, _)| mount.target.components().count()).unwrap();
+    let layer = mount.lower.last().unwrap();
+    assert_eq!(fs::read_to_string(mount.layer_upper(layer).join(relative)).unwrap(), "before");
+    assert_eq!(fs::read_to_string(parent_file).unwrap(), "after");
+    assert!(state.environments["initial"].mounts.values().all(|mount| mount.lower.is_empty()));
+}
+
+#[test]
 fn filesystem_operation_replays_same_generation_and_rejects_stale_generation() {
     let root = temp();
     let backend = new_backend(root.path());

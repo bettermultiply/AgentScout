@@ -174,9 +174,9 @@ fn remove_entry(path: &Path, mount: u64, btrfs: bool) -> io::Result<()> {
 #[cfg(test)]
 #[test]
 fn scratch_cleanup_removes_readonly_snapshots_during_unwind() {
-    let root = ScratchDir::new("/var/tmp", "ascout-scratch-regression-").unwrap();
+    let root = ScratchDir::new("/tmp", "ascout-scratch-regression-").unwrap();
     if !root.btrfs {
-        eprintln!("SKIP: /var/tmp is not btrfs");
+        eprintln!("SKIP: /tmp is not btrfs");
         return;
     }
     if Command::new("btrfs").arg("version").output().is_err() {

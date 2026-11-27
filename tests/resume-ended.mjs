@@ -85,7 +85,7 @@ test('normal CLI opens finished Pi history and can save and resume its next task
     `);
     function start(runId, holdHistory = false) {
         const entry = holdHistory ? {ASCOUT_AGENT_ENTRY:gatedEntry} : {};
-        const child = spawn('target/debug/ascout-control-plane', [resolve('../pi'), '--web', web.slice(7), ...(runId ? ['--resume', runId] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
+        const child = spawn('target/debug/ascout-control-plane', [resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), '--web', web.slice(7), ...(runId ? ['--resume', runId] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
             env:{...process.env, ...entry, PI_OFFLINE:'1', HOME:`${root}/home`, TMPDIR:`${root}/tmp`, PI_CODING_AGENT_DIR:`${root}/pi`, ASCOUT_RUNTIME_CONFIG:`${root}/runtime.json`}, stdio:['ignore','ignore','pipe'],
         });
         child.log = '';

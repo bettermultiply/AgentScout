@@ -36,10 +36,16 @@ test(`FS backend recovers original Terminal-Bench files with ${scenario}`,{timeo
  t.after(()=>{fake.closeAllConnections();fake.close()});
  const port=await new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
   fs.writeFileSync(root+'/pi/models.json',JSON.stringify({providers:{fixture:{baseUrl:`http://127.0.0.1:${fake.address().port}/v1`,api:'openai-completions',apiKey:'fake',models:['fixture','fast'].map(id=>({id,reasoning:false,input:['text'],contextWindow:32768,maxTokens:256}))}}}));
- for(const name of ['policy.yaml','decisions.py'])fs.copyFileSync(project+'/assets/policy/policy/'+name,root+'/policy/'+name);
-  fs.writeFileSync(root+'/policy/policy.yaml',fs.readFileSync(root+'/policy/policy.yaml','utf8').replace('max_steps: 5','max_steps: 100').replace('max_chances: 0','max_chances: 1').replace('scenarios: []','scenarios: [{when: {kind: model_inference}}]').replace('scenarios: []','scenarios:\n        - when: {tool_name: model}\n          predict: branch_model\n          model: fixture/fast'));
+ for(const name of ['policy.yaml','decisions.py'])fs.copyFileSync(project+'/assets/policy/coding/'+name,root+'/policy/'+name);
+ fs.writeFileSync(root+'/policy/policy.yaml',fs.readFileSync(root+'/policy/policy.yaml','utf8')
+   .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, '')
+   .replaceAll('deepseek/deepseek-flash','fixture/fast')
+   .replace('tool_speculation: true','tool_speculation: false')
+   .replace('active_post_edit_test: true','active_post_edit_test: false')
+   .replace('baseline_enabled: true','baseline_enabled: false')
+   .replace('candidate_count: 1','candidate_count: 1'));
   fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:'127.0.0.1:18180',adapter_instance:'fs',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,filesystem:{state_directory:root+'/fs-state',isolated_paths:[{path:runPath(root, 'workspace'),target:'/app'}],passthrough_rw:[root]}}));
-   const p=spawnControl(project+'/target/debug/ascout-control-plane',[root,project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/pi/models.json'],{env:{...process.env,HOME:root+'/home',USERPROFILE:root+'/home',TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.json'},stdio:['ignore','ignore','pipe']});
+   const p=spawnControl(project+'/target/debug/ascout-control-plane',[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/pi/models.json'],{env:{...process.env,HOME:root+'/home',USERPROFILE:root+'/home',TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.json'},stdio:['ignore','ignore','pipe']});
   p.stderr.on('data',b=>fs.appendFileSync(root+'/stderr.log',b));
   t.after(()=>{if(p.exitCode===null)p.kill('SIGKILL')});
   const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').filter(Boolean).map(s=>JSON.parse(s)):[];
@@ -99,11 +105,7 @@ test(`FS backend recovers original Terminal-Bench files with ${scenario}`,{timeo
     const policyArtifact=JSON.parse(fs.readFileSync(runPath(root, 'policy.json'),'utf8'));
    assert.equal(policyArtifact.version,1,'normal YAML startup writes a compiled Policy artifact');
    assert.equal(typeof policyArtifact.digest,'string');
-   assert.match(policyArtifact.definition,/branch_model/,'compiled Policy enables branch_model');
-   assert.match(policyArtifact.definition,/fixture\/fast/,'compiled Policy selects the candidate model');
-   const predictBinding=policyArtifact.decisions.predict;
-   assert.ok(predictBinding,'compiled Policy contains predict binding');
-    assert.ok(predictBinding.policy_config.scenarios.some(s=>s.when?.tool_name==='model'&&s.predict==='branch_model'&&s.model==='fixture/fast'),'artifact predict scenario selects branch_model fixture/fast for tool_name=model');
+   assert.equal(policyArtifact.decisions.predict.policy_config.candidate_model, 'fixture/fast');
   let leakedBeforePublish=false;
   const watcher=setInterval(()=>{
    if(events().some(e=>e.message==='materialization_started')){clearInterval(watcher);return}
@@ -143,6 +145,8 @@ test(`FS backend recovers original Terminal-Bench files with ${scenario}`,{timeo
      assert.equal(disposition.policy_error,null,'disposition is not a policy error '+label);
      const proposals=observations.filter(e=>e.event==='proposal_added'&&e.chance_id===candidate.chance_id);
      const validations=observations.filter(e=>e.event==='proposal_validated'&&e.chance_id===candidate.chance_id);
+     assert.equal(proposals.length,1,'Proposal exists before the candidate model completes '+label);
+     assert.equal(proposals[0].payload,undefined,'model prediction has no injected payload '+label);
      if(scenario==='match'||scenario==='mismatch'){
       assert.equal(finished.status,'succeeded','candidate model completed '+label);
       assert.equal(proposals.length,1,'real proposal_added (not candidate_created) '+label);
@@ -151,13 +155,13 @@ test(`FS backend recovers original Terminal-Bench files with ${scenario}`,{timeo
       assert.ok(validations[0].sequence>proposals[0].sequence,'Match follows ProposalAdded '+label);
       assert.equal(typeof validations[0].validation_id,'number','Match validation id '+label);
       assert.equal(typeof validations[0].validated_at_ms,'number','Match completion timestamp '+label);
-      const compatible=scenario==='match'&&proposals[0].payload.tool_calls.length>0;
+      const compatible=scenario==='match'&&finished.result.tool_calls?.length>0;
       assert.equal(disposition.verdict,compatible?'compatible':'incompatible','Match verdict '+label);
       assert.equal(disposition.disposition,compatible?'Promote':'Discard','completed candidate disposition '+label);
      }else{
       assert.equal(finished.status,scenario==='fast_failure'?'failed':'cancelled','candidate failure/cancellation fact '+label);
-      assert.equal(proposals.length,0,'unfinished/failed candidate produces no Proposal '+label);
-      assert.equal(validations.length,0,'no Match completion without a Proposal '+label);
+      assert.ok(validations.every(validation => validation.proposal_id === proposals[0].proposal_id),
+          'any validation refers to the original Proposal '+label);
       assert.equal(disposition.verdict,'incompatible','no completed candidate result '+label);
       assert.equal(disposition.disposition,'Discard','failed/late candidate is discarded '+label);
       const authorityFinished=recorded.find(e=>e.message==='action_finished'&&e.branch_id===candidate.parent&&e.action_id===started.action_id);

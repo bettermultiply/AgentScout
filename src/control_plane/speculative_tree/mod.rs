@@ -195,8 +195,6 @@ pub struct BranchRecord {
     pub(crate) assumption_set: Vec<Assumption>,
     #[serde(default)]
     pub(crate) yield_only: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) deferred_environment: bool,
     #[serde(default)]
     pub(crate) yielded_action_ids: BTreeSet<String>,
     #[serde(default)]
@@ -231,7 +229,12 @@ pub struct Assumption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalRecord {
     pub proposal_id: String,
-    pub payload: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub payload: Option<Value>,
+    #[serde(default)]
+    pub yield_only: bool,
+    #[serde(default)]
+    pub workspace_base: crate::protocol::contract::WorkspaceBase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Value>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -265,12 +268,12 @@ pub struct ChanceRecord {
     pub speculation_kind: Option<ActionKind>,
     #[serde(default)]
     pub(crate) tool_continuation_pending: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) deferred_environment: bool,
     #[serde(default)]
     pub(crate) continuation_released_by_yield: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_epoch: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) base_mark_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -326,14 +329,6 @@ pub struct SpeculativeTree {
     pub(crate) history_root_branch_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) authority_branch_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) baseline_environment: Option<String>,
-    #[serde(default)]
-    pub(crate) baseline_verification_used: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) baseline_execution_access: Option<crate::protocol::contract::ExecutionAccess>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    baseline_branch: Option<String>,
     pub(crate) branches: BTreeMap<String, BranchRecord>,
     #[serde(default)]
     pub(crate) chances: BTreeMap<String, ChanceRecord>,
@@ -342,6 +337,8 @@ pub struct SpeculativeTree {
     pub(crate) active_actions: BTreeMap<String, BTreeMap<String, ActionRecord>>,
     #[serde(default)]
     pub(crate) action_facts: BTreeMap<String, BTreeMap<String, ActionFinishedFact>>,
+    #[serde(default)]
+    pub(crate) task_branches: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     policy_binding: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -435,14 +432,11 @@ impl SpeculativeTree {
             run_id: None,
             history_root_branch_id: None,
             authority_branch_id: None,
-            baseline_environment: None,
-            baseline_verification_used: false,
-            baseline_execution_access: None,
-            baseline_branch: None,
             branches: BTreeMap::new(),
             chances: BTreeMap::new(),
             active_actions: BTreeMap::new(),
             action_facts: BTreeMap::new(),
+            task_branches: Vec::new(),
             policy_binding: None,
             runtime_binding: None,
             capability_view: None,

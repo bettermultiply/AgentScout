@@ -4,7 +4,7 @@ import {mkdtempSync,rmSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 
 test('recovery binds auto-loaded resources and external rollback Git identity without resetting workspace',()=>{
- const pi=resolve('../pi'),directory=mkdtempSync('/var/tmp/recovery-binding-');
+ const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'),directory=mkdtempSync('/tmp/recovery-binding-');
  try {
   execFileSync(process.execPath,['--import='+pi+'/packages/coding-agent/src/experimental/source-resolver.ts','--experimental-strip-types','--input-type=module','-e',`
  import assert from 'node:assert/strict';

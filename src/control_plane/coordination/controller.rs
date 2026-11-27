@@ -38,6 +38,25 @@ impl SpeculationCoordinator {
                 .launch_allowed(tree, policy, engine, tool)
                 .map(ControlResult::Launch)
                 .map_err(|error| error.to_string()),
+            ControlOperation::Mark(tool) => {
+                if !capabilities.branch_environment || !capabilities.backends.iter().any(|backend| backend == "filesystem") {
+                    return Ok(ControlResult::Mark(None));
+                }
+                use crate::protocol::contract::ResultStatus;
+                let parent = Self::environment_for(tree, &tool.branch_id)?;
+                let result = runtime.call(parent, Operation::FilesystemMark {
+                    snapshot_id: parent.into(), mark_id: tool.chance_id.clone(), path_scope: vec![],
+                }).map_err(|error| error.to_string())?;
+                match result.status {
+                    ResultStatus::Completed => result.filesystem.and_then(|fs| fs.snapshot_id)
+                        .map(|id| ControlResult::Mark(Some(id))).ok_or("Runtime mark is missing its snapshot ID".into()),
+                    ResultStatus::NotApplicable | ResultStatus::Unsupported => Ok(ControlResult::Mark(None)),
+                    _ => Err(result.reason.unwrap_or("Runtime mark failed".into())),
+                }
+            }
+            ControlOperation::ReleaseMark(branch, id) => call(branch, Operation::FilesystemDiscard {
+                snapshot_id: id.clone(), path_scope: vec![],
+            }),
             ControlOperation::Rebalance => self
                 .rebalance(tree, policy, engine)
                 .map(ControlResult::Rebalance)
@@ -133,17 +152,7 @@ impl SpeculationCoordinator {
             return Ok(ControlResult::Disposition(false, "incompatible".into(), None, None));
         };
         let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
-        let pending = ProposalRecord {
-            proposal_id: format!("proposal-{candidate}"),
-            payload: Value::Null,
-            provenance: None,
-            model_options: Value::Null,
-        };
-        let proposal = match tree.branch_proposal(candidate) {
-            Some(proposal) => proposal,
-            None if chance.speculation_kind == Some(ActionKind::ModelInference) => &pending,
-            None => return Ok(ControlResult::Disposition(false, "incompatible".into(), None, None)),
-        };
+        let proposal = tree.branch_proposal(candidate).ok_or("candidate Proposal is missing")?;
         self.disposition_for_resolution(
             policy,
             engine,
@@ -188,19 +197,19 @@ impl SpeculationCoordinator {
         else {
             return Err("Establish requires a StartCandidate command".into());
         };
-        if let AgentCommand::StartCandidate { environment_id: Some(environment), prediction, .. } = command
-            && prediction["kind"] == "baseline_verification"
-        {
-            let launch = tree.agent_launch_for(branch_id).ok_or("Baseline has no agent launch configuration")?;
-            let result = super::execution::runtime_call(runtime, environment, Operation::OperateEnvironment {
-                command: Vec::new(), cwd: None, agent: Some(launch),
-            }).map_err(|error| error.to_string())?;
-            return Ok(ControlResult::Environment(environment.clone(), result.execution_access));
-        }
         let parent = Self::environment_for(tree, parent_branch_id)?;
-        let result = runtime
-            .branch(parent, tree.agent_launch_for(branch_id))
-            .map_err(|error| error.to_string())?;
+        use crate::protocol::contract::WorkspaceBase;
+        let workspace_base = tree.branch_proposal(branch_id).map_or(WorkspaceBase::Parent, |proposal| proposal.workspace_base);
+        let base_mark_id = (workspace_base == WorkspaceBase::Parent).then(|| {
+            tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_ref())
+                .and_then(|id| tree.chances.get(id)).and_then(|chance| chance.base_mark_id.clone())
+        }).flatten();
+        let agent = tree.agent_launch_for(branch_id);
+        let result = if workspace_base == WorkspaceBase::Parent && base_mark_id.is_none() {
+            runtime.branch(parent, agent)
+        } else {
+            runtime.call(parent, Operation::BranchEnvironment { agent, workspace_base, base_mark_id })
+        }.map_err(|error| error.to_string())?;
         if result.status != crate::protocol::contract::ResultStatus::Completed {
             let reason = result
                 .reason
@@ -546,9 +555,10 @@ impl SpeculationCoordinator {
                     "active_branches": tree.pending_candidates().iter()
                         .map(|id| candidate_summary(tree, &tree.branches[id])).collect::<Vec<_>>(),
                     "authority_active_tools": active_tools(tree, tree.authority_branch_id.as_deref()),
-                    "baseline_verification_available": tree.baseline_environment.is_some()
-                        && !tree.baseline_verification_used
-                        && tree.authority_branch_id.as_deref() == Some(tool.branch_id.as_str()),
+                    "is_authority": tree.authority_branch_id.as_deref() == Some(&tool.branch_id),
+                    "runtime_backends": tree.capability_view().and_then(|view| view.get("backends")),
+                    "task_branches": tree.task_branches.iter().cloned().chain(tree.branches.values().filter(|branch| branch.chance_id.is_some())
+                        .map(|branch| tree.candidate_summary(branch))).collect::<Vec<_>>(),
                     "steps_completed": completed_rounds(tree, &tool.branch_id),
                 },
                 "assumption_set": assumptions,
@@ -562,9 +572,6 @@ impl SpeculationCoordinator {
             data["history"] = json!(branch_history(tree, &tool.branch_id, &tool.operation_id, policy.history_max_entries()));
         }
         let result = self.evaluate(engine, policy, Decision::Predict, &data)?;
-        if result["predict"] == "branch_model" {
-            return Ok(ControlResult::BranchModel(result));
-        }
         if result["abstain"] == true {
             return Ok(ControlResult::Abstain(result["reason"].as_str().map(str::to_owned)));
         }
@@ -574,7 +581,7 @@ impl SpeculationCoordinator {
         let Some(Value::Array(proposals)) = result.remove("proposals") else {
             return Err("Predict result is missing a proposals array".into());
         };
-        Ok(ControlResult::Predictions(proposals, result.remove("baseline_verification")))
+        Ok(ControlResult::Predictions(proposals))
     }
 
     pub(super) fn launch_allowed(
@@ -730,14 +737,14 @@ impl SpeculationCoordinator {
     > {
         let branch = tree.branch(candidate_id)?;
         let parent = tree.chance_parent(branch);
-        let proposal_view = json!({"id": proposal.proposal_id, "payload": proposal.payload, "provenance": proposal.provenance, "model_options": proposal.model_options});
+        let proposal_view = json!({"id": proposal.proposal_id, "payload": proposal.payload, "provenance": proposal.provenance, "model_options": proposal.model_options, "yield_only": proposal.yield_only, "workspace_base": proposal.workspace_base});
+        let candidate_fact = proposal.payload.is_none().then(|| tree.candidate_model_fact(candidate_id)).flatten();
         let mut data = json!({
                 "proposal": proposal_view, "evidence": evidence,
                 "match_context": {
                     "operation_id": operation_id,
-                    "proposal_pending": proposal.payload.is_null(),
-                    "authority": match_facts(tree, parent, operation_id, Some(outcome)),
-                    "candidate": match_facts(tree, Some(candidate_id), operation_id, Some(&proposal.payload)),
+                    "authority": match_facts(tree, parent, operation_id, Some(outcome), None),
+                    "candidate": match_facts(tree, Some(candidate_id), operation_id, proposal.payload.as_ref(), candidate_fact),
                 }
         });
         data["match_context"]["candidate"]["full_acceptance_eligible"] =
@@ -824,9 +831,6 @@ impl SpeculationCoordinator {
         }
         if resolution.is_none() {
             result = self.evaluate(engine, policy, Decision::Match, &data)?;
-            if tree.branch_proposal(candidate_id).is_none() && result["verdict"] == "compatible" {
-                result["verdict"] = json!("indeterminate");
-            }
         }
         let yield_only = branch.yield_only;
         let verdict = result["verdict"]
@@ -889,6 +893,13 @@ impl SpeculationCoordinator {
         {
             part["reuse_tool_result"] = reuse;
         }
+        if proposal.workspace_base == crate::protocol::contract::WorkspaceBase::Initial
+            && (full || part.as_ref().is_some_and(|part| part["results"].as_array().is_some_and(|items| {
+                items.iter().any(|result| result["files"] != json!([]))
+            })))
+        {
+            return Err("initial workspace candidates may only transfer notifications".into());
+        }
         let verdict = if explicit_resolution && action.is_null() {
             "wait".into()
         } else if explicit_resolution && part.is_none() {
@@ -928,8 +939,8 @@ fn completed_rounds(tree: &SpeculativeTree, branch: &str) -> usize {
         && fact.status != ActionStatus::Cancelled
         && models.first().is_none_or(|model| fact.timestamp_ms <= model.timestamp_ms)).count();
     let injected_round = tree.branch_proposal(branch).is_some_and(|proposal| {
-        proposal.payload["kind"] == "predicted_tool_calls"
-            && proposal.payload["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty() && leading_tools >= calls.len())
+        proposal.payload.as_ref().is_some_and(|payload| payload["kind"] == "predicted_tool_calls"
+            && payload["tool_calls"].as_array().is_some_and(|calls| !calls.is_empty() && leading_tools >= calls.len()))
             && (!models.is_empty() || !active_tools)
     });
     usize::from(injected_round) + models.iter().enumerate().filter(|(index, model)| {
@@ -1143,18 +1154,18 @@ fn match_facts(
     branch_id: Option<&str>,
     operation_id: &str,
     result: Option<&Value>,
+    fact: Option<&crate::control_plane::speculative_tree::ActionFinishedFact>,
 ) -> Value {
     let branch = branch_id.and_then(|id| tree.branches.get(id));
     let usage = branch_id.and_then(|id| tree.model_usage.get(id));
-    let fact = branch_id
+    let fact = fact.or_else(|| branch_id
         .and_then(|id| tree.action_facts.get(id))
-        .and_then(|facts| facts.get(operation_id));
+        .and_then(|facts| facts.get(operation_id)));
     let fact_result = fact.and_then(|item| item.result.as_ref());
     let fact_evidence = fact.and_then(|item| item.evidence.as_ref());
     let selected_result = result
         .filter(|value| !value.is_null())
-        .or(fact_result)
-        .or_else(|| branch_id.and_then(|id| tree.candidate_outcome(id)));
+        .or(fact_result);
     let selected_evidence =
         fact_evidence.or_else(|| branch_id.and_then(|id| tree.candidate_evidence(id)));
     let selected_tool_calls = fact

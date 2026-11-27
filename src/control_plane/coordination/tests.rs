@@ -38,7 +38,6 @@ fn waiting() -> AgentMessage {
         name: "tool".into(),
         arguments: json!({}),
         checkpoint: None,
-        fast_start: None,
         timestamp_ms: 0,
     }
 }
@@ -112,7 +111,7 @@ fn held_authority_candidate_can_be_validated_without_parent_result() {
         tree.change_chance_stage("chance-1", ChanceStage::Running, "selected")
             .unwrap();
         let command = if kind == ActionKind::ModelInference {
-            tree.start_model_candidate("chance-1", json!({"predict":"branch_model","model":"fake"}))
+            tree.create_candidate("chance-1", &json!({"model":"fake"}))
         } else {
             tree.start_candidate("chance-1", json!("guess"))
         }
@@ -182,10 +181,7 @@ fn held_authority_four_launch_paths_promote_or_fallback_once() {
                 tree.change_chance_stage("chance-1", ChanceStage::Running, "selected")
                     .unwrap();
                 let command = if kind == ActionKind::ModelInference {
-                    tree.start_model_candidate(
-                        "chance-1",
-                        json!({"predict":"branch_model","model":"fake"}),
-                    )
+                    tree.create_candidate("chance-1", &json!({"model":"fake"}))
                 } else {
                     tree.start_candidate("chance-1", json!("guess"))
                 }
@@ -193,6 +189,7 @@ fn held_authority_four_launch_paths_promote_or_fallback_once() {
                 let AgentCommand::StartCandidate { branch_id, .. } = command else {
                     unreachable!()
                 };
+                tree.bind_environment(&branch_id, "bound-child".into()).unwrap();
                 tree.handle_message(AgentMessage::BranchStarted {
                     branch_id: branch_id.clone(),
                 })
@@ -233,6 +230,11 @@ fn held_authority_four_launch_paths_promote_or_fallback_once() {
                 let actions = tree
                     .complete_work(launch, Ok(ControlResult::Launch(eager)))
                     .unwrap();
+                let mut actions = actions;
+                for (id, work) in std::mem::take(&mut actions.operations) {
+                    assert!(matches!(work, ControlOperation::Mark(_)));
+                    actions.commands.extend(tree.complete_work(id, Ok(ControlResult::Mark(None))).unwrap().commands);
+                }
                 let executes = |actions: &ControlActions| {
                     actions.commands.iter().filter(|c| matches!(c, AgentCommand::ResolvePending { outcome: Some(value), .. } if value["phase"] == "execute")).count()
                 };
@@ -696,7 +698,7 @@ fn interrupt_invalidates_a_prediction_already_in_flight() {
     let actions = tree
         .complete_work(
             predict,
-            Ok(ControlResult::Predictions(vec![json!({"payload":"guess"})], None)),
+            Ok(ControlResult::Predictions(vec![json!({"payload":"guess"})])),
         )
         .unwrap();
     assert!(actions.operations.is_empty());
@@ -755,7 +757,6 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
         name: tool_name,
         arguments,
         checkpoint,
-        fast_start: None,
         timestamp_ms: 0,
     })
     .unwrap();
@@ -795,6 +796,7 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
             branch_id: branch_id.clone(),
         })
         .unwrap();
+        tree.bind_environment(&branch_id, "bound-child".into()).unwrap();
         tree.record_authority_outcome("chance-1", json!("real result"), None)
             .unwrap();
         let mut actions = ControlActions::default();
@@ -1356,8 +1358,8 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
         Some("runtime-returned-child")
     );
     assert!(
-        matches!(&actions.commands[0], AgentCommand::StartCandidate { environment_id: Some(id), execution_access: Some(access), .. }
-            if id == "runtime-returned-child" && &access.environment_id == id && access.address == "/fixture/runtime-command.sock")
+        matches!(&actions.commands[0], AgentCommand::ResolvePending { outcome: Some(value), .. }
+            if value["phase"] == "bind_environment" && value["environment_id"] == "runtime-returned-child" && value["execution_access"]["address"] == "/fixture/runtime-command.sock")
     );
     let calls = recorded.lock().unwrap();
     assert_eq!(calls.len(), 1);
@@ -1365,7 +1367,7 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
         Some(calls[0].0.as_str()),
         tree.branches["authority"].environment_id.as_deref()
     );
-    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, preserve_workspace: None });
+    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, workspace_base: Default::default(), base_mark_id: None });
     session.shutdown().unwrap();
     client.join().unwrap();
 }

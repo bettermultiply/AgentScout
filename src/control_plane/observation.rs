@@ -95,8 +95,8 @@ pub enum ObservationContent {
     },
     ProposalAdded {
         chance_id: String,
-        proposal_id: String,
-        payload: Value,
+        #[serde(flatten)]
+        proposal: super::speculative_tree::ProposalRecord,
     },
     AuthorityChanged {
         branch_id: String,
@@ -259,13 +259,9 @@ impl StateEventSet {
                         chance.authority_state = *state;
                     }
                 }
-                ObservationContent::ProposalAdded {
-                    chance_id,
-                    proposal_id,
-                    ..
-                } => {
+                ObservationContent::ProposalAdded { chance_id, proposal } => {
                     if let Some(chance) = chances.iter_mut().find(|c| &c.chance_id == chance_id) {
-                        chance.proposal_ids.push(proposal_id.clone());
+                        chance.proposal_ids.push(proposal.proposal_id.clone());
                     }
                 }
                 ObservationContent::BranchCreated {

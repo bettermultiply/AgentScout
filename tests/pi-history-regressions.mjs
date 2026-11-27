@@ -3,9 +3,9 @@ import { execFileSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-const pi=resolve('../pi');
+const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
 function check(script) {
-    const directory=mkdtempSync('/var/tmp/pi-history-review-');
+    const directory=mkdtempSync('/tmp/pi-history-review-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',`
         import assert from 'node:assert/strict';

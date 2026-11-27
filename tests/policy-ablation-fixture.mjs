@@ -42,14 +42,14 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
     const main = verified('cd ./src && pytest tests');
     const failure = {...main, status: 'failed'};
     const config = {candidate_model: 'fixture/fast'};
-    assert.deepEqual(predict([], model, config), {predict: 'branch_model', model: 'fixture/fast', thinking: 'off'});
+    assert.deepEqual(predict([], model, config), {generation: 'batch', proposals: [{model: 'fixture/fast', thinking: 'off'}]});
     assert.deepEqual(predict([edit]), {abstain: true, reason: 'modify_early'});
     const early = {...config, speculate_early_modify: true, candidate_thinking: 'low'};
-    const expected = {predict: 'branch_model', model: 'fixture/fast', thinking: 'low'};
+    const expected = {generation: 'batch', proposals: [{model: 'fixture/fast', thinking: 'low'}]};
     const simple = '{"simple_remaining":true}';
     assert.deepEqual(predict([edit], model, early, {}, simple), expected);
     assert.deepEqual(predict([edit], model, {...early, early_modify_candidate_model: 'fixture/verify',
-        early_modify_candidate_thinking: false}, {}, simple), {...expected, model: 'fixture/verify', thinking: 'off'});
+        early_modify_candidate_thinking: false}, {}, simple), {...expected, proposals: [{model: 'fixture/verify', thinking: 'off'}]});
     for (const branch of [{speculation_kind: 'model_inference'},
         {proposal_provenance: {kind: 'active_post_edit_test'}}]) {
         assert.ok(predict([edit], model, early, {active_branches: [branch]}).abstain);
@@ -75,8 +75,8 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
         assert.ok(predict([verified(command, {status: 'failed'}), edit]).abstain, command);
     }
     assert.equal(predict([failure, edit], bash(main.arguments.command)).proposals.length, 2);
-    assert.equal(predict([failure, edit, main]).predict, 'branch_model');
-    assert.equal(predict([edit, failure, read('a'), {kind: 'model_inference'}, read('b')]).predict, 'branch_model');
+    assert.equal(predict([failure, edit, main]).generation, 'batch');
+    assert.equal(predict([edit, failure, read('a'), {kind: 'model_inference'}, read('b')]).generation, 'batch');
 });
 
 test('comparison verification accepts dot-prefixed directories inside the workspace', () => {
@@ -96,13 +96,13 @@ test('an active explorer only suppresses exploration predictions', () => {
     const explore = {branch_id: 'explorer', speculation_kind: 'model_inference', yield_only: false};
     const context = {active_branches: [explore]};
     assert.deepEqual(predict([], model, {}, context), {abstain: true, reason: 'active_explore_branch'});
-    assert.equal(predict([], model, {}, {active_branches: [{...explore, speculation_kind: 'tool_execution'}]}).predict, 'branch_model');
-    assert.equal(predict([], model, {}, {active_branches: [{...explore, proposal_provenance: {kind: 'active_post_edit_test'}}]}).predict, 'branch_model');
+    assert.equal(predict([], model, {}, {active_branches: [{...explore, speculation_kind: 'tool_execution'}]}).generation, 'batch');
+    assert.equal(predict([], model, {}, {active_branches: [{...explore, proposal_provenance: {kind: 'active_post_edit_test'}}]}).generation, 'batch');
     const draining = {...explore, yield_only: true, active_tools: [{tool_name: 'bash', arguments: {command: 'pytest running'}}]};
     const process = {active_branches: [draining], authority_active_tools: [{tool_name: 'bash', arguments: {command: 'pytest authority'}}]};
     const defaultPrediction = predict([], model, {}, process);
-    assert.equal(defaultPrediction.predict, 'branch_model');
-    assert.equal(defaultPrediction.candidate_guidance, undefined);
+    assert.equal(defaultPrediction.generation, 'batch');
+    assert.equal(defaultPrediction.proposals[0].candidate_guidance, undefined);
     const previous = verified('pytest tests', {status: 'failed'});
     assert.equal(predict([previous, edit], model, {}, context, '"pytest tests"').proposals[0].provenance.kind, 'active_post_edit_test');
     assert.equal(predict([edit], bash('pytest'), {}, context).proposals[0].provenance.phase, 'post_source_edit');
@@ -110,7 +110,7 @@ test('an active explorer only suppresses exploration predictions', () => {
 
 test('shell history only exempts recognized read-only commands and verification', () => {
     for (const command of ['cat src.py', 'git diff', 'pytest tests']) {
-        assert.equal(predict([verified(command)]).predict, 'branch_model', command);
+        assert.equal(predict([verified(command)]).generation, 'batch', command);
     }
     for (const command of ['echo hi > a.py', 'echo hi >> a.py', 'sed -i s/x/y/ a.py',
         'perl -pi -e s/x/y/ a.py', 'git apply changes.diff', 'cat a.py | tee b.py', 'inspect-tool src.py', `python -c 'print(1)'`,
@@ -177,7 +177,7 @@ test('verification bets use native output and independent model settings', () =>
     assert.deepEqual(bets([verified('pytest tests -k smoke'), edit], 'pytest tests'), [false, true]);
     baseline([edit, verified('pytest tests -k smoke')]);
     const spec = predict([edit], bash('pytest unrelated'), {candidate_model: 'fixture/fast', candidate_thinking: 'low'},
-        {baseline_verification_available: true}).baseline_verification;
+        {is_authority: true, runtime_backends: ['filesystem']}).proposals.at(-1);
     assert.equal(spec.model, 'fixture/fast');
     assert.equal(spec.thinking, 'low');
     assert.doesNotMatch(spec.candidate_guidance, /pytest unrelated/);

@@ -15,8 +15,15 @@ fn operation_context(environment_id: &str, request: &OperationRequest) -> Backen
         environment_id: environment_id.to_string(),
         parent_environment_id: None,
         workspace: match &request.operation {
-            Operation::BranchEnvironment { preserve_workspace, .. } => preserve_workspace.clone(),
             Operation::OperateEnvironment { cwd, .. } => cwd.clone(),
+            _ => None,
+        },
+        workspace_base: match &request.operation {
+            Operation::BranchEnvironment { workspace_base, .. } => *workspace_base,
+            _ => WorkspaceBase::Parent,
+        },
+        base_mark_id: match &request.operation {
+            Operation::BranchEnvironment { base_mark_id, .. } => base_mark_id.clone(),
             _ => None,
         },
         target_mount_pid: None,

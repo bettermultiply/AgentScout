@@ -64,16 +64,11 @@ Branch cancellation 与 Execute 使用同一 admission 锁：开始取消时推�
 
 通用层不读取 Pi 的消息结构、checkpoint、session、SDK、模型对象，也不读取 NLE 专有字段。Pi 把 `checkpoint` 作为不透明的 admission fact 交给通用层，通用层只把它原样放进 `speculative_admission_request`，不解释其内容。
 
-## 2.1 模型投机（`branch_model`）当前语义
+## 2.1 候选会话启动
 
-这条路径与工具等待路径不同，但已经有明确的接入顺序：
+`StartCandidate` 到达后，Pi 从注册的 checkpoint 创建候选会话，不等独立环境。有 `payload` 时在模型边界追加假定助手消息，在工具边界追加假定工具结果并配对同批结果。无 `payload` 时从模型 checkpoint 执行推理；若从工具边界开始，回到产生该批工具调用的助手消息之前。候选模型、思考档位和指引沿用 Proposal 配置，指引只进入模型请求，不写入会话。
 
-1. Pi 在真正调用 `streamSimple` 前执行模型推理前 Hook，登记模型 action、checkpoint 和模型上下文；`message_start` 只是 SDK 的消息边界，不能替代这个 Hook。
-2. Hook 通过当前 Policy 的 `admit.opportunity_pass`／`admit.feasibility_pass` 判断是否有机会。Policy 的 `predict` 返回 `branch_model` 及候选模型（当前实现从 Policy artifact 的场景选择该模型），而不是由 control plane 或 Pi 硬编码模型选择。
-3. control plane 先按该等待点建立候选 Branch，再让候选使用指定模型继续推理；候选模型产生的 assistant 结果中，完整的 `tool_calls` 列表是比较输入。当前语义不是先创建一个只作占位的 Proposal 再补候选产出：候选先启动，模型完成后才以完整调用列表形成可比较的结果。
-4. 完整列表参与匹配：调用名称、参数以及调用数量／顺序均属于候选与权威模型调用列表的比较范围；不能只比较第一个调用，也不能用普通文本、思考文本或其他 assistant 输出判定命中。未满足确定等价规则的调用列表不能 Promote。
-5. `predict` 可以为候选返回 `candidate_guidance`。Pi 只将该文本加入候选模型的单次请求，不把它写入公共提示或会话历史。候选恢复为权威模型后（包括 Promote），后续推理不再附带该文本。
-6. 候选的模型推理和工具调用在 Promote 前仍受候选生命周期约束。候选不能把工具效果写入权威路径；Promote 只保留一个胜者并切换后续权威会话，旧 Parent 与其他候选按既有清理流程处置；Discard 取消并清理该候选，未验证输出不进入主对话。
+首次需要环境工具时报告 `environment_requested` 并等待 `bind_environment`。无环境候选 Full 晋升时接管父执行端点，恢复权威模型和思考档位。候选实际模型输出按动作事实提交，原 Proposal 不变。
 
 上述语义只说明当前已接通的模型投机接缝，不表示已经解决所有模型投机策略问题。调用列表等价的规范化／语义相似规则、多模型成本与失败回退仍由 `Discussion.md` 第 40 项保留为未决问题。
 

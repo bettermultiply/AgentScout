@@ -30,7 +30,7 @@ overlay 内核视图导出受影响节点；opaque/redirect 才展开对应子�
 部分失败重试与 SIGINT。`tests/recovery-filesystem.mjs` 当前宿主 lower 加独立 upper
 恢复通过。FS 候选暂停、恢复、晋级、旧父清理后工具写入及再次保存通过，证据
 `/tmp/opencode/authority-active-final5.log` 与 `/tmp/opencode/authority-e2e-final6.log`。
-saved_base 最后引用及 snapshot 下层链纳入回收；计划切换失败保留旧代和回执由库
+标记及快照下层链纳入回收；计划切换失败保留旧代和回执由库
 回归覆盖，`/tmp/opencode/authority-lib-final5.log` 为 161/161（包含环境条件跳过的项，
 不代表原生 btrfs 特权验收）。原生 btrfs incremental 本机未通过探测。
 最终联合验证 `node --test --test-concurrency=1 tests/authority-filesystem.mjs tests/recovery-filesystem.mjs tests/recovery-active.mjs`

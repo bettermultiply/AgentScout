@@ -109,6 +109,14 @@ pub struct RuntimeCapabilities {
     pub state_directory_overlaps_mount: Option<Vec<String>>,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceBase {
+    #[default]
+    Parent,
+    Initial,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
@@ -128,8 +136,10 @@ pub enum Operation {
         agent: Option<AgentLaunch>,
     },
     BranchEnvironment {
+        #[serde(default)]
+        workspace_base: WorkspaceBase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        preserve_workspace: Option<std::path::PathBuf>,
+        base_mark_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<AgentLaunch>,
     },

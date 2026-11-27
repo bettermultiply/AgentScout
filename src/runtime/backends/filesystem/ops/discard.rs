@@ -21,7 +21,11 @@ impl FilesystemBackend {
                 (Some(environment), None, garbage)
             } else if state.snapshots.contains_key(snapshot) {
                 for environment in state.environments.values_mut() {
+                    let before = environment.marks.len();
                     environment.marks.retain(|_, value| value != snapshot);
+                    if before != environment.marks.len() {
+                        self.persist_environment(environment)?;
+                    }
                 }
                 let garbage = self.refresh_references(&mut state)?;
                 (None, Some(snapshot.to_string()), garbage)

@@ -14,7 +14,6 @@ fn admit(tree: &mut SpeculativeTree, operation: &str, kind: ActionKind) {
         arguments: json!({}),
         checkpoint: None,
         parent_action_id: None,
-        fast_start: None,
         timestamp_ms: 1,
     })
     .unwrap();
@@ -50,7 +49,12 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                 let (launch, _) = tree.progress_with_launch(&capabilities, true).unwrap().operations
                     .into_iter().find(is_launch).unwrap();
                 assert!(!tree.progress_with_launch(&capabilities, true).unwrap().operations.iter().any(is_launch));
-                let mut commands = tree.complete_work(launch, Ok(ControlResult::Launch(true))).unwrap().commands;
+                let launch = tree.complete_work(launch, Ok(ControlResult::Launch(true))).unwrap();
+                let mut commands = launch.commands;
+                for (id, work) in launch.operations {
+                    assert!(matches!(work, ControlOperation::Mark(_)));
+                    commands.extend(tree.complete_work(id, Ok(ControlResult::Mark(None))).unwrap().commands);
+                }
                 assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Fetching);
                 tree.handle_message(AgentMessage::ActionStarted {
                     task_id: "task-1".into(), branch_id: "authority".into(), action_id: "op".into(),
@@ -107,15 +111,10 @@ fn authority_boundary_releases_before_select_predict_and_candidate_setup() {
     let predict = selected.operations.iter()
         .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap().0;
     assert!(!selected.commands.iter().any(is_release));
-    let predicted = tree.complete_work(predict, Ok(ControlResult::BranchModel(json!({"predict":"branch_model"})))).unwrap();
-    let (establish, candidate) = predicted.operations.iter().find_map(|(id, work)| match work {
-        ControlOperation::Establish(AgentCommand::StartCandidate { branch_id, .. }) => Some((*id, branch_id)),
-        _ => None,
-    }).unwrap();
+    let predicted = tree.complete_work(predict, Ok(ControlResult::Predictions(vec![json!({"model":"fixture/fast"})]))).unwrap();
+    let [AgentCommand::StartCandidate { branch_id: candidate, environment_id: None, .. }] = predicted.commands.as_slice() else { panic!("expected unbound candidate start") };
     assert_eq!(tree.branches[candidate].status, BranchStatus::Created);
-    assert!(!predicted.commands.iter().any(is_release));
-    let established = tree.complete_work(establish, Ok(ControlResult::Environment("candidate-env".into(), None))).unwrap();
-    assert!(matches!(established.commands.as_slice(), [AgentCommand::StartCandidate { branch_id, .. }] if branch_id == candidate));
+    assert!(predicted.operations.is_empty());
     // Pi has yet to create its session or send any readiness receipt.
     assert!(tree.progress_with_launch(&capabilities, true).unwrap().commands.is_empty());
 }
@@ -126,7 +125,7 @@ fn late_model_candidate_is_validated_after_authority_continues() {
     admit(&mut tree, "model-op", ActionKind::ModelInference);
     tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
     let AgentCommand::StartCandidate { branch_id: candidate, .. } =
-        tree.start_model_candidate("chance-1", json!({"predict":"branch_model"})).unwrap()
+        tree.create_candidate("chance-1", &json!({"model":"fixture/fast"})).unwrap()
     else { unreachable!() };
     tree.handle_message(AgentMessage::BranchStarted { branch_id: candidate.clone() }).unwrap();
     tree.change_authority_state("chance-1", AuthorityState::Fetching).unwrap();
@@ -140,7 +139,10 @@ fn late_model_candidate_is_validated_after_authority_continues() {
         action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
         result: json!({"tool_calls": []}), evidence: None, timestamp_ms: 2,
     }).unwrap();
-    assert!(tree.branch_proposal(&candidate).is_none());
+    let proposal = tree.branch_proposal(&candidate).unwrap().clone();
+    assert!(proposal.payload.is_none());
+    assert_eq!(tree.branches[&candidate].assumption_set[0].proposal_id, proposal.proposal_id);
+    assert!(!tree.candidate_due(&candidate));
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
         action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
@@ -151,7 +153,8 @@ fn late_model_candidate_is_validated_after_authority_continues() {
         action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
         result: json!({"candidate":"late"}), evidence: None, timestamp_ms: 4,
     }).unwrap();
-    assert!(tree.branch_proposal(&candidate).is_some());
+    assert_eq!(tree.branch_proposal(&candidate), Some(&proposal));
+    assert_eq!(tree.candidate_model_fact(&candidate).unwrap().result, Some(json!({"candidate":"late"})));
 }
 #[test]
 fn terminal_model_inference_retires_its_deadline() {
@@ -336,19 +339,14 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
             .find(|(_, op)| matches!(op, ControlOperation::Predict(_)))
             .unwrap();
         let result = if kind == ActionKind::ModelInference {
-            ControlResult::BranchModel(json!({}))
+            ControlResult::Predictions(vec![json!({"model":"fixture/fast"})])
         } else {
-            ControlResult::Predictions(vec![json!({"payload": "guess"})], None)
+            ControlResult::Predictions(vec![json!({"payload": "guess"})])
         };
         let actions = tree.complete_work(*predict, Ok(result)).unwrap();
-        assert!(
-            actions
-                .operations
-                .iter()
-                .any(|(_, op)| matches!(op, ControlOperation::Establish(_)))
-        );
+        assert!(matches!(actions.commands.as_slice(), [AgentCommand::StartCandidate { environment_id: None, .. }]));
         assert_eq!(tree.chances["chance-2"].authority, AuthorityState::Fetching);
-        assert!(actions.commands.is_empty());
+        assert!(actions.operations.is_empty());
     }
 }
 
@@ -616,7 +614,6 @@ fn authority_branch_failure_fails_the_run_without_discard() {
             chance_id: None,
             assumption_set: Vec::new(),
             yield_only: false,
-            deferred_environment: false,
             yielded_action_ids: Default::default(),
             pending_operations: Vec::new(),
             execution_state: Default::default(),
@@ -660,7 +657,6 @@ fn late_or_duplicate_branch_started_is_ignored() {
                 chance_id: None,
                 assumption_set: Vec::new(),
                 yield_only: false,
-                deferred_environment: false,
                 yielded_action_ids: Default::default(),
                 pending_operations: Vec::new(),
                 execution_state: Default::default(),

@@ -198,6 +198,14 @@ pub enum AgentCommand {
         tool_name: String,
         workspace: PathBuf,
         prediction: Value,
+        #[serde(default)]
+        yield_only: bool,
+        #[serde(default)]
+        workspace_base: crate::protocol::contract::WorkspaceBase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal_provenance: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        speculation_kind: Option<ActionKind>,
         #[serde(default, skip_serializing_if = "Value::is_null")]
         model_options: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -376,8 +384,6 @@ pub enum AgentMessage {
         arguments: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        fast_start: Option<Value>,
         /// 投机开始的 Instrumentation 测量时刻（Unix 毫秒）。
         timestamp_ms: u64,
     },

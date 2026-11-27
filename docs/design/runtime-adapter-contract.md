@@ -36,7 +36,7 @@ runtime proxy 可以使用 Runtime 原生隔离、权限控制、代理、拦截
 
 ### 2.2 环境派生操作
 
-`branch_environment` 表示从父环境当前状态派生一个独立的子环境；父环境保持运行，子环境与父环境、与其他 sibling 互不影响。它是可选能力，不是所有 Runtime 的前提。
+`branch_environment` 默认从父环境状态派生独立子环境。`base_mark_id` 指向该父环境已有的只读标记；派生时不再暂停或读取父环境的可写层。`workspace_base: "initial"` 从本轮任务的初始工作区派生，不合入父增量，不兼用标记。两者都使用独立可写层。标记归属 Chance，释放后仅在子环境还引用时保留。它是可选能力，不是所有 Runtime 的前提。
 
 runtime proxy 声明支持 `branch_environment` 时，必须同时声明派生覆盖的环境内容范围；派生范围不要求覆盖全部内容。不能派生独立环境的后端必须返回 `Unsupported`，不得用共享别名伪装成功。分支不改变父环境的状态，派生出的环境从可用状态开始，与父环境独立演化。
 
@@ -76,7 +76,7 @@ control plane 与 runtime proxy 之间的交互使用 Runtime 创建的环境标
 
 ### 3.1 身份与关联
 
-建立初始 Environment 的请求不携带预定环境身份；派生请求只携带 Parent 的 `environment_id` 和启动参数。创建成功的结果中，`environment_id` 表示新建 Environment，而非 Parent。control plane 收到结果后绑定 `BranchRecord.environment_id`，同时交付执行地址，再启动相应 Agent Branch。创建前允许无绑定，不得填占位身份。失败后若已有需清理的环境，结果仍报告其身份，control plane 保存绑定并执行失败清理。恢复通过 Runtime load 复用保存的身份，再从每个活跃 Environment 的启动结果取得当前执行地址。后续操作均引用该绑定。control plane 为每次操作分配请求标识；结果和相关事件携带对应的请求标识，以及当时已确定的环境标识；建立开始时尚无环境标识。
+建立初始 Environment 的请求不携带预定环境身份；派生请求携带 Parent 的 `environment_id`、环境基准和启动参数。创建成功的结果中，`environment_id` 表示新建 Environment，而非 Parent。control plane 收到结果后绑定 `BranchRecord.environment_id`，并向已启动的候选会话交付执行地址。创建前允许无绑定，不得填占位身份。失败后若已有需清理的环境，结果仍报告其身份，control plane 保存绑定并执行失败清理。恢复通过 Runtime load 复用保存的身份，再从每个活跃 Environment 的启动结果取得当前执行地址。后续操作均引用该绑定。control plane 为每次操作分配请求标识；结果和相关事件携带对应的请求标识，以及当时已确定的环境标识；建立开始时尚无环境标识。
 
 重发同一请求标识表示重试同一次操作。runtime proxy 必须识别重试，返回同一逻辑结果，不得因此制造第二个逻辑环境，也不得掩盖第一次操作留下的部分状态。
 

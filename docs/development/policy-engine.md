@@ -52,15 +52,13 @@ node "$p/summarize.mjs" "$p/replay-before" "$p/replay-after" > "$p/replay-summar
 
 原在线账本的 309/310 ms 未复现：`branch_ready → model action_started` 原为 231–234 ms，离线基线为 41–43 ms、最终为 0 ms（账本毫秒精度）。因此不能用本次 A/B 解释旧运行中该段多出的约 190 ms。小 fixture 的空闲后中位数 104 → 23 ms 则是独立样本，不是 Django 数据。逐次事件、校验、环境和复现脚本见 `/var/tmp/ascout-django-ab.niPBkd/`；复跑：`bash /var/tmp/ascout-django-ab.niPBkd/run-pairs.sh rerun-$(date +%s)`。
 
-### 工具的端侧先行
+### 候选会话与环境
 
-Pi 只在权威分支没有挂起冲突、当前批次只有一个工具调用时尝试端侧先行。两个 `admit` 判断均须在内存中通过。`select` 须选中该机会，`launch` 须返回 `true`，`predict` 须返回恰好一个 Proposal。端侧只使用其能够完整重建的输入。目前这包括 `frontier_view` 和 `chance_context`。`abstain` 直接执行真实操作。若表达式依赖 `scheduling_context`、`history`、控制面观察、模型能力或其他端侧不可见数据，则沿用控制面路径。
-
-端侧把先行事实随 `speculative_admission_request` 发送。控制面记录 Chance、Proposal 和 Branch，保持 `match`、`dispose` 和 Settlement 流程。候选工具等待独立环境绑定或 Full 晋升后继承父环境。
+`select`、`predict` 与 `launch` 只在控制面求值。控制面创建 Proposal 和候选后立即发送 `StartCandidate`；候选到达第一个需要环境的工具时等待 `bind_environment`。选中的工具机会在放行父工具前记录一次只读增量标记，候选从该标记建立环境。候选没有调用工具时，可直接丢弃、移交通知或在 Full 接受时继承父环境。
 
 ### Instrumentation predictor 事实与准入顺序修复（2026-11-16）
 
-依据 `docs/design/policy-decisions.md` §2.1，`has_predictor` 是粗筛之前已有的“对该结果可用的预测手段”事实，粗筛本身不做预测。`CompiledPolicy` 要求十个函数绑定完整。常规机会由 control plane 求值 `predict`，符合先行条件的机会在端侧求值。当前没有另一个按操作类别声明 predictor 的注册表或配置。
+依据 `docs/design/policy-decisions.md` §2.1，`has_predictor` 是粗筛之前已有的“对该结果可用的预测手段”事实，粗筛本身不做预测。`CompiledPolicy` 要求十个函数绑定完整。所有 `predict` 均由 control plane 求值。当前没有另一个按操作类别声明 predictor 的注册表或配置。
 
 因此 `Interposer.hasPredictor(branch)` 只读取 control plane 已交付的 `has_predictor` 事实，不调用任何 Decision，不依赖 `op` 或 `admit` 的结果；模型和工具 Hook 都先由该事实填充 `op.has_predictor`，再执行既有 `beforeAction`。工具入口同时保留原本查询时已有的 `authority` 事实，传入真正的准入输入。`admit` 仍决定当前具体操作是否值得作为入口；`predict` 仍决定当前输入能否产生 Proposal，允许空集合后走权威路径。可调用入口不承诺非空预测或预测正确性，不能把当前完整 Policy 总有 predict 绑定误解为对所有操作强制投机。未来若需按操作声明更细的预测能力，应先确认设计，不能在此修复中添加配置或工具白名单。
 
@@ -197,7 +195,7 @@ def extent(data, *, policy_config, capabilities):
 | `select` | `frontier_view`、`scheduling_context` | 无 | 输入 Chance ID（字段名 `chance_id`） 的无重复有序子集 |
 | `rebalance` | `active_view`、`paused_view`、`scheduling_context` | 无 | 输入 Branch 的 `pause`／`resume`／`preempt` 动作，每 Branch 最多一次 |
 | `extent` | `process_state` | `process_state.hook_count`、`process_state.active_time`、`process_state.resource_counters`、`process_state.result_facts`、`process_state.semantic_facts` | `stop`／`continue` |
-| `predict` | `chance_context`、`process_context`、`assumption_set`、`capability_context` | `history` | 显式 `abstain` 或非空 batch。模型推理边界仍支持 `branch_model` |
+| `predict` | `chance_context`、`process_context`、`assumption_set`、`capability_context` | `history` | 显式 `abstain` 或非空 batch；可省略 `payload` 让候选自行推理 |
 | `launch` | `chance_context`、`authority_state`、`candidate_view` | `scheduling_context` | 布尔值 |
 | `effect` | `effect_descriptor`、`context` | 无 | `allow`、`deny`、`block`、`default`、`stage`、`simulate`，可附 `reason` |
 | `match` | `proposal`、`evidence`、`match_context` | `outcome` | 四类 `verdict`，可附数字 `score` 和对象 `details` |
@@ -270,7 +268,7 @@ Policy 不新增 backend 列表。`PolicyEngine::confirm_backends` 读取该 Pol
 
 `modify_early` 与 `modify_ready` 都可以在工作区有未验证修改时启动改后测试。默认 `predict` 把近期对话、工具动作及其输出片段和已知验证命令交给授权的辅助模型。只有模型明确预测下一步是验证并返回可解析的具体工作区命令时，才会预跑。也可通过 Policy 的 `predict.function` 选择 `predict_from_history`，直接使用历史中选定的工作区验证命令，选命令时无需调用模型。两种策略共用执行、匹配和交付。模型还可以判断剩余修改足够简单，允许快模型候选继续编辑。静态历史策略在没有启动测试且允许快模型修改时，只询问剩余修改的判断。同类候选或 Authority 验证在途时不重复启动。示例策略每次求值授权一笔 `deepseek/deepseek-flash` 请求，求值期限 10 秒，单笔模型请求期限 3.5 秒。`speculate_early_modify` 控制是否采纳快模型对剩余修改的判断，`early_modify_candidate_model` 和 `early_modify_candidate_thinking` 可覆盖候选设置。
 
-启用 `baseline_verification` 时，Filesystem Runtime 在 Authority 启动前保留隔离的初始工作区。首次识别到工作区验证或产生 `active_post_edit_test` 预测时，Policy 可返回包含模型、指导和步数上限的基线分支配置。该分支继承当前 Authority 会话历史，但直接使用初始快照，独立选择验证命令，不隶属于触发它的 Chance，也不参与 `Promote` 或阻塞 Authority。分支在完成验证后的推理边界、达到步数上限、结束当轮或任务停止时退出；账本记录启动与完成或失败，已完成的 bash 命令、退出码和输出作为基线通知交付，分支环境随即回收。
+Coding Policy 可追加 `yield_only: true`、`workspace_base: "initial"` 的 Proposal。它从触发机会分叉并自行选择验证命令，按需派生环境，不复制整仓。`extent` 使用 Proposal 的来源及步数决定何时停止，`dispose` 筛选已完成的 bash 输出，以通知形式交付，不能接受文件或晋升。
 
 预测当前工作区的验证命令时，Policy 按时间顺序提供助手文本和最近一次已知验证之后的变更。历史命令即使掩盖了退出码，也可用于识别已知验证；裁决通过或失败则只接受可靠的退出码 0 或 1。无法识别为只读或验证的已结束 bash 调用保守地视为源文件变更。
 

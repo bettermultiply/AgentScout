@@ -504,9 +504,7 @@ impl FilesystemBackend {
             fs::create_dir_all(&mount.upper).map_err(error)?;
             if !existed {
                 let base = mount
-                    .saved_base
-                    .as_deref()
-                    .or(mount.base.as_deref())
+                    .base.as_deref()
                     .unwrap_or(&mount.target);
                 fs::set_permissions(
                     &mount.upper,

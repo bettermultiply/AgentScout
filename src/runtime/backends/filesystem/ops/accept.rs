@@ -441,7 +441,7 @@ impl FilesystemBackend {
                 })?;
             let base_layers = Self::snapshot_mount_layers(&base_record, &source_environment, mount);
             if single_scope.is_some() {
-                if mount.base != target_mount.base || mount.saved_base != target_mount.saved_base
+                if mount.base != target_mount.base
                     || source_environment.workspace_root != target_environment.workspace_root
                 {
                     return Err(BackendError::new("candidate and target execution roots differ"));

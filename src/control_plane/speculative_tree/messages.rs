@@ -93,8 +93,7 @@ impl SpeculativeTree {
             }
             AgentMessage::EnvironmentRequested { branch_id } => {
                 let branch = self.branch(&branch_id)?;
-                if branch.deferred_environment
-                    && branch.role == BranchRole::Candidate
+                if branch.role == BranchRole::Candidate
                     && branch.status.is_live_candidate()
                     && branch.environment_id.is_none()
                     && branch.execution_state.runtime == RuntimeExecutionState::Unknown
@@ -136,8 +135,7 @@ impl SpeculativeTree {
                 let branch = self.branch_mut(&branch_id)?;
                 let active = branch.execution_state.turn_active;
                 branch.execution_state.turn_active = false;
-                if (branch.yield_only || branch.deferred_environment)
-                    && branch.role == BranchRole::Candidate
+                if branch.role == BranchRole::Candidate
                     && branch.status == BranchStatus::Running
                 {
                     self.change_status(
@@ -595,35 +593,6 @@ impl SpeculativeTree {
             }
             self.change_chance_stage(&id, ChanceStage::Resolving, "Model authority arrived")?;
         }
-        let candidate_chance = self.branch(branch_id)?.chance_id.clone();
-        if let Some(id) = candidate_chance {
-            let chance = self.chance(&id)?;
-            if self.branch_proposal(branch_id).is_none()
-                && chance.operation_id == action_id
-                && chance.speculation_kind == Some(ActionKind::ModelInference)
-                && !chance.stage.is_terminal()
-                && self.branch(branch_id)?.status.is_live_candidate()
-            {
-                let proposal_id = format!("proposal-{branch_id}");
-                self.chance_mut(&id)?.proposals.push(ProposalRecord {
-                    provenance: None,
-                    model_options: Value::Null,
-                    proposal_id: proposal_id.clone(),
-                    payload: result.clone(),
-                });
-                self.branch_mut(branch_id)?.assumption_set.push(Assumption {
-                    chance_id: id.clone(),
-                    proposal_id: proposal_id.clone(),
-                });
-                self.pending_observations.push(
-                    crate::control_plane::observation::ObservationContent::ProposalAdded {
-                        chance_id: id,
-                        proposal_id,
-                        payload: result,
-                    },
-                );
-            }
-        }
         Ok(())
     }
 
@@ -652,7 +621,6 @@ impl SpeculativeTree {
                 && branch.role == BranchRole::Candidate
                 && branch.status == BranchStatus::Running
                 && !branch.yield_only
-                && !branch.deferred_environment
             {
                 self.change_status(
                     branch_id,

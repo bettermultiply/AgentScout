@@ -112,7 +112,6 @@ impl FilesystemBackend {
         next.parent_snapshot_id = None;
         next.marks.clear();
         for mount in next.mounts.values_mut() {
-            mount.saved_base = None;
             mount.lower.clear();
             let volume = next.root.join(&mount.layer_key);
             if self.uses_btrfs_storage() {

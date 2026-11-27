@@ -33,46 +33,18 @@ impl SpeculativeTree {
         chance_id: &str,
         prediction: Value,
     ) -> io::Result<AgentCommand> {
-        self.start_candidate_with_provenance(chance_id, prediction, None, Value::Null)
+        self.create_candidate(chance_id, &json!({"payload": prediction}))
     }
 
-    pub(super) fn start_candidate_with_provenance(
+    pub(crate) fn create_candidate(
         &mut self,
         chance_id: &str,
-        prediction: Value,
-        provenance: Option<Value>,
-        model_options: Value,
-    ) -> io::Result<AgentCommand> {
-        self.create_candidate(chance_id, prediction, provenance, model_options, false)
-    }
-
-    pub fn start_model_candidate(
-        &mut self,
-        chance_id: &str,
-        prediction: Value,
-    ) -> io::Result<AgentCommand> {
-        if self.chance(chance_id)?.speculation_kind != Some(ActionKind::ModelInference) {
-            return Err(invalid_input(
-                "branch_model requires a model inference boundary",
-            ));
-        }
-        self.create_candidate(chance_id, prediction, None, Value::Null, true)
-    }
-
-    fn create_candidate(
-        &mut self,
-        chance_id: &str,
-        prediction: Value,
-        provenance: Option<Value>,
-        model_options: Value,
-        deferred: bool,
+        proposal: &Value,
     ) -> io::Result<AgentCommand> {
         let chance = self.chance(chance_id)?.clone();
         let parent = chance.parent_branch_id.as_str();
         let sequence = self.next_generation;
-        let branch_id = if chance.deferred_environment {
-            format!("candidate-{chance_id}")
-        } else if let Some(scope) = self.reopened_execution_scope() {
+        let branch_id = if let Some(scope) = self.reopened_execution_scope() {
             format!("candidate-{scope}-{sequence}")
         } else {
             format!("candidate-{sequence}")
@@ -95,39 +67,45 @@ impl SpeculativeTree {
         if let Some(history) = self.transcripts.get(parent).cloned() {
             self.transcripts.insert(branch_id.clone(), history);
         }
+        let model_options = ["model", "thinking", "candidate_guidance", "max_candidate_model_steps"]
+            .into_iter()
+            .filter_map(|key| proposal.get(key).map(|value| (key.into(), value.clone())))
+            .collect::<serde_json::Map<_, _>>();
+        let proposal = ProposalRecord {
+            proposal_id: proposal_id.clone(),
+            payload: proposal.get("payload").cloned(),
+            provenance: proposal.get("provenance").cloned(),
+            model_options: if model_options.is_empty() { Value::Null } else { Value::Object(model_options) },
+            yield_only: proposal["yield_only"] == true,
+            workspace_base: if proposal["workspace_base"] == "initial" {
+                crate::protocol::contract::WorkspaceBase::Initial
+            } else {
+                crate::protocol::contract::WorkspaceBase::Parent
+            },
+        };
+        let prediction = proposal.payload.clone().unwrap_or(Value::Null);
+        let yield_only = proposal.yield_only;
         let chance_record = self.chance_mut(chance_id)?;
-        if !deferred {
-            chance_record.proposals.push(ProposalRecord {
-                proposal_id: proposal_id.clone(),
-                payload: prediction.clone(),
-                provenance,
-                model_options,
-            });
-        }
+        chance_record.proposals.push(proposal.clone());
         chance_record.branch_ids.push(branch_id.clone());
-        if !deferred {
-            self.pending_observations.push(
-                crate::control_plane::observation::ObservationContent::ProposalAdded {
-                    chance_id: chance_id.into(),
-                    proposal_id: proposal_id.clone(),
-                    payload: prediction.clone(),
-                },
-            );
-        }
+        self.pending_observations.push(
+            crate::control_plane::observation::ObservationContent::ProposalAdded {
+                chance_id: chance_id.into(),
+                proposal,
+            },
+        );
         let branch = self.branch_mut(&branch_id)?;
-        branch.deferred_environment = chance.deferred_environment;
+        branch.yield_only = yield_only;
         branch.execution_position = ExecutionPosition {
             sequence,
             operation_id: Some(chance.operation_id.clone()),
             transcript_index,
         };
         branch.assumption_set = parent_assumptions;
-        if !deferred {
-            branch.assumption_set.push(Assumption {
-                chance_id: chance_id.to_string(),
-                proposal_id,
-            });
-        }
+        branch.assumption_set.push(Assumption {
+            chance_id: chance_id.to_string(),
+            proposal_id,
+        });
         branch.pending_operations.push(PendingOperation {
             operation_id: chance.operation_id.clone(),
             branch_id: branch_id.clone(),
@@ -143,9 +121,6 @@ impl SpeculativeTree {
             OperationKind::StartCandidate,
         )?;
         self.branch_mut(&branch_id)?.execution_state.turn_active = true;
-        if !chance.deferred_environment {
-            self.record_runtime_state(&branch_id, RuntimeExecutionState::EnvironmentRequested)?;
-        }
         self.candidate_start_command(&branch_id, prediction)
     }
 
@@ -153,6 +128,7 @@ impl SpeculativeTree {
         let branch = self.branch(branch_id)?;
         let chance = self.chance(branch.chance_id.as_deref().ok_or_else(|| invalid_input("missing Candidate Chance"))?)?;
         let parent = &chance.parent_branch_id;
+        let proposal = self.branch_proposal(branch_id).ok_or_else(|| invalid_input("missing Proposal"))?;
         Ok(AgentCommand::StartCandidate {
             environment_id: branch.environment_id.clone(),
             execution_access: None,
@@ -162,7 +138,11 @@ impl SpeculativeTree {
             tool_name: chance.tool_name.clone(),
             workspace: self.workspace(),
             prediction,
-            model_options: self.branch_proposal(branch_id).map_or(Value::Null, |proposal| proposal.model_options.clone()),
+            yield_only: proposal.yield_only,
+            workspace_base: proposal.workspace_base,
+            proposal_provenance: proposal.provenance.clone(),
+            speculation_kind: chance.speculation_kind,
+            model_options: proposal.model_options.clone(),
             checkpoint: chance.checkpoint.clone(),
             command_id: format!("start-{branch_id}"),
             generation: branch.generation,
@@ -229,6 +209,11 @@ impl SpeculativeTree {
                     }))
                 && self.yield_pending(candidate);
         }
+        if self.branch_proposal(candidate).is_some_and(|proposal| proposal.payload.is_none())
+            && self.candidate_model_fact(candidate).is_none()
+        {
+            return false;
+        }
         let chance = self
             .chances
             .get(branch.chance_id.as_ref().unwrap());
@@ -246,6 +231,16 @@ impl SpeculativeTree {
             && branch.status.is_decidable()
             && !self.deferred_validations.get(candidate)
                 .is_some_and(|saved| saved == &self.validation_snapshot(candidate))
+    }
+
+    pub(crate) fn candidate_model_fact(&self, candidate: &str) -> Option<&ActionFinishedFact> {
+        let branch = self.branches.get(candidate)?;
+        let chance = self.chances.get(branch.chance_id.as_ref()?)?;
+        let facts = self.action_facts.get(candidate)?;
+        let is_model = |fact: &&ActionFinishedFact| fact.action_kind == ActionKind::ModelInference;
+        facts.get(&chance.operation_id).filter(is_model).or_else(|| {
+            facts.values().filter(is_model).min_by_key(|fact| (fact.timestamp_ms, fact.action_id.as_str()))
+        })
     }
 
     /// Promote only at the original wait point to avoid rolling back executed authority work.
@@ -388,14 +383,14 @@ impl SpeculativeTree {
             return None;
         }
         let proposal = self.branch_proposal(&candidate.branch_id)?;
-        let [prediction] = proposal.payload["tool_calls"].as_array()?.as_slice() else {
+        let [prediction] = proposal.payload.as_ref()?["tool_calls"].as_array()?.as_slice() else {
             return None;
         };
         let args = prediction["arguments"].as_object()?;
         let single_scope = pytest_call(prediction);
         let write_path = if single_scope {
             let start = chance.speculation_started_at_ms?;
-            if candidate.deferred_environment || candidate.environment_id.as_ref()? == self.branches.get(parent)?.environment_id.as_ref()?
+            if candidate.environment_id.as_ref()? == self.branches.get(parent)?.environment_id.as_ref()?
                 || self.active_actions.get(parent).is_some_and(|actions| actions.values().any(|action| action.action_kind == ActionKind::ToolExecution))
                 || self.action_facts.get(parent).is_some_and(|facts| facts.values().any(|fact| {
                     fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start
@@ -537,10 +532,31 @@ impl SpeculativeTree {
             .collect()
     }
 
+    pub(crate) fn candidate_summary(&self, branch: &BranchRecord) -> Value {
+        let proposal = self.branch_proposal(&branch.branch_id);
+        let mut counts = BTreeMap::new();
+        for fact in self.action_facts.get(&branch.branch_id).into_iter().flatten().map(|(_, fact)| fact) {
+            if fact.action_kind == ActionKind::ToolExecution
+                && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                && let Some(name) = fact.result.as_ref().and_then(|v| v["tool_name"].as_str())
+            {
+                *counts.entry(name).or_insert(0) += 1;
+            }
+        }
+        json!({"branch_id": branch.branch_id, "status": branch.status,
+            "active": branch.status.is_live_candidate(), "yield_only": branch.yield_only,
+            "workspace_base": proposal.map(|p| p.workspace_base),
+            "proposal_provenance": proposal.and_then(|p| p.provenance.as_ref()),
+            "tool_counts": counts})
+    }
+
     /// 取出终止 Branch 后，调用方须立即将其移交 Ledger。
     pub fn take_archivable_branch(&mut self, branch_id: &str) -> io::Result<BranchRecord> {
         if !self.evictable_branches().iter().any(|id| id == branch_id) {
             return Err(invalid_input("branch is not safe to archive"));
+        }
+        if self.branches.get(branch_id).is_some_and(|branch| branch.chance_id.is_some()) {
+            self.task_branches.push(self.candidate_summary(&self.branches[branch_id]));
         }
         self.policy_record_revisions.remove(branch_id);
         self.policy_revisions.remove(branch_id);

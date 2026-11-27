@@ -44,7 +44,7 @@ impl FilesystemBackend {
         let state = self.lock()?;
         let directory = path.with_extension("filesystem");
         fs::create_dir(&directory).map_err(error)?;
-        let mut environments: Vec<_> = state
+        let environments: Vec<_> = state
             .environments
             .values()
             .map(|e| json!({"root":e.root,"metadata":EnvironmentMetadata::from_environment(e)}))
@@ -55,26 +55,6 @@ impl FilesystemBackend {
             .map(SnapshotMetadata::from_record)
             .collect();
         // Restore host lowers from their current locations. Save only the managed layers and uppers.
-        let mut bases = BTreeMap::new();
-        for saved in &mut environments {
-            let mounts = saved["metadata"]["mounts"]
-                .as_object_mut()
-                .ok_or_else(|| BackendError::new("Missing mounts"))?;
-            for mount in mounts.values_mut() {
-                let base: Option<PathBuf> =
-                    serde_json::from_value(mount["saved_base"].clone()).map_err(error)?;
-                if let Some(base) = base {
-                    let destination = directory
-                        .join("bases")
-                        .join(short_hash(&base.display().to_string()));
-                    if !bases.contains_key(&base) {
-                        clone_upper(&base, &destination, self.reflink_available)?;
-                        bases.insert(base, destination.clone());
-                    }
-                    mount["saved_base"] = json!(destination);
-                }
-            }
-        }
         let mut roots = BTreeSet::new();
         for env in state.environments.values() {
             let relative = env
@@ -181,9 +161,6 @@ impl FilesystemBackend {
                     &mut subvolumes,
                 )?;
             }
-        }
-        if !bases.is_empty() {
-            roots.insert("bases".into());
         }
         let mut record = json!({"version":2,"kind":"filesystem-overlay","mechanism":self.mechanism.as_str(),"snapshot_copies":self.snapshot_copies,"root":directory,"roots":roots,"content_sha256":tree_digest(&directory)?,"environments":environments,"snapshots":snapshots,"operations":state.operations});
         record["subvolumes"] = json!(subvolumes);
@@ -294,10 +271,6 @@ impl FilesystemBackend {
                     if !mount.upper.starts_with(&target)
                         || !mount.work.starts_with(&target)
                         || !mount.upper.is_dir()
-                        || mount
-                            .saved_base
-                            .as_ref()
-                            .is_some_and(|p| !p.starts_with(&target) || !p.is_dir())
                         || mount
                             .lower
                             .iter()

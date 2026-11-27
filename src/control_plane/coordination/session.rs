@@ -250,7 +250,6 @@ pub fn start(
     runtime: &dyn Runtime,
     launch: AgentLaunch,
     recovery_generation: Option<&Path>,
-    baseline_verification: bool,
 ) -> Result<AgentCommand, Box<dyn std::error::Error>> {
     tree.set_agent_launch(launch.clone());
     let mut command = if let Some(path) = recovery_generation {
@@ -308,19 +307,6 @@ pub fn start(
     }
     let environment = tree.branch(&authority)?.environment_id.clone()
         .ok_or("authority Environment missing")?;
-    if recovery_generation.is_none() && baseline_verification {
-        let baseline = runtime.call(&environment, Operation::BranchEnvironment {
-            agent: None,
-            preserve_workspace: Some(tree.workspace()),
-        })?;
-        if !baseline.environment_id.is_empty() && baseline.environment_id != environment {
-            tree.baseline_environment = Some(baseline.environment_id);
-            tree.baseline_execution_access = baseline.execution_access;
-        }
-        if baseline.status != ResultStatus::Completed || tree.baseline_environment.is_none() {
-            return Err("Runtime failed to reserve the initial baseline Environment".into());
-        }
-    }
     let started = runtime_call(
         runtime,
         &environment,
@@ -349,7 +335,7 @@ pub fn start(
             branch.branch_id != authority
                 && (branch.status.is_live_candidate() || branch.status.is_live_authority())
         }) {
-            if branch.environment_id.is_none() && branch.deferred_environment {
+            if branch.environment_id.is_none() {
                 continue;
             }
             let started = runtime_call(
@@ -393,12 +379,11 @@ pub fn connected(
         Decision::Extent,
         Decision::Effect,
     ];
-    let fast = [Decision::Select, Decision::Launch, Decision::Predict];
-    let decision_inputs = local.into_iter().chain(fast).filter_map(|decision| {
+    let decision_inputs = local.into_iter().filter_map(|decision| {
         Some((decision.as_str().to_owned(), policy.decision_inputs(decision)?.to_vec()))
     }).collect();
     let policy_model_grant = policy.policy_model_grant().cloned().and_then(|mut grant| {
-        grant.decisions.retain(|decision| local.contains(decision) || fast.contains(decision));
+        grant.decisions.retain(|decision| local.contains(decision));
         (!grant.decisions.is_empty()).then_some(grant)
     });
     let script = policy.shared_script()?;
@@ -408,7 +393,7 @@ pub fn connected(
             policy_digest: policy.digest().into(),
             has_predictor: policy.has_decision(Decision::Predict),
             script,
-            pure: local.into_iter().chain(fast).filter_map(|decision| {
+            pure: local.into_iter().filter_map(|decision| {
                 Some((decision.as_str().to_owned(), policy.local_pure_decision(decision)?))
             }).collect(),
             decision_inputs: Some(decision_inputs),

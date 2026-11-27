@@ -98,9 +98,9 @@ Rust 协议、控制循环与 Pi 接入使用 `ActionStarted` / `ActionFinished`
 
 能力边界：通用协议可表达 sub-agent 等 action，但 Pi 当前只采集模型推理与工具执行；二者的真实执行前 Hook 均执行下发的本地 Decision，Policy 允许时产生 `speculative_admission_request`，通过既有 launch 控制 eager／speculative-first。sub-agent 启动前 Hook 仍为 false；不要把 `message_start` 当作模型推理前 Hook，也不宣称任意 action 均可投机。显式放弃预测或预测失败均放行原权威调用一次。失败记录 `policy_error`。模型开始时间来自真实请求前 Hook，而非首次 assistant message。extent stop 支持工具与模型边界；discard、cleanup、取消和合法恢复释放等待，断线不伪造完成。Agent 自身超时须实际观察后报告。分阶段回执覆盖已有身份管理的 Promote、ResolvePending、Discard、Cleanup；其他命令依其 Branch／回合事实。Runtime 资源清单随 OperationResult 返回，独立资源／效果事件尚未接通。
 
-### 模型投机 `branch_model`（当前已接通的语义）
+### 模型投机
 
-模型请求在真正进入 `streamSimple` 前经过模型推理前 Hook。Hook 先登记 action 和 checkpoint，再由当前 Policy 选择是否投机；`branch_model` 及其候选模型来自 Policy 的场景选择，不由 Pi 或 control plane 写死。候选建立在该等待点之后先于 Proposal 的可比较产出：候选使用指定模型继续推理，模型完成后才以完整的 assistant `tool_calls` 列表形成结果，而不是创建一个“Proposal 只作占位”再补结果。
+Pi 在请求前登记 action 与 checkpoint。省略 `payload` 的 Proposal 从创建起即不可变，候选按指定模型推理；实际助手输出与工具调用记录在首个模型动作事实中，供 Policy 比较。候选会话可以在独立环境建立前开始，工具必须等环境绑定。
 
 匹配使用完整工具调用列表，而不是只看第一项或其他输出文本；调用数量、顺序、名称和参数都属于列表比较输入。候选在 Promote 前不把工具效果写入权威路径，候选工具调用受 AScout 生命周期控制；单一胜者 Promote 后切换后续权威会话并清理旧 Parent／其他候选，Discard 则取消并清理候选，未验证输出不进入主对话。调用列表的规范化／语义相似口径、模型成本和失败回退仍未定，见 `Discussion.md` 第 40 项。
 
@@ -132,7 +132,7 @@ Rust 协议、控制循环与 Pi 接入使用 `ActionStarted` / `ActionFinished`
 - 模型文本、工具启动与工具结果经接入协议实时回传，由 AScout 展示；模型错误如实显示。
 - `/ascout` 展示当前 control plane Tree，可按编号深入只读查看 Branch 的记录和执行输出；选择观察对象不改变权威路径。
 - Ctrl-C 请求中断并丢弃在飞候选；Ctrl-D 退出。退出时 control plane 清理环境，Runtime 回收 Agent 进程；运行目录保留用于诊断。
-- 仅在 Pi 报告工具 action 的执行前等待边界时创建 Candidate；Candidate 使用复制的消息上下文与预测工具结果继续，不把预测或最终模型回答充当 Parent operation outcome。
+- Pi 在工具或模型执行前报告等待边界。候选从 checkpoint 继续，不把预测或候选输出充当父操作的真实结果。
 
 ## 手动测试步骤
 
@@ -287,7 +287,7 @@ cargo run --bin ascout-control-plane -- ../pi --policy pi-tool
 
 嵌套、并行工具专项验证、非标准消息、Pi 原生消息字段之外的工具专有元数据、Extent/Rebalance 的持续运行管理和完整依赖/效果提交仍未完成。当前不能推广为任意 coding workload 的正确 Promote。普通预测值以文本交付，原生文本和图像块、显式失败状态及适用的消息详情由 Pi 会话保留，详见 [Agent 接入](agent-access.md#4-session-持久化与状态交接已定方向及实现差距)。Candidate 的会话由独立原生 SessionManager 文件承载，可在最终汇总与恢复流程中使用；在飞模型请求和候选推理上下文仍不构成跨进程恢复协议。
 
-`branch_model` 的模型候选、在飞模型请求和候选推理上下文目前不构成可跨进程保存的恢复协议；保存恢复会保存已定义的 Tree、原生 session、Policy artifact、模型绑定和 Runtime 绑定，但恢复后不会自动重新推理或自动处置候选。无限阻塞 Runtime、任意外部工具副作用、子进程内存和任意旧 run 的隐藏环境等价性仍不保证；详细限制见 [恢复](recovery.md)。
+候选模型的在飞请求和候选推理上下文目前不构成可跨进程保存的恢复协议；保存恢复会保存已定义的 Tree、原生 session、Policy artifact、模型绑定和 Runtime 绑定，但恢复后不会自动重新推理或自动处置候选。无限阻塞 Runtime、任意外部工具副作用、子进程内存和任意旧 run 的隐藏环境等价性仍不保证；详细限制见 [恢复](recovery.md)。
 
 完整多行编辑、Markdown 和工具专门排版、宽字符排版、产品特有交互、断线恢复、资源硬限制与确认式退出清理尚未实现。当前是简单终端原型，不宣称已达到原 Agent 全部交互能力。
 

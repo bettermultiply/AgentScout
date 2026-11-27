@@ -189,10 +189,6 @@ impl FilesystemBackend {
                 || env.mounts.values().any(|mount| {
                     mount.upper.starts_with(root)
                         || mount.work.starts_with(root)
-                        || mount
-                            .saved_base
-                            .as_ref()
-                            .is_some_and(|base| base.starts_with(root))
                         || mount.lower.iter().any(|layer| layer.starts_with(root))
                 })
         }) || state.snapshots.values().any(|snapshot| {
@@ -219,7 +215,7 @@ impl FilesystemBackend {
                 tokens.push((base.clone(), format!("env:{}:base", environment.id)));
             }
             for (target, mount) in &environment.mounts {
-                for layer in mount.lower.iter().chain(mount.saved_base.iter()) {
+                for layer in &mount.lower {
                     for (path, id) in &path_to_id {
                         if !layer.starts_with(path) {
                             continue;

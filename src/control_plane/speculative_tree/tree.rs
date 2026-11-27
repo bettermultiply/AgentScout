@@ -399,7 +399,6 @@ impl SpeculativeTree {
                 chance_id: chance_id.clone(),
                 assumption_set: Vec::new(),
                 yield_only: false,
-                deferred_environment: false,
                 yielded_action_ids: BTreeSet::new(),
                 pending_operations: Vec::new(),
                 execution_state: Default::default(),

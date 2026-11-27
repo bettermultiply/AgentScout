@@ -54,7 +54,7 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
  const post=async body=>(await fetch(`http://127.0.0.1:${port}/api/request`,{method:'POST',headers:{origin:`http://127.0.0.1:${port}`,'content-type':'application/json'},body:JSON.stringify(body)})).status;
   const start=async resume=>{
    const loaded=events().filter(e=>e.message==='recovery_loaded').length;
-    const p=spawnControl(project+'/target/debug/ascout-control-plane',[root,project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','recovery/fixture',...(resume?['--resume']:[])],{env:{...process.env,NODE_OPTIONS:fixtureNodeOptions,...(failureMode==='filesystem'?{TMPDIR:root+'/tmp'}:{}),ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});children.push(p);
+    const p=spawnControl(project+'/target/debug/ascout-control-plane',[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','recovery/fixture',...(resume?['--resume']:[])],{env:{...process.env,NODE_OPTIONS:fixtureNodeOptions,...(failureMode==='filesystem'?{TMPDIR:root+'/tmp'}:{}),ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});children.push(p);
   p.stderr.on('data',b=>fs.appendFileSync(root+'/stderr.log',b));
    await wait(async()=>{assert.equal(p.exitCode,null,fs.existsSync(root+'/stderr.log')?fs.readFileSync(root+'/stderr.log','utf8'):'');try{return(await fetch(`http://127.0.0.1:${port}/api/observation/state-event-set`)).ok&&(!resume||events().filter(e=>e.message==='recovery_loaded').length>loaded)}catch{return false}},'start');return p;
   };
@@ -134,7 +134,7 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
  if(failureMode==='retry') {
   const modelFile=root+'/pi/models.json',original=fs.readFileSync(modelFile,'utf8');
   fs.writeFileSync(modelFile,original+'\n');
-  const incompatible=spawnControl(project+'/target/debug/ascout-control-plane',[root,project+'/../pi',root+'/policy/policy.yaml','--resume','--web',`127.0.0.1:${port}`,'--model','recovery/fixture'],{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});children.push(incompatible);
+  const incompatible=spawnControl(project+'/target/debug/ascout-control-plane',[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--resume','--web',`127.0.0.1:${port}`,'--model','recovery/fixture'],{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});children.push(incompatible);
   let rejection='';incompatible.stderr.on('data',b=>rejection+=b);await once(incompatible,'exit');
   assert.equal(incompatible.exitCode,1);assert.match(rejection,/configuration resources changed/);fs.writeFileSync(modelFile,original);
  }

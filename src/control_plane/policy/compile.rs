@@ -143,12 +143,6 @@ impl CompiledPolicy {
             .map(|binding| binding.inputs.as_slice())
     }
 
-    pub(crate) fn baseline_verification_enabled(&self) -> bool {
-        self.decisions.get(&Decision::Predict).is_some_and(|binding| {
-            binding.policy_config.get("baseline_verification") == Some(&Value::Bool(true))
-        })
-    }
-
     pub fn has_decision(&self, decision: Decision) -> bool {
         self.decisions.contains_key(&decision)
     }

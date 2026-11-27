@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { runPath, spawnControl } from './control-plane-fixture.mjs';
 
 const coding = resolve('assets/policy/coding');
-const binary = resolve('target/release/ascout-control-plane');
+const binary = resolve(process.env.ASCOUT_TEST_BINARY ?? 'target/release/ascout-control-plane');
 
 const tool = (id, name, args) => ({tool_calls: [{index: 0, id, type: 'function',
     function: {name, arguments: JSON.stringify(args)}}]});
@@ -90,7 +90,7 @@ async function fixture(t, respond, prepare, {
         adapter_instance: 'coding-fixture', filesystem: {state_directory: join(root, 'fs'),
             isolated_paths: [join(root, 'workspace'), ...extraIsolatedPaths.map(path => join(root, path))],
             passthrough_rw: allowPassthrough ? [root] : []}}));
-    const start = (resume = false) => spawnControl(binary, [root, resolve('../pi'), policy,
+    const start = (resume = false) => spawnControl(binary, [root, resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), policy,
         '--web', address, ...(cliModel ? ['--model', `fixture/${authorityModel}`, '--models', models] : []),
         '--thinking', reasoning ? 'medium' : 'off', ...(resume ? ['--resume'] : [])], {
         env: {...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: join(root, 'pi'), ASCOUT_RUNTIME_CONFIG: runtime},
@@ -209,7 +209,7 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false,
     const config = fs.readFileSync(manifest, 'utf8')
         .replace('fast_model_speculation: true', `fast_model_speculation: ${fast}`)
         .replace('tool_speculation: true', `tool_speculation: ${tools}`)
-        .replace('baseline_verification: true', `baseline_verification: ${baseline}`)
+        .replace('baseline_enabled: true', `baseline_enabled: ${baseline}`)
         .replaceAll('candidate_model: deepseek/deepseek-flash', 'candidate_model: fixture/candidate')
         .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, precheck
             ? 'policy_model_grant:\n  decisions: [predict, dispose]\n  models: [fixture/precheck]\n  max_requests: 1\n  timeout_ms: 10000\n'
@@ -1088,7 +1088,9 @@ test('concurrent verification requests execute once on the initial baseline', {t
     const retry = './pytest retry';
     const eventRows = root => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8')
         .split('\n').slice(0, -1).map(JSON.parse);
-    let awaitingBaseline = false, baselineBoundaries = 0;
+    const baselineProposal = event => event.observation?.event === 'proposal_added'
+        && event.observation.workspace_base === 'initial' && event.observation.yield_only;
+    let baselineBoundaries = 0;
     const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
         if (model === 'candidate' && JSON.stringify(messages).includes('run baseline tests covering')) {
@@ -1103,23 +1105,17 @@ test('concurrent verification requests execute once on the initial baseline', {t
             {...tool('check-second', 'bash', {command: second}).tool_calls[0], index: 1},
         ]};
         if (id === 'check-second') {
-            await waitFor(() => eventRows(root).some(event => event.message === 'baseline_verification_started'),
+            await waitFor(() => eventRows(root).some(baselineProposal),
                 'baseline started during the edited authority turn');
             fs.writeFileSync(join(root, 'release-baseline'), '');
             return tool('check-isolation', 'bash', {command: 'test ! -e baseline-only && cat value.txt'});
         }
         if (id === 'check-isolation') {
             assert.equal(lastTool(messages).content.trim(), 'edited');
-            if (!JSON.stringify(messages).includes('Initial baseline verification')) {
-                await waitFor(() => eventRows(root).some(event => event.message === 'baseline_verification_completed'),
-                    'baseline finished');
-                awaitingBaseline = true;
-            }
         }
-        // The ledger records completion before the Authority session applies the
-        // notification, so keep model boundaries open until it reaches the session.
-        if (awaitingBaseline && !JSON.stringify(messages).includes('Initial baseline verification')) {
+        if (!JSON.stringify(messages).includes('Initial baseline verification')) {
             assert.ok(baselineBoundaries++ < 20, 'baseline verification must reach the Authority session');
+            await delay(100);
             return tool(`await-baseline-${baselineBoundaries}`, 'read', {path: 'value.txt'});
         }
         const input = JSON.stringify(messages);
@@ -1136,8 +1132,8 @@ test('concurrent verification requests execute once on the initial baseline', {t
         const manifest = modelPolicy(root, write, {fast: false, tools: true, baseline: true});
         write('pytest', `#!/bin/bash
 if [[ $(<value.txt) == edited ]]; then
-    echo '1 passed'
-    exit 0
+    echo 'No tests collected'
+    exit 5
 fi
 printf 'baseline side effect' > baseline-only
 [[ $(<baseline-only) == 'baseline side effect' ]] || exit 8
@@ -1156,14 +1152,15 @@ exit 1
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     const events = rows();
-    const started = events.filter(event => event.message === 'baseline_verification_started');
-    const completed = events.filter(event => event.message === 'baseline_verification_completed');
-    assert.equal(started.length, 1);
-    assert.equal(completed.length, 1);
-    assert.equal(completed[0].branch_id, started[0].branch_id);
-    assert.deepEqual(completed[0].outputs.map(({command, output}) => [command, output.details.exitCode]),
-        [[baseline, 2], [retry, 1]]);
-    assert.equal(events.some(event => event.branch_id === started[0].branch_id && event.message === 'promoted'), false);
+    const proposals = events.filter(baselineProposal).map(event => event.observation);
+    assert.equal(proposals.length, 1);
+    const candidate = events.find(event => event.observation?.event === 'branch_created'
+        && event.observation.chance_id === proposals[0].chance_id
+        && `proposal-${event.observation.branch_id}` === proposals[0].proposal_id)?.observation.branch_id;
+    assert.ok(candidate);
+    assert.deepEqual(events.filter(event => event.message === 'action_finished' && event.branch_id === candidate
+        && event.action_kind === 'tool_execution').map(event => event.result.details.exitCode), [2, 1]);
+    assert.equal(events.some(event => event.branch_id === candidate && event.message === 'promoted'), false);
     assert.equal(fs.existsSync(join(root, 'workspace', 'baseline-only')), false);
     await shutdown();
 });

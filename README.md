@@ -91,7 +91,7 @@ Parent 已放行并收到真实结果后立即继续，验证并行进行；仅 
 Policy YAML 编译与受限 Python 求值已可独立运行。本地策略按 `assets/policy/<策略目录>/` 独立保存声明和算法，目前均不随 Git 交付；以下命令及相关测试需要先准备这些本地文件，布局见 [Policy Engine 原型](docs/development/policy-engine.md)。默认 `policy/policy.yaml` 禁用候选：
 
 ```sh
-cargo run --example policy -- compile assets/policy/policy/policy.yaml /tmp/opencode/policy.json
+cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
 printf '%s\n' '{"process_state":{"steps_completed":5,"hook_count":5,"phase":"reasoning"}}' | cargo run --example policy -- evaluate /tmp/opencode/policy.json extent -
 ```
 

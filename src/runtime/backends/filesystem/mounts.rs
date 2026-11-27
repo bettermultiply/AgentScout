@@ -105,9 +105,7 @@ impl FilesystemBackend {
     pub(super) fn launch_lowers(&self, mount: &MountUnit) -> Vec<PathBuf> {
         let mut lowers = vec![
             mount
-                .saved_base
-                .as_ref()
-                .or(mount.base.as_ref())
+                .base.as_ref()
                 .unwrap_or(&mount.target)
                 .clone(),
         ];
@@ -217,7 +215,6 @@ impl FilesystemBackend {
                 MountUnit {
                     target: sandbox.clone(),
                     base: (sandbox != target).then_some(target),
-                    saved_base: None,
                     upper: environment.root.join(&layer_key).join("upper"),
                     work: environment.root.join(&layer_key).join("work"),
                     lower: Vec::new(),

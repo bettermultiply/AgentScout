@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 
 test('native Pi history preserves compaction/custom/IDs, rewires only final history, retains live sources', () => {
-    const pi=resolve('../pi');
+    const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
     const script=`
         import assert from 'node:assert/strict';
         import {existsSync} from 'node:fs';
@@ -36,7 +36,7 @@ test('native Pi history preserves compaction/custom/IDs, rewires only final hist
         const bad=candidate.getEntry(next);bad.parentId='missing-parent';
         assert.throws(()=>tree.settle());assert.ok(existsSync(candidate.getSessionFile()));
     `;
-    const directory=mkdtempSync('/var/tmp/pi-history-');
+    const directory=mkdtempSync('/tmp/pi-history-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',script,directory],{encoding:'utf8',env:{...process.env,PI_CODING_AGENT_DIR:join(directory,'agent'),JITI_FS_CACHE:'false'}});
         const entries=readFileSync(`${directory}/session.jsonl`,'utf8').trim().split('\n').map(JSON.parse);
@@ -48,7 +48,7 @@ test('native Pi history preserves compaction/custom/IDs, rewires only final hist
 });
 
 test('installed pi-code-rollback snapshot references survive assembly with their Git objects', () => {
-    const pi=resolve('../pi');
+    const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
     const script=(directory)=>`
         import assert from 'node:assert/strict';
         import {writeFileSync,readFileSync,existsSync} from 'node:fs';
@@ -89,7 +89,7 @@ test('installed pi-code-rollback snapshot references survive assembly with their
         assert.equal(readFileSync(directory+'/task.txt','utf8'),'baseline');
         assert.equal(existsSync(directory+'/new.txt'),false);
     `;
-    const directory=mkdtempSync('/var/tmp/pi-rollback-');
+    const directory=mkdtempSync('/tmp/pi-rollback-');
     try {
         copyFileSync('/home/betmul/.pi/agent/npm/node_modules/pi-code-rollback/index.ts',`${directory}/rollback.ts`);
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',script(directory),directory],{encoding:'utf8',env:{...process.env,PI_CODING_AGENT_DIR:join(directory,'agent'),JITI_FS_CACHE:'false'}});

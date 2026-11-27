@@ -12,7 +12,13 @@ Rust 侧按 Policy digest 复用共享编译脚本的常驻 worker 之后，Node
 
 现在 `LocalPolicy` 只下发一份共享脚本，Node 侧按 Policy digest 复用常驻 worker：每次求值借出一个空闲 worker，没有空闲就新启动一个；发送 Decision、输入、请求 ID 和能力开关，读取长度前缀的 JSON 响应并校验请求 ID 与 `result` 类型；成功后把 worker 归还空闲池。失败、超时或取消只杀死该 worker 并等待回收，之后按需重建。两侧的空闲上限（16）与并发上限（64）一致。空闲 worker 不再阻止 Node 进程退出，退出处理器同步杀死进程并删除临时目录。
 
-## Coding policy 的基线测试与预测测试准入
+## 统一候选启动与环境基准
+
+Proposal 创建时不可变并立即登记假设，候选会话独立于环境先启动。选中的工具机会在 eager 放行前记录增量标记；按需派生可引用标记或初始基准。基线验证移入 coding Policy 的普通 Proposal、`extent` 与 `dispose`，不再在控制面预留环境。初始基准只允许交付通知，不允许晋升或转移文件；按普通分支生命周期，父继续路径被晋升替代时，尚未结束的基线候选可能被取消。离线 Pi 夹具覆盖延迟绑定、未绑定晋升以及基线通知；Btrfs 与绑定中断的时序仍需单独验证。
+
+## Coding policy 的基线测试与预测测试准入（历史）
+
+以下为统一候选模型之前的决策，基线机制以本节上方的现行决策为准。
 
 启用 `baseline_verification` 时，Filesystem Runtime 在 Authority 启动前保留隔离的初始工作区。首次识别到工作区验证或产生 `active_post_edit_test` 预测时，Policy 可返回包含模型、指导和步数上限的基线分支配置。该分支继承当前 Authority 会话历史，但直接使用初始快照，独立选择验证命令，不隶属于触发它的 Chance，也不参与 `Promote` 或阻塞 Authority。分支在完成验证后的推理边界、达到步数上限、结束当轮或任务停止时退出；账本记录启动与完成或失败，已完成的 bash 命令、退出码和输出作为基线通知交付，分支环境随即回收。
 

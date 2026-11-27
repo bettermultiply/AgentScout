@@ -67,7 +67,6 @@ fn nested_tree() -> (SpeculativeTree, String, String) {
         name: "tool".into(),
         arguments: json!({}),
         checkpoint: None,
-        fast_start: None,
         timestamp_ms: 0,
     })
     .unwrap();
@@ -93,7 +92,6 @@ fn nested_tree() -> (SpeculativeTree, String, String) {
         name: "tool".into(),
         arguments: json!({}),
         checkpoint: None,
-        fast_start: None,
         timestamp_ms: 1,
     })
     .unwrap();
@@ -378,7 +376,7 @@ fn nested_transfer_preserves_outer_choice_and_descendants() {
         assert_eq!(tree.branches[continuation].environment_id(), Some("B"));
         assert_eq!(
             tree.branch_proposal(continuation).unwrap().payload,
-            json!("ancestor guess")
+            Some(json!("ancestor guess"))
         );
         assert_eq!(tree.branches[&descendant].environment_id(), Some("D"));
         assert_eq!(tree.branches[&descendant].status.is_live_candidate(), full);
@@ -564,7 +562,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
         branch_id: "authority".into(), action_id: "next-model".into(),
         action_kind: ActionKind::ModelInference, parent_action_id: None,
         name: "model_inference".into(), arguments: json!({}), checkpoint: None,
-        fast_start: None, timestamp_ms: 12,
+ timestamp_ms: 12,
     }).unwrap();
     let capabilities = RuntimeCapabilities::default();
     let mut actions = ControlActions::default();
@@ -668,7 +666,6 @@ fn admit(tree: &mut SpeculativeTree, branch: &str, action: &str) -> String {
         name: "tool".into(),
         arguments: json!({}),
         checkpoint: None,
-        fast_start: None,
         timestamp_ms: 2,
     })
     .unwrap();

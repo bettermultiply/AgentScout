@@ -401,7 +401,7 @@ for (const injected of [false, true]) test(`round counting survives recovery (${
         extent: ['process_state.semantic_facts', 'process_state.resource_counters'],
     }});
     await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority',
-        prediction: injected ? {kind: 'predicted_tool_calls'} : {predict: 'branch_model'}});
+        speculation_kind: 'model_inference', prediction: injected ? {kind: 'predicted_tool_calls'} : null});
     const point = (id, kind, signal) => ({branch: 'child', actionId: id, actionKind: kind, name: 'read',
         op: {}, admit: false, signal});
     const completed = (id, kind, hasToolCalls) => access.afterAction({branch: 'child', actionId: id,

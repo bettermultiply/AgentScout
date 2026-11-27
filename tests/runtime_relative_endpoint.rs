@@ -59,6 +59,7 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
         .call(
             "relative",
             Operation::OperateEnvironment {
+                cwd: None,
                 command: Vec::new(),
                 agent: Some(launch),
             },
