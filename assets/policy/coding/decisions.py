@@ -407,6 +407,8 @@ def _predict(data, policy_config, capabilities, *, use_history):
     settings = _candidate_settings(policy_config, '')
     if not settings:
         return {'abstain': True, 'reason': 'candidate_model_disabled'}
+    if stage == 'explore' and (guidance := policy_config.get('explore_candidate_guidance')):
+        settings['candidate_guidance'] = guidance
     result = {'predict': 'branch_model', **settings}
     if policy_config.get('candidate_count', 1) > 1:
         result['candidates'] = policy_config['candidate_count']
@@ -670,6 +672,8 @@ def _safe_results(entries, config, yielded):
         latest[key] = entry
 
     max_chars = config.get('max_notification_chars', 12000)
+    max_batch_chars = config.get('max_batch_chars', 24000)
+    batch_chars = 0
     results = []
     for key, entry in latest.items():
         if entry['action_id'] in yielded or (key[0] == 'verification' and key in seen):
@@ -698,6 +702,9 @@ def _safe_results(entries, config, yielded):
                 notification = notification[:head] + marker.format(len(notification) - kept) + notification[-tail:]
             else:
                 notification = '...'[:max(0, max_chars)]
+        batch_chars += len(notification)
+        if results and max_batch_chars and batch_chars > max_batch_chars:
+            break
         results.append({'id': entry['action_id'], 'files': [], 'notification': notification})
     return results
 

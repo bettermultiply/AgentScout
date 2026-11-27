@@ -35,8 +35,11 @@ decisions:
     history: {mode: transcript_tail, max_entries: 30}
     policy_config:
       readonly_reset_steps: 2
-      candidate_model: ""
+      candidate_model: deepseek/deepseek-flash
       candidate_thinking: "low"
+      explore_candidate_guidance: >-
+        Focus on targeted read-only inspection of the most relevant unread source and test files.
+        Do not edit files; gather concise, high-signal context for the main agent.
       baseline_candidate_model: deepseek/deepseek-flash
       baseline_candidate_thinking: "low"
       candidate_count: 1
@@ -72,4 +75,5 @@ decisions:
   dispose:
     file: decisions.py
     function: dispose
-    policy_config: {}
+    policy_config:
+      max_batch_chars: 24000

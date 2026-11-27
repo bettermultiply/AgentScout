@@ -661,6 +661,33 @@ class CodingPolicyTests(unittest.TestCase):
         context['candidate_results'].insert(0, edit)
         self.assertEqual(results(), [])
 
+    def test_explore_candidate_guidance_is_optional_and_stage_specific(self):
+        data = {'chance_context': {'kind': 'model_inference'}}
+        config = {'candidate_model': 'fast/model'}
+        for predict in ('predict', 'predict_from_history'):
+            decision = self.decisions[predict]
+            original = decision(data, policy_config=config, capabilities={})
+            self.assertEqual(original['predict'], 'branch_model')
+            self.assertNotIn('candidate_guidance', original)
+            guided = {**config, 'explore_candidate_guidance': 'Inspect unread files.'}
+            self.assertEqual(decision(data, policy_config=guided, capabilities={}),
+                             {**original, 'candidate_guidance': 'Inspect unread files.'})
+            verify = {'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}}}
+            self.assertEqual(decision(verify, policy_config=guided, capabilities={}),
+                             decision(verify, policy_config=config, capabilities={}))
+
+    def test_reference_batch_limit_counts_truncated_notifications(self):
+        entries = [self.action(str(i), 'read', {'path': f'src/{i}.py'}, 'x' * 15000) for i in range(3)]
+        safe_results = self.decisions['_safe_results']
+        uncapped = safe_results(entries, {'max_batch_chars': 0}, set())
+        lengths = [len(r['notification']) for r in uncapped]
+        self.assertTrue(all(0 < length <= 12000 for length in lengths))
+        first_two = sum(lengths[:2])
+        for limit, count in ((None, 3), (0, 3), (1, 1), (first_two - 1, 1), (first_two, 2)):
+            self.assertEqual(safe_results(entries, {'max_batch_chars': limit}, set()), uncapped[:count])
+        self.assertEqual(safe_results(entries, {}, set()),
+                         safe_results(entries, {'max_batch_chars': 24000}, set()))
+
     def test_large_readonly_notifications_keep_head_and_tail(self):
         def notice(size, config):
             entry = self.action('read', 'read', {'path': 'src/a.py'}, 'HEAD\n' + 'x' * size + '\nTAIL')
@@ -876,7 +903,10 @@ class CodingPolicyTests(unittest.TestCase):
             self.assertNotIn('safe_result_count', policy['decisions'][decision]['policy_config'])
         result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
                                            policy_config=config, capabilities={})
-        self.assertEqual(result['reason'], 'candidate_model_disabled')
+        self.assertEqual(result['model'], config['candidate_model'])
+        self.assertEqual(result['thinking'], config['candidate_thinking'])
+        self.assertEqual(result['candidate_guidance'], config['explore_candidate_guidance'])
+        self.assertEqual(policy['decisions']['dispose']['policy_config']['max_batch_chars'], 24000)
         verification = self.decisions['predict']({
             'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
             'process_context': {'baseline_verification_available': True},

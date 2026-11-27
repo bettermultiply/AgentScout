@@ -62,8 +62,19 @@ The reusable frozen-policy location is `/var/tmp/ascout-bench/sphinx-1920/polici
 
 ## Sphinx `sphinx-doc__sphinx-9461` policy choice
 
-The default coding policy disables exploration-stage model speculation with `candidate_model: ""`. The independent baseline branch uses `baseline_candidate_model: deepseek/deepseek-flash` with `baseline_candidate_thinking: "low"`. Active post-edit testing and tool speculation stay enabled.
+The default coding policy uses `guided-explore`. Exploration, baseline verification, and failure follow-up use `deepseek/deepseek-flash` with `"low"` thinking. Exploration guidance asks candidates to inspect relevant unread source and tests without editing. Active post-edit testing, baseline verification, and tool speculation stay enabled. The default disposition limits each batch of reference notifications to 24,000 characters, with the existing 12,000-character limit per reference.
 
-In Phase 2B, the two runs with exploration disabled averaged 5.5 Authority read turns before the first edit, matching the two runs with the independent baseline disabled. Compared with the two full-policy runs, they delivered 83% fewer notification characters and cost $0.508 per run versus $0.610. Authority skipped a separate baseline in both runs with exploration disabled. These measurements cover one task and two runs per configuration.
+The interleaved comparison attempted ten runs on this task. C3 and D1 ended with upstream HTTP 503 errors and were excluded from the reported metrics. Timeouts count against acceptance.
+
+| Arm | Runs | Accepted | Raw / norm30 | Cost | Turns | Pre-edit reads | Tool time | Authority ran its own baseline |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| A `serial-baseline` | A1–A2 | 1/2 (1 timeout) | 593.2 s / 349.2 s | $0.642 | 23.5 | 10.5 | 27.0 s | 2/2 |
+| B `no-explore` | B1–B2 | 0/2 (1 fail, 1 timeout) | 806.7 s / 451.8 s | $0.596 | 24.0 | 13.5 | 12.2 s | 0/2 |
+| C `with-explore` | C1, C2, C4 | 2/3 | 398.6 s / 238.8 s | $0.494 | 14.3 | 5.7 | 13.7 s | 0/3 |
+| D `guided-explore` | D2 | 1/1 | 235.3 s / 307.7 s | $0.577 | 16 | — | — | 0/1 |
+
+C was 32% faster on norm30 and 23% cheaper than A. D2 recorded zero policy errors, a maximum delivered notification of 23.7 KB under the 24,000-character batch cap, and baseline counts of `[2, 1]`. D has one completed run, so the evidence for the new default is preliminary.
+
+In the earlier Phase 2B comparison, the two runs with exploration disabled averaged 5.5 Authority read turns before the first edit, matching the two runs with the independent baseline disabled. Compared with the two full-policy runs, they delivered 83% fewer notification characters and cost $0.508 per run versus $0.610. Authority skipped a separate baseline in both runs with exploration disabled. These measurements cover one task and two runs per configuration.
 
 The single confirmation run (`r-1126-211739`, `run-OtpQ3B`) published a workspace and then exited with `Agent execution/shutdown: candidate Chance is missing`. The benchmark marked the run failed and skipped acceptance. The measured wall time was 202.643 s, and two delivered notifications totaled 198,502 characters. The baseline branch had been eligible for speculative preemption even though it had no Chance. The control plane now excludes that branch from rebalance, ignores any late disposition for it, and limits baseline notifications to 12,000 characters.
