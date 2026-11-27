@@ -64,7 +64,7 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
     assert.equal(predict([failure, edit]).reason, 'verification_not_ready');
     const ready = predict([failure, edit], model, {}, {}, JSON.stringify(main.arguments.command));
     assert.deepEqual(ready.proposals[0], {
-        payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: main.arguments}]},
+        payload: {kind: 'predicted_tool_calls', tool_calls: [{name: 'bash', arguments: main.arguments}]},
         provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
     });
     assert.ok(predict([failure, edit], model, {}, {authority_active_tools: [main]}).abstain);
@@ -132,7 +132,7 @@ test('workspace verification accepts absolute interpreters and hidden paths in p
         const proposals = predict([edit], bash(command)).proposals;
         assert.deepEqual(proposals.map(p => p.payload.isError), [false, true], command);
         assert.deepEqual(predict([verified(command), edit], model, {}, {}, JSON.stringify(command)).proposals?.[0], {
-            payload: {kind: 'predicted_tool_calls', active_post_edit_test: true, tool_calls: [{name: 'bash', arguments: {command}}]},
+            payload: {kind: 'predicted_tool_calls', tool_calls: [{name: 'bash', arguments: {command}}]},
             provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
         }, command);
     }
@@ -365,12 +365,7 @@ test('rebalance retires stale explorers, failed branches, and oldest yield-only 
     assert.deepEqual(rebalance([recent], {authority_recent_actions: [edit]}, [old]), [preempt('old')]);
 });
 
-test('model/tool toggles are independent and feasibility still restricts verification commands', () => {
-    assert.equal(call('opportunity_pass', {op: model}), true);
-    assert.equal(call('opportunity_pass', {op: model}, {fast_model_speculation: false}), false);
-    assert.equal(call('opportunity_pass', {op: {...model, authority: false}}), false);
-    assert.equal(call('opportunity_pass', {op: bash('cargo test')}), true);
-    assert.equal(call('opportunity_pass', {op: bash('cargo test')}, {tool_speculation: false}), false);
+test('feasibility enforces assumption depth and restricts verification commands', () => {
     assert.equal(call('feasibility_pass', {op: model, state: {assumption_depth: 1}}), false);
     const feasible = command => call('feasibility_pass', {op: bash(command), state: {assumption_depth: 0}});
     for (const command of ['cargo test', 'python3 -m pytest', './runtests.py', 'npm run build',

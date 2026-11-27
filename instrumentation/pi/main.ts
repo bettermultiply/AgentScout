@@ -90,8 +90,12 @@ const taskId = process.env.ASCOUT_TASK_ID ?? '';
 const environments=new Map<string,string>();
 const ascProxy=new AscProxy();
 const executionResults=new Map();
-const toolHolds=new Map();
-const reusedToolResults = new Map<string, ToolResultMessage>();
+type ToolReuse = {
+    source_action_id: string;
+    target_action_id: string;
+    model_action_id: string;
+} & ({arguments: Record<string, unknown>; output_position: 'before' | 'after'} | {arguments?: never; output_position?: never});
+const reusedToolResults = new Map<string, {source: ToolResultMessage; remainder?: ToolReuse}>();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
 let modelPattern, modelsPath, additionalModels;
@@ -115,7 +119,7 @@ if (modelPattern || modelsPath) {
     }
 }
 tree.initialize(model,thinkingLevel);
-const sessions = new Map(), checkpoints = new Map(), results = new Map(), waiters = new Map(), resultWaiters = new Map();
+const sessions = new Map(), checkpoints = new Map(), resultWaiters = new Map();
 const cancelled = new Set(), generations = new Map(), commands = new Map();
 let commandPrefix=0;
 const commandAhead=new Set<number>();
@@ -130,15 +134,10 @@ const aborting = new Set();
 const modelActions = new Map();
 const modelForks = new Map();
 const yieldCandidates = new Map();
-const collectingYield = new Map();
-const modelHolds = new Map();
-const modelResultHolds = new Map();
-const toolResultHolds = new Map<string, Map<string, PromiseWithResolvers<void>>>();
 const modelRestores = new Map();
 const transcriptQueues = new Map();
 const reportedEntries = new Set();
 const candidateWaiters = new Map();
-const candidateBindings = new Map();
 const branchTasks = new Map();
 const setupTasks = new Map();
 let saving=false;
@@ -147,72 +146,15 @@ const suspendedHooks=new Map(), candidateSetups=new Map();
 const reconnectControllers=new Map();
 const interruptedBranches=new Set();
 let recoveryPaused=false;
-let pauseRequested=false;
 const parkedModels=new Set();
-const pauseReleases=new Set<()=>void>();
-const acceptancePauses = new Map();
 const acceptanceInputs = new Map();
-function releaseAcceptance(branch) {
-    const pause = acceptancePauses.get(branch);
-    acceptancePauses.delete(branch);
-    pause?.resolve();
-}
-async function acceptanceBoundary(branch, signal) {
-    while (acceptancePauses.has(branch)) {
-        const pause = acceptancePauses.get(branch);
-        await new Promise<void>((resolve, reject) => {
-            const abort = () => reject(Error('Acceptance interrupted'));
-            signal?.addEventListener('abort', abort, {once:true});
-            pause.promise.then(resolve, reject).finally(() => signal?.removeEventListener('abort', abort));
-            if (signal?.aborted) abort();
-        });
-    }
-    if (signal?.aborted || cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
-}
-function releaseToolResults(branch, operation?) {
-    const holds = toolResultHolds.get(branch);
-    if (!holds) return;
-    if (operation !== undefined) {
-        holds.get(operation)?.resolve();
-        holds.delete(operation);
-        if (holds.size) return;
-    } else {
-        for (const hold of holds.values()) hold.resolve();
-    }
-    toolResultHolds.delete(branch);
-}
-function holdToolResult(branch, operation) {
-    const holds = toolResultHolds.get(branch) ?? new Map();
-    if (!holds.has(operation)) holds.set(operation, Promise.withResolvers<void>());
-    toolResultHolds.set(branch, holds);
-}
-async function waitForToolResults(branch, signal) {
-    while (toolResultHolds.has(branch)) {
-        const results = Promise.all([...toolResultHolds.get(branch).values()].map(hold => hold.promise));
-        await new Promise<void>((resolve, reject) => {
-            const cleanup = () => signal?.removeEventListener('abort', abort);
-            const abort = () => {
-                cleanup();
-                reject(Error('Tool result arbitration interrupted'));
-            };
-            signal?.addEventListener('abort', abort, {once:true});
-            void results.then(() => { cleanup(); resolve(); });
-            if (signal?.aborted) abort();
-        });
-    }
-}
-async function pauseBoundary(signal){
-    if(!pauseRequested)return;
-    await new Promise<void>((resolve,reject)=>{
-        const release=()=>{cleanup();resolve()};
-        const abort=()=>{cleanup();reject(Error('Paused execution interrupted'))};
-        const cleanup=()=>{pauseReleases.delete(release);signal?.removeEventListener('abort',abort)};
-        pauseReleases.add(release);signal?.addEventListener('abort',abort,{once:true});
-        if(signal?.aborted)abort();
-    });
+const paused = () => gate.has(null, 'recovery_pause');
+async function executionBoundary(branch, signal, scope) {
+    await gate.waitUntilClear(branch, signal, scope, ['effect_gate']);
+    if (cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
 }
 async function waitForPause(){
-    while(pauseRequested){
+    while(paused()){
         const stable=[...branchTasks.keys()].every(branch=>{
             const hooks=[...pendingHooks.values()].filter(h=>h.branch===branch);
             return !hooks.some(h=>h.started)&&(parkedModels.has(branch)||hooks.length>0);
@@ -222,7 +164,6 @@ async function waitForPause(){
     }
     throw Error('Pause interrupted');
 }
-function releasePause(){pauseRequested=false;for(const release of [...pauseReleases])release();}
 function captureHooks(){
     for(const branch of branchTasks.keys())interruptedBranches.add(branch);
     for(const [id,hook] of pendingHooks){
@@ -303,7 +244,8 @@ async function stopSession(branch) {
     extensionBindings.delete(branch);
     const session=sessions.get(branch);
     const stopped = session?.abort();
-    releaseToolResults(branch);
+    actions.cancel(branch);
+    gate.clear(branch);
     await stopped;
     await Promise.allSettled([...(branchTasks.get(branch)??[])]);
     // Pi's dispose() does not emit session_shutdown. Emit it while appends are valid.
@@ -313,7 +255,6 @@ async function stopSession(branch) {
     if(session)await notifications.drain(session);
     syncTranscript(branch);
     session?.dispose();sessions.delete(branch);modelActions.delete(branch);
-    releaseAcceptance(branch);
     acceptanceInputs.delete(branch);
     ascProxy.unbind(branch);
     tree.stop(branch);tree.settle();
@@ -410,7 +351,7 @@ const reportPhase = (payload: Record<string, unknown>) => {
 };
 let policyModelRuntime;
 ascProxy.phase = reportPhase;
-const access = createInterposer({taskId,report,reportPhase,traceEvaluation:telemetry.evaluate,evaluate:(artifact, decision, data, signal) => telemetry.evaluate(decision, 'sandbox', async () => {
+const access = createInterposer({taskId,report,reportPhase,awaitAdmission:true,traceEvaluation:telemetry.evaluate,evaluate:(artifact, decision, data, signal) => telemetry.evaluate(decision, 'python', async () => {
     const grant = artifact.policy_model_grant;
     if (!grant?.decisions.includes(decision)) return evaluatePolicyArtifact(artifact, decision, data, signal);
     const runtime = modelRuntime ?? await (policyModelRuntime ??= ModelRuntime.create());
@@ -426,6 +367,7 @@ const access = createInterposer({taskId,report,reportPhase,traceEvaluation:telem
         })),
     });
 })});
+const {gate, actions} = access;
 const key = (branch, operation) => JSON.stringify([branch,operation]);
 const text = value => typeof value==='string'?value:JSON.stringify(value);
 
@@ -478,25 +420,43 @@ function tools(branch) {
     const detect=bytes=>require(resolve(root,'packages/coding-agent/src/utils/mime.ts')).detectSupportedImageMimeType(bytes);
     const execution = {
         operation: async (...args) => {
-            await acceptanceBoundary(branch, args[5]);
             return telemetry.toolContext(branch,args[1],()=>ascProxy.operation(...args));
         },
     };
-    const builtins=environmentTools(execution,branch,detect,taskId).map(tool => ({...tool,
-        execute: (operation, args, signal, onUpdate) => {
-            const actionKey = key(branch, operation);
-            const result = reusedToolResults.get(actionKey);
-            if (!result) return tool.execute(operation, args, signal, onUpdate);
-            executionResults.set(actionKey, {evidence: {reused_tool_result: true}});
-            return Promise.resolve(structuredClone(result));
-        },
-    }));
-    return [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
-        await acceptanceBoundary(branch, signal);
+    const builtins=environmentTools(execution,branch,detect,taskId);
+    const tools = [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
         const value=await telemetry.toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
         executionResults.set(key(branch,operation),value);
         return value.result?.content?value.result:{content:[{type:'text',text:text(value.result)}],details:undefined};
     }}))];
+    return tools.map(tool => ({...tool, async execute(operation, args, signal, onUpdate) {
+        await gate.waitUntilClear(branch, signal, 'tool', ['recovery_pause', 'effect_gate', 'rebalanced', 'extent_reached']);
+        if (cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
+        const actionKey = key(branch, operation);
+        const reuse = reusedToolResults.get(actionKey);
+        if (!reuse) return tool.execute(operation, args, signal, onUpdate);
+        const {source, remainder} = reuse;
+        executionResults.set(actionKey, {evidence: {reused_tool_result: true}});
+        if (!remainder) return structuredClone(source);
+        const result = await tool.execute(operation, remainder.arguments, signal, onUpdate);
+        const previous = executionResults.get(actionKey);
+        executionResults.set(actionKey, {...previous, evidence: {...previous?.evidence, reused_tool_result: true}});
+        if (remainder.output_position === 'after' && result.isError) return result;
+        const before = remainder.output_position === 'before';
+        const parts = before ? [...source.content, ...result.content] : [...result.content, ...source.content];
+        const content = [];
+        for (const part of parts) {
+            const previous = content.at(-1);
+            if (part.type === 'text' && previous?.type === 'text') {
+                previous.text += part.text;
+            } else {
+                content.push({...part});
+            }
+        }
+        const last = before ? result : source;
+        return {...result, content, structuredContent: content.length === 1 && content[0].type === 'text'
+            ? content[0].text : undefined, details: last.details, isError: last.isError};
+    }}));
 }
 // Host tool fallbacks would bypass filesystem isolation.
 const filesystemToolSelection={tools:['read','bash','edit','write',...runtimeTools.map(tool=>tool.name)]};
@@ -531,55 +491,27 @@ function modelForkRuntime(runtime) {
 async function beforeModelInference(branch, modelValue, context, signal) {
     const fork = modelForks.get(branch);
     parkedModels.add(branch);
-    await pauseBoundary(signal);
+    let actionId;
+    try {
     await modelRestores.get(branch);
     if (fork && modelForks.get(branch) === fork && fork.steps < fork.maxSteps) {
         await fork.session.setModel(fork.candidateModel);
         await fork.session.setThinkingLevel(fork.candidateThinking);
         modelValue = fork.candidateModel;
     }
-    await waitForToolResults(branch, signal);
-    await pauseBoundary(signal);
-    await acceptanceBoundary(branch, signal);
+    await gate.waitUntilClear(branch, signal, 'model', ['rebalanced', 'extent_reached']);
     syncTranscript(branch);
     if(saving||closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
     const forkOperation = fork?.steps === 0 ? fork.operation_id : undefined;
-    const actionId = forkOperation ?? `model-${nextAction++}`;
-    const waitForModel = async hold => {
-        await new Promise((resolve,reject)=>{
-            const abort=()=>reject(Error('Model admission cancelled'));
-            signal?.addEventListener('abort',abort,{once:true});
-            hold.promise.then(resolve,reject).finally(()=>signal?.removeEventListener('abort',abort));
-            if(signal?.aborted)abort();
-        });
-    };
-    if (branch === authority && [...yieldCandidates.values()].includes(branch)) {
-        const hold = Promise.withResolvers();
-        modelHolds.set(key(branch,actionId),hold);
-        const manager = tree.branches.get(branch).manager;
-        const leaf = manager.getLeafId();
-        collectingYield.set(branch,hold);
-        try {
-            await Promise.all([waitForModel(hold), report({message:'model_inference_boundary',task_id:taskId,branch_id:branch,action_id:actionId})]);
-            const entries = manager.getBranch();
-            for (const entry of entries.slice(entries.findIndex(item => item.id === leaf) + 1)) {
-                if (entry.type === 'custom_message' && entry.customType === 'notification') {
-                    context.messages.push({role:'user', content:[{type:'text', text:entry.content}], timestamp:Date.parse(entry.timestamp)});
-                }
-            }
-        } finally {
-            collectingYield.delete(branch);
-            modelHolds.delete(key(branch,actionId));
-        }
-    }
+    const pending = actions.find(branch, 'model_inference');
+    actionId = pending ?? forkOperation ?? `model-${nextAction++}`;
     const candidateModelAction=Boolean(fork && fork.steps < fork.maxSteps);
     const modelArguments={model:`${modelValue.provider}/${modelValue.id}`,message_count:context.messages.length};
     const contractContext={...modelArguments,runtime_capabilities:runtimeTools};
     const predictingModel = fork?.operation_id !== undefined;
     const op={kind:'model_inference',name:'model',produces_result:true,result_pending:true,arguments:{model:modelArguments.model},branch_id:branch,predicting:predictingModel,authority:branch===authority};
     op.has_predictor=await access.hasPredictor(branch);
-    const hold=Promise.withResolvers();modelHolds.set(key(branch,actionId),hold);
-    const disposition=await access.beforeAction({
+    await access.beforeAction({
         branch,
         workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
         actionId,
@@ -596,8 +528,9 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 const current=sessions.get(branch).model ?? modelValue;
                 contractContext.model=modelArguments.model=op.arguments.model=`${current.provider}/${current.id}`;
             }
-            return !candidateBindings.has(branch) && !op.predicting;
+            return !op.predicting;
         },
+        collectYield:()=>branch===authority && [...yieldCandidates.values()].includes(branch),
         admissionFacts:()=>{
             const saved=sessions.get(branch).messages.slice(),manager=tree.branches.get(branch).manager;
             // The native branch index keeps its prediction entries for settlement.
@@ -610,18 +543,14 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                     if (normalized[0] !== recorded) saved[saved.length-1]=recorded;
                 }
             }
-            const checkpoint={kind:'checkpoint',adapter:'pi',opaqueId:`${branch}:${actionId}:${saved.length}`};
+            const checkpoint={kind:'checkpoint',adapter:'pi',opaqueId:`${branch}:${actionId}`};
             checkpoints.set(key(branch,actionId),{saved:Object.freeze(saved),checkpoint,treeTail:tree.assertCheckpoint(branch,saved),manager,model:true});
             return {checkpoint};
         },
-        admitted:Boolean(forkOperation),
+        admitted:Boolean(pending ?? forkOperation),
         signal,
     });
-    if(disposition.kind==='admit')await waitForModel(hold);
-    modelHolds.delete(key(branch,actionId));
-    if(closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
-    await pauseBoundary(signal);
-    await acceptanceBoundary(branch, signal);
+    await executionBoundary(branch, signal, 'model');
     // Pi's running turn can hold a separate array captured before Promote.
     replacePredictedResults(branch, context.messages);
     for (const input of acceptanceInputs.get(branch) ?? []) {
@@ -636,6 +565,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         promotedRequests.set(context,{model:session.model,
             reasoning:session.thinkingLevel === 'off' ? undefined : session.thinkingLevel});
     }
+    actions.remove(branch, actionId);
     parkedModels.delete(branch);
     const startedAt=Date.now();
     const queue=modelActions.get(branch)??[];
@@ -653,37 +583,23 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         // Pi can emit a synthetic assistant message even if no stream event arrived.
         action.terminalStatus=status??(signal?.aborted?'cancelled':'failed');
     };
+    } finally {
+        if (!saving && actionId !== undefined) actions.remove(branch, actionId);
+        parkedModels.delete(branch);
+    }
 }
 function install(session,branch) {
     const before=session.agent.beforeToolCall, after=session.agent.afterToolCall;
     session.agent.beforeToolCall=async(context,signal)=>{
         if(cancelled.has(branch))throw Error('Tool cancelled');
         await modelRestores.get(branch);
-        const resultHold=modelResultHolds.get(branch);
-        if(resultHold)await new Promise((resolve,reject)=>{
-            const abort=()=>reject(Error('Model continuation cancelled'));
-            signal?.addEventListener('abort',abort,{once:true});
-            resultHold.promise.then(resolve,reject).finally(()=>signal?.removeEventListener('abort',abort));
-            if(signal?.aborted)abort();
-        });
         const hookKey=key(branch,context.toolCall.id);
         pendingHooks.set(hookKey,{branch,toolCall:structuredClone(context.toolCall),args:structuredClone(context.args),assistantMessage:structuredClone(context.assistantMessage)});
         try {
-        await pauseBoundary(signal);
-        await acceptanceBoundary(branch, signal);
-        const binding=candidateBindings.get(branch);
-        if(binding) {
-            await report({message:'environment_requested',branch_id:branch});
-            await new Promise((resolve,reject)=>{
-                const abort=()=>reject(Error('Candidate tool cancelled before environment binding'));
-                signal?.addEventListener('abort',abort,{once:true});
-                binding.promise.then(resolve,reject).finally(()=>signal?.removeEventListener('abort',abort));
-                if(signal?.aborted)abort();
-            });
-            await pauseBoundary(signal);
-            await acceptanceBoundary(branch, signal);
-            if(cancelled.has(branch)||!ascProxy.has(branch))throw Error('Candidate execution unavailable');
-        }
+        await gate.waitUntilClear(branch, signal, 'tool', ['environment_binding', 'rebalanced', 'extent_reached', 'effect_gate']);
+        if(gate.has(branch, 'environment_binding')) await report({message:'environment_requested',branch_id:branch});
+        await gate.waitUntilClear(branch, signal, 'tool', ['rebalanced', 'extent_reached', 'effect_gate']);
+        if(cancelled.has(branch)||!ascProxy.has(branch))throw Error('Candidate execution unavailable');
         const previous=await before?.(context,signal);
         if(previous?.block||signal?.aborted){pendingHooks.delete(key(branch,context.toolCall.id));return previous;}
         let saved, checkpoint;
@@ -701,8 +617,7 @@ function install(session,branch) {
             checkpoints.set(key(branch,context.toolCall.id),{saved,checkpoint,treeTail,manager:tree.branches.get(branch).manager});
             return checkpoint;
         };
-        const hold=Promise.withResolvers();toolHolds.set(hookKey,hold);
-        const disposition=await access.beforeAction({
+        await access.beforeAction({
             branch,
             workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
             actionId:context.toolCall.id,
@@ -711,7 +626,7 @@ function install(session,branch) {
             arguments:context.args,
             op:{kind:context.toolCall.name,name:context.toolCall.name,produces_result:true,result_pending:true,arguments:context.args??{},authority:branch===authority,has_predictor:await access.hasPredictor(branch)},
             contractContext:{arguments:context.args,runtime_capabilities:runtimeTools,isolated:!runtimeTools.some(t=>t.name===context.toolCall.name)},
-            admit:()=>!reusedToolResults.has(hookKey) && (branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name)),
+            admit:()=>(!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null) && (branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name)),
             admissionFacts:()=>{
                 const checkpoint = prepareCheckpoint();
                 checkpoints.get(hookKey).toolAdmitted = true;
@@ -720,23 +635,17 @@ function install(session,branch) {
             admitted:suspendedHooks.get(hookKey)?.admitted??false,
             signal,
         });
-        if(disposition.kind==='admit')await new Promise((resolve,reject)=>{
-            const abort=()=>reject(Error('Tool admission cancelled'));
-            signal?.addEventListener('abort',abort,{once:true});
-            hold.promise.then(resolve,reject).finally(()=>signal?.removeEventListener('abort',abort));
-            if(signal?.aborted)abort();
-        });
-        toolHolds.delete(hookKey);
-        if(signal?.aborted)throw Error('Tool cancelled');
-        await pauseBoundary(signal);
-        await acceptanceBoundary(branch, signal);
+        await executionBoundary(branch, signal, 'tool');
         const toolCheckpoint=prepareCheckpoint();
+        actions.remove(branch, context.toolCall.id);
         const hook=pendingHooks.get(hookKey);if(hook)hook.started=true;
         await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:context.args,checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
         return previous;
         } catch(error) {
-            toolHolds.delete(hookKey);
-            if(!saving)pendingHooks.delete(key(branch,context.toolCall.id));
+            if (!saving) {
+                actions.remove(branch, context.toolCall.id);
+                pendingHooks.delete(hookKey);
+            }
             throw error;
         }
     };
@@ -762,7 +671,7 @@ function install(session,branch) {
             if (reportedActions.delete(resultKey)) {
                 const status = signal?.aborted ? 'cancelled' : isError ? 'failed' : 'succeeded';
                 if (status !== 'cancelled' && checkpoint.toolAdmitted && !checkpoint.speculationSkipped) {
-                    holdToolResult(branch, context.toolCall.id);
+                    gate.block(branch, 'result_arbitration', context.toolCall.id, 'model');
                 }
                 await report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',status,result:actionResult,evidence:execution?.evidence,timestamp_ms:Date.now()});
             }
@@ -789,7 +698,7 @@ function install(session,branch) {
                 const pending=modelActions.get(branch),index=pending?.findIndex(action=>action.seen_message)??-1;
                 const action=index>=0?pending.splice(index,1)[0]:undefined;
                 if(pending?.length===0)modelActions.delete(branch);
-                if(action&&checkpoints.get(key(branch,action.action_id))?.model&&!checkpoints.get(key(branch,action.action_id))?.speculationSkipped)modelResultHolds.set(branch,{operation:action.action_id,...Promise.withResolvers()});
+                if(action&&checkpoints.get(key(branch,action.action_id))?.model&&!checkpoints.get(key(branch,action.action_id))?.speculationSkipped)gate.block(branch, 'result_arbitration', action.action_id);
                 if(action){
                     const content=structuredClone(event.message.content);
                     const tool_calls=content.filter(part=>part.type==='toolCall');
@@ -837,14 +746,13 @@ async function runCheckpointTools(session, branch, assistant) {
     }
 }
 
-function reusedToolResult(branch, parent, mapping): ToolResultMessage {
+function reusedToolResult(branch, parent, mapping: ToolReuse): ToolResultMessage {
     const {source_action_id, target_action_id, model_action_id} = mapping;
     const source = checkpoints.get(key(branch, source_action_id))?.result;
     const target = sessions.get(parent)?.messages.at(-1)?.content?.find?.(
         part => part.type === 'toolCall' && part.id === target_action_id);
-    if (modelResultHolds.get(parent)?.operation !== model_action_id || !source
-        || source.isError !== (mapping.is_error === true)
-        || !target || target.name !== source.toolName) throw Error('Accepted tool result pairing unavailable');
+    if (!gate.has(parent, 'result_arbitration', model_action_id) || !source
+        || !target || (mapping.output_position === 'before' && source.isError)) throw Error('Accepted tool result pairing unavailable');
     return source;
 }
 
@@ -908,17 +816,14 @@ async function handle(command) {
                     snapshotResources:snapshotResources(snapshot.sources),
                     executionConfig:{model:model??null,modelPattern:modelPattern??null,thinkingLevel,runtimeTools},
                     additionalModels:additionalModels??null, promptCacheSessionId,
-                    access:access.snapshot(),generations:[...generations],results:[...results],acceptanceInputs:[...acceptanceInputs],
+                    access:access.snapshot(),generations:[...generations],acceptanceInputs:[...acceptanceInputs],
                     reusedToolResults:[...reusedToolResults],
                     cancelled:[...cancelled],reportedEntries:[...reportedEntries],commands:commandRecords,
                     commandPrefix,commandAhead:[...commandAhead],
                     suspendedHooks:[...suspendedHooks],candidateSetups:[...candidateSetups],
-                    candidateBindings:[...candidateBindings.keys()],
                     yieldCandidates:[...yieldCandidates],
                     modelForks:[...modelForks].map(([branch,fork])=>[branch,{authorityModel:fork.authorityModel,authorityThinking:fork.authorityThinking,candidateModel:fork.candidateModel,candidateThinking:fork.candidateThinking,candidateGuidance:fork.candidateGuidance,maxSteps:fork.maxSteps,steps:fork.steps,operation_id:fork.operation_id}]),
                     interruptedBranches:[...interruptedBranches],
-                    modelResultHolds:[...modelResultHolds].map(([branch, hold]) => [branch, hold.operation]),
-                    toolResultHolds:[...toolResultHolds].map(([branch, holds]) => [branch, [...holds.keys()]]),
                     checkpoints:[...checkpoints].map(([id,c])=>[id,{...c,manager:sourceFiles.get(c.manager.getSessionFile())}])});
             }catch(reason){error=String(reason)}
             await report({message:'recovery_saved',path:command.path,error:error??null});
@@ -964,7 +869,7 @@ async function handle(command) {
                             &&JSON.stringify(last.content)===JSON.stringify(entry.content)
                             &&JSON.stringify(last.details)===JSON.stringify(entry.details);
                     const boundOperation=checkpoint.model
-                        ? checkpoint.checkpoint?.opaqueId===`${owner}:${operation}:${checkpoint.saved.length}`
+                        ? [`${owner}:${operation}`, `${owner}:${operation}:${checkpoint.saved.length}`].includes(checkpoint.checkpoint?.opaqueId)
                         : entry?.message?.content?.some(part=>part.type==='toolCall'&&part.id===operation);
                     if(!exact||!boundOperation)throw Error('Recovery checkpoint context mismatch');
                 }
@@ -975,9 +880,9 @@ async function handle(command) {
                 tree=restored;authority=record.authority;nextAction=record.nextAction;
                 for (const [branch] of record.tree.branches) telemetry.recover(branch, authority);
                 access.restore(record.access);
+                gate.block(null, 'recovery_pause');
                 for(const [id,value] of record.generations)generations.set(id,value);
-                for(const [id,value] of record.results)results.set(id,value);
-                for(const [id,value] of record.reusedToolResults??[])reusedToolResults.set(id,value);
+                for(const [id,value] of record.reusedToolResults??[])reusedToolResults.set(id,value.source ? value : {source: value});
                 for(const [id,inputs] of record.acceptanceInputs??[])acceptanceInputs.set(id,inputs);
                 for(const value of record.cancelled)cancelled.add(value);
                 for(const value of record.reportedEntries)reportedEntries.add(value);
@@ -987,7 +892,7 @@ async function handle(command) {
                 for(const [id,c] of record.checkpoints)checkpoints.set(id,{...c,manager:managers.get(c.manager)});
                 for(const [id,hook] of record.suspendedHooks??[])suspendedHooks.set(id,hook);
                 for(const id of record.candidateBindings??[]) {
-                    if(!ascProxy.has(id))candidateBindings.set(id,Promise.withResolvers());
+                    gate.block(id, 'environment_binding', undefined, 'tool');
                 }
                 for(const [candidate,parent] of record.yieldCandidates??[]){
                     yieldCandidates.set(candidate,parent);
@@ -1000,10 +905,13 @@ async function handle(command) {
                     candidateSetups.set(id,{...setup,execution_access});
                 }
                 for(const [branch, operation] of record.modelResultHolds??[]) {
-                    modelResultHolds.set(branch, {operation, ...Promise.withResolvers()});
+                    gate.block(branch, 'result_arbitration', operation);
                 }
                 for(const [branch, operations] of record.toolResultHolds??[]) {
-                    for(const operation of operations) holdToolResult(branch, operation);
+                    for(const operation of operations) gate.block(branch, 'result_arbitration', operation, 'model');
+                }
+                for(const [id] of record.tree.branches) {
+                    if(ascProxy.has(id)) gate.release(id, 'environment_binding');
                 }
                 for(const branch of record.interruptedBranches??[])interruptedBranches.add(branch);
                 for(const [branch,{manager,stopped}] of tree.branches){
@@ -1023,7 +931,7 @@ async function handle(command) {
         case 'local_policy':
             return;
         case 'suspend_recovery': {
-            pauseRequested=true;
+            gate.block(null, 'recovery_pause');
             recoveryPaused=true;
             await waitForPause();
             captureHooks();
@@ -1063,7 +971,7 @@ async function handle(command) {
                 const live=new Set(branchTasks.keys());
                 for(const [id,hook] of suspendedHooks)if(live.has(hook.branch))suspendedHooks.delete(id);
                 for(const owner of live)interruptedBranches.delete(owner);
-                releasePause();
+                gate.release(null, 'recovery_pause');
                 // Rebuild only saved hook positions to avoid replaying Runtime actions.
                 for(const [id,setup] of [...candidateSetups])startSetup(setup);
                 const grouped=new Map();
@@ -1112,8 +1020,8 @@ async function handle(command) {
             if (command.environment_id != null) {
                 environments.set(branch,command.environment_id);
                 ascProxy.bind(branch,command.execution_access);
-            } else if (!candidateBindings.has(branch)) {
-                candidateBindings.set(branch, Promise.withResolvers());
+            } else {
+                gate.block(branch, 'environment_binding', undefined, 'tool');
             }
             if (command.yield_only === true) yieldCandidates.set(branch,command.parent_branch_id);
             candidateSetups.set(branch,structuredClone(command));
@@ -1226,15 +1134,15 @@ async function handle(command) {
             if(command.outcome?.phase==='bind_environment'){
                 environments.set(branch,command.outcome.environment_id);
                 ascProxy.bind(branch,command.outcome.execution_access);
-                candidateBindings.get(branch)?.resolve();
-                candidateBindings.delete(branch);
+                gate.release(branch, 'environment_binding');
                 return;
             }
             if(command.outcome?.phase==='execute'){
                 const actionKey=key(branch,command.operation_id);
                 const checkpoint=checkpoints.get(actionKey);
                 if(checkpoint&&command.outcome.speculation_skipped)checkpoint.speculationSkipped=true;
-                toolHolds.get(actionKey)?.resolve();modelHolds.get(actionKey)?.resolve();return;
+                actions.release(branch, command.operation_id);
+                return;
             }
             if (command.outcome?.phase === 'continue') {
                 if (command.outcome.yield_candidate && !cancelled.has(command.outcome.yield_candidate)) {
@@ -1242,9 +1150,10 @@ async function handle(command) {
                 }
                 if (command.outcome.notification) {
                     const notification = command.outcome.notification;
+                    const pending = actions.find(branch, 'model_inference');
                     try {
                         const session = sessions.get(branch);
-                        if (collectingYield.has(branch)) {
+                        if (pending !== undefined) {
                             const manager = session.sessionManager;
                             if (!notifications.entry(manager, command.command_id)) {
                                 const details = {command_id:command.command_id};
@@ -1252,35 +1161,33 @@ async function handle(command) {
                                 SessionTree.persist(manager);
                                 const message = manager.buildSessionContext().messages.at(-1);
                                 session.agent.state.messages = [...session.agent.state.messages, message];
+                                const checkpoint = checkpoints.get(key(branch, pending));
+                                if (checkpoint) {
+                                    checkpoint.saved = Object.freeze([...checkpoint.saved, message]);
+                                    checkpoint.treeTail = manager.getLeafId();
+                                }
                                 const queue = transcriptQueues.get(branch) ?? [];
                                 queue.push({message});
                                 transcriptQueues.set(branch, queue);
                             }
                         } else {
                             await notifications.accept(session, {...command, notification});
-                            if (parkedModels.has(branch)) {
-                                const inputs = acceptanceInputs.get(branch) ?? [];
-                                acceptanceInputs.set(branch, [...inputs, notification]);
-                            }
+                        }
+                        if (parkedModels.has(branch)) {
+                            const inputs = acceptanceInputs.get(branch) ?? [];
+                            acceptanceInputs.set(branch, [...inputs, notification]);
                         }
                         syncTranscript(branch);
                     } catch (error) {
                         await report({message:'adapter_capability_gap',branch_id:branch,capability:'notification',status:'failed',reason:`${command.command_id}: ${error}`});
-                        collectingYield.get(branch)?.reject(error);
-                        if (collectingYield.has(branch)) throw error;
+                        if (pending !== undefined) {
+                            actions.cancel(branch, error instanceof Error ? error : Error(String(error)));
+                            throw error;
+                        }
                     }
                 }
-                releaseToolResults(branch, command.operation_id);
-                const modelResult = modelResultHolds.get(branch);
-                if (modelResult?.operation === command.operation_id) {
-                    modelResult.resolve();
-                    modelResultHolds.delete(branch);
-                }
-                return;
+                gate.release(branch, 'result_arbitration', command.operation_id);
             }
-            const modelHold=modelHolds.get(key(branch,command.operation_id));
-            if(modelHold){modelHold.resolve();return;}
-            const id=key(branch,command.operation_id),waiter=waiters.get(id);if(waiter){waiters.delete(id);waiter(command.outcome)}else results.set(id,command.outcome);
             return;
         }
         case 'prepare_acceptance': {
@@ -1294,14 +1201,14 @@ async function handle(command) {
                     return runner?.hasHandlers('tool_call') || runner?.hasHandlers('tool_result');
                 });
                 if (hasToolHooks) throw Error('Tool result reuse requires unmodified tool calls and results');
-                reusedToolResult(branch, parent, command.reuse_tool_result);
+                for (const mapping of command.reuse_tool_result) reusedToolResult(branch, parent, mapping);
             }
             if (!command.target_suspended) {
-                if ([parent, branch].some(id => acceptancePauses.has(id))) throw Error('Acceptance already pending');
-                for (const id of [parent, branch]) acceptancePauses.set(id, Promise.withResolvers());
+                if ([parent, branch].some(id => gate.has(id, 'acceptance'))) throw Error('Acceptance already pending');
+                for (const id of [parent, branch]) gate.block(id, 'acceptance');
                 return;
             }
-            if ([parent, branch].some(id => !acceptancePauses.has(id))) throw Error('Acceptance pause missing');
+            if ([parent, branch].some(id => !gate.has(id, 'acceptance'))) throw Error('Acceptance pause missing');
             // A partial acceptance settles immediately. Abort only this candidate's
             // in-flight model inference so later promote/discard commands remain usable.
             if (command.part) {
@@ -1312,7 +1219,7 @@ async function handle(command) {
             }
             // A parked turn can have independent descendants. Drain only this session's inference.
             while ([...activeActions.values()].some(action => action.branch_id === branch && action.action_kind === 'model_inference')) {
-                if (cancelled.has(branch) || cancelled.has(parent) || closing || !acceptancePauses.has(parent)) throw Error('Acceptance interrupted');
+                if (cancelled.has(branch) || cancelled.has(parent) || closing || !gate.has(parent, 'acceptance')) throw Error('Acceptance interrupted');
                 await new Promise(resolve => setTimeout(resolve, 5));
             }
             return;
@@ -1321,22 +1228,23 @@ async function handle(command) {
             if (branch === authority && tree.accepted?.has(branch)) {
                 await access.control({command:'promote',branch_id:branch});
             }
-            releaseAcceptance(branch);
-            if(branch===authority&&ascProxy.has(branch)){
-                candidateBindings.get(branch)?.resolve();
-                candidateBindings.delete(branch);
-            }
+            gate.release(branch, 'acceptance');
+            if(branch===authority&&ascProxy.has(branch)) gate.release(branch, 'environment_binding');
             return;
         case 'promote': {
             if(cancelled.has(branch)||!sessions.has(branch))throw Error('Branch unavailable');
             const parent = command.parent_branch_id ?? authority;
             if (command.part) {
-                if (!sessions.has(parent) || !acceptancePauses.has(parent)) throw Error('Target acceptance pause missing');
-                if (command.reuse_tool_result) {
-                    const source = reusedToolResult(branch, parent, command.reuse_tool_result);
-                    const target = command.reuse_tool_result.target_action_id;
-                    reusedToolResults.set(key(parent, target), {...structuredClone(source), toolCallId: target});
-                }
+                if (!sessions.has(parent) || !gate.has(parent, 'acceptance')) throw Error('Target acceptance pause missing');
+                const reused = (command.reuse_tool_result ?? []).map((mapping: ToolReuse) => {
+                    const source = reusedToolResult(branch, parent, mapping);
+                    const target = mapping.target_action_id;
+                    return [key(parent, target), {
+                        source: {...structuredClone(source), toolCallId: target},
+                        remainder: mapping.arguments ? mapping : undefined,
+                    }] as const;
+                });
+                for (const [id, reuse] of reused) reusedToolResults.set(id, reuse);
                 if (command.notification) {
                     try {
                         await notifications.accept(sessions.get(parent), command);
@@ -1353,17 +1261,16 @@ async function handle(command) {
                 return;
             }
             if (command.reuse_parent_environment) {
-                if(parent!==authority||!candidateBindings.has(branch)||!environments.has(parent))throw Error('Parent environment handoff unavailable');
+                if(parent!==authority||!gate.has(branch, 'environment_binding')||!environments.has(parent))throw Error('Parent environment handoff unavailable');
                 ascProxy.transfer(parent,branch);
-                candidateBindings.get(branch)?.resolve();
-                candidateBindings.delete(branch);
+                gate.release(branch, 'environment_binding');
                 environments.set(branch,environments.get(parent));
                 environments.delete(parent);
                 const inputs=acceptanceInputs.get(parent);
                 if(inputs?.length)acceptanceInputs.set(branch,[...inputs,...(acceptanceInputs.get(branch)??[])]);
                 acceptanceInputs.delete(parent);
             } else if (command.execution_access) {
-                if (!acceptancePauses.has(branch) || !acceptancePauses.has(parent)) throw Error('Full acceptance pause missing');
+                if (!gate.has(branch, 'acceptance') || !gate.has(parent, 'acceptance')) throw Error('Full acceptance pause missing');
                 if (environments.get(parent) !== command.execution_access.environment_id) throw Error('Full acceptance target mismatch');
                 ascProxy.unbind(parent);
                 environments.delete(parent);
@@ -1408,7 +1315,7 @@ async function handle(command) {
             return;
         }
         case 'abort':
-            pauseRequested=false;
+            gate.release(null, 'recovery_pause');
             saving=false;
             recoveryPaused=false;
             interruptedBranches.delete(branch);
@@ -1416,21 +1323,18 @@ async function handle(command) {
             interaction.cancel(branch);
             aborting.add(branch);
             reconnectControllers.get(branch)?.abort();
-            try { const stopped=sessions.get(branch)?.abort();releaseToolResults(branch);await ascProxy.cancel(branch);await stopped;await finishActions(branch,'cancelled');await report({message:'turn_completed',branch_id:branch}); }
+            try { const stopped=sessions.get(branch)?.abort();actions.cancel(branch);gate.clear(branch, 'result_arbitration');await ascProxy.cancel(branch);await stopped;await finishActions(branch,'cancelled');await report({message:'turn_completed',branch_id:branch}); }
             finally { aborting.delete(branch); }
             return;
         case 'discard': {
             yieldCandidates.delete(branch);
             modelForks.delete(branch);
-            candidateBindings.get(branch)?.resolve();candidateBindings.delete(branch);
             interaction.cancel(branch);cancelled.add(branch);reconnectControllers.get(branch)?.abort();candidateSetups.delete(branch);releaseCandidateWaiters(branch);
-            releaseToolResults(branch);
             await sessions.get(branch)?.abort();await ascProxy.cancel(branch);await finishActions(branch,'cancelled');tree.settle();return;
         }
         case 'cleanup':
             yieldCandidates.delete(branch);
             modelForks.delete(branch);
-            candidateBindings.get(branch)?.resolve();candidateBindings.delete(branch);
             interaction.cancel(branch);
             cancelled.add(branch);releaseCandidateWaiters(branch);
             reconnectControllers.get(branch)?.abort();
@@ -1439,8 +1343,6 @@ async function handle(command) {
             await stopSession(branch);
             await finishActions(branch,'cancelled');
             for(const records of [checkpoints, reusedToolResults])for(const id of records.keys())if(JSON.parse(id)[0]===branch)records.delete(id);
-            modelResultHolds.get(branch)?.resolve();
-            modelResultHolds.delete(branch);
             await report({message:'agent_session_released',branch_id:branch});
             await report({message:'branch_released',branch_id:branch});tree.settle();return;
         default:throw Error(`Unknown command ${command.command}`);
@@ -1462,7 +1364,7 @@ async function applyCommand(command){
         await handle(command);
     }catch(error){reason=String(error instanceof Error?error.message:error)}
     if(operation&&command.command_id)return {message:'command_result',command_id:command.command_id,branch_id:command.branch_id,operation,status:reason?'failed':'applied',generation:command.generation??0,...(command.operation_id?{operation_id:command.operation_id}:{}),...(reason?{reason}:{})};
-    if(reason&&command.command==='suspend_recovery'&&!pauseRequested)return;
+    if(reason&&command.command==='suspend_recovery'&&!paused())return;
     if(reason&&command.command!=='get_commands'&&!(saving&&command.command==='start_candidate'))return {message:'branch_failed',branch_id:command.branch_id,reason};
 }
 function startSetup(command){

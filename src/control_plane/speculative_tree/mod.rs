@@ -123,30 +123,6 @@ pub(crate) struct ActionFinishedFact {
     pub tool_calls: Option<Value>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationKind {
-    Abort,
-    Tool,
-    StartAgent,
-    StartCandidate,
-    ResolvePending,
-    PrepareAcceptance,
-    CancelAcceptance,
-    Promote,
-    Discard,
-    Cleanup,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum OperationStatus {
-    Planned,
-    Requested,
-    Succeeded,
-    Failed,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentExecutionState {
@@ -176,6 +152,10 @@ pub enum RuntimeExecutionState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BranchRecord {
+    #[serde(default)]
+    pub(crate) version: u64,
+    #[serde(default)]
+    pub(crate) prediction_version: u64,
     pub(crate) branch_id: String,
     #[serde(default)]
     pub(crate) environment_id: Option<String>,
@@ -198,12 +178,18 @@ pub struct BranchRecord {
     #[serde(default)]
     pub(crate) yielded_action_ids: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) pending_operations: Vec<PendingOperation>,
+    pub(crate) startup_deadline: Option<u64>,
+    #[serde(default)]
+    pub(crate) cleanup_failed: bool,
     #[serde(default)]
     pub(crate) execution_state: BranchExecutionState,
 }
 
 impl BranchRecord {
+    fn is_pending_candidate(&self) -> bool {
+        self.role == BranchRole::Candidate && self.status.is_live_candidate() && self.chance_id.is_some()
+    }
+
     pub(crate) fn is_running_candidate(&self) -> bool {
         self.role == BranchRole::Candidate
             && (self.status == BranchStatus::Running
@@ -243,6 +229,8 @@ pub struct ProposalRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChanceRecord {
+    #[serde(default)]
+    pub(crate) version: u64,
     pub chance_id: String,
     pub parent_branch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,18 +262,14 @@ pub struct ChanceRecord {
     pub launch_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_mark_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) wait: Option<ChanceWait>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PendingOperation {
-    pub operation_id: String,
-    pub branch_id: String,
-    pub kind: OperationKind,
-    pub status: OperationStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub requested_at: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deadline_at: Option<u64>,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ChanceWait {
+    requested_at: u64,
+    deadline_at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,23 +341,25 @@ pub struct SpeculativeTree {
     pub(crate) workspace_root: PathBuf,
     #[serde(default)]
     completed_work: BTreeMap<u64, [u8; 32]>,
-    pending_work: BTreeMap<u64, ControlOperation>,
+    #[serde(default)]
+    pending_work: BTreeMap<u64, actions::PendingWork>,
     #[serde(default)]
     pending_acceptance: Option<(String, Value)>,
     #[serde(default)]
     retained_source_environments: BTreeSet<String>,
-    #[serde(skip)]
-    policy_dependencies: BTreeMap<u64, Value>,
-    pub(crate) deferred_validations: BTreeMap<String, Value>,
-    // The authority model hook remains parked until pending Yield work is settled.
-    model_inference_boundary: Option<(String, String, Option<String>)>,
+    #[serde(default)]
+    deferred_validations: BTreeMap<String, actions::DeferredValidation>,
+    // The Authority model request remains parked until completed candidate results are settled.
+    #[serde(default)]
+    pending_model_admission: Option<(String, String, AgentMessage)>,
     #[serde(default)]
     pub(crate) yield_boundary_results: BTreeMap<String, BTreeSet<String>>,
+    #[serde(default)]
     capability_revision: u64,
-    policy_chance_revisions: BTreeMap<String, (u64, u64)>,
-    policy_record_revisions: BTreeMap<String, u64>,
-    policy_revisions: BTreeMap<String, u64>,
-    policy_work_context: BTreeMap<u64, BTreeMap<String, Value>>,
+    #[serde(default)]
+    authority_version: u64,
+    #[serde(default)]
+    candidate_version: u64,
     #[serde(default)]
     pub(crate) speculations: BTreeMap<String, SpeculationRecord>,
     #[serde(default)]
@@ -419,6 +405,8 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pub(crate) transcripts: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
+    pub(crate) policy_state: BTreeMap<String, serde_json::Map<String, Value>>,
+    #[serde(default)]
     pub(crate) yielded_results: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
     pub(crate) agent_launch: Option<crate::protocol::contract::AgentLaunch>,
@@ -449,15 +437,12 @@ impl SpeculativeTree {
             pending_work: BTreeMap::new(),
             pending_acceptance: None,
             retained_source_environments: BTreeSet::new(),
-            policy_dependencies: BTreeMap::new(),
             deferred_validations: BTreeMap::new(),
-            model_inference_boundary: None,
+            pending_model_admission: None,
             yield_boundary_results: BTreeMap::new(),
             capability_revision: 0,
-            policy_chance_revisions: BTreeMap::new(),
-            policy_record_revisions: BTreeMap::new(),
-            policy_revisions: BTreeMap::new(),
-            policy_work_context: BTreeMap::new(),
+            authority_version: 0,
+            candidate_version: 0,
             speculations: BTreeMap::new(),
             model_usage: BTreeMap::new(),
             tool_finished_at_ms: BTreeMap::new(),
@@ -481,6 +466,7 @@ impl SpeculativeTree {
             command_queries: BTreeMap::new(),
             pending_records: Vec::new(),
             transcripts: BTreeMap::new(),
+            policy_state: BTreeMap::new(),
             yielded_results: BTreeMap::new(),
             agent_launch: None,
         }
@@ -537,7 +523,14 @@ struct PendingCommand {
     operation: CommandOperation,
     operation_id: Option<String>,
     generation: u64,
+    deadline_at: u64,
 }
+
+fn advance_version(version: &mut u64) {
+    *version = version.checked_add(1).expect("State version exhausted");
+}
+
+const COMMAND_TIMEOUT_MS: u64 = 120_000;
 
 fn operation_name(operation: CommandOperation) -> &'static str {
     match operation {

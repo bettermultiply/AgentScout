@@ -6,7 +6,7 @@ use serde_json::json;
 fn admit(tree: &mut SpeculativeTree, operation: &str, kind: ActionKind) {
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: "task-1".into(),
-        policy_digest: "test-policy".into(),
+        policy_digest: Some("test-policy".into()),
         branch_id: "authority".into(),
         action_id: operation.into(),
         action_kind: kind,
@@ -93,14 +93,12 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
 }
 
 #[test]
-fn authority_boundary_releases_before_select_predict_and_candidate_setup() {
+fn authority_model_admission_waits_for_select_predict_and_candidate_setup() {
     let mut tree = selection_tree();
     let capabilities = RuntimeCapabilities::default();
-    tree.model_inference_boundary("task-1", "authority", "next-model").unwrap();
     let is_release = |command: &AgentCommand| matches!(command,
         AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
             if operation_id == "next-model" && outcome["phase"] == "execute");
-    assert!(tree.progress_with_launch(&capabilities, true).unwrap().commands.iter().any(is_release));
 
     admit(&mut tree, "next-model", ActionKind::ModelInference);
     let scheduled = tree.progress_with_launch(&capabilities, true).unwrap();
@@ -190,14 +188,8 @@ fn terminal_model_inference_retires_its_deadline() {
         tree.continue_recovery(60_000);
         assert!(tree.handle_message(finished).unwrap().is_empty());
 
-        let expire = |tree: &mut SpeculativeTree, id: &str| {
-            tree.branch_mut("authority").unwrap().pending_operations.iter_mut()
-                .find(|op| op.operation_id == id).unwrap().deadline_at = Some(0);
-        };
-        expire(&mut tree, "model-23");
         tree.check_command_deadlines().unwrap();
-        assert!(tree.branches["authority"].pending_operations.iter().any(|op|
-            op.operation_id == "model-23" && op.status == OperationStatus::Failed));
+        assert!(tree.chances["chance-1"].wait.is_none());
         assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Unavailable);
         assert_eq!(tree.chances["chance-1"].stage, ChanceStage::Discarded(DiscardedReason::Failed));
         assert!(tree.chances["chance-1"].authority_outcome.is_none());
@@ -209,7 +201,7 @@ fn terminal_model_inference_retires_its_deadline() {
         admit(&mut tree, "model-24", ActionKind::ModelInference);
         tree.change_authority_state("chance-2", AuthorityState::Fetching).unwrap();
         tree.handle_message(started("model-24")).unwrap();
-        expire(&mut tree, "model-24");
+        tree.chances.get_mut("chance-2").unwrap().wait.as_mut().unwrap().deadline_at = 0;
         let error = tree.check_command_deadlines().unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         assert_eq!(error.to_string(), "Tool model-24 timed out for authority");
@@ -544,12 +536,7 @@ fn authority_continuation_waits_for_promotion_and_prunes_only_after_confirmation
         matches!(tree.next_prompt().unwrap(), Some(AgentCommand::Prompt { branch_id, .. }) if branch_id == winner)
     );
     assert!(tree.authority_running());
-    assert!(
-        tree.branches[&winner]
-            .pending_operations
-            .iter()
-            .all(|operation| operation.requested_at.is_some() && operation.deadline_at.is_some())
-    );
+
 }
 
 #[test]
@@ -615,7 +602,10 @@ fn authority_branch_failure_fails_the_run_without_discard() {
             assumption_set: Vec::new(),
             yield_only: false,
             yielded_action_ids: Default::default(),
-            pending_operations: Vec::new(),
+            version: 0,
+            prediction_version: 0,
+            startup_deadline: None,
+            cleanup_failed: false,
             execution_state: Default::default(),
         },
     );
@@ -658,7 +648,10 @@ fn late_or_duplicate_branch_started_is_ignored() {
                 assumption_set: Vec::new(),
                 yield_only: false,
                 yielded_action_ids: Default::default(),
-                pending_operations: Vec::new(),
+                version: 0,
+                prediction_version: 0,
+                startup_deadline: None,
+                cleanup_failed: false,
                 execution_state: Default::default(),
             },
         );

@@ -30,9 +30,6 @@ impl BranchRecord {
     pub fn assumption_set(&self) -> &[Assumption] {
         &self.assumption_set
     }
-    pub fn pending_operations(&self) -> &[PendingOperation] {
-        &self.pending_operations
-    }
     pub fn execution_state(&self) -> &BranchExecutionState {
         &self.execution_state
     }
@@ -145,11 +142,15 @@ impl SpeculativeTree {
         if let Some(paused) = self.recovery_paused_at.take() {
             let elapsed = at.saturating_sub(paused);
             for branch in self.branches.values_mut() {
-                for operation in &mut branch.pending_operations {
-                    if let Some(deadline) = &mut operation.deadline_at {
-                        *deadline = deadline.saturating_add(elapsed);
-                    }
+                if let Some(deadline) = &mut branch.startup_deadline {
+                    *deadline = deadline.saturating_add(elapsed);
                 }
+            }
+            for wait in self.chances.values_mut().filter_map(|chance| chance.wait.as_mut()) {
+                wait.deadline_at = wait.deadline_at.saturating_add(elapsed);
+            }
+            for command in self.pending_commands.values_mut() {
+                command.deadline_at = command.deadline_at.saturating_add(elapsed);
             }
         }
         self.recovering = false;
@@ -207,13 +208,25 @@ impl SpeculativeTree {
         ) {
             self.cancel_ui_prompts(Some(id), "Branch is closing");
         }
-        if self.branch(id)?.status == status {
+        let current = self.branch(id)?;
+        if current.status == status {
             return Ok(());
         }
-        let branch = self.branch_mut(id)?;
+        if current.role == BranchRole::Candidate && current.chance_id.is_some()
+            && !current.status.is_live_candidate() && status.is_live_candidate()
+        {
+            advance_version(&mut self.candidate_version);
+        }
+        let branch = if status.is_discarding_or_later() && self.policy_state.contains_key(id) {
+            self.prediction_mut(id)?
+        } else {
+            self.branch_mut(id)?
+        };
         branch.status = status;
-        self.touch_policy_branch(id);
         self.epoch += 1;
+        if status.is_discarding_or_later() {
+            self.policy_state.remove(id);
+        }
         if matches!(status, BranchStatus::Discarding | BranchStatus::Discarded) {
             self.invalidate_chances_on_branch(id, reason)?;
         }
@@ -237,14 +250,13 @@ impl SpeculativeTree {
         if self.authority_branch_id.as_deref() == Some(id) {
             return Ok(());
         }
+        advance_version(&mut self.authority_version);
         let previous = self.authority_branch_id.replace(id.into());
         if let Some(old) = &previous {
-            self.touch_policy_branch(old);
-            self.branch_mut(old)?.role = BranchRole::Candidate;
+            self.prediction_mut(old)?.role = BranchRole::Candidate;
             self.cancel_ui_prompts(Some(old), "Branch is no longer the authority");
         }
-        self.touch_policy_branch(id);
-        self.branch_mut(id)?.role = BranchRole::Authority;
+        self.prediction_mut(id)?.role = BranchRole::Authority;
         self.pending_observations.push(
             crate::control_plane::observation::ObservationContent::AuthorityChanged {
                 branch_id: id.into(),
@@ -351,22 +363,16 @@ impl SpeculativeTree {
         if self.stopping {
             return self.shutdown_deadline;
         }
-        self.branches
-            .values()
-            .flat_map(|branch| &branch.pending_operations)
-            .filter(|op| {
-                if op.kind == OperationKind::StartCandidate {
-                    self.pending_candidates().contains(&op.branch_id)
-                        && !self
-                            .pending_work
-                            .values()
-                            .any(|work| work.branch() == Some(op.branch_id.as_str()))
-                } else {
-                    op.status == OperationStatus::Requested
-                }
-            })
-            .filter_map(|op| op.deadline_at)
+        self.startup_deadlines()
+            .map(|(_, deadline)| deadline)
+            .chain(self.chances.values().filter_map(|chance| chance.wait.map(|wait| wait.deadline_at)))
+            .chain(self.pending_commands.values().map(|command| command.deadline_at))
             .min()
+
+    }
+
+    pub(super) fn work_operations(&self) -> impl Iterator<Item = &ControlOperation> {
+        self.pending_work.values().map(|work| &work.operation)
     }
 
     pub(super) fn insert_branch(
@@ -386,9 +392,17 @@ impl SpeculativeTree {
             .next_generation
             .checked_add(1)
             .ok_or_else(|| invalid_input("generation counter exhausted"))?;
+        if let Some(state) = parent_branch_id.as_ref().and_then(|id| self.policy_state.get(id)) {
+            self.policy_state.insert(branch_id.into(), state.clone());
+        }
+        if role == BranchRole::Candidate {
+            advance_version(&mut self.candidate_version);
+        }
         self.branches.insert(
             branch_id.to_string(),
             BranchRecord {
+                version: 0,
+                prediction_version: 0,
                 branch_id: branch_id.to_string(),
                 environment_id: None,
                 parent_branch_id,
@@ -400,7 +414,8 @@ impl SpeculativeTree {
                 assumption_set: Vec::new(),
                 yield_only: false,
                 yielded_action_ids: BTreeSet::new(),
-                pending_operations: Vec::new(),
+                startup_deadline: None,
+                cleanup_failed: false,
                 execution_state: Default::default(),
             },
         );
@@ -442,22 +457,22 @@ impl SpeculativeTree {
             .ok_or_else(|| invalid_input("branch does not exist"))
     }
 
-    pub(crate) fn touch_policy_branch(&mut self, id: &str) {
-        let revision = self.policy_revisions.entry(id.to_owned()).or_default();
-        *revision = revision.checked_add(1).expect("Policy revision exhausted");
+    pub(crate) fn branch_mut(&mut self, branch_id: &str) -> io::Result<&mut BranchRecord> {
+        let branch = self.branches.get_mut(branch_id)
+            .ok_or_else(|| invalid_input("branch does not exist"))?;
+        advance_version(&mut branch.version);
+        if branch.is_pending_candidate() {
+            advance_version(&mut self.candidate_version);
+        }
+        Ok(branch)
     }
 
-    pub(super) fn branch_mut(&mut self, branch_id: &str) -> io::Result<&mut BranchRecord> {
-        let revision = self
-            .policy_record_revisions
-            .entry(branch_id.to_owned())
-            .or_default();
-        *revision = revision
-            .checked_add(1)
-            .expect("Branch record revision exhausted");
-        self.branches
-            .get_mut(branch_id)
-            .ok_or_else(|| invalid_input("branch does not exist"))
+    // Predict can run alongside execution of its originating action. Its
+    // assumptions, role and Policy state must stay stable, but execution can move.
+    pub(super) fn prediction_mut(&mut self, branch_id: &str) -> io::Result<&mut BranchRecord> {
+        let branch = self.branch_mut(branch_id)?;
+        advance_version(&mut branch.prediction_version);
+        Ok(branch)
     }
 
     pub(super) fn command_id(&mut self, operation: CommandOperation) -> io::Result<String> {
@@ -489,18 +504,9 @@ impl SpeculativeTree {
                 operation,
                 operation_id,
                 generation,
+                deadline_at: now_ms() + COMMAND_TIMEOUT_MS,
             },
         );
-        let kind = match operation {
-            CommandOperation::PrepareAcceptance => OperationKind::PrepareAcceptance,
-            CommandOperation::CancelAcceptance => OperationKind::CancelAcceptance,
-            CommandOperation::Abort => OperationKind::Abort,
-            CommandOperation::Promote => OperationKind::Promote,
-            CommandOperation::Discard => OperationKind::Discard,
-            CommandOperation::Cleanup => OperationKind::Cleanup,
-            CommandOperation::ResolvePending => OperationKind::ResolvePending,
-        };
-        self.mark_operation_requested(branch_id, &id, kind)?;
         Ok(id)
     }
 

@@ -9,14 +9,13 @@ import { runPath, spawnControl } from './control-plane-fixture.mjs';
 const guess = 'predicted result';
 const decisions = {
     admit: {
-        opportunity_pass: {file:'decisions.py', function:'opportunity_pass'},
+        opportunity_pass: {rules:[{name:'bash',authority:true}]},
         feasibility_pass: {file:'decisions.py', function:'feasibility_pass'},
     },
     ...Object.fromEntries(['select','rebalance','extent','predict','launch','effect','match','dispose']
         .map(name => [name, {file:'decisions.py', function:name, ...(name === 'match' ? {inputs:['outcome']} : {})}])),
 };
 const implementations = {
-    opportunity_pass: "return data['op']['name'] == 'bash' and data['op']['authority']",
     feasibility_pass: 'return True',
     select: "return [chance['chance_id'] for chance in data['frontier_view']]",
     launch: 'return True',

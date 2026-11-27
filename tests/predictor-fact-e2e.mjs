@@ -19,20 +19,23 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
     console.log('evidence',root);
     for(const dir of ['workspace','pi','policy'])fs.mkdirSync(`${root}/${dir}`);
     const saved=savedPolicy();
-    fs.writeFileSync(root+'/policy/policy.yaml',saved.definition);
+    let definition = saved.definition;
+    if (nested) definition = definition.replace('rules: [{has_predictor: true}]',
+        'rules: [{has_predictor: true, kind: nle_action, authority: true}, {has_predictor: true, kind: read, authority: false}]');
+    if (speculativeFirst) definition = definition.replace('    independent: true\n', '');
+    fs.writeFileSync(root+'/policy/policy.yaml',definition);
     for(const [path,original] of Object.entries(saved.files)){
         let source=original;
-        if (nested && path === saved.decisions['admit.opportunity_pass'].file) {
-            source = `def opportunity_pass(data, *, policy_config, capabilities):
-    op = data['op']
-    return op['has_predictor'] and (op['kind'] == 'nle_action' and op['authority'] or op['kind'] == 'read' and not op['authority'])
-`;
-        }
         if(speculativeFirst&&path==='decisions.py') {
             source=source.replace('def launch(data, *, policy_config, capabilities):\n    return True', 'def launch(data, *, policy_config, capabilities):\n    return False');
             source=source.replace('if evidence is None:\n        return {"verdict": "indeterminate"}', 'if not evidence:\n        return {"verdict": "compatible" if data["match_context"]["operation_id"] == "first-tool" and data["proposal"]["payload"] == "moved" else "incompatible"}');
-            if (mode==='part') {
-                source = source.replace('{"intent": "Promote"}', '{"intent": "Salvage", "scopes": ["workspace"], "notification": data["context"]["candidate_proposal"]["payload"]}');
+            if (mode==='part' || mode==='full') {
+                source = source.replace('return {"mode": "block"}', 'return {"mode": "block" if data["effect_descriptor"].get("arguments", {}).get("command") == "echo after promote" else "allow"}');
+                source = source.replace('    evidence = data["evidence"]', `    if data['match_context']['operation_id'] == 'first-tool' and data['proposal']['payload'] == 'moved':
+        done = any(r['action_id'] == 'part-report' for r in data['match_context']['candidate_results'])
+        return {'verdict': 'compatible' if done else 'indeterminate'}
+    evidence = data["evidence"]`);
+                if (mode==='part') source = source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "scopes": [next(r["result"]["payload"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "part-report") + "/part-report.txt"], "notification": "moved"}`);
             }
             if (nested) {
                 source = source.replace(/^def (predict|launch|match_proposal|dispose)\(/gm, 'def unused_$1(');
@@ -90,6 +93,10 @@ def dispose(data, *, policy_config, capabilities):
                     : toolMessages.some(message=>message.tool_call_id==='inner-tool'&&message.content==='nested guess') && steps === 2
                         ? toolCall('inner-write','bash',{command:"printf 'nested report' > nested-report.txt; pwd"})
                         : {content:'parent completed'};
+            } else if((mode==='part' || mode==='full') && predicted) {
+                delta=steps===1 ? toolCall('part-report','bash',{command:"printf 'part report' > part-report.txt; pwd"})
+                    : mode==='full' && steps===2 ? toolCall('after-promote','bash',{command:'echo after promote'})
+                    : {content:'candidate report complete'};
             } else if(selective) {
                 const shell=(id, command)=>toolCall(id,'bash',{command});
                 if(steps===0) delta=shell('authority-files', `printf 'authority draft' > draft.txt; (while [ ! -e '${root}/stop-writer' ]; do if [ -e '${root}/candidate-wrote' ] && [ ! -e '${root}/conflict-ready' ]; then printf 'authority conflict' > conflict.txt; touch '${root}/conflict-ready'; fi; printf x >> '${root}/heartbeat'; sleep 0.02; done) >/dev/null 2>&1 &`);
@@ -114,7 +121,7 @@ def dispose(data, *, policy_config, capabilities):
     async function freePort(){const server=http.createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;await new Promise(r=>server.close(r));return port;}
     const port=await freePort(),runtimePort=await freePort();
     fs.writeFileSync(root+'/models.json',JSON.stringify({providers:{fixture:{baseUrl:`http://127.0.0.1:${fake.address().port}/v1`,api:'openai-completions',apiKey:'local-fake',models:[{id:'fixture',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256}]}}}));
-    const filesystem=(nested || mode === 'part' || process.env.ASCOUT_TEST_ACCEPTANCE_FS==='1')&&speculativeFirst
+    const filesystem=speculativeFirst
         ?{state_directory:root+'/fs-state',isolated_paths:[runPath(root,'workspace')],passthrough_rw:[root]}
         :undefined;
     fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'predictor-fact',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,action_delay_seconds:1,env_id:'NetHackScore-v0',filesystem}));
@@ -130,8 +137,10 @@ def dispose(data, *, policy_config, capabilities):
     const compiled=JSON.parse(fs.readFileSync(runPath(root, 'policy.json')));
     if(!speculativeFirst) {
         for(const key of ['definition','version','files','runtime','decisions'])assert.deepEqual(compiled[key],saved[key],`normal startup preserves saved Policy ${key}`);
-        assert.equal(compiled.digest,policyDigest({...saved,python:compiled.python}),'digest differs only if the installed Python identity differs');
-        if(compiled.python===saved.python)assert.equal(compiled.digest,saved.digest);
+        const builtins = Object.fromEntries(Object.keys(compiled.builtin_files).map(path =>
+            [path, fs.readFileSync(`${project}/policy_lib/${path}`,'utf8')]));
+        assert.deepEqual(compiled.builtin_files,builtins);
+        assert.equal(compiled.digest,policyDigest({...saved,python:compiled.python,builtin_files:builtins}));
     }
     if (nested) fs.writeFileSync(runPath(root,'workspace/input.txt'),'real nested outcome');
     assert.equal((await post({action:'prompt',prompt:'Execute one west nle_action, then finish.'})).status,202);
@@ -224,6 +233,7 @@ def dispose(data, *, policy_config, capabilities):
             }
         } else if(mode==='part') {
             assert.match(requests,/Accepted result: moved/);
+            assert.equal(fs.readFileSync(runPath(root,'workspace/part-report.txt'),'utf8'),'part report');
             assert.ok(!rows.some(e=>e.observation?.event==='authority_changed'&&e.observation.branch_id===accepted.branch_id));
         } else {
             assert.ok(started.some(e=>e.branch_id===accepted.branch_id&&e.t_ms>=accepted.t_ms),'winner continues after commit');
@@ -232,7 +242,11 @@ def dispose(data, *, policy_config, capabilities):
         const promotions=rows.filter(e=>e.message==='command_result'&&e.operation==='promote'&&e.status==='applied');
         assert.ok(promotions.length,'the result hold preserves the parent boundary during validation');
         assert.equal(rows.find(e=>e.message==='task_completed').branch_id,promotions.at(-1).branch_id);
-        assert.ok(rows.some(e=>e.operation==='prepare_acceptance'&&e.status==='applied'));
+        for (const promotion of promotions) {
+            const disposition = rows.find(e => e.branch_id === promotion.branch_id && e.disposition === 'Promote');
+            assert.equal(disposition?.outcome, 'full');
+            if (disposition.full === true) assert.ok(rows.some(e=>e.operation==='prepare_acceptance'&&e.status==='applied'));
+        }
         assert.ok(!started.some(e=>e.branch_id==='authority'&&e.action_kind==='model_inference'
             && e.timestamp_ms>tool.timestamp_ms),'the old parent starts no inference after the tool result');
         const winners = new Set(promotions.map(e => e.branch_id));

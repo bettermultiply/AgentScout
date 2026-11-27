@@ -9,9 +9,9 @@ const decisions=['admit.opportunity_pass','admit.feasibility_pass','select','reb
 const sorted=value=>Array.isArray(value)?value.map(sorted):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(k=>[k,sorted(value[k])])):value;
 export function policyDigest(policy) {
     const bindings=Object.fromEntries(decisions.map(d=>{
-        const {file,function:entry,policy_config,inputs,history,outcome}=policy.decisions[d];
+        const {file,function:entry,policy_config,inputs,history,outcome,rules,independent}=policy.decisions[d];
         return [d,{
-            file,function:entry,policy_config:sorted(policy_config),inputs,
+            file,function:entry,rules:sorted(rules),...(independent && {independent}),policy_config:sorted(policy_config),inputs,
             ...(history && {history:{mode:history.mode,max_entries:history.max_entries}}),
             ...(outcome && {outcome}),
         }];

@@ -1,118 +1,59 @@
-
-use std::collections::{BTreeMap, VecDeque};
-use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+use std::collections::BTreeMap;
+use std::{
+    env,
+    fs::{self, File},
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
-use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
 use super::compile::{Binding, CompiledPolicy, Definition};
 use super::decision::Decision;
 use super::validation::{
-    check_json, check_yaml, invalid, open_source, read_limited, require, source_path,
-    validate_binding, validate_data, validate_result,
+    check_yaml, invalid, open_source, read_limited, require, source_path, validate_binding,
+    validate_data, validate_evaluation,
 };
 use super::worker::Worker;
 use super::{MAX_BYTES, MAX_FILES};
 
-const MAX_IDLE_WORKERS: usize = 16;
-const MAX_ACTIVE_WORKERS: usize = 64;
-static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
-
-struct ActiveWorker<'a>(&'a AtomicUsize);
-
-impl Drop for ActiveWorker<'_> {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
 pub struct PolicyEngine {
     python: PathBuf,
-    bubblewrap: PathBuf,
     timeout: Duration,
-    idle_workers: Mutex<VecDeque<(String, Worker)>>,
-    active_workers: AtomicUsize,
-}
-
-fn resolve_executable(variable: &str, name: &str, fallback: &str) -> PathBuf {
-    if let Some(value) = env::var_os(variable) {
-        return PathBuf::from(value);
-    }
-    if let Some(path) = find_in_path(name) {
-        return path;
-    }
-    PathBuf::from(fallback)
-}
-
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path = env::var_os("PATH")?;
-    find_in_path_value(&path, name)
-}
-
-fn find_in_path_value(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
-    env::split_paths(path)
-        .map(|directory| directory.join(name))
-        .find(|candidate| candidate.is_file())
+    worker: Mutex<Option<(String, Arc<Worker>)>>,
 }
 
 impl Default for PolicyEngine {
     fn default() -> Self {
         Self {
-            python: if let Some(path) = env::var_os("ASCOUT_POLICY_PYTHON") {
-                PathBuf::from(path)
-            } else if Path::new("/usr/bin/python3").is_file() {
-                PathBuf::from("/usr/bin/python3")
-            } else {
-                find_in_path("python3").unwrap_or_else(|| PathBuf::from("python3"))
-            },
-            bubblewrap: resolve_executable("ASCOUT_POLICY_BWRAP", "bwrap", "/usr/bin/bwrap"),
+            python: env::var_os("ASCOUT_POLICY_PYTHON")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    if Path::new("/usr/bin/python3").is_file() {
+                        "/usr/bin/python3".into()
+                    } else {
+                        "python3".into()
+                    }
+                }),
             timeout: Duration::from_secs(5),
-            idle_workers: Mutex::default(),
-            active_workers: AtomicUsize::new(0),
+            worker: Mutex::default(),
         }
     }
 }
 
-fn require_executable(path: &Path, variable: &str, name: &str) -> io::Result<()> {
-    if path.is_file() {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!(
-                "Policy executable {name} not found at {}; set {variable} or add it to PATH",
-                path.display()
-            ),
-        ))
-    }
-}
-
 impl PolicyEngine {
-    pub fn new(python: PathBuf, bubblewrap: PathBuf, timeout: Duration) -> io::Result<Self> {
-        require(
-            python.is_absolute() && bubblewrap.is_absolute(),
-            "execution paths must be absolute",
-        )?;
+    pub fn new(python: PathBuf, timeout: Duration) -> io::Result<Self> {
+        require(python.is_absolute(), "Python path must be absolute")?;
         require(
             !timeout.is_zero() && timeout <= Duration::from_secs(300),
             "timeout must be within 0..300 seconds",
         )?;
         Ok(Self {
             python,
-            bubblewrap,
             timeout,
-            idle_workers: Mutex::default(),
-            active_workers: AtomicUsize::new(0),
+            worker: Mutex::default(),
         })
     }
 
@@ -121,13 +62,23 @@ impl PolicyEngine {
         policy: &CompiledPolicy,
         capabilities: &crate::protocol::contract::RuntimeCapabilities,
     ) -> io::Result<()> {
-        let Some(path) = policy.runtime_config_path() else { return Ok(()); };
-        let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
-        let identities: Vec<&str> = if let Some(backends) = config.get("backends").and_then(Value::as_array) {
-            backends.iter().filter_map(|backend| backend.get("id").and_then(Value::as_str)).collect()
-        } else {
-            config.get("backend").and_then(Value::as_str).into_iter().collect()
+        let Some(path) = policy.runtime_config_path() else {
+            return Ok(());
         };
+        let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
+        let identities: Vec<&str> =
+            if let Some(backends) = config.get("backends").and_then(Value::as_array) {
+                backends
+                    .iter()
+                    .filter_map(|backend| backend.get("id").and_then(Value::as_str))
+                    .collect()
+            } else {
+                config
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect()
+            };
         for backend in identities {
             require(
                 capabilities.backends.iter().any(|id| id == backend),
@@ -216,12 +167,19 @@ impl PolicyEngine {
             };
             let mut binding: Binding = serde_json::from_value(value).map_err(invalid)?;
             if let Some(history) = &binding.history {
-                require(decision == Decision::Predict && history.mode == "transcript_tail"
-                    && (1..=64).contains(&history.max_entries), "invalid history projection")?;
+                require(
+                    decision == Decision::Predict
+                        && history.mode == "transcript_tail"
+                        && (1..=64).contains(&history.max_entries),
+                    "invalid history projection",
+                )?;
                 binding.inputs.push("history".into());
             }
             if let Some(outcome) = &binding.outcome {
-                require(decision == Decision::Match && outcome == "tool_output", "invalid outcome projection")?;
+                require(
+                    decision == Decision::Match && outcome == "tool_output",
+                    "invalid outcome projection",
+                )?;
                 binding.inputs.push("outcome".into());
             }
             validate_binding(decision, &binding, &files)?;
@@ -253,42 +211,25 @@ impl PolicyEngine {
             decisions,
             digest: String::new(),
             policy_model_grant: definition.policy_model_grant,
-            pure: BTreeMap::new(),
         };
         if let Some(grant) = policy.policy_model_grant() {
             super::validation::validate_model_grant(grant)?;
         }
-        let probe = self.execute_once("import sys,json,os\nb=json.dumps(sys.version).encode();os.write(1,len(b).to_bytes(4,'big')+b)", &json!({}))?;
-        policy.python = probe
+        let mut slot = self.worker.lock().unwrap();
+        Self::clear_worker(&mut slot)?;
+        let worker = Worker::start(&policy.manifest(false), &self.python)?;
+        let version = worker.evaluate(
+            json!({"check":true}),
+            Instant::now() + self.timeout,
+            &mut denied,
+            None,
+        )?;
+        policy.python = version
             .as_str()
             .ok_or_else(|| invalid("invalid Python identity"))?
-            .to_owned();
+            .into();
         policy.digest = policy.content_digest()?;
-        for decision in Decision::ALL {
-            // The one-shot AST probe must not evict cached Decision workers.
-            let probe = policy.check_script(decision)?;
-            let checked = super::worker::Worker::start(&probe, &self.python, &self.bubblewrap)
-                .and_then(|mut worker| worker.evaluate(&json!({"check": true}), self.timeout))
-                .map_err(|e| io::Error::new(e.kind(), format!("{} binding: {e}", decision.as_str())))?;
-            if let Some(error) = checked.get("error").and_then(Value::as_str) {
-                if decision == Decision::OpportunityPass {
-                    return Err(io::Error::new(io::ErrorKind::InvalidInput, error));
-                }
-                return Err(invalid(error));
-            }
-            let pure = checked.get("pure").filter(|value| !value.is_null());
-            if pure.is_none() && decision == Decision::OpportunityPass {
-                return Err(super::validation::opportunity_requires_pure());
-            }
-            if pure.is_none() || checked.get("partial").and_then(Value::as_bool) == Some(true) {
-                Worker::start(&policy.script(decision)?, &self.python, &self.bubblewrap)
-                    .and_then(|mut worker| worker.evaluate(&json!({"check": true}), self.timeout))
-                    .map_err(|e| io::Error::new(e.kind(), format!("{} binding: {e}", decision.as_str())))?;
-            }
-            if let Some(program) = pure {
-                policy.pure.insert(decision, program.clone());
-            }
-        }
+        *slot = Some((policy.digest.clone(), Arc::new(worker)));
         Ok(policy)
     }
 
@@ -300,28 +241,20 @@ impl PolicyEngine {
     ) -> io::Result<Value> {
         let binding = &policy.decisions[&decision];
         validate_data(decision, binding, data)?;
-        if let Some(program) = policy.pure_decision(decision) {
-            if let Some(result) = super::pure::evaluate(program, data, &binding.policy_config) {
-                let result = result.map_err(|error| {
-                    invalid(format!("{} evaluation: {error}", decision.as_str()))
-                })?;
-                validate_result(decision, data, &result)?;
-                return Ok(result);
-            }
-        }
         if decision == Decision::OpportunityPass {
-            return Err(super::validation::opportunity_requires_pure());
+            return Ok(json!(policy.opportunity().iter().any(|rule| {
+                rule.iter()
+                    .all(|(key, expected)| data["op"].get(key) == Some(expected))
+            })));
         }
-        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        self.with_worker(policy, None, |worker| {
-            let result = worker.evaluate(
-                &json!({"decision": decision.as_str(), "data": data, "request_id": request_id, "capabilities": false}),
-                self.timeout,
-            )?;
-            validate_result(decision, data, &result)?;
-            Ok(result)
-        })
-        .map_err(|e| io::Error::new(e.kind(), format!("{} evaluation: {e}", decision.as_str())))
+        let result = self.worker(policy)?.evaluate(
+            json!({"decision": decision.as_str(), "data": data}),
+            Instant::now() + self.timeout,
+            &mut denied,
+            None,
+        )?;
+        validate_evaluation(decision, data, &result)?;
+        Ok(result)
     }
 
     pub fn evaluate_with_provider(
@@ -353,10 +286,19 @@ impl PolicyEngine {
         requests: usize,
         complete: &mut dyn FnMut(&Value, std::time::Instant) -> io::Result<Value>,
     ) -> io::Result<Value> {
-        self.evaluate_capability_request(policy, decision, data, models, requests, complete, None, self.timeout)
+        self.evaluate_capability_request(
+            policy,
+            decision,
+            data,
+            models,
+            requests,
+            complete,
+            None,
+            self.timeout,
+        )
     }
 
-    /// Cancellation kills and reaps owned Python and provider processes before returning.
+    /// Cancellation revokes this request and reaps its provider process.
     pub fn evaluate_with_provider_cancellable(
         &self,
         policy: &CompiledPolicy,
@@ -393,249 +335,79 @@ impl PolicyEngine {
         cancelled: Option<&std::sync::atomic::AtomicBool>,
         timeout: Duration,
     ) -> io::Result<Value> {
-        policy.validate()?;
         validate_data(decision, &policy.decisions[&decision], data)?;
         let deadline = Instant::now() + timeout;
         let mut remaining = requests;
-        let request_id = NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        self.with_worker(policy, cancelled, |worker| {
-            let result = worker.evaluate_cancellable(
-                &json!({"decision": decision.as_str(), "data":data,"request_id":request_id}),
-                deadline.saturating_duration_since(Instant::now()),
-                &mut |request| {
-                    let provider = request["provider"]
-                        .as_str()
-                        .ok_or_else(|| invalid("invalid provider"))?;
-                    let model = request["model"]
-                        .as_str()
-                        .ok_or_else(|| invalid("invalid model"))?;
-                    let prompt = request["prompt"]
-                        .as_str()
-                        .ok_or_else(|| invalid("invalid prompt"))?;
-                    let tokens = request["max_tokens"].as_u64().unwrap_or(0);
-                    if remaining == 0 {
-                        return Err(invalid("Policy request budget exhausted"));
-                    }
-                    if std::time::Instant::now() >= deadline {
-                        return Err(invalid("Policy deadline exceeded"));
-                    }
-                    if prompt.len() > 131072 {
-                        return Err(invalid("Policy prompt exceeds 128 KiB limit"));
-                    }
-                    if tokens == 0 || tokens > 1024 {
-                        return Err(invalid("Policy max_tokens must be between 1 and 1024"));
-                    }
-                    if !models.contains(&format!("{provider}/{model}")) {
-                        return Err(invalid("Policy model is not granted"));
-                    }
-                    remaining -= 1;
-                    complete(request, deadline)
-                },
-                cancelled,
-            )?;
-            validate_result(decision, data, &result)?;
-            Ok(result)
-        })
-    }
-
-    fn with_worker<T>(
-        &self,
-        policy: &CompiledPolicy,
-        cancelled: Option<&AtomicBool>,
-        evaluate: impl FnOnce(&mut Worker) -> io::Result<T>,
-    ) -> io::Result<T> {
-        let check_cancelled = || {
-            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::Interrupted,
-                    "Policy evaluation cancelled",
-                ));
-            }
-            Ok(())
-        };
-        check_cancelled()?;
-        let count = self.active_workers.fetch_add(1, Ordering::Relaxed);
-        let _active = ActiveWorker(&self.active_workers);
-        if count >= MAX_ACTIVE_WORKERS {
-            return Err(io::Error::new(
-                io::ErrorKind::WouldBlock,
-                "Policy worker capacity reached",
-            ));
+        if decision == Decision::OpportunityPass {
+            return self.evaluate(policy, decision, data);
         }
-        let key = policy.digest().to_owned();
-        let worker = {
-            let mut idle = self
-                .idle_workers
-                .lock()
-                .map_err(|_| invalid("Policy worker lock poisoned"))?;
-            idle.iter()
-                .rposition(|(worker_key, _)| worker_key == &key)
-                .and_then(|index| idle.remove(index))
-        };
-        let mut worker = match worker {
-            Some((_, worker)) => worker,
-            None => Worker::start(&policy.shared_script()?, &self.python, &self.bubblewrap)?,
-        };
-        let result = evaluate(&mut worker)?;
-        check_cancelled()?;
-        let evicted = {
-            let mut idle = self
-                .idle_workers
-                .lock()
-                .map_err(|_| invalid("Policy worker lock poisoned"))?;
-            check_cancelled()?;
-            let evicted = if idle.len() == MAX_IDLE_WORKERS {
-                idle.pop_front()
-            } else {
-                None
-            };
-            idle.push_back((key, worker));
-            evicted
-        };
-        drop(evicted);
+        let result = self.worker(policy)?.evaluate(
+            json!({"decision": decision.as_str(), "data":data,"capabilities":true}),
+            deadline,
+            &mut |request| {
+                let provider = request["provider"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid provider"))?;
+                let model = request["model"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid model"))?;
+                let prompt = request["prompt"]
+                    .as_str()
+                    .ok_or_else(|| invalid("invalid prompt"))?;
+                let tokens = request["max_tokens"].as_u64().unwrap_or(0);
+                if remaining == 0 {
+                    return Err(invalid("Policy request budget exhausted"));
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(invalid("Policy deadline exceeded"));
+                }
+                if prompt.len() > 131072 {
+                    return Err(invalid("Policy prompt exceeds 128 KiB limit"));
+                }
+                if tokens == 0 || tokens > 1024 {
+                    return Err(invalid("Policy max_tokens must be between 1 and 1024"));
+                }
+                if !models.contains(&format!("{provider}/{model}")) {
+                    return Err(invalid("Policy model is not granted"));
+                }
+                remaining -= 1;
+                complete(request, deadline)
+            },
+            cancelled,
+        )?;
+        validate_evaluation(decision, data, &result)?;
         Ok(result)
     }
 
-    fn execute_once(&self, script: &str, request: &Value) -> io::Result<Value> {
-        require_executable(&self.python, "ASCOUT_POLICY_PYTHON", "python3")?;
-        require_executable(&self.bubblewrap, "ASCOUT_POLICY_BWRAP", "bwrap")?;
-        let directory = tempfile::tempdir()?;
-        let script_path = directory.path().join("runner.py");
-        let request_path = directory.path().join("request.json");
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&script_path)?
-            .write_all(script.as_bytes())?;
-        let request = serde_json::to_vec(request)?;
-        require(request.len() <= MAX_BYTES, "input exceeds size limit")?;
-        OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&request_path)?
-            .write_all(&request)?;
-        let (mut reader, writer) = UnixStream::pair()?;
-        reader.set_nonblocking(true)?;
-        let mut command = Command::new(&self.bubblewrap);
-        command
-            .args([
-                "--unshare-all",
-                "--die-with-parent",
-                "--new-session",
-                "--cap-drop",
-                "ALL",
-                "--clearenv",
-                "--ro-bind",
-                "/usr/lib",
-                "/usr/lib",
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--ro-bind",
-                "/lib64",
-                "/lib64",
-                "--dev",
-                "/dev",
-                "--ro-bind",
-            ])
-            .arg(&script_path)
-            .arg("/runner.py")
-            .arg("--ro-bind")
-            .arg(fs::canonicalize(&self.python)?)
-            .arg(&self.python)
-            .arg("--ro-bind")
-            .arg(&request_path)
-            .arg("/request.json")
-            .args(["--remount-ro", "/dev", "--remount-ro", "/", "--chdir", "/", "--"])
-            .arg(&self.python)
-            .args(["-I", "-S", "-B", "/runner.py"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(std::os::fd::OwnedFd::from(writer)))
-            .stderr(Stdio::piped());
-        let mut child = command.spawn()?;
-        let stderr = child.stderr.take().unwrap();
-        let diagnostics = std::thread::spawn(move || {
-            let mut kept = Vec::new();
-            let mut stream = stderr;
-            let mut buffer = [0; 4096];
-            while let Ok(n) = stream.read(&mut buffer) {
-                if n == 0 {
-                    break;
-                }
-                let count = n.min(16384_usize.saturating_sub(kept.len()));
-                kept.extend_from_slice(&buffer[..count]);
-            }
-            kept
-        });
-        let deadline = Instant::now() + self.timeout;
-        let mut bytes = Vec::new();
-        let outcome = (|| -> io::Result<()> {
-            loop {
-                let mut buffer = [0; 8192];
-                match reader.read(&mut buffer) {
-                    Ok(n) => bytes.extend_from_slice(&buffer[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => break Err(e),
-                }
-                if bytes.len() > MAX_BYTES + 4 {
-                    break Err(invalid("Policy result exceeds size limit"));
-                }
-                if let Some(status) = child.try_wait()? {
-                    loop {
-                        match reader.read(&mut buffer) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                bytes.extend_from_slice(&buffer[..n]);
-                                if bytes.len() > MAX_BYTES + 4 {
-                                    break;
-                                }
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => return Err(e),
-                        }
-                    }
-                    break if status.success() {
-                        Ok(())
-                    } else {
-                        Err(invalid(format!("Policy process exited: {status}")))
-                    };
-                }
-                if Instant::now() >= deadline {
-                    break Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "Policy deadline exceeded",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        })();
-        // Killing bubblewrap tears down the PID namespace, including its children.
-        if outcome.is_err() {
-            let _ = child.kill();
-        }
-        child.wait()?;
-        let diagnostics = diagnostics
-            .join()
-            .map_err(|_| invalid("diagnostic reader failed"))?;
-        if let Err(error) = outcome {
+    fn clear_worker(slot: &mut Option<(String, Arc<Worker>)>) -> io::Result<()> {
+        if slot
+            .as_ref()
+            .is_some_and(|(_, worker)| Arc::strong_count(worker) != 1)
+        {
             return Err(io::Error::new(
-                error.kind(),
-                format!("{error}: {}", String::from_utf8_lossy(&diagnostics)),
+                io::ErrorKind::WouldBlock,
+                "another Policy is evaluating",
             ));
         }
-        require(
-            bytes.len() >= 4 && bytes.len() <= MAX_BYTES + 4,
-            "truncated or oversized Policy response",
-        )?;
-        let size = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
-        require(
-            size <= MAX_BYTES && bytes.len() == size + 4,
-            "invalid Policy response length",
-        )?;
-        let response: Value = serde_json::from_slice(&bytes[4..]).map_err(invalid)?;
-        check_json(&response, 0)?;
-        Ok(response)
+        *slot = None;
+        Ok(())
     }
+
+    fn worker(&self, policy: &CompiledPolicy) -> io::Result<Arc<Worker>> {
+        let mut slot = self.worker.lock().unwrap();
+        if let Some((digest, worker)) = slot.as_ref()
+            && digest == policy.digest()
+            && worker.alive()
+        {
+            return Ok(Arc::clone(worker));
+        }
+        Self::clear_worker(&mut slot)?;
+        let worker = Arc::new(Worker::start(&policy.manifest(false), &self.python)?);
+        *slot = Some((policy.digest.clone(), Arc::clone(&worker)));
+        Ok(worker)
+    }
+}
+
+fn denied(_: &Value) -> io::Result<Value> {
+    Err(invalid("Policy capability denied"))
 }

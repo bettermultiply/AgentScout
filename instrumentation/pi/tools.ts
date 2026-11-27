@@ -1,8 +1,6 @@
 import {StringDecoder} from 'node:string_decoder';
 import type {AscProxy} from './asc-proxy.ts';
 
-import {shellTrace} from './shell-trace.ts';
-
 export function environmentTools(proxy:AscProxy,branch:string,detect:(bytes:Uint8Array)=>string|null,taskId:string){
     const string={type:'string'};
     const object=(properties:Record<string,unknown>,required:string[])=>({type:'object',properties,required});
@@ -41,26 +39,24 @@ export function environmentTools(proxy:AscProxy,branch:string,detect:(bytes:Uint
         {name:'bash',label:'bash',description:'Execute bash in the bound environment; stream stdout/stderr. A nonzero exit code is command output, not a transport failure.',parameters:object({command:string,timeout:{type:'number',exclusiveMinimum:0}},['command']),
             async execute(id:string,args:{command:string;timeout?:number},signal?:AbortSignal,onUpdate?:(value:unknown)=>void){
                 let output='';
-                const trace=shellTrace(args.command);
                 const decoders={stdout:new StringDecoder('utf8'),stderr:new StringDecoder('utf8')};
-                const result=await operation(id,'exec',{command:trace?.command??args.command,timeout:args.timeout},signal,event=>{
+                const result=await operation(id,'exec',{command:args.command,timeout:args.timeout},signal,event=>{
                     if(!event.bytes)return;
                     const stream=event.stream==='stderr'?'stderr':'stdout';
                     const chunk=decoders[stream].write(Buffer.from(event.bytes));
-                    const visible=trace?trace.feed(stream,chunk):chunk;
+                    const visible=chunk;
                     if(!visible)return;
                     output+=visible;
                     onUpdate?.(text(output));
                 });
                 for(const stream of ['stdout','stderr'] as const){
                     const chunk=decoders[stream].end();
-                    output+=trace?trace.feed(stream,chunk,true):chunk;
+                    output+=chunk;
                 }
-                const shellMarks=trace?.finish();
                 const exitCode=result.exit_code;
                 const isError=exitCode!==0;
                 if(isError)output+=`\n\nCommand exited with code ${exitCode}`;
-                return {...text(output,{exitCode,...(shellMarks?{shellMarks}:{})}),isError};
+                return {...text(output,{exitCode}),isError};
             }},
     ];
 }

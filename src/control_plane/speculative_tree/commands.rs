@@ -100,8 +100,6 @@ impl SpeculativeTree {
 
     pub(crate) fn discard_undispatched(&mut self, (first_command, first_work): (u64, u64)) -> Vec<AgentCommand> {
         self.pending_work.split_off(&first_work);
-        self.policy_work_context.split_off(&first_work);
-        self.policy_dependencies.split_off(&first_work);
 
         // A failed event cannot publish its actions. Keep only cleanup commands
         // whose Branches have already entered the corresponding lifecycle state.
@@ -129,12 +127,6 @@ impl SpeculativeTree {
             if let Some(command) = command {
                 cleanup.push(command);
                 return true;
-            }
-            if let Some(operation) = self.branches.get_mut(branch_id).into_iter()
-                .flat_map(|branch| &mut branch.pending_operations)
-                .find(|operation| &operation.operation_id == id && operation.status == OperationStatus::Requested)
-            {
-                operation.status = OperationStatus::Failed;
             }
             false
         });
@@ -199,6 +191,15 @@ impl SpeculativeTree {
         self.stopping
     }
 
+    pub(super) fn startup_deadlines(&self) -> impl Iterator<Item = (&str, u64)> {
+        self.branches.values().filter_map(|branch| {
+            let deadline = branch.startup_deadline?;
+            (branch.status == BranchStatus::Created
+                && !self.work_operations().any(|work| work.branch() == Some(branch.branch_id.as_str())))
+                .then_some((branch.branch_id.as_str(), deadline))
+        })
+    }
+
     pub fn check_command_deadlines(&mut self) -> io::Result<()> {
         if self
             .shutdown_deadline
@@ -209,75 +210,38 @@ impl SpeculativeTree {
                 "Agent shutdown incomplete: cleanup or connection drain timed out",
             ));
         }
-        if let Some(operation) = self
-            .branches
-            .values()
-            .flat_map(|branch| &branch.pending_operations)
-            .find(|operation| {
-                operation.kind == OperationKind::Tool
-                    && operation.status == OperationStatus::Requested
-                    && operation
-                        .deadline_at
-                        .is_some_and(|deadline| deadline <= now_ms())
-            })
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "Tool {} timed out for {}",
-                    operation.operation_id, operation.branch_id
-                ),
-            ));
+        if self.stopping {
+            // Keep accepting late receipts while the shutdown deadline governs draining.
+            return Ok(());
         }
-        if let Some(branch) = self.branches.values().find(|branch| {
-            branch.status == BranchStatus::Created
-                && branch.pending_operations.iter().any(|operation| {
-                    operation.kind == OperationKind::StartAgent
-                        && operation
-                            .deadline_at
-                            .is_some_and(|deadline| deadline <= now_ms())
-                })
+        let now = now_ms();
+        if let Some(chance) = self.chances.values().find(|chance| {
+            chance.wait.is_some_and(|wait| wait.deadline_at <= now)
         }) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!("Agent startup timed out for {}", branch.branch_id),
+                format!("Tool {} timed out for {}", chance.operation_id, chance.parent_branch_id),
             ));
         }
-        let expired = self
-            .pending_commands
-            .iter()
-            .find(|(id, command)| {
-                self.branches[&command.branch_id]
-                    .pending_operations
-                    .iter()
-                    .any(|operation| {
-                        operation.operation_id == **id
-                            && operation
-                                .deadline_at
-                                .is_some_and(|deadline| deadline <= now_ms())
-                    })
-            })
-            .map(|(id, command)| (id.clone(), command.clone()));
-        if let Some((command_id, pending)) = expired {
-            self.complete_operation(
-                &pending.branch_id,
-                Some(&command_id),
-                OperationStatus::Failed,
-            )?;
+        if let Some((branch, _)) = self.startup_deadlines().find(|(_, deadline)| *deadline <= now) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("Agent startup timed out for {branch}"),
+            ));
+        }
+        if let Some(pending) = self.pending_commands.values().find(|command| command.deadline_at <= now) {
             // A Promote timeout cannot tell us which Branch is now authoritative.
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
-                format!(
-                    "{} confirmation timed out for {}",
-                    operation_name(pending.operation),
-                    pending.branch_id
-                ),
+                format!("{} confirmation timed out for {}", operation_name(pending.operation), pending.branch_id),
             ));
         }
         Ok(())
     }
 
     pub fn interrupt(&mut self) -> io::Result<Vec<AgentCommand>> {
+        self.pending_model_admission = None;
+        self.yield_boundary_results.clear();
         self.cancel_ui_prompts(None, "Execution interrupted");
         self.queued_prompts.clear();
         if let Some((_, record)) = self.pending_acceptance.as_mut()
@@ -285,16 +249,10 @@ impl SpeculativeTree {
         {
             record["interrupted"] = Value::Bool(true);
         }
-        for operation in self
-            .branches
-            .values_mut()
-            .flat_map(|branch| &mut branch.pending_operations)
-        {
-            if operation.kind == OperationKind::Tool
-                && operation.status == OperationStatus::Requested
-            {
-                operation.status = OperationStatus::Failed;
-            }
+        let waits: Vec<_> = self.chances.values().filter(|chance| chance.wait.is_some())
+            .map(|chance| chance.chance_id.clone()).collect();
+        for id in waits {
+            self.finish_chance_wait(&id)?;
         }
         let mut commands = Vec::new();
         for candidate in self.pending_candidates() {
@@ -323,7 +281,7 @@ impl SpeculativeTree {
     }
 
     pub(super) fn acceptance_in_flight(&self) -> bool {
-        self.pending_work.values().any(|work| match work {
+        self.work_operations().any(|work| match work {
             ControlOperation::Promote(_, record) => record.get("full").is_some(),
             ControlOperation::SuspendAcceptance(_) | ControlOperation::ResumeAcceptance(_) => true,
             _ => false,
@@ -370,12 +328,7 @@ impl SpeculativeTree {
     }
 
     pub fn cleanup_pending(&self) -> io::Result<bool> {
-        if self.branches.values().any(|branch| {
-            branch.pending_operations.iter().any(|operation| {
-                operation.kind == OperationKind::Cleanup
-                    && operation.status == OperationStatus::Failed
-            })
-        }) {
+        if self.branches.values().any(|branch| branch.cleanup_failed) {
             return Err(io::Error::other("Agent cleanup failed"));
         }
         Ok(self
@@ -405,34 +358,6 @@ impl SpeculativeTree {
             command_id,
             generation,
         })
-    }
-
-    pub fn mark_operation_requested(
-        &mut self,
-        branch_id: &str,
-        operation_id: &str,
-        kind: OperationKind,
-    ) -> io::Result<()> {
-        let branch = self.branch_mut(branch_id)?;
-        if let Some(operation) = branch
-            .pending_operations
-            .iter_mut()
-            .find(|operation| operation.operation_id == operation_id)
-        {
-            operation.status = OperationStatus::Requested;
-            operation.requested_at = Some(now_ms());
-            operation.deadline_at = Some(now_ms() + 120_000);
-        } else {
-            branch.pending_operations.push(PendingOperation {
-                operation_id: operation_id.to_string(),
-                branch_id: branch_id.to_string(),
-                kind,
-                status: OperationStatus::Requested,
-                requested_at: Some(now_ms()),
-                deadline_at: Some(now_ms() + 120_000),
-            });
-        }
-        Ok(())
     }
 
     pub fn bind_environment(&mut self, branch_id: &str, environment_id: String) -> io::Result<()> {
@@ -514,38 +439,6 @@ impl SpeculativeTree {
         Ok(command)
     }
 
-    pub fn complete_operation(
-        &mut self,
-        branch_id: &str,
-        operation_id: Option<&str>,
-        status: OperationStatus,
-    ) -> io::Result<()> {
-        let branch = self.branch_mut(branch_id)?;
-        if let Some(operation) = branch
-            .pending_operations
-            .iter_mut()
-            .find(|operation| operation_id.is_none_or(|id| operation.operation_id == id))
-        {
-            if matches!(
-                operation.status,
-                OperationStatus::Succeeded | OperationStatus::Failed
-            ) {
-                if operation.status != status {
-                    let operation_id = operation.operation_id.clone();
-                    let previous = operation.status;
-                    self.pending_records.push(serde_json::json!({
-                        "message": "feedback_conflict", "branch_id": branch_id,
-                        "operation_id": operation_id,
-                        "reason": format!("conflicting terminal feedback: {previous:?} then {status:?}")
-                    }));
-                }
-                return Ok(());
-            }
-            operation.status = status;
-        }
-        Ok(())
-    }
-
     pub fn authority_failure(&self) -> Option<&str> {
         self.authority_branch_id
             .as_ref()
@@ -575,7 +468,7 @@ impl SpeculativeTree {
         self.branch_mut(&branch_id)?.execution_state.agent = AgentExecutionState::StartRequested;
         let prompt = prompt.into();
         self.branch_mut(&branch_id)?.execution_state.turn_active = !prompt.is_empty();
-        self.mark_operation_requested(&branch_id, "start-agent", OperationKind::StartAgent)?;
+        self.branch_mut(&branch_id)?.startup_deadline = Some(now_ms() + COMMAND_TIMEOUT_MS);
         Ok(AgentCommand::StartBranch {
             environment_id: self.branches[&branch_id].environment_id.clone(),
             execution_access: None,

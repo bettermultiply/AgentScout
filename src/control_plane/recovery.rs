@@ -1,4 +1,5 @@
-use crate::control_plane::speculative_tree::{BranchStatus, SpeculativeTree};
+use crate::control_plane::gateway::agent::protocol::BranchRole;
+use crate::control_plane::speculative_tree::{BranchRecord, BranchStatus, RuntimeExecutionState, SpeculativeTree};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -121,6 +122,8 @@ pub fn digest(path: &Path) -> io::Result<String> {
     Ok(format!("{:x}", Sha256::digest(fs::read(path)?)))
 }
 
+const RECOVERY_VERSION: u64 = 2;
+
 pub fn publish(run_dir: &Path, generation: &Path, tree: &SpeculativeTree) -> io::Result<()> {
     validate(tree, generation)?;
     for name in ["agent.json", "runtime.json"] {
@@ -137,7 +140,7 @@ pub fn publish(run_dir: &Path, generation: &Path, tree: &SpeculativeTree) -> io:
             ))
         })
         .collect::<io::Result<serde_json::Map<String, Value>>>()?;
-    let manifest = json!({"version":1,"files":files});
+    let manifest = json!({"version":RECOVERY_VERSION,"files":files});
     let mut ledger = super::ledger::Ledger::open(&run_dir.join("events.jsonl"))?;
     let temporary = run_dir.join("recovery.tmp");
     let bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -258,7 +261,7 @@ fn load_record(
     record: &Value,
     control: &Value,
 ) -> io::Result<(SpeculativeTree, std::path::PathBuf)> {
-    if record["version"] != 1 {
+    if record["version"] != RECOVERY_VERSION {
         return Err(io::Error::other("Unsupported recovery version"));
     }
     let mut generation = None;
@@ -325,6 +328,30 @@ fn validate(tree: &SpeculativeTree, generation: &Path) -> io::Result<()> {
         .ok_or_else(|| fail("native branches missing"))?;
     let native_ids: std::collections::BTreeSet<_> =
         branches.iter().filter_map(|b| b[0].as_str()).collect();
+    let awaiting_environment: std::collections::BTreeSet<_> = agent["access"]["gate"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let branch = entry[0].as_str()?;
+            entry[1]
+                .as_array()?
+                .iter()
+                .any(|block| block[0] == "environment_binding")
+                .then_some(branch)
+        })
+        .collect();
+    // A candidate can start its native session before requesting an Environment.
+    let can_be_unbound = |id: &str, branch: &BranchRecord| {
+        branch.role == BranchRole::Candidate
+            && branch.status.is_live_candidate()
+            && matches!(
+                branch.execution_state.runtime,
+                RuntimeExecutionState::Unknown | RuntimeExecutionState::EnvironmentRequested
+            )
+            && (branch.status == BranchStatus::Created
+                || (awaiting_environment.contains(id) && native_ids.contains(id)))
+    };
     let mut bound_environments = std::collections::BTreeSet::new();
     for (id, branch) in &tree.branches {
         if let Some(environment_id) = &branch.environment_id {
@@ -332,10 +359,8 @@ fn validate(tree: &SpeculativeTree, generation: &Path) -> io::Result<()> {
                 return Err(fail("Branch Environment binding is empty or shared"));
             }
         } else if !matches!(branch.status, BranchStatus::Cleaned | BranchStatus::Discarded)
-            && !(branch.status == BranchStatus::Created
-                && matches!(branch.execution_state.runtime,
-                    crate::control_plane::speculative_tree::RuntimeExecutionState::Unknown
-                    | crate::control_plane::speculative_tree::RuntimeExecutionState::EnvironmentRequested)) {
+            && !can_be_unbound(id, branch)
+        {
             return Err(fail("live Branch Environment binding is missing"));
         }
         if id != &branch.branch_id {
@@ -450,7 +475,7 @@ fn validate(tree: &SpeculativeTree, generation: &Path) -> io::Result<()> {
             continue;
         }
         let Some(env) = branch.environment_id.as_deref() else {
-            if branch.status == BranchStatus::Created {
+            if can_be_unbound(&branch.branch_id, branch) {
                 continue;
             }
             return Err(fail("live Branch environment missing"));
@@ -475,7 +500,7 @@ mod tests {
             concat!(
                 "{\"message\":\"recovery_complete\"}\n",
                 "{\"message\":\"task_completed\"}\n",
-                "{\"message\":\"recovery_complete\",\"manifest\":{\"version\":1},\"control\":{}}\n"
+                "{\"message\":\"recovery_complete\",\"manifest\":{\"version\":2},\"control\":{}}\n"
             ),
         )
         .unwrap();

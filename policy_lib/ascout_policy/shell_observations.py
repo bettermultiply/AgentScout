@@ -1,4 +1,4 @@
-"""Interpret Bash execution boundaries without running any shell code."""
+"""Classify shell source without executing it."""
 
 import re
 from dataclasses import dataclass
@@ -76,60 +76,6 @@ def _commands(source):
     return commands
 
 
-def executed_commands(source, details, output):
-    """Use the markers to locate executed pipelines and recover their exit statuses."""
-    marks, last_exit = details.get('shellMarks'), details.get('exitCode')
-    if not isinstance(marks, list) or type(last_exit) is not int or not 0 <= last_exit <= 255:
-        return None
-    if last_exit:
-        suffix = f'\n\nCommand exited with code {last_exit}'
-        if not output.endswith(suffix):
-            return None
-        output = output[:-len(suffix)]
-    raw = output.encode('utf-8', errors='replace')
-    spans = []
-    for mark in marks:
-        if (not isinstance(mark, dict) or type(mark.get('line')) is not int
-                or type(mark.get('previousExitCode')) is not int or not 0 <= mark['previousExitCode'] <= 255):
-            return None
-        for stream in ('stdout', 'stderr'):
-            ranges = mark.get(stream)
-            if not isinstance(ranges, list) or any(
-                    not isinstance(span, list) or len(span) != 2 or any(type(n) is not int for n in span)
-                    or not 0 <= span[0] < span[1] <= len(raw) for span in ranges):
-                return None
-            spans.extend(ranges)
-    cursor = 0
-    for first, last in sorted(spans):
-        if first != cursor:
-            return None
-        cursor = last
-    if cursor != len(raw):
-        return None
-    commands = _commands(source)
-    if not commands or not marks or marks[0]['previousExitCode'] != 0:
-        return None
-    executed, index, status = [], 0, 0
-    for command in commands:
-        if command.before == '&&' and status != 0 or command.before == '||' and status == 0:
-            continue
-        end = index + len(command.lines)
-        group = marks[index:end]
-        if [mark['line'] for mark in group] != command.lines:
-            return None
-        status = marks[end]['previousExitCode'] if end < len(marks) else last_exit
-        try:
-            command.stdout, command.stderr = (
-                b''.join(raw[first:last] for mark in group for first, last in mark[stream]).decode('utf-8')
-                for stream in ('stdout', 'stderr'))
-        except UnicodeDecodeError:
-            return None
-        command.exit_code = status
-        executed.append(command)
-        index = end
-    return executed if index == len(marks) else None
-
-
 def may_expose_environment(source):
     """Keep obvious environment dumps and credential lookups out of references."""
     return bool(re.search(
@@ -139,13 +85,30 @@ def may_expose_environment(source):
         r'|\$(?:\{)?[A-Z_0-9]*(?:TOKEN|PASSWORD|PASSWD|SECRET|API_KEY|CREDENTIAL)[A-Z_0-9]*\b', source))
 
 
-def null_redirect(command):
-    """Separate a trailing literal null redirect from the command and its stream."""
-    tokens = list(_TOKEN.finditer(command))
-    match = re.search(r'[ \t]+([12]?)>[ \t]*/dev/null$', command)
-    if match:
-        parts = [token[0] for token in tokens if token.start() >= match.start() and not token[0].isspace()]
-        expected = ([match[1]] if match[1] else []) + ['>', '/dev/null']
-        if parts == expected:
-            return command[:match.start()], int(match[1] or 1)
-    return command, None
+def split_literal_and(source):
+    """Split a flat && list of allowlisted, side-effect-free literal commands."""
+    if not isinstance(source, str):
+        return None
+    parts = [part.strip(' \t') for part in source.split('&&')]
+    if len(parts) < 2 or not all(is_literal_readonly(part) for part in parts):
+        return None
+    return parts
+
+
+def is_literal_readonly(source):
+    if not isinstance(source, str) or not re.fullmatch(r'[A-Za-z0-9_./+,: =\t-]+', source):
+        return False
+    words = source.split()
+    if not words:
+        return False
+    name, *args = words
+    if name in ('true', 'false', 'pwd'):
+        return not args
+    if name == 'echo':
+        return True
+    if name not in ('cat', 'head', 'tail', 'wc'):
+        return False
+    while name in ('head', 'tail') and len(args) >= 2 and args[0] in ('-n', '-c') and args[1].isdigit():
+        args = args[2:]
+    return bool(args) and all(re.fullmatch(r'(?:[A-Za-z0-9_][A-Za-z0-9_./+-]*|\./[A-Za-z0-9_][A-Za-z0-9_./+-]*)', arg)
+                              and '..' not in arg.split('/') for arg in args)

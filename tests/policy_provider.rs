@@ -10,7 +10,8 @@ use std::{
 fn compiled_policy_fake_provider_schema_and_revocation() {
     let directory = tempfile::tempdir().unwrap();
     let yaml = include_str!("../assets/policy/coding/policy.yaml")
-        .replacen("    function: effect\n", "    function: provider_test_effect\n", 1);
+        .replacen("    function: effect\n", "    function: provider_test_effect\n", 1)
+        .replacen("    function: predict\n", "    function: predict_from_history\n", 1);
     std::fs::write(directory.path().join("policy.yaml"), yaml).unwrap();
     let source = concat!(
         include_str!("../assets/policy/coding/decisions.py"),
@@ -24,7 +25,6 @@ def provider_test_effect(data, *, policy_config, capabilities):
     std::fs::write(directory.path().join("decisions.py"), source).unwrap();
     let engine = PolicyEngine::new(
         Path::new("/usr/bin/python3").into(),
-        Path::new("/usr/bin/bwrap").into(),
         Duration::from_secs(1),
     )
     .unwrap();
@@ -122,6 +122,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
         &unavailable, &AtomicBool::new(false), Some(Duration::from_secs(10)),
     ).unwrap();
     assert_eq!(result["proposals"][0]["payload"]["tool_calls"][0]["arguments"]["command"], "pytest tests");
+    assert_eq!(result["proposals"][0]["provenance"]["kind"], "active_post_edit_test");
 }
 
 

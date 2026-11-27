@@ -1,200 +1,200 @@
-use super::validation::invalid;
-use serde_json::Value;
+use super::{MAX_BYTES, RUNNER, validation::invalid};
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
+    collections::HashMap,
     io::{self, Read, Write},
-    os::{fd::AsRawFd, unix::net::UnixStream},
+    os::unix::net::UnixStream,
     path::Path,
     process::{Child, Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
 
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+type Pending = Mutex<Option<HashMap<u64, mpsc::Sender<Value>>>>;
+
 pub(super) struct Worker {
     child: Child,
-    pipe: UnixStream,
+    pipe: Mutex<UnixStream>,
+    pending: Arc<Pending>,
     _directory: tempfile::TempDir,
 }
+
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
 }
+
 impl Worker {
-    pub fn start(script: &str, python: &Path, bwrap: &Path) -> io::Result<Self> {
+    pub fn start(manifest: &Value, python: &Path) -> io::Result<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("runner.py");
-        std::fs::write(&path, script)?;
+        std::fs::write(
+            &path,
+            format!(
+                "import json\nMANIFEST = json.loads({})\n{RUNNER}",
+                serde_json::to_string(&manifest.to_string())?
+            ),
+        )?;
         let (pipe, remote) = UnixStream::pair()?;
         let input = remote.try_clone()?;
-        pipe.set_nonblocking(true)?;
-        let child = Command::new(bwrap)
-            .args([
-                // PDEATHSIG would kill the cached worker when its spawning thread exits.
-                "--unshare-all",
-                "--new-session",
-                "--cap-drop",
-                "ALL",
-                "--clearenv",
-                "--ro-bind",
-                "/usr/lib",
-                "/usr/lib",
-                "--ro-bind",
-                "/lib",
-                "/lib",
-                "--ro-bind",
-                "/lib64",
-                "/lib64",
-                "--dev",
-                "/dev",
-                "--dir",
-                "/dev/shm",
-                "--dir",
-                "/tmp",
-                "--ro-bind",
-            ])
+        let reader = pipe.try_clone()?;
+        pipe.set_write_timeout(Some(Duration::from_secs(1)))?;
+        let child = Command::new(python)
+            .args(["-I", "-S", "-B"])
             .arg(path)
-            .arg("/runner.py")
-            .arg("--ro-bind")
-            .arg(std::fs::canonicalize(python)?)
-            .arg(python)
-            .args([
-                "--remount-ro",
-                "/dev",
-                "--remount-ro",
-                "/",
-                "--chdir",
-                "/",
-                "--",
-            ])
-            .arg(python)
-            .args(["-I", "-S", "-B", "/runner.py"])
+            .env_clear()
             .stdin(Stdio::from(std::os::fd::OwnedFd::from(input)))
             .stdout(Stdio::from(std::os::fd::OwnedFd::from(remote)))
-            .stderr(Stdio::null())
             .spawn()?;
-        Ok(Self {
+        let pending = Arc::new(Mutex::new(Some(HashMap::new())));
+        let worker = Self {
             child,
-            pipe,
+            pipe: Mutex::new(pipe),
+            pending,
             _directory: directory,
-        })
+        };
+        let pending = Arc::clone(&worker.pending);
+        std::thread::Builder::new()
+            .name("policy-responses".into())
+            .spawn(move || {
+                let _ = Self::receive(reader, &pending);
+                pending.lock().unwrap().take();
+            })?;
+        Ok(worker)
     }
-    pub fn evaluate(&mut self, request: &Value, timeout: Duration) -> io::Result<Value> {
-        self.evaluate_with_capabilities(request, timeout, &mut |_| {
-            Err(invalid("Policy capability denied"))
-        })
-    }
-    pub fn evaluate_with_capabilities(
-        &mut self,
-        request: &Value,
-        timeout: Duration,
-        complete: &mut dyn FnMut(&Value) -> io::Result<Value>,
-    ) -> io::Result<Value> {
-        self.evaluate_cancellable(request, timeout, complete, None)
-    }
-    pub fn evaluate_cancellable(
-        &mut self, request: &Value, timeout: Duration,
-        complete: &mut dyn FnMut(&Value) -> io::Result<Value>,
-        cancelled: Option<&std::sync::atomic::AtomicBool>,
-    ) -> io::Result<Value> {
-        let mut input = serde_json::to_vec(request)?;
-        input.push(b'\n');
-        if input.len() > super::MAX_BYTES {
-            return Err(invalid("input exceeds size limit"));
-        }
-        let deadline = Instant::now() + timeout;
-        let mut sent = 0;
-        let mut output = Vec::new();
+
+    fn receive(mut pipe: UnixStream, pending: &Pending) -> io::Result<()> {
         loop {
-            if cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+            let mut header = [0; 4];
+            pipe.read_exact(&mut header)?;
+            let size = u32::from_be_bytes(header) as usize;
+            if size > MAX_BYTES {
+                return Err(invalid("Policy response exceeds size limit"));
+            }
+            let mut bytes = vec![0; size];
+            pipe.read_exact(&mut bytes)?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(invalid)?;
+            let id = value["request_id"]
+                .as_u64()
+                .ok_or_else(|| invalid("missing Policy request ID"))?;
+            if let Some(sender) = pending
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|all| all.get(&id))
+            {
+                let _ = sender.send(value);
+            }
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        self.pending.lock().unwrap().is_some()
+    }
+
+    fn send(&self, value: &Value) -> io::Result<()> {
+        let mut bytes = serde_json::to_vec(value)?;
+        bytes.push(b'\n');
+        if bytes.len() > MAX_BYTES {
+            return Err(invalid("Policy message exceeds size limit"));
+        }
+        let mut pipe = self.pipe.lock().unwrap();
+        if let Err(error) = pipe.write_all(&bytes) {
+            let _ = pipe.shutdown(std::net::Shutdown::Both);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn evaluate(
+        &self,
+        mut request: Value,
+        deadline: Instant,
+        complete: &mut dyn FnMut(&Value) -> io::Result<Value>,
+        cancelled: Option<&AtomicBool>,
+    ) -> io::Result<Value> {
+        let remaining = || {
+            if cancelled.is_some_and(|flag| flag.load(Ordering::Acquire)) {
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
                     "Policy evaluation cancelled",
                 ));
             }
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     "Policy deadline exceeded",
                 ));
             }
-            if sent < input.len() {
-                match self.pipe.write(&input[sent..]) {
-                    Ok(0) => return Err(invalid("Policy input closed")),
-                    Ok(n) => sent += n,
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                    Err(e) => return Err(e),
-                }
+            Ok(remaining)
+        };
+        remaining()?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        request["request_id"] = json!(id);
+        let (sender, receiver) = mpsc::channel();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let pending = pending
+                .as_mut()
+                .ok_or_else(|| invalid("Policy process closed"))?;
+            if pending.len() >= 64 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Policy capacity reached",
+                ));
             }
-            let mut buffer = [0; 8192];
-            match self.pipe.read(&mut buffer) {
-                Ok(0) => return Err(invalid("Policy worker closed")),
-                Ok(n) => output.extend_from_slice(&buffer[..n]),
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-                Err(e) => return Err(e),
-            }
-            if output.len() > super::MAX_BYTES + 4 {
-                return Err(invalid("Policy result exceeds size limit"));
-            }
-            if output.len() >= 4 {
-                let size = u32::from_be_bytes(output[..4].try_into().unwrap()) as usize;
-                if size > super::MAX_BYTES || output.len() > size + 4 {
-                    return Err(invalid("invalid Policy response length"));
-                }
-                if output.len() == size + 4 {
-                    let value: Value = serde_json::from_slice(&output[4..]).map_err(invalid)?;
-                    super::validation::check_json(&value, 0)?;
-                    if let Some(id) = request.get("request_id") {
-                        if value.get("request_id") != Some(id) {
-                            return Err(invalid("Policy request ID mismatch"));
-                        }
-                        match value.get("type").and_then(Value::as_str) {
-                            Some("result") => {
-                                return value
-                                    .get("result")
-                                    .cloned()
-                                    .ok_or_else(|| invalid("missing Policy result"));
-                            }
-                            Some("capability") if value["capability"] == "model_complete" => {
-                                let response = complete(&value["request"])?;
-                                if Instant::now() >= deadline {
-                                    return Err(invalid("Policy deadline exceeded"));
-                                }
-                                input = serde_json::to_vec(
-                                    &serde_json::json!({"type":"capability_result","request_id":id,"response":response}),
-                                )?;
-                                input.push(b'\n');
-                                if input.len() > super::MAX_BYTES {
-                                    return Err(invalid(
-                                        "Policy capability response exceeds limit",
-                                    ));
-                                }
-                                sent = 0;
-                                output.clear();
-                                continue;
-                            }
-                            _ => return Err(invalid("Policy capability denied")),
-                        }
-                    }
-                    return Ok(value);
-                }
-            }
-            let mut fd = libc::pollfd {
-                fd: self.pipe.as_raw_fd(),
-                events: libc::POLLIN | if sent < input.len() { libc::POLLOUT } else { 0 },
-                revents: 0,
-            };
-            let mut remaining = deadline.saturating_duration_since(Instant::now());
-            if cancelled.is_some() {
-                remaining = remaining.min(Duration::from_millis(2));
-            }
-            let timeout_ms = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
-            // SAFETY: fd is a live pollfd and the borrowed UnixStream owns its descriptor.
-            if unsafe { libc::poll(&mut fd, 1, timeout_ms) } < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::Interrupted {
-                    return Err(error);
-                }
-            }
+            pending.insert(id, sender);
         }
+        let outcome = (|| {
+            self.send(&request)?;
+            loop {
+                let wait = remaining()?;
+                let wait = if cancelled.is_some() {
+                    wait.min(Duration::from_millis(2))
+                } else {
+                    wait
+                };
+                let value = match receiver.recv_timeout(wait) {
+                    Ok(value) => value,
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(_) => return Err(invalid("Policy process closed")),
+                };
+                remaining()?;
+                match value["type"].as_str() {
+                    Some("result") => {
+                        return value
+                            .get("result")
+                            .cloned()
+                            .ok_or_else(|| invalid("missing Policy result"));
+                    }
+                    Some("error") => {
+                        return Err(invalid(
+                            value["error"]
+                                .as_str()
+                                .unwrap_or("Policy evaluation failed"),
+                        ));
+                    }
+                    Some("capability") if value["capability"] == "model_complete" => {
+                        let response = complete(&value["request"])?;
+                        remaining()?;
+                        self.send(&json!({"type":"capability_result", "request_id":id, "response":response}))?;
+                    }
+                    _ => return Err(invalid("invalid Policy response")),
+                }
+            }
+        })();
+        if let Some(pending) = self.pending.lock().unwrap().as_mut() {
+            pending.remove(&id);
+        }
+        if outcome.is_err() {
+            // Unblock a capability waiter without disturbing other evaluations.
+            let _ = self.send(&json!({"type":"cancel", "request_id":id}));
+        }
+        outcome
     }
 }

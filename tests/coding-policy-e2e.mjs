@@ -207,8 +207,10 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false,
     fs.cpSync(coding, dir, {recursive: true});
     const manifest = join(dir, 'policy.yaml');
     const config = fs.readFileSync(manifest, 'utf8')
-        .replace('fast_model_speculation: true', `fast_model_speculation: ${fast}`)
-        .replace('tool_speculation: true', `tool_speculation: ${tools}`)
+        .replace(/rules:\n(?:        - .*\n)+/, `rules: ${JSON.stringify([
+            ...(fast ? [{kind:'model_inference',authority:true}] : []),
+            ...(tools ? [{kind:'bash',produces_result:true,result_pending:true}] : []),
+        ])}\n`)
         .replace('baseline_enabled: true', `baseline_enabled: ${baseline}`)
         .replaceAll('candidate_model: deepseek/deepseek-flash', 'candidate_model: fixture/candidate')
         .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, precheck
@@ -382,7 +384,7 @@ test('Explore yields novel reads before inference and retires after an Authority
     await shutdown();
 });
 
-test('Yield keeps the novel read and suppresses a test from the same shell call', {timeout: 45000}, async t => {
+test('Yield withholds an intact shell result that includes an unrequested test', {timeout: 45000}, async t => {
     const command = "sed -n '1,2p' a.py; ./pytest > .pytest.log; tail .pytest.log; sed -n '1,2p' b.py";
     const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
@@ -399,12 +401,8 @@ test('Yield keeps the novel read and suppresses a test from the same shell call'
         assert.equal(id, 'authority-a');
         const notices = messages.filter(message => message.role === 'user' &&
             JSON.stringify(message.content).includes('Additional message for reference:'));
-        assert.equal(notices.length, 1);
-        const notice = typeof notices[0].content === 'string' ? notices[0].content : notices[0].content[0].text;
+        assert.equal(notices.length, 0);
         assert.doesNotMatch(JSON.stringify(messages), /UNREQUESTED_TEST_RESULT/);
-        assert.doesNotMatch(notice, /\[source:|action: compound-read/);
-        assert.ok(notice.includes(`Original command:\n${command}\n`));
-        assert.equal(notice.split('\n\n')[1].trimEnd(), "Command: sed -n '1,2p' b.py\nExit status: 0\nsame\nunique to b");
         return {content: 'Authority done'};
     }, (root, write) => {
         const manifest = modelPolicy(root, write);
@@ -417,8 +415,8 @@ test('Yield keeps the novel read and suppresses a test from the same shell call'
     const reads = rows().filter(event => event.branch_id === 'authority' && event.message === 'action_finished' &&
         event.result?.tool_name === 'read');
     assert.deepEqual(reads.map(event => event.action_id), ['authority-a']);
-    const delivery = rows().find(event => event.disposition === 'Yield' && event.part.results.some(result => result.id === 'compound-read'));
-    assert.equal(delivery.branch_id, rows().find(event => event.message === 'action_finished' && event.action_id === 'compound-read').branch_id);
+    assert.ok(!rows().some(event => event.disposition === 'Yield' &&
+        event.part?.results?.some(result => result.id === 'compound-read')));
     await shutdown();
 });
 
@@ -646,14 +644,15 @@ def extent_keep_running(data, *, policy_config, capabilities):
         && ['yield-late-first', 'yield-late-second'].includes(event.action_id));
     assert.deepEqual(completed.map(event => event.status), ['succeeded', 'succeeded']);
     const boundary = events.slice(events.indexOf(completed[1]) + 1).find(event =>
-        event.message === 'model_inference_boundary' && event.branch_id === 'authority');
+        event.message === 'speculative_admission_request' && event.action_kind === 'model_inference'
+            && event.branch_id === 'authority');
     assert.ok(boundary, 'the next Authority boundary must settle Yield before inference');
+    assert.equal(events.filter(event => event.message === 'speculative_admission_request'
+        && event.branch_id === 'authority' && event.action_id === boundary.action_id).length, 1);
     const milestones = [boundary, lateYield];
     if (admit) {
         assert.deepEqual(candidateReferences, authorityReferences);
         for (const reference of candidateReferences) assert.doesNotMatch(reference, /\[source:.*action:/);
-        const admission = events.find(event => event.message === 'speculative_admission_request' && event.action_id === boundary.action_id);
-        assert.ok(events.indexOf(lateYield) < events.indexOf(admission));
         const chance = events.find(event => event.observation?.event === 'chance_created'
             && event.observation.parent_branch_id === 'authority' && event.observation.operation_id === boundary.action_id);
         assert.ok(chance, 'the batched Yield boundary admits a Chance');
@@ -662,9 +661,9 @@ def extent_keep_running(data, *, policy_config, capabilities):
         const started = events.find(event => event.message === 'action_started' && event.action_id === boundary.action_id
             && event.branch_id === 'authority');
         const fork = events.find(event => event.message === 'branch_started' && event.branch_id === fresh?.branch_id);
-        assert.ok(fresh && fork && started && events.indexOf(admission) < events.indexOf(fresh)
-            && events.indexOf(fresh) < events.indexOf(fork) && events.indexOf(admission) < events.indexOf(started));
-        milestones.push(admission, fresh, fork, started);
+        assert.ok(events.indexOf(lateYield) < events.indexOf(fresh)
+            && events.indexOf(fresh) < events.indexOf(fork) && events.indexOf(fresh) < events.indexOf(started));
+        milestones.push(fresh, fork, started);
     }
     if (!admit) assert.equal(events.filter(event => event.message === 'candidate_created').length, 1);
     assert.ok(events.indexOf(firstYield) < events.indexOf(completed[0]));
@@ -1024,7 +1023,7 @@ for (const scenario of ['matching write', 'different arguments', 'unsupported fi
 
 for (const scenario of ['success', 'test failure', 'multiple scopes']) test(`partial pytest batch with ${scenario}`, {timeout: 45000}, async t => {
     const failed = scenario === 'test failure';
-    const reused = scenario !== 'multiple scopes';
+    const multipleScopes = scenario === 'multiple scopes';
     const pytest = process.env.ASCOUT_TEST_PYTEST ?? 'pytest';
     try {
         execFileSync(pytest, ['--version']);
@@ -1052,32 +1051,66 @@ for (const scenario of ['success', 'test failure', 'multiple scopes']) test(`par
     }, (root, write) => {
         const manifest = modelPolicy(root, write);
         write('old.txt', 'old');
-        if (!reused) fs.mkdirSync(join(root, 'scratch'));
-        write('test_a.py', `from pathlib import Path\n\ndef test_write_report():\n    report = Path('reports/result.txt')\n    report.parent.mkdir()\n    report.write_text('report')\n    Path('old.txt').unlink()\n    print('REPORT_WRITTEN')\n${failed ? '    assert False, "expected failure"\n' : ''}${reused ? '' : `    Path(${JSON.stringify(join(root, 'scratch/proof'))}).write_text('second mount')\n`}`);
-        write('test_b.py', `from pathlib import Path\nfrom time import sleep\n\ndef test_read_report():\n    report = Path('reports/result.txt')\n${reused ? '' : `    second = Path(${JSON.stringify(join(root, 'scratch/proof'))})\n    for _ in range(200):\n        if second.exists():\n            break\n        sleep(.01)\n    assert second.read_text() == 'second mount'\n`}    assert report.read_text() == 'report'\n    assert not Path('old.txt').exists()\n    print('REPORT_READ')\n`);
+        if (multipleScopes) fs.mkdirSync(join(root, 'scratch'));
+        write('test_a.py', `from pathlib import Path\n\ndef test_write_report():\n    report = Path('reports/result.txt')\n    report.parent.mkdir()\n    report.write_text('report')\n    Path('old.txt').unlink()\n    print('REPORT_WRITTEN')\n${failed ? '    assert False, "expected failure"\n' : ''}${!multipleScopes ? '' : `    Path(${JSON.stringify(join(root, 'scratch/proof'))}).write_text('second mount')\n`}`);
+        write('test_b.py', `from pathlib import Path\nfrom time import sleep\n\ndef test_read_report():\n    report = Path('reports/result.txt')\n${!multipleScopes ? '' : `    second = Path(${JSON.stringify(join(root, 'scratch/proof'))})\n    for _ in range(200):\n        if second.exists():\n            break\n        sleep(.01)\n    assert second.read_text() == 'second mount'\n`}    assert report.read_text() == 'report'\n    assert not Path('old.txt').exists()\n    print('REPORT_READ')\n`);
         fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef predict_pytest_batch(data, *, policy_config, capabilities):\n    if data['chance_context'].get('kind') not in ('model_inference', 'modelinference') or any(entry.get('role') in ('toolResult', 'tool') for entry in data.get('history', [])):\n        return {'abstain': True}\n    return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'bash', 'arguments': ${JSON.stringify(a)}}]}}]}\n`);
         fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/function: predict(?:_from_history)?\b/, 'function: predict_pytest_batch'));
         return manifest;
-    }, {allowPassthrough: false, extraIsolatedPaths: reused ? [] : ['scratch']});
+    }, {allowPassthrough: false, extraIsolatedPaths: multipleScopes ? ['scratch'] : []});
     assert.equal(done.branch_id, 'authority');
     assert.equal(fs.readFileSync(join(root, 'workspace/reports/result.txt'), 'utf8'), 'report');
     assert.equal(fs.existsSync(join(root, 'workspace/old.txt')), false);
     const executed = rows().filter(event => event.message === 'action_finished' && !event.evidence?.reused_tool_result);
-    assert.equal(executed.filter(event => event.result?.arguments?.command === a.command).length, reused ? 1 : 2);
+    assert.equal(executed.filter(event => event.result?.arguments?.command === a.command).length, 1);
     assert.equal(executed.filter(event => event.result?.arguments?.command === b.command).length, 1);
     const result = rows().find(event => event.message === 'action_finished' && event.action_id === 'pytest-a');
-    assert.equal(result.evidence?.reused_tool_result === true, reused);
+    assert.equal(result.evidence?.reused_tool_result === true, true);
     assert.equal(result.status, failed ? 'failed' : 'succeeded');
     assert.equal(result.result.is_error, failed);
-    if (reused) {
-        assert.deepEqual(result.result, executed.find(event => event.result?.arguments?.command === a.command).result);
-        const accepted = rows().filter(event => event.disposition === 'Salvage' && event.accepted === true);
-        assert.equal(accepted.length, 1);
-        assert.deepEqual(accepted[0].outcome, {part: {scopes: ['workspace']}});
-    } else {
-        assert.ok(rows().some(event => event.runtime_promote_error?.includes('exactly one managed mount')));
-    }
+    assert.deepEqual(result.result, executed.find(event => event.result?.arguments?.command === a.command).result);
+    const accepted = rows().filter(event => event.disposition === 'Salvage' && event.accepted === true);
+    assert.equal(accepted.length, 1);
+    assert.deepEqual(accepted[0].outcome, {part: {scopes: ['workspace', 'tmp']}});
     assert.ok(!rows().some(event => event.disposition === 'Promote'));
+    await shutdown();
+});
+
+for (const [scenario, candidateCalls, authorityCalls, expected] of [
+    ['prefix', ['echo PREFIX'], ['echo PREFIX && echo TAIL'], ['PREFIX\nTAIL']],
+    ['short circuit', ['false'], ['false && echo UNREACHABLE'], ['Command exited with code 1']],
+    ['suffix', ['echo TAIL'], ['echo PREFIX && echo TAIL'], ['PREFIX\nTAIL']],
+    ['failed remainder', ['echo TAIL'], ['false && echo TAIL'], ['Command exited with code 1']],
+    ['batch', ['echo ONE', 'echo TWO'], ['echo ONE', 'echo TWO', 'echo THREE', 'echo FOUR'], ['ONE', 'TWO', 'THREE', 'FOUR']],
+]) test(`literal tool reuse ${scenario}`, {timeout: 45000}, async t => {
+    const {rows, shutdown} = await fixture(t, async (messages, _model, root) => {
+        const results = messages.filter(message => message.role === 'tool');
+        if (results.length) {
+            assert.deepEqual(results.map(result => result.content.trim()), expected);
+            return {content: 'Authority completed'};
+        }
+        await waitFor(() => {
+            const path = runPath(root, 'events.jsonl');
+            return fs.existsSync(path) && fs.readFileSync(path, 'utf8').includes('"reason":"extent_reached"');
+        }, 'candidate stops after the predicted commands');
+        return {tool_calls: authorityCalls.map((command, index) => ({...tool(`literal-${index}`, 'bash', {command}).tool_calls[0], index}))};
+    }, (root, write) => {
+        const manifest = modelPolicy(root, write);
+        const calls = candidateCalls.map(command => ({name: 'bash', arguments: {command}}));
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `
+
+def predict_literal_fixture(data, *, policy_config, capabilities):
+    if data['chance_context'].get('kind') not in ('model_inference', 'modelinference') or any(entry.get('role') in ('toolResult', 'tool') for entry in data.get('history', [])):
+        return {'abstain': True}
+    return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': ${JSON.stringify(calls)}}}]}
+`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/function: predict(?:_from_history)?\b/, 'function: predict_literal_fixture'));
+        return manifest;
+    });
+    const reused = rows().filter(event => event.branch_id === 'authority' && event.message === 'action_finished'
+        && event.evidence?.reused_tool_result);
+    assert.equal(reused.length, candidateCalls.length);
+    if (['short circuit', 'failed remainder'].includes(scenario)) assert.equal(reused[0].status, 'failed');
     await shutdown();
 });
 

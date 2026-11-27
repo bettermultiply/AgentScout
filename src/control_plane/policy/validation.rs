@@ -14,12 +14,7 @@ use super::decision::Decision;
 pub(super) fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
 }
-pub(super) fn opportunity_requires_pure() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "admit.opportunity_pass must compile to a pure in-memory expression",
-    )
-}
+
 
 pub(super) fn require(condition: bool, message: &str) -> io::Result<()> {
     if condition {
@@ -217,6 +212,22 @@ pub(super) fn validate_binding(
     binding: &Binding,
     files: &BTreeMap<String, String>,
 ) -> io::Result<()> {
+    if decision == Decision::OpportunityPass {
+        return require(
+            binding.file.is_empty() && binding.function.is_empty() && binding.inputs.is_empty()
+                && binding.policy_config.is_empty() && !binding.independent
+                && binding.rules.as_ref().is_some_and(|rules| rules.len() <= 64 && rules.iter().all(|rule| {
+                    !rule.is_empty() && rule.iter().all(|(key, value)| match key.as_str() {
+                        "kind" | "name" => value.is_string(),
+                        "authority" | "produces_result" | "result_pending" | "has_predictor" => value.is_boolean(),
+                        _ => false,
+                    })
+                })),
+            "admit.opportunity_pass requires declarative rules",
+        );
+    }
+    require(binding.rules.is_none() && (!binding.independent || decision == Decision::Launch),
+        "rules are only supported by opportunity_pass and independent only by launch")?;
     require(
         files.contains_key(&binding.file) && binding.file.ends_with(".py"),
         "entry file must be a declared Python file",
@@ -276,7 +287,8 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
     )?;
     require(
         map.keys()
-            .all(|k| required.contains(&k.as_str()) || binding.inputs.contains(k)),
+            .all(|k| required.contains(&k.as_str()) || binding.inputs.contains(k)
+                || (k == "policy_state" && map[k].is_object())),
         "input is outside this Decision's declared data",
     )?;
     if decision == Decision::Extent {
@@ -400,6 +412,20 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
         }
     }
     Ok(())
+}
+
+pub(super) fn validate_evaluation(decision: Decision, data: &Value, output: &Value) -> io::Result<()> {
+    check_json(output, 0)?;
+    if let Some(patch) = output.get("policy_state_patch") {
+        require(data.get("policy_state").is_some_and(Value::is_object), "Decision has no Policy state")?;
+        require(patch.as_object().is_some_and(|patch| !patch.contains_key("delivered_results")),
+            "policy_state_patch must be an object and cannot update delivered_results")?;
+        require(output.as_object().is_some_and(|fields| fields.len() == 2), "invalid Policy result envelope")?;
+        let result = output.get("result").ok_or_else(|| invalid("missing Policy result"))?;
+        validate_result(decision, data, result)
+    } else {
+        validate_result(decision, data, output)
+    }
 }
 
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
@@ -569,18 +595,40 @@ fn valid_candidate_model(value: &Value) -> bool {
 fn valid_partial(action: &Value) -> bool {
     let fields = action.as_object().unwrap();
     let mut seen = BTreeSet::new();
-    if let Some(results) = action["results"].as_array() {
-        return fields.len() == 2 && !results.is_empty() && results.iter().all(|result| {
-            result.as_object().is_some_and(|fields| fields.len() == 2
-                || (fields.len() == 3 && result["files"] == serde_json::json!([])))
-                && result["id"].as_str().is_some_and(|id| !id.trim().is_empty() && seen.insert(id))
-                && nonblank(&result["notification"])
-        });
+    if let Some(reuse) = action.get("reuse_tool_result") {
+        let mut targets = BTreeSet::new();
+        if action["intent"] != "Salvage" || !reuse.as_array().is_some_and(|mappings| {
+            !mappings.is_empty() && mappings.iter().all(|mapping| {
+                nonblank(&mapping["source_action_id"])
+                    && mapping["target_action_id"].as_str().is_some_and(|id| !id.trim().is_empty() && targets.insert(id))
+                    && mapping.as_object().is_some_and(|fields| match fields.len() {
+                        2 => true,
+                        4 => mapping["arguments"].is_object()
+                            && matches!(mapping["output_position"].as_str(), Some("before" | "after")),
+                        _ => false,
+                    })
+                    && action["results"].as_array().is_none_or(|results| {
+                        results.iter().any(|result| result["id"] == mapping["source_action_id"])
+                    })
+            })
+        }) {
+            return false;
+        }
     }
-    fields.keys().all(|key| ["intent", "scopes", "notification"].contains(&key.as_str()))
+    if let Some(results) = action["results"].as_array() {
+        return fields.keys().all(|key| ["intent", "results", "reuse_tool_result"].contains(&key.as_str()))
+            && crate::protocol::contract::PartSelection::valid_results(&results.iter().map(|result| {
+                serde_json::from_value(serde_json::json!({"id":result["id"], "files":result.get("files").cloned().unwrap_or_else(|| serde_json::json!([]))}))
+            }).collect::<Result<Vec<_>, _>>().unwrap_or_default())
+            && results.iter().all(|result| {
+                result.as_object().is_some_and(|fields| fields.keys().all(|key| ["id", "files", "notification"].contains(&key.as_str())))
+                    && nonblank(&result["notification"])
+            });
+    }
+    fields.keys().all(|key| ["intent", "scopes", "notification", "reuse_tool_result"].contains(&key.as_str()))
         && action["scopes"].as_array().is_some_and(|scopes| {
             !scopes.is_empty()
-                && (scopes.iter().all(|scope| scope.as_str().is_some_and(|p| p.starts_with('/')))
+                && (action.get("reuse_tool_result").is_none() && scopes.iter().all(|scope| scope.as_str().is_some_and(|p| p.starts_with('/')))
                     || scopes.iter().all(|scope| scope == "workspace" || scope == "tmp"))
                 && scopes.iter().all(|scope| {
                 scope.as_str().is_some_and(|path| {

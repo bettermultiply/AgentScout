@@ -38,9 +38,9 @@ async function until(check, description, timeout = 12000) {
 function writePolicy(root, speculation) {
     const bindings = Object.fromEntries(['select','rebalance','extent','predict','launch','effect','match','dispose']
         .map(name => [name, {file:'decisions.py', function:name, ...(name === 'match' ? {inputs:['outcome']} : {})}]));
-    bindings.admit = Object.fromEntries(['opportunity_pass','feasibility_pass'].map(name => [name, {file:'decisions.py',function:name}]));
+    bindings.admit = {opportunity_pass: {rules: speculation ? [{name:'edit',authority:true}] : []}, feasibility_pass: {file:'decisions.py',function:'feasibility_pass'}};
+    bindings.launch.independent = true;
     const expressions = {
-        opportunity_pass: speculation ? "data['op']['name'] == 'edit' and data['op']['authority']" : 'False',
         feasibility_pass: 'True', select: "[chance['chance_id'] for chance in data['frontier_view']]", launch:'True',
         predict:`{'generation':'batch','proposals':[{'payload':${encode(toolResult)}}]}`,
         extent:"'continue'", effect:"{'mode':'allow'}", rebalance:'[]',

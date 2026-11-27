@@ -4,7 +4,6 @@ mod decision;
 mod engine;
 mod provider;
 mod validation;
-mod pure;
 mod worker;
 pub use provider::ModelProviderProcess;
 

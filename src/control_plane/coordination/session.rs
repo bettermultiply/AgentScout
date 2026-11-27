@@ -393,9 +393,7 @@ pub fn connected(
             policy_digest: policy.digest().into(),
             has_predictor: policy.has_decision(Decision::Predict),
             script,
-            pure: local.into_iter().filter_map(|decision| {
-                Some((decision.as_str().to_owned(), policy.local_pure_decision(decision)?))
-            }).collect(),
+            opportunity_rules: policy.opportunity().to_vec(),
             decision_inputs: Some(decision_inputs),
             policy_model_grant,
         },
@@ -439,32 +437,7 @@ impl Session {
     }
 
     pub(super) fn with_policy(mut self, policy: &CompiledPolicy) -> Self {
-        fn ignores_candidates(value: &Value, argument: &Value) -> bool {
-            let Some(parts) = value.as_array() else { return true };
-            let input = |node: &Value| node[0] == "var" && &node[1] == argument;
-            if input(value) {
-                return false;
-            }
-            let receiver = match parts.first().and_then(Value::as_str) {
-                Some("index") => Some(1),
-                Some("method") if parts.get(1).is_some_and(|method| method == "get") => Some(2),
-                _ => None,
-            };
-            if let Some(receiver) = receiver
-                && parts.get(receiver).is_some_and(input)
-            {
-                let key = &value[receiver + 1];
-                return key[0] == "const"
-                    && key[1].as_str().is_some_and(|key| {
-                        matches!(key, "chance_context" | "authority_state" | "scheduling_context")
-                    })
-                    && parts[receiver + 2..].iter().all(|part| ignores_candidates(part, argument));
-            }
-            parts.iter().all(|part| ignores_candidates(part, argument))
-        }
-        self.independent_launch = policy.pure_decision(Decision::Launch).is_some_and(|program| {
-            program.get("argument").is_some_and(|argument| ignores_candidates(&program["body"], argument))
-        });
+        self.independent_launch = policy.independent_launch();
         self
     }
 
@@ -593,9 +566,6 @@ impl Session {
             self.notice = notice;
         }
         match message {
-            AgentMessage::ModelInferenceBoundary { task_id, branch_id, action_id } => {
-                tree.model_inference_boundary(task_id, branch_id, action_id)
-            }
             AgentMessage::SpeculativeAdmissionRequest { .. } => tree.speculative_admission(message.clone()),
             _ => Ok(ControlActions { commands: tree.handle_message(message.clone())?, ..Default::default() }),
         }

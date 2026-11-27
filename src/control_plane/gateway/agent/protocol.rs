@@ -164,10 +164,10 @@ pub enum AgentCommand {
         branch_id: String,
         policy_digest: String,
         has_predictor: bool,
-        /// Shared runner for every Decision handed to the local Policy sandbox.
+        /// Shared Python runner for the local Python Decisions.
         script: String,
-        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-        pure: BTreeMap<String, Value>,
+        #[serde(default)]
+        opportunity_rules: Vec<BTreeMap<String, Value>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         decision_inputs: Option<BTreeMap<String, Vec<String>>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -367,14 +367,11 @@ pub enum AgentMessage {
         /// Instrumentation 测量的事件时刻（Unix 毫秒），不是 control plane 收到消息的时刻。
         timestamp_ms: u64,
     },
-    ModelInferenceBoundary {
-        task_id: String,
-        branch_id: String,
-        action_id: String,
-    },
     SpeculativeAdmissionRequest {
         task_id: String,
-        policy_digest: String,
+        /// Omitted for an Authority model boundary that only collects Yield.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        policy_digest: Option<String>,
         branch_id: String,
         action_id: String,
         action_kind: ActionKind,

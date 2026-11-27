@@ -22,8 +22,14 @@ pub(super) fn reserve_builtin_path(path: &str) -> io::Result<()> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Binding {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) function: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) rules: Option<Vec<BTreeMap<String, Value>>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) independent: bool,
     #[serde(default)]
     pub(super) policy_config: BTreeMap<String, Value>,
     #[serde(default)]
@@ -84,8 +90,6 @@ pub struct CompiledPolicy {
     pub(super) digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) policy_model_grant: Option<PolicyModelGrant>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) pure: BTreeMap<Decision, Value>,
 }
 
 impl CompiledPolicy {
@@ -105,14 +109,12 @@ impl CompiledPolicy {
     pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
         let policy: Self = serde_json::from_slice(bytes).map_err(invalid)?;
         policy.validate()?;
-        policy.validate_opportunity_program()?;
         Ok(policy)
     }
 
     pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
         use std::io::Write;
         self.validate()?;
-        self.validate_opportunity_program()?;
         let parent = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
@@ -151,75 +153,25 @@ impl CompiledPolicy {
         self.runtime.as_deref()
     }
 
+    pub(super) fn manifest(&self, local: bool) -> Value {
+        let mut sources = self.files.clone();
+        sources.extend(self.builtin_files.clone());
+        let decisions: BTreeMap<_, _> = self.decisions.iter().filter(|(decision, _)| **decision != Decision::OpportunityPass && (!local || matches!(decision, Decision::FeasibilityPass | Decision::Extent | Decision::Effect))).collect();
+        json!({"python": self.python, "files": sources, "decisions": decisions})
+    }
+
     pub fn shared_script(&self) -> io::Result<String> {
         self.validate()?;
-        let mut sources = self.files.clone();
-        sources.extend(self.builtin_files.clone());
-        let manifest = json!({
-            "version": self.version, "python": self.python, "files": sources,
-            "decisions": self.decisions, "digest": self.digest,
-        });
-        Ok(format!(
-            "import os,json\nos.dup2(1,3)\nos.dup2(2,1)\nMANIFEST = json.loads({})\n{}",
-            serde_json::to_string(&manifest.to_string())?,
-            RUNNER
-        ))
+        Ok(format!("import json\nMANIFEST = json.loads({})\n{RUNNER}",
+            serde_json::to_string(&self.manifest(true).to_string())?))
     }
 
-    pub fn script(&self, decision: Decision) -> io::Result<String> {
-        let mut sources = self.files.clone();
-        sources.extend(self.builtin_files.clone());
-        let manifest = json!({
-            "version": self.version, "python": self.python, "files": sources,
-            "binding": self.decisions.get(&decision).ok_or_else(|| invalid("missing Decision"))?,
-            "decision": decision.as_str(), "digest": self.digest,
-        });
-        Ok(format!(
-            "import os,json\nos.dup2(1,3)\nos.dup2(2,1)\nMANIFEST = json.loads({})\n{}",
-            serde_json::to_string(&manifest.to_string())?,
-            RUNNER
-        ))
+    pub fn opportunity(&self) -> &[BTreeMap<String, Value>] {
+        self.decisions[&Decision::OpportunityPass].rules.as_deref().unwrap_or_default()
     }
 
-    pub fn pure_decision(&self, decision: Decision) -> Option<&Value> {
-        self.pure.get(&decision)
-    }
-
-    pub fn local_pure_decision(&self, decision: Decision) -> Option<Value> {
-        fn expression(value: &Value) -> Value {
-            match value {
-                Value::Number(number) if number.is_f64() => json!(["float", value]),
-                Value::Array(values) => Value::Array(std::iter::once(json!("list"))
-                    .chain(values.iter().map(expression)).collect()),
-                Value::Object(fields) => dictionary(fields),
-                _ => json!(["const", value]),
-            }
-        }
-        fn dictionary<'a>(fields: impl IntoIterator<Item = (&'a String, &'a Value)>) -> Value {
-            Value::Array(std::iter::once(json!("dict"))
-                .chain(fields.into_iter().map(|(key, value)| json!([key, expression(value)])))
-                .collect())
-        }
-        Some(json!({
-            "program": self.pure_decision(decision)?,
-            "policy_config": dictionary(&self.decisions.get(&decision)?.policy_config),
-        }))
-    }
-
-    /// Run the AST probe separately from the execution worker.
-    pub(super) fn check_script(&self, decision: Decision) -> io::Result<String> {
-        let script = self.script(decision)?;
-        let helper = include_str!("pure_compile.py");
-        let script = script.replacen(
-            "\nif __name__ == \"__main__\":",
-            &format!("\n{helper}\nif __name__ == \"__main__\":"),
-            1,
-        );
-        Ok(script.replacen(
-            "    sys.meta_path.insert(0, Sources(sources))",
-            "    if check:\n        emit_pure_check(tree, functions[0], binding)\n        return\n    sys.meta_path.insert(0, Sources(sources))",
-            1,
-        ))
+    pub(crate) fn independent_launch(&self) -> bool {
+        self.decisions[&Decision::Launch].independent
     }
 
     pub(super) fn content_digest(&self) -> io::Result<String> {
@@ -237,13 +189,6 @@ impl CompiledPolicy {
             (grant, false) => serde_json::to_vec(&(content, grant, &self.builtin_files))?,
         };
         Ok(format!("{:x}", Sha256::digest(bytes)))
-    }
-
-    fn validate_opportunity_program(&self) -> io::Result<()> {
-        self.pure_decision(Decision::OpportunityPass)
-            .filter(|value| !value.is_null())
-            .map(|_| ())
-            .ok_or_else(super::validation::opportunity_requires_pure)
     }
 
     pub(super) fn validate(&self) -> io::Result<()> {

@@ -4,6 +4,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
 use crate::control_plane::policy::ModelProviderProcess;
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -20,6 +21,18 @@ impl SpeculationCoordinator {
         runtime: &dyn Runtime,
         capabilities: &RuntimeCapabilities,
         work: &ControlOperation,
+    ) -> Result<ControlResult, String> {
+        self.state_updates.borrow_mut().clear();
+        let result = self.perform_operation(tree, policy, engine, runtime, capabilities, work)?;
+        let updates = std::mem::take(&mut *self.state_updates.borrow_mut());
+        Ok(if updates.is_empty() { result } else {
+            ControlResult::WithPolicyState { result: Box::new(result), updates }
+        })
+    }
+
+    fn perform_operation(
+        &self, tree: &SpeculativeTree, policy: &CompiledPolicy, engine: &PolicyEngine,
+        runtime: &dyn Runtime, capabilities: &RuntimeCapabilities, work: &ControlOperation,
     ) -> Result<ControlResult, String> {
         let call = |branch, operation| {
             super::execution::runtime_call(runtime, Self::environment_for(tree, branch)?, operation)
@@ -252,7 +265,7 @@ impl SpeculationCoordinator {
             let full = record["full"] == true;
             if tree.transfer_target(branch, !full) != Some(parent)
                 || record["part"].get("reuse_tool_result").is_some_and(|reuse| {
-                    tree.reusable_tool_result(branch).as_ref() != Some(reuse)
+                    !tree.valid_tool_reuse(branch, reuse)
                 })
             {
                 return Ok(ControlResult::Acceptance(
@@ -261,10 +274,7 @@ impl SpeculationCoordinator {
                     Some("acceptance target is no longer eligible".into()),
                 ));
             }
-            let part = if record["part"]["reuse_tool_result"]["single_scope"] == true {
-                use crate::protocol::contract::PathScope;
-                Some(PartSelection::SingleScope { single_scope: vec![PathScope::Workspace, PathScope::Tmp] })
-            } else if let Some(results) = record["part"]["results"].as_array() {
+            let part = if let Some(results) = record["part"]["results"].as_array() {
                 let results = results
                     .iter()
                     .map(|result| {
@@ -301,25 +311,14 @@ impl SpeculationCoordinator {
             match result.status {
                 ResultStatus::Completed if result.environment_id == target => {
                     let filesystem = result.filesystem.ok_or("Runtime acceptance data missing")?;
-                    if let Some(PartSelection::SingleScope { single_scope }) = &part {
-                        let valid = match &filesystem.acceptance {
-                            None => !filesystem.confirmation.published,
-                            Some(Acceptance::Part { scopes }) => filesystem.confirmation.published
-                                && matches!(scopes.as_slice(), [scope] if single_scope.contains(scope)),
-                            _ => false,
-                        };
-                        if !valid {
-                            return Err("Runtime returned an invalid single-scope acceptance receipt".into());
-                        }
-                    }
                     match &filesystem.acceptance {
                         Some(Acceptance::Full) if !full => {
                             return Err("Runtime returned unapproved full acceptance".into());
                         }
                         Some(Acceptance::Part { scopes })
                             if !matches!(&part, Some(PartSelection::Scopes(approved))
-                                if scopes.iter().all(|scope| approved.contains(scope)))
-                                && !matches!(&part, Some(PartSelection::SingleScope { .. })) =>
+                                if scopes.iter().collect::<std::collections::HashSet<_>>() == approved.iter().collect()
+                                    && scopes.len() == approved.len()) =>
                         {
                             return Err("Runtime returned unapproved part acceptance".into());
                         }
@@ -387,6 +386,7 @@ pub struct SpeculationCoordinator {
     cancelled: Arc<AtomicBool>,
     // Each operation runs on its own clone, so it can return timings with its result.
     phase_timings: RefCell<Vec<Value>>,
+    state_updates: RefCell<BTreeMap<String, serde_json::Map<String, Value>>>,
 }
 
 impl SpeculationCoordinator {
@@ -415,15 +415,27 @@ impl SpeculationCoordinator {
         engine: &PolicyEngine,
         policy: &CompiledPolicy,
         decision: Decision,
-        data: &Value,
+        tree: &SpeculativeTree,
+        branch: Option<&str>,
+        mut data: Value,
     ) -> io::Result<Value> {
+        let mut state = branch.and_then(|id| tree.policy_state.get(id)).cloned().unwrap_or_default();
+        if let Some(patch) = branch.and_then(|id| self.state_updates.borrow().get(id).cloned()) {
+            state.extend(patch);
+        }
+        data["policy_state"] = Value::Object(state);
         let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.evaluate",
             decision = decision.as_str(), result = tracing::field::Empty, allowed = tracing::field::Empty,
             result_count = tracing::field::Empty);
         crate::telemetry::parent(&span, crate::telemetry::current());
         let started_at_ms = super::execution::now_ms();
         let started = Instant::now();
-        let result = span.in_scope(|| self.evaluate_inner(engine, policy, decision, data));
+        let result = span.in_scope(|| self.evaluate_inner(engine, policy, decision, &data)).and_then(|output| {
+            let Some(patch) = output.get("policy_state_patch").and_then(Value::as_object) else { return Ok(output) };
+            let branch = branch.ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
+            self.state_updates.borrow_mut().entry(branch.into()).or_default().extend(patch.clone());
+            Ok(output["result"].clone())
+        });
         let ended_at_ms = started_at_ms + started.elapsed().as_millis() as u64;
         if let Ok(value) = &result {
             if let Some(allowed) = value.as_bool() { span.record("allowed", allowed); }
@@ -502,8 +514,8 @@ impl SpeculationCoordinator {
         let selected = self.evaluate(
             engine,
             policy,
-            Decision::Select,
-            &json!({"frontier_view": frontier, "scheduling_context": {
+            Decision::Select, tree, tree.authority_branch_id.as_deref(),
+            json!({"frontier_view": frontier, "scheduling_context": {
                 "active_candidate_count": active.len(),
                 "blocked_candidate_count": blocked,
                 "pending_chance_count": pending,
@@ -551,6 +563,7 @@ impl SpeculationCoordinator {
                 },
                 "process_context": {
                     "workspace": tree.workspace(),
+                    "task_id": tree.execution_id(),
                     "observation": observation,
                     "active_branches": tree.pending_candidates().iter()
                         .map(|id| candidate_summary(tree, &tree.branches[id])).collect::<Vec<_>>(),
@@ -571,7 +584,7 @@ impl SpeculationCoordinator {
         if declares_input(policy, Decision::Predict, "history") {
             data["history"] = json!(branch_history(tree, &tool.branch_id, &tool.operation_id, policy.history_max_entries()));
         }
-        let result = self.evaluate(engine, policy, Decision::Predict, &data)?;
+        let result = self.evaluate(engine, policy, Decision::Predict, tree, Some(&tool.branch_id), data)?;
         if result["abstain"] == true {
             return Ok(ControlResult::Abstain(result["reason"].as_str().map(str::to_owned)));
         }
@@ -608,8 +621,8 @@ impl SpeculationCoordinator {
         let allowed = self.evaluate(
             engine,
             policy,
-            Decision::Launch,
-            &json!({
+            Decision::Launch, tree, Some(&tool.branch_id),
+            json!({
                 "chance_context": {
                     "chance_id": tool.chance_id,
                     "tool_name": tool.tool_name,
@@ -666,8 +679,8 @@ impl SpeculationCoordinator {
         let actions = self.evaluate(
             engine,
             policy,
-            Decision::Rebalance,
-            &json!({"active_view": active, "paused_view": paused,
+            Decision::Rebalance, tree, authority,
+            json!({"active_view": active, "paused_view": paused,
                 "scheduling_context": {
                     "waiting_chance": !tree.selectable_chances().is_empty(),
                     "authority_recent_actions": recent_actions,
@@ -749,10 +762,19 @@ impl SpeculationCoordinator {
         });
         data["match_context"]["candidate"]["full_acceptance_eligible"] =
             json!(tree.transfer_target(branch, false).is_some());
-        data["match_context"]["candidate"]["reusable_tool_result"] =
-            json!(tree.reusable_tool_result(branch));
+        data["match_context"]["candidate"]["tool_reuse_eligible"] =
+            json!(tree.tool_reuse_boundary(branch).is_some());
         if let Some(chance) = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id)) {
             data["match_context"]["authority"]["arguments"] = chance.arguments.clone();
+            if let Some(start) = chance.speculation_started_at_ms {
+                let parent = &chance.parent_branch_id;
+                let tools: Vec<_> = tree.action_facts.get(parent).into_iter().flat_map(|facts| facts.values())
+                    .filter(|fact| fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start)
+                    .map(|fact| json!({"tool_name": fact.result.as_ref().and_then(|result| result.get("tool_name")),
+                        "status": fact.status, "action_id": fact.action_id})).collect();
+                data["match_context"]["authority"]["completed_tools_since_fork"] = json!(tools);
+                data["match_context"]["authority"]["active_tools"] = json!(active_tools(tree, Some(parent)));
+            }
         }
         if declares_input(policy, Decision::Match, "outcome") {
             data["outcome"] = outcome.clone();
@@ -830,7 +852,7 @@ impl SpeculationCoordinator {
             authority_observations = json!(observations);
         }
         if resolution.is_none() {
-            result = self.evaluate(engine, policy, Decision::Match, &data)?;
+            result = self.evaluate(engine, policy, Decision::Match, tree, parent, data.clone())?;
         }
         let yield_only = branch.yield_only;
         let verdict = result["verdict"]
@@ -849,8 +871,8 @@ impl SpeculationCoordinator {
         let disposition = self.evaluate(
             engine,
             policy,
-            Decision::Dispose,
-            &json!({
+            Decision::Dispose, tree, parent,
+            json!({
                 "branch": {"operation_id": operation_id, "branch_id": candidate_id, "proposal": proposal_view},
                 "resolution": resolution,
                 "context": {
@@ -869,34 +891,24 @@ impl SpeculationCoordinator {
         let action = &disposition["actions"][0];
         let notification = action["notification"].as_str().map(str::to_owned);
         let full = action["intent"] == "Promote";
-        let reuse = (accepted && result["details"]["reuse_tool_result"] == true)
-            .then(|| tree.reusable_tool_result(branch)).flatten();
-        let scope_reuse = reuse.as_ref().filter(|reuse| {
-            reuse["single_scope"] == true && action["intent"] == "Salvage"
-                && matches!(action["results"].as_array().map(Vec::as_slice), Some([item])
-                    if item["id"] == reuse["source_action_id"])
-        });
-        let mut part = if let Some(reuse) = scope_reuse {
-            let mut part = action.clone();
-            part["reuse_tool_result"] = reuse.clone();
-            Some(part)
-        } else {
-            resolve_partial_acceptance(tree, candidate_id, action, notification.as_deref(), accepted)?
-        };
-        if let Some(reuse) = reuse.filter(|reuse| reuse["single_scope"] != true)
-            && let Some(part) = part.as_mut()
-            && part["intent"] == "Salvage"
-            && part["results"].as_array().is_some_and(|results| {
-                matches!(results.as_slice(), [result] if result["id"] == reuse["source_action_id"]
-                    && result["files"].as_array().is_some_and(|files| files.len() == 1))
-            })
-        {
-            part["reuse_tool_result"] = reuse;
+        let mut part = resolve_partial_acceptance(tree, candidate_id, action, notification.as_deref(), accepted)?;
+        if let Some(reuse) = action.get("reuse_tool_result") {
+            if !tree.valid_tool_reuse(branch, reuse) {
+                return Err("invalid tool reuse at the current Authority boundary".into());
+            }
+            let (model_action_id, _) = tree.tool_reuse_boundary(branch).unwrap();
+            if let Some(part) = part.as_mut() {
+                let mappings = part["reuse_tool_result"].as_array_mut().unwrap();
+                for mapping in mappings {
+                    mapping["model_action_id"] = json!(model_action_id);
+                }
+            }
         }
         if proposal.workspace_base == crate::protocol::contract::WorkspaceBase::Initial
-            && (full || part.as_ref().is_some_and(|part| part["results"].as_array().is_some_and(|items| {
-                items.iter().any(|result| result["files"] != json!([]))
-            })))
+            && (full || part.as_ref().is_some_and(|part| !part["scopes"].is_null()
+                || part["results"].as_array().is_some_and(|items| {
+                    items.iter().any(|result| result["files"] != json!([]))
+                })))
         {
             return Err("initial workspace candidates may only transfer notifications".into());
         }
@@ -1014,12 +1026,13 @@ fn resolve_partial_acceptance(
                     match fact.action_kind {
                         ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
                         ActionKind::ToolExecution => fact.status == ActionStatus::Succeeded
-                            || !accepted && fact.status == ActionStatus::Failed && notification_only,
+                            || (!accepted || action.get("reuse_tool_result").is_some())
+                                && fact.status == ActionStatus::Failed && notification_only,
                         _ => false,
                     }
                 })
                 .ok_or("partial disposition references an ineligible action result")?;
-            if result["files"] == json!([]) {
+            if result.get("files").is_some() {
                 continue;
             }
             let fact = fact.result.as_ref().ok_or("missing tool result")?;
@@ -1144,9 +1157,9 @@ fn recent_completed_actions(tree: &SpeculativeTree, branch: &str, operation: &st
 }
 
 fn active_tools(tree: &SpeculativeTree, branch: Option<&str>) -> Vec<Value> {
-    branch.and_then(|id| tree.active_actions.get(id)).into_iter().flat_map(|actions| actions.values())
-        .filter(|action| action.action_kind == ActionKind::ToolExecution && action.arguments.is_some())
-        .map(|action| json!({"tool_name": action.name, "arguments": action.arguments})).collect()
+    branch.and_then(|id| tree.active_actions.get(id)).into_iter().flat_map(|actions| actions.iter())
+        .filter(|(_, action)| action.action_kind == ActionKind::ToolExecution && action.arguments.is_some())
+        .map(|(id, action)| json!({"action_id": id, "tool_name": action.name, "arguments": action.arguments, "started_at_ms": action.started_at_ms})).collect()
 }
 
 fn match_facts(
@@ -1227,7 +1240,7 @@ mod tests {
             action_kind: ActionKind::ToolExecution, name: "bash".into(),
             arguments: Some(json!({"command":"pytest"})), parent_action_id: None, started_at_ms: None,
         });
-        assert_eq!(active_tools(&tree, Some("child")), vec![json!({"tool_name":"bash","arguments":{"command":"pytest"}})]);
+        assert_eq!(active_tools(&tree, Some("child")), vec![json!({"action_id":"two","tool_name":"bash","arguments":{"command":"pytest"},"started_at_ms":null})]);
         assert_eq!(completed_rounds(&tree, "child"), 0);
         tree.active_actions.get_mut("child").unwrap().remove("two");
         finish(&mut tree, "two", ActionKind::ToolExecution, 3, json!(null));

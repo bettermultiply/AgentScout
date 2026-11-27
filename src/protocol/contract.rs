@@ -199,7 +199,6 @@ pub enum PathScope {
 pub enum PartSelection {
     Scopes(Vec<PathScope>),
     Results { results: Vec<PartResult> },
-    SingleScope { single_scope: Vec<PathScope> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,7 +213,6 @@ impl PartSelection {
         match self {
             Self::Scopes(scopes) => scopes.is_empty(),
             Self::Results { results } => results.iter().all(|result| result.files.is_empty()),
-            Self::SingleScope { .. } => false,
         }
     }
 
@@ -234,7 +232,7 @@ impl PartSelection {
 
     pub fn results_only_receipt(&self) -> Acceptance {
         match self {
-            Self::Scopes(_) | Self::SingleScope { .. } => Acceptance::Part { scopes: vec![] },
+            Self::Scopes(_) => Acceptance::Part { scopes: vec![] },
             Self::Results { results } => Acceptance::PartResults {
                 results: results.iter().filter(|result| result.files.is_empty())
                     .map(|result| result.id.clone()).collect(),

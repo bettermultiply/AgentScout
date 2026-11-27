@@ -32,7 +32,7 @@ try {
         const args = {command};
         const result = await bash.execute(String(entries.length), args);
         assert.equal(calls, entries.length+1);
-        assert.equal(result.details.exitCode, normal.status);
+        assert.deepEqual(result.details, {exitCode: normal.status});
         assert.equal(result.structuredContent, normal.stdout + normal.stderr +
             (normal.status ? `\n\nCommand exited with code ${normal.status}` : ''));
         entries.push({tool_name:'bash', action_id:String(entries.length), arguments:args,
@@ -53,15 +53,10 @@ try {
     const check = spawnSync('python3', ['-c', `
 import json
 import sys
-from ascout_policy.shell_observations import executed_commands
+from ascout_policy.shell_observations import split_literal_and
 import decisions
 
 authority, duplicate, experiment, redirects, state, failure, unicode, mutated, conflict = json.load(sys.stdin)
-def parts(entry):
-    return executed_commands(entry['arguments']['command'], entry['result']['details'], entry['result']['structuredContent'])
-assert len(parts(authority)) == 4
-assert sum(len(part.stdout.splitlines()) for part in parts(duplicate)[:3]) == 242
-
 def reference(entry, history=()):
     result, = decisions._readonly_results([entry], None, list(history))
     output, = decisions._safe_results([result], {}, set())
@@ -69,27 +64,18 @@ def reference(entry, history=()):
     return output['notification']
 
 output = reference(duplicate, [authority])
-assert 'next-420' in output and 'next-500' in output
-assert all(label not in output for label in ('importer-1', 'importer-230', 'inspect-370'))
+assert all(label in output for label in ('importer-1', 'importer-230', 'inspect-370', 'next-420', 'next-500'))
 assert 'property' in reference(experiment) and 'importer-200' in reference(experiment)
-output = reference(redirects)
-assert 'inspect-120' in output and 'next-4' in output and 'Exit status: 1' in output
-assert 'other-1' not in output and 'No such file' not in output
-commands = parts(state)
-assert [part.exit_code for part in commands] == [0, 0, 1, 0, 0, 1, 0]
-assert [part.stdout for part in commands if part.stdout] == ['1:held\\n', 'a;b\\n', 'next-1\\nnext-2\\n']
-assert all('nope' not in part.source for part in commands)
-assert [part.exit_code for part in parts(failure)] == [1, 0, 1]
 assert 'other-1' in reference(failure)
-assert parts(unicode)[0].stdout == '中文\\n' and parts(unicode)[1].stderr == 'é\\n'
 assert 'different' in reference(mutated, [authority])
-blocked = reference(conflict, [authority])
-assert 'different' not in blocked and 'files/other (lines 1..2)\\nother-1' in blocked
-assert 'Exit status: 0\\nimporter-' not in blocked
-first = decisions._readonly_results([duplicate], None, [authority])
-notice = decisions._safe_results(first, {}, set())[0]['notification']
+assert 'different' in reference(conflict, [authority])
+notice = reference(duplicate)
 prior = dict(duplicate, notification=notice, source_branch_id='candidate-1')
 assert not decisions._readonly_results([duplicate], None, [authority, prior])
+assert split_literal_and('head -n 1 files/importer && echo done && pwd') == ['head -n 1 files/importer', 'echo done', 'pwd']
+for source in ('echo $PWD && pwd', 'echo $(pwd) && pwd', 'cd files && pwd', 'export X=1 && pwd',
+               'echo x | cat && pwd', 'echo x > f && pwd', 'echo x || pwd', 'echo x; pwd && pwd', 'touch f && cat f'):
+    assert split_literal_and(source) is None, source
 secret = {'tool_name':'bash', 'arguments':{'command':'echo prefix; printenv EXAMPLE_TOKEN'},
           'result':{'content':'prefix\\nfixture-secret\\n','details':{'exitCode':0}}}
 assert not decisions._readonly_results([secret], None, [])

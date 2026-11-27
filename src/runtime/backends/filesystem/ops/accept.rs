@@ -39,49 +39,6 @@ fn same_file(left: Option<&Node>, right: &Node) -> Result<bool, BackendError> {
     }
 }
 
-fn check_replay_attributes(path: &Path, allowed: &[&str]) -> Result<(), BackendError> {
-    use std::os::unix::ffi::OsStrExt;
-    let name = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(error)?;
-    let mut attributes = [0_u8; 512];
-    let count = unsafe { libc::llistxattr(name.as_ptr(), attributes.as_mut_ptr().cast(), attributes.len()) };
-    if count < 0 {
-        return Err(error(std::io::Error::last_os_error()));
-    }
-    for attribute in attributes[..count as usize].split(|byte| *byte == 0).filter(|value| !value.is_empty()) {
-        let supported = [b"user.overlay.".as_slice(), b"trusted.overlay.".as_slice()].iter().any(|prefix| {
-            attribute.strip_prefix(*prefix).is_some_and(|suffix| {
-                matches!(suffix, b"origin" | b"impure") || allowed.iter().any(|name| suffix == name.as_bytes())
-            })
-        });
-        if !supported {
-            return Err(BackendError::new(format!("unsupported replay attribute {} at {}", String::from_utf8_lossy(attribute), path.display())));
-        }
-    }
-    Ok(())
-}
-
-fn same_upper(base: &View, target: &View) -> Result<bool, BackendError> {
-    if base.len() != target.len() {
-        return Ok(false);
-    }
-    for (path, node) in base {
-        let other = target.get(path);
-        if !equivalent(Some(node), other) || node.kind == NodeKind::File && !same_file(other, node)? {
-            return Ok(false);
-        }
-        if let (Some(base), Some(target)) = (node.source.as_deref(), other.and_then(|node| node.source.as_deref())) {
-            check_replay_attributes(base, &["opaque"])?;
-            check_replay_attributes(target, &["opaque"])?;
-            let base = fs::symlink_metadata(base).map_err(error)?;
-            let target = fs::symlink_metadata(target).map_err(error)?;
-            if (base.uid(), base.gid(), base.nlink()) != (target.uid(), target.gid(), target.nlink()) {
-                return Ok(false);
-            }
-        }
-    }
-    Ok(true)
-}
-
 fn selected_file_delta(
     paths: &[String],
     base_layers: &[PathBuf],
@@ -130,28 +87,6 @@ fn selected_file_delta(
 }
 
 impl FilesystemBackend {
-    fn check_acceptance_writers(&self, id: &str) -> Result<(), BackendError> {
-        self.wait_for_holder(id)?;
-        if self.process.writer_active(id)? {
-            return Err(BackendError::new("environment still has a Runtime-managed writer"));
-        }
-        if !self.process.is_running(id)? {
-            return Ok(());
-        }
-        let handle = self.process.process_handle(id)
-            .ok_or_else(|| BackendError::new("namespace holder is unavailable"))?;
-        // Admission is closed. The holder is a subreaper, so surviving detached
-        // commands also have an ancestor among its children. The target holder
-        // may itself be frozen and cannot answer a drain request.
-        for task in fs::read_dir(format!("/proc/{}/task", handle.inner_pid)).map_err(error)? {
-            let children = fs::read_to_string(task.map_err(error)?.path().join("children")).map_err(error)?;
-            if !children.trim().is_empty() {
-                return Err(BackendError::new("environment still has namespace holder children"));
-            }
-        }
-        Ok(())
-    }
-
     pub(in crate::runtime::backends::filesystem) fn accept_environment_state(
         &self,
         target: &BackendContext,
@@ -190,29 +125,8 @@ impl FilesystemBackend {
                 handle.as_ref().map(|h| (h.inner_pid, h.mount_namespace)),
                 Some(files),
                 preflight,
-                None,
             )
         };
-        if let Some(PartSelection::SingleScope { single_scope }) = part {
-            if full || single_scope.is_empty() {
-                return Err(BackendError::new("invalid single-scope acceptance"));
-            }
-            if self.config.passthrough_rw.iter().any(|path| path.exists()) {
-                return Err(BackendError::new("single-scope acceptance requires isolated writable paths"));
-            }
-            self.check_acceptance_writers(source)?;
-            self.check_acceptance_writers(&target.environment_id)?;
-            return self.accept_selection(
-                base,
-                source,
-                &target.environment_id,
-                &[],
-                handle.as_ref().map(|h| (h.inner_pid, h.mount_namespace)),
-                None,
-                false,
-                Some(single_scope),
-            );
-        }
         if let Some(PartSelection::Results { results }) = part {
             if !PartSelection::valid_results(results) {
                 return Err(BackendError::new("invalid part result dependencies"));
@@ -243,7 +157,6 @@ impl FilesystemBackend {
         }
         let scopes = match part {
             None => return Ok(report),
-            Some(PartSelection::SingleScope { .. }) => unreachable!("handled above"),
             Some(PartSelection::Scopes(scopes)) => scopes,
             Some(PartSelection::Results { results }) => {
                 let mut committed = Vec::new();
@@ -274,37 +187,16 @@ impl FilesystemBackend {
                 return Ok(report);
             }
         };
-        let mut committed = Vec::new();
-        for scope in scopes.iter().copied() {
-            if committed.contains(&scope) {
-                continue;
+        let scopes = normalize_scopes(scopes)?;
+        if !scopes.is_empty() {
+            let result = merge(&scopes)?;
+            report.conflicts.extend(result.conflicts);
+            if !result.confirmation.published {
+                return Ok(report);
             }
-            if source_environment
-                .scope_target(scope)
-                .and_then(|path| source_environment.mount_by_target(&path))
-                .is_none()
-            {
-                continue;
-            }
-            match merge(&[scope]) {
-                Ok(result) if result.confirmation.published => committed.push(scope),
-                Ok(result) => report.conflicts.extend(result.conflicts),
-                Err(error) if error.cleanup_failures.is_empty() => {
-                    report
-                        .conflicts
-                        .push(crate::protocol::contract::FilesystemConflict {
-                            kind: "accept".into(),
-                            reason: error.to_string(),
-                            ..Default::default()
-                        });
-                }
-                Err(error) => return Err(error),
-            }
+            report.confirmation = result.confirmation;
         }
-        if scopes.is_empty() || !committed.is_empty() {
-            report.confirmation.published = !committed.is_empty();
-            report.acceptance = Some(Acceptance::Part { scopes: committed });
-        }
+        report.acceptance = Some(Acceptance::Part { scopes });
         Ok(report)
     }
 
@@ -322,7 +214,7 @@ impl FilesystemBackend {
             (None, _) => None,
             _ => return Err(BackendError::new("target environment has no recorded sandbox mount namespace")),
         };
-        self.accept_selection(base, source, target, scope, mount, None, false, None)
+        self.accept_selection(base, source, target, scope, mount, None, false)
     }
 
     fn accept_selection(
@@ -334,7 +226,6 @@ impl FilesystemBackend {
         target_mount: Option<(u32, u64)>,
         files: Option<&[String]>,
         preflight: bool,
-        single_scope: Option<&[PathScope]>,
     ) -> Result<FilesystemResult, BackendError> {
         let scopes = normalize_scopes(scope)?;
         let target_environment = {
@@ -422,12 +313,7 @@ impl FilesystemBackend {
         } else {
             source_environment.selected_mounts(&scopes)?
         };
-        if single_scope.is_some() && (source_environment.parent_snapshot_id.as_ref() != Some(&target_environment.snapshot_id)
-            || source_environment.mounts.keys().ne(target_environment.mounts.keys()))
-        {
-            return Err(BackendError::new("single-scope acceptance requires the original parent and matching mounts"));
-        }
-        let overwrite = files.is_none() && scopes.is_empty() && single_scope.is_none();
+        let overwrite = files.is_none() && scopes.is_empty();
         let mut conflicts = Vec::new();
         let mut prepared = Vec::new();
         for mount in &mounts {
@@ -440,32 +326,6 @@ impl FilesystemBackend {
                     ))
                 })?;
             let base_layers = Self::snapshot_mount_layers(&base_record, &source_environment, mount);
-            if single_scope.is_some() {
-                if mount.base != target_mount.base
-                    || source_environment.workspace_root != target_environment.workspace_root
-                {
-                    return Err(BackendError::new("candidate and target execution roots differ"));
-                }
-                let mut fork_lower = base_layers.as_slice();
-                if fork_lower.last() == Some(&base_record.path) {
-                    fork_lower = &fork_lower[..fork_lower.len() - 1];
-                }
-                // The kernel gives each overlay its own UUID. It is mount bookkeeping.
-                check_replay_attributes(&mount.upper, &["uuid"])?;
-                check_replay_attributes(&target_mount.upper, &["uuid"])?;
-                let candidate_root = fs::metadata(&mount.upper).map_err(error)?;
-                let parent_root = fs::metadata(&target_mount.upper).map_err(error)?;
-                if (candidate_root.mode(), candidate_root.uid(), candidate_root.gid())
-                    != (parent_root.mode(), parent_root.uid(), parent_root.gid())
-                {
-                    return Err(BackendError::new("candidate and target mount root metadata differs"));
-                }
-                let fork_upper = read_layer_if_exists(&mount.layer_upper(&base_record.path))?;
-                let parent_upper = read_layer(&target_mount.upper)?;
-                if target_mount.lower != fork_lower || !same_upper(&fork_upper, &parent_upper)? {
-                    return Err(BackendError::new(format!("acceptance target changed since fork: {}", mount.target.display())));
-                }
-            }
             if let Some(paths) = selected_paths.get(&mount.target) {
                 let (delta, file_conflicts) = selected_file_delta(paths, &base_layers, mount, target_mount)?;
                 conflicts.extend(file_conflicts.into_iter().map(|conflict| prefix_conflict(&mount.target, conflict)));
@@ -484,42 +344,6 @@ impl FilesystemBackend {
                 // Marks and empty fork bases can be absent from the lower chain.
                 self.upper_delta_from_base(mount, &base_record.path)?
             };
-            if single_scope.is_some() {
-                if !in_lower {
-                    let fork_upper = read_layer_if_exists(&base_layer)?;
-                    let candidate_upper = read_layer(&mount.upper)?;
-                    delta.retain(|path, node| {
-                        !node.is_whiteout() || !fork_upper.get(path).is_some_and(Node::is_whiteout)
-                            || !candidate_upper.get(path).is_some_and(Node::is_whiteout)
-                    });
-                    // Existing flattened-upper comparison uses metadata to find
-                    // changes. Check unchanged regular paths for hidden writes.
-                    for (path, node) in &candidate_upper {
-                        if let Some(source) = &node.source {
-                            check_replay_attributes(source, &["opaque"])?;
-                        }
-                        if node.kind == NodeKind::File && !delta.contains_key(path)
-                            && !same_file(fork_upper.get(path), node)?
-                        {
-                            return Err(BackendError::new(format!("uncertain candidate file delta: {path}")));
-                        }
-                    }
-                }
-                for node in delta.values().filter(|node| !node.is_whiteout()) {
-                    if let Some(source) = &node.source {
-                        check_replay_attributes(source, &["opaque"])?;
-                        let metadata = fs::symlink_metadata(source).map_err(error)?;
-                        if metadata.uid() != unsafe { libc::geteuid() } || metadata.gid() != unsafe { libc::getegid() } {
-                            return Err(BackendError::new("unsupported candidate filesystem ownership"));
-                        }
-                    }
-                    if node.kind == NodeKind::File {
-                        regular_file(node)?;
-                    } else if !matches!(node.kind, NodeKind::Dir | NodeKind::Symlink(_)) {
-                        return Err(BackendError::new("unsupported candidate filesystem entry"));
-                    }
-                }
-            }
             let replaced: BTreeSet<_> = delta.iter()
                 .filter(|(_, node)| node.kind != NodeKind::Dir)
                 .map(|(path, _)| path.clone()).collect();
@@ -575,18 +399,6 @@ impl FilesystemBackend {
             return Ok(result);
         }
 
-        let accepted_scope = if let Some(allowed) = single_scope {
-            prepared.retain(|(_, _, delta, redirects, _)| !delta.is_empty() || !redirects.is_empty());
-            let [(mount, _, _, _, _)] = prepared.as_slice() else {
-                return Err(BackendError::new("candidate changes must occupy exactly one managed mount"));
-            };
-            Some(allowed.iter().copied().find(|scope| {
-                source_environment.scope_target(*scope).as_ref() == Some(&mount.target)
-                    && target_environment.scope_target(*scope).as_ref() == Some(&mount.target)
-            }).ok_or_else(|| BackendError::new("candidate mount has no approved scope"))?)
-        } else {
-            None
-        };
         let journal_root = self
             .config
             .state_directory
@@ -642,9 +454,6 @@ impl FilesystemBackend {
 
         let mut result = FilesystemResult::default();
         result.confirmation.published = true;
-        result.acceptance = accepted_scope.map(|scope| crate::protocol::contract::Acceptance::Part { scopes: vec![scope] });
-        result.confirmation.target_paused = accepted_scope.is_some();
-        result.confirmation.writers_quiesced = accepted_scope.is_some();
         result.confirmation.metadata_durable = false;
         result.confirmation.refs_updated = false;
         Ok(result)

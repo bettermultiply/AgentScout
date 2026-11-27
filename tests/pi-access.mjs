@@ -180,8 +180,8 @@ export async function createAgentSession(options) {
         toolResultInjection: true,
     });
     {
-        const script = 'import json,sys\nfor line in sys.stdin.buffer:\n request=json.loads(line)\n result=request["decision"]!="admit.opportunity_pass" or request["data"]["op"]["kind"]!="model_inference"\n payload=json.dumps({"type":"result","request_id":request["request_id"],"result":result}).encode()\n sys.stdout.buffer.write(len(payload).to_bytes(4,"big")+payload)\n sys.stdout.buffer.flush()\n';
-        send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',has_predictor:true,script});
+        const script = 'import json,sys\nfor line in sys.stdin.buffer:\n request=json.loads(line)\n if request.get("type")=="cancel": continue\n result=True\n payload=json.dumps({"type":"result","request_id":request["request_id"],"result":result}).encode()\n sys.stdout.buffer.write(len(payload).to_bytes(4,"big")+payload)\n sys.stdout.buffer.flush()\n';
+        send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',has_predictor:true,opportunity_rules:[{kind:'runtime_tool'}],script});
     }
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',environment_id:authorityAccess.environment_id,execution_access:authorityAccess});
     await expectMessage(m => m.message === 'branch_started');
@@ -411,8 +411,8 @@ for (const injected of [false, true]) test(`round counting survives recovery (${
         completed('model-1', 'model_inference', true);
     }
     // Release the effect hold for the two simulated tool hooks while retaining candidate progress.
+    access.gate.release('child', 'effect_gate');
     const state = access.snapshot();
-    state.effectHolds = [];
     access = createInterposer(options);
     access.restore(state);
     await access.beforeAction(point('tool-1', 'tool_execution'));
@@ -425,7 +425,7 @@ for (const injected of [false, true]) test(`round counting survives recovery (${
     completed('tool-2', 'tool_execution');
     const abort = new AbortController();
     const stopped = access.beforeAction(point('model-2', 'model_inference', abort.signal));
-    const rejected = assert.rejects(stopped, /Extent stop cancelled/);
+    const rejected = assert.rejects(stopped, {name:'AbortError'});
     await new Promise(resolve => setImmediate(resolve));
     abort.abort();
     await rejected;

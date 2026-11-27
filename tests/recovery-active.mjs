@@ -39,15 +39,22 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
   const config=JSON.parse(fs.readFileSync(root+'/runtime.json'));
   fs.writeFileSync(root+'/runtime.json',JSON.stringify({control_address:config.control_address,adapter_instance:'multiple',backends:[{id:'first',type:'nle',config},{id:'second',type:'nle',config:{...config,seed:8}}],policy:{default:['first','second'],routes:[{operation:'invoke_tool',backends:['first'],output_backend:'first'}]}}));
  }
-  let policy=fs.readFileSync(project+'/assets/policy/policy/policy.yaml','utf8').replace('max_chances: 0','max_chances: 1').replace('      scenarios: []\n    feasibility_pass:', '      scenarios: [{}]\n    feasibility_pass:').replace('  predict:\n    file: decisions.py\n    function: predict\n    policy_config:\n      scenarios: []','  predict:\n    file: decisions.py\n    function: predict\n    policy_config:\n      candidates: ["moved", "blocked"]');
-  // Put the selected action last so its sibling can complete without advancing authority past it.
-  policy=policy.replace('scenarios: [{}]', 'scenarios: [{when: {kind: nle_action}}]');
+  const children=[];
+  t.after(()=>{for(const p of children)if(p.exitCode===null)p.kill('SIGKILL');fake.closeAllConnections();fake.close()});
+  const policyDir=project+'/assets/policy/nle';
+  const policy=fs.readFileSync(policyDir+'/policy.yaml','utf8').replace(/^runtime: .*\n/m, '');
   fs.writeFileSync(root+'/policy/policy.yaml',policy);
- const nleVerifier=fs.readFileSync(project+'/assets/policy/nle/decisions.py','utf8').split('def _actual_outcome(')[1].split('def dispose(')[0];
- const algorithms=fs.readFileSync(project+'/assets/policy/policy/decisions.py','utf8').replace(/def match_proposal\([\s\S]*?(?=def dispose\()/,'def _actual_outcome('+nleVerifier);
-  fs.writeFileSync(root+'/policy/decisions.py',algorithms.replace('return [chance["chance_id"] for chance in data["frontier_view"][:policy_config["max_chances"]]]','return [chance["chance_id"] for chance in data["frontier_view"] if chance["arguments"].get("action") == 1]').replace('if policy_config["value_type"] == "boolean"','if policy_config.get("value_type") == "boolean"').replace('elif policy_config["value_type"] == "enum"','elif policy_config.get("value_type") == "enum"').replace('{"intent": "Promote"}',failureMode==='continue'?'{"intent": "Promote", "notification": "recovery authoritative notification"}':'{"intent": "Promote"}'));
- const children=[];
- t.after(()=>{for(const p of children)if(p.exitCode===null)p.kill('SIGKILL');fake.closeAllConnections();fake.close()});
+  const promotion = ['continue', 'filesystem'].includes(failureMode);
+  // Predict the last action when testing promotion. Other scenarios exercise
+  // recovery with candidates waiting for the later sibling's result.
+  const algorithms=fs.readFileSync(policyDir+'/decisions.py','utf8');
+  fs.writeFileSync(root+'/policy/decisions.py',algorithms
+    .replace('def feasibility_pass(data, *, policy_config, capabilities):', `def feasibility_pass(data, *, policy_config, capabilities):
+    if data['op']['kind'] != 'nle_action' or data['op']['arguments'].get('action') != ${promotion ? 1 : 0}:
+        return False`)
+    .replace(/    """Return movement proposals[\s\S]*?(?=\n\ndef launch)/,
+     '    return {"result": {"proposals": [{"payload": value} for value in policy_config["enum_values"]], "generation": "batch"}, "policy_state_patch": {"checked": True}}\n')
+    .replace('{"intent": "Promote"}',failureMode==='continue'?'{"intent": "Promote", "notification": "recovery authoritative notification"}':'{"intent": "Promote"}'));
  const wait=async(fn,label)=>{const end=Date.now()+30000;while(Date.now()<end){if(await fn())return;await new Promise(r=>setTimeout(r,20))}throw Error('Timeout '+label+' '+root)};
   // Skip only the trailing partial JSON line from a concurrent append.
   const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];
@@ -82,7 +89,7 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
     await wait(()=>events().some(e=>e.message==='action_finished'&&e.action_id==='op0'&&e.status==='succeeded'),'first real Runtime action completed');
      await wait(()=>events().some(e=>e.message==='action_started'&&e.action_id==='op1'),'active sibling Runtime tool');
      await wait(()=>fs.existsSync(root+'/release.pending'),'sibling held before real execution');
- assert.equal(requests.length,1,'candidates should still be waiting for sibling result');
+ if (!promotion) assert.equal(requests.length,1,'candidates should still be waiting for sibling result');
  if(failureMode==='interrupt'){
   await post({action:'pause'});
   await new Promise(r=>setTimeout(r,100));
@@ -102,7 +109,7 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
  await new Promise(r=>setTimeout(r,200));
  assert.equal(fs.existsSync(root+'/release.cancelled'),false,'Pause must not cancel the already started sibling');
  assert.equal(events().filter(e=>e.message==='recovery_saved').length,savedBeforePause,'Pause waits for the running sibling');
- assert.equal(requests.length,1,'Pause prevents the next inference');
+ if (!promotion) assert.equal(requests.length,1,'Pause prevents the next inference');
  fs.writeFileSync(root+'/release','');
  await wait(()=>events().some(e=>e.message==='action_finished'&&e.action_id==='op1'&&e.status==='succeeded'),'started sibling retains real result');
  if(!['retry','continue'].includes(failureMode))await wait(async()=>fs.existsSync(runPath(root,'recovery.json'))&&JSON.stringify(await(await fetch(`http://127.0.0.1:${port}/api/observation/state-event-set`)).json()).includes('Paused;'),'Pause published after sibling converges');
@@ -110,12 +117,13 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
   await wait(async()=>JSON.stringify(await(await fetch(`http://127.0.0.1:${port}/api/observation/state-event-set`)).json()).includes('Save failed'),'injected publish failure');
   assert.equal(p.exitCode,null,'failed save remains paused and alive');
   assert.equal(fs.readFileSync(runPath(root, 'recovery.json'),'utf8'),baseline,'previous manifest remains intact');
-  assert.equal(requests.length,1,'failure does not restart inference');
+  if (!promotion) assert.equal(requests.length,1,'failure does not restart inference');
+  const requestsAfterFailure = requests.length;
   fs.rmdirSync(runPath(root, 'recovery.tmp'));
    if(failureMode==='continue') {
      fs.writeFileSync(root+'/release','');
     await post({action:'prompt',prompt:'/continue'});
-    await wait(()=>requests.length>=2,'surviving branch continues after failed save');
+    await wait(()=>requests.length>requestsAfterFailure || events().some(e=>e.message==='task_completed'),'surviving branch continues after failed save');
     await wait(()=>events().some(e=>e.message==='task_completed'),'continued task completes before saving');
   }
    await pause();
@@ -126,6 +134,8 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
  const manifest=JSON.parse(fs.readFileSync(runPath(root, 'recovery.json'))),saved=JSON.parse(fs.readFileSync(manifest.files['agent.json'].path));
  assert.equal(saved.candidateSetups.length,0,'already started candidate setup converges without inference during Pause');
  const identities=saved.tree.branches.map(([id])=>id);assert.equal(identities.length,failureMode==='continue'?1:3);
+ const snapshot = events().filter(e => e.message === 'recovery_complete').at(-1).control;
+ for (const branch of identities) assert.equal(snapshot.policy_state[branch].checked, true, 'Policy state is saved and inherited');
  const immutable=saved.tree.sources.map(source=>[source.file,fs.readFileSync(source.file,'utf8')]);
  if(failureMode==='continue')assert.equal(saved.tree.sources.flatMap(s=>fs.readFileSync(s.file,'utf8').trim().split('\n').map(JSON.parse)).filter(e=>e.customType==='notification'&&e.content==='recovery authoritative notification').length>=1,true);
   const runtimeRecord=path=>{const value=JSON.parse(fs.readFileSync(path));if(value.kind==='runtime-components')return runtimeRecord(path.replace(/\.json$/,'.components/0.json'));return value};
@@ -144,12 +154,13 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
     fs.writeFileSync(root+'/release','');
    await post({action:'prompt',prompt:'/continue'});
    if(failureMode==='continue')await post({action:'prompt',prompt:'Next task after completed recovery'});
-  await wait(()=>requests.length>=count+1,'surviving branches advance');
+  if (failureMode !== 'filesystem') await wait(()=>requests.length>=count+1,'surviving branches advance');
   await wait(()=>events().filter(e=>e.message==='task_completed').length>completedBeforeInput,'continued task completes');
   assert.ok(!requests.some(r=>r.messages.some(m=>m.role==='user'&&JSON.stringify(m.content).includes('/continue'))),'continue is a control command, not model input');
  const texts=fs.readFileSync(runPath(root, 'session.jsonl'),'utf8');assert.match(texts,/candidate advanced after recovery/);
  const candidateRequests=requests.slice(1,failureMode==='continue'?count:undefined).filter(r=>r.messages.some(m=>m.role==='tool'&&['moved','blocked'].includes(m.content)));
- assert.ok(candidateRequests.length>=1&&candidateRequests.length<=2,'only surviving candidates require inference');
+ assert.ok(candidateRequests.length<=2,'at most two candidates require inference');
+ assert.ok(events().some(e => e.verdict === 'compatible' && e.branch_id !== 'authority'), 'a candidate receives a verdict');
   for(const request of candidateRequests){const results=request.messages.filter(m=>m.role==='tool');assert.equal(results.length,2);assert.ok(!JSON.stringify(results).includes('cancelled'));}
   if(failureMode==='filesystem') {
    await wait(()=>events().some(e=>e.message==='task_completed'&&e.branch_id!=='authority'),'promoted task materialized');
@@ -164,6 +175,8 @@ for(const failureMode of ['none','retry','continue','multiple','filesystem','int
    if(failureMode==='continue')await wait(()=>events().filter(e=>e.message==='task_completed').length>completedBeforeInput,'continued input task materialized');
    await pause();await endPaused(p);
   const afterManifest=JSON.parse(fs.readFileSync(runPath(root, 'recovery.json')));
+  const restored = events().filter(e => e.message === 'recovery_complete').at(-1).control;
+  assert.equal(restored.policy_state[restored.authority_branch_id].checked, true, 'Authority Policy state survives restore');
  if(failureMode==='continue') {
   const entries=fs.readFileSync(runPath(root, 'session.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
   assert.equal(entries.filter(e=>e.customType==='notification'&&e.content==='recovery authoritative notification').length,1,'Promote notice persists exactly once across recovery');

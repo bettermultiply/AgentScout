@@ -303,7 +303,7 @@ fn accept_replay_rolls_back_every_injected_failure() {
 }
 
 #[test]
-fn single_scope_accept_rejects_target_changes_and_rolls_back_replay() {
+fn scope_accept_checks_all_conflicts_before_replay_and_rolls_back() {
     use crate::protocol::contract::{Acceptance, PartSelection};
 
     let root = temp();
@@ -311,30 +311,34 @@ fn single_scope_accept_rejects_target_changes_and_rolls_back_replay() {
     fs::create_dir_all(&workspace).unwrap();
     let mut config = overlapping_state_config(root.path().join("state"));
     config.force_overlay = true;
-    config.isolated_paths = Some(vec![workspace.clone()]);
+    config.isolated_paths = Some(vec![workspace.clone(), PathBuf::from("/tmp")]);
     let backend = FilesystemBackend::new(config).unwrap();
     backend.establish("root").unwrap();
     let old = workspace.join("old.txt");
     let report = workspace.join("reports/result.txt");
-    let authority = workspace.join("authority.txt");
+    let shared = PathBuf::from("/tmp/ascout-scope-conflict.txt");
     backend.lock().unwrap().environments.get_mut("root").unwrap().workspace_root = Some(workspace.clone());
     write_upper(&backend, "root", &old, "old");
     backend.fork("root", "child", &[]).unwrap();
     write_upper(&backend, "child", &report, "report");
     create_whiteout(&upper_at(&backend, "child", &workspace), "old.txt").unwrap();
-    write_upper(&backend, "root", &authority, "authority change");
+    write_upper(&backend, "child", &shared, "child change");
+    write_upper(&backend, "root", &shared, "authority change");
     backend.suspend("root").unwrap();
 
     let target = BackendContext::new("root");
-    let selection = PartSelection::SingleScope { single_scope: vec![PathScope::Workspace, PathScope::Tmp] };
+    let selection = PartSelection::Scopes(vec![PathScope::Workspace, PathScope::Tmp]);
     let accept = || backend.accept_environment_state(&target, "child", false, Some(&selection));
     let assert_unpublished = || {
         assert_eq!(fs::read_to_string(upper_at(&backend, "root", &old)).unwrap(), "old");
         assert!(!upper_at(&backend, "root", &workspace.join("reports")).exists());
     };
-    assert!(accept().unwrap_err().message.contains("target changed since fork"));
+    let rejected = accept().unwrap();
+    assert!(rejected.acceptance.is_none());
+    assert!(!rejected.confirmation.published);
+    assert_eq!(rejected.conflicts[0].path, shared.to_string_lossy());
     assert_unpublished();
-    let authority_upper = upper_at(&backend, "root", &authority);
+    let authority_upper = upper_at(&backend, "root", &shared);
     assert_eq!(fs::read_to_string(&authority_upper).unwrap(), "authority change");
     backend.resume("root").unwrap();
     fs::remove_file(authority_upper).unwrap();
@@ -346,7 +350,7 @@ fn single_scope_accept_rejects_target_changes_and_rolls_back_replay() {
     assert_unpublished();
     backend.inject_replay_failure_after(None);
     let receipt = accept().unwrap();
-    assert_eq!(receipt.acceptance, Some(Acceptance::Part { scopes: vec![PathScope::Workspace] }));
+    assert_eq!(receipt.acceptance, Some(Acceptance::Part { scopes: vec![PathScope::Workspace, PathScope::Tmp] }));
     assert!(receipt.confirmation.published);
     assert_eq!(fs::read_to_string(upper_at(&backend, "root", &report)).unwrap(), "report");
     assert!(read_upper_layer_at(&backend, "root", &workspace)["old.txt"].is_whiteout());

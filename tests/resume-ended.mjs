@@ -24,10 +24,9 @@ test('normal CLI opens finished Pi history and can save and resume its next task
     console.log('evidence', root);
     for (const dir of ['home/.config/ascout', 'pi', 'policy/policy', 'tmp', 'workspace']) fs.mkdirSync(`${root}/${dir}`, {recursive:true});
     fs.writeFileSync(`${root}/home/.config/ascout/config.toml`, `runs_dir = "${root}/runs"\npolicy_dir = "${root}/policy"\nlog_path = "${root}/system.log"\n`);
-    fs.copyFileSync('assets/policy/coding/decisions.py', `${root}/policy/policy/decisions.py`);
-    const policy = fs.readFileSync('assets/policy/coding/policy.yaml', 'utf8')
-        .replaceAll('tool_speculation: true', 'tool_speculation: false');
-    fs.writeFileSync(`${root}/policy/policy/policy.yaml`, policy);
+    for (const name of ['decisions.py', 'policy.yaml']) {
+        fs.copyFileSync(`assets/policy/serial-baseline/${name}`, `${root}/policy/policy/${name}`);
+    }
     const requests = [], sessionIds = [];
     let finish;
     const fake = http.createServer(async (req, res) => {

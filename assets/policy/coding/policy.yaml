@@ -11,11 +11,9 @@ policy_model_grant:
 decisions:
   admit:
     opportunity_pass:
-      file: decisions.py
-      function: opportunity_pass
-      policy_config:
-        fast_model_speculation: true
-        tool_speculation: true
+      rules:
+        - {kind: model_inference, authority: true}
+        - {kind: bash, produces_result: true, result_pending: true}
     feasibility_pass:
       file: decisions.py
       function: feasibility_pass
@@ -27,6 +25,7 @@ decisions:
     policy_config:
       max_active_candidates: 6
   launch:
+    independent: true
     file: decisions.py
     function: launch
   predict:

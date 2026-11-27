@@ -10,11 +10,16 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn chance_mut(&mut self, chance_id: &str) -> io::Result<&mut ChanceRecord> {
-        let revision = self.policy_chance_revisions.entry(chance_id.to_owned()).or_default();
-        revision.0 = revision.0.checked_add(1).expect("Chance revision exhausted");
-        self.chances
-            .get_mut(chance_id)
-            .ok_or_else(|| invalid_input("chance does not exist"))
+        let chance = self.chances.get_mut(chance_id)
+            .ok_or_else(|| invalid_input("chance does not exist"))?;
+        advance_version(&mut chance.version);
+        Ok(chance)
+    }
+
+    pub(super) fn set_launch_epoch(&mut self, id: &str, epoch: Option<u64>) -> io::Result<()> {
+        self.chances.get_mut(id).ok_or_else(|| invalid_input("chance does not exist"))?
+            .launch_epoch = epoch;
+        Ok(())
     }
 
     pub fn admit_chance(
@@ -26,7 +31,7 @@ impl SpeculativeTree {
         checkpoint: Option<Value>,
         speculation_started_at_ms: Option<u64>,
     ) -> io::Result<String> {
-        let parent_chance_id = self.branch(parent)?.chance_id.clone();
+        let parent_chance_id = self.branch_mut(parent)?.chance_id.clone();
         let speculation_kind = self
             .active_actions
             .get(parent)
@@ -41,9 +46,11 @@ impl SpeculativeTree {
             .next_chance
             .checked_add(1)
             .ok_or_else(|| invalid_input("chance counter exhausted"))?;
+        let requested_at = now_ms();
         self.chances.insert(
             chance_id.clone(),
             ChanceRecord {
+                version: 0,
                 chance_id: chance_id.clone(),
                 parent_branch_id: parent.to_string(),
                 parent_chance_id: parent_chance_id.clone(),
@@ -64,6 +71,10 @@ impl SpeculativeTree {
                 continuation_released_by_yield: false,
                 launch_epoch: None,
                 base_mark_id: None,
+                wait: Some(ChanceWait {
+                    requested_at,
+                    deadline_at: requested_at + COMMAND_TIMEOUT_MS,
+                }),
             },
         );
         self.epoch += 1;
@@ -98,8 +109,6 @@ impl SpeculativeTree {
         } else {
             None
         };
-        let revision = self.policy_chance_revisions.entry(chance_id.to_owned()).or_default();
-        revision.1 = revision.1.checked_add(1).expect("Chance stage revision exhausted");
         self.epoch += 1;
         self.pending_observations
             .push(ObservationContent::ChanceStageChanged {
@@ -153,13 +162,14 @@ impl SpeculativeTree {
                         || branch.status.is_live_candidate()
                         || branch.status == BranchStatus::Promoting
                 })
-            && self.branches[&chance.parent_branch_id]
-                .pending_operations
-                .iter()
-                .any(|op| {
-                    op.operation_id == chance.operation_id
-                        && op.status == OperationStatus::Requested
-                })
+            && chance.wait.is_some()
+    }
+
+    pub(super) fn finish_chance_wait(&mut self, chance_id: &str) -> io::Result<()> {
+        if self.chance(chance_id)?.wait.is_some() {
+            self.chance_mut(chance_id)?.wait = None;
+        }
+        Ok(())
     }
 
     pub(super) fn assumption_confirmed(&self, assumption: &Assumption) -> bool {
@@ -183,10 +193,14 @@ impl SpeculativeTree {
         let ids: Vec<String> = self
             .chances
             .values()
-            .filter(|chance| chance.parent_branch_id == branch_id && !chance.stage.is_terminal())
+            .filter(|chance| chance.parent_branch_id == branch_id)
             .map(|chance| chance.chance_id.clone())
             .collect();
         for id in ids {
+            self.finish_chance_wait(&id)?;
+            if self.chance(&id)?.stage.is_terminal() {
+                continue;
+            }
             self.change_authority_state(&id, AuthorityState::Unavailable)?;
             self.change_chance_stage(
                 &id,
@@ -338,7 +352,7 @@ impl SpeculativeTree {
                 )?;
             }
             let chance = self.chance(&id)?;
-            let mark_needed = self.pending_work.values().any(|work| {
+            let mark_needed = self.work_operations().any(|work| {
                 work.chance_id() == Some(&id) || matches!(work, ControlOperation::Establish(
                     AgentCommand::StartCandidate { branch_id, .. }
                 ) if chance.branch_ids.contains(branch_id))
@@ -370,11 +384,8 @@ impl SpeculativeTree {
             .filter(|chance| {
                 chance.stage.is_terminal()
                     && chance.authority != AuthorityState::Fetching
+                    && chance.wait.is_none()
                     && !chance.tool_continuation_pending
-                    // The after-model hold still needs the result before action completion.
-                    && !(chance.speculation_kind == Some(ActionKind::ModelInference)
-                        && chance.authority == AuthorityState::Arrived
-                        && self.chance_waiting_live(chance))
                     && !chance
                         .branch_ids
                         .iter()
@@ -382,15 +393,12 @@ impl SpeculativeTree {
                     && !self.branches.values().any(|branch| {
                         branch.assumption_set.iter().any(|assumption| assumption.chance_id == chance.chance_id)
                     })
-                    && !self
-                        .pending_work
-                        .values()
+                    && !self.work_operations()
                         .any(|work| work.chance_id() == Some(chance.chance_id.as_str()))
             })
             .map(|chance| chance.chance_id.clone())
             .collect();
         for id in removable {
-            self.policy_chance_revisions.remove(&id);
             self.chances.remove(&id);
         }
         Ok(())

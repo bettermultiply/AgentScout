@@ -1,11 +1,11 @@
-import { evaluatePureDecision, type PureDecision } from './pure-policy.ts';
+import { ActionHold, BranchGate, type GateReason } from './waits.ts';
 
 export type PolicyArtifact = {
     readonly digest: string;
     readonly has_predictor?: boolean;
-    /** Shared Python runner for every Decision; sandbox workers are pooled by digest. */
+    /** Shared Python runner for every Decision; a single process runs the Python bindings. */
     readonly script: string;
-    readonly pure?: Readonly<Record<string, PureDecision>>;
+    readonly opportunity_rules: readonly Readonly<Record<string, string | boolean>>[];
     readonly decision_inputs?: Readonly<Record<string, readonly string[]>>;
     readonly policy_model_grant?: {
         readonly decisions: readonly string[];
@@ -34,6 +34,7 @@ export type ExecutionPoint = {
     contractContext?: unknown;
     admit: boolean | (() => boolean);
     admissionFacts?: Record<string, unknown> | (() => Record<string, unknown>);
+    collectYield?: () => boolean;
     signal?: AbortSignal;
     /** Reconnect an already admitted hook; do not count or admit it twice. */
     admitted?: boolean;
@@ -90,7 +91,6 @@ type BranchProgress = {
     failedTools?: number;
     speculationKind?: 'model_inference' | 'tool_execution';
     predictionKind?: 'predicted_tool_calls' | 'tool_result';
-    activePostEditTest?: boolean;
     lastAction?: ActionSummary;
     parentStepsCompleted?: number;
     completedTools?: CompletedTool[];
@@ -109,39 +109,25 @@ export type Interposer = {
     beforeAction(point: ExecutionPoint): Promise<Disposition>;
     afterAction(action: ActionCompletion): void;
     completeTurn(branch: string): void;
+    gate: BranchGate;
+    actions: ActionHold;
     releaseAll(): void;
     snapshot(): unknown;
     restore(record: any): void;
     hasPredictor(branch: string): Promise<boolean>;
 };
 
-type Hold = { promise: Promise<void>; release: () => void };
-
 type Options = {
     taskId: string;
     report: (message: Record<string, unknown>) => Promise<void>;
     reportPhase?: (message: Record<string, unknown>) => void;
     evaluate: EvaluatePolicy;
+    awaitAdmission?: boolean;
     now?: () => number;
     traceEvaluation?: <T>(decision: string, path: string, run: () => T) => T;
 };
 
-function makeHold(): Hold {
-    let release!: () => void;
-    const promise = new Promise<void>(resolve => (release = resolve));
-    return { promise, release };
-}
-
-async function waitFor(hold: Hold, signal: AbortSignal | undefined, message: string) {
-    await new Promise<void>((resolve, reject) => {
-        const abort = () => reject(Error(message));
-        hold.promise.then(resolve, reject).finally(() => signal?.removeEventListener('abort', abort));
-        signal?.addEventListener('abort', abort, { once: true });
-        if (signal?.aborted) abort();
-    });
-}
-
-export function createInterposer({ taskId, report, reportPhase, evaluate: sandbox, now = Date.now, traceEvaluation = (_decision, _path, run) => run() }: Options): Interposer {
+export function createInterposer({ taskId, report, reportPhase, evaluate, awaitAdmission = false, now = Date.now, traceEvaluation = (_decision, _path, run) => run() }: Options): Interposer {
     const reportEvaluation = (branch: string, decision: string, actionId: string | undefined, startedAt: number) =>
         reportPhase?.({message: 'phase_timing', task_id: taskId, branch_id: branch, action_id: actionId,
             phase: 'policy_evaluation', decision, started_at_ms: startedAt, ended_at_ms: Math.max(startedAt, now())});
@@ -161,25 +147,9 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
             reportEvaluation(branch, decision, actionId, startedAt);
         }
     };
-    const inMemory: EvaluatePolicy = async (artifact, decision, data, signal) => pure(artifact, decision, data, signal)?.result;
-    function pure(artifact: PolicyArtifact, decision: string, data: unknown, signal?: AbortSignal) {
-        const binding = artifact.pure?.[decision];
-        if (binding && !artifact.policy_model_grant?.decisions.includes(decision)) {
-            return traceEvaluation(decision, 'pure', () => evaluatePureDecision(binding, decision, data, artifact.decision_inputs?.[decision] ?? [], signal));
-        }
-    }
-    const evaluate: EvaluatePolicy = async (artifact, decision, data, signal) => {
-        const evaluated = pure(artifact, decision, data, signal);
-        if (evaluated) return evaluated.result;
-        if (decision === 'admit.opportunity_pass' && artifact.pure !== undefined) {
-            throw Error('admit.opportunity_pass could not be evaluated in memory');
-        }
-        return sandbox(artifact, decision, data, signal);
-    };
     const policies = new Map<string, PolicyArtifact>();
-    const effectHolds = new Map<string, Hold>();
-    const pauseHolds = new Map<string, Hold>();
-    const extentHolds = new Map<string, Hold>();
+    const gate = new BranchGate();
+    const actions = new ActionHold();
     const progress = new Map<string, BranchProgress>();
     const countedHooks = new Set<string>();
 
@@ -237,7 +207,6 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                         prediction_kind: branch.predictionKind,
                         proposal_provenance: branch.proposalProvenance,
                         workspace_base: branch.workspaceBase,
-                        active_post_edit_test: branch.activePostEditTest,
                         parent_steps_completed: branch.parentStepsCompleted,
                         next_action: {kind: point.actionKind, name: point.name, arguments: point.arguments ?? {}},
                         next_action_kind: point.actionKind, next_action_name: point.name, arguments: point.arguments ?? {},
@@ -247,16 +216,13 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
         }
         if (await timed(point.branch, 'extent', point.actionId, () => evaluate(artifact, 'extent', {process_state}, point.signal)) !== 'stop'
             || !branch.state.is_candidate || point.signal?.aborted || progress.get(point.branch) !== branch) return;
-        const existing = extentHolds.get(point.branch);
-        const hold = existing ?? makeHold();
-        extentHolds.set(point.branch, hold);
-        if (!existing) await report({ message: 'branch_suspended', branch_id: point.branch, reason: 'extent_reached' });
-        await waitFor(hold, point.signal, 'Extent stop cancelled');
+        if (gate.block(point.branch, 'extent_reached')) {
+            await report({ message: 'branch_suspended', branch_id: point.branch, reason: 'extent_reached' });
+        }
     }
 
     async function effectGate(point: ExecutionPoint) {
-        const hold = effectHolds.get(point.branch);
-        if (!hold) return;
+        if (!gate.has(point.branch, 'effect_gate')) return false;
         const artifact = policies.get(point.branch);
         let detail: string | undefined;
         if (artifact) {
@@ -274,7 +240,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                 point.signal,
             ));
             const effect = plan as {mode?: string; reason?: string} | null;
-            if (effect?.mode === 'allow' && (point.contractContext as any)?.isolated === true) return;
+            if (effect?.mode === 'allow' && (point.contractContext as any)?.isolated === true) return false;
             if (effect?.mode === 'stage' || effect?.mode === 'simulate') {
                 detail = `${effect.mode}: external effect coordinator unavailable`;
                 if (effect.reason) detail += ` (${effect.reason})`;
@@ -286,63 +252,52 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
             }
         }
         await report({ message: 'branch_suspended', branch_id: point.branch, reason: 'effect_gate', detail });
-        await waitFor(hold, point.signal, 'Candidate cancelled');
-        await report({ message: 'branch_resumed', branch_id: point.branch });
-    }
-
-    async function pauseGate(branch: string, signal: AbortSignal | undefined) {
-        const hold = pauseHolds.get(branch);
-        if (!hold) return;
-        await report({ message: 'branch_suspended', branch_id: branch, reason: 'rebalanced' });
-        await waitFor(hold, signal, 'Branch cancelled while paused');
-        await report({ message: 'branch_resumed', branch_id: branch });
+        return true;
     }
 
     async function localAdmission(point: ExecutionPoint) {
         const artifact = policies.get(point.branch);
-        if (!artifact) return {admitted:false, pure:false};
-        let entirelyLocal = true;
-        const admit = async (decision: string, data: unknown) => {
-            const result = await inMemory(artifact, decision, data, point.signal);
-            if (result !== undefined) return result;
-            entirelyLocal = false;
-            if (decision === 'admit.opportunity_pass' && artifact.pure !== undefined) {
-                throw Error('admit.opportunity_pass could not be evaluated in memory');
-            }
-            return sandbox(artifact, decision, data, point.signal);
-        };
-        if (await timed(point.branch, 'admit.opportunity_pass', point.actionId,
-            () => admit('admit.opportunity_pass', {op:point.op})) !== true) return {admitted:false, pure:entirelyLocal};
-        const feasibility = await timed(point.branch, 'admit.feasibility_pass', point.actionId, () => admit('admit.feasibility_pass', {
-            op:point.op, state:branchProgress(point.branch).state, contract_context:point.contractContext ?? {},
-        }));
-        return {admitted:feasibility === true, pure:entirelyLocal};
+        if (!artifact) return false;
+        const opportunity = 'admit.opportunity_pass';
+        if (!timedSync(point.branch, opportunity, point.actionId, () =>
+            traceEvaluation(opportunity, 'rules', () => artifact.opportunity_rules.some(rule =>
+                Object.entries(rule).every(([key, value]) => point.op[key] === value))))) return false;
+        return await timed(point.branch, 'admit.feasibility_pass', point.actionId, () => evaluate(
+            artifact, 'admit.feasibility_pass', {
+                op:point.op, state:branchProgress(point.branch).state, contract_context:point.contractContext ?? {},
+            }, point.signal)) === true;
     }
 
     function setPolicy(branch: string, artifact: PolicyArtifact) {
         if (typeof artifact.digest !== 'string' || typeof artifact.script !== 'string') {
             throw Error('Invalid local Policy artifact');
         }
-        policies.set(branch, { ...artifact, has_predictor: artifact.has_predictor === true });
+        policies.set(branch, { ...artifact, has_predictor: artifact.has_predictor === true, opportunity_rules: artifact.opportunity_rules ?? [] });
     }
 
     return {
+        gate,
+        actions,
         setPolicy,
         async hasPredictor(branch) {
             return policies.get(branch)?.has_predictor === true;
         },
 
         snapshot() {
-            return {policies:[...policies],effectHolds:[...effectHolds.keys()],pauseHolds:[...pauseHolds.keys()],
-                extentHolds:[...extentHolds.keys()],progress:structuredClone([...progress]),countedHooks:[...countedHooks]};
+            return {policies:[...policies],gate:gate.snapshot(),actions:actions.snapshot(),
+                progress:structuredClone([...progress]),countedHooks:[...countedHooks]};
         },
 
         restore(record) {
             for(const [branch,artifact] of record.policies)setPolicy(branch,artifact);
-            for(const branch of record.effectHolds)effectHolds.set(branch,makeHold());
-            for(const branch of record.pauseHolds)pauseHolds.set(branch,makeHold());
-            // Older snapshots identify held candidates without recording their hook identities.
-            for (const branch of record.effectHolds) progress.set(branch, newProgress(undefined, true));
+            gate.restore(record.gate ?? []);
+            actions.restore(record.actions ?? []);
+            // Migrate snapshots written before the shared gate.
+            for (const branch of record.effectHolds ?? []) {
+                gate.block(branch, 'effect_gate', undefined, 'tool');
+                progress.set(branch, newProgress(undefined, true));
+            }
+            for (const branch of record.pauseHolds ?? []) gate.block(branch, 'rebalanced');
             for (const [branch, count] of record.hookCounts ?? []) branchProgress(branch).hookCount = count;
             for (const [branch, value] of record.progress ?? []) {
                 value.state.tool_counts = Object.assign(Object.create(null), value.state.tool_counts);
@@ -353,8 +308,8 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                 }
                 progress.set(branch, value);
             }
-            for (const branch of record.extentHolds) {
-                if (progress.get(branch)?.state.is_candidate) extentHolds.set(branch, makeHold());
+            for (const branch of record.extentHolds ?? []) {
+                if (progress.get(branch)?.state.is_candidate) gate.block(branch, 'extent_reached');
             }
             for(const key of record.countedHooks)countedHooks.add(key);
         },
@@ -367,7 +322,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                         digest: command.policy_digest as string,
                         has_predictor: command.has_predictor === true,
                         script: command.script as string,
-                        pure: command.pure as PolicyArtifact['pure'],
+                        opportunity_rules: command.opportunity_rules as PolicyArtifact['opportunity_rules'],
                         decision_inputs: command.decision_inputs as PolicyArtifact['decision_inputs'],
                         policy_model_grant: command.policy_model_grant as PolicyArtifact['policy_model_grant'],
                     });
@@ -379,8 +334,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                     if (parentPolicy) policies.set(branch, parentPolicy);
                     if (!progress.has(branch)) {
                         const candidate = newProgress(progress.get(parent)?.state, true);
-                        const prediction = command.prediction as {kind?: string; active_post_edit_test?: boolean} | undefined;
-                        candidate.activePostEditTest = prediction?.active_post_edit_test === true;
+                        const prediction = command.prediction as {kind?: string} | undefined;
                         candidate.proposalProvenance = command.proposal_provenance;
                         candidate.workspaceBase = command.workspace_base;
                         candidate.yieldOnly = command.yield_only === true;
@@ -389,23 +343,19 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                             : prediction.kind === 'predicted_tool_calls' ? 'predicted_tool_calls' : 'tool_result';
                         progress.set(branch, candidate);
                     }
-                    if (!effectHolds.has(branch)) effectHolds.set(branch, makeHold());
+                    gate.block(branch, 'effect_gate', undefined, 'tool');
                     return;
                 }
                 case 'pause':
-                    if (!pauseHolds.has(branch)) pauseHolds.set(branch, makeHold());
+                    gate.block(branch, 'rebalanced');
                     return;
                 case 'resume':
-                    pauseHolds.get(branch)?.release();
-                    pauseHolds.delete(branch);
+                    gate.release(branch, 'rebalanced');
                     return;
                 case 'resolve_pending': {
                     const candidate = (command.outcome as {yield_candidate?: string} | undefined)?.yield_candidate;
                     if (candidate) branchProgress(candidate).yieldOnly = true;
-                    const hold = extentHolds.get(branch);
-                    if (!hold) return;
-                    extentHolds.delete(branch);
-                    hold.release();
+                    if (!gate.release(branch, 'extent_reached')) return;
                     if (command.outcome === undefined) {
                         await report({ message: 'branch_resumed', branch_id: branch });
                     }
@@ -414,27 +364,17 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
                 case 'promote':
                     branchProgress(branch).state.is_candidate = false;
                     branchProgress(branch).state.assumption_depth = 0;
-                    effectHolds.get(branch)?.release();
-                    effectHolds.delete(branch);
-                    extentHolds.get(branch)?.release();
-                    extentHolds.delete(branch);
+                    gate.release(branch, 'effect_gate');
+                    gate.release(branch, 'extent_reached');
                     return;
                 case 'discard':
                     if (progress.has(branch)) progress.get(branch)!.state.is_candidate = false;
-                    effectHolds.get(branch)?.release();
-                    effectHolds.delete(branch);
-                    pauseHolds.get(branch)?.release();
-                    pauseHolds.delete(branch);
-                    extentHolds.get(branch)?.release();
-                    extentHolds.delete(branch);
+                    actions.cancel(branch);
+                    gate.clear(branch);
                     return;
                 case 'cleanup':
-                    effectHolds.get(branch)?.release();
-                    effectHolds.delete(branch);
-                    pauseHolds.get(branch)?.release();
-                    pauseHolds.delete(branch);
-                    extentHolds.get(branch)?.release();
-                    extentHolds.delete(branch);
+                    actions.cancel(branch);
+                    gate.clear(branch);
                     policies.delete(branch);
                     progress.delete(branch);
                     for (const key of countedHooks) {
@@ -486,43 +426,53 @@ export function createInterposer({ taskId, report, reportPhase, evaluate: sandbo
             const managed = effectful || point.actionKind === 'model_inference';
             const branch = branchProgress(point.branch);
             if (point.actionKind === 'model_inference') closeRound(branch);
-            await pauseGate(point.branch, point.signal);
-            if (point.admitted) {
-                const hold = extentHolds.get(point.branch);
-                if (hold && branch.state.is_candidate) await waitFor(hold, point.signal, 'Extent stop cancelled');
-            } else if (managed) {
-                await extentGate(point, branch);
+            const scope = effectful ? 'tool' : 'model';
+            const {actionId, signal} = point;
+            const owner = point.branch;
+            const rebalanced = gate.has(owner, 'rebalanced');
+            if (rebalanced) await report({message:'branch_suspended', branch_id:owner, reason:'rebalanced'});
+            const policyReasons: GateReason[] = ['effect_gate', 'extent_reached'];
+            await gate.waitUntilClear(owner, signal, scope, policyReasons);
+            if (rebalanced) await report({message:'branch_resumed', branch_id:owner});
+            if (!point.admitted && managed && !gate.has(owner, 'extent_reached')) await extentGate(point, branch);
+            await gate.waitUntilClear(owner, signal, scope, ['effect_gate']);
+            const effectBlocked = effectful && await effectGate(point);
+            if (effectBlocked) await gate.waitUntilClear(owner, signal, scope);
+            if (effectBlocked) await report({message:'branch_resumed', branch_id:owner});
+            if (actions.has(owner, actionId)) {
+                await actions.wait(owner, actionId, point.actionKind, signal);
+                return {kind:'allow'};
             }
-            if (effectful) await effectGate(point);
             if (point.admitted || !managed) return { kind: 'allow' };
 
             const admit = typeof point.admit === 'function' ? point.admit() : point.admit;
-            const artifact = policies.get(point.branch);
-            if (branch.yieldOnly === true || !admit || !artifact || point.op.has_predictor === false) return { kind: 'allow' };
-            const admission = await localAdmission(point);
-            if (!admission.admitted) return { kind: 'allow' };
-            const facts = typeof point.admissionFacts === 'function'
+            const artifact = policies.get(owner);
+            const policyDigest = branch.yieldOnly !== true && admit && artifact && point.op.has_predictor !== false
+                && await localAdmission(point) ? artifact.digest : undefined;
+            if (policyDigest === undefined && !point.collectYield?.()) return { kind: 'allow' };
+            const facts = policyDigest === undefined ? undefined : typeof point.admissionFacts === 'function'
                 ? point.admissionFacts()
                 : point.admissionFacts;
-            await report({
+            const request = () => report({
                 message: 'speculative_admission_request',
                 task_id: taskId,
-                policy_digest: artifact.digest,
-                branch_id: point.branch,
-                action_id: point.actionId,
+                policy_digest: policyDigest,
+                branch_id: owner,
+                action_id: actionId,
                 action_kind: point.actionKind,
                 name: point.name,
                 arguments: point.arguments,
                 ...facts,
                 timestamp_ms: now(),
             });
-            return { kind: 'admit', policyDigest: artifact.digest };
+            if (awaitAdmission) await actions.wait(owner, actionId, point.actionKind, signal, request);
+            else await request();
+            return policyDigest === undefined ? {kind:'allow'} : {kind:'admit', policyDigest};
         },
 
         releaseAll() {
-            for (const hold of effectHolds.values()) hold.release();
-            for (const hold of pauseHolds.values()) hold.release();
-            for (const hold of extentHolds.values()) hold.release();
+            actions.cancelAll();
+            gate.releaseAll();
         },
     };
 }

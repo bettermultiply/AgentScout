@@ -1,32 +1,6 @@
 
 use super::*;
 use serde_json::json;
-use std::path::Path;
-
-fn workspace_relative(path: &Path) -> bool {
-    path.to_str().is_some_and(|path| {
-        !path.contains('\0') && path.split('/').all(|component| !matches!(component, "" | "." | ".."))
-    })
-}
-
-fn pytest_call(call: &Value) -> bool {
-    if call["name"] != "bash" {
-        return false;
-    }
-    let Some(command) = call["arguments"]["command"].as_str() else { return false };
-    // Only literal invocations. Shell setup, expansion and pipelines have their own effects.
-    if !command.bytes().all(|byte| byte.is_ascii_alphanumeric() || b" \t_./-:=,".contains(&byte)) {
-        return false;
-    }
-    let mut words = command.split_ascii_whitespace();
-    let Some(program) = words.next().and_then(|program| program.rsplit('/').next()) else { return false };
-    let python = program.strip_prefix("python").is_some_and(|version| {
-        version.is_empty() || version.starts_with('3') && version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.')
-    });
-    let pytest = program == "pytest" || python && words.next() == Some("-m") && words.next() == Some("pytest");
-    pytest && words.any(|word| !word.starts_with('-') && word.split("::").next().is_some_and(|path| path.ends_with(".py")))
-}
-
 impl SpeculativeTree {
     pub fn start_candidate(
         &mut self,
@@ -94,7 +68,7 @@ impl SpeculativeTree {
                 proposal,
             },
         );
-        let branch = self.branch_mut(&branch_id)?;
+        let branch = self.prediction_mut(&branch_id)?;
         branch.yield_only = yield_only;
         branch.execution_position = ExecutionPosition {
             sequence,
@@ -106,21 +80,9 @@ impl SpeculativeTree {
             chance_id: chance_id.to_string(),
             proposal_id,
         });
-        branch.pending_operations.push(PendingOperation {
-            operation_id: chance.operation_id.clone(),
-            branch_id: branch_id.clone(),
-            kind: OperationKind::StartCandidate,
-            status: OperationStatus::Planned,
-            requested_at: None,
-            deadline_at: None,
-        });
         branch.execution_state.agent = AgentExecutionState::StartRequested;
-        self.mark_operation_requested(
-            &branch_id,
-            &chance.operation_id,
-            OperationKind::StartCandidate,
-        )?;
-        self.branch_mut(&branch_id)?.execution_state.turn_active = true;
+        branch.execution_state.turn_active = true;
+        branch.startup_deadline = Some(now_ms() + COMMAND_TIMEOUT_MS);
         self.candidate_start_command(&branch_id, prediction)
     }
 
@@ -153,11 +115,7 @@ impl SpeculativeTree {
     pub fn pending_candidates(&self) -> Vec<String> {
         self.branches
             .values()
-            .filter(|branch| {
-                branch.role == BranchRole::Candidate
-                    && branch.status.is_live_candidate()
-                    && branch.chance_id.is_some()
-            })
+            .filter(|branch| branch.is_pending_candidate())
             .map(|branch| branch.branch_id.clone())
             .collect()
     }
@@ -181,36 +139,20 @@ impl SpeculativeTree {
         let Some(branch) = self.branches.get(candidate) else {
             return false;
         };
-        if !self.pending_candidates().iter().any(|id| id == candidate)
-            || self.pending_acceptance.is_some()
-            || self.pending_work.values().any(|work| matches!(work, ControlOperation::ResumeAcceptance(_)))
-            || self
-                .pending_commands
-                .values()
-                .any(|command| command.operation == CommandOperation::CancelAcceptance)
-            || self
-                .branches
-                .values()
-                .any(|branch| branch.status == BranchStatus::Promoting)
-        {
+        if !branch.is_pending_candidate() || self.acceptance_busy() {
             return false;
         }
         if branch.yield_only {
             return (branch.status.is_decidable() || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
                 && (self.task_finishing || self.chance_parent(branch).is_some_and(|parent| {
-                        self.model_inference_boundary.as_ref().is_some_and(|(owner, _, _)| owner == parent)
-                            || self.authority_branch_id.as_deref() == Some(parent)
-                                && self.chances.values().any(|chance| {
-                                    chance.parent_branch_id == parent
-                                        && chance.speculation_kind == Some(ActionKind::ModelInference)
-                                        && chance.authority == AuthorityState::NotRequested
-                                        && self.chance_waiting_live(chance)
-                                })
-                    }))
+                    self.pending_model_admission.as_ref().is_some_and(|(owner, ..)| owner == parent)
+                }))
                 && self.yield_pending(candidate);
         }
+        let outcome = self.candidate_outcome(candidate);
         if self.branch_proposal(candidate).is_some_and(|proposal| proposal.payload.is_none())
             && self.candidate_model_fact(candidate).is_none()
+            && !outcome.and_then(|result| result["tool_calls"].as_array()).is_some_and(|calls| !calls.is_empty())
         {
             return false;
         }
@@ -219,18 +161,19 @@ impl SpeculativeTree {
             .get(branch.chance_id.as_ref().unwrap());
         let held_proposal = chance.is_some_and(|chance| {
             chance.authority == AuthorityState::NotRequested
+                && chance.wait.is_some()
                 && chance.launch_epoch.is_some()
                 && self.branch_proposal(candidate).is_some()
-                && !self.pending_work.values().any(|work| {
+                && !self.work_operations().any(|work| {
                     matches!(work,
                     ControlOperation::Launch(tool)
                     if tool.chance_id == chance.chance_id)
                 })
         });
-        (self.candidate_outcome(candidate).is_some() || held_proposal)
+        (outcome.is_some() || held_proposal)
             && branch.status.is_decidable()
             && !self.deferred_validations.get(candidate)
-                .is_some_and(|saved| saved == &self.validation_snapshot(candidate))
+                .is_some_and(|saved| self.validation_deferred(candidate, saved))
     }
 
     pub(crate) fn candidate_model_fact(&self, candidate: &str) -> Option<&ActionFinishedFact> {
@@ -255,15 +198,11 @@ impl SpeculativeTree {
         let Some(authority) = self.branches.get(&chance.parent_branch_id) else {
             return true;
         };
-        authority.pending_operations.iter().any(|operation| {
-            operation.kind == OperationKind::Tool
-                && operation.status == OperationStatus::Requested
-                && operation.operation_id != chance.operation_id
-                && self
-                    .active_actions
-                    .get(&authority.branch_id)
-                    .and_then(|actions| actions.get(&operation.operation_id))
-                    .is_none_or(|action| action.action_kind == ActionKind::ToolExecution)
+        self.chances.values().any(|other| {
+            other.parent_branch_id == authority.branch_id
+                && other.operation_id != chance.operation_id
+                && other.wait.is_some()
+                && other.speculation_kind != Some(ActionKind::ModelInference)
         })
     }
 
@@ -288,15 +227,7 @@ impl SpeculativeTree {
                 if chance.authority != AuthorityState::NotRequested {
                     return None;
                 }
-                self.branches
-                    .get(parent)?
-                    .pending_operations
-                    .iter()
-                    .find(|operation| {
-                        operation.operation_id == chance.operation_id
-                            && operation.status == OperationStatus::Requested
-                    })?
-                    .requested_at
+                chance.wait.map(|wait| wait.requested_at)
             });
         let Some(cutoff) = cutoff else { return false };
         !self.authority_advanced_past(candidate)
@@ -372,8 +303,7 @@ impl SpeculativeTree {
         self.acceptance_target(candidate).filter(|_| self.acceptance_progress_compatible(candidate))
     }
 
-    /// Check exact call pairing again after both sessions have been parked.
-    pub(crate) fn reusable_tool_result(&self, candidate: &BranchRecord) -> Option<Value> {
+    pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
         let parent = self.transfer_target(candidate, false)?;
         if chance.speculation_kind != Some(ActionKind::ModelInference)
@@ -382,114 +312,36 @@ impl SpeculativeTree {
         {
             return None;
         }
-        let proposal = self.branch_proposal(&candidate.branch_id)?;
-        let [prediction] = proposal.payload.as_ref()?["tool_calls"].as_array()?.as_slice() else {
-            return None;
-        };
-        let args = prediction["arguments"].as_object()?;
-        let single_scope = pytest_call(prediction);
-        let write_path = if single_scope {
-            let start = chance.speculation_started_at_ms?;
-            if candidate.environment_id.as_ref()? == self.branches.get(parent)?.environment_id.as_ref()?
-                || self.active_actions.get(parent).is_some_and(|actions| actions.values().any(|action| action.action_kind == ActionKind::ToolExecution))
-                || self.action_facts.get(parent).is_some_and(|facts| facts.values().any(|fact| {
-                    fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start
-                        && fact.result.as_ref().is_none_or(|result| result["tool_name"] != "read")
-                }))
-            {
-                return None;
-            }
-            None
-        } else {
-            let path = Path::new(args.get("path")?.as_str()?);
-            if prediction["name"] != "write" || args.len() != 2
-                || !args.get("content")?.is_string() || !workspace_relative(path)
-            {
-                return None;
-            }
-            Some(path)
-        };
-        let outcome = self.candidate_outcome(&candidate.branch_id)?;
-        let calls = outcome["tool_calls"].as_array()?;
-        if single_scope && (calls.len() != 2 || calls[0]["arguments"] != prediction["arguments"]
-            || !pytest_call(&calls[1]) || calls[1]["arguments"] == prediction["arguments"])
-        {
-            return None;
-        }
-        let mut ids = std::collections::BTreeSet::new();
-        let mut target = None;
-        for call in calls {
-            let id = call["id"].as_str().filter(|id| !id.is_empty())?;
-            if !ids.insert(id) {
-                return None;
-            }
-            if call["name"] == prediction["name"] && call["arguments"] == prediction["arguments"] && target.is_none() {
-                target = Some(id);
-                continue;
-            }
-            if let Some(path) = write_path {
-                let other = Path::new(call["arguments"]["path"].as_str()?);
-                if call["name"] != "read" || !workspace_relative(other)
-                    || path.starts_with(other) || other.starts_with(path)
-                {
-                    return None;
-                }
-            }
-        }
-        let target = target.filter(|_| calls.len() > 1)?;
-        if self.branches.values().any(|branch| self.chance_parent(branch) == Some(&candidate.branch_id)) {
-            return None;
-        }
-        let mut finished = self.action_facts.get(&candidate.branch_id).into_iter()
-            .flat_map(|facts| facts.values())
-            .filter(|fact| fact.action_kind == ActionKind::ToolExecution);
-        let mut active = self.active_actions.get(&candidate.branch_id).into_iter()
-            .flat_map(|actions| actions.values())
-            .filter(|action| action.action_kind == ActionKind::ToolExecution);
-        match (finished.next(), active.next()) {
-            (Some(fact), None) if finished.next().is_none() => {
-                let result = fact.result.as_ref()?;
-                let is_error = match fact.status {
-                    ActionStatus::Succeeded if result["is_error"] == false => false,
-                    ActionStatus::Failed if single_scope && result["is_error"] == true => true,
-                    _ => return None,
-                };
-                if single_scope && result["details"]["exitCode"].as_i64() != Some(i64::from(is_error)) {
-                    return None;
-                }
-                (result["tool_name"] == prediction["name"] && result["arguments"] == prediction["arguments"]).then(|| {
-                    let mut mapping = json!({
-                        "source_action_id": fact.action_id,
-                        "target_action_id": target,
-                        "model_action_id": chance.operation_id,
-                    });
-                    if single_scope {
-                        mapping["single_scope"] = json!(true);
-                        mapping["is_error"] = json!(is_error);
-                    }
-                    mapping
-                })
-            }
-            (None, Some(action)) if active.next().is_none()
-                && action.started_at_ms.is_some()
-                && prediction["name"] == action.name
-                && action.arguments.as_ref() == Some(&prediction["arguments"]) =>
-            {
-                Some(json!({"running": true}))
-            }
-            _ => None,
-        }
+        Some((&chance.operation_id, chance.authority_outcome.as_ref()?["tool_calls"].as_array()?))
+    }
+
+    pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &Value) -> bool {
+        let Some((_, calls)) = self.tool_reuse_boundary(candidate) else { return false };
+        let Some(mappings) = mappings.as_array() else { return false };
+        mappings.iter().all(|mapping| {
+            mapping["source_action_id"].as_str().and_then(|id| {
+                self.action_facts.get(&candidate.branch_id)?.get(id)
+            }).is_some_and(|fact| fact.action_kind == ActionKind::ToolExecution
+                && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                && fact.result.is_some())
+                && calls.iter().filter(|call| call["id"] == mapping["target_action_id"]).count() == 1
+        })
     }
 
     pub(crate) fn pending_partial_acceptance(&self, candidate: &str) -> bool {
         self.pending_acceptance.as_ref().is_some_and(|(id, record)| id == candidate && record["full"] == false)
     }
 
+    fn acceptance_busy(&self) -> bool {
+        self.pending_acceptance.is_some()
+            || self.work_operations().any(|work| matches!(work, ControlOperation::ResumeAcceptance(_)))
+            || self.pending_commands.values().any(|command| command.operation == CommandOperation::CancelAcceptance)
+            || self.branches.values().any(|branch| branch.status == BranchStatus::Promoting)
+    }
+
     pub(super) fn can_accept(&self, candidate: &str, compatible: bool, transfer: Option<bool>) -> bool {
         compatible
-            && self.pending_acceptance.is_none()
-            && !self.pending_work.values().any(|work| matches!(work, ControlOperation::ResumeAcceptance(_)))
-            && !self.pending_commands.values().any(|command| command.operation == CommandOperation::CancelAcceptance)
+            && !self.acceptance_busy()
             && self.branch_proposal(candidate).is_some()
             && self.branches.get(candidate).is_some_and(|branch| {
                 branch.role == BranchRole::Candidate
@@ -500,19 +352,14 @@ impl SpeculativeTree {
                             && self.acceptance_target(branch).is_some_and(|parent| Some(parent) == self.authority_branch_id.as_deref()),
                     }
             })
-            && !self
-                .branches
-                .values()
-                .any(|branch| branch.status == BranchStatus::Promoting)
+
     }
 
     pub fn evictable_branches(&self) -> Vec<String> {
         self.branches
             .values()
             .filter(|branch| {
-                !self
-                    .pending_work
-                    .values()
+                !self.work_operations()
                     .any(|work| work.references(&branch.branch_id))
             })
             .filter(|branch| {
@@ -558,8 +405,8 @@ impl SpeculativeTree {
         if self.branches.get(branch_id).is_some_and(|branch| branch.chance_id.is_some()) {
             self.task_branches.push(self.candidate_summary(&self.branches[branch_id]));
         }
-        self.policy_record_revisions.remove(branch_id);
-        self.policy_revisions.remove(branch_id);
+        self.policy_state.remove(branch_id);
+        self.yielded_results.remove(branch_id);
         self.active_actions.remove(branch_id);
         self.action_facts.remove(branch_id);
         self.speculations.remove(branch_id);

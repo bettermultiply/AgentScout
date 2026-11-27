@@ -48,24 +48,19 @@ test('extent stops a candidate, survives restore, and clears on promotion', asyn
 });
 
 const bindings = {
-    admit: { opportunity_pass: { function: 'opportunity' }, feasibility_pass: { function: 'feasibility' } },
+    admit: { opportunity_pass: { rules: [{name:'bash',produces_result:true,result_pending:true,has_predictor:true,authority:true}] }, feasibility_pass: { function: 'feasibility' } },
     select: {}, rebalance: {}, extent: { inputs: ['process_state.semantic_facts'] },
     predict: { inputs: ['history'] }, launch: {}, effect: {},
     match: { function: 'match_result', inputs: ['outcome'] }, dispose: {},
 };
 for (const [name, binding] of Object.entries(bindings)) {
     if (name === 'admit') {
-        for (const entry of Object.values(binding)) entry.file = 'decisions.py';
+        binding.feasibility_pass.file = 'decisions.py';
     } else Object.assign(binding, { file: 'decisions.py', function: binding.function ?? name });
 }
 const policy = `
 def complete(capabilities, prompt):
     return capabilities.model_complete({'provider': 'fixture', 'model': 'policy', 'prompt': prompt, 'max_tokens': 16})['text']
-
-def opportunity(data, *, policy_config, capabilities):
-    op = data['op']
-    return (op['produces_result'] and op['result_pending'] and op['has_predictor']
-            and op['authority'] and op['name'] == 'bash')
 
 def feasibility(data, *, policy_config, capabilities):
     state = data['state']
@@ -238,7 +233,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     });
     const events = () => {
         const path = runPath(root, 'events.jsonl');
-        return fs.existsSync(path) ? fs.readFileSync(path, 'utf8').trimEnd().split('\n').filter(Boolean).map(JSON.parse) : [];
+        return fs.existsSync(path) ? fs.readFileSync(path, 'utf8').split('\n').slice(0, -1).filter(Boolean).map(JSON.parse) : [];
     };
     async function waitFor(predicate, label) {
         for (const end = Date.now() + 20000; Date.now() < end;) {

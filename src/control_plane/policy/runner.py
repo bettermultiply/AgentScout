@@ -1,51 +1,18 @@
-# Embedded in each compiled Python script. Only trusted bootstrap runs before
-# seccomp is loaded; user imports and module-level code run after restrictions.
+# Shared by the control plane and Instrumentation. Policy source is trusted.
 import ast
-import ctypes
+import copy
 import importlib
 import importlib.abc
 import importlib.util
 import inspect
 import math
 import os
-import resource
+import queue
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
-
-def restrict():
-    resource.setrlimit(resource.RLIMIT_AS, (256 * 1024 * 1024,) * 2)
-    # Wall-clock supervision belongs to the host. RLIMIT_CPU is cumulative
-    # across requests and would eventually kill a healthy persistent worker.
-    resource.setrlimit(resource.RLIMIT_FSIZE, (1024 * 1024,) * 2)
-    resource.setrlimit(resource.RLIMIT_NOFILE, (32, 32))
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    library = ctypes.CDLL("libseccomp.so.2", use_errno=True)
-    library.seccomp_init.argtypes = [ctypes.c_uint32]
-    library.seccomp_init.restype = ctypes.c_void_p
-    library.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
-    library.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
-    library.seccomp_load.argtypes = [ctypes.c_void_p]
-    library.seccomp_release.argtypes = [ctypes.c_void_p]
-    context = library.seccomp_init(0x7FFF0000)  # SCMP_ACT_ALLOW
-    if not context:
-        raise RuntimeError("cannot create seccomp filter")
-    try:
-        for name in (
-            "clone", "clone3", "fork", "vfork", "execve", "execveat",
-            "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
-            "ptrace", "process_vm_readv", "process_vm_writev", "mount", "umount2",
-            "unshare", "setns", "bpf", "perf_event_open", "keyctl", "add_key",
-            "request_key", "userfaultfd", "io_uring_setup", "open_by_handle_at",
-        ):
-            number = library.seccomp_syscall_resolve_name(name.encode())
-            if number < 0 or library.seccomp_rule_add(context, 0x00050001, number, 0) != 0:
-                raise RuntimeError("cannot restrict syscall: " + name)
-        if library.seccomp_load(context) != 0:
-            raise RuntimeError("cannot install seccomp filter")
-    finally:
-        library.seccomp_release(context)
-
-
+LIMIT = 1024 * 1024
 class Sources(importlib.abc.MetaPathFinder, importlib.abc.SourceLoader):
     def __init__(self, sources):
         self.sources = sources
@@ -95,45 +62,26 @@ def json_value(value, depth=0):
     raise TypeError("result must contain only JSON values with bounded integers")
 
 
-class Capabilities:
-    def __init__(self, request_id):
-        self.request_id = request_id
-
-    def model_complete(self, request):
-        encoded = json.dumps({"type": "capability", "request_id": self.request_id,
-                              "capability": "model_complete", "request": request}, allow_nan=False).encode()
-        if len(encoded) > 1024 * 1024:
-            raise ValueError("capability request exceeds size limit")
-        message = len(encoded).to_bytes(4, "big") + encoded
-        while message:
-            message = message[os.write(3, message):]
-        line = sys.stdin.buffer.readline(1024 * 1024 + 2)
-        reply = json.loads(line)
-        if reply.get("request_id") != self.request_id or reply.get("type") != "capability_result":
-            raise RuntimeError("invalid capability reply")
-        if "error" in reply:
-            raise PermissionError(reply["error"])
-        return reply["response"]
+def check_sources(sources):
+    trees = {}
+    for filename, source in sources.items():
+        if not filename.endswith('.py'):
+            continue
+        parts = filename.split('/')
+        if parts[0].removesuffix('.py') in sys.stdlib_module_names:
+            raise ValueError(f'Policy module shadows Python standard library: {filename}')
+        for index in range(1, len(parts)):
+            if '/'.join(parts[:index]) + '/__init__.py' not in sources:
+                raise ValueError(f'missing declared __init__.py for {filename}')
+        trees[filename] = ast.parse(source, filename='/policy/' + filename)
+    return trees
 
 
-def load_binding(binding, sources, check):
-    if check:
-        # Compilation inspects syntax and binding. Evaluation loads fixed source,
-        # but does not reinterpret the YAML or repeat this static check.
-        for filename, source in sources.items():
-            if filename.endswith(".py"):
-                ast.parse(source, filename="/policy/" + filename)
-        tree = ast.parse(sources[binding["file"]])
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name == binding["function"] and not node.decorator_list]
-        if len(functions) != 1:
-            raise ValueError("entry must be one top-level undecorated synchronous function")
-        for filename in sources:
-            if filename.endswith(".py"):
-                parts = filename.split("/")
-                for index in range(1, len(parts)):
-                    if "/".join(parts[:index]) + "/__init__.py" not in sources:
-                        raise ValueError("missing declared __init__.py for " + filename)
+def load_binding(binding, tree):
+    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                 and node.name == binding['function'] and not node.decorator_list]
+    if len(functions) != 1:
+        raise ValueError('entry must be one top-level undecorated synchronous function')
     module_name = binding["file"][:-3].replace("/", ".")
     if module_name.endswith(".__init__"):
         module_name = module_name[:-9]
@@ -148,81 +96,110 @@ def load_binding(binding, sources, check):
     return function, binding["policy_config"]
 
 
-def load(check):
-    if sys.version != MANIFEST["python"]:
-        raise RuntimeError("compiled Policy Python version mismatch")
-    sources = MANIFEST["files"]
-    for filename in sources:
-        if filename.endswith(".py"):
-            root_name = filename.split("/")[0].removesuffix(".py")
-            if root_name in sys.stdlib_module_names:
-                raise ValueError("Policy module shadows Python standard library: " + root_name)
-    if "decisions" not in MANIFEST and check:
-        binding = MANIFEST["binding"]
-        for filename, source in sources.items():
-            if filename.endswith(".py"):
-                ast.parse(source, filename="/policy/" + filename)
-        tree = ast.parse(sources[binding["file"]])
-        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name == binding["function"] and not node.decorator_list]
-        if len(functions) != 1:
-            raise ValueError("entry must be one top-level undecorated synchronous function")
-        for filename in sources:
-            if filename.endswith(".py"):
-                parts = filename.split("/")
-                for index in range(1, len(parts)):
-                    if "/".join(parts[:index]) + "/__init__.py" not in sources:
-                        raise ValueError("missing declared __init__.py for " + filename)
-    sys.meta_path.insert(0, Sources(sources))
-    if "decisions" in MANIFEST:
-        return sources, {}
-    return sources, {MANIFEST["decision"]: load_binding(MANIFEST["binding"], sources, check)}
+
+# Keep Policy prints, including native stdout writes, away from the protocol.
+_output = os.fdopen(os.dup(1), 'wb', buffering=0)
+os.dup2(2, 1)
+_write_lock = threading.Lock()
 
 
-def respond(result, request):
-    json_value(result)
-    if "request_id" in request:
-        result = {"type": "result", "request_id": request["request_id"], "result": result}
-    encoded = json.dumps(result, allow_nan=False, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > 1024 * 1024:
-        raise ValueError("result exceeds size limit")
-    message = len(encoded).to_bytes(4, "big") + encoded
-    while message:
-        count = os.write(3, message)
-        message = message[count:]
+def send(message):
+    encoded = json.dumps(message, allow_nan=False, separators=(',', ':')).encode()
+    if len(encoded) > LIMIT:
+        raise ValueError('Policy response exceeds size limit')
+    frame = len(encoded).to_bytes(4, 'big') + encoded
+    with _write_lock:
+        while frame:
+            frame = frame[_output.write(frame):]
 
 
-if __name__ == "__main__":
-    restrict()
-    entry = None
-    sources = None
+class Capabilities:
+    def __init__(self, request_id, replies):
+        self.request_id = request_id
+        self.replies = replies
+        self.active = True
+        self.owner = threading.get_ident()
+
+    def model_complete(self, request):
+        if not self.active or self.owner != threading.get_ident():
+            raise PermissionError('Policy capability expired')
+        send({'type': 'capability', 'request_id': self.request_id,
+              'capability': 'model_complete', 'request': request})
+        reply = self.replies.get()
+        if reply['type'] == 'cancel':
+            raise RuntimeError('Policy evaluation cancelled')
+        return reply['response']
+
+
+def main():
+    pending = {}
+    lock = threading.Lock()
+    local = ThreadPoolExecutor(max_workers=4)
+    model = ThreadPoolExecutor(max_workers=16)
     entries = {}
-    while True:
-        line = sys.stdin.buffer.readline(1024 * 1024 + 2)
-        if not line:
-            break
-        if len(line) > 1024 * 1024 or not line.endswith(b"\n"):
-            raise ValueError("input exceeds size limit")
+    load_error = None
+    try:
+        if MANIFEST['python'] and sys.version != MANIFEST['python']:
+            raise RuntimeError('compiled Policy Python version mismatch')
+        sources = MANIFEST['files']
+        trees = check_sources(sources)
+        sys.meta_path.insert(0, Sources(sources))
+        for decision, binding in MANIFEST['decisions'].items():
+            try:
+                entries[decision] = load_binding(binding, trees[binding["file"]])
+            except Exception as error:
+                raise ValueError(f'{decision} binding: {error}') from error
+    except BaseException as error:
+        load_error = str(error)
+
+    def evaluate(request, replies):
+        request_id = request['request_id']
+        capabilities = Capabilities(request_id, replies) if request.get('capabilities') else None
+        try:
+            if load_error is not None:
+                raise ValueError(load_error)
+            if request.get('check'):
+                result = sys.version
+            else:
+                function, config = entries[request['decision']]
+                # Each request owns its data and configuration.
+                result = function(request['data'], policy_config=copy.deepcopy(config), capabilities=capabilities)
+            json_value(result)
+            send({'type': 'result', 'request_id': request_id, 'result': result})
+        except BaseException as error:
+            send({'type': 'error', 'request_id': request_id,
+                  'error': f'{type(error).__name__}: {error}'[:4096]})
+        finally:
+            if capabilities is not None:
+                capabilities.active = False
+            with lock:
+                pending.pop(request_id, None)
+
+    while line := sys.stdin.buffer.readline(LIMIT + 1):
+        if len(line) > LIMIT or not line.endswith(b'\n'):
+            raise ValueError('Policy input exceeds size limit')
         request = json.loads(line)
-        check = request.get("check") is True
-        if sources is None:
-            sources, entries = load(check)
-            if "decisions" not in MANIFEST:
-                entry = entries[MANIFEST["decision"]]
-            if check and entry is None:
-                break  # The AST compilation probe already sent its response.
-        if check:
-            respond(True, request)
-            continue
-        if "decisions" in MANIFEST:
-            decision = request.get("decision")
-            if decision not in entries:
-                entries[decision] = load_binding(MANIFEST["decisions"][decision], sources, False)
-            function, policy_config = entries[decision]
-        else:
-            function, policy_config = entry
-        capabilities = None
-        if "request_id" in request and request.get("capabilities", True):
-            capabilities = Capabilities(request["request_id"])
-        respond(function(request["data"], policy_config=policy_config,
-                         capabilities=capabilities), request)
+        request_id = request['request_id']
+        kind = request.get('type')
+        with lock:
+            if kind in ('capability_result', 'cancel'):
+                if request_id in pending:
+                    replies, future, _ = pending[request_id]
+                    if kind == 'cancel' and future.cancel():
+                        pending.pop(request_id)
+                    else:
+                        replies.put(request)
+                continue
+            granted = bool(request.get('capabilities'))
+            if sum(entry[2] == granted for entry in pending.values()) >= 32:
+                send({'type': 'error', 'request_id': request_id, 'error': 'Policy capacity reached'})
+                continue
+            replies = queue.SimpleQueue()
+            executor = model if granted else local
+            pending[request_id] = (replies, executor.submit(evaluate, request, replies), granted)
+    # EOF means the host is gone, including when running under Node.
+    os._exit(0)
+
+
+if __name__ == '__main__':
+    main()

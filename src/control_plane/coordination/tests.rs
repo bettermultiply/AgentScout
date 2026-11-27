@@ -30,7 +30,7 @@ fn task() -> (SpeculativeTree, tempfile::TempDir) {
 fn waiting() -> AgentMessage {
     AgentMessage::SpeculativeAdmissionRequest {
         task_id: String::new(),
-        policy_digest: "test-policy".into(),
+        policy_digest: Some("test-policy".into()),
         parent_action_id: None,
         action_kind: crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution,
         branch_id: "authority".into(),
@@ -372,7 +372,7 @@ fn rebalance_ignores_changed_branch_but_keeps_unrelated_result() {
     assert!(completed.commands.is_empty());
 
     tree.schedule(ControlOperation::Rebalance, &mut actions);
-    tree.branches.get_mut(&branch_id).unwrap().generation += 1;
+    tree.branch_mut(&branch_id).unwrap().generation += 1;
     let completed = tree
         .complete_work(
             actions.operations[2].0,
@@ -749,7 +749,7 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
     };
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: String::new(),
-        policy_digest: "test-policy".into(),
+        policy_digest: Some("test-policy".into()),
         parent_action_id: None,
         action_kind: crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution,
         branch_id: parent,
@@ -967,7 +967,7 @@ files: [decisions.py]
 fidelity: Best-effort
 decisions:
   admit:
-    opportunity_pass: {file: decisions.py, function: opportunity_pass}
+    opportunity_pass: {rules: []}
     feasibility_pass: {file: decisions.py, function: unused}
   select: {file: decisions.py, function: unused}
   rebalance: {file: decisions.py, function: unused}
@@ -1042,7 +1042,7 @@ files: [decisions.py]
 fidelity: Best-effort
 decisions:
   admit:
-    opportunity_pass: {file: decisions.py, function: opportunity_pass}
+    opportunity_pass: {rules: []}
     feasibility_pass: {file: decisions.py, function: unused}
   select: {file: decisions.py, function: unused}
   rebalance: {file: decisions.py, function: unused}
