@@ -156,13 +156,10 @@ impl SpeculativeTree {
             AgentMessage::Transcript {
                 branch_id, entry, ..
             } => {
-                self.transcripts
-                    .entry(branch_id.clone())
-                    .or_default()
-                    .push(entry);
                 self.branch_mut(&branch_id)?
                     .execution_position
                     .transcript_index += 1;
+                self.transcripts.append(branch_id, entry);
                 Ok(vec![])
             }
             AgentMessage::Output { branch_id, .. }
@@ -1064,6 +1061,7 @@ impl SpeculativeTree {
             self.speculations.insert(winner.to_owned(), speculation);
         }
         self.change_status(winner, status, "Full acceptance applied within speculative parent")?;
+        self.transcripts.materialize(winner);
         self.retire_acceptance_parent(winner, parent)
     }
 

@@ -12,5 +12,6 @@ pub use decision::Decision;
 pub use engine::PolicyEngine;
 
 const MAX_BYTES: usize = 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_FILES: usize = 128;
 const RUNNER: &str = include_str!("runner.py");

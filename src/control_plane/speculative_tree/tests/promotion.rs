@@ -1,6 +1,7 @@
 
 use super::super::*;
 use super::support::*;
+use serde_json::json;
 
 #[test]
 fn candidate_shares_run_workspace_and_promotes() {
@@ -49,6 +50,10 @@ fn candidate_shares_run_workspace_and_promotes() {
         },
     );
     tree.authority_branch_id = Some("parent".into());
+    tree.transcripts.append("parent".into(), json!("before fork"));
+    tree.transcripts.fork("candidate", "parent");
+    tree.transcripts.append("parent".into(), json!("after fork"));
+    tree.transcripts.append("candidate".into(), json!("candidate delta"));
     let commands = tree.accept_candidate("candidate").unwrap();
     assert!(
         commands
@@ -85,6 +90,10 @@ fn candidate_shares_run_workspace_and_promotes() {
             .any(|command| matches!(command, AgentCommand::Discard { .. }))
     );
     assert_eq!(tree.authority_branch_id.as_deref(), Some("candidate"));
+    let snapshot = serde_json::to_value(&tree).unwrap();
+    assert_eq!(snapshot["transcripts"]["candidate"], json!({
+        "fork_len": 1, "entries": ["before fork", "candidate delta"],
+    }));
 }
 
 #[test]

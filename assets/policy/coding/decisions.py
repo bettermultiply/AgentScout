@@ -181,22 +181,18 @@ def _authority_has_unverified_edits(history, workspace):
                    for group in verifications for check in group)
 
 
-def _unverified_edit_verifications(actions, authority_history, authority_observations, workspace, outcome=None):
+def _unverified_edit_verifications(actions, history, workspace, outcome=None):
     if isinstance(outcome, dict) and any(
             _mutation({'tool_name': call.get('name'), 'arguments': call.get('arguments'),
                        'status': 'succeeded'}, workspace)
             for call in outcome.get('tool_calls') or []):
         return []
-    if not _authority_has_unverified_edits(authority_history, workspace):
+    if not _authority_has_unverified_edits(history, workspace):
         return []
-    last_edit = next((entry for entry in reversed(authority_history)
-                      if _mutation(entry, workspace)), None)
+    last_edit = next((entry for entry in reversed(history) if _mutation(entry, workspace)), None)
     edited = last_edit.get('timestamp_ms') if last_edit else None
-    covered = []
-    for entries in (authority_history, authority_observations or []):
-        covered.extend(check for entry in entries
-                       for check in _history_verifications(entry, workspace)
-                       if _started_after(check, edited))
+    covered = [check for entry in history for check in _history_verifications(entry, workspace)
+               if _started_after(check, edited)]
     if any(_mutation(entry, workspace) for entry in actions):
         return []
     preserved = []
@@ -840,6 +836,14 @@ def _fixture_experiment(actions, candidate, observations, workspace):
     return (None if notification in known else result), covered
 
 
+def _authority_run_history(history, observations):
+    # Prefer full observations over older clients' summaries of the same action.
+    own = [entry for entry in observations or [] if 'source_branch_id' not in entry]
+    observed_ids = {entry['action_id'] for entry in own if entry.get('action_id') is not None}
+    return sorted([*(entry for entry in history if entry.get('action_id') not in observed_ids),
+                   *own], key=lambda entry: entry.get('timestamp_ms') or 0)
+
+
 def _deliverable_results(context, candidate, config, *, outcome=None, references=True):
     """Results a Yield or Salvage can hand to Authority, extracted only then.
 
@@ -852,9 +856,10 @@ def _deliverable_results(context, candidate, config, *, outcome=None, references
     if not actions:
         return []
     workspace = context.get('workspace')
-    history = _with_delivered_results(context.get('authority_history') or [], context)
     observations = context.get('authority_observations')
-    preserved = _unverified_edit_verifications(actions, history, observations, workspace, outcome=outcome)
+    history = _with_delivered_results(
+        _authority_run_history(context.get('authority_history') or [], observations), context)
+    preserved = _unverified_edit_verifications(actions, history, workspace, outcome=outcome)
     yielded = set(candidate.get('yielded_action_ids') or [])
     if not references:
         return _safe_results(preserved, config, yielded)

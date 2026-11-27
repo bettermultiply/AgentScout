@@ -12,7 +12,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 
-LIMIT = 1024 * 1024
+LIMIT = 8 * 1024 * 1024
 class Sources(importlib.abc.MetaPathFinder, importlib.abc.SourceLoader):
     def __init__(self, sources):
         self.sources = sources

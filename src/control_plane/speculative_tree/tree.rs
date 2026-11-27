@@ -250,6 +250,7 @@ impl SpeculativeTree {
         if self.authority_branch_id.as_deref() == Some(id) {
             return Ok(());
         }
+        self.transcripts.materialize(id);
         advance_version(&mut self.authority_version);
         let previous = self.authority_branch_id.replace(id.into());
         if let Some(old) = &previous {

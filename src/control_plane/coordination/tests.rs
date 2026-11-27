@@ -1069,6 +1069,7 @@ def match_proposal(data, *, policy_config, capabilities):
 def dispose(data, *, policy_config, capabilities):
     assert "authority_history" in data["context"]
     assert "authority_observations" in data["context"]
+    assert "candidate_execution" not in data["context"]
     return {"actions": [{"intent": "Promote"}]}
 "#,
     )

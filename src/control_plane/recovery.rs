@@ -296,6 +296,7 @@ fn load_record(
     validate(&tree, &generation)?;
     let run_id = run_dir.file_name().and_then(|name| name.to_str());
     tree.validate_recovery_identity(run_id)?;
+    tree.validate_recovery_transcripts()?;
     tree.load_recovery();
     Ok((tree, generation))
 }

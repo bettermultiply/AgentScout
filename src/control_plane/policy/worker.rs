@@ -1,4 +1,4 @@
-use super::{MAX_BYTES, RUNNER, validation::invalid};
+use super::{MAX_MESSAGE_BYTES, RUNNER, validation::invalid};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
@@ -72,7 +72,7 @@ impl Worker {
             let mut header = [0; 4];
             pipe.read_exact(&mut header)?;
             let size = u32::from_be_bytes(header) as usize;
-            if size > MAX_BYTES {
+            if size > MAX_MESSAGE_BYTES {
                 return Err(invalid("Policy response exceeds size limit"));
             }
             let mut bytes = vec![0; size];
@@ -99,7 +99,7 @@ impl Worker {
     fn send(&self, value: &Value) -> io::Result<()> {
         let mut bytes = serde_json::to_vec(value)?;
         bytes.push(b'\n');
-        if bytes.len() > MAX_BYTES {
+        if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(invalid("Policy message exceeds size limit"));
         }
         let mut pipe = self.pipe.lock().unwrap();
@@ -196,5 +196,62 @@ impl Worker {
             let _ = self.send(&json!({"type":"cancel", "request_id":id}));
         }
         outcome
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn policy_ipc_round_trips_large_messages_and_rejects_oversized_messages() {
+        let manifest = json!({
+            "python": null,
+            "files": {"fixture.py": "def echo(data, *, policy_config, capabilities):\n    return data.get('text', 'x' * data.get('size', 0))\n"},
+            "decisions": {"echo": {"file":"fixture.py", "function":"echo", "policy_config":{}}},
+        });
+        let worker = Worker::start(&manifest, Path::new("python3")).unwrap();
+        let evaluate = |data| {
+            worker.evaluate(
+                json!({"decision":"echo", "data":data}),
+                Instant::now() + Duration::from_secs(10),
+                &mut |_| panic!("unexpected capability"),
+                None,
+            )
+        };
+        let text = json!("x".repeat(1536 * 1024));
+        let oversized = 8 * 1024 * 1024 + 1;
+
+        assert_eq!(evaluate(json!({"text":&text})).unwrap(), text);
+        assert_eq!(evaluate(json!({"text":"x".repeat(oversized)})).unwrap_err().to_string(),
+            "Policy message exceeds size limit");
+        assert_eq!(evaluate(json!({"size":oversized})).unwrap_err().to_string(),
+            "ValueError: Policy response exceeds size limit");
+
+        let (receiver, mut sender) = UnixStream::pair().unwrap();
+        sender.write_all(&(oversized as u32).to_be_bytes()).unwrap();
+        drop(sender);
+        assert_eq!(
+            Worker::receive(receiver, &Mutex::new(None)).unwrap_err().to_string(),
+            "Policy response exceeds size limit"
+        );
+    }
+
+    #[test]
+    fn policy_runner_rejects_oversized_input() {
+        let mut child = Command::new("python3")
+            .arg("-c")
+            .arg(format!("MANIFEST = {{'python': None, 'files': {{}}, 'decisions': {{}}}}\n{RUNNER}"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = vec![b' '; 8 * 1024 * 1024];
+        input.push(b'\n');
+        child.stdin.take().unwrap().write_all(&input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("Policy input exceeds size limit"));
     }
 }

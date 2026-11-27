@@ -665,7 +665,7 @@ function install(session,branch) {
             const execution=executionResults.get(resultKey);executionResults.delete(resultKey);
             const runtimeResult = execution?.result;
             const resultFields = runtimeResult && typeof runtimeResult === 'object' && !Array.isArray(runtimeResult) ? runtimeResult : {};
-            const actionResult={payload:runtimeResult ?? (content.length===1&&content[0].type==='text'?content[0].text:null),
+            const actionResult={payload:runtimeResult ?? null,
                 ...resultFields,content,is_error:isError,tool_name:context.toolCall.name,arguments:context.args??{},
                 details:details??null};
             if (reportedActions.delete(resultKey)) {

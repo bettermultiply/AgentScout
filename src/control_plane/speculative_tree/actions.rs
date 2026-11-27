@@ -1,5 +1,28 @@
 
 use super::*;
+
+fn keep_reference_notification(notification: &str, result: &Value) -> bool {
+    if notification.starts_with("Reference\n") {
+        return true;
+    }
+    let multipart;
+    let output = match &result["content"] {
+        Value::String(text) => text.as_str(),
+        Value::Array(parts) => {
+            multipart = parts.iter().filter(|part| part["type"] == "text")
+                .map(|part| part["text"].as_str().unwrap_or_default())
+                .collect::<Vec<_>>().join("\n");
+            &multipart
+        }
+        Value::Null => match &result["payload"] {
+            Value::String(text) => text.as_str(),
+            Value::Null => "",
+            _ => return true,
+        },
+        _ => return true,
+    };
+    !notification.strip_suffix(output).is_some_and(|prefix| prefix.ends_with('\n'))
+}
 use crate::protocol::contract::RuntimeCapabilities;
 use serde_json::json;
 
@@ -1355,10 +1378,14 @@ impl SpeculativeTree {
                 && let Some(output) = fact.result.as_ref()
                 && matches!(output["tool_name"].as_str(), Some("read" | "bash"))
             {
-                references.push(json!({"tool_name": output["tool_name"], "arguments": output["arguments"],
+                let mut reference = json!({"tool_name": output["tool_name"], "arguments": output["arguments"],
                     "action_id": id, "status": fact.status, "result": output,
                     "started_at_ms": fact.started_at_ms, "timestamp_ms": fact.timestamp_ms,
-                    "notification": notification, "source_branch_id": candidate}));
+                    "source_branch_id": candidate});
+                if keep_reference_notification(notification, output) {
+                    reference["notification"] = json!(notification);
+                }
+                references.push(reference);
             }
             Some(notification)
         }).collect();

@@ -676,6 +676,38 @@ class CodingPolicyTests(unittest.TestCase):
         self.assertEqual(extent(1), 'stop')
         self.assertEqual(extent(2, steps=4), 'stop')
 
+    def test_dispose_uses_own_bash_observations_as_history(self):
+        def shell(id, command, started, finished):
+            entry = self.action(id, 'bash', {'command': command}, '1 passed')
+            entry['result']['exit_code'] = 0
+            return {**entry, 'started_at_ms': started, 'timestamp_ms': finished}
+
+        edit = shell('apply', 'git apply fix.patch', 19, 20)
+        old = shell('old-check', 'pytest tests', 10, 15)
+        verification = shell('candidate-check', 'pytest tests', 21, 25)
+        stale = {**verification, 'action_id': 'stale', 'started_at_ms': 18}
+        reference = {**verification, 'source_branch_id': 'sibling'}
+        own_read = {**self.action('old-read', 'read', {'path': 'f'}, 'old text'),
+                    'started_at_ms': 12, 'timestamp_ms': 13}
+        candidate_read = self.action('candidate-read', 'read', {'path': 'f'}, 'new text')
+        candidate = {'speculation_kind': 'model_inference'}
+        context = {'candidate': candidate, 'workspace': '/ws', 'authority_history': [],
+                   'authority_outcome': {'tool_calls': []},
+                   'authority_observations': [edit, own_read, old, reference],
+                   'candidate_results': [verification, stale, candidate_read]}
+
+        def result_ids(dispose_context):
+            disposition = self.decisions['dispose']({'resolution': 'rejected', 'context': dispose_context},
+                                                    policy_config={}, capabilities={})
+            return [result['id'] for result in disposition['actions'][0]['results']]
+
+        self.assertCountEqual(result_ids(context), ['candidate-check', 'candidate-read'])
+        legacy = {key: value for key, value in context.items() if key != 'authority_observations'}
+        legacy['authority_history'] = [own_read, old, edit]
+        self.assertCountEqual(result_ids(legacy), ['candidate-check', 'candidate-read'])
+        context['authority_observations'].insert(0, {**verification, 'action_id': 'own-check'})
+        self.assertEqual(result_ids(context), ['candidate-read'])
+
     def test_readonly_conflicts_use_full_current_authority_observations(self):
         action = self.action
         candidate = action('candidate', 'read', {'path': 'f'}, 'candidate text')

@@ -38,9 +38,7 @@ impl SpeculativeTree {
             Some(chance_id.to_string()),
             (chance.speculation_kind, chance.speculation_started_at_ms),
         )?;
-        if let Some(history) = self.transcripts.get(parent).cloned() {
-            self.transcripts.insert(branch_id.clone(), history);
-        }
+        self.transcripts.fork(&branch_id, parent);
         let model_options = ["model", "thinking", "candidate_guidance", "max_candidate_model_steps"]
             .into_iter()
             .filter_map(|key| proposal.get(key).map(|value| (key.into(), value.clone())))
@@ -108,7 +106,7 @@ impl SpeculativeTree {
             checkpoint: chance.checkpoint.clone(),
             command_id: format!("start-{branch_id}"),
             generation: branch.generation,
-            history: self.transcripts.get(parent).cloned().unwrap_or_default(),
+            history: self.transcript_history(parent).cloned().collect(),
         })
     }
 
@@ -406,6 +404,7 @@ impl SpeculativeTree {
             self.task_branches.push(self.candidate_summary(&self.branches[branch_id]));
         }
         self.policy_state.remove(branch_id);
+        self.transcripts.remove(branch_id);
         self.yielded_results.remove(branch_id);
         self.active_actions.remove(branch_id);
         self.action_facts.remove(branch_id);

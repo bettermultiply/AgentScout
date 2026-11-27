@@ -163,7 +163,7 @@ def extent(data, *, policy_config, capabilities):
 
 默认使用 `/usr/bin/python3` 和 5 秒求值期限。可用 `ASCOUT_POLICY_PYTHON` 或 `PolicyEngine::new` 选择可信的 Python 解释器。Python 以清空的环境启动并拥有宿主账号的文件和网络权限。只加载可信的 Policy 源码。授权边界控制宿主提供的模型通道，Runtime 的 Branch 环境隔离独立配置。
 
-每条 IPC 消息上限为 1 MiB。失败、超时或取消撤销本次请求的授权，并解除等待能力响应的 Python 线程。其他请求继续执行。运行中的任意同步 Python 代码无法安全强制中断，持续占用线程会消耗执行容量。解释器退出后，下一次调用会重新建立进程。控制面关闭时回收自己的解释器。
+每条 Policy 解释器 IPC 消息上限为 8 MiB，Policy 源码总大小上限仍为 1 MiB。失败、超时或取消撤销本次请求的授权，并解除等待能力响应的 Python 线程。其他请求继续执行。运行中的任意同步 Python 代码无法安全强制中断，持续占用线程会消耗执行容量。解释器退出后，下一次调用会重新建立进程。控制面关闭时回收自己的解释器。
 
 ## 5. 分支策略便签
 
@@ -172,6 +172,8 @@ def extent(data, *, policy_config, capabilities):
 可返回 `{"result": <通常的结果>, "policy_state_patch": {"key": <JSON 值>}}`。控制面验证结果和补丁后，在工作结果有效时对目标分支按键写入。`null` 是普通值。便签的实际变更推进分支版本；基于旧版本的结果及其补丁一同被拒绝，即使便签已改回原值。Coding 的初始基线预测写入当前 task 标识，避免并发机会重复启动同一基线。分支创建时复制父分支便签，丢弃或归档时清理，`/pause` 随 Tree 保存并在恢复时加载。
 
 异步任务只登记与该任务有关的整数版本。验证记录 Authority 身份以及候选、父分支和 Chance 的版本；等待新事实的裁决复用同一组版本。Select、Rebalance 分别按 Chance 或分支过滤过期条目，保留未变更条目。Predict 允许真实动作并行推进：检查 Authority 身份、Runtime 能力和发起分支的角色、假设与便签版本，并要求 Chance 仍处于运行阶段。纯调度标记（例如 Launch 的尝试轮次）不推进 Chance 版本。
+
+`dispose` 的 `authority_observations` 保留权威自身的完整 `read`／`bash` 结果；相同动作不再重复进入 `authority_history`。Coding 策略按动作完成时间合并两项输入来识别权威修改和验证；带 `source_branch_id` 的候选观测不算作权威自身执行的动作。
 
 `delivered_results` 由控制面维护，记录 Yield 已排入交付和 Part 已应用回执的 Bash 结果，每分支保留最近 32 条。Coding 策略根据结构化命令、执行时间和退出码判断测试覆盖，通知标题只用于呈现。验证启动早于最新编辑时，不能覆盖该编辑。独立的候选实验继续以参考消息交付。
 

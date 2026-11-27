@@ -4,7 +4,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
 use crate::control_plane::policy::ModelProviderProcess;
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -786,17 +786,9 @@ impl SpeculationCoordinator {
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-        let candidate_execution = tree
-            .transcripts
-            .get(candidate_id)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let parent_execution = parent
-            .and_then(|parent| tree.transcripts.get(parent))
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let task_prompt: String = parent_execution
-            .iter()
+        let task_prompt: String = parent
+            .into_iter()
+            .flat_map(|id| tree.transcript_history(id))
             .find(|entry| entry["role"] == "user")
             .map(|entry| {
                 let content = &entry["content"];
@@ -827,12 +819,7 @@ impl SpeculationCoordinator {
             .count();
         data["match_context"]["task_prompt"] = json!(task_prompt);
         data["match_context"]["sibling_candidate_count"] = json!(sibling_candidate_count);
-        let inherited = candidate_execution
-            .iter()
-            .zip(parent_execution)
-            .take_while(|(candidate, parent)| candidate == parent)
-            .count();
-        let candidate_execution = &candidate_execution[inherited..];
+        let candidate_execution = tree.transcript_delta(candidate_id, parent);
         let boundary = tree.yield_boundary_results.get(candidate_id);
         data["match_context"]["candidate"]["round_boundary"] = json!(boundary.is_some());
         data["match_context"]["candidate_results"] = Value::Array(
@@ -845,11 +832,9 @@ impl SpeculationCoordinator {
         let mut authority_history = Value::Null;
         let mut authority_observations = Value::Null;
         if declares_input(policy, Decision::Predict, "history") && let Some(parent) = parent {
-            authority_history = json!(branch_history(tree, parent, "", policy.history_max_entries()));
-            let mut observations = candidate_results(tree, parent, &[]);
-            observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
-            observations.extend(tree.yielded_results.get(parent).into_iter().flatten().cloned());
-            authority_observations = json!(observations);
+            let (history, observations) = dispose_authority_history(tree, parent, policy.history_max_entries());
+            authority_history = Value::Array(history);
+            authority_observations = Value::Array(observations);
         }
         if resolution.is_none() {
             result = self.evaluate(engine, policy, Decision::Match, tree, parent, data.clone())?;
@@ -881,7 +866,6 @@ impl SpeculationCoordinator {
                     "authority_outcome": outcome,
                     "candidate_proposal": proposal_view,
                     "candidate": data["match_context"]["candidate"],
-                    "candidate_execution": candidate_execution,
                     "candidate_results": data["match_context"]["candidate_results"],
                     "authority_history": authority_history,
                     "authority_observations": authority_observations
@@ -1084,8 +1068,20 @@ fn declares_input(policy: &CompiledPolicy, decision: Decision, input: &str) -> b
         .is_some_and(|inputs| inputs.iter().any(|name| name == input))
 }
 
+fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: usize) -> (Vec<Value>, Vec<Value>) {
+    let mut history = branch_history(tree, parent, "", max_entries);
+    let mut observations = candidate_results(tree, parent, &[]);
+    observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
+    let observed_ids: HashSet<_> = observations.iter()
+        .filter_map(|entry| entry["action_id"].as_str())
+        .collect();
+    history.retain(|entry| entry["action_id"].as_str().is_none_or(|id| !observed_ids.contains(id)));
+    observations.extend(tree.yielded_results.get(parent).into_iter().flatten().cloned());
+    (history, observations)
+}
+
 fn branch_history(tree: &SpeculativeTree, branch: &str, operation: &str, max_entries: usize) -> Vec<Value> {
-    let transcript = tree.transcripts.get(branch).into_iter().flatten().rev().take(max_entries).map(|entry| (
+    let transcript = tree.recent_transcript(branch, max_entries).map(|entry| (
         entry["timestamp"].as_u64().unwrap_or(0),
         json!({"role": entry["role"].as_str().map(summary), "custom_type": entry["customType"].as_str().map(summary),
             "content": content(&entry["content"])})
@@ -1228,6 +1224,22 @@ mod tests {
             action_id: id.into(), action_kind: kind, status: ActionStatus::Succeeded,
             timestamp_ms: time, started_at_ms: None, result: Some(result), evidence: None, tool_calls,
         });
+    }
+
+    #[test]
+    fn dispose_history_keeps_only_tools_missing_from_own_observations() {
+        let mut tree = SpeculativeTree::new("fixture".into());
+        for (time, tool) in ["bash", "read", "edit", "write"].into_iter().enumerate() {
+            finish(&mut tree, tool, ActionKind::ToolExecution, time as u64, json!({"tool_name":tool}));
+        }
+        let yielded = json!({"action_id":"edit", "source_branch_id":"sibling", "tool_name":"bash"});
+        tree.yielded_results.insert("child".into(), vec![yielded.clone()]);
+
+        let (history, observations) = dispose_authority_history(&tree, "child", 10);
+        let action_ids = |entries: &[Value]| entries.iter().map(|entry| entry["action_id"].clone()).collect::<Vec<_>>();
+        assert_eq!(action_ids(&history), vec!["edit", "write"]);
+        assert_eq!(action_ids(&observations), vec!["bash", "read", "edit"]);
+        assert_eq!(observations[2], yielded);
     }
 
     #[test]

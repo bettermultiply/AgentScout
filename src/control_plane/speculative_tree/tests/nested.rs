@@ -495,7 +495,11 @@ fn stopped_yield_candidate_batches_tools_during_task_finish() {
 fn check_stopped_yield_batch(finishing: bool) {
     let (mut tree, candidate, _) = nested_tree();
     tree.branches.get_mut(&candidate).unwrap().yield_only = true;
-    for id in ["first", "second"] {
+    for (id, result) in [
+        ("first", json!({"tool_name":"bash","content":[{"type":"text","text":"first"},{"type":"image"},{"type":"text","text":"output"}]})),
+        ("second", json!({"tool_name":"bash","payload":"second output"})),
+        ("third", json!({"tool_name":"bash","payload":"third output"})),
+    ] {
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: id.into(),
             action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
@@ -504,7 +508,7 @@ fn check_stopped_yield_batch(finishing: bool) {
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: id.into(),
             action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
-            result: json!(id), evidence: None, timestamp_ms: 11,
+            result, evidence: None, timestamp_ms: 11,
         }).unwrap();
         assert!(!tree.candidate_due(&candidate));
     }
@@ -529,12 +533,17 @@ fn check_stopped_yield_batch(finishing: bool) {
     let delivery = tree.complete_work(validation, Ok(ControlResult::AcceptanceDisposition(
         false, "incompatible".into(), None, None, false,
         Some(json!({"intent":"Salvage", "results":[
-            {"id":"first", "files":[], "notification":"first output"},
-            {"id":"second", "files":[], "notification":"second output"}
+            {"id":"first", "files":[], "notification":"Tool reference\nfirst\noutput"},
+            {"id":"second", "files":[], "notification":"Tool reference\nsecond…"},
+            {"id":"third", "files":[], "notification":"Reference\nthird output"}
         ]})), None,
     ))).unwrap();
+    let notices = &tree.yielded_results["authority"];
+    assert!(notices[0].get("notification").is_none());
+    assert_eq!(notices[1]["notification"], "Tool reference\nsecond…");
+    assert_eq!(notices[2]["notification"], "Reference\nthird output");
     assert!(matches!(delivery.commands.first(), Some(AgentCommand::ResolvePending { outcome: Some(outcome), .. })
-        if outcome["notification"] == "first output\nsecond output"));
+        if outcome["notification"] == "Tool reference\nfirst\noutput\nTool reference\nsecond…\nReference\nthird output"));
     assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::Discard { branch_id, .. }
         if branch_id == &candidate)));
     // The salvaged candidate was the last pending yield, so its discard releases

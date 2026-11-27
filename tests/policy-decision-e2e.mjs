@@ -110,7 +110,7 @@ def match_result(data, *, policy_config, capabilities):
     outcome = data['outcome']
     assert outcome['tool_name'] == 'bash' and 'details' in outcome
     assert 'command' in outcome['arguments']
-    actual = outcome['payload']
+    actual = outcome['content'][0]['text']
     # The second proposal is ready to accept after the candidate's next
     # inference sees its write result. Use reported progress as evidence.
     if actual == 'actual-2' and len(data['match_context']['candidate']['usage'] or []) < 3:
@@ -160,7 +160,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
         .replace("    return {'proposals': [{'payload': payload}], 'generation': 'batch'}", `    step = payload[-1]
     payload = {'content': [{'type': 'text', 'text': 'actual-' + step + '\\n\\nCommand exited with code 1'}], 'isError': step == '2'}
     return {'proposals': [{'payload': payload}], 'generation': 'batch'}`)
-        .replace("    actual = outcome['payload']", `    actual = outcome['content'][0]['text'].split('\\n', 1)[0]
+        .replace("    actual = outcome['content'][0]['text']", `    actual = outcome['content'][0]['text'].split('\\n', 1)[0]
     predicted = data['proposal']['payload']
     assert outcome['details']['exitCode'] == 1 and outcome['is_error']
     assert predicted['content'] == outcome['content']`)

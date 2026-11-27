@@ -5,6 +5,7 @@ mod chances;
 mod commands;
 mod messages;
 mod settlement;
+mod transcripts;
 mod tree;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -403,7 +404,7 @@ pub struct SpeculativeTree {
     #[serde(skip)]
     pending_records: Vec<Value>,
     #[serde(default)]
-    pub(crate) transcripts: BTreeMap<String, Vec<Value>>,
+    transcripts: transcripts::Transcripts,
     #[serde(default)]
     pub(crate) policy_state: BTreeMap<String, serde_json::Map<String, Value>>,
     #[serde(default)]
@@ -465,7 +466,7 @@ impl SpeculativeTree {
             ui_commands: Vec::new(),
             command_queries: BTreeMap::new(),
             pending_records: Vec::new(),
-            transcripts: BTreeMap::new(),
+            transcripts: Default::default(),
             policy_state: BTreeMap::new(),
             yielded_results: BTreeMap::new(),
             agent_launch: None,

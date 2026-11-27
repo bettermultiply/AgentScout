@@ -35,7 +35,7 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
         done = any(r['action_id'] == 'part-report' for r in data['match_context']['candidate_results'])
         return {'verdict': 'compatible' if done else 'indeterminate'}
     evidence = data["evidence"]`);
-                if (mode==='part') source = source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "scopes": [next(r["result"]["payload"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "part-report") + "/part-report.txt"], "notification": "moved"}`);
+                if (mode==='part') source = source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "scopes": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "part-report") + "/part-report.txt"], "notification": "moved"}`);
             }
             if (nested) {
                 source = source.replace(/^def (predict|launch|match_proposal|dispose)\(/gm, 'def unused_$1(');
@@ -62,7 +62,7 @@ def dispose(data, *, policy_config, capabilities):
     if data['resolution'] != 'accepted':
         return {'actions': [{'intent': 'Discard'}]}
     if data['branch']['operation_id'] != 'first-tool' and ${innerFull ? 'False' : 'True'}:
-        directory = next(r['result']['payload'].strip() for r in data['context']['candidate_results'] if r.get('action_id') == 'inner-write')
+        directory = next(r['result']['content'][0]['text'].strip() for r in data['context']['candidate_results'] if r.get('action_id') == 'inner-write')
         return {'actions': [{'intent': 'Salvage', 'scopes': [directory + '/nested-report.txt'], 'notification': 'nested part delivered'}]}
     return {'actions': [{'intent': 'Promote'}]}
 `;
@@ -70,7 +70,7 @@ def dispose(data, *, policy_config, capabilities):
             if(selective) {
                 source=source.replace('return {"mode": "block"}', 'return {"mode": "allow"}');
                 source=source.replace('    evidence = data["evidence"]', `    position = data["match_context"]["candidate"]["branch"]["execution_position"]\n    if position["transcript_index"] < 8:\n        return {"verdict": "indeterminate"}\n    evidence = data["evidence"]`);
-                source=source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "scopes": [next(r["result"]["payload"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "candidate-files") + "/report.txt"], "notification": "selected report"}`);
+                source=source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "scopes": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "candidate-files") + "/report.txt"], "notification": "selected report"}`);
             }
         }
         fs.mkdirSync(root+'/policy/'+path.split('/').slice(0,-1).join('/'),{recursive:true});

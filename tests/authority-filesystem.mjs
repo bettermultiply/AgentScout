@@ -1,4 +1,5 @@
 import {spawnControl, runPath} from './control-plane-fixture.mjs';
+import {savedPolicy} from './fixtures/predictor-fact-policy.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import {once} from 'node:events';
@@ -23,8 +24,9 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
  const freePort=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
  const [port,runtimePort]=await Promise.all([freePort(),freePort()]);
  fs.writeFileSync(root+'/models.json',JSON.stringify({providers:{fixture:{baseUrl:`http://127.0.0.1:${fake.address().port}/v1`,api:'openai-completions',apiKey:'fake',models:[{id:'fixture',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256}]}}}));
-  for(const name of ['policy.yaml','decisions.py'])fs.copyFileSync(project+'/assets/policy/policy/'+name,root+'/policy/'+name);
-  fs.writeFileSync(root+'/policy/policy.yaml',fs.readFileSync(root+'/policy/policy.yaml','utf8').replace('max_steps: 5','max_steps: 100'));
+  const {definition,files}=savedPolicy();
+  fs.writeFileSync(root+'/policy/policy.yaml',definition.replace('max_steps: 5','max_steps: 100'));
+  for(const [name,source] of Object.entries(files))fs.writeFileSync(root+'/policy/'+name,source);
  fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'fs',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,filesystem:{state_directory:root+'/fs-state',isolated_paths:[runPath(root, 'workspace')],passthrough_rw:[root]}}));
  const p=spawnControl(project+'/target/debug/ascout-control-plane',[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
  p.stderr.on('data',b=>fs.appendFileSync(root+'/stderr.log',b));
@@ -122,8 +124,10 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
     assert.deepEqual(finished.map(e=>[e.action_id,e.status,e.result.is_error]),[
       [failedId,'failed',true],[succeededId,'succeeded',false],
     ]);
-    assert.match(finished[0].result.payload,/failure-output[\s\S]*Command exited with code 7/);
-    assert.equal(finished[1].result.payload,'success-output');
+    assert.equal(finished[0].result.payload, null);
+    assert.match(finished[0].result.content[0].text,/failure-output[\s\S]*Command exited with code 7/);
+    assert.equal(finished[1].result.payload, null);
+    assert.equal(finished[1].result.content[0].text,'success-output');
     assert.equal(requests,exitRequest+3);
     assert.equal(fs.readFileSync(runPath(root,'workspace/runs'),'utf8'),'xy');
 

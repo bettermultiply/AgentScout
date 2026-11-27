@@ -223,7 +223,8 @@ export async function createAgentSession(options) {
     send({command:'resolve_pending',branch_id:'authority',operation_id:'operation-1',
         command_id:'resolve-1',generation:1,outcome:{phase:'execute'}});
     const outcome = await expectMessage(m => m.message === 'action_finished' && m.action_kind === 'tool_execution');
-    assert.match(outcome.result.payload, /real-result/);
+    assert.equal(outcome.result.payload, 'real-result');
+    assert.match(outcome.result.content[0].text, /real-result/);
     assert.equal(outcome.status, 'succeeded');
     assert.equal(outcome.action_id, pending.action_id);
     await expectMessage(m => m.message === 'turn_completed');

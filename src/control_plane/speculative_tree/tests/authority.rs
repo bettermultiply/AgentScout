@@ -624,6 +624,39 @@ fn authority_branch_failure_fails_the_run_without_discard() {
 }
 
 #[test]
+fn archiving_branch_removes_only_its_transcript() {
+    let mut tree = tree();
+    tree.branches.insert("candidate".into(), BranchRecord {
+        branch_id: "candidate".into(),
+        environment_id: None,
+        parent_branch_id: Some("authority".into()),
+        role: BranchRole::Candidate,
+        status: BranchStatus::Cleaned,
+        generation: 1,
+        execution_position: Default::default(),
+        chance_id: None,
+        assumption_set: Vec::new(),
+        yield_only: false,
+        yielded_action_ids: Default::default(),
+        version: 0,
+        prediction_version: 0,
+        startup_deadline: None,
+        cleanup_failed: false,
+        execution_state: Default::default(),
+    });
+    tree.authority_branch_id = Some("authority".into());
+    let authority = json!({"role":"user", "content":"task"});
+    tree.transcripts.append("authority".into(), authority.clone());
+    tree.transcripts.fork("candidate", "authority");
+    tree.transcripts.append("candidate".into(), json!({"role":"assistant", "content":"candidate"}));
+
+    tree.take_archivable_branch("candidate").unwrap();
+
+    assert_eq!(tree.transcript_history("authority").collect::<Vec<_>>(), vec![&authority]);
+    assert!(tree.transcript_history("candidate").next().is_none());
+}
+
+#[test]
 fn late_or_duplicate_branch_started_is_ignored() {
     let mut tree = tree();
     for status in [
