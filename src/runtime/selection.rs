@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 
 use super::backend::{Backend, BackendContext, BackendError};
 use super::launch_plan::LaunchFragment;
-use crate::protocol::contract::Operation;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendSelection {
@@ -21,11 +20,8 @@ pub enum BackendOperation {
     Operate,
     Launch,
     EnvironmentOperation,
-    FilesystemFork,
-    FilesystemMark,
-    FilesystemDiff,
-    FilesystemAccept,
-    FilesystemDiscard,
+    MarkEnvironment,
+    ReleaseMark,
     Branch,
     Promote,
     Materialize,
@@ -42,33 +38,10 @@ impl BackendOperation {
     pub(super) fn is_filesystem(self) -> bool {
         matches!(
             self,
-            Self::FilesystemFork
-                | Self::FilesystemMark
-                | Self::FilesystemDiff
-                | Self::FilesystemAccept
-                | Self::FilesystemDiscard
+            Self::MarkEnvironment | Self::ReleaseMark
         )
     }
 
-    pub fn for_operation(operation: &Operation) -> Self {
-        match operation {
-            Operation::MaterializeAuthority => Self::Materialize,
-            Operation::EstablishEnvironment => Self::Establish,
-            Operation::OperateEnvironment { .. } => Self::Operate,
-            Operation::BranchEnvironment { .. } => Self::Branch,
-            Operation::PromoteEnvironment | Operation::AcceptEnvironment { .. } => Self::Promote,
-            Operation::SuspendEnvironment => Self::Suspend,
-            Operation::ResumeEnvironment => Self::Resume,
-            Operation::TerminateEnvironment => Self::Terminate,
-            Operation::CleanupEnvironment => Self::Cleanup,
-            Operation::ToolContext { .. } => Self::ToolContext,
-            Operation::FilesystemFork { .. } => Self::FilesystemFork,
-            Operation::FilesystemMark { .. } => Self::FilesystemMark,
-            Operation::FilesystemDiff { .. } => Self::FilesystemDiff,
-            Operation::FilesystemAccept { .. } => Self::FilesystemAccept,
-            Operation::FilesystemDiscard { .. } => Self::FilesystemDiscard,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

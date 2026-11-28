@@ -22,7 +22,7 @@ Gateway 提供 `establish()` 和 `branch(parent_environment_id, agent)`；协议
 
 `src/bin/ascout-runtime-adapter/config.rs` 读取 Runtime JSON，将旧顶层 `backend` 和 `filesystem` 配置规范化为登记项及有序路由，再用独立的连接配置装配 `RuntimeProxy`。`BackendRegistry` 保存实现入口、接口和能力声明，`BaseRuntime::from_registry` 接收 Runtime 身份及路由策略，检查路由后创建并持有实例。直接提供实例和路由策略的 Rust 调用方使用 `BaseRuntime::with_policy`。`RuntimeProxy` 直接使用 `Arc<BaseRuntime>`，负责连接、请求身份、队列、输出、取消和回执。具体 backend 管理自己的执行资源。节点配置支持内置实现与[独立可执行程序](executable-backend.md)。热加载、多节点接口及独立能力验证仍待实现。
 
-`AgentSupervisor` 为整个 run 启动、检查并回收唯一的 Agent 与 Instrumentation 宿主。Runtime 先准备启动参数并请求 supervisor 启动或复用宿主，再通过 backend 接口启动目标环境的执行资源。宿主句柄锁在调用环境后端之前释放。环境启动失败时保留仍存活的宿主，允许新的操作重试环境启动。同一 `request_id` 重发仍由请求缓存返回原来的结果。
+`AgentSupervisor` 为整个 run 启动、检查并回收唯一的 Agent 与 Instrumentation 宿主。Runtime 先准备启动参数并请求 supervisor 启动或复用宿主，再通过 backend 接口启动目标环境的执行资源。宿主句柄锁在调用环境后端之前释放。环境启动失败时保留仍存活的宿主，允许新的操作重试环境启动。同一 `request_id` 重发只确认接收，control plane 等待或读取原结果。
 
 EOF 时 runtime proxy 关闭队列和 Instrumentation 执行接入并发送取消。`BaseRuntime` 关闭操作受理、回收宿主，再等受理中的操作结束后处理环境。环境执行启动在 Runtime 内受理，已经受理而在关闭中才完成的启动仍进入回收范围。关闭等待后端返回，耗时取决于后端能否及时响应取消。
 
@@ -48,11 +48,11 @@ Agent Session 的复制、打开和切点由 Instrumentation 管理。`Filesyste
 | `establish`（建立） | 环境已经可用才返回完成；多个 Backend 共同建立时按固定顺序逐个建立，失败时回滚已建立的 Backend 并上报 |
 | `operate`（环境内操作） | 返回实际执行的结果；可携带 `agent` 请求启动或复用可信宿主，并启动对应环境的执行资源 |
 | `branch`（派生） | 派生出与父环境、与其他 sibling 互不影响的子环境；失败时回滚已派生的 Backend |
-| `accept_environment`（接受） | 目标已暂停，来源自己的写者已收敛。回执报告 full、已实际移交的 part 结果 ID 或失败 |
+| `accept_environment`（接受） | Full 确认后续使用的环境，状态合并前暂停目标并收敛来源写者。Part 回执报告实际移交的结果或失败 |
 | `suspend`（静止） | 阻止新的环境操作，并说明未完成工作 |
 | `resume`（恢复） | 让原环境重新可用，保持已有状态和隔离边界 |
-| `terminate`（终止） | 不可恢复地停止 Runtime 管理的执行 |
-| `cleanup`（清理） | 回收进程、资源、临时状态、句柄和租约 |
+| `mark_environment` / `release_mark` | 创建或释放 Environment 上按 `mark_id` 标识的分叉基准 |
+| `cleanup_environment`（清理） | 停止受管操作和进程后回收环境资源、临时状态、句柄和租约。失败可重试 |
 
 Backend 接口同时提供不带上下文的旧方法和带 `BackendContext` 的新方法；旧方法默认委托到带上下文方法（反向也是），因此既有单 Backend 实现不需要重写。runtime proxy 一律调用带上下文的方法，把请求身份透传下去。
 
@@ -60,22 +60,22 @@ Backend 接口同时提供不带上下文的旧方法和带 `BackendContext` 的
 
 `Promote` 请求全量接受。`Salvage` 请求按结果 ID 或受管路径移交部分状态。结果 ID 可引用候选已成功完成的工具动作或模型推理。控制面解析工具结果的文件依赖，模型输出使用 `files: []`。也可按 `workspace` 或 `tmp` 挂载范围选择，或传入规范化绝对路径。Policy 可通过 `context.candidate_results` 和 `context.candidate_proposal` 判断交付内容。
 
-Pi 先阻止 parent 和 candidate 启动新调用，回报已在执行边界暂停。control plane 随即要求 Runtime 暂停目标环境。暂停确认后，Pi 等待 candidate 自己已经发出的模型调用收敛。Runtime 再关闭移交期间双方的写入准入，等待来源自己的受管写者，并将获准状态三方合并到目标。Full 成功要覆盖全部受管挂载。文件级 part 按结果检查依赖，仅交付 Runtime 回执 `part_results.results` 列出的结果。每个入选结果的全部文件必须可移交，冲突结果的通知不会送入目标 session。共享状态的 Backend 不重复写入。Runtime 完成移交并恢复目标环境后，Pi 仍在执行边界等待，直到回执应用且 control plane 确认才继续。
+Pi 先阻止 parent 和 candidate 启动新调用，回报已在执行边界暂停。control plane 随即要求 Runtime 暂停目标环境。暂停确认后，Pi 等待 candidate 自己已经发出的模型调用收敛。Runtime 再关闭移交期间双方的写入准入，等待来源自己的受管写者，并将获准状态三方合并到目标。Full 成功要覆盖全部受管挂载。文件级 part 按结果检查依赖，仅交付 Runtime 回执 `part_results.results` 列出的结果。每个入选结果的全部文件必须可移交，冲突结果的通知不会送入目标 session。Backend 支持文件增量移交时合并到父环境。NLE 单独运行时可直接保留来源，组合文件系统时共享的 NLE 状态无需重复写入。Firecracker Full 可保留来源 VM 并接替。Runtime 完成移交并恢复目标环境后，Pi 仍在执行边界等待，直到回执应用且 control plane 确认才继续。
 
-A → B → C 中，内层验证采用 B 的 Chance、真实结果（或 Policy 明确允许的尚未执行等待点）及执行进展。C 只能向 B 的隔离环境移交，且继承未决 Proposal 必须与 B 一致。Full 保留 C 的 session 和后代，将 C 的后续调用绑定到 B 的环境，并由 C 承接 B 的外层 Chance。Part 保留 B 的 session 和路由，向它交付实际接受的结果，随后抛弃 C 和后代。A 的权威 session 和环境不受内层接受影响。外层拒绝丢弃仍依赖 B 的延续，外层接受则再次验证并移交到 A。原来源环境保留到使用它的延续和后代释放为止。
+A → B → C 中，内层验证采用 B 的 Chance、真实结果（或 Policy 明确允许的尚未执行等待点）及执行进展。C 只能向 B 的隔离环境移交，且继承未决 Proposal 必须与 B 一致。Full 保留 C 的 session 和后代，C 使用回执指定的环境并承接 B 的外层 Chance。Part 保留 B 的 session 和路由，向它交付实际接受的结果，随后抛弃 C 和后代。A 的权威 session 和环境不受内层接受影响。外层拒绝丢弃仍依赖 B 的延续，外层接受则再次验证并移交到 A。原来源环境保留到使用它的延续和后代释放为止。
 
-全量接受要求 parent 仍位于原等待点。已停止的 不可晋升的候选可向仍作为 Authority 的原 parent 发起三方冲突检查的部分移交。Firecracker 和独立可执行 Backend 尚无隔离状态合并实现，多个独立隔离 Backend 也无联合提交。本实现只覆盖受管调用和挂载。内存、外部服务以及未受管写入不在移交范围内。文件系统重放可报告回滚失败，回执丢失和进程崩溃仍可能留下待清理或待核查状态。长期写者可能超过现有 Runtime 请求超时。Runtime 尚未为 `bash` 修改文件的调用提供逐动作变更路径发现，Policy 无法据此选择对应的文件依赖。
+全量接受要求 parent 仍位于原等待点。已停止且不可晋升的候选可向仍作为 Authority 的原 parent 发起三方冲突检查的部分移交。Firecracker 和独立可执行 Backend 尚无隔离状态合并实现，多个独立隔离 Backend 也无联合提交。本实现只覆盖受管调用和挂载。内存、外部服务以及未受管写入不在移交范围内。文件系统重放可报告回滚失败，回执丢失和进程崩溃仍可能留下待清理或待核查状态。长期写者可能超过现有 Runtime 请求超时。Runtime 尚未为 `bash` 修改文件的调用提供逐动作变更路径发现，Policy 无法据此选择对应的文件依赖。
 
 ## 4. 顺序与中断
 
-- 每个环境一条执行队列，按到达顺序串行执行；`suspend` / `terminate` 插到队首并打断在飞操作。
+- 每个环境一条执行队列，按到达顺序串行执行；`suspend_environment` 和 `cleanup_environment` 优先排队并打断在飞操作。
 - 在飞操作通过 `CancelHandle` 协作式中断：每次调用 Backend 前检查，已取消就返回 `interrupted`，并把已完成、未执行的 Backend 和已产生的输出如实带上。
 - 多 Backend 的**执行顺序是固定的**（Policy 给出有序列表），不会因为“存在多个连接”就广播。清理按相反顺序执行，先释放依赖其他 Backend 的外层资源。
 
 ## 5. 超时与重试
 
 - control plane 侧 `call_with_context` 等待结果有 30 秒超时；超时返回错误，不假装已完成。
-- 同一 `request_id` 重发按重试处理：runtime proxy 用 `seen` 集合去重，不重复执行。
+- runtime proxy 在连接内核对同一 `request_id` 的内容并返回接收回执，原结果由 control plane 保留。清理错误后可用新请求标识重试，Runtime 继续处理仍未释放的资源。
 - 本文不规定 Backend 内部的超时；是否支持超时、如何收敛由具体 Backend 实现承担，未完成就不能返回完成。
 
 ## 6. 结果与事件

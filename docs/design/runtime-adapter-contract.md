@@ -26,15 +26,16 @@ runtime proxy 可以使用 Runtime 原生隔离、权限控制、代理、拦截
 
 - **`establish_environment`（建立环境）**：从 control plane 指定的环境基础建立可用的隔离环境；
 - **`operate_environment`（环境内操作）**：执行环境级操作，并为运行提供 Agent 与 Instrumentation 的可信宿主；宿主位于 Branch 隔离环境外，由 Runtime 启动、监视和回收。用哪个 Agent 产品与版本由 control plane 决定并作为启动参数给出。工作区访问、shell、受管子程序和效果在对应 Environment 执行。agent supervisor 持有 run 唯一的 Agent 与 Instrumentation 宿主进程。各环境后端负责启动和回收自身的环境执行资源；
-- **`accept_environment`（接受）**：以该 Chance 的直接父级 Environment 为目标，并指定 SpB 的来源 Environment 和 Policy 已接受的方式。目标暂停后，Runtime 等待来源写者并按 Backend 能力移交。回执报告 full、实际接受的 part 结果 ID 或失败。每个文件级 part 结果声明所需文件，只有其依赖得到移交才报告该结果。Full 的执行访问方式指向目标 Environment。Runtime 只能交付控制面指定的接受方式。
+- **`accept_environment`（接受）**：指定 SpB 的来源 Environment 和 Policy 授权的接受方式。向该 Chance 的直接父级 Environment 移交时，Runtime 暂停目标、等待来源写者并按 Backend 能力合并状态。Full 可直接接替并继续使用来源 Environment，包括请求仅确认来源环境接替、或参与的 Backend 均不提供增量合并时。Full 的回执标明胜者随后使用的 Environment 身份和执行访问方式。Part 只交付获准且已实际移交的结果或范围，每个文件级结果的依赖须完整移交。
 - **`suspend_environment`（静止环境）**：阻止新的环境操作，并让正在进行的环境操作完成或返回明确的未完成状态；
 - **`resume_environment`（恢复环境）**：让仍然有效的静止环境继续接受操作，且已有状态和隔离边界保持不变；
-- **`terminate_environment`（终止环境）**：不可恢复地停止环境内由 Runtime 管理的执行；
-- **`cleanup_environment`（清理环境）**：清理 Runtime 管理的进程、资源、临时状态、句柄和租约。
+- **`cleanup_environment`（清理环境）**：先停止环境内的受管操作和进程，再回收环境资源、临时状态、句柄和租约。失败时报告实际状态，允许以新请求标识重试。
 
-环境的基本状态闭环是：建立完成后可用；可用环境可以进入静止状态并再次恢复；可用或静止环境可以终止；终止后完成清理。操作失败或部分完成时，runtime proxy 必须返回环境实际停留的状态，control plane 不能根据预期状态继续推进。
+环境的基本状态闭环是：建立完成后可用；可用环境可以进入静止状态并再次恢复；清理可以从可用或静止状态开始，先停止执行，再完成资源回收。操作失败或部分完成时，runtime proxy 必须返回环境实际停留的状态，control plane 不能根据预期状态继续推进。
 
 ### 2.2 环境派生操作
+
+`mark_environment { mark_id }` 在支持标记的 Environment 中创建分叉基准。`release_mark { mark_id }` 释放同一 Environment 对该标记的引用。标记 ID 由 control plane 提供，Runtime 负责把标记映射到所属 Backend 的资源。
 
 `branch_environment` 默认从父环境状态派生独立子环境。`base_mark_id` 指向该父环境已有的只读标记；派生时不再暂停或读取父环境的可写层。`environment_base: "initial"` 从本轮任务的初始工作区派生，不合入父增量，不兼用标记。两者都使用独立可写层。标记归属 Chance，释放后仅在子环境还引用时保留。它是可选能力，不是所有 Runtime 的前提。
 
@@ -78,17 +79,17 @@ control plane 与 runtime proxy 之间的交互使用 Runtime 创建的环境标
 
 建立初始 Environment 的请求不携带预定环境身份；派生请求携带 Parent 的 `environment_id`、环境基准和启动参数。创建成功的结果中，`environment_id` 表示新建 Environment，而非 Parent。control plane 收到结果后绑定 `BranchRecord.environment_id`，并向已启动的候选会话交付执行地址。创建前允许无绑定，不得填占位身份。失败后若已有需清理的环境，结果仍报告其身份，control plane 保存绑定并执行失败清理。续聊同样发起初始 Environment 请求，并从启动结果取得本次执行地址。后续操作均引用该绑定。control plane 为每次操作分配请求标识；结果和相关事件携带对应的请求标识，以及当时已确定的环境标识；建立开始时尚无环境标识。
 
-重发同一请求标识表示重试同一次操作。runtime proxy 必须识别重试，返回同一逻辑结果，不得因此制造第二个逻辑环境，也不得掩盖第一次操作留下的部分状态。
+同一连接内重发同一请求标识表示等待原操作。runtime proxy 核对请求内容并确认接收，原结果沿该连接交付，由 control plane 关联。每个请求只执行一次，业务失败后重新发起清理使用新的请求标识。
 
 ### 3.2 顺序与中断
 
-同一环境同一时刻只执行一个操作；control plane 可以连续发送请求，runtime proxy 按到达顺序排队执行。`suspend_environment` 和 `terminate_environment` 不受队列限制：它们可以打断正在进行的操作，被打断的操作按失败或部分完成返回，并报告环境实际停留的状态和未完成责任。
+同一环境同一时刻只执行一个操作；control plane 可以连续发送请求，runtime proxy 按到达顺序排队执行。`suspend_environment` 和 `cleanup_environment` 优先排队，并可以打断正在进行的操作，被打断的操作按失败或部分完成返回，并报告环境实际停留的状态和未完成责任。
 
-固定生命周期操作集合不包含单独的取消操作。需要中途停止某个环境的工作时使用 `terminate_environment`；需要让环境停止接受新操作并保留既有状态时使用 `suspend_environment`。
+固定生命周期操作集合不包含单独的取消操作。需要中途停止某个环境的工作时使用 `cleanup_environment`；需要让环境停止接受新操作并保留既有状态时使用 `suspend_environment`。
 
 ### 3.3 超时
 
-等待操作结果的超时由 control plane 掌握。超时后，control plane 可以用同一请求标识重发，由重试语义保证安全；也可以转入终止或清理流程。runtime proxy 不自行判断调用方超时，只需保证重试安全并如实报告环境状态。
+等待操作结果的超时由 control plane 掌握。超时后，control plane 可以用同一请求标识重发，由重试语义保证安全；也可以转入清理流程。runtime proxy 不自行判断调用方超时，只需保证重试安全并如实报告环境状态。
 
 ## 4. 隔离声明
 
@@ -267,7 +268,7 @@ API 检查、声明解析和 runtime proxy 自报结果只提供接入信息。�
 
 ### 7.3 失败收敛
 
-以下情况不能被报告为成功：环境尚未建立完成、静止或终止请求尚未收敛、cleanup 只删除了 metadata、恢复请求尚未让环境重新可用，或只确认了请求已经发送。环境层结果也不能冒充 Branch accept、discard、commit 或 winner 转换结果。
+以下情况不能被报告为成功：环境尚未建立完成、静止或清理请求尚未收敛、cleanup 只删除了 metadata、恢复请求尚未让环境重新可用，或只确认了请求已经发送。环境层结果也不能冒充 Branch accept、discard、commit 或 winner 转换结果。
 
 如果隔离依赖拦截，拦截必须发生在受保护操作产生影响之前，并覆盖声明范围内的入口。无法可靠识别或拦截的路径不能被纳入已验证保证；拦截失败时必须拒绝、阻断或返回明确的部分完成/失败结果。
 

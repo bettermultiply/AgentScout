@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Condvar;
 use crate::protocol::contract::{EnvironmentState, ExecutionAccess};
 use crate::runtime::backend::{BackendContext, BackendError, CancelHandle};
 use crate::runtime::execution_wire::{self as wire, Body, Message};
@@ -378,6 +379,25 @@ impl Commands {
         Ok(PausedAdmission {
             commands: self,
             environments,
+        })
+    }
+
+    pub(super) fn pause_for_cleanup(
+        &self,
+        environment: &str,
+    ) -> Result<PausedAdmission<'_>, &'static str> {
+        let mut table = self.entries.lock().unwrap();
+        if table.draining.contains(environment) || !table.paused.insert(environment.to_owned()) {
+            return Err("environment execution is already gated");
+        }
+        for ((owner, _), entry) in &table.entries {
+            if owner == environment {
+                entry.cancel.cancel();
+            }
+        }
+        Ok(PausedAdmission {
+            commands: self,
+            environments: vec![environment.to_owned()],
         })
     }
 

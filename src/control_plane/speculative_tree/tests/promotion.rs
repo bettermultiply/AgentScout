@@ -201,18 +201,16 @@ fn mismatch_discards_and_cleans_candidate() {
     let capabilities = RuntimeCapabilities::default();
     let actions = tree.progress(&capabilities).unwrap();
     let (id, operation) = actions.operations.into_iter().next().unwrap();
-    assert!(matches!(operation, ControlOperation::Terminate(branch) if branch == "candidate"));
+    assert!(matches!(operation, ControlOperation::Cleanup(branch) if branch == "candidate"));
     tree.complete_work(id, Err("Runtime busy".into())).unwrap();
     assert_eq!(tree.branches["candidate"].cleanup_state, CleanupState::Failed);
     assert!(!tree.task_writers_drained());
     assert!(tree.retry_cleanup().unwrap().is_empty());
     let actions = tree.progress(&capabilities).unwrap();
     let (id, operation) = actions.operations.into_iter().next().unwrap();
-    assert!(matches!(operation, ControlOperation::Terminate(branch) if branch == "candidate"));
-    let actions = tree.complete_work(id, Ok(ControlResult::Completed)).unwrap();
-    let (id, operation) = actions.operations.into_iter().next().unwrap();
     assert!(matches!(operation, ControlOperation::Cleanup(branch) if branch == "candidate"));
-    tree.complete_work(id, Ok(ControlResult::Completed)).unwrap();
+    let actions = tree.complete_work(id, Ok(ControlResult::Completed)).unwrap();
+    assert!(actions.operations.is_empty());
     assert_eq!(tree.branches["candidate"].cleanup_state, CleanupState::Done);
     assert!(tree.task_writers_drained());
 }

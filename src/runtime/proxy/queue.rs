@@ -113,19 +113,9 @@ impl Queue {
                 _ => "failed",
             });
             if result.status == ResultStatus::Failed { crate::telemetry::finish(&span, &Err::<(), _>(())); }
-            {
-                let evicted = shared
-                    .results
-                    .lock()
-                    .unwrap()
-                    .insert(request.request_id.clone(), result.clone());
-                // Execution identities survive eviction of the larger result payload.
-                let _ = evicted;
-            }
             if let Some((_, completed)) = shared.seen.lock().unwrap().get_mut(&request.request_id) {
                 *completed = true;
             }
-            shared.result_signal.notify_all();
             if let Some(state) = result.environment_state {
                 shared.set_known(&result.environment_id, state);
             }

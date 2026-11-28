@@ -82,7 +82,7 @@ Pi 接入在每个 Branch 内保存模型 action 队列：模型推理前把 `ac
 
 Tree 在 `admit` 通过时创建 Chance；`branch_created` 的 `chance_id` 与 `chance_created` 使用同一个不透明 id，初始权威 Branch 为 null。speculation_kind 在创建入口按父 action 的现有 ActionKind 填写，无法关联时为 null。没有 Runtime 嵌套身份报告，parent_environment 为 null，不能拿逻辑 Parent 冒充环境嵌套。Branch 的 Environment 绑定由 control plane 和 Runtime 生命周期真实维护，不能由内部资源共享推导。Failed 不足以判断独立 Environment 是否仍存在，返回 null；Cleaned 表示该 Branch 已不拥有独立 Environment。
 
-Tree 的 insert_branch、change_status、change_authority、record_runtime_state / emit_environment 是创建、生命周期、角色与环境事件入口。入口修改状态时将事实放入 Tree 的 pending_observations，控制循环通过 drain_observations 取走并交给 Ledger，不依赖 HTTP 或文件格式。状态转换入口提供原因；裁定淘汰时立即记录 Discarded，`cleanup_state_changed` 单独记录资源清理进度与失败原因。对话提示、模型用量、工具完成与 run_status 保持原有来源，通过 Ledger 追加。清理成功来自 Runtime Cleaned；Runtime Failed 只发布失败状态，尚不能从现有状态区分 terminate、cleanup 或其他操作失败，不伪造 environment_cleaned 失败结果。
+Tree 的 insert_branch、change_status、change_authority、record_runtime_state / emit_environment 是创建、生命周期、角色与环境事件入口。入口修改状态时将事实放入 Tree 的 pending_observations，控制循环通过 drain_observations 取走并交给 Ledger，不依赖 HTTP 或文件格式。状态转换入口提供原因；裁定淘汰时立即记录 Discarded，`cleanup_state_changed` 单独记录资源清理进度与失败原因。对话提示、模型用量、工具完成与 run_status 保持原有来源，通过 Ledger 追加。清理成功来自 Runtime Cleaned；Runtime Failed 只发布失败状态，尚不能从现有状态区分 cleanup 或其他操作失败，不伪造 environment_cleaned 失败结果。
 
 Ledger 复用 events.jsonl：观察事件记录为 {message: "observation", observation: 公共事件}，与 record 的原始事实和 archive_branch 的归档记录区分。采用同一文件便于一并检查控制事实和观察事实，保留 record / archive_branch 的职责；不逐次保存完整树，不承诺完整 Tree 崩溃恢复。Promote 与消息引用可以提供有限消息定位依据；2026-11-16 确认当前不做 Ledger 历史查询索引、活动状态重建与恢复工具，不影响已有保存及正常 resume。append_observation 在追加时分配连续序号；文件写入失败返回错误，不发布内存事件也不推进已保存序号，报告历史不完整。普通观察写入不自动重试；已退出 Tree 的 Branch 归档按 [UI Projection 开发说明](ui-projection.md) 安全恢复追加边界后重试一次，最终失败先报警再释放。
 

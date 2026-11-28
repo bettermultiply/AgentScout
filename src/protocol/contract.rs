@@ -47,7 +47,6 @@ pub enum Content {
 pub enum FollowUp {
     Suspend,
     Resume,
-    Terminate,
     Cleanup,
 }
 
@@ -139,8 +138,8 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<AgentLaunch>,
     },
-    PromoteEnvironment,
     AcceptEnvironment {
+        /// Full acceptance can continue in the source if no state transfer is needed.
         source_environment_id: String,
         full: bool,
         /// None means Policy did not authorize part. Empty means results only.
@@ -151,36 +150,12 @@ pub enum Operation {
     },
     SuspendEnvironment,
     ResumeEnvironment,
-    TerminateEnvironment,
     CleanupEnvironment,
     ToolContext {
         tool_name: String,
     },
-    FilesystemFork {
-        parent_snapshot_id: String,
-        child_snapshot_id: String,
-        path_scope: Vec<PathScope>,
-    },
-    FilesystemMark {
-        snapshot_id: String,
-        mark_id: String,
-        path_scope: Vec<PathScope>,
-    },
-    FilesystemDiff {
-        base_snapshot_id: String,
-        source_snapshot_id: String,
-        path_scope: Vec<PathScope>,
-    },
-    FilesystemAccept {
-        base_snapshot_id: String,
-        source_snapshot_id: String,
-        target_snapshot_id: String,
-        path_scope: Vec<PathScope>,
-    },
-    FilesystemDiscard {
-        snapshot_id: String,
-        path_scope: Vec<PathScope>,
-    },
+    MarkEnvironment { mark_id: String },
+    ReleaseMark { mark_id: String },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

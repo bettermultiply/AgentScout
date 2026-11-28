@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::Value;
 
 use crate::protocol::contract::{
-    BackendOutput, BackendState, CommandOutput, EnvironmentState, FilesystemResult, Operation,
+    BackendOutput, BackendState, CommandOutput, EnvironmentState, FilesystemResult,
     RuntimeCapabilities,
 };
 use crate::runtime::launch_plan::LaunchFragment;
@@ -330,15 +330,12 @@ pub trait Backend: Send + Sync {
             .map(|output| BackendExecution::single(self.backend_id(), output))
     }
 
-    fn filesystem_operation(
-        &self,
-        _context: &BackendContext,
-        _operation: &Operation,
-        _cancel: &CancelHandle,
-    ) -> Result<FilesystemResult, BackendError> {
-        Err(BackendError::new(
-            "filesystem operation is unsupported by this Backend",
-        ))
+    fn mark_environment(&self, _context: &BackendContext, _mark_id: &str) -> Result<bool, BackendError> {
+        Ok(false)
+    }
+
+    fn release_mark(&self, _context: &BackendContext, _mark_id: &str) -> Result<(), BackendError> {
+        Ok(())
     }
 
     fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError>;
@@ -354,6 +351,10 @@ pub trait Backend: Send + Sync {
     }
 
     fn acceptance_state_is_shared(&self) -> bool {
+        false
+    }
+
+    fn supports_state_transfer(&self) -> bool {
         false
     }
 

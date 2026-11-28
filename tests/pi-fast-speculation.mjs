@@ -122,7 +122,7 @@ for (const scenario of ['hit','miss','bind']) test(`candidate environment ${scen
     const model = index(candidate, 'action_started', 'model_inference');
     assert.ok(model >= 0);
     const operations = name => rows.findIndex(e => e.event?.payload?.operation?.operation === name);
-    const mark = operations('filesystem_mark');
+    const mark = operations('mark_environment');
     const parentStart = index('authority', 'action_started', 'tool_execution');
     assert.ok(mark >= 0 && mark < parentStart);
     const branch = operations('branch_environment');

@@ -220,12 +220,7 @@ impl Backend for FilesystemBackend {
             let state = self.environment()?;
             Self::resolve_environment(&state, parent)?.scopes
         };
-        let operation = Operation::FilesystemFork {
-            parent_snapshot_id: parent.into(),
-            child_snapshot_id: child.into(),
-            path_scope: scopes.clone(),
-        };
-        self.with_filesystem_execution(&BackendContext::new(parent), &operation, |_| {
+        self.with_quiesced_writers(parent, || {
             self.fork(parent, child, &scopes)
         })
         .map(|_| ())
@@ -344,6 +339,10 @@ impl Backend for FilesystemBackend {
             ));
         }
         Ok(())
+    }
+
+    fn supports_state_transfer(&self) -> bool {
+        true
     }
 
     fn accept_state(
@@ -490,16 +489,8 @@ impl Backend for FilesystemBackend {
             .unwrap_or_default()
     }
 
-    fn filesystem_operation(
-        &self,
-        context: &BackendContext,
-        operation: &Operation,
-        cancel: &CancelHandle,
-    ) -> Result<FilesystemResult, BackendError> {
-        if cancel.is_cancelled() {
-            return Err(BackendError::interrupted());
-        }
-        let name = Self::operation_name(operation);
+    fn mark_environment(&self, context: &BackendContext, mark_id: &str) -> Result<bool, BackendError> {
+        let name = "mark_environment";
         if let Some(record) = self.replay(&context.operation_id, name, context.generation)? {
             if record.status == "failed" {
                 return Err(BackendError::new(
@@ -508,48 +499,11 @@ impl Backend for FilesystemBackend {
                         .unwrap_or_else(|| "filesystem operation failed".to_string()),
                 ));
             }
-            return Ok(record.result);
+            return Ok(record.result.confirmation.metadata_durable);
         }
-        let result =
-            self.with_filesystem_execution(context, operation, |context| match operation {
-                Operation::FilesystemFork {
-                    parent_snapshot_id,
-                    child_snapshot_id,
-                    path_scope,
-                } => self.fork(parent_snapshot_id, child_snapshot_id, path_scope),
-                Operation::FilesystemMark {
-                    snapshot_id,
-                    mark_id,
-                    path_scope,
-                } => self.mark(snapshot_id, mark_id, path_scope),
-                Operation::FilesystemDiff {
-                    base_snapshot_id,
-                    source_snapshot_id,
-                    path_scope,
-                } => self.diff(base_snapshot_id, source_snapshot_id, path_scope),
-                Operation::FilesystemAccept {
-                    base_snapshot_id,
-                    source_snapshot_id,
-                    target_snapshot_id,
-                    path_scope,
-                } => self.accept(
-                    base_snapshot_id,
-                    source_snapshot_id,
-                    target_snapshot_id,
-                    path_scope,
-                    context.target_mount_pid,
-                    context.target_mount_namespace,
-                ),
-                Operation::FilesystemDiscard {
-                    snapshot_id,
-                    path_scope,
-                } => self.discard(snapshot_id, path_scope),
-                _ => {
-                    return Err(BackendError::new(
-                        "filesystem dispatch requires a filesystem operation",
-                    ));
-                }
-            });
+        let result = self.with_quiesced_writers(&context.environment_id, || {
+            self.mark(&context.environment_id, mark_id, &[])
+        });
         match result {
             Ok(result) => {
                 if let Err(error) = self.remember(
@@ -565,7 +519,7 @@ impl Backend for FilesystemBackend {
                     error.add_cleanup_failure("filesystem", "operation record persistence");
                     return Err(error);
                 }
-                Ok(result)
+                Ok(result.confirmation.metadata_durable)
             }
             Err(mut error) => {
                 if let Err(remember) = self.remember(
@@ -583,5 +537,13 @@ impl Backend for FilesystemBackend {
                 Err(error)
             }
         }
+    }
+    fn release_mark(&self, context: &BackendContext, mark_id: &str) -> Result<(), BackendError> {
+        let snapshot = self.lock()?.environments.get(&context.environment_id)
+            .and_then(|environment| environment.marks.get(mark_id)).cloned();
+        if let Some(snapshot) = snapshot {
+            self.discard(&snapshot, &[])?;
+        }
+        Ok(())
     }
 }

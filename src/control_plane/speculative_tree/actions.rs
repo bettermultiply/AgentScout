@@ -48,7 +48,6 @@ pub enum ControlOperation {
     SuspendAcceptance(String),
     ResumeAcceptance(String),
     Promote(String, Value),
-    Terminate(String),
     Cleanup(String),
     Rebalance,
 }
@@ -66,7 +65,7 @@ impl ControlOperation {
             Self::ReleaseMark(branch, _) => Some(branch),
             Self::Establish(command) => Some(command.branch_id()),
             Self::Validate(id) | Self::Dispose(id, _) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
-            | Self::Promote(id, _) | Self::Terminate(id) | Self::Cleanup(id) => {
+            | Self::Promote(id, _) | Self::Cleanup(id) => {
                 Some(id)
             }
         }
@@ -541,18 +540,9 @@ impl SpeculativeTree {
             ControlOperation::Promote(candidate, record) => {
                 self.complete_promote(candidate, record, result, &mut actions)?;
             }
-            ControlOperation::Terminate(branch) => {
-                self.complete_terminate_or_cleanup(
-                    &branch,
-                    RuntimeExecutionState::Terminated,
-                    result,
-                    &mut actions,
-                )?;
-            }
             ControlOperation::Cleanup(branch) => {
-                self.complete_terminate_or_cleanup(
+                self.complete_cleanup(
                     &branch,
-                    RuntimeExecutionState::Cleaned,
                     result,
                     &mut actions,
                 )?;
@@ -1528,7 +1518,13 @@ impl SpeculativeTree {
                     *reuse_tool_result = reuse;
                     let parent = self.chance_parent(self.branch(&candidate)?);
                     *parent_branch_id = parent.filter(|parent| Some(*parent) != self.authority_branch_id.as_deref()).map(str::to_owned);
-                    *execution_access = access;
+                    if !part && access.as_ref().is_some_and(|access| {
+                        self.branches[&candidate].environment_id() == Some(&access.environment_id)
+                    }) {
+                        record["kept_source_environment"] = json!(true);
+                    } else {
+                        *execution_access = access;
+                    }
                 }
                 record["disposition"] = if part {
                     json!("Salvage")
@@ -1575,10 +1571,9 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    fn complete_terminate_or_cleanup(
+    fn complete_cleanup(
         &mut self,
         branch: &str,
-        state: RuntimeExecutionState,
         result: Result<ControlResult, String>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
@@ -1590,10 +1585,7 @@ impl SpeculativeTree {
             }));
             return Ok(());
         }
-        self.record_runtime_state(branch, state)?;
-        if state == RuntimeExecutionState::Terminated {
-            self.schedule(ControlOperation::Cleanup(branch.to_string()), actions);
-        }
+        self.record_runtime_state(branch, RuntimeExecutionState::Cleaned)?;
         Ok(())
     }
 
@@ -1775,7 +1767,7 @@ impl SpeculativeTree {
                     && !matches!(
                         branch.execution_state.runtime,
                         RuntimeExecutionState::Cleaned
-                            | RuntimeExecutionState::TerminationRequested
+                            | RuntimeExecutionState::CleanupRequested
                     )
                     && !self.work_operations()
                         .any(|work| work.branch() == Some(branch.branch_id.as_str()))
@@ -1783,8 +1775,8 @@ impl SpeculativeTree {
             .map(|branch| branch.branch_id.clone())
             .collect();
         for branch in clean {
-            self.record_runtime_state(&branch, RuntimeExecutionState::TerminationRequested)?;
-            self.schedule(ControlOperation::Terminate(branch), &mut actions);
+            self.record_runtime_state(&branch, RuntimeExecutionState::CleanupRequested)?;
+            self.schedule(ControlOperation::Cleanup(branch), &mut actions);
         }
         Ok(actions)
     }

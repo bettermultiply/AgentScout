@@ -225,18 +225,13 @@ fn persistence_failures_are_reported_and_locks_are_released() {
 
     backend.inject_operation_persist_failure(true);
     let context = BackendContext {
-        operation_id: "persist-failure-fork".into(),
+        operation_id: "persist-failure-mark".into(),
         generation: 1,
         environment_id: "root".into(),
         ..BackendContext::default()
     };
-    let operation = Operation::FilesystemFork {
-        parent_snapshot_id: "root".into(),
-        child_snapshot_id: "child".into(),
-        path_scope: vec![],
-    };
     let error = backend
-        .filesystem_operation(&context, &operation, &CancelHandle::default())
+        .mark_environment(&context, "baseline")
         .unwrap_err();
     assert!(
         error
@@ -250,8 +245,7 @@ fn persistence_failures_are_reported_and_locks_are_released() {
             .any(|value| value.contains("operation record"))
     );
     backend.inject_operation_persist_failure(false);
-    backend.terminate("child").unwrap();
-    backend.discard("child", &[]).unwrap();
+    backend.release_mark(&context, "baseline").unwrap();
 
     backend.inject_persist_delay(500);
     let worker = backend.clone();

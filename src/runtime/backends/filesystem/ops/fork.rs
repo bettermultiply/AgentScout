@@ -131,8 +131,8 @@ impl FilesystemBackend {
         let parent = Self::resolve_environment(&state, parent)?;
         let mark = match (environment_base, mark_id) {
             (EnvironmentBase::Initial, None) => None,
-            (EnvironmentBase::Parent, Some(id)) if parent.marks.values().any(|value| value == id) => {
-                Some(state.snapshots.get(id).filter(|mark| mark.read_only)
+            (EnvironmentBase::Parent, Some(id)) => {
+                Some(parent.marks.get(id).and_then(|snapshot| state.snapshots.get(snapshot)).filter(|mark| mark.read_only)
                     .ok_or_else(|| BackendError::new("missing read-only base mark"))?)
             }
             _ => return Err(BackendError::new("invalid branch workspace base")),

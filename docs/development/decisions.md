@@ -12,6 +12,10 @@
 
 自定义 `predict` 可声明 `defaults`。Proposal 省略的模型、思考档位和候选指引从同组补齐，显式值优先，显式 `null` 清除默认值。轻量 `policy.json` 记录候选默认值和处置模式供 `--resume` 沿用。Coding 的快模型选项移入 `predict.defaults`，验证通过候选清除三项以沿用权威模型和思考档位，并且不注入失败指引。
 
+## 第 4 步：简化 control plane 与 Runtime 协议
+
+两个进程继续通过 runtime proxy 通信。环境标记使用 `mark_environment` 和 `release_mark`，文件系统快照操作留在 Backend 内。`accept_environment` 统一承载 Full 与 Part，Full 回执确认合并后的目标或接替的来源。`cleanup_environment` 依次停止受管执行并回收资源，失败可用新请求重试。runtime proxy 保留连接内身份去重并只发送一次业务结果，control plane 按请求 ID 关联。Instrumentation 执行连接继续支持取消、终态确认和工具输出重放。
+
 ## Policy 全局调度、命名局部规则组与准入契约
 
 `select` 和 `rebalance` 读取整棵树，置于顶层。按操作组织的局部规则组在一个 Chance 的整个生命周期内提供一致的配置和函数。按声明次序准入，保留一个操作对应至多一个 Chance 的语义。元信息用本地 `include`／`exclude` 判断，只有需要上下文或算法判断的规则才配置 `check`，由此省去常见路径的 Python IPC。依赖模型和 Runtime 能力由 `requires` 在启动时集中校验，省去每个执行边界的重复判断。

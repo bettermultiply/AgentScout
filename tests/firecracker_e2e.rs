@@ -208,9 +208,6 @@ impl AdapterHarness {
     fn terminate_and_cleanup(&self, environment_id: &str) {
         let _ = self
             .session
-            .call(environment_id, Operation::TerminateEnvironment);
-        let _ = self
-            .session
             .call(environment_id, Operation::CleanupEnvironment);
     }
 }
@@ -415,18 +412,12 @@ fn real_microvm_completes_the_full_lifecycle_over_vsock() {
         "inherited",
     );
 
-    let terminated = harness
-        .session
-        .call(environment, Operation::TerminateEnvironment)
-        .unwrap();
-    assert_completed_in_state(&terminated, EnvironmentState::Terminated);
-    harness.assert_no_firecracker_process(environment);
-
     let cleaned = harness
         .session
         .call(environment, Operation::CleanupEnvironment)
         .unwrap();
     assert_completed_in_state(&cleaned, EnvironmentState::Cleaned);
+    harness.assert_no_firecracker_process(environment);
     assert_state_directory_has_no_environment(&harness.state_directory, environment);
 }
 

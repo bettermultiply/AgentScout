@@ -633,12 +633,12 @@ fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
         branch_environment: true,
         ..Default::default()
     };
-    let termination = tree.progress(&capabilities).unwrap();
-    let [(terminate, ControlOperation::Terminate(_))] = termination.operations.as_slice() else {
-        panic!("expected environment termination");
+    let cleanup = tree.progress(&capabilities).unwrap();
+    let [(clean, ControlOperation::Cleanup(_))] = cleanup.operations.as_slice() else {
+        panic!("expected environment cleanup");
     };
 
-    // The external Shutdown arrives while the authority environment is being terminated.
+    // The external Shutdown arrives while the authority environment is being cleaned.
     let commands = lifecycle.cancel(&mut tree, true).unwrap();
     for command in &commands {
         let AgentCommand::Abort {
@@ -660,12 +660,6 @@ fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
         })
         .unwrap();
     }
-    let cleanup = tree
-        .complete_work(*terminate, Ok(ControlResult::Completed))
-        .unwrap();
-    let [(clean, ControlOperation::Cleanup(_))] = cleanup.operations.as_slice() else {
-        panic!("expected environment cleanup");
-    };
     tree.complete_work(*clean, Ok(ControlResult::Completed))
         .unwrap();
     assert_eq!(
@@ -1372,9 +1366,7 @@ fn cancelled_creation_keeps_late_resource_for_cleanup() {
         ..Default::default()
     };
     let progress = tree.progress(&capabilities).unwrap();
-    let (terminate, _) = progress.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Terminate(id) if id == &child)).expect("late resource must be terminated");
-    let cleanup = tree.complete_work(*terminate, Ok(ControlResult::Completed)).unwrap();
-    let (cleanup, _) = cleanup.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Cleanup(id) if id == &child)).expect("terminated resource must be cleaned");
+    let (cleanup, _) = progress.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Cleanup(id) if id == &child)).expect("late resource must be cleaned");
     tree.complete_work(*cleanup, Ok(ControlResult::Completed)).unwrap();
     assert_eq!(tree.branches[&child].execution_state.runtime, RuntimeExecutionState::Cleaned);
 }

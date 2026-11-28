@@ -1,8 +1,7 @@
 
 use super::*;
 
-const RESULT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
-use super::result::{can_accept, filesystem_failure_reason, result as make_result};
+use super::result::{can_accept, result as make_result};
 use crate::protocol::contract::*;
 use crate::runtime::backend::*;
 
@@ -41,7 +40,7 @@ impl Shared {
         request.trace_context = carrier;
         {
             let mut seen = self.seen.lock().unwrap();
-            if let Some((original, completed)) = seen.get(&request.request_id) {
+            if let Some((original, _)) = seen.get(&request.request_id) {
                 if original != &fingerprint {
                     let _ = self.out.send(AdapterMessage::Rejected {
                         request_id: request.request_id.clone(),
@@ -49,35 +48,10 @@ impl Shared {
                     });
                     return;
                 }
-                let completed = *completed;
+                // The original result is delivered to the control plane on this connection.
                 let _ = self.out.send(AdapterMessage::Received {
                     request_id: request.request_id.clone(),
                 });
-                drop(seen);
-                let results = self.results.lock().unwrap();
-                if completed && results.get(&request.request_id).is_none() {
-                    let mut result = make_result(&request, ResultStatus::Failed, None, false);
-                    result.reason =
-                        Some("original result expired; request will not execute again".into());
-                    let _ = self.out.send(AdapterMessage::Result(result));
-                    return;
-                }
-                let (_results, timeout) = self
-                    .result_signal
-                    .wait_timeout_while(results, RESULT_WAIT_TIMEOUT, |cache| {
-                        cache.get(&request.request_id).is_none()
-                    })
-                    .unwrap();
-                if timeout.timed_out() {
-                    eprintln!(
-                        "adapter: retry for {} timed out waiting for the original result",
-                        request.request_id
-                    );
-                    return;
-                }
-                if let Some(result) = _results.get(&request.request_id) {
-                    let _ = self.out.send(AdapterMessage::Result(result));
-                }
                 return;
             }
             if let Some(reason) = seen.admission_error(&request.request_id) {
@@ -95,7 +69,7 @@ impl Shared {
         let queue = self.queue_for(&request.environment_id);
         let preempt = matches!(
             &request.operation,
-            Operation::SuspendEnvironment | Operation::TerminateEnvironment
+            Operation::SuspendEnvironment | Operation::CleanupEnvironment
         );
         queue.enqueue(request, preempt);
     }
@@ -126,37 +100,22 @@ impl Shared {
             Err(reason) => return self.reasoned_failure(request, None, reason),
         };
         let mut environments = vec![environment_id.to_owned()];
-        match &request.operation {
-            Operation::AcceptEnvironment {
-                source_environment_id,
-                ..
-            } => environments.push(source_environment_id.clone()),
-            Operation::FilesystemAccept {
-                source_snapshot_id,
-                target_snapshot_id,
-                ..
-            } => {
-                environments.extend([source_snapshot_id.clone(), target_snapshot_id.clone()]);
-            }
-            Operation::FilesystemFork {
-                parent_snapshot_id,
-                child_snapshot_id,
-                ..
-            } => {
-                environments.extend([parent_snapshot_id.clone(), child_snapshot_id.clone()]);
-            }
-            Operation::FilesystemMark { snapshot_id, .. }
-            | Operation::FilesystemDiscard { snapshot_id, .. } => {
-                environments.push(snapshot_id.clone())
-            }
-            _ => {}
+        if let Operation::AcceptEnvironment { source_environment_id, .. } = &request.operation
+            && source_environment_id != environment_id
+        {
+            environments.push(source_environment_id.clone());
         }
         let _admission = match self.runtime.admit_control(environments) {
             Ok(admission) => admission,
             Err(reason) => return self.reasoned_failure(request, None, reason),
         };
-        let state = self.runtime.state(environment_id);
         let context = operation_context(environment_id, request);
+        // Cleanup must cancel writers before querying a Backend's state.
+        let state = if matches!(request.operation, Operation::CleanupEnvironment) {
+            None
+        } else {
+            self.runtime.state(environment_id)
+        };
         match &request.operation {
             Operation::MaterializeAuthority => match self.runtime.materialize(&context) {
                 Ok(filesystem) => {
@@ -181,9 +140,6 @@ impl Shared {
             Operation::BranchEnvironment { agent, .. } => {
                 self.execute_branch(environment_id, request, state, &context, agent.as_ref())
             }
-            Operation::PromoteEnvironment => {
-                self.execute_promote(environment_id, request, state, &context)
-            }
             Operation::AcceptEnvironment {
                 source_environment_id,
                 full,
@@ -197,8 +153,12 @@ impl Shared {
                         "Runtime execution admission is unavailable",
                     );
                 };
+                let mut environments = vec![environment_id];
+                if source_environment_id != environment_id {
+                    environments.push(source_environment_id);
+                }
                 let admission =
-                    match commands.pause_admission(&[environment_id, source_environment_id]) {
+                    match commands.pause_admission(&environments) {
                         Ok(admission) => admission,
                         Err(reason) => return self.reasoned_failure(request, state, reason),
                     };
@@ -210,9 +170,11 @@ impl Shared {
                     *target_suspended,
                     |id| admission.wait(id),
                 ) {
-                    Ok(filesystem) => {
-                        let actual = self.runtime.state(environment_id);
-                        let mut result = self.success(request, actual, can_accept(actual));
+                    Ok((accepted, filesystem)) => {
+                        let actual = self.runtime.state(accepted);
+                        let mut result = self.success_for_environment(
+                            request, accepted, actual, can_accept(actual),
+                        );
                         result.filesystem = Some(filesystem);
                         result
                     }
@@ -225,11 +187,8 @@ impl Shared {
             Operation::ResumeEnvironment => {
                 self.execute_resume(environment_id, request, state, &context)
             }
-            Operation::TerminateEnvironment => {
-                self.execute_terminate(environment_id, request, state, &context)
-            }
             Operation::CleanupEnvironment => {
-                self.execute_cleanup(environment_id, request, state, &context)
+                self.execute_cleanup(environment_id, request, &context)
             }
             Operation::ToolContext { tool_name } => self.execute_tool_context(
                 environment_id,
@@ -239,13 +198,15 @@ impl Shared {
                 tool_name,
                 cancel,
             ),
-            Operation::FilesystemFork { .. }
-            | Operation::FilesystemMark { .. }
-            | Operation::FilesystemDiff { .. }
-            | Operation::FilesystemAccept { .. }
-            | Operation::FilesystemDiscard { .. } => {
-                self.execute_filesystem(environment_id, request, state, &context, cancel)
-            }
+            Operation::MarkEnvironment { mark_id } => match self.runtime.mark_environment(&context, mark_id) {
+                Ok(true) => self.success(request, state, can_accept(state)),
+                Ok(false) => self.unsupported(request, state, "environment does not support marks".into()),
+                Err(error) => self.backend_error(request, environment_id, error),
+            },
+            Operation::ReleaseMark { mark_id } => match self.runtime.release_mark(&context, mark_id) {
+                Ok(()) => self.success(request, state, can_accept(state)),
+                Err(error) => self.backend_error(request, environment_id, error),
+            },
         }
     }
 
@@ -362,25 +323,6 @@ impl Shared {
         }
     }
 
-    fn execute_promote(
-        &self,
-        environment_id: &str,
-        request: &OperationRequest,
-        state: Option<EnvironmentState>,
-        context: &BackendContext,
-    ) -> OperationResult {
-        if state != Some(EnvironmentState::Available) {
-            return self.not_applicable(request, state, "environment cannot be promoted");
-        }
-        match self.runtime.promote_with_context(context) {
-            Ok(()) => {
-                let actual = self.runtime.state(environment_id);
-                self.success(request, actual, can_accept(actual))
-            }
-            Err(error) => self.backend_error(request, environment_id, error),
-        }
-    }
-
     fn execute_suspend(
         &self,
         environment_id: &str,
@@ -426,65 +368,26 @@ impl Shared {
         }
     }
 
-    fn execute_terminate(
-        &self,
-        environment_id: &str,
-        request: &OperationRequest,
-        state: Option<EnvironmentState>,
-        context: &BackendContext,
-    ) -> OperationResult {
-        if matches!(
-            state,
-            Some(EnvironmentState::Terminated | EnvironmentState::Cleaned)
-        ) {
-            let mut result = self.success(request, state, false);
-            result.follow_up = vec![FollowUp::Cleanup];
-            return result;
-        }
-        if state.is_none() {
-            return self.unknown_environment(request);
-        }
-        if !matches!(
-            state,
-            Some(
-                EnvironmentState::Available
-                    | EnvironmentState::Suspended
-                    | EnvironmentState::PartiallyAvailable
-            )
-        ) {
-            return self.not_applicable(request, state, "environment cannot be terminated");
-        }
-        match self.runtime.terminate_with_context(context) {
-            Ok(()) => {
-                let mut result = self.success(request, self.runtime.state(environment_id), false);
-                result.follow_up = vec![FollowUp::Cleanup];
-                result
-            }
-            Err(error) => self.backend_error(request, environment_id, error),
-        }
-    }
-
     fn execute_cleanup(
         &self,
         environment_id: &str,
         request: &OperationRequest,
-        state: Option<EnvironmentState>,
         context: &BackendContext,
     ) -> OperationResult {
-        if state.is_none() {
-            return self.not_applicable(request, None, "unknown environment");
+        if self.known.lock().unwrap().get(environment_id) == Some(&EnvironmentState::Cleaned) {
+            return self.success(request, Some(EnvironmentState::Cleaned), false);
         }
-        if state == Some(EnvironmentState::Cleaned) {
-            return self.success(request, state, false);
+        let admission = self.commands.as_ref()
+            .map(|commands| commands.pause_for_cleanup(environment_id))
+            .transpose();
+        let admission = match admission {
+            Ok(admission) => admission,
+            Err(reason) => return self.reasoned_failure(request, None, reason),
+        };
+        if let Some(admission) = &admission {
+            admission.wait(environment_id);
         }
-        if state != Some(EnvironmentState::Terminated) {
-            return self.not_applicable(
-                request,
-                state,
-                "cleanup requires a terminated environment",
-            );
-        }
-        match self.runtime.cleanup_with_context(context) {
+        match self.runtime.cleanup_environment(context) {
             // Cleanup may remove the backend record. Its receipt suffices to confirm release.
             Ok(()) => self.success(request, Some(EnvironmentState::Cleaned), false),
             Err(error) => self.backend_error(request, environment_id, error),
@@ -512,34 +415,6 @@ impl Shared {
             .tool_context_with_context(context, tool_name, cancel)
         {
             Ok(execution) => self.execution_result(request, environment_id, execution, true),
-            Err(error) => self.backend_error(request, environment_id, error),
-        }
-    }
-
-    fn execute_filesystem(
-        &self,
-        environment_id: &str,
-        request: &OperationRequest,
-        state: Option<EnvironmentState>,
-        context: &BackendContext,
-        cancel: &CancelHandle,
-    ) -> OperationResult {
-        match self
-            .runtime
-            .filesystem_operation(context, &request.operation, cancel)
-        {
-            Ok(filesystem) => {
-                let Some(reason) = filesystem_failure_reason(&request.operation, &filesystem)
-                else {
-                    let mut result = self.success(request, state, can_accept(state));
-                    result.filesystem = Some(filesystem);
-                    return result;
-                };
-                let mut result = self.reasoned_failure(request, state, reason);
-                result.status = ResultStatus::PartiallyCompleted;
-                result.filesystem = Some(filesystem);
-                result
-            }
             Err(error) => self.backend_error(request, environment_id, error),
         }
     }

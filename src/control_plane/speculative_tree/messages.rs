@@ -887,7 +887,7 @@ impl SpeculativeTree {
                 let part = record["disposition"] == "Salvage";
                 let invalidated = self.authority_branch_id.as_deref() != Some(&old)
                     && self.acceptance_target(self.branch(branch_id)?).is_none();
-                if !part {
+                if !part && record["kept_source_environment"] != true {
                     let target = self.branch_mut(&old)?.environment_id.take();
                     let source = std::mem::replace(&mut self.branch_mut(branch_id)?.environment_id, target);
                     if source.is_some() {

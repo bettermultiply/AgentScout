@@ -53,11 +53,11 @@ async function start(t) {
         }
     });
     let sequence = 0;
-    async function call(operation, environment_id = '') {
+    async function call(operation, environment_id = '', fields = {}) {
         const request_id = `request-${++sequence}`;
         const result = Promise.withResolvers();
         pending.set(request_id, result);
-        const body = Buffer.from(JSON.stringify({message:'request', request_id, environment_id, operation:{operation}}));
+        const body = Buffer.from(JSON.stringify({message:'request', request_id, environment_id, operation:{operation, ...fields}}));
         const length = Buffer.alloc(4);
         length.writeUInt32BE(body.length);
         socket.write(Buffer.concat([length, body]));
@@ -152,8 +152,18 @@ test('executable tool cancellation preserves the shared instance, frames, and cl
     await proxy.operation('b', 'binary-write', 'write_file', {path:'binary', bytes:input}, {});
     assert.deepEqual((await proxy.operation('b', 'binary-read', 'read_file', {path:'binary'}, {})).value.bytes, input);
     await rm(`${root}/${b}/binary`);
-    await call('terminate_environment', b);
-    await call('cleanup_environment', b);
+    const accepted = await call('accept_environment', a, {source_environment_id:b, full:true, part:null});
+    assert.equal(accepted.filesystem.acceptance, 'full');
+    assert.equal(accepted.environment_id, b);
+    assert.equal(accepted.execution_access.environment_id, b);
+
+    const cleanupHold = assert.rejects(proxy.execute('b', 'cleanup-hold', 'fixture_tool', {hold:true}, {}),
+        /fixture writer stopped/);
+    await wait('started', b, 'cleanup-hold');
+    const cleaned = await call('cleanup_environment', b);
+    await cleanupHold;
+    assert.equal(cleaned.environment_state, 'cleaned');
+    assert.equal((await call('cleanup_environment', b)).environment_state, 'cleaned');
 
     const named = new AbortController();
     const namedCancelled = assert.rejects(proxy.execute('a', 'named-hold', 'fixture_tool', {hold:true}, {}, named.signal),

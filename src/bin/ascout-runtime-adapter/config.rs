@@ -122,11 +122,8 @@ fn add_legacy_filesystem_routes(policy: &mut BackendPolicy) {
         Terminate,
         Launch,
         EnvironmentOperation,
-        FilesystemFork,
-        FilesystemMark,
-        FilesystemDiff,
-        FilesystemAccept,
-        FilesystemDiscard,
+        MarkEnvironment,
+        ReleaseMark,
     ] {
         policy
             .routes
@@ -134,11 +131,8 @@ fn add_legacy_filesystem_routes(policy: &mut BackendPolicy) {
         if matches!(
             operation,
             EnvironmentOperation
-                | FilesystemFork
-                | FilesystemMark
-                | FilesystemDiff
-                | FilesystemAccept
-                | FilesystemDiscard
+                | MarkEnvironment
+                | ReleaseMark
         ) {
             policy.routes.push({
                 let mut route = BackendRoute::default();

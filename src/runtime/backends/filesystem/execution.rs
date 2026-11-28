@@ -288,28 +288,16 @@ impl FilesystemBackend {
             .map_err(io_error)?;
         crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
     }
-    pub(super) fn with_filesystem_execution(
+    pub(super) fn with_quiesced_writers(
         &self,
-        context: &BackendContext,
-        operation: &Operation,
-        apply: impl FnOnce(&BackendContext) -> Result<FilesystemResult, BackendError>,
+        target: &str,
+        apply: impl FnOnce() -> Result<FilesystemResult, BackendError>,
     ) -> Result<FilesystemResult, BackendError> {
-        let mut context = context.clone();
-        let (target, accepting) = match operation {
-            Operation::FilesystemFork {
-                parent_snapshot_id, ..
-            } => (parent_snapshot_id, false),
-            Operation::FilesystemMark { snapshot_id, .. } => (snapshot_id, false),
-            Operation::FilesystemAccept {
-                target_snapshot_id, ..
-            } => (target_snapshot_id, true),
-            _ => return apply(&context),
-        };
         let Some(environment) = ({
             let state = self.environment()?;
             Self::resolve_environment(&state, target).ok()
         }) else {
-            return apply(&context);
+            return apply();
         };
         let id = &environment.id;
         self.wait_for_holder(id)?;
@@ -319,14 +307,7 @@ impl FilesystemBackend {
         if frozen {
             self.process.freeze(id)?;
         }
-        if accepting
-            && (frozen || paused)
-            && let Some(handle) = self.process.process_handle(id)
-        {
-            context.target_mount_pid = Some(handle.inner_pid);
-            context.target_mount_namespace = Some(handle.mount_namespace);
-        }
-        let result = apply(&context);
+        let result = apply();
         let thaw = if frozen {
             self.process.thaw(id).err()
         } else {
@@ -336,9 +317,6 @@ impl FilesystemBackend {
             Ok(mut result) => {
                 if (frozen || paused) && thaw.is_none() {
                     result.confirmation.writers_quiesced = true;
-                    if accepting {
-                        result.confirmation.target_paused = true;
-                    }
                 }
                 if let Some(error) = thaw {
                     let mut error = BackendError::new(format!(

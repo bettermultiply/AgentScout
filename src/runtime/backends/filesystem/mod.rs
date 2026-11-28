@@ -13,7 +13,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::protocol::contract::{
-    EnvironmentState, FilesystemResult, Operation, PathScope, RuntimeCapabilities,
+    EnvironmentState, FilesystemResult, PathScope, RuntimeCapabilities,
 };
 use crate::runtime::backend::{Backend, BackendContext, BackendError, CancelHandle};
 use crate::runtime::launch_plan::{LaunchFragment, MountEntry, MountSpec};
@@ -559,16 +559,6 @@ impl FilesystemBackend {
         result
     }
 
-    pub(super) fn operation_name(operation: &Operation) -> &'static str {
-        match operation {
-            Operation::FilesystemFork { .. } => "filesystem_fork",
-            Operation::FilesystemMark { .. } => "filesystem_mark",
-            Operation::FilesystemDiff { .. } => "filesystem_diff",
-            Operation::FilesystemAccept { .. } => "filesystem_accept",
-            Operation::FilesystemDiscard { .. } => "filesystem_discard",
-            _ => "filesystem_operation",
-        }
-    }
 
     pub(super) fn replay(
         &self,

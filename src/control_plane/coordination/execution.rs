@@ -44,12 +44,7 @@ fn runtime_cleanup(
     branch: &str,
     tree: &mut SpeculativeTree,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    tree.record_runtime_state(branch, RuntimeExecutionState::TerminationRequested)?;
-    if let Err(error) = runtime_call(runtime, environment, Operation::TerminateEnvironment) {
-        tree.record_runtime_state(branch, RuntimeExecutionState::Failed)?;
-        return Err(error);
-    }
-    tree.record_runtime_state(branch, RuntimeExecutionState::Terminated)?;
+    tree.record_runtime_state(branch, RuntimeExecutionState::CleanupRequested)?;
     if let Err(error) = runtime_call(runtime, environment, Operation::CleanupEnvironment) {
         tree.record_runtime_state(branch, RuntimeExecutionState::Failed)?;
         return Err(error);

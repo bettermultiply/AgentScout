@@ -154,7 +154,7 @@
   `apply_command_result` 仍直接展示 Promote/Discard/Cleanup 的状态分支。
 - `complete_work`：保留操作 `match`，提取 `complete_predict`、`complete_establish`、
   `complete_invoke`、`complete_validate`、`complete_promote`、
-  `complete_terminate_or_cleanup`。
+  `complete_cleanup`。
 - `execute`：保留 Operation `match`，提取 `execute_establish/operate/branch/...`；
   `BackendContext` 构造移到 `operation_context`。
 - filesystem `fork`：保留 mechanism `match` 与每挂载 chain；提取 replay 校验、

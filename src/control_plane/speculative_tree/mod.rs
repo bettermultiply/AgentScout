@@ -152,7 +152,8 @@ pub enum RuntimeExecutionState {
     Ready,
     PromotionRequested,
     Promoted,
-    TerminationRequested,
+    #[serde(alias = "termination_requested")]
+    CleanupRequested,
     Terminated,
     Cleaned,
     Failed,

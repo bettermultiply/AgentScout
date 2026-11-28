@@ -62,6 +62,8 @@ sequenceDiagram
 
 control plane 拥有 Speculative Tree 并检查其状态转换。Runtime 内部的执行、资源、环境和效果状态由 Runtime 管理；control plane 通过 runtime proxy 接收能力、结果与事件，不直接读取 Runtime 内部状态。
 
+control plane 与 Runtime 在独立进程运行。环境操作经 runtime proxy 发送，标记使用 Environment 与标记 ID，接受回执确认后续使用的 Environment，清理请求由 Runtime 完成受管执行停止和资源回收。请求去重限定在运行连接内。
+
 ## 3. 责任与状态边界
 
 各责任边界如下（control plane 各组件的职责与协作见 [control plane 设计](design/control-plane.md)）：

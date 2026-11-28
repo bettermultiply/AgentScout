@@ -50,8 +50,6 @@ impl RuntimeProxy {
             out,
             queues: Mutex::new(HashMap::new()),
             seen: Mutex::new(Default::default()),
-            results: Mutex::new(ResultCache::default()),
-            result_signal: Condvar::new(),
             known: Mutex::new(HashMap::new()),
         });
         shared.clone().start_state_watcher();

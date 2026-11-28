@@ -20,22 +20,15 @@ impl Shared {
                     let Some(current) = adapter.runtime.state(&environment_id) else {
                         continue;
                     };
-                    let previous = adapter.known.lock().unwrap().get(&environment_id).copied();
+                    let mut known = adapter.known.lock().unwrap();
+                    let previous = known.get(&environment_id).copied();
                     match previous {
                         None => {
-                            adapter
-                                .known
-                                .lock()
-                                .unwrap()
-                                .insert(environment_id, current);
+                            known.insert(environment_id, current);
                         }
-                        Some(previous) if previous == current => {}
+                        Some(previous) if previous == current || previous == EnvironmentState::Cleaned => {}
                         Some(previous) => {
-                            adapter
-                                .known
-                                .lock()
-                                .unwrap()
-                                .insert(environment_id.clone(), current);
+                            known.insert(environment_id.clone(), current);
                             let reason = if current == EnvironmentState::Terminated {
                                 "environment stopped unexpectedly"
                             } else {

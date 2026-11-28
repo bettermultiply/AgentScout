@@ -52,24 +52,21 @@ impl SpeculationCoordinator {
                 .map(ControlResult::Launch)
                 .map_err(|error| error.to_string()),
             ControlOperation::Mark(tool) => {
-                if !capabilities.branch_environment || !capabilities.backends.iter().any(|backend| backend == "filesystem") {
+                if !capabilities.branch_environment {
                     return Ok(ControlResult::Mark(None));
                 }
                 use crate::protocol::contract::ResultStatus;
                 let parent = Self::environment_for(tree, &tool.branch_id)?;
-                let result = runtime.call(parent, Operation::FilesystemMark {
-                    snapshot_id: parent.into(), mark_id: tool.chance_id.clone(), path_scope: vec![],
-                }).map_err(|error| error.to_string())?;
+                let mark_id = tool.chance_id.clone();
+                let result = runtime.call(parent, Operation::MarkEnvironment { mark_id: mark_id.clone() })
+                    .map_err(|error| error.to_string())?;
                 match result.status {
-                    ResultStatus::Completed => result.filesystem.and_then(|fs| fs.snapshot_id)
-                        .map(|id| ControlResult::Mark(Some(id))).ok_or("Runtime mark is missing its snapshot ID".into()),
+                    ResultStatus::Completed => Ok(ControlResult::Mark(Some(mark_id))),
                     ResultStatus::NotApplicable | ResultStatus::Unsupported => Ok(ControlResult::Mark(None)),
                     _ => Err(result.reason.unwrap_or("Runtime mark failed".into())),
                 }
             }
-            ControlOperation::ReleaseMark(branch, id) => call(branch, Operation::FilesystemDiscard {
-                snapshot_id: id.clone(), path_scope: vec![],
-            }),
+            ControlOperation::ReleaseMark(branch, id) => call(branch, Operation::ReleaseMark { mark_id: id.clone() }),
             ControlOperation::Rebalance => self
                 .rebalance(tree, policy, engine)
                 .map(ControlResult::Rebalance)
@@ -97,14 +94,14 @@ impl SpeculationCoordinator {
                 Self::perform_accept(tree, runtime, candidate, record)
             }
             ControlOperation::Promote(candidate, _) => {
-                call(candidate, Operation::PromoteEnvironment)
+                let source_environment_id = Self::environment_for(tree, candidate)?.to_owned();
+                call(candidate, Operation::AcceptEnvironment {
+                    source_environment_id,
+                    full: true,
+                    part: None,
+                    target_suspended: false,
+                })
             }
-            ControlOperation::Terminate(branch) => Self::perform_environment_lifecycle(
-                tree,
-                runtime,
-                branch,
-                Operation::TerminateEnvironment,
-            ),
             ControlOperation::Cleanup(branch) => Self::perform_environment_lifecycle(
                 tree,
                 runtime,
@@ -261,6 +258,7 @@ impl SpeculationCoordinator {
             .chance_parent(branch)
             .ok_or("missing acceptance parent")?;
         let target = Self::environment_for(tree, parent)?;
+        let source = Self::environment_for(tree, candidate)?;
         let transfer = || {
             let full = record["full"] == true;
             if tree.transfer_target(branch, !full) != Some(parent)
@@ -301,7 +299,7 @@ impl SpeculationCoordinator {
                 .call(
                     target,
                     Operation::AcceptEnvironment {
-                        source_environment_id: Self::environment_for(tree, candidate)?.into(),
+                        source_environment_id: source.into(),
                         full,
                         part: part.clone(),
                         target_suspended: true,
@@ -309,8 +307,13 @@ impl SpeculationCoordinator {
                 )
                 .map_err(|error| error.to_string())?;
             match result.status {
-                ResultStatus::Completed if result.environment_id == target => {
+                ResultStatus::Completed => {
                     let filesystem = result.filesystem.ok_or("Runtime acceptance data missing")?;
+                    let kept_source = full && filesystem.acceptance == Some(Acceptance::Full)
+                        && result.environment_id == source;
+                    if result.environment_id != target && !kept_source {
+                        return Err("Runtime accepted an unexpected Environment identity".into());
+                    }
                     match &filesystem.acceptance {
                         Some(Acceptance::Full) if !full => {
                             return Err("Runtime returned unapproved full acceptance".into());
@@ -335,7 +338,7 @@ impl SpeculationCoordinator {
                     if result
                         .execution_access
                         .as_ref()
-                        .is_some_and(|access| access.environment_id != target)
+                        .is_some_and(|access| access.environment_id != result.environment_id)
                     {
                         return Err("Runtime acceptance execution access has the wrong Environment identity".into());
                     }

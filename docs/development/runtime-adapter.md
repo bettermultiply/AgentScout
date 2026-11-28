@@ -37,13 +37,12 @@ BaseRuntime 通过 Backend 接口执行环境操作。接收端检查 Environmen
 runtime proxy 中的生命周期状态门槛是所有 Runtime 共同遵守的契约，不是 filesystem
 Backend 的专属规则：operate 只接受 Available；branch 接受 Available 或
 Suspended（暂停只阻止在父环境内执行新操作，派生读取父状态是允许的）；
-promote 和 suspend 只接受 Available；resume 只接受 Suspended；terminate 接受
-Available 或 Suspended；cleanup 只接受 Terminated。这样 Suspended 环境不会
+suspend 只接受 Available，resume 只接受 Suspended。Runtime 清理先停止受管操作和进程，再回收资源。这样 Suspended 环境不会
 通过 runtime proxy 继续接受新的环境内操作，未启用 filesystem 的 NLE/Firecracker 也
 保持相同的 Runtime 生命周期语义。filesystem 的额外检查只存在于其 Backend 和
 参与 Environment 的 backend 依照配置顺序协作。
 
-runtime proxy 接入工作的对象是 Runtime 环境。基本操作包括 `establish_environment`、`operate_environment`、`suspend_environment`、`resume_environment`、`terminate_environment` 和 `cleanup_environment`。`branch_environment` 只表示可以派生独立子环境。环境接受通过 `accept_environment` 完成，目标为该 Chance 的直接父级环境，支持范围由 Backend 的共享或隔离状态处理能力决定。暂停顺序和文件级 part 回执见 [Runtime 生命周期](runtime-lifecycle.md#full-与-part-接受)。Runtime 可以声明环境工具。control plane 用 `tool_context` 查询预测所需上下文，Instrumentation 直接在独立执行连接调用工具。
+runtime proxy 接入工作的对象是 Runtime 环境。基本操作包括 `establish_environment`、`operate_environment`、`suspend_environment`、`resume_environment`和 `cleanup_environment`。`branch_environment` 只表示可以派生独立子环境。环境接受通过 `accept_environment` 完成。Full 回执可绑定到合并后的父环境或直接接替的来源环境，Part 报告实际移交的结果。`mark_environment` 与 `release_mark` 只使用环境绑定和标记 ID。暂停顺序和文件级 part 回执见 [Runtime 生命周期](runtime-lifecycle.md#full-与-part-接受)。Runtime 可以声明环境工具。control plane 用 `tool_context` 查询预测所需上下文，Instrumentation 直接在独立执行连接调用工具。
 
 先确认以下事实：
 
@@ -94,8 +93,7 @@ Branch 非干扰声明按内容类别给出机制、覆盖入口、范围和限�
 - 共享环境中的 Branch 非干扰必须覆盖所有可能影响权威路径或其他 Branch 的入口；无法可靠识别或阻止的入口不得纳入已验证范围；
 - `suspend_environment` 必须阻止新的环境操作，并说明未完成工作；
 - `resume_environment` 必须让原环境重新可用，并保持已有状态和隔离边界；
-- `terminate_environment` 必须不可恢复地停止 Runtime 管理的执行；
-- `cleanup_environment` 必须处理 Runtime 管理的进程、资源、临时状态、句柄和租约；
+- `cleanup_environment` 必须先停止受管操作和进程，再释放资源、临时状态、句柄和租约。清理失败要保留重试所需的资源信息。
 
 多个后端调用组成一个操作时，runtime proxy 要定义中间失败如何暴露，以及后续是否必须 cleanup。不要把请求发送、metadata 更新或本地缓存变化当作 Runtime 已完成。
 

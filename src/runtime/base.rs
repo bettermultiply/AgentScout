@@ -11,8 +11,7 @@ use super::launch_plan::LaunchFragment;
 use super::lifecycle::{Lifecycle, OperationGuard};
 use super::selection::{BackendConnection, BackendOperation, BackendPolicy, merge_launch_fragment};
 use crate::protocol::contract::{
-    AgentLaunch, BackendState, CommandOutput, EnvironmentState, FilesystemResult, Operation,
-    RuntimeCapabilities,
+    AgentLaunch, BackendState, CommandOutput, EnvironmentState, FilesystemResult, RuntimeCapabilities,
 };
 
 pub struct BaseRuntime {
@@ -148,17 +147,65 @@ impl BaseRuntime {
         self.start_environment_execution(context, launch)
     }
 
-    pub(super) fn accept_environment(
+    pub(super) fn mark_environment(
         &self,
-        target: &BackendContext,
-        source: &str,
+        context: &BackendContext,
+        mark_id: &str,
+    ) -> Result<bool, BackendError> {
+        if !matches!(self.state(&context.environment_id), Some(EnvironmentState::Available | EnvironmentState::Suspended)) {
+            return Err(BackendError::new("environment cannot be marked"));
+        }
+        let (connections, _) = self.selected_existing(context, BackendOperation::MarkEnvironment)?;
+        let mut marked = false;
+        for connection in connections {
+            marked |= connection.backend.mark_environment(context, mark_id)?;
+        }
+        Ok(marked)
+    }
+
+    pub(super) fn release_mark(
+        &self,
+        context: &BackendContext,
+        mark_id: &str,
+    ) -> Result<(), BackendError> {
+        let (connections, _) = self.selected_existing(context, BackendOperation::ReleaseMark)?;
+        for connection in connections {
+            connection.backend.release_mark(context, mark_id)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn accept_environment<'a>(
+        &self,
+        target: &'a BackendContext,
+        source: &'a str,
         full: bool,
         part: Option<&crate::protocol::contract::PartSelection>,
         target_suspended: bool,
         wait: impl Fn(&str),
-    ) -> Result<FilesystemResult, BackendError> {
+    ) -> Result<(&'a str, FilesystemResult), BackendError> {
         use crate::protocol::contract::{Acceptance, PartSelection};
-        let source_context = BackendContext::new(source);
+        let source_context = BackendContext {
+            environment_id: source.to_owned(),
+            ..target.clone()
+        };
+        self.ensure_available(&source_context)?;
+        if !full && part.is_none() {
+            return Err(BackendError::new("part acceptance requires a selection"));
+        }
+        let full_receipt = || FilesystemResult {
+            acceptance: Some(Acceptance::Full),
+            ..Default::default()
+        };
+        if source == target.environment_id {
+            if !full || part.is_some() || target_suspended {
+                return Err(BackendError::new(
+                    "acceptance in place requires full acceptance without a suspended target",
+                ));
+            }
+            self.promote_with_context(&source_context)?;
+            return Ok((source, full_receipt()));
+        }
         if target_suspended {
             if self.aggregate_state(&target.environment_id) != Some(EnvironmentState::Suspended) {
                 return Err(BackendError::new("acceptance target is not suspended"));
@@ -171,7 +218,6 @@ impl BaseRuntime {
         {
             return Err(BackendError::new("invalid part result dependencies"));
         }
-        self.ensure_available(&source_context)?;
         let participants = self.participants_for(&target.environment_id);
         if participants != self.participants_for(source) {
             return Err(BackendError::new(
@@ -187,6 +233,10 @@ impl BaseRuntime {
                     && !connection.backend.acceptance_state_is_shared()
             })
             .collect();
+        if full && isolated.iter().all(|c| !c.backend.supports_state_transfer()) {
+            self.promote_with_context(&source_context)?;
+            return Ok((source, full_receipt()));
+        }
         if !target_suspended {
             wait(&target.environment_id);
             self.suspend_with_context(target)?;
@@ -199,7 +249,9 @@ impl BaseRuntime {
         };
         let mut result = (|| {
             for connection in &isolated {
-                connection.backend.drain_acceptance(source)?;
+                if connection.backend.supports_state_transfer() {
+                    connection.backend.drain_acceptance(source)?;
+                }
             }
             if !full && let Some(selection) = results_only {
                 Ok(receipt(selection))
@@ -207,18 +259,13 @@ impl BaseRuntime {
                 results_only.map(receipt).ok_or_else(|| BackendError::new(
                     "state transfer across multiple isolated Backends is unsupported",
                 ))
-            } else if let Some(connection) = isolated.first() {
+            } else if let Some(connection) = isolated.first().filter(|c| c.backend.supports_state_transfer()) {
                 match connection.backend.accept_state(target, source, full, part) {
                     Err(error) if full && results_only.is_some() && !error.is_partial() => {
                         Ok(receipt(results_only.unwrap()))
                     }
                     receipt => receipt,
                 }
-            } else if full {
-                Ok(FilesystemResult {
-                    acceptance: Some(Acceptance::Full),
-                    ..Default::default()
-                })
             } else {
                 Err(BackendError::new(
                     "the selected filesystem scopes have no isolated Backend",
@@ -232,7 +279,7 @@ impl BaseRuntime {
             failure.add_cleanup_failure("runtime", resume.to_string());
             result = Err(failure);
         }
-        result
+        result.map(|receipt| (target.environment_id.as_str(), receipt))
     }
 
     pub(super) fn branch_environment(
@@ -412,10 +459,7 @@ impl BaseRuntime {
         context: &BackendContext,
         operation: BackendOperation,
     ) -> Result<(), BackendError> {
-        let (connections, _) = if operation == BackendOperation::Terminate
-            && self.aggregate_state(&context.environment_id)
-                == Some(EnvironmentState::PartiallyAvailable)
-        {
+        let (connections, _) = if operation == BackendOperation::Terminate {
             let participants = self
                 .participants_for(&context.environment_id)
                 .ok_or_else(|| BackendError::new("unknown Environment"))?;
@@ -507,6 +551,11 @@ impl BaseRuntime {
             }
         }
         self.record_participants(&context.environment_id, &ids)
+    }
+
+    pub(super) fn cleanup_environment(&self, context: &BackendContext) -> Result<(), BackendError> {
+        self.terminate_with_context(context)?;
+        self.cleanup_all(context)
     }
 
     fn cleanup_all(&self, context: &BackendContext) -> Result<(), BackendError> {
@@ -904,32 +953,6 @@ impl Backend for BaseRuntime {
         )
     }
 
-    fn filesystem_operation(
-        &self,
-        context: &BackendContext,
-        operation: &Operation,
-        cancel: &CancelHandle,
-    ) -> Result<FilesystemResult, BackendError> {
-        let backend_operation = BackendOperation::for_operation(operation);
-        if !backend_operation.is_filesystem() {
-            return Err(BackendError::new(
-                "filesystem dispatch requires a filesystem operation",
-            ));
-        }
-        if cancel.is_cancelled() {
-            return Err(BackendError::interrupted());
-        }
-        let (connections, _) = self.selected_existing(context, backend_operation)?;
-        if connections.len() != 1 {
-            return Err(BackendError::new(
-                "filesystem operation requires exactly one selected Backend",
-            ));
-        }
-        connections[0]
-            .backend
-            .filesystem_operation(context, operation, cancel)
-    }
-
     fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError> {
         let context = BackendContext {
             environment_id: child.to_string(),
@@ -1057,7 +1080,7 @@ fn lifecycle(
         BackendOperation::Suspend => current.backend.suspend_after(context, &mut previous),
         BackendOperation::Resume => current.backend.resume_after(context, &mut previous),
         BackendOperation::Terminate => match current.backend.state(&context.environment_id) {
-            Some(EnvironmentState::Cleaned | EnvironmentState::Terminated) => previous(),
+            None | Some(EnvironmentState::Cleaned | EnvironmentState::Terminated) => previous(),
             _ => current.backend.terminate_after(context, &mut previous),
         },
         BackendOperation::Promote => {

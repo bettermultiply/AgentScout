@@ -20,9 +20,9 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
     fs::write(&parent_file, "before").unwrap();
     let mark = backend.mark("root", "chance-1", &[]).unwrap().snapshot_id.unwrap();
     fs::write(&parent_file, "after").unwrap();
-    backend.fork_from_base("root", "marked", EnvironmentBase::Parent, Some(&mark)).unwrap();
+    backend.fork_from_base("root", "marked", EnvironmentBase::Parent, Some("chance-1")).unwrap();
     backend.fork_from_base("root", "initial", EnvironmentBase::Initial, None).unwrap();
-    backend.discard(&mark, &[]).unwrap();
+    backend.release_mark(&BackendContext::new("root"), "chance-1").unwrap();
     let state = backend.lock().unwrap();
     let marked = &state.environments["marked"];
     assert_eq!(marked.base_snapshot_id.as_deref(), Some(mark.as_str()));
@@ -39,43 +39,30 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
 }
 
 #[test]
-fn filesystem_operation_replays_same_generation_and_rejects_stale_generation() {
+fn mark_replays_same_generation_and_rejects_stale_generation() {
     let root = temp();
     let backend = new_backend(root.path());
     backend.establish("root").unwrap();
-    let operation = Operation::FilesystemFork {
-        parent_snapshot_id: "root".into(),
-        child_snapshot_id: "child".into(),
-        path_scope: vec![PathScope::Workspace],
-    };
     let context = BackendContext {
-        operation_id: "fork-1".into(),
+        operation_id: "mark-1".into(),
         generation: 7,
         environment_id: "root".into(),
         ..BackendContext::default()
     };
-    let cancel = CancelHandle::default();
-    let first = backend
-        .filesystem_operation(&context, &operation, &cancel)
-        .unwrap();
+    assert!(backend.mark_environment(&context, "baseline").unwrap());
     drop(backend);
 
     let backend =
         FilesystemBackend::new(overlapping_state_config(root.path().join("state"))).unwrap();
     assert!(backend.state("root").is_some());
-    assert!(backend.state("child").is_some());
-    let second = backend
-        .filesystem_operation(&context, &operation, &cancel)
-        .unwrap();
-    assert_eq!(first.snapshot_id, second.snapshot_id);
-    assert!(second.confirmation.snapshot_created);
+    assert!(backend.mark_environment(&context, "baseline").unwrap());
 
     let stale = BackendContext {
         generation: 6,
         ..context.clone()
     };
     let error = backend
-        .filesystem_operation(&stale, &operation, &cancel)
+        .mark_environment(&stale, "baseline")
         .unwrap_err();
     assert!(error.message.contains("stale generation"));
 }
@@ -94,22 +81,14 @@ fn base_runtime_reaches_the_filesystem_data_plane() {
     )
     .unwrap();
     runtime.establish("root").unwrap();
-    let operation = Operation::FilesystemFork {
-        parent_snapshot_id: "root".into(),
-        child_snapshot_id: "child".into(),
-        path_scope: vec![PathScope::Workspace],
-    };
     let context = BackendContext {
-        operation_id: "runtime-fork".into(),
+        operation_id: "runtime-mark".into(),
         generation: 1,
         environment_id: "root".into(),
         ..BackendContext::default()
     };
-    let result = runtime
-        .filesystem_operation(&context, &operation, &CancelHandle::default())
-        .unwrap();
-    assert!(result.confirmation.snapshot_created);
-    assert!(result.confirmation.metadata_durable);
+    assert!(runtime.mark_environment(&context, "baseline").unwrap());
+    runtime.release_mark(&context, "baseline").unwrap();
 }
 
 #[test]
