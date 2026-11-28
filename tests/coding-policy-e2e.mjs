@@ -618,8 +618,9 @@ def extent_keep_running(data, *, policy_config, capabilities):
         const started = events.find(event => event.message === 'action_started' && event.action_id === boundary.action_id
             && event.branch_id === 'authority');
         const fork = events.find(event => event.message === 'branch_started' && event.branch_id === fresh?.branch_id);
+        assert.ok(fresh && fork && started, 'the new opportunity starts prediction and Authority');
         assert.ok(events.indexOf(lateYield) < events.indexOf(fresh)
-            && events.indexOf(fresh) < events.indexOf(fork) && events.indexOf(fresh) < events.indexOf(started));
+            && events.indexOf(fresh) < events.indexOf(fork) && events.indexOf(lateYield) < events.indexOf(started));
         milestones.push(fresh, fork, started);
     }
     if (!admit) assert.equal(events.filter(event => event.message === 'candidate_created').length, 1);
@@ -864,7 +865,7 @@ def match_partial(data, *, policy_config, capabilities):
 
 def dispose_partial(data, *, policy_config, capabilities):
     assert data['context']['match']['details']['partial'] is True
-    assert data['branch']['proposal']['provenance']['phase'] == 'pre_edit'
+    assert data['branch']['proposal']['provenance']['extra']['phase'] == 'pre_edit'
     result = next(item for item in data['context']['candidate_results'] if item.get('tool_name') == 'write')
     action = {'intent': 'Salvage', 'results': [{'id': result['action_id'], 'notification': 'Selected artifact transferred.'}]}
     return {'actions': [action${!accepted ? ", {'intent': 'Discard'}" : ''}]}
@@ -913,7 +914,7 @@ def after_first_edit(data, *, policy_config, capabilities):
     return data['state']['steps_completed'] == 1
 `);
         fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'after_first_edit')
-            .replace('speculate_early_modify: false', 'speculate_early_modify: true'));
+            .replace('candidate_count: 1', 'candidate_count: 1\n        speculate_early_modify: true'));
         return manifest;
     }, {modelIds: ['agent', 'candidate', 'precheck']});
     assert.equal(predictions, 1);
@@ -1057,7 +1058,8 @@ for (const [scenario, candidateCalls, authorityCalls, expected] of [
 def predict_literal_fixture(data, *, policy_config, capabilities):
     if data['chance_context'].get('kind') not in ('model_inference', 'modelinference') or any(entry.get('role') in ('toolResult', 'tool') for entry in data.get('history', [])):
         return {'abstain': True}
-    return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': ${JSON.stringify(calls)}}}]}
+    return {'generation': 'batch', 'proposals': [{'model': None, 'thinking': None, 'candidate_guidance': None,
+        'payload': {'kind': 'predicted_tool_calls', 'tool_calls': ${JSON.stringify(calls)}}}]}
 `);
         fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll(/function: predict(?:_from_history)?\b/g, 'function: predict_literal_fixture'));
         return manifest;
@@ -1077,7 +1079,7 @@ test('concurrent verification requests execute once on the initial baseline', {t
     const eventRows = root => fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8')
         .split('\n').slice(0, -1).map(JSON.parse);
     const baselineProposal = event => event.observation?.event === 'proposal_added'
-        && event.observation.workspace_base === 'initial' && event.observation.yield_only;
+        && event.observation.environment_base === 'initial' && event.observation.allow_promote === false;
     let baselineBoundaries = 0;
     const {rows, root, shutdown} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
@@ -1120,6 +1122,12 @@ test('concurrent verification requests execute once on the initial baseline', {t
         const manifest = modelPolicy(root, write, {fast: false, tools: true, baseline: true});
         write('pytest', `#!/bin/bash
 if [[ $(<value.txt) == edited ]]; then
+    for i in {1..200}; do
+        if grep -qs '"environment_base":"initial"' ${JSON.stringify(join(root, 'runs'))}/*/events.jsonl; then
+            break
+        fi
+        sleep .05
+    done
     echo 'No tests collected'
     exit 5
 fi

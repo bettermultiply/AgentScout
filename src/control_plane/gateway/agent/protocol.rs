@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+pub(crate) fn default_allow_promote() -> bool { true }
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchRole {
@@ -138,7 +140,7 @@ pub enum AgentCommand {
     LocalPolicy {
         branch_id: String,
         policy_digest: String,
-        /// Shared Python runner for the local Python Decisions.
+        /// Shared Python runner, empty when all local decisions are declarative.
         script: String,
         rules: Vec<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -171,10 +173,10 @@ pub enum AgentCommand {
         tool_name: String,
         workspace: PathBuf,
         prediction: Value,
+        #[serde(default = "default_allow_promote")]
+        allow_promote: bool,
         #[serde(default)]
-        yield_only: bool,
-        #[serde(default)]
-        workspace_base: crate::protocol::contract::WorkspaceBase,
+        environment_base: crate::protocol::contract::EnvironmentBase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal_provenance: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

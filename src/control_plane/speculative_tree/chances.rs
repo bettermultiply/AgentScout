@@ -346,7 +346,9 @@ impl SpeculativeTree {
                 chance.authority,
                 AuthorityState::NotRequested | AuthorityState::Fetching
             );
-            if waiting && !self.chance_waiting_live(chance) {
+            if waiting && !self.chance_waiting_live(chance)
+                && !(chance.stage.is_terminal() && chance.wait.is_none())
+            {
                 self.change_authority_state(&id, AuthorityState::Unavailable)?;
                 self.change_chance_stage(
                     &id,
@@ -364,7 +366,7 @@ impl SpeculativeTree {
                         (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
                             && branch.environment_id.is_none()
                             && self.branch_proposal(branch_id).is_some_and(|proposal| {
-                                proposal.workspace_base == crate::protocol::contract::WorkspaceBase::Parent
+                                proposal.environment_base == crate::protocol::contract::EnvironmentBase::Parent
                             })
                     })
                 });

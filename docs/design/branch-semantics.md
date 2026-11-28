@@ -37,7 +37,7 @@ AssumptionSet = frozenset[Assumption]
 
 `AssumptionSet == ∅` 表示当前工作单元是权威工作；非空表示它仍携带未验证的 Proposal 依赖。Proposal 被确认时，从依赖它的工作单元中移除对应引用；集合变空的工作单元才具备提交条件。非空 `AssumptionSet` 产生的数据不能直接进入权威上下文。`chance_id` 属于被 `admit` 接纳的 Chance；Branch 只保存自己所属的 `chance_id`，Proposal 内容与验证依据属于 Chance，不在 Branch 上重复保存。
 
-Chance 具有与 Branch 不同的状态语义。`ChanceStage` 表达投机机会从待选到收敛的过程：Pending 表示已 `admit`、等待 `select`；Running 表示已被选中，正在预测、执行或取得真实结果；Resolving 表示正在按已有依据 `match` 与处置；Accepted(proposal_id) 表示该 Chance 已采用一个 Proposal 的结果；Discarded(reason) 表示机会收敛为抛弃，原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted 或 Failed。与 Chance 并行，`AuthorityState` 表达真实结果是否被请求与取得：NotRequested、Fetching、Arrived、Unavailable；`launch` 为 false 只表示暂不取真实结果，不取消已创建的 Proposal 或 Branch。
+Chance 具有与 Branch 不同的状态语义。`ChanceStage` 表达投机机会从待选到收敛的过程：Pending 表示已 `admit`、等待 `select`；Running 表示已被选中，正在预测、执行或取得真实结果；Resolving 表示正在按已有依据 `match` 与处置；Accepted(proposal_id) 表示该 Chance 已采用一个 Proposal 的结果；Discarded(reason) 表示机会收敛为抛弃，原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted 或 Failed。与 Chance 并行，`AuthorityState` 表达真实结果是否被请求与取得：NotRequested、Fetching、Arrived、Unavailable；`launch` 不取消已创建的 Proposal 或 Branch。
 
 Chance 的真实结果由它所依附的父 Branch 自己的真实执行产生。父 Branch 不必是整棵 Tree 的当前权威，只要仍作为权威或候选存活；因此候选 Branch 上再次 `admit` 的嵌套 Chance 使用同一套状态、验证和失效规则。嵌套候选 Branch 的 `AssumptionSet` 同时携带祖先未确认的 Proposal。确认内层 Proposal 后，只允许向携带相同未决依赖的直接父级接受结果。向全局权威提交仍要求所有祖先 Proposal 已确认。父 Proposal 被否定、承载它的 Branch 被抛弃时，该 Branch 上所有未收敛的 Chance 以 `AncestorInvalidated` 收敛，依赖它们的后代 Branch 随 Branch 抛弃流程取消和清理。
 

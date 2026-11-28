@@ -5,7 +5,5 @@ files:
 fidelity: Best-effort
 select:
   max_active_candidates: 0
-rebalance:
-  file: decisions.py
-  function: rebalance
+rebalance: false
 rules: []

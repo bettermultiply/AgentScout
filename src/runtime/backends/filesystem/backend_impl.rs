@@ -237,12 +237,12 @@ impl Backend for FilesystemBackend {
         parent: &str,
         child: &str,
     ) -> Result<(), BackendError> {
-        if context.workspace_base == crate::protocol::contract::WorkspaceBase::Parent
+        if context.environment_base == crate::protocol::contract::EnvironmentBase::Parent
             && context.base_mark_id.is_none()
         {
             return self.branch(parent, child);
         }
-        self.fork_from_base(parent, child, context.workspace_base, context.base_mark_id.as_deref())
+        self.fork_from_base(parent, child, context.environment_base, context.base_mark_id.as_deref())
     }
 
     fn operate(

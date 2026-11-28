@@ -1,14 +1,6 @@
 """NLE policy algorithms using public observations."""
 
 
-def rebalance(data, *, policy_config, capabilities):
-    return []
-
-
-def extent(data, *, policy_config, capabilities):
-    return "stop" if data["process_state"]["steps_completed"] >= policy_config["max_steps"] else "continue"
-
-
 # NLE's movement keys, as (dx, dy) offsets on the public character grid.
 _MOVES = {
     1: (0, -1),  # k north
@@ -61,14 +53,6 @@ def predict(data, *, policy_config, capabilities):
     return {"proposals": [{"payload": value} for value in outcomes], "generation": "batch"}
 
 
-def launch(data, *, policy_config, capabilities):
-    return True
-
-
-def effect(data, *, policy_config, capabilities):
-    return {"mode": "block"}
-
-
 def _actual_outcome(evidence):
     """Read one real action's outcome from the observations around it."""
     start = (evidence.get("before") or {}).get("blstats")
@@ -101,11 +85,3 @@ def match_proposal(data, *, policy_config, capabilities):
             return {"verdict": "incompatible"}
     compatible = data["proposal"]["payload"] == actual
     return {"verdict": "compatible" if compatible else "incompatible"}
-
-
-def dispose(data, *, policy_config, capabilities):
-    if data["resolution"] in ("indeterminate", "error", "extent_reached"):
-        return {"actions": []}
-    if data["resolution"] == "accepted":
-        return {"actions": [{"intent": "Promote"}]}
-    return {"actions": [{"intent": "Discard"}]}

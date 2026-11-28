@@ -22,7 +22,7 @@ fn admit(tree: &mut SpeculativeTree, operation: &str, kind: ActionKind) {
 fn selection_tree() -> SpeculativeTree {
     let mut tree = tree();
     tree.execution_id = "task-1".into();
-    tree.bind_local_policy("test-policy", [("default".into(), false)].into());
+    tree.bind_local_policy("test-policy", [("default".into(), Default::default())].into());
     tree.create_authority("authority", "").unwrap();
     tree.handle_message(AgentMessage::BranchStarted {
         branch_id: "authority".into(),
@@ -46,7 +46,7 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                     .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap();
                 let is_launch = |(_, work): &(u64, ControlOperation)| matches!(work, ControlOperation::Launch(_));
                 assert!(!tree.progress(&capabilities).unwrap().operations.iter().any(is_launch));
-                tree.local_policy_rules.insert("default".into(), true);
+                tree.local_policy_rules.insert("default".into(), Launch::Custom(true));
                 let (launch, _) = tree.progress(&capabilities).unwrap().operations
                     .into_iter().find(is_launch).unwrap();
                 assert!(!tree.progress(&capabilities).unwrap().operations.iter().any(is_launch));
@@ -90,6 +90,40 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                     "{kind:?}, authority_first={authority_first}, predict_failed={predict_failed}");
             }
         }
+    }
+}
+
+#[test]
+fn builtin_launch_never_schedules_python_and_falls_back_only_when_allowed() {
+    for mode in [LaunchMode::Eager, LaunchMode::Lazy, LaunchMode::Absent] {
+        let mut tree = selection_tree();
+        tree.local_policy_rules.insert("default".into(), Launch::Builtin(mode));
+        let caps = RuntimeCapabilities::default();
+        admit(&mut tree, "op", ActionKind::ModelInference);
+        let (select, _) = tree.progress(&caps).unwrap().operations.into_iter()
+            .find(|(_, work)| matches!(work, ControlOperation::Select(_))).unwrap();
+        let mut started = tree.complete_work(select, Ok(ControlResult::Selected(vec!["chance-1".into()]))).unwrap();
+        let (predict, _) = started.operations.iter()
+            .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap();
+        let predict = *predict;
+        let progress = tree.progress(&caps).unwrap();
+        assert!(started.operations.iter().chain(&progress.operations)
+            .all(|(_, work)| !matches!(work, ControlOperation::Launch(_))));
+        started.commands.extend(progress.commands);
+        let executes = |cmd: &&AgentCommand| matches!(cmd,
+            AgentCommand::ResolvePending { outcome: Some(value), .. } if value["phase"] == "execute");
+        assert_eq!(started.commands.iter().filter(executes).count(), usize::from(mode == LaunchMode::Eager));
+        if mode != LaunchMode::Eager {
+            assert_eq!(tree.chances["chance-1"].authority, AuthorityState::NotRequested);
+        }
+        let mut settled = tree.complete_work(predict, Ok(ControlResult::Abstain(None))).unwrap();
+        if mode == LaunchMode::Absent {
+            assert_eq!(tree.chances["chance-1"].authority, AuthorityState::NotRequested);
+        }
+        settled.commands.extend(tree.progress(&caps).unwrap().commands);
+        assert_eq!(settled.commands.iter().filter(executes).count(), usize::from(mode == LaunchMode::Lazy));
+        assert_eq!(settled.commands.iter().filter(|cmd| matches!(cmd, AgentCommand::Abort { .. })).count(),
+            usize::from(mode == LaunchMode::Absent));
     }
 }
 
@@ -231,7 +265,7 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
                 branch_id: branch_id.clone(),
             })
             .unwrap();
-            tree.branch_mut(&branch_id).unwrap().yield_only = true;
+            tree.branch_mut(&branch_id).unwrap().allow_promote = false;
         }
         let candidates = tree.pending_candidates();
         assert_eq!(candidates.len(), 2);
@@ -517,7 +551,7 @@ fn model_chance_with_baseline() -> (SpeculativeTree, String) {
     admit(&mut tree, "model-op", ActionKind::ModelInference);
     tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
     let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate("chance-1", &json!({
-        "yield_only":true, "workspace_base":"initial", "provenance":{"kind":"baseline_verification"},
+        "allow_promote":false, "environment_base":"initial", "provenance":{"source":"rule","label":"baseline_verification"},
     })).unwrap() else { unreachable!() };
     tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
     (tree, branch_id)
@@ -689,7 +723,7 @@ fn authority_branch_failure_fails_the_run_without_discard() {
             execution_position: Default::default(),
             chance_id: None,
             assumption_set: Vec::new(),
-            yield_only: false,
+            allow_promote: true,
             yielded_action_ids: Default::default(),
             version: 0,
             prediction_version: 0,
@@ -725,7 +759,7 @@ fn archiving_branch_removes_only_its_transcript() {
         execution_position: Default::default(),
         chance_id: None,
         assumption_set: Vec::new(),
-        yield_only: false,
+        allow_promote: true,
         yielded_action_ids: Default::default(),
         version: 0,
         prediction_version: 0,
@@ -767,7 +801,7 @@ fn late_or_duplicate_branch_started_is_ignored() {
                 execution_position: Default::default(),
                 chance_id: None,
                 assumption_set: Vec::new(),
-                yield_only: false,
+                allow_promote: true,
                 yielded_action_ids: Default::default(),
                 version: 0,
                 prediction_version: 0,

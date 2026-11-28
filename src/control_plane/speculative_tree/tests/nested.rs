@@ -54,7 +54,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
 fn nested_tree() -> (SpeculativeTree, String, String) {
     let mut tree = tree();
     tree.execution_id = "task-1".into();
-    tree.bind_local_policy("test-policy", [("default".into(), false)].into());
+    tree.bind_local_policy("test-policy", [("default".into(), Default::default())].into());
     tree.create_authority("authority", "").unwrap();
     tree.handle_message(AgentMessage::BranchStarted {
         branch_id: "authority".into(),
@@ -430,7 +430,7 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
     ))).unwrap();
     assert!(matches!(delivery.commands.as_slice(), [AgentCommand::ResolvePending { branch_id, outcome: Some(outcome), .. }]
         if branch_id == "authority" && outcome["phase"] == "continue"));
-    assert!(tree.branches[&candidate].yield_only);
+    assert!(!tree.branches[&candidate].allow_promote);
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Running);
     assert!(tree.active_actions[&candidate].contains_key("verify"));
     assert!(!tree.can_promote(&candidate, true));
@@ -447,7 +447,7 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
 #[test]
 fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     let (mut tree, candidate, _) = nested_tree();
-    tree.branches.get_mut(&candidate).unwrap().yield_only = true;
+    tree.branches.get_mut(&candidate).unwrap().allow_promote = false;
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-output".into(),
         action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
@@ -494,7 +494,7 @@ fn stopped_yield_candidate_batches_tools_during_task_finish() {
 
 fn check_stopped_yield_batch(finishing: bool) {
     let (mut tree, candidate, _) = nested_tree();
-    tree.branches.get_mut(&candidate).unwrap().yield_only = true;
+    tree.branches.get_mut(&candidate).unwrap().allow_promote = false;
     for (id, result) in [
         ("first", json!({"tool_name":"bash","content":[{"type":"text","text":"first"},{"type":"image"},{"type":"text","text":"output"}]})),
         ("second", json!({"tool_name":"bash","payload":"second output"})),
@@ -560,7 +560,7 @@ fn check_stopped_yield_batch(finishing: bool) {
 #[test]
 fn abstaining_model_chance_releases_authority_after_yield() {
     let (mut tree, candidate, _) = nested_tree();
-    tree.branches.get_mut(&candidate).unwrap().yield_only = true;
+    tree.branches.get_mut(&candidate).unwrap().allow_promote = false;
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "read".into(),
         action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({}),

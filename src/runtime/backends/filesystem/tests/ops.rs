@@ -7,7 +7,7 @@ use std::os::unix::fs::FileTypeExt;
 
 #[test]
 fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
-    use crate::protocol::contract::WorkspaceBase;
+    use crate::protocol::contract::EnvironmentBase;
 
     let root = temp();
     let backend = new_backend(root.path());
@@ -20,8 +20,8 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
     fs::write(&parent_file, "before").unwrap();
     let mark = backend.mark("root", "chance-1", &[]).unwrap().snapshot_id.unwrap();
     fs::write(&parent_file, "after").unwrap();
-    backend.fork_from_base("root", "marked", WorkspaceBase::Parent, Some(&mark)).unwrap();
-    backend.fork_from_base("root", "initial", WorkspaceBase::Initial, None).unwrap();
+    backend.fork_from_base("root", "marked", EnvironmentBase::Parent, Some(&mark)).unwrap();
+    backend.fork_from_base("root", "initial", EnvironmentBase::Initial, None).unwrap();
     backend.discard(&mark, &[]).unwrap();
     let state = backend.lock().unwrap();
     let marked = &state.environments["marked"];

@@ -115,7 +115,7 @@ export async function createAgentSession(options) {
     const authorityAccess={transport:'unix-json-lines',address:executionPath,environment_id:'authority-environment'};
     const candidateAccess={...authorityAccess,environment_id:'candidate-environment'};
     const child = spawn(process.execPath, ['--no-warnings', '--experimental-strip-types', '--import', `${REAL_PI}/packages/coding-agent/src/experimental/source-resolver.ts`, resolve('instrumentation/pi/main.ts'), socketPath, 'agent'], {
-         env: { ...process.env, ASCOUT_PI_ROOT: root, ASCOUT_SESSION_FILE: join(root, 'session.jsonl'), ASCOUT_RUNTIME_TOOLS: JSON.stringify([
+         env: { ...process.env, ASCOUT_POLICY_PYTHON: join(root, 'unavailable-python'), ASCOUT_PI_ROOT: root, ASCOUT_SESSION_FILE: join(root, 'session.jsonl'), ASCOUT_RUNTIME_TOOLS: JSON.stringify([
             {name:'runtime_tool',description:'test',parameters:{type:'object'}}
         ]) }, stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -179,10 +179,10 @@ export async function createAgentSession(options) {
         cancelCompletion: true,
         toolResultInjection: true,
     });
-    {
-        const script = 'import json,sys\nfor line in sys.stdin.buffer:\n request=json.loads(line)\n if request.get("type")=="cancel": continue\n result=True\n payload=json.dumps({"type":"result","request_id":request["request_id"],"result":result}).encode()\n sys.stdout.buffer.write(len(payload).to_bytes(4,"big")+payload)\n sys.stdout.buffer.flush()\n';
-        send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',rules:[{name:'runtime_tool',admit:{include:[{kind:'runtime_tool'}],exclude:[],check:false},decision_inputs:{}}],script});
-    }
+    send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',script:'',rules:[{
+        name:'runtime_tool',admit:{include:[{kind:'runtime_tool'}],exclude:[],check:false},decision_inputs:{},
+        extent:{max_steps:10,stop_at:null,custom:false},effect:{tools:{},default:'block',custom:false},
+    }]});
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',environment_id:authorityAccess.environment_id,execution_access:authorityAccess});
     await expectMessage(m => m.message === 'branch_started');
     const startup=await expectMessage(m=>m.message==='ui_prompt_requested'&&m.branch_id==='authority');
@@ -212,7 +212,7 @@ export async function createAgentSession(options) {
     if (shutdownAt === 'eof_tool_wait') return finish([],1);
     if (shutdownAt === 'tool_wait') return finish(['authority']);
     // Vary JSON key order to match Rust and check that candidate setup leaves the queue free.
-    send({command:'start_candidate',branch_id:'candidate',parent_branch_id:'authority',
+    send({command:'start_candidate',branch_id:'candidate',parent_branch_id:'authority',rule_name:'runtime_tool',
         workspace:root,operation_id:'operation-1',tool_name:'runtime_tool',
         prediction:{content:[{type:'text',text:'guess'}],isError:true,details:{source:'prediction'}},
         checkpoint:{adapter:pending.checkpoint.adapter,kind:pending.checkpoint.kind,opaqueId:pending.checkpoint.opaqueId},
@@ -220,7 +220,11 @@ export async function createAgentSession(options) {
     await expectMessage(m => m.message === 'branch_started' && m.branch_id === 'candidate');
     const candidateStartup=await expectMessage(m=>m.message==='ui_prompt_requested'&&m.branch_id==='candidate');
     send({command:'ui_prompt_answer',branch_id:'candidate',prompt_id:candidateStartup.prompt_id,answer:true,cancelled:false});
-    if (shutdownAt === 'candidate_gate') return finish(['candidate','authority']);
+    if (shutdownAt === 'candidate_gate') {
+        await expectMessage(m => m.message === 'branch_suspended' && m.branch_id === 'candidate' && m.reason === 'effect_gate');
+        assert.equal(executions.length, 0);
+        return finish(['candidate','authority']);
+    }
     send({command:'resolve_pending',branch_id:'authority',operation_id:'operation-1',
         command_id:'resolve-1',generation:1,outcome:{phase:'execute'}});
     const outcome = await expectMessage(m => m.message === 'action_finished' && m.action_kind === 'tool_execution');
@@ -395,7 +399,7 @@ for (const injected of [false, true]) test(`round counting groups model and tool
         evaluate: async (_, decision, {process_state}) => {
             assert.equal(decision, 'round_counting/extent');
             inputs.push(process_state);
-            return process_state.semantic_facts.yield_only && process_state.phase === 'model_inference' ? 'stop' : 'continue';
+            return !process_state.semantic_facts.allow_promote && process_state.phase === 'model_inference' ? 'stop' : 'continue';
         },
     };
     const access = createInterposer(options);
@@ -426,8 +430,38 @@ for (const injected of [false, true]) test(`round counting groups model and tool
     await new Promise(resolve => setImmediate(resolve));
     abort.abort();
     await rejected;
-    assert.deepEqual(inputs.slice(-3).map(state => [state.steps_completed, state.semantic_facts.yield_only]),
-        [[0, false], [0, true], [1, true]]);
+    assert.deepEqual(inputs.slice(-3).map(state => [state.steps_completed, state.semantic_facts.allow_promote]),
+        [[0, true], [0, false], [1, false]]);
     assert.deepEqual(inputs.at(-1).resource_counters, {model_inferences: Number(!injected), tool_executions: 2, failed_tools: 0});
+});
 
+for (const [name, extent, allowed, calls] of [
+    ['max_steps', {max_steps: 1, stop_at: null, custom: false}, 1, 0],
+    ['stop_at', {max_steps: 3, stop_at: 'model_inference', custom: false}, 0, 0],
+    ['custom with hard cap', {max_steps: 1, stop_at: null, custom: true}, 1, 1],
+]) test(`extent: ${name}`, async () => {
+    const decisions = [];
+    const reports = [];
+    const access = createInterposer({taskId: 'extent', report: async message => reports.push(message),
+        evaluate: async (_, decision, {process_state}) => {
+            decisions.push([decision, process_state.steps_completed]);
+            return 'continue';
+        },
+    });
+    access.setPolicy('authority', {digest: 'test', script: 'unused', rules: [{name: 'test', extent,
+        admit: {include: [], exclude: [], check: false}, decision_inputs: {},
+    }]});
+    await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority', rule_name: 'test'});
+    const point = (id, signal) => ({branch: 'child', actionId: id, actionKind: 'model_inference', name: 'model', op: {}, admit: false, signal});
+    for (let i = 0; i < allowed; i++) {
+        await access.beforeAction(point(`allowed-${i}`));
+        access.afterAction({...point(`allowed-${i}`), status: 'succeeded', isError: false, hasToolCalls: false});
+    }
+    const abort = new AbortController();
+    const rejected = assert.rejects(access.beforeAction(point('blocked', abort.signal)), {name: 'AbortError'});
+    await new Promise(resolve => setImmediate(resolve));
+    abort.abort();
+    await rejected;
+    assert.deepEqual(reports.map(report => report.reason), ['extent_reached']);
+    assert.deepEqual(decisions, calls ? [['test/extent', 0]] : []);
 });

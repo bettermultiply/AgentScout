@@ -18,7 +18,7 @@ fn task() -> (SpeculativeTree, tempfile::TempDir) {
     let mut tree = SpeculativeTree::with_workspace("agent", root.path()).unwrap();
     std::fs::create_dir_all(tree.workspace()).unwrap();
     tree.set_execution_id(String::new()).unwrap();
-    tree.bind_local_policy("test-policy", [("default".into(), false)].into());
+    tree.bind_local_policy("test-policy", [("default".into(), Default::default())].into());
     tree.create_authority("authority", "").unwrap();
     tree.bind_environment("authority", "runtime-authority".into()).unwrap();
     tree.handle_message(AgentMessage::BranchStarted {
@@ -218,12 +218,15 @@ fn held_authority_candidate_can_be_validated_without_parent_result() {
 }
 
 #[test]
-fn held_authority_four_launch_paths_promote_or_fallback_once() {
+fn held_authority_launch_modes_promote_or_fallback_once() {
     use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
+    use crate::control_plane::policy::{Launch, LaunchMode};
     for kind in [ActionKind::ToolExecution, ActionKind::ModelInference] {
-        for eager in [false, true] {
+        for mode in [LaunchMode::Eager, LaunchMode::Lazy, LaunchMode::Absent] {
+            let eager = mode == LaunchMode::Eager;
             for accepted in [false, true] {
                 let (mut tree, _root) = task();
+                tree.bind_local_policy("test-policy", [("default".into(), Launch::Builtin(mode))].into());
                 let mut message = waiting();
                 if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut message { *action_kind = kind; }
                 tree.speculative_admission(message).unwrap();
@@ -268,21 +271,17 @@ fn held_authority_four_launch_paths_promote_or_fallback_once() {
                     })
                     .unwrap();
                 }
-                let launch = tree
-                    .progress(&RuntimeCapabilities::default())
-                    .unwrap()
-                    .operations
-                    .into_iter()
-                    .find(|(_, work)| matches!(work, ControlOperation::Launch(_)))
-                    .unwrap()
-                    .0;
-                let actions = tree
-                    .complete_work(launch, Ok(ControlResult::Launch(eager)))
-                    .unwrap();
-                let mut actions = actions;
+                let mut actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+                let mut validation = None;
                 for (id, work) in std::mem::take(&mut actions.operations) {
-                    assert!(matches!(work, ControlOperation::Mark(_)));
-                    actions.commands.extend(tree.complete_work(id, Ok(ControlResult::Mark(None))).unwrap().commands);
+                    match work {
+                        ControlOperation::Mark(_) => actions.commands.extend(tree.complete_work(id, Ok(ControlResult::Mark(None))).unwrap().commands),
+                        ControlOperation::Validate(ref branch) if branch == &branch_id => validation = Some(id),
+                        ControlOperation::Rebalance => {
+                            tree.complete_work(id, Ok(ControlResult::Rebalance(vec![]))).unwrap();
+                        }
+                        _ => panic!("unexpected work: {work:?}"),
+                    }
                 }
                 let executes = |actions: &ControlActions| {
                     actions.commands.iter().filter(|c| matches!(c, AgentCommand::ResolvePending { outcome: Some(value), .. } if value["phase"] == "execute")).count()
@@ -291,11 +290,14 @@ fn held_authority_four_launch_paths_promote_or_fallback_once() {
                 assert_eq!(tree.chances["chance-1"].authority, if eager { AuthorityState::Fetching } else { AuthorityState::NotRequested });
                 if eager { tree.record_authority_outcome("chance-1", json!("real"), None).unwrap(); }
                 assert!(tree.candidate_due(&branch_id));
-                let mut actions = ControlActions::default();
-                tree.schedule(ControlOperation::Validate(branch_id.clone()), &mut actions);
+                let validation = validation.unwrap_or_else(|| {
+                    let mut actions = ControlActions::default();
+                    tree.schedule(ControlOperation::Validate(branch_id.clone()), &mut actions);
+                    actions.operations[0].0
+                });
                 let actions = tree
                     .complete_work(
-                        actions.operations[0].0,
+                        validation,
                         Ok(ControlResult::Disposition(
                             accepted,
                             if accepted {
@@ -351,7 +353,8 @@ fn held_authority_four_launch_paths_promote_or_fallback_once() {
                     assert!(!commands.iter().any(|c| matches!(c, AgentCommand::ResolvePending { .. })), "Promote must cancel parent, never inject candidate result");
                 } else {
                     let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
-                    assert_eq!(executes(&actions), usize::from(!eager));
+                    assert_eq!(executes(&actions), usize::from(mode == LaunchMode::Lazy));
+                    assert_eq!(actions.commands.iter().filter(|c| matches!(c, AgentCommand::Abort { .. })).count(), usize::from(mode == LaunchMode::Absent));
                     assert_eq!(executes(&tree.progress(&RuntimeCapabilities::default()).unwrap()), 0);
                 }
             }
@@ -1054,6 +1057,41 @@ fn candidate_authority_outcome_is_bound_to_its_chance_not_latest_operation() {
 }
 
 #[test]
+fn launch_binding_defaults_and_resume_preserves_builtin_mode() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("policy.yaml");
+    let engine = PolicyEngine::default();
+    std::fs::write(root.path().join("decisions.py"), "def decide(data, *, policy_config, capabilities):\n    return policy_config.get('allowed', False)\n").unwrap();
+    let write_policy = |launch: &str, fidelity: &str| {
+        let binding = "{file: decisions.py, function: decide}";
+        std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nfidelity: {fidelity}\nselect: {binding}\nrebalance: {binding}\nrules:\n  - name: default\n    admit: {{include: []}}\n    predict: {binding}\n    extent: {binding}\n    effect: {binding}\n    match: {binding}\n    dispose: {binding}\n{launch}")).unwrap();
+    };
+    use crate::control_plane::policy::{Decision, Launch, LaunchMode, PolicyRecord};
+    let data = json!({"chance_context": {}, "authority_state": {}, "candidate_view": []});
+    let evaluate = |policy: &CompiledPolicy| engine.evaluate(policy, Decision::Launch, Some("default"), &data).unwrap();
+    write_policy("", "Best-effort");
+    let eager = engine.compile(&path).unwrap();
+    assert_eq!(eager.launch_modes()["default"], Launch::Builtin(LaunchMode::Eager));
+    assert_eq!(evaluate(&eager), true);
+
+    write_policy("    launch: absent\n", "Trajectory-equivalent");
+    assert!(engine.compile(&path).unwrap_err().to_string().contains("launch: absent is incompatible"));
+    write_policy("    launch: absent\n", "Best-effort");
+    let absent = engine.compile(&path).unwrap();
+    assert_eq!(evaluate(&absent), false);
+    absent.record(&path).unwrap().save(root.path()).unwrap();
+    let saved = PolicyRecord::read(root.path()).unwrap().unwrap();
+
+    write_policy("    launch: {file: decisions.py, function: decide, independent: true, policy_config: {allowed: true}}\n", "Best-effort");
+    let mut custom = engine.compile(&path).unwrap();
+    assert_eq!(custom.launch_modes()["default"], Launch::Custom(true));
+    assert_eq!(evaluate(&custom), true);
+    custom.apply_parameters(&saved).unwrap();
+    assert_eq!(custom.launch_modes()["default"], Launch::Builtin(LaunchMode::Absent));
+    assert_eq!(evaluate(&custom), false);
+}
+
+#[test]
 fn dispose_receives_authority_outcome_without_replacing_match_evidence() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
@@ -1123,6 +1161,54 @@ def dispose(data, *, policy_config, capabilities):
         )
     );
     assert!(result.3.is_some());
+}
+
+#[test]
+fn exact_matches_route_rust_verdicts_to_the_existing_disposition() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("policy.yaml");
+    std::fs::write(root.path().join("decisions.py"), r#"
+def unused(data, *, policy_config, capabilities):
+    raise AssertionError('unexpected Python evaluation')
+def dispose(data, *, policy_config, capabilities):
+    assert data['context']['match']['verdict'] == 'compatible'
+    return {'actions': [{'intent': 'Promote'}]}
+"#).unwrap();
+    let engine = PolicyEngine::default();
+    let tool_calls = json!([{"name":"read","arguments":{"path":"input.txt"}}]);
+    for (exact, payload, outcome, evidence) in [
+        ("tool_calls", json!({"kind":"predicted_tool_calls","tool_calls":tool_calls}),
+            json!({"tool_calls":tool_calls}), Value::Null),
+        ("tool_output", json!("actual"), json!({"content":"preview"}), json!({"payload":"actual"})),
+    ] {
+        std::fs::write(&path, format!(r#"
+version: 1
+language: python
+files: [decisions.py]
+fidelity: Best-effort
+select: {{max_active_candidates: 1}}
+rebalance: false
+rules:
+  - name: default
+    admit: {{include: []}}
+    extent: {{max_steps: 1}}
+    predict: {{file: decisions.py, function: unused}}
+    match: {{exact: {exact}}}
+    dispose: {{file: decisions.py, function: dispose}}
+"#)).unwrap();
+        let policy = engine.compile(&path).unwrap();
+        let (mut tree, _workspace) = task();
+        tree.speculative_admission(waiting()).unwrap();
+        let AgentCommand::StartCandidate { branch_id, .. } = tree.start_candidate("chance-1", payload).unwrap() else {
+            unreachable!()
+        };
+        let coordinator = SpeculationCoordinator::default();
+        assert!(coordinator.rebalance(&tree, &policy, &engine).unwrap().is_empty());
+        let (accepted, verdict, ..) = coordinator.disposition(&policy, &engine, &tree, &branch_id,
+            tree.branch_proposal(&branch_id).unwrap(), "op", &evidence, &outcome).unwrap();
+        assert!(accepted);
+        assert_eq!(verdict, "compatible");
+    }
 }
 
 #[test]
@@ -1461,7 +1547,7 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
         Some(calls[0].0.as_str()),
         tree.branches["authority"].environment_id.as_deref()
     );
-    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, workspace_base: Default::default(), base_mark_id: None });
+    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, environment_base: Default::default(), base_mark_id: None });
     session.shutdown().unwrap();
     client.join().unwrap();
 }

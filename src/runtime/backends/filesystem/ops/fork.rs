@@ -123,15 +123,15 @@ impl FilesystemBackend {
     }
 
     pub(in crate::runtime::backends::filesystem) fn fork_from_base(
-        &self, parent: &str, child: &str, workspace_base: crate::protocol::contract::WorkspaceBase, mark_id: Option<&str>,
+        &self, parent: &str, child: &str, environment_base: crate::protocol::contract::EnvironmentBase, mark_id: Option<&str>,
     ) -> Result<(), BackendError> {
-        use crate::protocol::contract::WorkspaceBase;
+        use crate::protocol::contract::EnvironmentBase;
         validate_component(child)?;
         let mut state = self.lock()?;
         let parent = Self::resolve_environment(&state, parent)?;
-        let mark = match (workspace_base, mark_id) {
-            (WorkspaceBase::Initial, None) => None,
-            (WorkspaceBase::Parent, Some(id)) if parent.marks.values().any(|value| value == id) => {
+        let mark = match (environment_base, mark_id) {
+            (EnvironmentBase::Initial, None) => None,
+            (EnvironmentBase::Parent, Some(id)) if parent.marks.values().any(|value| value == id) => {
                 Some(state.snapshots.get(id).filter(|mark| mark.read_only)
                     .ok_or_else(|| BackendError::new("missing read-only base mark"))?)
             }

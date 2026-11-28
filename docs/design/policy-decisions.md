@@ -8,7 +8,7 @@ S = (admit, select, rebalance, extent, predict, launch, effect, match, dispose)
 
 `select` 面向整棵树的待选 Chance，`rebalance` 面向正在运行或暂停的投机工作，两者位于 Policy 顶层。其余七类 Decision 位于按顺序声明的 `rules` 中。每组有一个非空、Policy 内唯一的 `name`。一个操作至多创建一个 Chance，由第一个通过 `admit` 的规则组决定。Chance 保存该组的 `rule_name`，后续局部决策使用该组对应的函数、参数与输入投影。同一分支上的规则组可共享 `history`、`policy_state`，也可引用同一个 Python 函数。
 
-Decision 作用的状态对象区分 Chance 与 Branch。Chance 使用 `ChanceStage`（Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)，抛弃原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted、Failed），其真实结果的取得状态由并行的 `AuthorityState`（NotRequested、Fetching、Arrived、Unavailable）表达。Branch 使用 `BranchStatus`（Running、Blocked(reason)、Finished、Promoting、Promoted、Discarded），清理进度独立记录在 `CleanupState` 中，`Discarded` 立即退出策略选择，`Promoting` 保护晋级期间的调用与写入边界。Blocked 原因取 ExtentReached、Rebalanced 或 EffectGate。`extent`、`effect` 与 `rebalance` 可以暂时把 Branch 置为 Blocked，并在放行后回到 Running；`launch=false` 只推迟真实结果取得，不取消 Chance 上已经产生的 Proposal 和 Branch。
+Decision 作用的状态对象区分 Chance 与 Branch。Chance 使用 `ChanceStage`（Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)，抛弃原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted、Failed），其真实结果的取得状态由并行的 `AuthorityState`（NotRequested、Fetching、Arrived、Unavailable）表达。Branch 使用 `BranchStatus`（Running、Blocked(reason)、Finished、Promoting、Promoted、Discarded），清理进度独立记录在 `CleanupState` 中，`Discarded` 立即退出策略选择，`Promoting` 保护晋级期间的调用与写入边界。Blocked 原因取 ExtentReached、Rebalanced 或 EffectGate。`extent`、`effect` 与 `rebalance` 可以暂时把 Branch 置为 Blocked，并在放行后回到 Running；`launch` 只决定是否及何时取得真实结果，不取消 Chance 上已经产生的 Proposal 和 Branch。
 
 | Decision | Policy 决定什么 | 主要阶段 |
 |---|---|---|
@@ -52,7 +52,7 @@ Policy 可通过顶层 `requires` 声明依赖的模型及 Runtime 能力。加�
 extent(process_state) -> stop | continue
 ```
 
-`extent` 由一组停止条件集合和根据过程事实(`process_state`)动态计算的函数组成。用来表达一个已经开启的投机执行过程希望在内部推进到哪个前沿。`process_state` 由 AScout 提供，不包含任何主观条件。
+`extent` 由一组停止条件和可选的自定义函数组成。规则可声明正整数 `max_steps` 作为单个候选已完成轮次的硬上限，也可用 `stop_at` 在指定动作开始前停止。端侧先检查声明边界，任一命中即返回 `stop`；未命中才调用自定义函数。省略函数时，未命中即返回 `continue`。`process_state` 由 AScout 提供，不包含任何主观条件。
 
 - 过程进度：至少包括已完成的轮数和过程当前所处的语义阶段；
 - 已实现目标：已经产生的输出、已完成的目标项、已消耗的明确预算或资源计数；
@@ -105,7 +105,7 @@ predict(predict_input) -> ProposalSet
 
 `chance_context` 确定要预测哪个边界结果；`process_context` 和 `history` 提供生成候选所需的事实；`assumption_set` 保持未验证前提的可见性；`capability_context` 说明候选是否具备安全执行和验证的条件。来源可以是模型、规则、历史轨迹、外部系统或其他 Policy 组件，但来源不改变 Proposal 的语义。
 
-`predict` 可以使用这些输入作出推断或规则判断，但不负责验证 Proposal 是否正确，也不负责决定 Proposal 最终能否提交。
+`predict` 可以使用这些输入作出推断或规则判断，但不负责验证 Proposal 是否正确，也不负责决定 Proposal 最终能否提交。固定候选可用 `predict.draft` 声明：至少提供 `model`、`thinking` 或 `candidate_guidance` 中一项，也可提供 `allow_promote`、`environment_base` 和 `provenance`。控制面直接生成一条不含 `payload` 的 Proposal，不调用 Python；未指定 `provenance.source` 时补为 `draft_model`。
 
 `ProposalSet` 统一表示输出：
 
@@ -123,21 +123,20 @@ ProposalSet = {
 ```text
 Proposal = {
     payload?: non-null JSON,
-    provenance?: JSON,
-    model?: nonblank string,
-    thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh",
-    candidate_guidance?: nonblank string,
-    max_candidate_model_steps?: integer >= 1,
-    yield_only?: boolean = false,
-    workspace_base?: "parent" | "initial" = "parent"
+    provenance?: {source?: nonblank string, label?: nonblank string, confidence?: number in [0, 1], extra?: JSON object},
+    model?: nonblank string | null,
+    thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | null,
+    candidate_guidance?: nonblank string | null,
+    allow_promote?: boolean = true,
+    environment_base?: "parent" | "initial" = "parent"
 }
 ```
 
-给定 `payload` 时，候选把它当作被拦截动作的假定输出，跳过该动作。省略 `payload` 时，必须提供 `model`、`thinking` 或 `candidate_guidance` 中至少一项；候选自行推理，`match` 从其首个已完成的模型动作读取实际输出，不回填 Proposal。`provenance` 记录候选来源等策略信息。候选从创建起就携带自己的 `(chance_id, proposal_id)` 假设。
+给定 `payload` 时，候选把它当作被拦截动作的假定输出，跳过该动作。省略 `payload` 时，Proposal 与规则组默认值合起来必须至少指定一个候选推理字段，也可以显式用 `null` 指定继承。候选自行推理，`match` 从其首个已完成的模型动作读取实际输出，不回填 Proposal。`provenance` 只允许来源 `source`、策略内标签 `label`、置信度 `confidence` 与策略私有字段对象 `extra`。候选从创建起就携带自己的 `(chance_id, proposal_id)` 假设。
 
-`yield_only` 候选不参与 `Promote`。`initial` 表示从本轮开始时的工作区派生，必须同时设置 `yield_only: true`；这类候选只移交通知，不移交文件。
+`allow_promote: false` 的候选不参与 `Promote`、不阻塞父分支结果裁决，也不占用赢家名额。它仍可通过 `Yield` 或 `Salvage` 交付成果。`initial` 表示从本轮开始时的工作区派生，必须同时设置 `allow_promote: false`；这类候选只移交通知，不移交文件。
 
-`model`、`thinking`、`candidate_guidance` 配置该候选的推理，模型与思考档位缺省时继承父分支。`Promote` 后恢复权威模型和思考档位，后续推理移除候选指引。
+`model`、`thinking`、`candidate_guidance` 配置该候选的推理。自定义 `predict` 可通过 `predict.defaults` 为这三个字段设置规则组默认值。每条 Proposal 中省略的字段从该组默认值补齐，显式值覆盖默认值，显式 `null` 取消该字段的默认值并按未设置处理。未设置的模型与思考档位继承父分支，未设置的候选指引不注入文本。`Promote` 后恢复权威模型和思考档位，后续推理移除候选指引。
 
 同一个 Chance 可以有多个 Proposal，每个 Proposal 可以派生出一个候选 Branch。Policy 可以根据自己的配置和已观察事实选择固定或动态的数量，但候选 Branch 仍必须遵守隔离、AssumptionSet 和 single-winner 约束。候选数量决定了投机的宽度 breadth；breadth 是 `predict` 的取值结果。每个已发出的 Proposal 必须不可变；如果 Policy 无法生成有效候选，应回退到普通/权威路径或结束本次投机入口。
 
@@ -147,21 +146,15 @@ Proposal = {
 
 Proposal 的不可变性不保证其运行内 id 跨运行稳定。外部回放可以按操作特征与候选输入匹配，但不得因此改变 Proposal、Promote／Salvage／Discard 或 single-winner 的语义；具体键与碰撞限制留在开发说明。
 
-```text
-launch(input) -> bool
-```
+`launch` 决定 Chance 是否以及何时启动真实调用，不改变真实结果的来源，也不取消已有 Proposal 或候选 Branch。真实调用由 Instrumentation 执行；没有真实结果时，`match` 只能依据 validator 或策略声明的其他可接受性判断。
 
-`launch` 决定这条 Chance 当前是否启动真实调用，而不是只决定何时读取已经执行完成的结果。返回 `true` 表示放行原真实调用，返回 `false` 表示原调用继续在执行前等待；`false` 只让 Chance 的 `AuthorityState` 保持 NotRequested，不取消已经由 `predict` 产生的 Proposal 或 candidate Branch。调用由 Instrumentation 落实，不由 control plane 代执行。真实结果是该 Chance 的真实结果 `i`，其可靠来源包括真实执行、主生成流、用户输入、环境反馈或远程服务；只有拿到它，`match` 才能与 Proposal 对照，拿不到时只能依赖 validator 或其他可接受性判断。
-
-“真实结果来自谁”不是 Policy 可以替换的选项，而是这条 Chance 的固有事实：`u` 是谁，真实结果就由谁产生。例如 `u` 是一条命令时真值来自真实执行，`u` 在等待用户输入时真值来自用户。`launch` 决定是否启动、何时启动对应的真实调用，不改变结果来源。系统可以提供常用快捷定义：
-
-| 快捷定义 | 等价的函数行为 |
+| 规则组声明 | 行为 |
 |---|---|
-| **Eager** | 对规定输入恒定返回 `true` |
-| **Absent** | 对规定输入恒定返回 `false` |
-| **Lazy** | 根据当前运行事实决定返回 `true` 或 `false`，例如在候选不可接受后再启动真实调用 |
+| `launch: eager`（默认） | 一旦选中，立即放行真实调用，不等待 `predict`。 |
+| `launch: lazy` | 候选先行；没有候选或候选全部被放弃后，放行原真实调用一次。 |
+| `launch: absent` | 不放行原真实调用，不提供真实结果回退。没有可用候选时结束等待，不执行原调用。 |
 
-恒定返回 `false` 的函数允许策略放弃本应到来的用户输入，只按可接受性判断放行；这通常降低 Fidelity，一般不可取，但属于 Policy 的合法选择，能否采用由 Fidelity 契约校验。
+内建模式由控制面直接执行。自定义 `launch(input) -> bool` 可按运行事实决定是否放行；返回 `false` 只表示暂不放行，并不等同于 `absent`。`launch: absent` 无法提供逐步权威执行所需的真实依据，与 `Trajectory-equivalent` 不兼容，必须在加载时拒绝这一组合。
 
 真实调用能否被“启动”取决于其来源形态。来源是系统内的可发起路径（更强的 target、主生成流、可重跑的真实执行）时，Eager 意味着并行启动、Lazy 意味着稍后补启；来源是系统外的天然输入（用户、环境）时没有可“启动”的路径，Eager/Lazy 只表达“照常等待”还是“必要时才等待”。
 
@@ -169,7 +162,9 @@ launch(input) -> bool
 
 `effect` 决定投机过程中每个 step 产生的外部效果如何纳入管理，以及允许采用哪些处理纪律。一次投机执行可能包含多个 step，并涉及不同的 `StateDomain` 与 `EffectClass`。
 
-`effect` 对每个已识别的效果返回处理计划：
+`effect` 可以省略（默认 `block`），也可以用 `allow`、`deny`、`block`、`stage`、`simulate` 的单值简写。结构化配置可同时声明 `tools`（工具名到模式的映射）、`file` 与 `function`、以及 `default`。Instrumentation 先查工具名，命中即采用该模式；未命中且绑定了函数时，使用函数的返回值；其余情况采用 `default`，省略时为 `block`。函数路径以外的两条路径都在端侧内存执行。
+
+自定义 `effect` 对每个已识别的效果返回处理计划：
 
 ```text
 effect(effect_descriptor, context) -> EffectPlan
@@ -196,7 +191,9 @@ Policy 可以选择暂存、代理、延迟释放、阻塞、补偿或其他合�
 
 ### 2.6 `match` - 判断兼容或可接受
 
-`match` 将 Proposal、验证依据和比较上下文交给 Policy 规定的匹配规则：
+`match: {exact: tool_calls}` 在控制面比较权威推理的工具调用列表与候选列表。Proposal 有 `payload` 时取其中预测的调用，否则取候选首个已完成的模型动作。按列表顺序比较工具名和 JSON 参数，忽略调用 ID 和 JSON 对象的键顺序。`match: {exact: tool_output}` 将 Proposal 的 `payload` 与真实工具输出比较，优先使用 `evidence.payload`，其次使用 `outcome.payload` 或 `outcome`。两种精确匹配都在 Rust 内存中计算，有错误结果时给出 `incompatible`，缺少比较依据时给出 `indeterminate`，其余按是否完全相等给出 `compatible` 或 `incompatible`。
+
+自定义 Python `match` 支持语义和领域验证，接收 Proposal、验证依据和比较上下文：
 
 ```text
 match(proposal, evidence, match_context) -> MatchResult
@@ -219,7 +216,7 @@ MatchResult = {
 匹配关系至少应明确以下内容：
 
 - 比较的是 Proposal 本身、其输出，还是对后续行为的影响；
-- 该关系需要真实结果，还是只要 validator 的可接受性判断（真实结果不可得或 `launch` 始终返回 `false` 时）；
+- 该关系需要真实结果，还是只要 validator 的可接受性判断（真实结果不可得或 `launch: absent` 时）；
 - 判断失败、不确定或 validator 出错时如何处理；
 - 该关系允许的 Fidelity 上界。
 
@@ -233,6 +230,10 @@ MatchResult = {
 dispose(branch, resolution, context) -> DispositionPlan
 ```
 
+省略 `dispose` 或声明 `dispose: promote_or_discard` 时，控制面在内存中执行默认处置。`extent_reached` 返回空动作，等待真实结果到达后再裁决。`accepted` 返回 `Promote`，其余裁决返回 `Discard`。可用 `file`、`function` 和可选 `policy_config` 绑定自定义函数以覆盖默认处置。
+
+`notification` 是 `Promote`、`Salvage` 或 `Yield` 随动作交付的可选文本。按结果交付的 `Salvage` 和 `Yield` 项用 `notification` 携带对应结果的文字。
+
 `context.match` 原样提供比较结果（包括 `details`），`context.authority_outcome` 提供对应 Chance／operation 的真实返回值。`match.proposal`、`branch.proposal` 与 `context.candidate_proposal` 提供同一份 `{id, payload, provenance}`。
 
 `Promote` 仅接受可选 `notification`。`Salvage` 选择 `results: [{id, notification, files}, ...]` 或 `scopes: [path, ...]`，后者可附 `notification`。结果项可以指定精确文件列表，`files: []` 表示只交付输出。控制面验证结果身份，Runtime 检查文件冲突。具名 scope 在全部冲突检查通过后统一合入。反馈只覆盖实际移交的成果。Full `Promote` 的同路径覆盖属于机制层，Runtime 只应用候选相对分叉基线的增量。
@@ -245,8 +246,8 @@ dispose(branch, resolution, context) -> DispositionPlan
 `DispositionPlan` 可以包含一个或多个处置意图：
 
 - **Promote**：仅适用于 `accepted`。全量合入环境并采用候选分支的会话延续。
-- **Salvage**：移交所选部分成果，保留父会话并丢弃候选。`accepted` 要求成功动作结果或合法范围，完成后标记 Chance 为 `Accepted` 并清理同级候选，可附 `Discard`。其他裁决须与 `Discard` 组合，可用 `files: []` 附带失败验证通知，无赢家。Policy 可选择工具成果或成功模型推理的输出，模型输出必须使用 `files: []`。已离开分叉点的 `yield_only` 候选可在停止后向原 Authority 移交选中的成果，文件仍须通过三方冲突检查且 Chance 无新赢家。祖先假设须已确认。
-- **Yield**：整体未接受时，可以单独返回 `{"intent": "Yield", "results": [...]}`。每项指定已完成工具或成功模型推理的 `id`、空 `files` 和非空 `notification`。空 `results` 允许父分支继续，并把通知留待下一次结算。父分支离开分叉点后，候选以 `yield_only` 身份继续交付，未完成的调用可独立完成。父分支开始下一轮模型推理前批量结算，无论该轮是否准入投机。提前停止的候选保留已完成结果至该轮结算。此动作不组合 `Discard`。
+- **Salvage**：移交所选部分成果，保留父会话并丢弃候选。`accepted` 要求成功动作结果或合法范围，完成后标记 Chance 为 `Accepted` 并清理同级候选，可附 `Discard`。其他裁决须与 `Discard` 组合，可用 `files: []` 附带失败验证通知，无赢家。Policy 可选择工具成果或成功模型推理的输出，模型输出必须使用 `files: []`。已离开分叉点的 不可晋升的候选可在停止后向原 Authority 移交选中的成果，文件仍须通过三方冲突检查且 Chance 无新赢家。祖先假设须已确认。
+- **Yield**：整体未接受时，可以单独返回 `{"intent": "Yield", "results": [...]}`。每项指定已完成工具或成功模型推理的 `id`、空 `files` 和非空 `notification`。空 `results` 允许父分支继续，并把通知留待下一次结算。父分支离开分叉点后，候选以 不可晋升的状态继续交付，未完成的调用可独立完成。父分支开始下一轮模型推理前批量结算，无论该轮是否准入投机。提前停止的候选保留已完成结果至该轮结算。此动作不组合 `Discard`。
 
 Authority 完成本轮全部工具后，控制面汇集当时各候选已完成的结果。适配器将新增通知写入权威历史，随后基于该历史建立新候选。候选分支与动作标识作为交付来源保留在结构化事件或非模型元数据中，通知正文不附加这些标识。在途的旧调用继续执行，之后完成的结果进入下一轮。去重依据实际工具请求和输出，覆盖 Authority 历史及已交付的候选结果。能确认相同的内容可扣除；复合调用中来源清楚的新增部分可单独交付，无须再次执行读取。如果候选和 Authority 可核对的文件原文在同一路径、同一行号出现不同文本，不交付该候选在本批次对该文件的任何内容。其他文件可独立交付；复合输出不能可靠拆分且可能包含该文件内容时，不交付这条输出。已交付的候选参考可用于去重。候选参考结果只提供候选环境中的观察，不授予文件接受权、验证通过状态或整体匹配。
 
@@ -276,6 +277,8 @@ Speculation Coordinator 落实 Policy 的选择，但不另行使用固定价值
 `select` 只选择尚未启动的机会，不决定已经运行工作的暂停、恢复或抢占。
 
 ### 2.9 `rebalance` - 调整已经启动的投机工作
+
+`rebalance: false` 关闭运行中工作调度，控制面跳过调度视图构造和 Python 求值。启用时，顶层 `rebalance` 必须绑定自定义 Python 的 `file` 和 `function`，并可提供 `policy_config`。
 
 ```text
 rebalance(active_view, paused_view, scheduling_context)
@@ -351,7 +354,7 @@ AssumptionSet(B2) = {(E1, p1), (E2, p2)}
 
 Fidelity 不是独立的 Policy Decision，而是由决策组合、Runtime 能力和 Policy 声明共同形成的契约。它至少受到以下因素影响：
 
-- `launch` 是否取得真实结果（始终返回 `false` 意味着放弃真实依据，只能走可接受性裁决）；
+- `launch` 是否取得真实结果（`absent` 放弃真实依据，只能按可接受性裁决）；
 - Chance 的真实结果来源本身是否定义正确性（固有事实，Policy 不能改变）；
 - `match` 采用的等价或可接受关系；
 - `effect` 是否在验证前释放外部效果；

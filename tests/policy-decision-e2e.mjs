@@ -45,6 +45,40 @@ test('extent stops a candidate and clears on promotion', async () => {
 
 });
 
+for (const [label, tool, custom, isolated, mode, calls] of [
+    ['tool override', 'read', true, true, 'allow', 0],
+    ['custom fallback', 'other', true, true, 'deny', 1],
+    ['default fallback', 'constructor', false, true, 'deny', 0],
+    ['isolation contract', 'read', true, false, 'block', 0],
+]) test(`effect: ${label}`, {timeout: 2000}, async () => {
+    const suspended = Promise.withResolvers();
+    const decisions = [];
+    const access = createInterposer({taskId: 'effect-fixture', report: async event => {
+        if (event.reason === 'effect_gate') suspended.resolve();
+    }, evaluate: async (_, decision, data) => {
+        decisions.push([decision, data.effect_descriptor.tool]);
+        return {mode: 'deny'};
+    }});
+    access.setPolicy('authority', {digest: 'effect', script: custom ? 'unused' : '', rules: [{name: 'fixture',
+        admit: {include: [], exclude: [], check: false}, decision_inputs: {},
+        extent: {max_steps: 10, stop_at: null, custom: false},
+        effect: {tools: {read: 'allow'}, custom, default: custom ? 'block' : 'deny'},
+    }]});
+    await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority', rule_name: 'fixture'});
+    const abort = new AbortController();
+    const result = access.beforeAction({branch: 'child', actionId: 'op', actionKind: 'tool_execution', name: tool,
+        op: {}, admit: false, contractContext: {isolated}, signal: abort.signal});
+    if (mode === 'deny') await assert.rejects(result, /Effect denied by Policy/);
+    else if (mode === 'allow') assert.deepEqual(await result, {kind: 'allow'});
+    else {
+        const aborted = assert.rejects(result, {name: 'AbortError'});
+        await suspended.promise;
+        abort.abort();
+        await aborted;
+    }
+    assert.deepEqual(decisions, calls ? [['fixture/effect', tool]] : []);
+});
+
 const bindings = {
     admit: { include: [{kind: 'tool', name: 'bash', max_depth: 1}], check: {file: 'decisions.py', function: 'check_admission'} },
     extent: { inputs: ['process_state.semantic_facts'] },
@@ -97,7 +131,7 @@ def launch(data, *, policy_config, capabilities):
     assert authority['branch_id'] == 'authority' and authority['turn_active']
     for branch in data['candidate_view']:
         assert set(branch) == {'branch_id', 'chance_id', 'status', 'assumption_depth',
-                               'speculation_kind', 'proposal_provenance', 'yield_only', 'active_tools'}
+                               'speculation_kind', 'proposal_provenance', 'allow_promote', 'active_tools'}
     return True
 
 def effect(data, *, policy_config, capabilities):

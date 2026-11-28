@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 use serde_json::Value;
 use yaml_rust2::scanner::{Scanner, TokenType};
 
-use super::compile::Binding;
+use super::compile::{Binding, CANDIDATE_FIELDS};
 use super::decision::Decision;
 
 pub(super) fn invalid(message: impl std::fmt::Display) -> io::Error {
@@ -210,6 +210,11 @@ pub(super) fn validate_binding(
     binding: &Binding,
     files: &BTreeMap<String, String>,
 ) -> io::Result<()> {
+    if binding.launch_mode.is_some() {
+        require(decision == Decision::Launch, "launch_mode is only supported by launch")?;
+        return require(*binding == Binding { launch_mode: binding.launch_mode, ..Binding::default() },
+            "built-in launch does not accept a function, inputs or policy_config");
+    }
     require(decision == Decision::Select || (binding.max_active_candidates.is_none() && binding.order.is_none()),
         "max_active_candidates and order are only supported by select")?;
     require(!binding.independent || decision == Decision::Launch,
@@ -221,6 +226,48 @@ pub(super) fn validate_binding(
     require(binding.outcome.as_ref().is_none_or(|outcome| {
         decision == Decision::Match && outcome == "tool_output" && binding.inputs.iter().any(|input| input == "outcome")
     }), "invalid outcome projection")?;
+    if let Some(draft) = &binding.draft {
+        require(decision == Decision::Predict && *binding == Binding {
+            draft: Some(draft.clone()), ..Binding::default()
+        }, "predict.draft cannot be combined with a function, inputs or other configuration")?;
+        check_json(draft, 0)?;
+        return require(draft.get("payload").is_none() && valid_proposal(draft, false), "invalid predict.draft");
+    }
+    require(binding.defaults.is_empty() || (decision == Decision::Predict && binding.has_function()
+        && binding.defaults.keys().all(|key| CANDIDATE_FIELDS.contains(&key.as_str()))
+        && valid_candidate_fields(&serde_json::to_value(&binding.defaults)?, false)), "invalid predict.defaults")?;
+    if decision == Decision::Dispose && !binding.has_function() {
+        return require(*binding == Binding::default(), "built-in dispose does not accept inputs or policy_config");
+    }
+    require(binding.max_steps.is_none_or(|steps| decision == Decision::Extent && (1..=(1u64 << 53) - 1).contains(&steps)),
+        "extent.max_steps must be a positive safe integer")?;
+    require(binding.stop_at.is_none_or(|phase| decision == Decision::Extent && matches!(phase,
+        crate::control_plane::gateway::agent::protocol::ActionKind::ModelInference |
+        crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution)), "invalid extent.stop_at")?;
+    if binding.disabled {
+        return require(decision == Decision::Rebalance
+            && *binding == Binding { disabled: true, ..Binding::default() },
+            "disabled rebalance cannot declare a binding");
+    }
+    if let Some(exact) = binding.exact {
+        return require(decision == Decision::Match
+            && *binding == Binding { exact: Some(exact), ..Binding::default() },
+            "exact match cannot declare a Python binding or inputs");
+    }
+    require(decision == Decision::Effect || (binding.tools.is_empty() && binding.default.is_none()),
+        "tools and default only apply to effect")?;
+    if decision == Decision::Effect {
+        require(binding.tools.keys().all(|name| !name.trim().is_empty()), "invalid effect tool name")?;
+        if !binding.has_function() {
+            return require(binding.policy_config.is_empty() && binding.inputs.is_empty(),
+                "declarative effect cannot declare Python inputs or policy_config");
+        }
+    }
+    if decision == Decision::Extent && !binding.has_function() {
+        return require((binding.max_steps.is_some() || binding.stop_at.is_some())
+            && binding.policy_config.is_empty() && binding.inputs.is_empty(),
+            "declarative extent requires max_steps or stop_at and does not accept policy_config or inputs");
+    }
     if decision == Decision::Select {
         if binding.declarative_select() {
             require(binding.max_active_candidates.is_some(), "declarative select requires max_active_candidates")?;
@@ -263,6 +310,12 @@ pub(super) fn validate_binding(
         )?;
     }
     check_json(&serde_json::to_value(&binding.policy_config)?, 0)
+}
+
+pub(super) fn validate_fidelity(fidelity: &str, has_absent: bool) -> io::Result<()> {
+    require(!has_absent || fidelity != "Trajectory-equivalent",
+        "launch: absent is incompatible with Trajectory-equivalent fidelity")?;
+    require(fidelity == "Best-effort", "only Best-effort is supported; stronger guarantees are not implemented")
 }
 
 pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value) -> io::Result<()> {
@@ -474,22 +527,7 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                         ["generation", "proposals"].contains(&key.as_str())
                     }))
                     && result["proposals"].as_array().is_some_and(|items| {
-                        !items.is_empty() && items.iter().all(|p| {
-                            p.as_object().is_some_and(|m| {
-                                m.keys().all(|k| ["payload", "provenance", "model", "thinking", "candidate_guidance", "max_candidate_model_steps", "yield_only", "workspace_base"].contains(&k.as_str()))
-                                    && match m.get("payload") {
-                                        Some(payload) => !payload.is_null(),
-                                        None => ["model", "thinking", "candidate_guidance"].iter().any(|key| m.contains_key(*key)),
-                                    }
-                                    && m.get("max_candidate_model_steps").is_none_or(|v| v.as_u64().is_some_and(|n| n >= 1))
-                                    && m.get("yield_only").is_none_or(Value::is_boolean)
-                                    && match m.get("workspace_base").map(Value::as_str) {
-                                        None | Some(Some("parent")) => true,
-                                        Some(Some("initial")) => p["yield_only"] == true,
-                                        _ => false,
-                                    }
-                            }) && valid_candidate_model(p)
-                        })
+                        !items.is_empty() && items.iter().all(|proposal| valid_proposal(proposal, true))
                     }))
                 || (result["abstain"] == true && result.as_object().is_some_and(|m| {
                     m.keys().all(|k| ["abstain", "reason"].contains(&k.as_str()))
@@ -587,12 +625,35 @@ fn nonblank(value: &Value) -> bool {
     value.as_str().is_some_and(|text| !text.trim().is_empty())
 }
 
-fn valid_candidate_model(value: &Value) -> bool {
-    value.get("model").is_none_or(nonblank)
-        && value.get("thinking").is_none_or(|level| {
-            matches!(level.as_str(), Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh"))
+fn valid_proposal(value: &Value, nullable: bool) -> bool {
+    value.as_object().is_some_and(|fields| fields.keys().all(|key|
+        ["payload", "provenance", "model", "thinking", "candidate_guidance", "allow_promote", "environment_base"].contains(&key.as_str())))
+        && value.get("payload").map_or_else(|| ["model", "thinking", "candidate_guidance"].iter().any(|key| value.get(*key).is_some()), |payload| !payload.is_null())
+        && value.get("allow_promote").is_none_or(Value::is_boolean)
+        && match value.get("environment_base").map(Value::as_str) {
+            None | Some(Some("parent")) => true,
+            Some(Some("initial")) => value["allow_promote"] == false,
+            _ => false,
+        }
+        && value.get("provenance").is_none_or(|provenance| {
+            provenance.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| match key.as_str() {
+                "source" | "label" => nonblank(value),
+                "confidence" => value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)),
+                "extra" => value.is_object(),
+                _ => false,
+            }))
         })
-        && value.get("candidate_guidance").is_none_or(nonblank)
+        && valid_candidate_fields(value, nullable)
+}
+
+fn valid_candidate_fields(value: &Value, nullable: bool) -> bool {
+    let valid_text = |text: &Value| (nullable && text.is_null()) || nonblank(text);
+    value.get("model").is_none_or(valid_text)
+        && value.get("thinking").is_none_or(|level| {
+            (nullable && level.is_null())
+                || matches!(level.as_str(), Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh"))
+        })
+        && value.get("candidate_guidance").is_none_or(valid_text)
 }
 
 fn valid_partial(action: &Value) -> bool {
@@ -693,16 +754,22 @@ mod tests {
     }
 
     #[test]
-    fn proposal_model_step_limit_is_optional_and_positive() {
-        let mut prediction = json!({"generation": "batch", "proposals": [{"model": "fixture/candidate"}]});
-        assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_ok());
-        for limit in [json!(1), json!(4), json!(i64::MAX)] {
-            prediction["proposals"][0]["max_candidate_model_steps"] = limit;
-            assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_ok());
-        }
-        for limit in [json!(0), json!(-1), json!(1.5), json!("1"), json!(true), Value::Null] {
-            prediction["proposals"][0]["max_candidate_model_steps"] = limit;
-            assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_err());
+    fn proposal_fields_are_validated_together() {
+        let valid = |proposal| validate_result(Decision::Predict, &Value::Null,
+            &json!({"generation":"batch", "proposals":[proposal]})).is_ok();
+        assert!(valid(json!({"model":"fixture/candidate"})));
+        assert!(valid(json!({"model":"fixture/candidate", "allow_promote":false, "environment_base":"initial",
+            "provenance":{"source":"rule", "label":"baseline", "confidence":1, "extra":{"phase":"verification"}}})));
+        for fields in [
+            json!({"max_candidate_model_steps": 1}), json!({"allow_promote":0}), json!({"environment_base":"initial"}),
+            json!({"environment_base":"initial", "allow_promote":true}), json!({"environment_base":"unknown"}),
+            json!({"provenance":null}), json!({"provenance":{"kind":"old"}}), json!({"provenance":{"source":" "}}),
+            json!({"provenance":{"label":false}}), json!({"provenance":{"confidence":1.1}}),
+            json!({"provenance":{"confidence":"0.5"}}), json!({"provenance":{"extra":[]}}),
+        ] {
+            let mut proposal = fields;
+            proposal["model"] = json!("fixture/candidate");
+            assert!(!valid(proposal.clone()), "{proposal}");
         }
     }
 }

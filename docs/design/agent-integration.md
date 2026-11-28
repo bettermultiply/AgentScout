@@ -68,7 +68,7 @@ Interposer 是 Instrumentation 中介入 Agent 执行接缝并落实本地 AScou
 
 属于本地范围的 Decision 由 Interposer 结合当前执行事实直接判断和执行；依赖全局控制状态、资源或 Branch lifecycle 的 Decision，则由 Interposer 通过 ASC-Proxy 将相关事实和请求提交 control plane，并等待 control plane 返回结果或命令。
 
-工具与模型推理都支持 eager 和 speculative-first 两种顺序。选中工具机会且放行父工具时，先固定父环境的只读增量基准，再放行；模型推理不等待标记。候选从 checkpoint 启动，首次环境工具等待绑定。没有独立 Environment 的 Full 胜者直接接替父 Environment 的独占绑定。eager 在候选运行的同时放行原真实调用；speculative-first 将原真实调用保持在执行前，由独立候选 session 使用预测输入或替代模型先行推进。Policy 根据真实结果或明确的可接受性依据裁决。Full 接受候选 session 作为该 Chance 的后续执行，Part 则保留父 session。全部候选不可接受、预测失败或没有候选时，放行原调用一次。取消与重复命令不能导致重复执行。
+工具与模型推理都支持 `eager`、`lazy` 和 `absent`。选中工具机会且并行放行父工具时，先固定父环境的只读增量基准；模型推理不等待标记。候选从 checkpoint 启动，首次环境工具等待绑定。没有独立 Environment 的 Full 胜者直接接替父 Environment 的独占绑定。`eager` 不等待预测，`lazy` 和 `absent` 让候选先执行。Policy 根据真实结果或明确的可接受性依据裁决。Full 接受候选 session 作为该 Chance 的后续执行，Part 则保留父 session。全部候选不可接受、预测失败或没有候选时，`lazy` 放行原调用一次，`absent` 不放行。取消与重复命令不能导致重复执行。
 
 Interposer 还负责在 Branch-local 状态或受纳管 Effect 发生前识别相应边界。需要独立 Branch-local 状态时，它通过 ASC-Proxy 向 control plane 请求建立相应的独立执行环境；识别到共享、外部或 Policy 要求纳管的 Effect 时，它在 Effect 发生前将相关请求提交 control plane。真实 operation 保持 once-only；继续执行时，Interposer 从原调用返回路径取得成功、失败或取消结果，将 outcome 归属对应 Branch 并通过 ASC-Proxy 提交 control plane。Interposer 同时记录本地 Decision 的输入事实、求值内容、Policy 版本、结果和执行上下文。
 
@@ -96,7 +96,7 @@ Parent 已被放行并获得真实工具结果后照常接收该结果。该 ope
 
 是否向获胜候选追加真实结果通知由 Policy 决定；默认完全不追加，而不是追加空消息。不因此强制引入新的 Policy 名称或类别。真实结果的验证与必要状态交接仍是机制责任，不依赖这条通知是否追加。
 
-既有 `dispose.actions` 的 `Promote` action 可携带可选 `notification`，必须是非空白字符串，拒绝 null、错误类型及其他 intent 携带该字段。Policy 从 `context.authority_outcome` 取得对应 Chance／operation 的真实返回值，`context.match` 保持比较结果，Match 的 evidence 输入不变。全部正文由 Policy 构造，机制不自动补写业务文本。缺省时命令不序列化该字段、不产生占位记录。
+`dispose.actions` 的 `Promote` 可携带可选的非空白 `notification` 文本。`Salvage` 可随范围或结果交付文字，`Yield` 在交付结果时携带结果通知。Policy 从 `context.authority_outcome` 取得对应 Chance／operation 的真实返回值，`context.match` 保持比较结果，Match 的 evidence 输入不变。全部正文由 Policy 构造，机制不自动补写业务文本。缺省时命令不序列化该字段、不产生占位记录。
 
 Runtime 成功后才向 winner 发送带通知的 Promote。Pi 使用原生 `customType: notification` 和 `sendCustomMessage(..., {triggerTurn:false})`：空闲时保存，运行中等待当前 assistant 及完整工具批次结束后追加，后续自然请求可见。不使用 prompt／steer，不启动新 turn，不取消或重启推理。Promote Applied 确认接替而非通知落盘；队列接受与持久化交付必须区分。同一 `command_id` 重传只追加一次，原生 details 保留关联；不承诺跨崩溃 exactly-once。清理或 EOF 检查已接受通知，未确认持久化时报告失败并保留源文件，不能声称清理成功。
 

@@ -113,7 +113,7 @@ pub struct RuntimeCapabilities {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum WorkspaceBase {
+pub enum EnvironmentBase {
     #[default]
     Parent,
     Initial,
@@ -133,7 +133,7 @@ pub enum Operation {
     },
     BranchEnvironment {
         #[serde(default)]
-        workspace_base: WorkspaceBase,
+        environment_base: EnvironmentBase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_mark_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

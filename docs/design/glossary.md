@@ -54,7 +54,7 @@
 - **权威 session 文件**：最终汇总为单一 session 的、经过验证并用真实结果整理后的执行历史，保留预测输入节点、原主分支和被丢弃旁支。Agent 从它 resume 得到整理后的权威路径，不保证准确复原候选原始预测输入上下文；它不是新的 control plane 实体或第二棵控制 Tree，单一最终文件不等于单一运行 session。（`agent-integration.md` §3；`control-plane.md` §2.6）
 
 - **Branch**：Speculative Tree 中的单个分支节点，可选绑定一个 Environment。（`../mental-model.md` §4.2）
-- **Proposal** `î`：具有全局唯一 `ProposalId` 的投机候选输入；候选 Branch 基于其 payload 提前执行后续步骤。（`../design-model.md` §3.1；`policy-decisions.md` §2.3）
+- **Proposal** `î`：具有全局唯一 `ProposalId` 的不可变候选输入。它可提供假定输出，也可指定候选自行推理的设置；`allow_promote` 表示初始晋升资格，`environment_base` 指定派生环境的起点，`provenance` 记录来源。候选执行中的晋升资格可变化，不回写 Proposal。（`../design-model.md` §3.1；`policy-decisions.md` §2.3）
 - **AssumptionSet**：候选 Branch 携带的未决 Proposal 引用集合（`frozenset[(chance_id, proposal_id)]`）。`AssumptionSet == ∅ ⟺` 该工作为权威工作。（`../design-model.md` §3.1；`policy-decisions.md` §4.2）
 - **Edge**：描述投机如何进行的通用过程形状的抽象模型（`u --i--> v`，以 Proposal 替代 `i` 提前启动 `v^n`），九类 Policy Decision 的语义定义在它之上。Edge 不是运行时对象，没有 id；它的具体实例是 Chance。（`../design-model.md` §3.1；`policy-decisions.md`）
 - **Chance**：被 `admit` 接纳的具体投机触发点，由运行时追踪。从 `admit` 通过起拥有 id 和首个通过准入的规则名，直到被验证后接受或抛弃、整个过程收敛为止；其下可有多个 Proposal 和多个 Branch，但每个 Proposal/Branch 只对应一个 Chance。`select` 的待选集合、AssumptionSet 中的引用以及运行时 Decision 的作用对象都是 Chance。`admit` 之前的机会发现阶段没有 id，不属于 Chance。Branch 仍是具体执行，Proposal 仍是不可变候选输入，Candidate 仍只是 Branch 的角色。（`../design-model.md` §3.1；`policy-decisions.md`）
@@ -107,7 +107,7 @@
 - **BranchStatus**：Branch 生命周期与运行状态的合并枚举：Running、Blocked(reason)、Finished、Promoting、Promoted、Discarded。Blocked 的原因取 ExtentReached、Rebalanced 或 EffectGate，同一时刻只记最近一次挡住它的 Decision；Finished 表示已跑完、等待裁决。（`branch-semantics.md` §2；`control-plane.md` §5）
 - **CleanupState**：分支资源清理进度：NotNeeded、Pending、Done、Failed。淘汰分支保持 `Discarded`，失败保留原因和重试机会。（`branch-semantics.md` §2）
 - **ChanceStage**：Chance 的阶段与结果枚举：Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)。Pending 为已 `admit`、等待 `select`；Running 为已被选中；Resolving 为正在按已有依据 `match` 与处置；Discarded 的原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted 或 Failed。（`branch-semantics.md` §2；`control-plane.md` §5）
-- **AuthorityState**：属于 Chance 的真实结果取得状态，与 Chance 的 Running 并行，由 `launch` 改变：NotRequested、Fetching、Arrived、Unavailable。`launch=false` 只表示暂不请求真实结果。（`branch-semantics.md` §2；`policy-decisions.md` §2.4）
+- **AuthorityState**：属于 Chance 的真实结果取得状态，与 Chance 的 Running 并行，由 `launch` 改变：NotRequested、Fetching、Arrived、Unavailable。`launch` 决定是否及何时请求真实结果，`absent` 始终不请求。（`branch-semantics.md` §2；`policy-decisions.md` §2.4）
 - **role**：`Authority` 或 `Candidate`。Authority 指当前权威执行主线；嵌套接受可以更新候选延续，外层晋级成功才更新主线。
 - **lifecycle**：Branch 的生命周期与运行状态由 `BranchStatus` 表达，Chance 的阶段与结果由 `ChanceStage` 表达；`Accepted` 与 `Discarded` 等结果落在 Chance 上，Promote 与 Discard 更新 BranchStatus，Cleanup 更新 CleanupState。（`spec-exec-abstraction.md` §10.1；`branch-semantics.md` §2）
 - **obligation**：未验证前提随 subtree 保留的义务；在验证前不能 Accept。Proposal 仍在 `AssumptionSet` 中即表示相应依赖尚未确认。（`branch-semantics.md` §4.3）

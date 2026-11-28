@@ -15,14 +15,6 @@ def check_example_tool(data, *, policy_config, capabilities):
     return True
 
 
-def rebalance(data, *, policy_config, capabilities):
-    return []
-
-
-def extent(data, *, policy_config, capabilities):
-    return "stop" if data["process_state"]["steps_completed"] >= policy_config["max_steps"] else "continue"
-
-
 def predict(data, *, policy_config, capabilities):
     policy_config["enum_values"]
     import secrets
@@ -34,14 +26,6 @@ def predict(data, *, policy_config, capabilities):
     # Sampling chooses membership, not the identity order of proposals.
     selected.sort(key=candidates.index)
     return {"proposals": [{"payload": value} for value in selected], "generation": "batch"}
-
-
-def launch(data, *, policy_config, capabilities):
-    return True
-
-
-def effect(data, *, policy_config, capabilities):
-    return {"mode": "block"}
 
 
 def match_proposal(data, *, policy_config, capabilities):
@@ -60,11 +44,3 @@ def match_proposal(data, *, policy_config, capabilities):
             return {"verdict": "incompatible"}
     compatible = data["proposal"]["payload"] == actual
     return {"verdict": "compatible" if compatible else "incompatible"}
-
-
-def dispose(data, *, policy_config, capabilities):
-    if data["resolution"] in ("indeterminate", "error", "extent_reached"):
-        return {"actions": []}
-    if data["resolution"] == "accepted":
-        return {"actions": [{"intent": "Promote"}]}
-    return {"actions": [{"intent": "Discard"}]}

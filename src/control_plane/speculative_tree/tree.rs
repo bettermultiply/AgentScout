@@ -154,7 +154,7 @@ impl SpeculativeTree {
         if current.status == status {
             return Ok(());
         }
-        let clear_yield_boundary = current.role == BranchRole::Candidate && current.yield_only
+        let clear_yield_boundary = current.role == BranchRole::Candidate && !current.allow_promote
             && (status == BranchStatus::Blocked(BlockedReason::ExtentReached)
                 || status == BranchStatus::Finished && !current.execution_state.turn_active);
         if clear_yield_boundary {
@@ -379,7 +379,7 @@ impl SpeculativeTree {
                 execution_position: Default::default(),
                 chance_id: chance_id.clone(),
                 assumption_set: Vec::new(),
-                yield_only: false,
+                allow_promote: true,
                 yielded_action_ids: BTreeSet::new(),
                 startup_deadline: None,
                 cleanup_state: CleanupState::NotNeeded,
@@ -543,8 +543,8 @@ impl SpeculativeTree {
         part: bool,
     ) -> io::Result<AgentCommand> {
         let branch = self.branch(branch_id)?;
-        if branch.yield_only && !part {
-            return Err(invalid_input("Yield-only branch cannot be promoted"));
+        if !branch.allow_promote && !part {
+            return Err(invalid_input("Branch is not allowed to be promoted"));
         }
         let generation = branch.generation;
         let command_id = self.register(branch_id, CommandOperation::Promote, None, generation)?;

@@ -597,7 +597,7 @@ fn branch_restores_real_siblings_with_inherited_process_and_disk_state() {
     for _ in 0..2 {
         let branch = harness
             .session
-            .call(parent, Operation::BranchEnvironment { agent: None, workspace_base: Default::default(), base_mark_id: None })
+            .call(parent, Operation::BranchEnvironment { agent: None, environment_base: Default::default(), base_mark_id: None })
             .unwrap();
         assert_eq!(branch.status, ResultStatus::Completed, "{branch:?}");
         assert_ne!(branch.environment_id, parent);

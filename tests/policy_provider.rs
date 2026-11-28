@@ -124,7 +124,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
         &unavailable, &AtomicBool::new(false), Some(Duration::from_secs(10)),
     ).unwrap();
     assert_eq!(result["proposals"][0]["payload"]["tool_calls"][0]["arguments"]["command"], "pytest tests");
-    assert_eq!(result["proposals"][0]["provenance"]["kind"], "active_post_edit_test");
+    assert_eq!(result["proposals"][0]["provenance"]["label"], "active_post_edit_test");
 }
 
 

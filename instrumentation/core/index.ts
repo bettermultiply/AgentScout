@@ -6,6 +6,8 @@ type AdmitFilter = {
     readonly max_depth?: number;
 };
 
+type EffectMode = 'allow' | 'deny' | 'block' | 'stage' | 'simulate';
+
 type PolicyRule = {
     readonly name: string;
     readonly admit: {
@@ -13,12 +15,14 @@ type PolicyRule = {
         readonly exclude: readonly AdmitFilter[];
         readonly check: boolean;
     };
+    readonly extent?: { readonly max_steps: number | null; readonly stop_at: string | null; readonly custom: boolean };
+    readonly effect?: { readonly tools: Readonly<Record<string, EffectMode>>; readonly default: EffectMode; readonly custom: boolean };
     readonly decision_inputs: Readonly<Record<string, readonly string[]>>;
 };
 
 export type PolicyArtifact = {
     readonly digest: string;
-    /** Shared Python runner for every local Decision. */
+    /** Shared Python runner, empty when all local decisions are declarative. */
     readonly script: string;
     readonly rules: readonly PolicyRule[];
     readonly policy_model_grant?: {
@@ -95,7 +99,7 @@ type BranchState = {
 type BranchProgress = {
     ruleName?: string;
     proposalProvenance?: unknown;
-    workspaceBase?: unknown;
+    environmentBase?: unknown;
     state: BranchState;
     startedAt: number;
     hookCount: number;
@@ -108,7 +112,7 @@ type BranchProgress = {
     parentStepsCompleted?: number;
     completedTools?: CompletedTool[];
     roundOpen: boolean;
-    yieldOnly?: boolean;
+    allowPromote?: boolean;
 };
 
 function closeRound(branch: BranchProgress) {
@@ -189,6 +193,17 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
         if (!artifact || !branch.state.is_candidate) return;
         const rule = artifact.rules.find(rule => rule.name === branch.ruleName);
         if (!rule) return;
+        const extent = rule.extent;
+        const stop = (extent?.max_steps != null && branch.state.steps_completed >= extent.max_steps)
+            || extent?.stop_at === point.actionKind;
+        if (!stop && (extent?.custom === false || await customExtent(point, branch, artifact, rule) !== 'stop')) return;
+        if (!branch.state.is_candidate || point.signal?.aborted || progress.get(point.branch) !== branch) return;
+        if (gate.block(point.branch, 'extent_reached')) {
+            await report({ message: 'branch_suspended', branch_id: point.branch, reason: 'extent_reached' });
+        }
+    }
+
+    async function customExtent(point: ExecutionPoint, branch: BranchProgress, artifact: PolicyArtifact, rule: PolicyRule) {
         const eventKey = `${point.branch}\u0000${point.actionId}`;
         if (!countedHooks.has(eventKey)) {
             countedHooks.add(eventKey);
@@ -215,10 +230,10 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     process_state.semantic_facts = {
                         workspace: point.workspace,
                         speculation_kind: branch.speculationKind,
-                        yield_only: branch.yieldOnly === true,
+                        allow_promote: branch.allowPromote !== false,
                         prediction_kind: branch.predictionKind,
                         proposal_provenance: branch.proposalProvenance,
-                        workspace_base: branch.workspaceBase,
+                        environment_base: branch.environmentBase,
                         parent_steps_completed: branch.parentStepsCompleted,
                         next_action: {kind: point.actionKind, name: point.name, arguments: point.arguments ?? {}},
                         next_action_kind: point.actionKind, next_action_name: point.name, arguments: point.arguments ?? {},
@@ -226,11 +241,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     break;
             }
         }
-        if (await timed(point.branch, 'extent', point.actionId, () => evaluate(artifact, `${rule.name}/extent`, {process_state}, point.signal), rule.name) !== 'stop'
-            || !branch.state.is_candidate || point.signal?.aborted || progress.get(point.branch) !== branch) return;
-        if (gate.block(point.branch, 'extent_reached')) {
-            await report({ message: 'branch_suspended', branch_id: point.branch, reason: 'extent_reached' });
-        }
+        return timed(point.branch, 'extent', point.actionId, () => evaluate(artifact, `${rule.name}/extent`, {process_state}, point.signal), rule.name);
     }
 
     async function effectGate(point: ExecutionPoint) {
@@ -239,20 +250,19 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
         let detail: string | undefined;
         const rule = artifact?.rules.find(rule => rule.name === progress.get(point.branch)?.ruleName);
         if (artifact && rule) {
-            const plan = await timed(point.branch, 'effect', point.actionId, () => evaluate(
-                artifact,
-                `${rule.name}/effect`,
-                {
-                    effect_descriptor: {
-                        kind: point.actionKind,
-                        tool: point.name,
-                        arguments: point.arguments,
+            const config = rule.effect;
+            const mode = config && Object.hasOwn(config.tools, point.name) ? config.tools[point.name] : undefined;
+            const effect = mode !== undefined || config?.custom === false
+                ? {mode: mode ?? config?.default ?? 'block', reason: undefined}
+                : await timed(point.branch, 'effect', point.actionId, () => evaluate(
+                    artifact,
+                    `${rule.name}/effect`,
+                    {
+                        effect_descriptor: {kind: point.actionKind, tool: point.name, arguments: point.arguments},
+                        context: {branch_id: point.branch, capabilities: point.contractContext},
                     },
-                    context: { branch_id: point.branch, capabilities:point.contractContext },
-                },
-                point.signal,
-            ), rule.name);
-            const effect = plan as {mode?: string; reason?: string} | null;
+                    point.signal,
+                ), rule.name) as {mode?: string; reason?: string} | null;
             if (effect?.mode === 'allow' && (point.contractContext as any)?.isolated === true) return false;
             if (effect?.mode === 'stage' || effect?.mode === 'simulate') {
                 detail = `${effect.mode}: external effect coordinator unavailable`;
@@ -321,8 +331,8 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                         const prediction = command.prediction as {kind?: string} | undefined;
                         candidate.ruleName = command.rule_name as string | undefined;
                         candidate.proposalProvenance = command.proposal_provenance;
-                        candidate.workspaceBase = command.workspace_base;
-                        candidate.yieldOnly = command.yield_only === true;
+                        candidate.environmentBase = command.environment_base;
+                        candidate.allowPromote = command.allow_promote !== false;
                         candidate.speculationKind = command.speculation_kind as BranchProgress["speculationKind"];
                         candidate.predictionKind = prediction == null ? undefined
                             : prediction.kind === 'predicted_tool_calls' ? 'predicted_tool_calls' : 'tool_result';
@@ -339,7 +349,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     return;
                 case 'resolve_pending': {
                     const candidate = (command.outcome as {yield_candidate?: string} | undefined)?.yield_candidate;
-                    if (candidate) branchProgress(candidate).yieldOnly = true;
+                    if (candidate) branchProgress(candidate).allowPromote = false;
                     if (!gate.release(branch, 'extent_reached')) return;
                     if (command.outcome === undefined) {
                         await report({ message: 'branch_resumed', branch_id: branch });
@@ -355,8 +365,8 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     winner.speculationKind = parent?.speculationKind;
                     winner.predictionKind = parent?.predictionKind;
                     winner.proposalProvenance = parent?.proposalProvenance;
-                    winner.workspaceBase = parent?.workspaceBase;
-                    winner.yieldOnly = parent?.yieldOnly;
+                    winner.environmentBase = parent?.environmentBase;
+                    winner.allowPromote = parent?.allowPromote;
                     if (!winner.state.is_candidate) gate.release(branch, 'effect_gate');
                     gate.release(branch, 'extent_reached');
                     return;
@@ -441,7 +451,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
 
             const admit = typeof point.admit === 'function' ? point.admit() : point.admit;
             const artifact = policies.get(owner);
-            const ruleName = branch.yieldOnly !== true && admit && artifact
+            const ruleName = branch.allowPromote !== false && admit && artifact
                 ? await localAdmission(point, artifact, branch.state) : undefined;
             const policyDigest = ruleName === undefined ? undefined : artifact!.digest;
             if (policyDigest === undefined && !point.collectYield?.()) return { kind: 'allow' };

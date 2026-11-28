@@ -9,37 +9,24 @@ requires:
 select:
   max_active_candidates: 4
   order: fifo
-rebalance:
-  file: decisions.py
-  function: rebalance
+rebalance: false
 rules:
   - name: movement
     admit:
       include: [{kind: nle_action}]
-    launch:
-      independent: true
-      file: decisions.py
-      function: launch
+    launch: eager
     predict:
       file: decisions.py
       function: predict
       policy_config:
         value_type: enum
         enum_values: ["moved", "blocked"]
-    extent:
-      file: decisions.py
-      function: extent
-      policy_config:
-        max_steps: 20
-    effect:
-      file: decisions.py
-      function: effect
+    extent: {max_steps: 20}
+    effect: block
     match:
       file: decisions.py
       function: match_proposal
       policy_config:
         value_type: enum
         enum_values: ["moved", "blocked"]
-    dispose:
-      file: decisions.py
-      function: dispose
+    dispose: promote_or_discard

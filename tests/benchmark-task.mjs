@@ -103,8 +103,9 @@ test(`FS backend recovers original Terminal-Bench files with ${scenario}`,{timeo
     }
     assert.ok(fs.existsSync(runPath(root, 'policy.json')),'policy record exists before prompt: '+root);
     const policyRecord=JSON.parse(fs.readFileSync(runPath(root, 'policy.json'),'utf8'));
-   assert.deepEqual(Object.keys(policyRecord).sort(), ['name', 'parameters', 'source']);
-   assert.equal(policyRecord.parameters.predict.candidate_model, 'fixture/fast');
+   assert.deepEqual(Object.keys(policyRecord).sort(), ['effects', 'launch_modes', 'name', 'parameters', 'source']);
+   assert.equal(policyRecord.effects.model_explore.custom, true);
+   assert.equal(policyRecord.parameters['model_explore/predict'].candidate_model, 'fixture/fast');
   let leakedBeforePublish=false;
   const watcher=setInterval(()=>{
    if(events().some(e=>e.message==='materialization_started')){clearInterval(watcher);return}

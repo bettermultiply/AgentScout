@@ -55,7 +55,7 @@ fn layout_diagnostic(backend: &FilesystemBackend, workspace: &Path) -> String {
 
 fn btrfs_layout_backend(
     state_base: &Path,
-    workspace_base: &Path,
+    environment_base: &Path,
     flatten_entry_limit: usize,
 ) -> (
     ScratchDir,
@@ -65,7 +65,7 @@ fn btrfs_layout_backend(
 ) {
     let state = ScratchDir::new(state_base, "priv-btrfs-state-")
         .expect("create privileged state tempdir");
-    let workspace = ScratchDir::new(workspace_base, "priv-btrfs-workspace-")
+    let workspace = ScratchDir::new(environment_base, "priv-btrfs-workspace-")
         .expect("create privileged workspace tempdir");
     let base = workspace.path().join("base");
     fs::create_dir_all(&base).unwrap();
@@ -124,9 +124,9 @@ fn run_btrfs_layout_test(test_name: &str, flatten_entry_limit: usize) {
         "{test_name}: ASCOUT_PRIV_STATE_DIR={} must be on btrfs, found {fs_type}",
         state_base.display()
     );
-    let workspace_base = priv_workspace_root();
+    let environment_base = priv_workspace_root();
     let (state, workspace, backend, base) =
-        btrfs_layout_backend(&state_base, &workspace_base, flatten_entry_limit);
+        btrfs_layout_backend(&state_base, &environment_base, flatten_entry_limit);
     assert_layout_is_separate(&backend, &base);
     eprintln!(
         "{test_name}: mechanism={} fast_delete={} limit={} state={} workspace={}",
@@ -171,8 +171,8 @@ fn priv_btrfs_mixed_generations() {
         "priv_btrfs_mixed_generations: ASCOUT_PRIV_STATE_DIR={} must be on btrfs, found {fs_type}",
         state_base.display()
     );
-    let workspace_base = priv_workspace_root();
-    let (state, workspace, backend, base) = btrfs_layout_backend(&state_base, &workspace_base, 32);
+    let environment_base = priv_workspace_root();
+    let (state, workspace, backend, base) = btrfs_layout_backend(&state_base, &environment_base, 32);
     assert_layout_is_separate(&backend, &base);
     mixed_generations_scenario(&backend, &base);
     drop(backend);

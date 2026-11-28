@@ -7,6 +7,7 @@ mod validation;
 mod worker;
 pub use provider::ModelProviderProcess;
 
+pub(crate) use compile::{ExactMatch, Launch, LaunchMode};
 pub use compile::{CompiledPolicy, PolicyModelGrant, PolicyRecord};
 pub use decision::Decision;
 pub use engine::PolicyEngine;

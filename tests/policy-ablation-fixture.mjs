@@ -45,15 +45,15 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
     assert.deepEqual(predict([], model, config), {generation: 'batch', proposals: [{model: 'fixture/fast', thinking: 'off'}]});
     assert.deepEqual(predict([edit]), {abstain: true, reason: 'modify_early'});
     const early = {...config, speculate_early_modify: true, candidate_thinking: 'low'};
-    const expected = {generation: 'batch', proposals: [{model: 'fixture/fast', thinking: 'low'}]};
+    const expected = {generation: 'batch', proposals: [{model: 'fixture/fast', thinking: 'low', candidate_guidance: null}]};
     const simple = '{"simple_remaining":true}';
     assert.deepEqual(predict([edit], model, early, {}, simple), expected);
     assert.deepEqual(predict([edit], model, {...early, early_modify_candidate_model: 'fixture/verify',
-        early_modify_candidate_thinking: false}, {}, simple), {...expected, proposals: [{model: 'fixture/verify', thinking: 'off'}]});
+        early_modify_candidate_thinking: false}, {}, simple), {...expected, proposals: [{model: 'fixture/verify', thinking: 'off', candidate_guidance: null}]});
     for (const branch of [{speculation_kind: 'model_inference'},
-        {proposal_provenance: {kind: 'active_post_edit_test'}}]) {
+        {proposal_provenance: {label: 'active_post_edit_test'}}]) {
         assert.ok(predict([edit], model, early, {active_branches: [branch]}).abstain);
-        const draining = {...branch, yield_only: true, active_tools: [main]};
+        const draining = {...branch, allow_promote: false, active_tools: [main]};
         if (draining.proposal_provenance) {
             assert.ok(predict([edit], model, early, {active_branches: [draining]}).abstain);
             continue;
@@ -64,8 +64,9 @@ test('Explore → Modify-Early → Modify-Ready → Verify → Explore', () => {
     assert.equal(predict([failure, edit]).reason, 'verification_not_ready');
     const ready = predict([failure, edit], model, {}, {}, JSON.stringify(main.arguments.command));
     assert.deepEqual(ready.proposals[0], {
+        model: null, thinking: null, candidate_guidance: null,
         payload: {kind: 'predicted_tool_calls', tool_calls: [{name: 'bash', arguments: main.arguments}]},
-        provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
+        provenance: {source: 'memory', label: 'active_post_edit_test', extra: {code_modified_by_fast_model: false}},
     });
     assert.ok(predict([failure, edit], model, {}, {authority_active_tools: [main]}).abstain);
     assert.ok(predict([failure, edit], model, {active_post_edit_test: false}).abstain);
@@ -93,19 +94,19 @@ test('comparison verification outside the workspace abstains', () => {
 });
 
 test('an active explorer only suppresses exploration predictions', () => {
-    const explore = {branch_id: 'explorer', speculation_kind: 'model_inference', yield_only: false};
+    const explore = {branch_id: 'explorer', speculation_kind: 'model_inference', allow_promote: true};
     const context = {active_branches: [explore]};
     assert.deepEqual(predict([], model, {}, context), {abstain: true, reason: 'active_explore_branch'});
     assert.equal(predict([], model, {}, {active_branches: [{...explore, speculation_kind: 'tool_execution'}]}).generation, 'batch');
-    assert.equal(predict([], model, {}, {active_branches: [{...explore, proposal_provenance: {kind: 'active_post_edit_test'}}]}).generation, 'batch');
-    const draining = {...explore, yield_only: true, active_tools: [{tool_name: 'bash', arguments: {command: 'pytest running'}}]};
+    assert.equal(predict([], model, {}, {active_branches: [{...explore, proposal_provenance: {label: 'active_post_edit_test'}}]}).generation, 'batch');
+    const draining = {...explore, allow_promote: false, active_tools: [{tool_name: 'bash', arguments: {command: 'pytest running'}}]};
     const process = {active_branches: [draining], authority_active_tools: [{tool_name: 'bash', arguments: {command: 'pytest authority'}}]};
     const defaultPrediction = predict([], model, {}, process);
     assert.equal(defaultPrediction.generation, 'batch');
     assert.equal(defaultPrediction.proposals[0].candidate_guidance, undefined);
     const previous = verified('pytest tests', {status: 'failed'});
-    assert.equal(predict([previous, edit], model, {}, context, '"pytest tests"').proposals[0].provenance.kind, 'active_post_edit_test');
-    assert.equal(predict([edit], bash('pytest'), {}, context).proposals[0].provenance.phase, 'post_source_edit');
+    assert.equal(predict([previous, edit], model, {}, context, '"pytest tests"').proposals[0].provenance.label, 'active_post_edit_test');
+    assert.equal(predict([edit], bash('pytest'), {}, context).proposals[0].provenance.extra.phase, 'post_source_edit');
 });
 
 test('shell history only exempts recognized read-only commands and verification', () => {
@@ -132,8 +133,9 @@ test('workspace verification accepts absolute interpreters and hidden paths in p
         const proposals = predict([edit], bash(command)).proposals;
         assert.deepEqual(proposals.map(p => p.payload.isError), [false, true], command);
         assert.deepEqual(predict([verified(command), edit], model, {}, {}, JSON.stringify(command)).proposals?.[0], {
+            model: null, thinking: null, candidate_guidance: null,
             payload: {kind: 'predicted_tool_calls', tool_calls: [{name: 'bash', arguments: {command}}]},
-            provenance: {kind: 'active_post_edit_test', code_modified_by_fast_model: false},
+            provenance: {source: 'memory', label: 'active_post_edit_test', extra: {code_modified_by_fast_model: false}},
         }, command);
     }
 });
@@ -155,7 +157,7 @@ test('verification bets use native output and independent model settings', () =>
     const testEdit = entry('write', {path: 'tests/test_sample.py'});
     const proposals = (history, command = 'pytest tests', config = {}) => predict(history, bash(command), config).proposals;
     const baseline = (history, command = 'pytest tests') => assert.deepEqual(
-        proposals(history, command).map(p => [p.provenance.phase, p.payload.isError]), [['pre_edit', false]], command);
+        proposals(history, command).map(p => [p.provenance.extra.phase, p.payload.isError]), [['pre_edit', false]], command);
     const bets = (...args) => proposals(...args).map(p => p.payload.isError);
     baseline([]);
     assert.deepEqual(bets([testEdit]), [true]);
@@ -183,22 +185,22 @@ test('verification bets use native output and independent model settings', () =>
     assert.doesNotMatch(spec.candidate_guidance, /pytest unrelated/);
     const [pass, fail] = proposals([edit], 'pytest tests', {fail_candidate_model: 'fixture/fast', fail_candidate_guidance: 'Inspect code.'});
     assert.deepEqual(pass.payload, {content: [{type: 'text', text: 'All tests passed.'}], isError: false});
-    assert.equal(pass.model, undefined);
+    assert.equal(pass.model, null);
     const failurePayload = {content: [{type: 'text', text:
         'The command failed. Do not rerun it. Inspect the source code you think may have caused the test failure.'}], isError: true};
     assert.deepEqual(fail.payload, failurePayload);
     assert.equal(fail.model, 'fixture/fast');
     assert.equal(fail.thinking, 'off');
     assert.equal(fail.candidate_guidance, 'Inspect code.');
-    assert.equal(fail.provenance.uses_candidate_model, true);
+    assert.equal(fail.provenance.extra.uses_candidate_model, true);
     const [mainFail] = proposals([testEdit], 'pytest tests', {fail_candidate_model: ''});
     assert.deepEqual(mainFail.payload, failurePayload);
-    assert.equal(mainFail.provenance.uses_candidate_model, false);
-    assert.equal(mainFail.model, undefined);
+    assert.equal(mainFail.provenance.extra.uses_candidate_model, false);
+    assert.equal(mainFail.model, null);
 });
 
 const candidate = {speculation_kind: 'model_inference', full_acceptance_eligible: true};
-const proactive = {provenance: {kind: 'active_post_edit_test'}, payload: {tool_calls: [{name: 'bash', arguments: {command: 'pytest tests'}}]}};
+const proactive = {provenance: {label: 'active_post_edit_test'}, payload: {tool_calls: [{name: 'bash', arguments: {command: 'pytest tests'}}]}};
 const match = (proposal, outcome, results, branch = candidate, config = {}) => call('match_proposal', {
     proposal, outcome, match_context: {candidate: branch, candidate_results: results},
 }, config);
@@ -234,7 +236,7 @@ test('masked verification exit is incompatible regardless of output or tool stat
     const command = 'python -m pytest tests > .pytest.log 2>&1; tail -100 .pytest.log';
     const outcome = {exit_code: 0, is_error: false, status: 'succeeded', content: '===== 3 passed ====='};
     const matchTool = (kind, result, wrapped) => call('match_proposal', {
-        proposal: {provenance: {kind}}, outcome: {...outcome, ...result},
+        proposal: {provenance: {label: kind}}, outcome: {...outcome, ...result},
         match_context: {authority: {arguments: {command: wrapped}}},
     }).verdict;
     for (const wrapped of [command, 'python -m pytest tests 2>&1 | tail -20']) {
@@ -244,7 +246,7 @@ test('masked verification exit is incompatible regardless of output or tool stat
     const report = verified(command, {action_id: 'masked', result: outcome});
     assert.deepEqual(predict([report, edit], model, {}, {}, 'known_check').proposals[0].payload.tool_calls,
         [{name: 'bash', arguments: {command}}]);
-    const proposal = {provenance: {kind: 'active_post_edit_test'}, model_options: {model: 'fixture/fast'}};
+    const proposal = {provenance: {label: 'active_post_edit_test'}, model_options: {model: 'fixture/fast'}};
     assert.equal(match(proposal, {}, [report, edit]).verdict, 'incompatible');
     assert.deepEqual(dispose('preempted', {candidate, candidate_proposal: proposal,
         candidate_results: [{...edit, action_id: 'write'}, report]}), [{intent: 'Discard'}]);
@@ -260,7 +262,7 @@ test('Explore yields only novel read-only results, including an empty Yield whil
     const context = {candidate_proposal: proposal, authority_outcome: outcome, candidate_results: entries,
         authority_observations: [{...result('authority', 'a', 'two\nthree'), arguments: {path: 'a', offset: 2, limit: 2}}]};
     assert.deepEqual(dispose('indeterminate', {...context, candidate, match: initial}), [{intent: 'Yield', results: []}]);
-    const retired = {...candidate, yield_only: true};
+    const retired = {...candidate, allow_promote: false};
     const safe = dispose('rejected', {...context, candidate: retired})[0].results;
     assert.deepEqual(safe.map(r => r.id), ['shared', 'novel']);
     assert.match(safe[0].notification, /one/);
@@ -313,7 +315,6 @@ test('verification runs multiple inferences and allows edits until the next veri
     assert.equal(extent(action('write', {path: 'a'}), {kind: 'model_inference'}), 'continue');
     assert.equal(extent(action('bash', {command: 'cargo test'})), 'stop');
     assert.equal(extent({kind: 'model_inference'}, {prediction: 'predicted_tool_calls'}), 'stop');
-    assert.equal(extent({kind: 'model_inference'}, {steps: 12}), 'stop');
     assert.equal(extent(action('read', {path: './a'}), {completed: [{name: 'read', arguments: {path: 'a'}, status: 'succeeded'}]}), 'stop');
 });
 
@@ -352,8 +353,8 @@ test('safe results preserve whole reads and suppress unrequested verification', 
 });
 
 test('rebalance retires stale explorers, failed branches, and oldest yield-only branch under pressure', () => {
-    const branch = (branch_id, started_at_ms, kind = 'model_inference', yield_only = true, failed = 0) =>
-        ({branch_id, started_at_ms, speculation_kind: kind, yield_only, tool_counts: {failed}});
+    const branch = (branch_id, started_at_ms, kind = 'model_inference', allow_promote = false, failed = 0) =>
+        ({branch_id, started_at_ms, speculation_kind: kind, allow_promote, tool_counts: {failed}});
     const rebalance = (active_view, scheduling_context, paused_view = []) => call('rebalance',
         {active_view, paused_view, scheduling_context}, {max_active_candidates: 2});
     const old = branch('old', 40), recent = branch('recent', 55);
@@ -361,7 +362,7 @@ test('rebalance retires stale explorers, failed branches, and oldest yield-only 
     assert.deepEqual(rebalance([old, recent], {authority_recent_actions: [edit]}), [preempt('old')]);
     assert.deepEqual(rebalance([old, recent], {authority_recent_actions: [{...edit, status: 'failed'}]}), []);
     assert.deepEqual(rebalance([recent, old], {waiting_chance: true}), [preempt('old')]);
-    assert.deepEqual(rebalance([branch('failed', 60, 'tool_execution', false, 2)], {}), [preempt('failed')]);
+    assert.deepEqual(rebalance([branch('failed', 60, 'tool_execution', true, 2)], {}), [preempt('failed')]);
     assert.deepEqual(rebalance([recent], {authority_recent_actions: [edit]}, [old]), [preempt('old')]);
 });
 

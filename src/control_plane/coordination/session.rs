@@ -101,6 +101,7 @@ impl Prepared {
         self.engine.confirm_contract(&self.policy, capabilities, configured_models)?;
         self.tree.bind_capabilities(serde_json::to_value(capabilities)?);
         self.tree.bind_local_policy(self.policy.digest(), self.policy.launch_modes());
+        self.tree.rebalance_disabled = !self.policy.rebalance_enabled();
         Ok(())
     }
 

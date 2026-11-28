@@ -30,10 +30,10 @@ Agent 与 Instrumentation 宿主在所有 BaseRuntime 路径都位于 Branch 隔
 
 2026-11-17 最终 focused correction（下列早先整组检查未重跑）：先以手工 Rust 事件复现工具空预测／预测失败未放行，以及 speculative-first 候选不能进入 Policy 裁决；分别复用 `authorize_authority`／`resolve_pending` 和既有 `Validate → match/dispose` 修复。扩展回归又复现预测失败后的模型结果无法配对及终态 Chance 过早回收，修复结果过滤及等待点释放前的回收条件。`cargo test --lib held_authority -- --test-threads=1` 三项通过；`node --test --test-concurrency=1 tests/pi-access.mjs tests/pi-asc-proxy.mjs` 九项通过，均无真实模型调用。
 
-四路径回归 `held_authority_four_launch_paths_promote_or_fallback_once` 覆盖工具／模型 × eager／speculative-first × 接受／拒绝的控制状态、执行授权次数、Promote Applied 后父 Discard、无父结果注入及回退一次。它注入 `ControlResult::Disposition`，不是实际 Policy 求值或 Pi SDK 四路径端到端验收。现有 Pi access doubles 覆盖工具执行前等待、独立候选 session、Promote 后执行和各等待点取消；不据此声称模型 held hook 与工具 held hook 的完整矩阵均已端到端验证。
+四路径回归 `held_authority_launch_modes_promote_or_fallback_once` 覆盖工具／模型 × `eager`／`lazy`／`absent` × 接受／拒绝的控制状态、执行授权次数、Promote Applied 后父 Discard、无父结果注入及回退一次。它注入 `ControlResult::Disposition`，不是实际 Policy 求值或 Pi SDK 四路径端到端验收。现有 Pi access doubles 覆盖工具执行前等待、独立候选 session、Promote 后执行和各等待点取消；不据此声称模型 held hook 与工具 held hook 的完整矩阵均已端到端验证。
 
 
-speculative-first 在已有 Proposal、launch 已决定且没有在飞 launch 时进入现有 Policy `match/dispose`；没有权威结果时输入为 null，由 Policy 的明确可接受性规则裁决。默认需要真实比较的 Policy 不因此自动具备独立 validator；`Indeterminate` 会保留等待，是否转为 eager 仍由 `launch` 决定。未完成替代模型不伪造 Proposal，候选失败沿 BranchFailed／Discard 收敛并放行父调用。
+`lazy` 和 `absent` 在已有 Proposal 时进入现有 Policy `match/dispose`；没有权威结果时输入为 null，由 Policy 的明确可接受性规则裁决。默认需要真实比较的 Policy 不因此自动具备独立 validator；`Indeterminate` 不视为明确拒绝。未完成替代模型不伪造 Proposal，候选失败沿 BranchFailed／Discard 收敛；候选耗尽后 `lazy` 放行原调用，`absent` 取消父回合而不执行原调用。
 
 
 2026-11-17 最终定向复核：`cargo check --all-targets` 无警告通过；`cargo test --lib -- --test-threads=1` 202/202 通过。`cargo test --test firecracker_e2e -- --test-threads=1 --skip codex_starts_and_reaches_the_model_service` 真实 VM 6/6 通过，覆盖生命周期、独立 sibling 快照、退出事件、重试、SSH 和在飞操作中断。模型服务用例排除，因为本轮禁止真实模型请求；早先未排除的整组运行在该用例超时，不能宣称 7/7。fixture 状态目录使用工作区祖先的短 `afc/` 路径，既避开 Unix socket 长度上限，也不把内存快照放入容量不足的 `/tmp` tmpfs。namespace 清理严格接受 `/run/netns` 和 `/var/run/netns` 的缺资源诊断；成功 cleanup 用 backend 回执报告 Cleaned，不依赖可能已移除的 backend 记录。

@@ -130,7 +130,6 @@ const aborting = new Set();
 const modelActions = new Map();
 const modelForks = new Map();
 const yieldCandidates = new Map();
-const modelRestores = new Map();
 const transcriptQueues = new Map();
 const reportedEntries = new Set();
 const candidateWaiters = new Map();
@@ -454,8 +453,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     parkedModels.add(branch);
     let actionId;
     try {
-    await modelRestores.get(branch);
-    if (fork && modelForks.get(branch) === fork && fork.steps < fork.maxSteps) {
+    if (fork && modelForks.get(branch) === fork) {
         await fork.session.setModel(fork.candidateModel);
         await fork.session.setThinkingLevel(fork.candidateThinking);
         modelValue = fork.candidateModel;
@@ -463,10 +461,9 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     await gate.waitUntilClear(branch, signal, 'model', ['rebalanced', 'extent_reached']);
     syncTranscript(branch);
     if(closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
-    const forkOperation = fork?.steps === 0 ? fork.operation_id : undefined;
+    const forkOperation = fork?.operation_id;
     const pending = actions.find(branch, 'model_inference');
     actionId = pending ?? forkOperation ?? `model-${nextAction++}`;
-    const candidateModelAction=Boolean(fork && fork.steps < fork.maxSteps);
     const modelArguments={model:`${modelValue.provider}/${modelValue.id}`,message_count:context.messages.length};
     const contractContext={...modelArguments,runtime_capabilities:runtimeTools};
     const predictingModel = fork?.operation_id !== undefined;
@@ -529,12 +526,12 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     parkedModels.delete(branch);
     const startedAt=Date.now();
     const queue=modelActions.get(branch)??[];
-    const action={action_id:actionId,started_at_ms:startedAt,seen_message:false,candidateModelAction};
+    const action={action_id:actionId,started_at_ms:startedAt,seen_message:false};
     queue.push(action);
     modelActions.set(branch,queue);
     await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:actionId,action_kind:'model_inference',name:'model',arguments:modelArguments,timestamp_ms:startedAt});
     // Scope the guidance to this request. Promotion can release a parked hook.
-    if (candidateModelAction && branch !== authority && modelForks.get(branch) === fork && fork.candidateGuidance) {
+    if (fork && branch !== authority && modelForks.get(branch) === fork && fork.candidateGuidance) {
         context.messages = [...context.messages, {role:'user', content:fork.candidateGuidance, timestamp:0}];
     }
     return async status=>{
@@ -552,7 +549,6 @@ function install(session,branch) {
     const before=session.agent.beforeToolCall, after=session.agent.afterToolCall;
     session.agent.beforeToolCall=async(context,signal)=>{
         if(cancelled.has(branch))throw Error('Tool cancelled');
-        await modelRestores.get(branch);
         const hookKey=key(branch,context.toolCall.id);
         try {
         await gate.waitUntilClear(branch, signal, 'tool', ['environment_binding', 'rebalanced', 'extent_reached', 'effect_gate']);
@@ -647,18 +643,11 @@ function install(session,branch) {
                 if(pending?.length===0)modelActions.delete(branch);
                 if(action&&checkpoints.get(key(branch,action.action_id))?.model&&!checkpoints.get(key(branch,action.action_id))?.speculationSkipped)gate.block(branch, 'result_arbitration', action.action_id);
                 if(action){
+                    const fork = modelForks.get(branch);
+                    if (fork) delete fork.operation_id;
                     const content=structuredClone(event.message.content);
                     const tool_calls=content.filter(part=>part.type==='toolCall');
                     void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status:event.message.stopReason==='aborted'?'cancelled':event.message.stopReason==='error'?'failed':'succeeded',result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence:{tool_calls},timestamp_ms:Date.now()});
-                }
-                const fork=modelForks.get(branch);
-                if(fork && action?.candidateModelAction) {
-                    fork.steps += 1;
-                    if (fork.steps >= fork.maxSteps) {
-                        const restoring=session.setModel(fork.authorityModel).then(()=>session.setThinkingLevel(fork.authorityThinking));
-                        modelRestores.set(branch,restoring);
-                        void restoring.catch(error=>report({message:'branch_failed',branch_id:branch,reason:String(error)}));
-                    }
                 }
                 const started_at_ms=Number.isFinite(event.message.timestamp)?event.message.timestamp:(action?.started_at_ms??Date.now());
                 const duration_ms=Number.isFinite(event.message.durationMs)?event.message.durationMs:Math.max(0,Date.now()-started_at_ms);
@@ -773,7 +762,7 @@ async function handle(command) {
             } else {
                 gate.block(branch, 'environment_binding', undefined, 'tool');
             }
-            if (command.yield_only === true) yieldCandidates.set(branch,command.parent_branch_id);
+            if (command.allow_promote === false) yieldCandidates.set(branch,command.parent_branch_id);
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
             if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its parent and registered checkpoint');
             const modelPrediction = command.prediction == null;
@@ -796,8 +785,7 @@ async function handle(command) {
                 if (options && !closing && !cancelled.has(branch)) {
                     modelForks.set(branch,{authorityModel:parent.model,authorityThinking:parent.thinkingLevel,
                         candidateModel,candidateThinking,candidateGuidance:options.candidate_guidance,
-                        maxSteps:options.max_candidate_model_steps ?? Infinity,
-                        steps:0,operation_id:modelPrediction && checkpoint.model ? command.operation_id : undefined,session});
+                        operation_id:modelPrediction && checkpoint.model ? command.operation_id : undefined,session});
                 }
                 return session;
             };

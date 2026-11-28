@@ -18,9 +18,9 @@ fn operation_context(environment_id: &str, request: &OperationRequest) -> Backen
             Operation::OperateEnvironment { cwd, .. } => cwd.clone(),
             _ => None,
         },
-        workspace_base: match &request.operation {
-            Operation::BranchEnvironment { workspace_base, .. } => *workspace_base,
-            _ => WorkspaceBase::Parent,
+        environment_base: match &request.operation {
+            Operation::BranchEnvironment { environment_base, .. } => *environment_base,
+            _ => EnvironmentBase::Parent,
         },
         base_mark_id: match &request.operation {
             Operation::BranchEnvironment { base_mark_id, .. } => base_mark_id.clone(),

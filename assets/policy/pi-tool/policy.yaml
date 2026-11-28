@@ -7,9 +7,7 @@ runtime: nle-runtime.json
 select:
   max_active_candidates: 4
   order: fifo
-rebalance:
-  file: decisions.py
-  function: rebalance
+rebalance: false
 rules:
   - name: example_tools
     admit:
@@ -18,10 +16,7 @@ rules:
         file: decisions.py
         function: check_example_tool
         policy_config: {example_tools_only: true}
-    launch:
-      independent: true
-      file: decisions.py
-      function: launch
+    launch: eager
     predict:
       file: decisions.py
       function: predict
@@ -30,21 +25,12 @@ rules:
         value_type: enum
         enum_values: ["example", "true", "false"]
         sample_count: 2
-    extent:
-      file: decisions.py
-      function: extent
-      inputs: [process_state.hook_count]
-      policy_config:
-        max_steps: 5
-    effect:
-      file: decisions.py
-      function: effect
+    extent: {max_steps: 5}
+    effect: block
     match:
       file: decisions.py
       function: match_proposal
       policy_config:
         value_type: enum
         enum_values: ["example", "true", "false"]
-    dispose:
-      file: decisions.py
-      function: dispose
+    dispose: promote_or_discard

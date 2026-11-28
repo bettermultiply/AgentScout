@@ -6,6 +6,12 @@
 
 验证覆盖无环境与有环境的清理、失败重试及任务物化等待。Firecracker 网络初始化需要沙箱允许提升权限。Terminal-Bench 的四个既有裁决断言在改造前的二进制上也能复现，本步保留原断言。
 
+## 第 3 步：默认处置与候选推理默认值
+
+每组省略 `dispose` 时使用 `promote_or_discard`。控制面在 `extent_reached` 保留候选等待真实结果，接受时晋升，其余裁决立即丢弃。NLE 和 Pi 工具策略使用内建处置，Coding 保留自定义处置和结果通知。`notification` 随处置动作交付文本。`Compensate` 的执行仍待实现。
+
+自定义 `predict` 可声明 `defaults`。Proposal 省略的模型、思考档位和候选指引从同组补齐，显式值优先，显式 `null` 清除默认值。轻量 `policy.json` 记录候选默认值和处置模式供 `--resume` 沿用。Coding 的快模型选项移入 `predict.defaults`，验证通过候选清除三项以沿用权威模型和思考档位，并且不注入失败指引。
+
 ## Policy 全局调度、命名局部规则组与准入契约
 
 `select` 和 `rebalance` 读取整棵树，置于顶层。按操作组织的局部规则组在一个 Chance 的整个生命周期内提供一致的配置和函数。按声明次序准入，保留一个操作对应至多一个 Chance 的语义。元信息用本地 `include`／`exclude` 判断，只有需要上下文或算法判断的规则才配置 `check`，由此省去常见路径的 Python IPC。依赖模型和 Runtime 能力由 `requires` 在启动时集中校验，省去每个执行边界的重复判断。
@@ -14,17 +20,29 @@
 
 将常见的容量限制和排序交给控制面内存执行，省去每轮 Python 求值。Policy 必须显式声明 `select`，可以使用非负的 `max_active_candidates` 和排序选项，也可使用自定义 Python 函数；自定义函数得到每个机会命中的 `rule_name`，配置了上限时仍由机制限制返回的选择数量。五份内置策略改用声明式配置，续聊沿用记录的上限与顺序。此次不改变选择之后的预测、启动或处置契约。[目标语义](../design/policy-decisions.md#28-select---从待选集合中选择启动机会)；[配置与实现](policy-engine.md#2-首版-yaml-与调用约定)。
 
+### `launch` 的声明式启动与函数覆盖
+
+常用启动时机由 Rust 控制面直接执行：默认 `eager` 与预测并行；`lazy` 候选耗尽后回退一次；`absent` 禁止原调用，包括失败回退。保留自定义 Python `launch` 及其 `independent` 选项，供动态策略使用。续聊沿用已记录的声明式模式；`absent` 与逐步轨迹等价不兼容，原型仍只支持 `Best-effort`。[目标语义](../design/policy-decisions.md#24-launch---是否取得真实结果)；[配置与实现](policy-engine.md#2-首版-yaml-与调用约定)。
+
+### `predict` 草稿、Proposal 与 `extent` 边界
+
+`predict.draft` 在控制面直接构造单条 Proposal，自定义预测仍可使用 Python。Proposal 用 `allow_promote` 和 `environment_base` 分别表达晋升资格与环境起点；`provenance` 统一为 `source`、`label`、`confidence`、`extra`。删除独立的候选模型步数限制，单候选轮次由端侧 `extent.max_steps` 控制；`stop_at` 可声明动作边界。两种边界都先于自定义函数检查，命中或没有函数时不调用 Python。续聊记录保留声明参数。[目标语义](../design/policy-decisions.md)；[配置与实现](policy-engine.md#2-首版-yaml-与调用约定)。
+
+### `effect`、`rebalance` 与 `match` 的声明式配置
+
+`effect` 先查工具映射，再使用已绑定的 Python 函数，其余情况取声明的默认模式，缺省为 `block`。无端侧函数的 Policy 省去本地 Python 进程。`rebalance: false` 省去对运行中分支的调度和输入序列化。`match.exact` 在控制面比较工具调用或真实工具输出，领域判断继续使用自定义函数。轻量运行记录保存相应声明及参数，供续聊沿用。[目标语义](../design/policy-decisions.md) · [配置与实现](policy-engine.md)
+
 ## 2026-11-27：仅续聊已结束的权威会话
 
 移除暂停后保存与加载活动 Tree、Agent 接入状态及候选环境的路径。`--resume` 沿用运行身份和原生权威会话，按当前工作区建立空 Tree、新根环境，后续 prompt 仍可投机。这样保留原生续聊，省去跨组件状态复制、发布与一致性校验。[续聊实现](recovery.md)
 
-`policy.json` 只记录策略名称、各 Decision 参数和可选源码路径。续聊从当前策略目录加载源码，默认沿用记录的参数，允许显式改选。精简记录保留实验对比需要的配置，策略代码和资源由正常部署管理。[Policy 记录格式](policy-engine.md#运行策略记录)
+`policy.json` 记录策略名称、各 Decision 参数、声明式模式和可选源码路径。续聊从当前策略目录加载源码，默认沿用记录的参数，允许显式改选。精简记录保留实验对比需要的配置，策略代码和资源由正常部署管理。[Policy 记录格式](policy-engine.md#运行策略记录)
 
 ## 2026-11-30：裁决间隙不再为 Authority 增加等待
 
 ## 问题 4：Policy 常驻求值与分支便签
 
-控制面与端侧各复用一个多线程 Python 进程，普通同步函数继续使用原有调用签名。准入初筛使用 YAML 查表。此次删除两套手写解释器和 Policy 沙箱进程池，策略源按可信代码部署。外部模型仍通过宿主按请求授权。`launch.independent` 显式保留与预测并行启动 Authority 的调度选择。
+控制面与有自定义决策的端侧各复用一个多线程 Python 进程，普通同步函数继续使用原有调用签名。准入初筛使用 YAML 查表。此次删除两套手写解释器和 Policy 沙箱进程池，策略源按可信代码部署。外部模型仍通过宿主按请求授权。`launch.independent` 显式保留与预测并行启动 Authority 的调度选择。
 
 Speculative Tree 托管分支便签和交付事实，控制面校验 `policy_state_patch` 并写回对应分支。Coding 策略用已交付的结构化 Bash 事实判断覆盖。暂停恢复保存便签，分支丢弃及归档清理便签。下方旧执行方案和性能数据是历史记录，现行接口以 [Policy Engine 原型](policy-engine.md) 为准。
 
@@ -38,7 +56,7 @@ Speculative Tree 托管分支便签和交付事实，控制面校验 `policy_sta
 
 现在 `match` 只判定 `verdict`、`score` 与裁决级细节，不再计算 `safe_results`；`dispose` 只在确实要输出 `Yield` 或 `Salvage` 时，按 `candidate_results` 去重解析参考结果，`Promote`、`wait_for_*` 和空结果集都不解析。控制面不再把历史放进 `match` 输入，只交给 `dispose`。常驻 Policy worker 按不可变的调用事实缓存命令解析与单次 readonly 提取（上限 512 项），使同一份历史在后续裁决里不再重新解析。丢弃候选即视为它不再有待交付的 Yield：`discard_candidate_and_release` 在同一批命令里释放挂起的模型推理边界，不等待 `discarded` 回执。Part 接受在已应用通知与转移文件后，先发出目标分支的 `CancelAcceptance`，再丢弃被 Salvage 的候选，Authority 的下一轮推理不再排在候选 session 的停止与清理之后。
 
-结果裁决与下一次模型准入是两个等待点。结果裁决只等待仍可替换结果的候选；下一次模型准入仍先批量交付边界时已有的结果。通知可在原结果放行后独立送达，不再次放行该结果，也不提前放行仍有可替换候选的裁决。候选到达步数上限时，若仍能参与当前结果裁决，则先走正常匹配；已经只负责通知的候选可直接结算。抢占不能在模型准入或任务收尾前拆开已停止候选的待交付批次。`r-refactor-D2` / `r-refactor-D3` 的离线回归覆盖仅有 `yield_only` 候选、最后一个普通候选被丢弃、以及提前返回空 `Yield` 后候选到达步数上限或结束当轮的情形。见 [Policy Engine 开发说明](policy-engine.md)。
+结果裁决与下一次模型准入是两个等待点。结果裁决只等待仍可替换结果的候选；下一次模型准入仍先批量交付边界时已有的结果。通知可在原结果放行后独立送达，不再次放行该结果，也不提前放行仍有可替换候选的裁决。候选到达步数上限时，若仍能参与当前结果裁决，则先走正常匹配；已经只负责通知的候选可直接结算。抢占不能在模型准入或任务收尾前拆开已停止候选的待交付批次。`r-refactor-D2` / `r-refactor-D3` 的离线回归覆盖仅有 不可晋升的候选、最后一个普通候选被丢弃、以及提前返回空 `Yield` 后候选到达步数上限或结束当轮的情形。见 [Policy Engine 开发说明](policy-engine.md)。
 
 ## 2026-11-26：Node 侧本地 Policy 求值复用常驻 worker
 
@@ -118,7 +136,7 @@ Policy 通过 `Promote` 请求全量移交，采用候选会话与后代。Runti
 
 `predict` 用 `abstain` 显式放弃预测，批量预测必须至少提供一个 Proposal。控制面保留 Proposal 来源及可选的 `model`、`thinking`、`candidate_guidance`，并向 `dispose` 透传 `match` 对象供处置参考。Pi 使用同一套模型恢复路径处理工具投机与 `branch_model` 的晋升。
 
-`dispose` 可单独返回 `{"intent": "Yield", "results": [...]}`。控制面按候选的工具 `action_id` 去重，仅把通知送入父分支的会话，并先交付通知再放行等待点。候选继续在隔离环境中执行，不暂停或中止在途操作。父分支越过分叉点后，候选只能继续 `Yield`，不能晋升。候选运行中积累的工具成果在权威下一次推理前交付。已准入的推理使用现有放行命令，Pi 本地未准入的推理只在有活跃 `yield_only` 候选时报告推理边界并等待。停止后、任务结束时或因资源压力被抢占时回收。编码 Policy 默认启用 `yield_in_flight_verification`，允许在尚无结果时以空列表保留在途验证。
+`dispose` 可单独返回 `{"intent": "Yield", "results": [...]}`。控制面按候选的工具 `action_id` 去重，仅把通知送入父分支的会话，并先交付通知再放行等待点。候选继续在隔离环境中执行，不暂停或中止在途操作。父分支越过分叉点后，候选只能继续 `Yield`，不能晋升。候选运行中积累的工具成果在权威下一次推理前交付。已准入的推理使用现有放行命令，Pi 本地未准入的推理只在有活跃 不可晋升的候选时报告推理边界并等待。停止后、任务结束时或因资源压力被抢占时回收。编码 Policy 默认启用 `yield_in_flight_verification`，允许在尚无结果时以空列表保留在途验证。
 
 目标会话暂停后，Pi 会中止 `Salvage` 候选正在运行的推理，并立即确认准备完成。`Promote` 仍等待候选推理结束。Authority 给出当前步骤的工具调用后，编码 Policy 仅交付已完成的文件读取或搜索结果。若 Authority 当前的只读调用已覆盖该结果的 60% 或以上，则跳过该结果。候选模型初始与后续步数上限默认均为 4，默认关闭只读步骤中的 Authority 推理流水线，两项均可配置。每条通知最多 4,500 字符，总计最多 14,000 字符。通知注明内容来自当前工作区文件，并显式标记被截断的输出。
 

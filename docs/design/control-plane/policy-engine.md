@@ -84,7 +84,7 @@ Policy Engine 返回的只是本次 Policy Decision，不是已经完成的状�
 
 ## 4. 跨侧运行与组件边界
 
-control plane 求值 `select`、`rebalance`、`predict`、`launch`、`match` 和 `dispose`。它经 Gateway 将每组的规则名、`admit.include`、`admit.exclude`、可选 `admit.check`、`extent`、`effect` 的编译结果、输入声明及适用的模型授权交付给 Instrumentation。初筛在端侧内存完成，声明的 Python 决策共享端侧求值器。Instrumentation 将首个通过准入的规则名随请求交回控制面。候选启动时携带其 Chance 所属的规则名，供后续端侧决策使用。
+control plane 求值 `select`、`rebalance`、`predict`、`launch`、`match` 和 `dispose`。规则组的 `launch` 默认为 `eager`，也可声明 `lazy` 或 `absent`；内建模式由控制面状态机执行，不调用 Python。自定义 `launch` 绑定由 Policy Engine 求值。`predict.draft` 由控制面直接生成 Proposal。`rebalance: false` 跳过运行中工作调度及输入序列化。`match.exact` 由控制面在内存中比较工具调用或工具输出。`dispose: promote_or_discard`（可省略）在 `extent_reached` 等待、在 `accepted` 晋升、其余裁决丢弃。这些路径都不调用 Python。自定义 `predict` 返回的每条 Proposal 在控制面按本组 `predict.defaults` 补齐省略的候选推理字段，显式 `null` 取消对应默认值。控制面经 Gateway 将每组的规则名、`admit.include`、`admit.exclude`、可选 `admit.check`、`extent`、`effect` 的编译结果、输入声明及适用的模型授权交付给 Instrumentation。初筛在端侧内存完成，声明式 `extent` 边界也在端侧检查，命中时不调用 Python；只有未命中且绑定了自定义函数时才求值 Python `extent`。`effect` 优先查声明的工具表，未命中时调用已配置的 Python 函数，无函数时使用声明的默认模式。端侧 Python 决策按需启动并共享求值器。整份 Policy 无端侧 Python 决策时，交付内容无需附带 runner，Instrumentation 无需启动 Python 进程。Instrumentation 将首个通过准入的规则名随请求交回控制面。候选启动时携带其 Chance 所属的规则名，供后续端侧决策使用。
 
 各组件围绕这两项职责与 Policy Engine 协作：
 

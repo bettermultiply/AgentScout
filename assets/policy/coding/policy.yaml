@@ -22,39 +22,26 @@ rules:
   - name: model_explore
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-    launch:
-      independent: true
-      file: decisions.py
-      function: launch
+    launch: eager
     predict:
       file: decisions.py
       function: predict
       history: {mode: transcript_tail, max_entries: 30}
-      policy_config:
-        readonly_reset_steps: 2
-        candidate_model: deepseek/deepseek-flash
-        candidate_thinking: "low"
-        explore_candidate_guidance: >-
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
           Focus on targeted read-only inspection of the most relevant unread source and test files.
           Do not edit files; gather concise, high-signal context for the main agent.
-        baseline_candidate_model: deepseek/deepseek-flash
-        baseline_candidate_thinking: "low"
+      policy_config:
+        readonly_reset_steps: 2
         candidate_count: 1
-        speculate_early_modify: false
         active_post_edit_test: true
-        baseline_enabled: true
-        adaptive_dual_tool_speculation: true
-        fail_candidate_model: deepseek/deepseek-flash
-        fail_candidate_thinking: "low"
-        fail_candidate_guidance: >-
-          The command failed. Do not rerun it.
-          Inspect the source code you think may have caused the test failure.
     extent:
       file: decisions.py
       function: extent
       inputs: [process_state.result_facts, process_state.semantic_facts]
-      policy_config:
-        max_steps: 12
+      max_steps: 12
     effect:
       file: decisions.py
       function: effect
@@ -62,7 +49,6 @@ rules:
       file: decisions.py
       function: match_proposal
       outcome: tool_output
-      policy_config: {}
     dispose:
       file: decisions.py
       function: dispose
@@ -72,39 +58,25 @@ rules:
     admit:
       include: [{kind: tool, name: bash, max_depth: 1}]
       check: {file: decisions.py, function: verify_command}
-    launch:
-      independent: true
-      file: decisions.py
-      function: launch
+    launch: eager
     predict:
       file: decisions.py
       function: predict
       history: {mode: transcript_tail, max_entries: 30}
-      policy_config:
-        readonly_reset_steps: 2
-        candidate_model: deepseek/deepseek-flash
-        candidate_thinking: "low"
-        explore_candidate_guidance: >-
-          Focus on targeted read-only inspection of the most relevant unread source and test files.
-          Do not edit files; gather concise, high-signal context for the main agent.
-        baseline_candidate_model: deepseek/deepseek-flash
-        baseline_candidate_thinking: "low"
-        candidate_count: 1
-        speculate_early_modify: false
-        active_post_edit_test: true
-        baseline_enabled: true
-        adaptive_dual_tool_speculation: true
-        fail_candidate_model: deepseek/deepseek-flash
-        fail_candidate_thinking: "low"
-        fail_candidate_guidance: >-
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
           The command failed. Do not rerun it.
           Inspect the source code you think may have caused the test failure.
+      policy_config:
+        baseline_enabled: true
+        adaptive_dual_tool_speculation: true
     extent:
       file: decisions.py
       function: extent
       inputs: [process_state.result_facts, process_state.semantic_facts]
-      policy_config:
-        max_steps: 12
+      max_steps: 12
     effect:
       file: decisions.py
       function: effect
@@ -112,7 +84,6 @@ rules:
       file: decisions.py
       function: match_proposal
       outcome: tool_output
-      policy_config: {}
     dispose:
       file: decisions.py
       function: dispose

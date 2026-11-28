@@ -405,7 +405,7 @@ class InfoMatchTests(unittest.TestCase):
                         status='succeeded', result={'content': 'workspace report'}),
                    dict(action_id='test', tool_name='bash', arguments={'command': 'pytest'},
                         status='failed', result={'content': 'verification report'})]
-        candidate = {'speculation_kind': 'model_inference', 'yield_only': True,
+        candidate = {'speculation_kind': 'model_inference', 'allow_promote': False,
                      'active_tools': [entries[1]], 'yielded_action_ids': []}
         proposal = {'model_options': {'thinking': 'low'}}
         data = {'proposal': proposal, 'outcome': outcome, 'match_context': {
@@ -540,7 +540,7 @@ class CodingPolicyTests(unittest.TestCase):
         fake = Fake('"pytest tests/test_a.py -k smoke"')
         result = predict([edit], fake)['proposals'][0]
         self.assertEqual(result['payload']['tool_calls'][0], bash('pytest tests/test_a.py -k smoke'))
-        self.assertIs(result['provenance']['code_modified_by_fast_model'], False)
+        self.assertIs(result['provenance']['extra']['code_modified_by_fast_model'], False)
         self.assertEqual(len(fake.calls), 1)
         self.assertIn('src.py', fake.calls[0]['prompt'])
         command = "printf '%s' '" + 'x' * 900 + "' > src.py"
@@ -559,7 +559,8 @@ class CodingPolicyTests(unittest.TestCase):
             {'kind': 'mutation', 'tool': 'edit', 'status': 'succeeded', 'arguments': edit['arguments'], 'output': ''},
         ])
         result = predict([edit], Fake('"pytest tests"'), is_authority=True, runtime_backends=['filesystem'])
-        self.assertEqual(result['proposals'][-1]['model'], 'deepseek/deepseek-flash')
+        self.assertNotIn('model', result['proposals'][-1])
+        self.assertEqual(result['proposals'][-1]['provenance']['label'], 'baseline_verification')
         self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash('pytest tests')])
         many_edits = [self.action(str(i), 'write', {'path': f'src{i}.py'}) for i in range(6)]
         for history in ([edit], many_edits, [baseline, edit]):
@@ -574,7 +575,7 @@ class CodingPolicyTests(unittest.TestCase):
                 'history': [edit], 'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
                 'process_context': {'is_authority': available, 'runtime_backends': ['filesystem']}},
                 policy_config={}, capabilities=Fake(None))
-            self.assertEqual(any(p.get('workspace_base') == 'initial' for p in result.get('proposals', [])), available)
+            self.assertEqual(any(p.get('environment_base') == 'initial' for p in result.get('proposals', [])), available)
         self.assertEqual(predict([edit], Fake(None))['reason'], 'verification_not_ready')
         fake = Fake('"pytest"')
         self.assertTrue(predict([edit], fake, authority_active_tools=[baseline])['abstain'])
@@ -582,7 +583,7 @@ class CodingPolicyTests(unittest.TestCase):
 
     def test_precheck_extent_and_missed_results(self):
         command = 'pytest tests'
-        proposal = {'provenance': {'kind': 'active_post_edit_test'}, 'payload': {'tool_calls': [bash(command)]}}
+        proposal = {'provenance': {'label': 'active_post_edit_test'}, 'payload': {'tool_calls': [bash(command)]}}
         passed = {**self.action('test', 'bash', {'command': command}, '1 passed'), 'started_at_ms': 10}
         failed = {**passed, 'status': 'failed', 'result': {
             'content': 'DIAGNOSTIC HEAD\n' + 'x' * 16000 + '\nFAILED tests/test_a.py\n1 failed\nDIAGNOSTIC TAIL'}}
@@ -591,7 +592,7 @@ class CodingPolicyTests(unittest.TestCase):
 
         def extent(entry, steps):
             return self.decisions['extent']({'process_state': {'steps_completed': steps, 'phase': 'model_inference',
-                'semantic_facts': {'prediction_kind': 'predicted_tool_calls', 'proposal_provenance': {'kind': 'active_post_edit_test'}},
+                'semantic_facts': {'prediction_kind': 'predicted_tool_calls', 'proposal_provenance': {'label': 'active_post_edit_test'}},
                 'result_facts': {'completed_tools': [entry]}}}, policy_config={}, capabilities={})
 
         self.assertEqual(extent(passed, 1), 'stop')
@@ -644,7 +645,7 @@ class CodingPolicyTests(unittest.TestCase):
             {'history': [edit], 'chance_context': {'kind': 'bash', 'arguments': {'command': logged}},
              'process_context': process}, policy_config={}, capabilities={})
         expected = result['proposals'][-1]
-        self.assertEqual(expected['provenance']['max_steps'], 4)
+        self.assertEqual(expected['provenance']['extra']['max_steps'], 4)
         self.assertNotIn(plain, expected['candidate_guidance'])
         data = {'history': [history, edit], 'chance_context': {'kind': 'model_inference'}, 'process_context': process}
         result = self.decisions['predict_from_history'](data, policy_config={}, capabilities={})
@@ -667,7 +668,7 @@ class CodingPolicyTests(unittest.TestCase):
             entry['result']['exit_code'] = code
             entry['status'] = 'failed' if code else 'succeeded'
             return self.decisions['extent']({'process_state': {'steps_completed': steps,
-                'phase': 'model_inference', 'semantic_facts': {'proposal_provenance': {'kind': 'baseline_verification', 'max_steps': 4}},
+                'phase': 'model_inference', 'semantic_facts': {'proposal_provenance': {'label': 'baseline_verification', 'extra': {'max_steps': 4}}},
                 'result_facts': {'completed_tools': [entry]}}}, policy_config={}, capabilities={})
 
         self.assertEqual(extent(2), 'continue')
@@ -800,10 +801,10 @@ class CodingPolicyTests(unittest.TestCase):
             self.assertEqual(predict(history).get('generation'), 'batch')
             self.assertEqual(predict(history + [edit])['reason'], 'verification_not_ready')
             self.assertEqual(predict(history + [edit], {'kind': 'bash', 'arguments': failed['arguments']})
-                             ['proposals'][0]['provenance']['phase'], 'post_source_edit')
+                             ['proposals'][0]['provenance']['extra']['phase'], 'post_source_edit')
             context = {'candidate': {'speculation_kind': 'model_inference'}, 'candidate_results': [failed],
                        'authority_history': history}
-            data = {'proposal': {'provenance': {'kind': 'active_post_edit_test'}},
+            data = {'proposal': {'provenance': {'label': 'active_post_edit_test'}},
                     'outcome': {'tool_calls': [read('src.py')]}, 'match_context': context}
             self.assertEqual(self.decisions['match_proposal'](data, policy_config={}, capabilities={})['verdict'], 'incompatible')
             context['authority_history'] = history + [edit]
@@ -813,7 +814,7 @@ class CodingPolicyTests(unittest.TestCase):
                         {**notice, 'role': 'assistant'}):
             self.assertEqual(predict([baseline, edit, invalid, debug])['reason'], 'verification_not_ready')
             self.assertEqual(predict([baseline, edit, invalid, edit])['reason'], 'verification_not_ready')
-        live = {'proposal_provenance': {'kind': 'active_post_edit_test'}}
+        live = {'proposal_provenance': {'label': 'active_post_edit_test'}}
         self.assertTrue(predict([baseline, edit], process={'active_branches': [live]})['abstain'])
 
     def test_compound_verification_supplies_history_but_keeps_possible_mutation(self):
@@ -866,7 +867,7 @@ class CodingPolicyTests(unittest.TestCase):
                                   ([mutation, passed], 'stop'), ([passed, mutation], 'continue')):
             state['result_facts'] = {'completed_tools': entries}
             self.assertEqual(self.decisions['extent']({'process_state': state}, policy_config={}, capabilities={}), expected)
-        state['semantic_facts']['yield_only'] = True
+        state['semantic_facts']['allow_promote'] = False
         self.assertEqual(self.decisions['extent']({'process_state': state}, policy_config={}, capabilities={}), 'continue')
         state['phase'] = 'model_inference'
         self.assertEqual(self.decisions['extent']({'process_state': state}, policy_config={}, capabilities={}), 'stop')
@@ -904,7 +905,7 @@ class CodingPolicyTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in outside_results], ['read'])
         self.assertTrue(all(r['files'] == [] for r in outside_results))
         for resolution in ('accepted', 'extent_reached'):
-            actions = dispose(resolution, [first, latest, passed], {'yield_only': resolution != 'accepted'})
+            actions = dispose(resolution, [first, latest, passed], {'allow_promote': resolution == 'accepted'})
             self.assertEqual([item['intent'] for item in actions], ['Salvage'] + (['Discard'] if resolution != 'accepted' else []))
             readonly, = actions[0]['results']
             self.assertEqual((readonly['id'], readonly['files']), ('read', []))
@@ -923,7 +924,7 @@ class CodingPolicyTests(unittest.TestCase):
                             action_id='experiment', status='succeeded'),
                    observed(bash('pytest tests/test_fixture.py -k missing'), 'no tests ran in 0.01s',
                             action_id='empty', status='failed')]
-        props = {'candidate': {'yield_only': True, 'speculation_kind': 'model_inference',
+        props = {'candidate': {'allow_promote': False, 'speculation_kind': 'model_inference',
                                'pairing': {'branch_id': 'candidate-7'}}, 'candidate_results': entries}
         match = self.decisions['match_proposal']({'proposal': {}, 'outcome': {}, 'match_context': props},
                                                  policy_config={}, capabilities={})
@@ -963,30 +964,26 @@ class CodingPolicyTests(unittest.TestCase):
         except ImportError:
             self.skipTest('PyYAML is unavailable')
         policy = yaml.safe_load((CODING_POLICY / 'policy.yaml').read_text(encoding='utf-8'))
-        rule = next(rule for rule in policy['rules'] if rule['name'] == 'model_explore')
-        config = rule['predict']['policy_config']
-        self.assertIsInstance(config['candidate_thinking'], str)
-        self.assertIs(config['speculate_early_modify'], False)
-        self.assertEqual(config['fail_candidate_guidance'],
+        rules = {rule['name']: rule['predict'] for rule in policy['rules']}
+        for predict in rules.values():
+            self.assertEqual(predict['defaults']['model'], 'deepseek/deepseek-flash')
+            self.assertEqual(predict['defaults']['thinking'], 'low')
+            self.assertNotIn('speculate_early_modify', predict['policy_config'])
+        verify = rules['bash_verification']
+        self.assertEqual(verify['defaults']['candidate_guidance'],
                          'The command failed. Do not rerun it. '
                          'Inspect the source code you think may have caused the test failure.')
-        for decision in ('match', 'dispose'):
-            self.assertNotIn('safe_result_chars', rule[decision]['policy_config'])
-            self.assertNotIn('safe_result_count', rule[decision]['policy_config'])
-        result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
-                                           policy_config=config, capabilities={})
-        self.assertEqual(result['proposals'][0]['model'], config['candidate_model'])
-        self.assertEqual(result['proposals'][0]['thinking'], config['candidate_thinking'])
-        self.assertEqual(result['proposals'][0]['candidate_guidance'], config['explore_candidate_guidance'])
-        self.assertEqual(rule['dispose']['policy_config']['max_batch_chars'], 24000)
         verification = self.decisions['predict']({
             'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
             'process_context': {'is_authority': True, 'runtime_backends': ['filesystem']},
-        }, policy_config=config, capabilities={})
-        baseline = verification['proposals'][-1]
-        self.assertEqual(baseline['model'], config['baseline_candidate_model'])
-        self.assertEqual(baseline['thinking'], config['baseline_candidate_thinking'])
-        self.assertIsInstance(baseline['thinking'], str)
+        }, policy_config=verify['policy_config'], capabilities={})
+        passed, baseline = verification['proposals']
+        for key in ('model', 'thinking', 'candidate_guidance'):
+            self.assertIn(key, passed)
+            self.assertIsNone(passed[key])
+        self.assertNotIn('model', baseline)
+        self.assertNotIn('thinking', baseline)
+        self.assertIn('baseline tests', baseline['candidate_guidance'])
 
     def test_predict_normalizes_yaml_boolean_false(self):
         self.assert_thinking_off({'candidate_model': 'fixture/fake', 'candidate_thinking': False})
@@ -1035,7 +1032,7 @@ class CodingPolicyTests(unittest.TestCase):
         def verdict(kind, outcome, command='pytest tests'):
             data = {
                 'evidence': {'outcome': outcome},
-                'proposal': {'provenance': {'kind': kind}},
+                'proposal': {'provenance': {'label': kind}},
                 'match_context': {'candidate': {'speculation_kind': 'tool_execution'},
                                   'authority': {'arguments': {'command': command}}},
             }

@@ -20,6 +20,8 @@ use crate::control_plane::gateway::agent::protocol::{
     CommandOperation, CommandStatus, UiPrompt,
 };
 
+use crate::control_plane::policy::{Launch, LaunchMode};
+
 pub use actions::{ControlActions, ControlOperation, ControlResult, ToolPending};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,8 +181,8 @@ pub struct BranchRecord {
     /// `chance_id` 对应的那一项。
     #[serde(default)]
     pub(crate) assumption_set: Vec<Assumption>,
-    #[serde(default)]
-    pub(crate) yield_only: bool,
+    #[serde(default = "crate::control_plane::gateway::agent::protocol::default_allow_promote")]
+    pub(crate) allow_promote: bool,
     #[serde(default)]
     pub(crate) yielded_action_ids: BTreeSet<String>,
     #[serde(default)]
@@ -228,10 +230,10 @@ pub struct ProposalRecord {
     pub proposal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
+    #[serde(default = "crate::control_plane::gateway::agent::protocol::default_allow_promote")]
+    pub allow_promote: bool,
     #[serde(default)]
-    pub yield_only: bool,
-    #[serde(default)]
-    pub workspace_base: crate::protocol::contract::WorkspaceBase,
+    pub environment_base: crate::protocol::contract::EnvironmentBase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Value>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -341,7 +343,7 @@ pub struct SpeculativeTree {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_policy_digest: Option<String>,
     #[serde(default)]
-    local_policy_rules: BTreeMap<String, bool>,
+    local_policy_rules: BTreeMap<String, Launch>,
     #[serde(default)]
     pending_commands: BTreeMap<String, PendingCommand>,
     #[serde(default)]
@@ -385,6 +387,8 @@ pub struct SpeculativeTree {
     epoch: u64,
     #[serde(default)]
     select_epoch: Option<u64>,
+    #[serde(skip)]
+    pub(crate) rebalance_disabled: bool,
     rebalance_epoch: Option<u64>,
     extent_disposals: BTreeSet<String>,
     #[serde(default)]
@@ -456,6 +460,7 @@ impl SpeculativeTree {
             next_chance: 1,
             epoch: 0,
             select_epoch: None,
+            rebalance_disabled: false,
             rebalance_epoch: None,
             extent_disposals: BTreeSet::new(),
             stopping: false,
@@ -484,7 +489,7 @@ impl SpeculativeTree {
         self.capability_view = Some(capabilities);
     }
 
-    pub fn bind_local_policy(&mut self, digest: impl Into<String>, rules: BTreeMap<String, bool>) {
+    pub(crate) fn bind_local_policy(&mut self, digest: impl Into<String>, rules: BTreeMap<String, Launch>) {
         self.local_policy_digest = Some(digest.into());
         self.local_policy_rules = rules;
     }

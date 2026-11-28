@@ -240,17 +240,22 @@ def verify_command(data, *, policy_config, capabilities):
     return is_verification_command(data['op'].get('arguments', {}).get('command'))
 
 
-def launch(data, *, policy_config, capabilities):
-    return True
-
-
-def _candidate_settings(config, prefix):
-    defaults = config if prefix in ('early_modify_', 'baseline_') else {}
-    model = config.get(prefix + 'candidate_model', defaults.get('candidate_model', 'deepseek/deepseek-flash'))
-    if not model:
+# Read explicit overrides from older run records and ablation policies.
+# Current built-ins set the common candidate options in predict.defaults.
+def _candidate_overrides(config, prefix):
+    fallback = config if prefix in ('early_modify_', 'baseline_') else {}
+    model_key = prefix + 'candidate_model'
+    if model_key not in config and 'candidate_model' not in fallback:
         return {}
-    thinking = config.get(prefix + 'candidate_thinking', defaults.get('candidate_thinking', 'off'))
+    model = config.get(model_key, fallback.get('candidate_model'))
+    if not model:
+        return None
+    thinking = config.get(prefix + 'candidate_thinking', fallback.get('candidate_thinking', 'off'))
     return {'model': model, 'thinking': 'off' if thinking is False else thinking}
+
+
+_INHERIT_CANDIDATE_OPTIONS = {'model': None, 'thinking': None, 'candidate_guidance': None}
+
 
 def _fast_model_text(capabilities, prompt, max_tokens):
     try:
@@ -302,19 +307,23 @@ def _with_baseline(result, process, config, state):
     if (config.get('baseline_enabled', True) and process.get('is_authority')
             and 'filesystem' in (process.get('runtime_backends') or [])
             and (task is None or (state or {}).get('baseline_task') != task)
-            and not any((b.get('proposal_provenance') or {}).get('kind') == 'baseline_verification'
+            and not any((b.get('proposal_provenance') or {}).get('label') == 'baseline_verification'
                         and (b.get('active') or b.get('tool_counts', {}).get('bash'))
-                        for b in process.get('task_branches', []))
-            and (settings := _candidate_settings(config, 'baseline_') or _candidate_settings(config, ''))):
+                        for b in process.get('task_branches', []))):
+        settings = _candidate_overrides(config, 'baseline_')
+        if settings is None:
+            settings = _candidate_overrides(config, '')
+        if settings is None:
+            return result
         proposals = result.get('proposals', [])
         proposals.append({
             **settings,
-            'yield_only': True, 'workspace_base': 'initial',
+            'allow_promote': False, 'environment_base': 'initial',
             'candidate_guidance': ('Based on the current task, run baseline tests covering the files or modules already '
                 'affected or likely to be affected (including files that may be modified next). Cover relevant test files '
                 'or modules rather than a single narrow test case, without running the entire repository suite. Stop as '
                 'soon as you have the test results; do not modify repository files.'),
-            'provenance': {'kind': 'baseline_verification', 'max_steps': 4},
+            'provenance': {'source': 'rule', 'label': 'baseline_verification', 'extra': {'max_steps': 4}},
         })
         result = {'generation': 'batch', 'proposals': proposals}
         if task is not None and state is not None:
@@ -360,7 +369,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
         return {'abstain': True, 'reason': 'unrecognized_command'}
     if stage in ('modify_ready', 'modify_early'):
         if (any(map(_verification_entry, process.get('authority_active_tools', [])))
-                or any((branch.get('proposal_provenance') or {}).get('kind') == 'active_post_edit_test'
+                or any((branch.get('proposal_provenance') or {}).get('label') == 'active_post_edit_test'
                        for branch in branches)):
             return {'abstain': True, 'reason': 'verification_running'}
         test_enabled = policy_config.get('active_post_edit_test', True)
@@ -376,26 +385,27 @@ def _predict(data, policy_config, capabilities, *, use_history):
                     command = predicted_command
             if test_enabled and command:
                 result = {'generation': 'batch', 'proposals': [{
+                    **_INHERIT_CANDIDATE_OPTIONS,
                     'payload': {'kind': 'predicted_tool_calls',
                                 'tool_calls': [{'name': 'bash', 'arguments': {'command': command}}]},
-                    'provenance': {'kind': 'active_post_edit_test', 'code_modified_by_fast_model': False},
+                    'provenance': {'source': 'memory', 'label': 'active_post_edit_test', 'extra': {'code_modified_by_fast_model': False}},
                 }]}
                 return _with_baseline(result, process, policy_config, data.get('policy_state'))
             if (simple_remaining and modify_enabled
-                    and not any(not branch.get('yield_only') and branch.get('speculation_kind') == 'model_inference'
+                    and not any(branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
                                 for branch in branches)):
-                settings = _candidate_settings(policy_config, 'early_modify_')
-                if settings:
-                    return {'generation': 'batch', 'proposals': [settings]}
+                settings = _candidate_overrides(policy_config, 'early_modify_')
+                if settings is not None:
+                    return {'generation': 'batch', 'proposals': [{'candidate_guidance': None, **settings}]}
             return {'abstain': True, 'reason': stage if stage == 'modify_early' and not modify_enabled else 'verification_not_ready'}
         return {'abstain': True, 'reason': 'verification_disabled'}
     if stage == 'explore' and any(
-            not branch.get('yield_only') and branch.get('speculation_kind') == 'model_inference'
-            and (branch.get('proposal_provenance') or {}).get('kind') != 'active_post_edit_test'
+            branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
+            and (branch.get('proposal_provenance') or {}).get('label') != 'active_post_edit_test'
             for branch in branches):
         return {'abstain': True, 'reason': 'active_explore_branch'}
-    settings = _candidate_settings(policy_config, '')
-    if not settings:
+    settings = _candidate_overrides(policy_config, '')
+    if settings is None:
         return {'abstain': True, 'reason': 'candidate_model_disabled'}
     if stage == 'explore' and (guidance := policy_config.get('explore_candidate_guidance')):
         settings['candidate_guidance'] = guidance
@@ -409,13 +419,14 @@ def _verification_proposal(failure, phase, config):
                    'Inspect the source code you think may have caused the test failure.')
     else:
         kind, message = 'verification_pass', 'All tests passed.'
-    settings = _candidate_settings(config, 'fail_') if failure else {}
-    if failure and settings and (guidance := config.get('fail_candidate_guidance')):
+    settings = _candidate_overrides(config, 'fail_') if failure else None
+    if settings is not None and (guidance := config.get('fail_candidate_guidance')):
         settings['candidate_guidance'] = guidance
     return {
         'payload': {'content': [{'type': 'text', 'text': message}], 'isError': failure},
-        'provenance': {'kind': kind, 'phase': phase, 'uses_candidate_model': bool(settings)},
-        **settings,
+        'provenance': {'source': 'fast_model' if settings is not None else 'rule', 'label': kind,
+                       'extra': {'phase': phase, 'uses_candidate_model': settings is not None}},
+        **(settings if settings is not None else _INHERIT_CANDIDATE_OPTIONS),
     }
 
 
@@ -429,14 +440,12 @@ def extent(data, *, policy_config, capabilities):
     model_boundary = state.get('phase') == 'model_inference' or kind == 'model_inference'
     completed = state.get('result_facts', {}).get('completed_tools', [])
     provenance = facts.get('proposal_provenance') or {}
-    if provenance.get('kind') == 'baseline_verification':
-        limit = provenance['max_steps']
+    if provenance.get('label') == 'baseline_verification':
+        limit = provenance['extra']['max_steps']
         return 'stop' if model_boundary and (state['steps_completed'] >= limit or any(
             _completed_verification(entry, facts.get('workspace')) for entry in completed)) else 'continue'
-    if facts.get('yield_only') is True:
+    if facts.get('allow_promote') is False:
         return 'stop' if model_boundary else 'continue'
-    if state['steps_completed'] >= policy_config.get('max_steps', 12):
-        return 'stop'
     if facts.get('prediction_kind') == 'predicted_tool_calls' and model_boundary:
         return 'stop'
     if (facts.get('speculation_kind') == 'model_inference' and model_boundary
@@ -612,14 +621,14 @@ def rebalance(data, *, policy_config, capabilities):
                      if _mutation(entry, None)), default=0)
     failed_limit = policy_config.get('preempt_failed_tools', 2)
     preempt = [branch for branch in active + paused if branch['tool_counts']['failed'] >= failed_limit
-               or (branch.get('yield_only') and branch.get('speculation_kind') == 'model_inference'
+               or (not branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
                    and last_edit > branch['started_at_ms'])]
     removed = {branch['branch_id'] for branch in preempt}
     waiting = context.get('waiting_chance')
     limit = policy_config['max_active_candidates']
     running = [branch for branch in active if branch['branch_id'] not in removed]
     excess = max(0, len(running) - limit + int(bool(waiting and limit > 0)))
-    yielding = sorted((branch for branch in running if branch.get('yield_only')),
+    yielding = sorted((branch for branch in running if not branch.get('allow_promote', True)),
                       key=lambda branch: (branch['started_at_ms'], branch['branch_id']))
     evicted = yielding[:excess]
     available = max(0, limit - len(running) + len(evicted) - int(bool(waiting)))
@@ -967,7 +976,7 @@ def _match_model(proposal, outcome, context, capabilities):
     payload = payload if isinstance(payload, dict) else {}
     predicted = candidate.get('tool_calls') if proposal.get('payload') is None else payload.get('tool_calls')
     predicted = predicted or []
-    proactive = (proposal.get('provenance') or {}).get('kind') == 'active_post_edit_test'
+    proactive = (proposal.get('provenance') or {}).get('label') == 'active_post_edit_test'
     workspace = context.get('workspace')
     reuse, running = _batch_tool_reuse(calls, actions, candidate, context.get('authority') or {}, workspace, capabilities)
     if reuse:
@@ -1014,7 +1023,7 @@ def _match_model(proposal, outcome, context, capabilities):
         if proactive:
             return {'verdict': 'incompatible'}
 
-    if not candidate.get('yield_only') and calls:
+    if candidate.get('allow_promote', True) and calls:
         return {'verdict': 'indeterminate', 'details': {'defer_references': True}}
     verdict = 'incompatible' if isinstance(outcome, dict) and calls == [] else 'indeterminate'
     return {'verdict': verdict, 'score': 0.0}
@@ -1029,7 +1038,7 @@ def match_proposal(data, *, policy_config, capabilities):
     if outcome is None:
         return {'verdict': 'indeterminate'}
     if isinstance(outcome, dict):
-        kind = (proposal.get('provenance') or {}).get('kind')
+        kind = (proposal.get('provenance') or {}).get('label')
         if kind in ('verification_pass', 'expected_test_failure'):
             authority = context.get('authority') or {}
             command = (authority.get('arguments') or {}).get('command')
@@ -1078,7 +1087,7 @@ def dispose(data, *, policy_config, capabilities):
     provenance = proposal.get('provenance') or {}
     details = (context.get('match') or {}).get('details') or {}
     discard = {'intent': 'Discard'}
-    if provenance.get('kind') == 'baseline_verification':
+    if provenance.get('label') == 'baseline_verification':
         branch = candidate.get('branch') or {}
         if (resolution not in ('preempted', 'extent_reached', 'task_finished')
                 and branch.get('status') not in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished')
@@ -1104,7 +1113,7 @@ def dispose(data, *, policy_config, capabilities):
                     'notification': _truncate_baseline_notification(notice), 'files': []}]}, discard]}
     model = (proposal.get('model_options') or {}).get('model') or (proposal.get('payload') or {}).get('model') or proposal.get('model')
     authority_model = (outcome or {}).get('model') if isinstance(outcome, dict) else None
-    fast = model != authority_model if model else bool(provenance.get('uses_candidate_model'))
+    fast = model != authority_model if model else bool(provenance.get('extra', {}).get('uses_candidate_model'))
     accepted = resolution == 'accepted'
     if accepted and details.get('tool_reuse'):
         return {'actions': [details['tool_reuse']]}
@@ -1113,12 +1122,12 @@ def dispose(data, *, policy_config, capabilities):
     if details.get('wait_for_verification') or details.get('wait_for_tool'):
         return {'actions': []}
 
-    if resolution in ('extent_reached', 'indeterminate') and outcome is None and not candidate.get('yield_only'):
+    if resolution in ('extent_reached', 'indeterminate') and outcome is None and candidate.get('allow_promote', True):
         return {'actions': []}
 
     if details.get('defer_references'):
         return {'actions': [{'intent': 'Yield', 'results': []}]}
-    if provenance.get('kind') == 'active_post_edit_test':
+    if provenance.get('label') == 'active_post_edit_test':
         safe = _deliverable_results(context, candidate, policy_config, outcome=outcome, references=False)
         if not safe:
             return {'actions': [discard]}

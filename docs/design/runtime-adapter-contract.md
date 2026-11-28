@@ -36,7 +36,7 @@ runtime proxy 可以使用 Runtime 原生隔离、权限控制、代理、拦截
 
 ### 2.2 环境派生操作
 
-`branch_environment` 默认从父环境状态派生独立子环境。`base_mark_id` 指向该父环境已有的只读标记；派生时不再暂停或读取父环境的可写层。`workspace_base: "initial"` 从本轮任务的初始工作区派生，不合入父增量，不兼用标记。两者都使用独立可写层。标记归属 Chance，释放后仅在子环境还引用时保留。它是可选能力，不是所有 Runtime 的前提。
+`branch_environment` 默认从父环境状态派生独立子环境。`base_mark_id` 指向该父环境已有的只读标记；派生时不再暂停或读取父环境的可写层。`environment_base: "initial"` 从本轮任务的初始工作区派生，不合入父增量，不兼用标记。两者都使用独立可写层。标记归属 Chance，释放后仅在子环境还引用时保留。它是可选能力，不是所有 Runtime 的前提。
 
 runtime proxy 声明支持 `branch_environment` 时，必须同时声明派生覆盖的环境内容范围；派生范围不要求覆盖全部内容。不能派生独立环境的后端必须返回 `Unsupported`，不得用共享别名伪装成功。分支不改变父环境的状态，派生出的环境从可用状态开始，与父环境独立演化。
 

@@ -593,7 +593,7 @@ impl SpeculativeTree {
                 && branch.role == BranchRole::Candidate
                 && branch.status == BranchStatus::Running
                 && branch.execution_state.agent != AgentExecutionState::StartRequested
-                && !branch.yield_only
+                && branch.allow_promote
             {
                 self.change_status(
                     branch_id,

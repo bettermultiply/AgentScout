@@ -26,9 +26,15 @@ test('normal CLI resumes finished Pi history with a fresh workspace and selectab
     fs.writeFileSync(`${root}/home/.config/ascout/config.toml`, `runs_dir = "${root}/runs"\npolicy_dir = "${root}/policy"\nlog_path = "${root}/system.log"\n`);
     const coding = fs.readFileSync('assets/policy/coding/policy.yaml', 'utf8')
         .replace(/^(?:requires|policy_model_grant):\n(?:  [^\n]+\n)+/gm, '')
-        .replaceAll(/^      include: .*$/gm, '      include: []');
+        .replaceAll(/^      include: .*$/gm, '      include: []')
+        .replaceAll('deepseek/deepseek-flash', 'local/fake');
     const policyFile = `${root}/policy/policy/policy.yaml`;
-    fs.writeFileSync(policyFile, coding);
+    const recorded = coding
+        .replace(/^rebalance:\n(?:  [^\n]+\n)+/m, 'rebalance: false\n')
+        .replace(/    effect:\n(?:      [^\n]+\n)+/g, '    effect: {tools: {read: allow}, default: block}\n')
+        .replace(/    match:\n(?:      [^\n]+\n)+/g, '    match: {exact: tool_calls}\n')
+        .replace(/    dispose:\n(?:      [^\n]+\n)+/g, '    dispose: promote_or_discard\n');
+    fs.writeFileSync(policyFile, recorded);
     fs.copyFileSync('assets/policy/coding/decisions.py', `${root}/policy/policy/decisions.py`);
     const override = coding.replace(/(name: bash_verification\n    admit:\n      include: )\[\]/, '$1[{kind: tool, name: bash, max_depth: 1}]')
         .replace('function: verify_command', 'function: allow')
@@ -160,10 +166,18 @@ def never_match(data, *, policy_config, capabilities):
     await shutdown(child);
     const readPolicy = () => JSON.parse(fs.readFileSync(`${run}/policy.json`, 'utf8'));
     const originalPolicy = readPolicy();
-    assert.deepEqual(Object.keys(originalPolicy).sort(), ['name', 'parameters', 'source']);
+    assert.deepEqual(Object.keys(originalPolicy).sort(), ['dispose_modes', 'effects', 'exact_matches', 'launch_modes', 'name', 'parameters', 'predict_defaults', 'rebalance_disabled', 'source']);
+    assert.deepEqual(originalPolicy.dispose_modes, {model_explore:'promote_or_discard', bash_verification:'promote_or_discard'});
+    assert.equal(originalPolicy.predict_defaults.model_explore.model, 'local/fake');
+    assert.equal(originalPolicy.predict_defaults.bash_verification.thinking, 'low');
+    assert.deepEqual(originalPolicy.effects.model_explore, {tools:{read:'allow'}, default:'block', custom:false});
+    assert.deepEqual(originalPolicy.exact_matches, {model_explore:'tool_calls', bash_verification:'tool_calls'});
+    assert.equal(originalPolicy.rebalance_disabled, true);
+    assert.deepEqual(originalPolicy.launch_modes, {model_explore: 'eager', bash_verification: 'eager'});
     assert.equal(originalPolicy.name, 'policy');
     assert.deepEqual(originalPolicy.parameters.select, {max_active_candidates: 6, order: 'shallowest_first'});
-    fs.writeFileSync(policyFile, coding.replace('max_active_candidates: 6', 'max_active_candidates: 1\n  order: fifo'));
+    fs.writeFileSync(policyFile, coding.replace('max_active_candidates: 6', 'max_active_candidates: 1\n  order: fifo')
+        .replaceAll('launch: eager', 'launch: lazy').replaceAll('thinking: "low"', 'thinking: "high"'));
     fs.writeFileSync(`${root}/workspace/changed.txt`, 'workspace changed after shutdown');
     const original = history();
     const originalFile = fs.realpathSync(`${run}/session.jsonl`);
