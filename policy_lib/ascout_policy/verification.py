@@ -9,7 +9,100 @@ from dataclasses import dataclass, field
 from . import info_match as shell
 
 _PYTHON = r'python(?:[23](?:\.\d+)?)?'
-_HEREDOC = re.compile(rf'''(?m)^(?P<head>[^\n]*\b{_PYTHON}[ \t]+(?:-B[ \t]+)?-)[ \t]*<<[ \t]*(['"])(\w+)\2[ \t]*\n(?P<body>[\s\S]*?)^\3[ \t]*$''')
+_FRAMEWORKS = {'pytest', 'unittest'}
+_VARIABLE = r'\$(?:[A-Za-z_][A-Za-z_0-9]*|\{[A-Za-z_][A-Za-z_0-9]*\})'
+_ENV_VALUE = rf'''(?:[\w./:+,@%=-]|{_VARIABLE}|'[^'\n]*'|"(?:[^"\\$`\n]|{_VARIABLE})*")*'''
+_PYTHON_PREFIX = re.compile(rf'(?:[A-Za-z_][A-Za-z_0-9]*={_ENV_VALUE}[ \t]+)*'
+                            r'python(?:3(?:\.\d+)?)?[ \t]+(?:-B[ \t]+)?')
+_CODE = re.compile(r'''-c[ \t]+(?:'(?P<single>[^']*)'|"(?P<double>(?:\\[\s\S]|[^"\\$`])*)")[ \t\n]*''')
+_HEREDOC_HEADER = re.compile(r'''-[ \t]*<<[ \t]*(?P<quote>['"]?)(?P<delimiter>[\w.-]+)(?P=quote)[ \t]*''')
+
+
+def _python_source(command):
+    command = command.lstrip(' \t\n')
+    prefix = _PYTHON_PREFIX.match(command)
+    if not prefix:
+        return None
+
+    if code := _CODE.fullmatch(command, prefix.end()):
+        if code['single'] is not None:
+            return code['single']
+        # Double quotes preserve backslashes except before these shell specials.
+        return re.sub(r'\\(["\\$`\n])', lambda match: match[1].rstrip('\n'), code['double'])
+
+    header, newline, body = command[prefix.end():].partition('\n')
+    head = _HEREDOC_HEADER.fullmatch(header)
+    if newline and head:
+        end = re.search(r'^' + re.escape(head['delimiter']) + r'$', body, re.M)
+        if end and not body[end.end():].strip(' \t\n'):
+            source = body[:end.start()]
+            if head['quote'] or not re.search(r'[$`]|\\\n', source):
+                return source
+    return None
+
+
+def _mutating_open(call, mode_index):
+    mode = next((keyword.value for keyword in call.keywords if keyword.arg == 'mode'), None)
+    if mode is None and len(call.args) > mode_index:
+        mode = call.args[mode_index]
+    return mode is not None and (not isinstance(mode, ast.Constant)
+                                 or isinstance(mode.value, str) and bool(set(mode.value) & {'w', 'a', 'x', '+'}))
+
+
+def is_inline_python_verification(command: str) -> bool:
+    """Identify a test-framework import or entry point without obvious mutations."""
+    if not isinstance(command, str) or '\0' in command:
+        return False
+    source = _python_source(command)
+    if source is None:
+        return False
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError):
+        return False
+
+    frameworks = set(_FRAMEWORKS)
+    found = False
+    calls = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split('.')[0] in _FRAMEWORKS:
+                    frameworks.add(alias.asname or alias.name.split('.')[0])
+                    found = True
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            found |= node.module.split('.')[0] in _FRAMEWORKS
+        elif isinstance(node, ast.Call):
+            calls.append(node)
+
+    for call in calls:
+        match call.func:
+            case ast.Name(id='exec' | 'eval'):
+                return False
+            case ast.Name(id='open'):
+                if _mutating_open(call, 1):
+                    return False
+            case ast.Attribute(attr='write_text' | 'write_bytes' | 'unlink' | 'rmtree'):
+                return False
+            case ast.Attribute(value=ast.Name(id='subprocess')):
+                return False
+            case ast.Attribute(value=ast.Name(id='os'), attr='remove' | 'system' | 'popen'):
+                return False
+            case ast.Attribute(attr='open', value=receiver):
+                module_open = isinstance(receiver, ast.Name) and receiver.id in {'io', 'builtins', 'os'}
+                if _mutating_open(call, 1 if module_open else 0):
+                    return False
+            case ast.Attribute(attr='main', value=receiver):
+                if not isinstance(receiver, ast.Name) or receiver.id not in frameworks:
+                    return False
+                found = True
+    return found
+
+
+_HEREDOC = re.compile(
+    rf'''(?m)^(?P<head>[^\n]*\b{_PYTHON}[ \t]+(?:-B[ \t]+)?-)[ \t]*<<[ \t]*'''
+    r'''(?P<quote>['"])(?P<delimiter>\w+)(?P=quote)[ \t]*\n(?P<body>[\s\S]*?)^(?P=delimiter)[ \t]*$'''
+)
 _ENVIRONMENT_NOISE = {'TMPDIR', 'PYTHONDONTWRITEBYTECODE', 'PYXIMPORT_BUILD_DIR',
                       'SPHINX_TEST_TEMPDIR', 'LC_ALL', 'PYTHONPYCACHEPREFIX', 'HOME'}
 _COMMAND_CACHE = {}
@@ -672,7 +765,7 @@ def verification_masks_exit(command):
 
 def is_verification_command(command):
     batch = _command(command)
-    return bool(batch and batch.checks)
+    return bool(batch and batch.checks) or is_inline_python_verification(command)
 
 
 def verification_ran_all_commands(command, succeeded):

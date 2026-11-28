@@ -200,6 +200,7 @@ fn held_authority_candidate_can_be_validated_without_parent_result() {
                 timestamp_ms: 2,
             })
             .unwrap();
+            tree.handle_message(AgentMessage::TurnCompleted { branch_id: branch_id.clone() }).unwrap();
         }
         let launch = tree.progress(&RuntimeCapabilities::default()).unwrap().operations.into_iter().find(|(_, work)| matches!(work, ControlOperation::Launch(_))).unwrap().0;
         tree.complete_work(launch, Ok(ControlResult::Launch(false))).unwrap();
@@ -270,6 +271,7 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                         timestamp_ms: 2,
                     })
                     .unwrap();
+                    tree.handle_message(AgentMessage::TurnCompleted { branch_id: branch_id.clone() }).unwrap();
                 }
                 let mut actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
                 let mut validation = None;

@@ -1,0 +1,63 @@
+version: 1
+language: python
+files: [decisions.py]
+fidelity: Best-effort
+requires:
+  models: [deepseek/deepseek-flash]
+select:
+  max_active_candidates: 4
+rebalance: false
+rules:
+  - name: readonly_handoff
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      check: {file: decisions.py, function: admit_readonly_handoff}
+    launch: lazy
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        allow_promote: true
+        candidate_guidance: >-
+          Issue only parallel read-only tool calls using rg, sed, or read. Use the first pass
+          to broadly locate affected core source, domain code, and tests. Keep output brief.
+          Do not write a long root-cause analysis or propose local edits.
+    extent: {max_steps: 3}
+    effect: {file: decisions.py, function: readonly_effect}
+    match: {file: decisions.py, function: match_readonly_handoff}
+    dispose: {file: decisions.py, function: dispose_readonly_handoff}
+  - name: bash_verification
+    admit:
+      include: [{kind: tool, name: bash, max_depth: 1}]
+      check: {file: decisions.py, function: verify_command}
+    launch: eager
+    predict:
+      file: decisions.py
+      function: predict
+      history: {mode: transcript_tail, max_entries: 30}
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          The command failed. Do not rerun it.
+          Inspect the source code you think may have caused the test failure.
+      policy_config:
+        baseline_enabled: true
+        adaptive_dual_tool_speculation: true
+    extent:
+      file: decisions.py
+      function: extent
+      inputs: [process_state.result_facts, process_state.semantic_facts]
+      max_steps: 12
+    effect:
+      file: decisions.py
+      function: effect
+    match:
+      file: decisions.py
+      function: match_proposal
+      outcome: tool_output
+    dispose:
+      file: decisions.py
+      function: dispose
+      policy_config:
+        max_batch_chars: 24000

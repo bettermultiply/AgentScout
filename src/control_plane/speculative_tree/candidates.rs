@@ -149,7 +149,9 @@ impl SpeculativeTree {
                 && self.yield_pending(candidate);
         }
         let outcome = self.candidate_outcome(candidate);
-        if self.branch_proposal(candidate).is_some_and(|proposal| proposal.payload.is_none())
+        let proposal = self.branch_proposal(candidate);
+        let needs_model_result = proposal.is_some_and(|proposal| proposal.payload.is_none());
+        if needs_model_result
             && self.candidate_model_fact(candidate).is_none()
             && !outcome.and_then(|result| result["tool_calls"].as_array()).is_some_and(|calls| !calls.is_empty())
         {
@@ -162,7 +164,13 @@ impl SpeculativeTree {
             chance.authority == AuthorityState::NotRequested
                 && chance.wait.is_some()
                 && chance.launch_epoch.is_some()
-                && self.branch_proposal(candidate).is_some()
+                && proposal.is_some()
+                // A held draft can keep exploring after its first model result
+                // marks it Finished. Wait for its execution to stop before
+                // asking Policy to settle it without an authority outcome.
+                && (!needs_model_result || matches!(branch.status,
+                    BranchStatus::Blocked(BlockedReason::ExtentReached | BlockedReason::EffectGate))
+                    || branch.status == BranchStatus::Finished && !branch.execution_state.turn_active)
                 && !self.work_operations().any(|work| {
                     matches!(work,
                     ControlOperation::Launch(tool)

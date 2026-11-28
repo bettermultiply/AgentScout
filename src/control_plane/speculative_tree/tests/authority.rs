@@ -128,6 +128,45 @@ fn builtin_launch_never_schedules_python_and_falls_back_only_when_allowed() {
 }
 
 #[test]
+fn held_model_draft_is_validated_only_once_execution_stops() {
+    for reason in [Some(BlockedReason::ExtentReached), Some(BlockedReason::EffectGate), None] {
+        let mut tree = selection_tree();
+        tree.local_policy_rules.insert("default".into(), Launch::Builtin(LaunchMode::Lazy));
+        let caps = RuntimeCapabilities::default();
+        admit(&mut tree, "model-op", ActionKind::ModelInference);
+        let (select, _) = tree.progress(&caps).unwrap().operations.into_iter()
+            .find(|(_, work)| matches!(work, ControlOperation::Select(_))).unwrap();
+        let selected = tree.complete_work(select, Ok(ControlResult::Selected(vec!["chance-1".into()]))).unwrap();
+        let (predict, _) = selected.operations.into_iter()
+            .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap();
+        let predicted = tree.complete_work(predict, Ok(ControlResult::Predictions(vec![json!({"model":"fixture/fast"})]))).unwrap();
+        let [AgentCommand::StartCandidate { branch_id: candidate, .. }] = predicted.commands.as_slice()
+        else { panic!("expected one candidate") };
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: candidate.clone() }).unwrap();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+            parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            result: json!({"tool_calls": []}), evidence: None, timestamp_ms: 2,
+        }).unwrap();
+        assert_eq!(tree.branches[candidate].status, BranchStatus::Finished);
+        assert!(!tree.candidate_due(candidate));
+        assert!(tree.progress(&caps).unwrap().operations.iter()
+            .all(|(_, work)| !matches!(work, ControlOperation::Validate(_))));
+        tree.handle_message(match reason {
+            Some(reason) => AgentMessage::BranchSuspended { branch_id: candidate.clone(), reason, detail: None },
+            None => AgentMessage::TurnCompleted { branch_id: candidate.clone() },
+        }).unwrap();
+        assert!(tree.progress(&caps).unwrap().operations.iter()
+            .any(|(_, work)| matches!(work, ControlOperation::Validate(id) if id == candidate)));
+    }
+}
+
+#[test]
 fn authority_model_admission_waits_for_select_predict_and_candidate_setup() {
     let mut tree = selection_tree();
     let capabilities = RuntimeCapabilities::default();

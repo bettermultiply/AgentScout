@@ -5,6 +5,7 @@ node_modules/
 !/assets/policy/
 /assets/policy/*
 !/assets/policy/coding/
+!/assets/policy/coding-specagent/
 !/assets/policy/nle/
 !/assets/policy/pi-tool/
 !/assets/policy/policy/

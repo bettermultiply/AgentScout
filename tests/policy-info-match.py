@@ -370,6 +370,45 @@ class InfoMatchTests(unittest.TestCase):
             self.assertFalse(is_verification_command(rejected), extra)
         self.assertFalse(is_verification_command(heredoc + '\nrm -rf src'))
 
+    def test_inline_python_verification_recognizes_frameworks_without_file_writes(self):
+        from ascout_policy.verification import is_inline_python_verification, is_verification_command
+
+        run_pytest = 'raise SystemExit(pytest.main(["tests/test_a.py"]))'
+        pytest = f'import pytest\n{run_pytest}'
+        for command in (
+            'TMPDIR="$PWD" SPHINX_TEST_TEMPDIR="$PWD/.sphinx-test-tmp" python - <<\'PY\'\n' + pytest + '\nPY',
+            'python -c "import pytest; raise SystemExit(pytest.main([\'tests/test_a.py\']))"',
+            'python3 -B - <<PY\nfrom unittest import TestCase\nPY',
+            'python3 -B - <<"PY"\nunittest.main()\nPY',
+            'python -c \'import pytest; open("tests/test_a.py", "r")\'',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(is_inline_python_verification(command))
+                self.assertTrue(is_verification_command(command))
+
+        for statement in (
+            'Path("tests/test_x.py").write_text("new")', 'Path("f").write_bytes(b"new")',
+            'open("f", "w")', 'open("f", mode="a")', 'Path("f").open("r+")',
+            'Path("f").open(mode="x")', 'os.remove("f")', 'os.unlink("f")',
+            'shutil.rmtree("tests")', 'Path("f").unlink()',
+        ):
+            with self.subTest(statement=statement):
+                command = f"python - <<'PY'\nfrom pathlib import Path\nimport pytest\n{statement}\n{run_pytest}\nPY"
+                self.assertFalse(is_inline_python_verification(command))
+                self.assertFalse(is_verification_command(command))
+
+        for command in (
+            'python -c \'print("import pytest") # import pytest\'',
+            "python - <<'PY'\nfrom pathlib import Path\nprint(Path('src').exists())\nPY",
+            'python -c "import pytest; def"',
+            'python -c "import unittest"; touch src.py',
+            "python - <<'PY'\nimport unittest\nPY\ntouch src.py\nPY",
+            "python - <<'PY'\nimport unittest\nPY ",
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(is_inline_python_verification(command))
+                self.assertFalse(is_verification_command(command))
+
     def test_workspace_temp_environment_verification(self):
         from ascout_policy.info_match import is_verification_command
 
