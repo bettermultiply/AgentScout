@@ -1,5 +1,5 @@
 use super::*;
-use super::{execution::runtime_call, resume::EndedRun, task::Task};
+use super::{execution::runtime_call, resume::EndedRun};
 use crate::control_plane::gateway::ui::Request;
 use crate::control_plane::policy::{PolicyEngine, PolicyRecord};
 use crate::protocol::contract::{AgentLaunch, ResultStatus};
@@ -98,7 +98,7 @@ impl Prepared {
         capabilities: &RuntimeCapabilities,
         configured_models: &[String],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.engine.confirm_contract(&self.policy, capabilities, configured_models)?;
+        self.policy.confirm_contract(capabilities, configured_models)?;
         self.tree.bind_capabilities(serde_json::to_value(capabilities)?);
         self.tree.bind_local_policy(self.policy.digest(), self.policy.launch_modes());
         self.tree.rebalance_disabled = !self.policy.rebalance_enabled();
@@ -201,7 +201,6 @@ pub fn connected(
 }
 
 pub struct Session {
-    lifecycle: Task,
     notice: String,
     input_sequence: u64,
     input_error: Option<String>,
@@ -222,30 +221,11 @@ impl Session {
 
     pub fn new() -> Self {
         Self {
-            lifecycle: Task::default(),
             notice: "Starting Agent session…".into(),
             input_sequence: 0,
             input_error: None,
             pending_model: None,
             model_changing: false,
-        }
-    }
-
-    pub fn interaction(
-        &mut self,
-        tree: &mut SpeculativeTree,
-        request: Request,
-    ) -> io::Result<Option<AgentCommand>> {
-        match request {
-            Request::UiPromptAnswer {
-                prompt_id,
-                answer,
-                cancelled,
-            } => tree
-                .answer_ui_prompt(prompt_id, answer, cancelled)
-                .map(Some),
-            Request::GetCommands { request_id } => tree.get_commands(request_id),
-            _ => Err(io::Error::other("Invalid interaction request")),
         }
     }
 
@@ -258,8 +238,7 @@ impl Session {
             Request::UiPromptAnswer { .. } | Request::GetCommands { .. } => Vec::new(),
             Request::Shutdown | Request::Interrupt => {
                 self.notice = "Task cancellation requested".into();
-                self.lifecycle
-                    .cancel(tree, matches!(request, Request::Shutdown))?
+                tree.cancel_task(matches!(request, Request::Shutdown))?
             }
             Request::Model { model, thinking } => {
                 if tree.authority_running()
@@ -278,7 +257,7 @@ impl Session {
             }
             Request::Prompt { prompt } => {
                 let commands = if tree.task_finishing() {
-                    self.lifecycle.retry_materialization();
+                    tree.retry_materialization();
                     self.notice = "Finishing previous task; input deferred".into();
                     tree.retry_cleanup()?
                 } else {
@@ -308,7 +287,7 @@ impl Session {
             } => {
                 if tree.authority_branch_id.as_ref() == Some(branch_id) {
                     self.input_error = Some(reason.clone());
-                    self.lifecycle.fail(tree);
+                    tree.fail_task(false);
                 }
                 self.notice = format!("Turn failed; session retained: {reason}");
             }
@@ -336,12 +315,13 @@ impl Session {
         tree: &mut SpeculativeTree,
         capabilities: &RuntimeCapabilities,
         mut actions: ControlActions,
+        take_ui_commands: impl FnOnce(&mut SpeculativeTree) -> Vec<AgentCommand>,
     ) -> io::Result<ControlActions> {
         if let Some(reason) = tree.authority_failure()
             && !tree.is_stopping()
         {
             self.input_error = Some(reason.to_string());
-            self.lifecycle.fail(tree);
+            tree.fail_task(false);
         }
         let progress =
             if self.model_changing || self.pending_model.is_some() {
@@ -350,12 +330,12 @@ impl Session {
                 tree.progress(capabilities)?
             };
         actions.commands.extend(progress.commands);
-        let mut ui_commands = tree.drain_ui_commands();
+        let mut ui_commands = take_ui_commands(tree);
         ui_commands.append(&mut actions.commands);
         actions.commands = ui_commands;
         actions.operations.extend(progress.operations);
         actions.records.extend(progress.records);
-        actions.commands.extend(self.lifecycle.progress(tree)?);
+        actions.commands.extend(tree.progress_cancellation()?);
         // Existing descendants keep their models. New sessions inherit from their own parent.
         let idle = !self.model_changing
             && tree.authority_ready()
@@ -383,46 +363,32 @@ impl Session {
     ) -> io::Result<ControlActions> {
         self.input_error = Some(error.to_string());
         Ok(ControlActions {
-            commands: self.lifecycle.fail_and_exit(tree)?,
+            commands: tree.fail_task_and_exit()?,
             ..Default::default()
         })
     }
 
-    pub fn settle(
+    pub(super) fn update_task_notice(
         &mut self,
-        tree: &mut SpeculativeTree,
-        draining: bool,
-        mut record: impl FnMut(Value) -> io::Result<()>,
-        mut materialize: impl FnMut(String),
-    ) -> io::Result<(Vec<AgentCommand>, bool, bool)> {
-        let mut commands = Vec::new();
-        let mut wake = false;
-        let terminating = self.lifecycle.terminating;
-        if let Some(environment) = self.lifecycle.start_materialization(tree, &mut record)? {
-            materialize(environment);
-        }
-        if let Some((materialization, ready, result)) =
-            self.lifecycle
-                .materialize(tree, self.input_error.is_some(), record)?
-        {
-            commands.extend(materialization);
-            wake = ready;
-            match result {
-                Ok(()) => {
-                    self.notice = if self.input_error.is_some() || terminating {
-                        "Task ended"
-                    } else {
-                        "Task succeeded"
-                    }
-                    .into()
+        tree: &SpeculativeTree,
+        result: Option<Result<(), String>>,
+        terminating: bool,
+    ) {
+        match result {
+            Some(Ok(())) => {
+                self.notice = if self.input_error.is_some() || terminating {
+                    "Task ended"
+                } else {
+                    "Task succeeded"
                 }
-                Err(error) => {
-                    self.input_error = Some(format!("Materialization failed: {error}"));
-                    self.notice = format!("Materialization failed; retained for retry: {error}");
-                }
+                .into();
             }
+            Some(Err(error)) => {
+                self.input_error = Some(format!("Materialization failed: {error}"));
+                self.notice = format!("Materialization failed; retained for retry: {error}");
+            }
+            None => {}
         }
-        let finish = !draining && self.lifecycle.finish_ready(tree)?;
         if !tree.task_finishing()
             && !self.notice.starts_with("Turn failed")
             && !self.notice.starts_with("Model ")
@@ -436,13 +402,5 @@ impl Session {
             }
             .into();
         }
-        Ok((commands, wake, finish))
-    }
-
-    pub fn materialized(
-        &mut self,
-        result: Result<crate::protocol::contract::OperationResult, String>,
-    ) {
-        self.lifecycle.materialized(result);
     }
 }

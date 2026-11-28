@@ -1,13 +1,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io;
+use std::{
+    borrow::Cow,
+    env, fs::{self, File}, io, path::{Path, PathBuf}, sync::Arc, time::Instant,
+};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use super::decision::Decision;
-use super::validation::{invalid, require, source_path, validate_binding, validate_model_grant};
+use super::engine::PolicyEngine;
+use super::validation::{
+    invalid, open_source, parse_yaml, read_limited, require, source_path, validate_binding,
+    validate_model_grant,
+};
+use super::worker::{Worker, runner_script};
+use crate::control_plane::gateway::agent::protocol::ActionKind;
 use super::{MAX_BYTES, MAX_FILES, RUNNER};
 
 pub(super) fn builtin_sources() -> BTreeMap<String, String> {
@@ -21,45 +30,192 @@ pub(super) fn reserve_builtin_path(path: &str) -> io::Result<()> {
 
 pub(super) const CANDIDATE_FIELDS: [&str; 3] = ["model", "thinking", "candidate_guidance"];
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+type Parameters = BTreeMap<String, Value>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Binding {
+    AdmitCheck(PythonBinding),
+    Select(SelectBinding),
+    Rebalance(RebalanceBinding),
+    Launch(LaunchBinding),
+    Predict(PredictBinding),
+    Extent(ExtentBinding),
+    Effect(EffectBinding),
+    Match(MatchBinding),
+    Dispose(DisposeBinding),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Binding {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) launch_mode: Option<LaunchMode>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) disabled: bool,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) tools: BTreeMap<String, EffectMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) default: Option<EffectMode>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) exact: Option<ExactMatch>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+pub(super) struct PythonBinding {
     pub(super) file: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) function: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) max_active_candidates: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) order: Option<SelectOrder>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) independent: bool,
     #[serde(default)]
-    pub(super) policy_config: BTreeMap<String, Value>,
+    pub(super) policy_config: Parameters,
     #[serde(default)]
     pub(super) inputs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct WithPython<T> {
+    #[serde(flatten)]
+    pub(super) python: PythonBinding,
+    #[serde(flatten)]
+    pub(super) options: T,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum SelectBinding {
+    Builtin { max_active_candidates: usize, #[serde(default)] order: Option<SelectOrder> },
+    Python(WithPython<SelectLimit>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SelectLimit {
+    max_active_candidates: Option<usize>,
+}
+
+impl SelectBinding {
+    pub(super) fn max_active_candidates(&self) -> Option<usize> {
+        match self {
+            Self::Builtin { max_active_candidates, .. } => Some(*max_active_candidates),
+            Self::Python(binding) => binding.options.max_active_candidates,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum RebalanceBinding {
+    Disabled(Disabled),
+    Python(PythonBinding),
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "bool", into = "bool")]
+pub(super) struct Disabled;
+
+impl TryFrom<bool> for Disabled {
+    type Error = &'static str;
+
+    fn try_from(value: bool) -> Result<Self, Self::Error> {
+        if value { Err("rebalance requires false or a Python function binding") } else { Ok(Self) }
+    }
+}
+
+impl From<Disabled> for bool {
+    fn from(_: Disabled) -> Self { false }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum LaunchBinding {
+    Mode(LaunchMode),
+    Python(WithPython<LaunchOptions>),
+}
+
+impl Default for LaunchBinding {
+    fn default() -> Self { Self::Mode(LaunchMode::Eager) }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LaunchOptions {
+    #[serde(default)]
+    independent: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum PredictBinding {
+    Draft { draft: Value },
+    Python(WithPython<PredictOptions>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct PredictOptions {
     pub(super) history: Option<HistoryInput>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) outcome: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) draft: Option<Value>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(super) defaults: BTreeMap<String, Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
+    pub(super) defaults: Parameters,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum ExtentBinding {
+    Builtin(ExtentLimits),
+    Python(WithPython<ExtentLimits>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ExtentLimits {
     pub(super) max_steps: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) stop_at: Option<crate::control_plane::gateway::agent::protocol::ActionKind>,
+    pub(super) stop_at: Option<ActionKind>,
+}
+
+impl ExtentBinding {
+    pub(super) fn limits(&self) -> &ExtentLimits {
+        match self {
+            Self::Builtin(limits) => limits,
+            Self::Python(binding) => &binding.options,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum EffectBinding {
+    Mode(EffectMode),
+    Builtin(EffectOptions),
+    Python(WithPython<EffectOptions>),
+}
+
+impl Default for EffectBinding {
+    fn default() -> Self { Self::Builtin(EffectOptions::default()) }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EffectOptions {
+    #[serde(default)]
+    pub(super) tools: BTreeMap<String, EffectMode>,
+    pub(super) default: Option<EffectMode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum MatchBinding {
+    Exact { exact: ExactMatch },
+    Python(WithPython<MatchOptions>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct MatchOptions {
+    pub(super) outcome: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum DisposeMode {
+    #[default]
+    PromoteOrDiscard,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum DisposeBinding {
+    Mode(DisposeMode),
+    Python(PythonBinding),
+}
+
+impl Default for DisposeBinding {
+    fn default() -> Self { Self::Mode(DisposeMode::PromoteOrDiscard) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,29 +235,6 @@ pub(crate) enum Launch {
 
 impl Default for Launch {
     fn default() -> Self { Self::Custom(false) }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum LaunchDefinition {
-    Mode(LaunchMode),
-    Custom(Binding),
-}
-
-impl Default for LaunchDefinition {
-    fn default() -> Self { Self::Mode(LaunchMode::Eager) }
-}
-
-impl LaunchDefinition {
-    pub(super) fn into_binding(self) -> io::Result<Binding> {
-        match self {
-            Self::Mode(mode) => Ok(Binding { launch_mode: Some(mode), ..Binding::default() }),
-            Self::Custom(binding) => {
-                require(binding.launch_mode.is_none(), "use launch: eager, lazy or absent for a built-in mode")?;
-                Ok(binding)
-            }
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,46 +300,6 @@ impl ExactMatch {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum EffectDefinition {
-    Mode(EffectMode),
-    Config(Binding),
-}
-
-impl Default for EffectDefinition {
-    fn default() -> Self { Self::Config(Binding::default()) }
-}
-
-impl From<EffectDefinition> for Binding {
-    fn from(definition: EffectDefinition) -> Self {
-        match definition {
-            EffectDefinition::Mode(mode) => Self { default: Some(mode), ..Self::default() },
-            EffectDefinition::Config(binding) => binding,
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum RebalanceDefinition {
-    Enabled(bool),
-    Custom(Binding),
-}
-
-impl RebalanceDefinition {
-    pub(super) fn into_binding(self) -> io::Result<Binding> {
-        match self {
-            Self::Enabled(false) => Ok(Binding { disabled: true, ..Binding::default() }),
-            Self::Enabled(true) => Err(invalid("rebalance requires false or a Python function binding")),
-            Self::Custom(binding) => {
-                require(!binding.disabled, "use rebalance: false to disable rebalance")?;
-                Ok(binding)
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SelectOrder {
@@ -225,54 +318,114 @@ impl SelectOrder {
 }
 
 impl Binding {
-    pub(super) fn has_function(&self) -> bool {
-        !self.file.is_empty() || !self.function.is_empty()
+    pub(super) fn python(&self) -> Option<&PythonBinding> {
+        match self {
+            Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
+            | Self::Dispose(DisposeBinding::Python(python)) => Some(python),
+            Self::Select(SelectBinding::Python(binding)) => Some(&binding.python),
+            Self::Launch(LaunchBinding::Python(binding)) => Some(&binding.python),
+            Self::Predict(PredictBinding::Python(binding)) => Some(&binding.python),
+            Self::Extent(ExtentBinding::Python(binding)) => Some(&binding.python),
+            Self::Effect(EffectBinding::Python(binding)) => Some(&binding.python),
+            Self::Match(MatchBinding::Python(binding)) => Some(&binding.python),
+            _ => None,
+        }
     }
 
-    pub(super) fn declarative_select(&self) -> bool {
-        !self.has_function()
+    fn python_mut(&mut self) -> Option<&mut PythonBinding> {
+        match self {
+            Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
+            | Self::Dispose(DisposeBinding::Python(python)) => Some(python),
+            Self::Select(SelectBinding::Python(binding)) => Some(&mut binding.python),
+            Self::Launch(LaunchBinding::Python(binding)) => Some(&mut binding.python),
+            Self::Predict(PredictBinding::Python(binding)) => Some(&mut binding.python),
+            Self::Extent(ExtentBinding::Python(binding)) => Some(&mut binding.python),
+            Self::Effect(EffectBinding::Python(binding)) => Some(&mut binding.python),
+            Self::Match(MatchBinding::Python(binding)) => Some(&mut binding.python),
+            _ => None,
+        }
     }
 
-    pub(super) fn select_slots(&self, active: usize) -> usize {
-        self.max_active_candidates.map_or(usize::MAX, |max| max.saturating_sub(active))
+    pub(super) fn inputs(&self) -> &[String] {
+        self.python().map_or(&[], |python| &python.inputs)
     }
 
-    fn parameters(&self, decision: Decision) -> BTreeMap<String, Value> {
-        if let Some(draft) = &self.draft {
-            return BTreeMap::from([("draft".into(), draft.clone())]);
-        }
-        if decision == Decision::Extent {
-            return BTreeMap::from([
-                ("max_steps".into(), json!(self.max_steps)),
-                ("stop_at".into(), json!(self.stop_at)),
-                ("policy_config".into(), json!(self.policy_config)),
-            ]);
-        }
-        if decision != Decision::Select || self.max_active_candidates.is_none() {
-            return self.policy_config.clone();
-        }
-        let mut parameters = BTreeMap::from([("max_active_candidates".into(), json!(self.max_active_candidates))]);
-        if self.declarative_select() {
-            parameters.insert("order".into(), json!(self.order.unwrap_or_default()));
-        } else {
-            parameters.insert("policy_config".into(), json!(self.policy_config));
-        }
-        parameters
-    }
-
-    fn apply_select_parameters(&mut self, parameters: &BTreeMap<String, Value>) -> io::Result<()> {
-        if self.declarative_select() {
-            if let Some(max) = parameters.get("max_active_candidates").or_else(|| parameters.get("max_chances")) {
-                self.max_active_candidates = Some(serde_json::from_value(max.clone())?);
+    fn parameters(&self) -> Parameters {
+        match self {
+            Self::Predict(PredictBinding::Draft { draft }) => Parameters::from([("draft".into(), draft.clone())]),
+            Self::Extent(extent) => {
+                let limits = extent.limits();
+                Parameters::from([
+                    ("max_steps".into(), json!(limits.max_steps)),
+                    ("stop_at".into(), json!(limits.stop_at)),
+                    ("policy_config".into(), self.python().map_or_else(|| json!({}), |python| json!(python.policy_config))),
+                ])
             }
-            if let Some(order) = parameters.get("order") {
-                self.order = Some(serde_json::from_value(order.clone())?);
+            Self::Select(SelectBinding::Builtin { max_active_candidates, order }) => Parameters::from([
+                ("max_active_candidates".into(), json!(max_active_candidates)),
+                ("order".into(), json!(order.unwrap_or_default())),
+            ]),
+            Self::Select(SelectBinding::Python(binding)) if let Some(max) = binding.options.max_active_candidates => Parameters::from([
+                ("max_active_candidates".into(), json!(max)),
+                ("policy_config".into(), json!(binding.python.policy_config)),
+            ]),
+            _ => self.python().map_or_else(Parameters::new, |python| python.policy_config.clone()),
+        }
+    }
+
+    fn apply_parameters(&mut self, parameters: &Parameters) -> io::Result<()> {
+        match self {
+            Self::Select(SelectBinding::Builtin { max_active_candidates, order }) => {
+                if let Some(max) = parameters.get("max_active_candidates").or_else(|| parameters.get("max_chances")) {
+                    *max_active_candidates = serde_json::from_value(max.clone())?;
+                }
+                if let Some(saved) = parameters.get("order") {
+                    *order = Some(serde_json::from_value(saved.clone())?);
+                }
             }
-        } else if let (Some(max), Some(config)) = (parameters.get("max_active_candidates"), parameters.get("policy_config")) {
-            self.max_active_candidates = Some(serde_json::from_value(max.clone())?);
-            self.policy_config = serde_json::from_value(config.clone())?;
-        } else {
-            self.policy_config.clone_from(parameters);
+            Self::Select(SelectBinding::Python(binding)) if let (Some(max), Some(config)) =
+                (parameters.get("max_active_candidates"), parameters.get("policy_config")) => {
+                binding.options.max_active_candidates = Some(serde_json::from_value(max.clone())?);
+                binding.python.policy_config = serde_json::from_value(config.clone())?;
+            }
+            Self::Predict(PredictBinding::Draft { draft }) => {
+                if let Some(saved) = parameters.get("draft").filter(|_| parameters.len() == 1) {
+                    draft.clone_from(saved);
+                } else {
+                    require(parameters.is_empty(), "invalid saved draft parameters")?;
+                }
+            }
+            Self::Extent(extent) => {
+                let (limits, python) = match extent {
+                    ExtentBinding::Builtin(limits) => (limits, None),
+                    ExtentBinding::Python(binding) => (&mut binding.options, Some(&mut binding.python)),
+                };
+                if let (Some(max), Some(stop), Some(config)) = (
+                    parameters.get("max_steps"), parameters.get("stop_at"), parameters.get("policy_config"),
+                ) {
+                    limits.max_steps = serde_json::from_value(max.clone())?;
+                    limits.stop_at = serde_json::from_value(stop.clone())?;
+                    let config: Parameters = serde_json::from_value(config.clone())?;
+                    if let Some(python) = python {
+                        python.policy_config = config;
+                    } else {
+                        require(config.is_empty(), "declarative extent does not accept policy_config")?;
+                    }
+                } else if limits.max_steps.is_some() && parameters.len() == 1
+                    && let Some(max) = parameters.get("max_steps") {
+                    // Older built-ins stored the round cap in the function parameters.
+                    limits.max_steps = Some(serde_json::from_value(max.clone())?);
+                } else if let Some(python) = python {
+                    python.policy_config.clone_from(parameters);
+                } else {
+                    require(parameters.is_empty(), "invalid saved extent parameters")?;
+                }
+            }
+            _ => {
+                if let Some(python) = self.python_mut() {
+                    python.policy_config.clone_from(parameters);
+                }
+            }
         }
         Ok(())
     }
@@ -294,8 +447,8 @@ pub(super) struct Definition {
     pub(super) fidelity: String,
     #[serde(default)]
     pub(super) runtime: Option<String>,
-    pub(super) select: Binding,
-    pub(super) rebalance: RebalanceDefinition,
+    pub(super) select: SelectBinding,
+    pub(super) rebalance: RebalanceBinding,
     pub(super) rules: Vec<RuleDefinition>,
     #[serde(default)]
     pub(super) requires: Requirements,
@@ -313,50 +466,19 @@ pub(super) struct Requirements {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(super) enum DisposeMode {
-    PromoteOrDiscard,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub(super) enum DisposeDefinition {
-    Mode(DisposeMode),
-    Custom(Binding),
-}
-
-impl Default for DisposeDefinition {
-    fn default() -> Self {
-        Self::Mode(DisposeMode::PromoteOrDiscard)
-    }
-}
-
-impl DisposeDefinition {
-    pub(super) fn into_binding(self) -> io::Result<Binding> {
-        match self {
-            Self::Mode(DisposeMode::PromoteOrDiscard) => Ok(Binding::default()),
-            Self::Custom(binding) => {
-                require(binding.has_function(), "dispose requires a Python function binding")?;
-                Ok(binding)
-            }
-        }
-    }
-}
-
-#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RuleDefinition {
     pub(super) name: String,
     pub(super) admit: AdmitDefinition,
     #[serde(default)]
-    pub(super) launch: LaunchDefinition,
-    pub(super) predict: Binding,
-    pub(super) extent: Binding,
+    pub(super) launch: LaunchBinding,
+    pub(super) predict: PredictBinding,
+    pub(super) extent: ExtentBinding,
     #[serde(default)]
-    pub(super) effect: EffectDefinition,
-    pub(super) r#match: Binding,
+    pub(super) effect: EffectBinding,
+    pub(super) r#match: MatchBinding,
     #[serde(default)]
-    pub(super) dispose: DisposeDefinition,
+    pub(super) dispose: DisposeBinding,
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,7 +487,7 @@ pub(super) struct AdmitDefinition {
     pub(super) include: Vec<AdmitFilter>,
     #[serde(default)]
     pub(super) exclude: Vec<AdmitFilter>,
-    pub(super) check: Option<Binding>,
+    pub(super) check: Option<PythonBinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -401,6 +523,17 @@ pub(super) struct Rule {
     pub(super) include: Vec<AdmitFilter>,
     pub(super) exclude: Vec<AdmitFilter>,
     pub(super) decisions: BTreeMap<Decision, Binding>,
+}
+
+impl Rule {
+    fn effect(&self) -> (Cow<'_, EffectOptions>, bool) {
+        match &self.decisions[&Decision::Effect] {
+            Binding::Effect(EffectBinding::Mode(mode)) => (Cow::Owned(EffectOptions { default: Some(*mode), ..EffectOptions::default() }), false),
+            Binding::Effect(EffectBinding::Builtin(options)) => (Cow::Borrowed(options), false),
+            Binding::Effect(EffectBinding::Python(binding)) => (Cow::Borrowed(&binding.options), true),
+            _ => unreachable!("effect binding"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,8 +627,9 @@ fn policy_name(source: &std::path::Path) -> io::Result<String> {
         .map(str::to_owned).ok_or_else(|| invalid("missing Policy name"))
 }
 
-/// The digest checks integrity. Only deserialize authenticated artifacts.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A compiled Policy published only after its bindings have been validated.
+#[derive(Debug, Clone, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(deny_unknown_fields)]
 pub struct CompiledPolicy {
     // Provenance comes from the same compile-time reads and stays outside the Decision digest.
@@ -524,24 +658,27 @@ impl CompiledPolicy {
             name: policy_name(selected)?,
             source: Some(self.source.clone()),
             parameters: self.bindings().map(|(name, decision, binding)|
-                (decision.route(name), binding.parameters(decision))).collect(),
-            launch_modes: self.rules.iter().filter_map(|rule|
-                rule.decisions[&Decision::Launch].launch_mode.map(|mode| (rule.name.clone(), mode))).collect(),
-            rebalance_disabled: self.decisions[&Decision::Rebalance].disabled,
-            effects: self.rules.iter().map(|rule| {
-                let effect = &rule.decisions[&Decision::Effect];
-                (rule.name.clone(), EffectRecord {
-                    tools: effect.tools.clone(), default: effect.default, custom: effect.has_function(),
-                })
+                (decision.route(name), binding.parameters())).collect(),
+            launch_modes: self.rules.iter().filter_map(|rule| match &rule.decisions[&Decision::Launch] {
+                Binding::Launch(LaunchBinding::Mode(mode)) => Some((rule.name.clone(), *mode)),
+                _ => None,
             }).collect(),
-            exact_matches: self.rules.iter().filter_map(|rule|
-                rule.decisions[&Decision::Match].exact.map(|exact| (rule.name.clone(), exact))).collect(),
-            predict_defaults: self.rules.iter().filter_map(|rule| {
-                let predict = &rule.decisions[&Decision::Predict];
-                predict.has_function().then(|| (rule.name.clone(), predict.defaults.clone()))
+            rebalance_disabled: !self.rebalance_enabled(),
+            effects: self.rules.iter().map(|rule| {
+                let (options, custom) = rule.effect();
+                let options = options.into_owned();
+                (rule.name.clone(), EffectRecord { tools: options.tools, default: options.default, custom })
+            }).collect(),
+            exact_matches: self.rules.iter().filter_map(|rule| match &rule.decisions[&Decision::Match] {
+                Binding::Match(MatchBinding::Exact { exact }) => Some((rule.name.clone(), *exact)),
+                _ => None,
+            }).collect(),
+            predict_defaults: self.rules.iter().filter_map(|rule| match &rule.decisions[&Decision::Predict] {
+                Binding::Predict(PredictBinding::Python(binding)) => Some((rule.name.clone(), binding.options.defaults.clone())),
+                _ => None,
             }).collect(),
             dispose_modes: self.rules.iter().map(|rule| {
-                let mode = if rule.decisions[&Decision::Dispose].has_function() {
+                let mode = if rule.decisions[&Decision::Dispose].python().is_some() {
                     SavedDisposeMode::Custom
                 } else {
                     SavedDisposeMode::PromoteOrDiscard
@@ -554,79 +691,53 @@ impl CompiledPolicy {
     pub(crate) fn apply_parameters(&mut self, record: &PolicyRecord) -> io::Result<()> {
         for (&decision, binding) in &mut self.decisions {
             if let Some(parameters) = record.parameters.get(decision.as_str()) {
-                if decision == Decision::Select {
-                    binding.apply_select_parameters(parameters)?;
-                } else if !binding.disabled {
-                    binding.policy_config.clone_from(parameters);
-                }
+                binding.apply_parameters(parameters)?;
             }
         }
-        for (name, &mode) in &record.launch_modes {
-            let rule = self.rules.iter_mut().find(|rule| &rule.name == name)
-                .ok_or_else(|| invalid(format!("missing saved Policy rule {name}")))?;
-            rule.decisions.insert(Decision::Launch, Binding { launch_mode: Some(mode), ..Binding::default() });
-        }
         if record.rebalance_disabled {
-            self.decisions.insert(Decision::Rebalance, Binding { disabled: true, ..Binding::default() });
+            self.decisions.insert(Decision::Rebalance, Binding::Rebalance(RebalanceBinding::Disabled(Disabled)));
         }
-        for key in record.effects.keys().chain(record.exact_matches.keys())
+        for key in record.launch_modes.keys().chain(record.effects.keys()).chain(record.exact_matches.keys())
             .chain(record.predict_defaults.keys()).chain(record.dispose_modes.keys()) {
             require(self.rules.iter().any(|rule| &rule.name == key), &format!("missing saved Policy rule {key}"))?;
         }
         for rule in &mut self.rules {
+            if let Some(&mode) = record.launch_modes.get(&rule.name) {
+                rule.decisions.insert(Decision::Launch, Binding::Launch(LaunchBinding::Mode(mode)));
+            }
             if let Some(defaults) = record.predict_defaults.get(&rule.name) {
-                let predict = rule.decisions.get_mut(&Decision::Predict).unwrap();
-                require(predict.has_function(), &format!("missing saved predict function for rule {}", rule.name))?;
-                predict.defaults.clone_from(defaults);
+                let Some(Binding::Predict(PredictBinding::Python(binding))) = rule.decisions.get_mut(&Decision::Predict) else {
+                    return Err(invalid(format!("missing saved predict function for rule {}", rule.name)));
+                };
+                binding.options.defaults.clone_from(defaults);
             }
             if let Some(mode) = record.dispose_modes.get(&rule.name) {
-                let dispose = rule.decisions.get_mut(&Decision::Dispose).unwrap();
                 match mode {
-                    SavedDisposeMode::PromoteOrDiscard => *dispose = Binding::default(),
-                    SavedDisposeMode::Custom => require(dispose.has_function(),
+                    SavedDisposeMode::PromoteOrDiscard => {
+                        rule.decisions.insert(Decision::Dispose, Binding::Dispose(DisposeBinding::default()));
+                    }
+                    SavedDisposeMode::Custom => require(rule.decisions[&Decision::Dispose].python().is_some(),
                         &format!("missing saved dispose function for rule {}", rule.name))?,
                 }
             }
             if let Some(saved) = record.effects.get(&rule.name) {
-                let effect = rule.decisions.get_mut(&Decision::Effect).unwrap();
+                let options = EffectOptions { tools: saved.tools.clone(), default: saved.default };
                 if saved.custom {
-                    require(effect.has_function(), &format!("missing saved effect function for rule {}", rule.name))?;
+                    let Some(Binding::Effect(EffectBinding::Python(binding))) = rule.decisions.get_mut(&Decision::Effect) else {
+                        return Err(invalid(format!("missing saved effect function for rule {}", rule.name)));
+                    };
+                    binding.options = options;
                 } else {
-                    *effect = Binding::default();
+                    rule.decisions.insert(Decision::Effect, Binding::Effect(EffectBinding::Builtin(options)));
                 }
-                effect.tools.clone_from(&saved.tools);
-                effect.default = saved.default;
             }
             if let Some(&exact) = record.exact_matches.get(&rule.name) {
-                rule.decisions.insert(Decision::Match, Binding { exact: Some(exact), ..Binding::default() });
+                rule.decisions.insert(Decision::Match, Binding::Match(MatchBinding::Exact { exact }));
             }
             for (&decision, binding) in &mut rule.decisions {
-                if binding.launch_mode.is_some() || binding.exact.is_some()
-                    || (matches!(decision, Decision::Effect | Decision::Dispose) && !binding.has_function()) {
-                    continue;
-                }
                 if let Some(parameters) = record.parameters.get(&decision.route(Some(&rule.name)))
                     .or_else(|| record.parameters.get(decision.as_str())) {
-                    match decision {
-                        Decision::Predict if let Some(draft) = parameters.get("draft")
-                            && parameters.len() == 1 && binding.draft.is_some() => {
-                            binding.draft = Some(draft.clone());
-                        }
-                        Decision::Extent if let (Some(max_steps), Some(stop_at), Some(config)) = (
-                            parameters.get("max_steps"), parameters.get("stop_at"), parameters.get("policy_config"),
-                        ) => {
-                            binding.max_steps = serde_json::from_value(max_steps.clone())?;
-                            binding.stop_at = serde_json::from_value(stop_at.clone())?;
-                            binding.policy_config = serde_json::from_value(config.clone())?;
-                        }
-                        // Older built-ins stored the round cap in the function parameters.
-                        Decision::Extent if !binding.has_function() && parameters.is_empty() => {}
-                        Decision::Extent if binding.max_steps.is_some() && parameters.len() == 1
-                            && let Some(max_steps) = parameters.get("max_steps") => {
-                            binding.max_steps = Some(serde_json::from_value(max_steps.clone())?);
-                        }
-                        _ => binding.policy_config.clone_from(parameters),
-                    }
+                    binding.apply_parameters(parameters)?;
                 }
             }
         }
@@ -634,12 +745,13 @@ impl CompiledPolicy {
             require(self.bindings().any(|(name, decision, _)| decision.route(name) == *key),
                 &format!("missing saved Policy Decision {key}"))?;
         }
+        self.validate()?;
         self.digest = self.content_digest()?;
-        self.validate()
+        Ok(())
     }
 
     pub(crate) fn builtin_dispose(&self, rule_name: Option<&str>) -> bool {
-        self.binding(Decision::Dispose, rule_name).is_some_and(|binding| !binding.has_function())
+        matches!(self.binding(Decision::Dispose, rule_name), Some(Binding::Dispose(DisposeBinding::Mode(_))))
     }
 
     pub fn source(&self) -> &std::path::Path {
@@ -651,28 +763,49 @@ impl CompiledPolicy {
         self.runtime_config_path.as_deref()
     }
 
-    pub fn load(path: &std::path::Path) -> io::Result<Self> {
-        Self::from_bytes(&std::fs::read(path)?)
+    pub fn confirm_contract(
+        &self,
+        capabilities: &crate::protocol::contract::RuntimeCapabilities,
+        models: &[String],
+    ) -> io::Result<()> {
+        for model in &self.requires.models {
+            require(models.contains(model), &format!("Policy requires unavailable model: {model}"))?;
+        }
+        for feature in &self.requires.runtime_features {
+            require(capabilities.features.contains(feature) || (feature == "branch_environment" && capabilities.branch_environment),
+                &format!("Policy requires unavailable Runtime feature: {feature}"))?;
+        }
+        self.confirm_backends(capabilities)
     }
 
-    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        let policy: Self = serde_json::from_slice(bytes).map_err(invalid)?;
-        policy.validate()?;
-        Ok(policy)
-    }
-
-    pub fn save(&self, path: &std::path::Path) -> io::Result<()> {
-        use std::io::Write;
-        self.validate()?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(std::path::Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(&serde_json::to_vec_pretty(self).map_err(invalid)?)?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(path).map_err(|error| error.error)?;
-        std::fs::File::open(parent)?.sync_all()
+    pub fn confirm_backends(
+        &self,
+        capabilities: &crate::protocol::contract::RuntimeCapabilities,
+    ) -> io::Result<()> {
+        let Some(path) = self.runtime_config_path() else {
+            return Ok(());
+        };
+        let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
+        let identities: Vec<&str> =
+            if let Some(backends) = config.get("backends").and_then(Value::as_array) {
+                backends
+                    .iter()
+                    .filter_map(|backend| backend.get("id").and_then(Value::as_str))
+                    .collect()
+            } else {
+                config
+                    .get("backend")
+                    .and_then(Value::as_str)
+                    .into_iter()
+                    .collect()
+            };
+        for backend in identities {
+            require(
+                capabilities.backends.iter().any(|id| id == backend),
+                &format!("Policy requires unavailable backend: {backend}"),
+            )?;
+        }
+        Ok(())
     }
 
     pub fn digest(&self) -> &str {
@@ -688,17 +821,24 @@ impl CompiledPolicy {
     }
 
     pub(crate) fn history_max_entries(&self, rule_name: Option<&str>) -> usize {
-        self.binding(Decision::Predict, rule_name).and_then(|binding| binding.history.as_ref())
-            .map_or(16, |history| history.max_entries)
+        match self.binding(Decision::Predict, rule_name) {
+            Some(Binding::Predict(PredictBinding::Python(binding))) => binding.options.history.as_ref()
+                .map_or(16, |history| history.max_entries),
+            _ => 16,
+        }
     }
 
     pub fn decision_inputs(&self, decision: Decision, rule_name: Option<&str>) -> Option<&[String]> {
-        self.binding(decision, rule_name).map(|binding| binding.inputs.as_slice())
+        self.binding(decision, rule_name).map(Binding::inputs)
     }
 
     pub(crate) fn declarative_select(&self, active: usize) -> Option<(SelectOrder, usize)> {
-        let binding = &self.decisions[&Decision::Select];
-        binding.declarative_select().then(|| (binding.order.unwrap_or_default(), binding.select_slots(active)))
+        match &self.decisions[&Decision::Select] {
+            Binding::Select(SelectBinding::Builtin { max_active_candidates, order }) => {
+                Some((order.unwrap_or_default(), max_active_candidates.saturating_sub(active)))
+            }
+            _ => None,
+        }
     }
 
     pub(super) fn binding(&self, decision: Decision, rule_name: Option<&str>) -> Option<&Binding> {
@@ -716,38 +856,45 @@ impl CompiledPolicy {
 
     pub(crate) fn launch_modes(&self) -> BTreeMap<String, Launch> {
         self.rules.iter().map(|rule| {
-            let binding = &rule.decisions[&Decision::Launch];
-            (rule.name.clone(), binding.launch_mode.map_or(Launch::Custom(binding.independent), Launch::Builtin))
+            let launch = match &rule.decisions[&Decision::Launch] {
+                Binding::Launch(LaunchBinding::Mode(mode)) => Launch::Builtin(*mode),
+                Binding::Launch(LaunchBinding::Python(binding)) => Launch::Custom(binding.options.independent),
+                _ => unreachable!("launch binding"),
+            };
+            (rule.name.clone(), launch)
         }).collect()
     }
 
     pub(crate) fn rebalance_enabled(&self) -> bool {
-        !self.decisions[&Decision::Rebalance].disabled
+        matches!(self.decisions[&Decision::Rebalance], Binding::Rebalance(RebalanceBinding::Python(_)))
     }
 
     pub(crate) fn exact_match(&self, rule_name: Option<&str>) -> Option<ExactMatch> {
-        self.binding(Decision::Match, rule_name)?.exact
+        match self.binding(Decision::Match, rule_name)? {
+            Binding::Match(MatchBinding::Exact { exact }) => Some(*exact),
+            _ => None,
+        }
     }
 
     pub(crate) fn instrumentation_rules(&self) -> Vec<Value> {
-        self.rules.iter().map(|rule| json!({
-            "name": rule.name,
-            "admit": {"include": rule.include, "exclude": rule.exclude,
-                "check": rule.decisions.contains_key(&Decision::AdmitCheck)},
-            "extent": {
-                "max_steps": rule.decisions[&Decision::Extent].max_steps,
-                "stop_at": rule.decisions[&Decision::Extent].stop_at,
-                "custom": rule.decisions[&Decision::Extent].has_function(),
-            },
-            "effect": {
-                "tools": rule.decisions[&Decision::Effect].tools,
-                "default": rule.decisions[&Decision::Effect].default.unwrap_or_default(),
-                "custom": rule.decisions[&Decision::Effect].has_function(),
-            },
-            "decision_inputs": Decision::INSTRUMENTATION.iter().filter_map(|&decision|
-                self.decision_inputs(decision, Some(&rule.name)).map(|inputs| (decision.as_str(), inputs)))
-                .collect::<BTreeMap<_, _>>(),
-        })).collect()
+        self.rules.iter().map(|rule| {
+            let Binding::Extent(extent) = &rule.decisions[&Decision::Extent] else { unreachable!("extent binding") };
+            let (effect, custom_effect) = rule.effect();
+            json!({
+                "name": rule.name,
+                "admit": {"include": rule.include, "exclude": rule.exclude,
+                    "check": rule.decisions.contains_key(&Decision::AdmitCheck)},
+                "extent": {
+                    "max_steps": extent.limits().max_steps,
+                    "stop_at": extent.limits().stop_at,
+                    "custom": matches!(extent, ExtentBinding::Python(_)),
+                },
+                "effect": {"tools": effect.tools, "default": effect.default.unwrap_or_default(), "custom": custom_effect},
+                "decision_inputs": Decision::INSTRUMENTATION.iter().filter_map(|&decision|
+                    rule.decisions.get(&decision).map(|binding| (decision.as_str(), binding.inputs())))
+                    .collect::<BTreeMap<_, _>>(),
+            })
+        }).collect()
     }
 
     pub fn runtime(&self) -> Option<&str> {
@@ -759,22 +906,19 @@ impl CompiledPolicy {
         sources.extend(self.builtin_files.clone());
         let decisions: BTreeMap<_, _> = self.bindings()
             .filter(|(_, decision, _)| !local || Decision::INSTRUMENTATION.contains(decision))
-            .filter(|(_, _, binding)| binding.has_function())
-            .map(|(name, decision, binding)| (decision.route(name), binding)).collect();
+            .filter_map(|(name, decision, binding)| Some((decision.route(name), binding.python()?))).collect();
         json!({"python": self.python, "files": sources, "decisions": decisions})
     }
 
     pub fn shared_script(&self) -> io::Result<String> {
-        self.validate()?;
         if !self.bindings().any(|(_, decision, binding)|
-            Decision::INSTRUMENTATION.contains(&decision) && binding.has_function()) {
+            Decision::INSTRUMENTATION.contains(&decision) && binding.python().is_some()) {
             return Ok(String::new());
         }
-        Ok(format!("import json\nMANIFEST = json.loads({})\n{RUNNER}",
-            serde_json::to_string(&self.manifest(true).to_string())?))
+        runner_script(&self.manifest(true))
     }
 
-    pub(super) fn content_digest(&self) -> io::Result<String> {
+    fn content_digest(&self) -> io::Result<String> {
         let content = (
             self.version,
             &self.python,
@@ -793,7 +937,7 @@ impl CompiledPolicy {
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
-    pub(super) fn validate(&self) -> io::Result<()> {
+    fn validate(&self) -> io::Result<()> {
         require(self.version == 1, "unsupported compiled Policy version")?;
         require(
             self.decisions.keys().copied().collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
@@ -840,9 +984,135 @@ impl CompiledPolicy {
         if let Some(grant) = &self.policy_model_grant {
             validate_model_grant(grant)?;
         }
+        Ok(())
+    }
+}
+
+impl PolicyEngine {
+    pub fn compile(&self, path: &Path) -> io::Result<CompiledPolicy> {
+        let source_cwd = env::current_dir()?;
+        let source_path_absolute = if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            source_cwd.join(path)
+        };
+        let root = File::open(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        let filename = path
+            .file_name()
+            .and_then(|v| v.to_str())
+            .ok_or_else(|| invalid("invalid YAML filename"))?;
+        let text = open_source(&root, filename)
+            .and_then(|file| read_limited(file, MAX_BYTES))
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("Policy YAML {}: {e}", path.display()))
+            })?;
+        let text = std::str::from_utf8(&text).map_err(invalid)?;
+        let definition: Definition = parse_yaml(text)?;
         require(
-            self.digest == self.content_digest()?,
-            "compiled Policy digest mismatch",
-        )
+            definition.version == 1 && definition.language == "python",
+            "only version 1 / python is supported",
+        )?;
+        require(definition.fidelity == "Best-effort", if definition.fidelity == "Trajectory-equivalent"
+            && definition.rules.iter().any(|rule| matches!(rule.launch, LaunchBinding::Mode(LaunchMode::Absent))) {
+            "launch: absent is incompatible with Trajectory-equivalent fidelity"
+        } else {
+            "only Best-effort is supported; stronger guarantees are not implemented"
+        })?;
+        require(
+            definition
+                .runtime
+                .as_deref()
+                .is_none_or(|runtime| !runtime.trim().is_empty()),
+            "runtime must not be empty",
+        )?;
+        require(
+            !definition.files.is_empty() && definition.files.len() <= MAX_FILES,
+            "invalid files list",
+        )?;
+        let mut files = BTreeMap::new();
+        let mut total = 0;
+        for name in definition.files {
+            source_path(&name)?;
+            reserve_builtin_path(&name)?;
+            let source = open_source(&root, &name)
+                .and_then(|file| read_limited(file, MAX_BYTES - total))
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("Policy source {name} ({}): {e}", path.display()),
+                    )
+                })?;
+            total += source.len();
+            let source = String::from_utf8(source).map_err(invalid)?;
+            require(files.insert(name, source).is_none(), "duplicate file")?;
+        }
+        let decisions = BTreeMap::from([
+            (Decision::Select, Binding::Select(definition.select)),
+            (Decision::Rebalance, Binding::Rebalance(definition.rebalance)),
+        ]);
+        let rules = definition.rules.into_iter().map(|mut rule| {
+            if let PredictBinding::Python(binding) = &mut rule.predict
+                && binding.options.history.is_some() {
+                binding.python.inputs.push("history".into());
+            }
+            if let MatchBinding::Python(binding) = &mut rule.r#match
+                && binding.options.outcome.is_some() {
+                binding.python.inputs.push("outcome".into());
+            }
+            let mut decisions = BTreeMap::from([
+                (Decision::Launch, Binding::Launch(rule.launch)), (Decision::Predict, Binding::Predict(rule.predict)),
+                (Decision::Extent, Binding::Extent(rule.extent)), (Decision::Effect, Binding::Effect(rule.effect)),
+                (Decision::Match, Binding::Match(rule.r#match)), (Decision::Dispose, Binding::Dispose(rule.dispose)),
+            ]);
+            if let Some(check) = rule.admit.check {
+                decisions.insert(Decision::AdmitCheck, Binding::AdmitCheck(check));
+            }
+            Rule { name: rule.name, include: rule.admit.include, exclude: rule.admit.exclude, decisions }
+        }).collect();
+        let mut policy = CompiledPolicy {
+            source: source_path_absolute,
+            definition: text.to_owned(),
+            runtime_config_path: definition.runtime.as_ref().map(|runtime| {
+                let path = PathBuf::from(runtime);
+                if path.is_absolute() {
+                    path
+                } else {
+                    source_cwd.join(path)
+                }
+            }),
+            version: 1,
+            python: String::new(),
+            files,
+            builtin_files: builtin_sources(),
+            runtime: definition.runtime,
+            decisions,
+            rules,
+            requires: definition.requires,
+            digest: String::new(),
+            policy_model_grant: definition.policy_model_grant,
+        };
+        policy.validate()?;
+        let mut slot = self.worker.lock().unwrap();
+        Self::clear_worker(&mut slot)?;
+        let worker = if policy.bindings().any(|(_, _, binding)| binding.python().is_some()) {
+            let worker = Worker::start(&policy.manifest(false), &self.python)?;
+            let version = worker.evaluate(
+                json!({"check": true}),
+                Instant::now() + self.timeout,
+                &mut |_| Err(invalid("Policy capability denied")),
+                None,
+            )?;
+            policy.python = version.as_str().ok_or_else(|| invalid("invalid Python identity"))?.into();
+            Some(worker)
+        } else {
+            None
+        };
+        policy.digest = policy.content_digest()?;
+        *slot = worker.map(|worker| (policy.digest.clone(), Arc::new(worker)));
+        Ok(policy)
     }
 }

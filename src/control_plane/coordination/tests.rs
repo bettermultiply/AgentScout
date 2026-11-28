@@ -2,7 +2,7 @@
 use super::*;
 
 use crate::control_plane::gateway::agent::protocol::{BranchRole, CommandOperation, CommandStatus};
-use crate::control_plane::speculative_tree::{AuthorityState, ChanceStage};
+use crate::control_plane::speculative_tree::{AuthorityState, ChanceStage, DispositionIntent, ValidationOutcome};
 use crate::control_plane::gateway::runtime::ControlServer;
 use crate::control_plane::policy::CompiledPolicy;
 use crate::protocol::contract::{
@@ -12,6 +12,18 @@ use crate::protocol::contract::{
 use crate::protocol::transport;
 use std::net::TcpStream;
 use std::time::Duration;
+
+struct NoRuntime;
+
+impl Runtime for NoRuntime {
+    fn call(&self, _: &str, _: Operation) -> io::Result<OperationResult> {
+        panic!("unexpected Runtime call")
+    }
+
+    fn drain_events(&self) -> Vec<crate::protocol::contract::Event> {
+        Vec::new()
+    }
+}
 
 fn task() -> (SpeculativeTree, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
@@ -86,8 +98,25 @@ def select(data, *, policy_config, capabilities):
     ] {
         std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nfidelity: Best-effort\nselect: {select}\nrebalance: {{file: decisions.py, function: rebalance}}\nrules: []\n")).unwrap();
         let policy = compiler.compile(&path).unwrap();
-        let engine = if select.contains("function") { &compiler } else { &no_python };
-        assert_eq!(coordinator.select(&tree, &policy, engine, &ids).unwrap(), expected);
+        let engine = if select.contains("function") {
+            &compiler
+        } else {
+            &no_python
+        };
+        let operation = SpeculationCoordinator::prepare(
+            &tree,
+            &policy,
+            &RuntimeCapabilities::default(),
+            &ControlOperation::Select(ids.to_vec()),
+        )
+        .unwrap();
+        let ControlResult::Selected(selected) = coordinator
+            .perform(&policy, engine, &NoRuntime, operation)
+            .unwrap()
+        else {
+            panic!("Select result expected")
+        };
+        assert_eq!(selected, expected);
     }
 }
 
@@ -139,7 +168,7 @@ fn held_authority_prediction_failure_or_abstention_releases_tool_and_model_once(
                 timestamp_ms: 1,
             }).unwrap();
             assert!(commands.is_empty());
-            let fact = &tree.action_facts["authority"]["op"];
+            let fact = &tree.branches["authority"].action_facts["op"];
             assert_eq!(fact.status, status);
             assert_eq!(fact.result.as_ref(), Some(&result));
             assert!(!tree.drain_records().iter().any(|record| record["message"] == "feedback_conflict"));
@@ -300,17 +329,18 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                 let actions = tree
                     .complete_work(
                         validation,
-                        Ok(ControlResult::Disposition(
-                            accepted,
-                            if accepted {
+                        Ok(ControlResult::Validation(ValidationOutcome {
+                            compatible: accepted,
+                            verdict: if accepted {
                                 "compatible"
                             } else {
                                 "incompatible"
                             }
                             .into(),
-                            None,
-                            Some(3),
-                        )),
+                            validated_at_ms: Some(3),
+                            intent: DispositionIntent::LegacyPromote { notification: None },
+                            audit: None,
+                        })),
                     )
                     .unwrap();
                 if accepted {
@@ -448,39 +478,23 @@ fn missing_materialization_authority_is_visible_and_retryable() {
             }
             _ => tree.authority_branch_id = None,
         }
-        let mut lifecycle = task::Task::default();
-        assert!(
-            lifecycle
-                .start_materialization(&tree, |_| Ok(()))
-                .unwrap()
-                .is_none()
-        );
-        let mut records = Vec::new();
-        let (_, ready, result) = lifecycle
-            .materialize(&mut tree, false, |v| {
-                records.push(v);
-                Ok(())
-            })
-            .unwrap()
-            .unwrap();
+        assert!(tree.start_materialization().is_none());
+        let (_, ready, result) = tree.finish_materialization(false).unwrap().unwrap();
         assert!(!ready);
         assert!(result.unwrap_err().contains("missing"));
-        assert!(lifecycle.materialization_failed);
+        assert!(tree.materialization_failed());
         assert!(
             tree.task_finishing(),
             "missing state cannot pretend publication succeeded"
         );
-        assert_eq!(records[0]["message"], "materialization_failed");
-        lifecycle.retry_materialization();
+        assert_eq!(tree.drain_records()[0]["message"], "materialization_failed");
+        tree.retry_materialization();
         tree.authority_branch_id = Some("authority".into());
         if missing == "branch" {
             continue;
         }
         tree.branches.get_mut("authority").unwrap().environment_id = Some("restored".into());
-        assert_eq!(
-            lifecycle.start_materialization(&tree, |_| Ok(())).unwrap(),
-            Some("restored".into())
-        );
+        assert_eq!(tree.start_materialization(), Some("restored".into()));
     }
 }
 
@@ -488,36 +502,16 @@ fn missing_materialization_authority_is_visible_and_retryable() {
 fn materialization_is_single_flight_and_waits_for_abort_receipt_before_next_task() {
     let (mut tree, _root) = task();
     tree.finish_task();
-    let mut lifecycle = task::Task::default();
-    let mut records = Vec::new();
-    assert!(
-        lifecycle
-            .start_materialization(&tree, |v| {
-                records.push(v);
-                Ok(())
-            })
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        lifecycle
-            .start_materialization(&tree, |_| Ok(()))
-            .unwrap()
-            .is_none()
-    );
-    let abort = lifecycle.cancel(&mut tree, false).unwrap();
+    assert!(tree.start_materialization().is_some());
+    assert!(tree.start_materialization().is_none());
+    let abort = tree.cancel_task(false).unwrap();
     assert_eq!(abort.len(), 1);
-    assert!(lifecycle.cancel(&mut tree, false).unwrap().is_empty());
+    assert!(tree.cancel_task(false).unwrap().is_empty());
     tree.queue_prompt("next task".into());
     assert!(tree.next_prompt().unwrap().is_none());
     // A Runtime result alone cannot release the task before Abort is applied.
-    lifecycle.materialized(Err("publication failed".into()));
-    assert!(
-        lifecycle
-            .materialize(&mut tree, false, |_| Ok(()))
-            .unwrap()
-            .is_none()
-    );
+    tree.materialized(Err("publication failed".into()));
+    assert!(tree.finish_materialization(false).unwrap().is_none());
     let AgentCommand::Abort {
         command_id,
         generation,
@@ -530,12 +524,7 @@ fn materialization_is_single_flight_and_waits_for_abort_receipt_before_next_task
         branch_id: "authority".into(),
     })
     .unwrap();
-    assert!(
-        lifecycle
-            .materialize(&mut tree, false, |_| Ok(()))
-            .unwrap()
-            .is_none()
-    );
+    assert!(tree.finish_materialization(false).unwrap().is_none());
     tree.handle_message(AgentMessage::CommandResult {
         branch_id: "authority".into(),
         command_id: command_id.clone(),
@@ -547,55 +536,35 @@ fn materialization_is_single_flight_and_waits_for_abort_receipt_before_next_task
     })
     .unwrap();
     assert!(
-        lifecycle
-            .materialize(&mut tree, false, |_| Ok(()))
+        tree.finish_materialization(false)
             .unwrap()
             .unwrap()
             .2
             .is_err()
     );
     assert!(tree.task_finishing());
-    assert!(
-        lifecycle
-            .start_materialization(&tree, |_| Ok(()))
-            .unwrap()
-            .is_none()
-    );
-    lifecycle.retry_materialization();
-    assert!(
-        lifecycle
-            .start_materialization(&tree, |_| Ok(()))
-            .unwrap()
-            .is_some()
-    );
+    assert!(tree.start_materialization().is_none());
+    tree.retry_materialization();
+    assert!(tree.start_materialization().is_some());
     // Shutdown while that retry is in flight records intent, not another call.
-    assert!(lifecycle.cancel(&mut tree, true).unwrap().is_empty());
-    assert!(lifecycle.exit_requested);
-    assert!(
-        lifecycle
-            .start_materialization(&tree, |_| Ok(()))
-            .unwrap()
-            .is_none()
+    assert!(tree.cancel_task(true).unwrap().is_empty());
+    assert!(tree.exit_requested());
+    assert!(tree.start_materialization().is_none());
+    assert_eq!(
+        tree.drain_records()
+            .iter()
+            .filter(|record| record["message"] == "materialization_started")
+            .count(),
+        2
     );
-    assert_eq!(records.len(), 1);
 }
 
 #[test]
 fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
     let (mut tree, _root) = task();
-    let mut lifecycle = task::Task::default();
-    lifecycle.fail(&mut tree);
-    lifecycle.exit_requested = true;
-    let mut records = Vec::new();
-    let mut record = |value| {
-        records.push(value);
-        Ok(())
-    };
-    let environment = lifecycle
-        .start_materialization(&tree, &mut record)
-        .unwrap()
-        .unwrap();
-    lifecycle.materialized(Ok(serde_json::from_value(json!({
+    tree.fail_task(true);
+    let environment = tree.start_materialization().unwrap();
+    tree.materialized(Ok(serde_json::from_value(json!({
         "request_id": "materialize",
         "environment_id": environment,
         "status": "completed",
@@ -606,10 +575,7 @@ fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
         "filesystem": {"confirmation": {"published": true}}
     }))
     .unwrap()));
-    let (cleanup_commands, _, result) = lifecycle
-        .materialize(&mut tree, false, &mut record)
-        .unwrap()
-        .unwrap();
+    let (cleanup_commands, _, result) = tree.finish_materialization(false).unwrap().unwrap();
     result.unwrap();
     let [
         AgentCommand::Cleanup {
@@ -641,7 +607,7 @@ fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
     };
 
     // The external Shutdown arrives while the authority environment is being cleaned.
-    let commands = lifecycle.cancel(&mut tree, true).unwrap();
+    let commands = tree.cancel_task(true).unwrap();
     for command in &commands {
         let AgentCommand::Abort {
             command_id,
@@ -669,15 +635,22 @@ fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
         RuntimeExecutionState::Cleaned
     );
 
-    assert_eq!(
-        lifecycle.start_materialization(&tree, &mut record).unwrap(),
-        None
-    );
+    assert_eq!(tree.start_materialization(), None);
     assert!(commands.is_empty());
-    assert!(lifecycle.cancel(&mut tree, false).unwrap().is_empty());
-    assert!(lifecycle.cancel(&mut tree, true).unwrap().is_empty());
+    assert!(tree.cancel_task(false).unwrap().is_empty());
+    assert!(tree.cancel_task(true).unwrap().is_empty());
     assert!(!tree.task_finishing());
-    assert!(lifecycle.finish_ready(&mut tree).unwrap());
+    assert!(tree.shutdown_ready().unwrap());
+    let records: Vec<_> = tree
+        .drain_records()
+        .into_iter()
+        .filter(|record| {
+            matches!(
+                record["message"].as_str(),
+                Some("materialization_started" | "materialization_completed" | "task_completed")
+            )
+        })
+        .collect();
     assert_eq!(
         records
             .iter()
@@ -860,12 +833,13 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
     let actions = tree
         .complete_work(
             validation,
-            Ok(ControlResult::Disposition(
-                true,
-                "compatible".into(),
-                None,
-                Some(123),
-            )),
+            Ok(ControlResult::Validation(ValidationOutcome {
+                compatible: true,
+                verdict: "compatible".into(),
+                validated_at_ms: Some(123),
+                intent: DispositionIntent::LegacyPromote { notification: None },
+                audit: None,
+            })),
         )
         .unwrap();
     assert!(
@@ -902,12 +876,13 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
         let mut actions = tree
             .complete_work(
                 validation,
-                Ok(ControlResult::Disposition(
-                    true,
-                    "compatible".into(),
-                    Some("Policy text".into()),
-                    Some(123),
-                )),
+                Ok(ControlResult::Validation(ValidationOutcome {
+                    compatible: true,
+                    verdict: "compatible".into(),
+                    validated_at_ms: Some(123),
+                    intent: DispositionIntent::LegacyPromote { notification: Some("Policy text".into()) },
+                    audit: None,
+                })),
             )
             .unwrap();
         assert!(
@@ -1064,7 +1039,7 @@ fn launch_binding_defaults_and_resume_preserves_builtin_mode() {
     };
     use crate::control_plane::policy::{Decision, Launch, LaunchMode, PolicyRecord};
     let data = json!({"chance_context": {}, "authority_state": {}, "candidate_view": []});
-    let evaluate = |policy: &CompiledPolicy| engine.evaluate(policy, Decision::Launch, Some("default"), &data).unwrap();
+    let evaluate = |policy: &CompiledPolicy| engine.evaluate(policy, Decision::Launch, Some("default"), &data, None).unwrap();
     write_policy("", "Best-effort");
     let eager = engine.compile(&path).unwrap();
     assert_eq!(eager.launch_modes()["default"], Launch::Builtin(LaunchMode::Eager));
@@ -1136,27 +1111,26 @@ def dispose(data, *, policy_config, capabilities):
     else {
         unreachable!()
     };
+    let input = SpeculationCoordinator::prepare_disposition(
+        &policy,
+        &tree,
+        &branch_id,
+        tree.branch_proposal(&branch_id).unwrap(),
+        "op",
+        &json!({"verifier":"evidence"}),
+        &json!({"actual":"Policy authoritative text"}),
+        None,
+    )
+    .unwrap();
     let result = SpeculationCoordinator::default()
-        .disposition(
-            &policy,
-            &engine,
-            &tree,
-            &branch_id,
-            tree.branch_proposal(&branch_id).unwrap(),
-            "op",
-            &json!({"verifier":"evidence"}),
-            &json!({"actual":"Policy authoritative text"}),
-        )
+        .perform_disposition(&policy, &engine, input)
         .unwrap();
-    assert_eq!(
-        (&result.0, &result.1, &result.2),
-        (
-            &true,
-            &"compatible".to_string(),
-            &Some("Policy authoritative text".to_string())
-        )
-    );
-    assert!(result.3.is_some());
+    assert!(result.compatible);
+    assert_eq!(result.verdict.as_str(), "compatible");
+    assert_eq!(result.intent, DispositionIntent::Promote {
+        notification: Some("Policy authoritative text".into()),
+    });
+    assert!(result.validated_at_ms.is_some());
 }
 
 #[test]
@@ -1199,11 +1173,33 @@ rules:
             unreachable!()
         };
         let coordinator = SpeculationCoordinator::default();
-        assert!(coordinator.rebalance(&tree, &policy, &engine).unwrap().is_empty());
-        let (accepted, verdict, ..) = coordinator.disposition(&policy, &engine, &tree, &branch_id,
-            tree.branch_proposal(&branch_id).unwrap(), "op", &evidence, &outcome).unwrap();
-        assert!(accepted);
-        assert_eq!(verdict, "compatible");
+        let operation = SpeculationCoordinator::prepare(
+            &tree,
+            &policy,
+            &RuntimeCapabilities::default(),
+            &ControlOperation::Rebalance,
+        )
+        .unwrap();
+        assert!(
+            matches!(coordinator.perform(&policy, &engine, &NoRuntime, operation).unwrap(),
+            ControlResult::Rebalance(actions) if actions.is_empty())
+        );
+        let input = SpeculationCoordinator::prepare_disposition(
+            &policy,
+            &tree,
+            &branch_id,
+            tree.branch_proposal(&branch_id).unwrap(),
+            "op",
+            &evidence,
+            &outcome,
+            None,
+        )
+        .unwrap();
+        let result = coordinator
+            .perform_disposition(&policy, &engine, input)
+            .unwrap();
+        assert!(result.compatible);
+        assert_eq!(result.verdict.as_str(), "compatible");
     }
 }
 
@@ -1259,19 +1255,21 @@ def dispose(data, *, policy_config, capabilities):
     else {
         unreachable!()
     };
+    let input = SpeculationCoordinator::prepare_disposition(
+        &policy,
+        &tree,
+        &branch_id,
+        tree.branch_proposal(&branch_id).unwrap(),
+        "op",
+        &json!({"verifier":"evidence"}),
+        &json!({"actual":"Policy authoritative text"}),
+        None,
+    )
+    .unwrap();
     let result = SpeculationCoordinator::default()
-        .disposition(
-            &policy,
-            &engine,
-            &tree,
-            &branch_id,
-            tree.branch_proposal(&branch_id).unwrap(),
-            "op",
-            &json!({"verifier":"evidence"}),
-            &json!({"actual":"Policy authoritative text"}),
-        )
+        .perform_disposition(&policy, &engine, input)
         .unwrap();
-    assert_eq!(result.1, "compatible");
+    assert_eq!(result.verdict.as_str(), "compatible");
 }
 
 #[test]
@@ -1513,15 +1511,15 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
     let mut scheduled = ControlActions::default();
     tree.schedule(ControlOperation::Establish(command.clone()), &mut scheduled);
     assert!(tree.branches[&child].environment_id.is_none());
+    let operation = SpeculationCoordinator::prepare(
+        &tree,
+        &policy,
+        &capabilities,
+        &ControlOperation::Establish(command),
+    )
+    .unwrap();
     let result = SpeculationCoordinator::default()
-        .perform(
-            &tree,
-            &policy,
-            &PolicyEngine::default(),
-            &session,
-            &capabilities,
-            &ControlOperation::Establish(command),
-        )
+        .perform(&policy, &PolicyEngine::default(), &session, operation)
         .unwrap();
     assert!(matches!(&result, ControlResult::Environment(id, _) if id == "runtime-returned-child"));
     let actions = tree

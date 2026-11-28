@@ -64,8 +64,12 @@ impl SpeculativeTree {
     pub fn chances(&self) -> &BTreeMap<String, ChanceRecord> {
         &self.chances
     }
-    pub fn active_actions(&self) -> &BTreeMap<String, BTreeMap<String, ActionRecord>> {
-        &self.active_actions
+    pub fn active_actions(&self) -> BTreeMap<String, &BTreeMap<String, ActionRecord>> {
+        self.branches
+            .values()
+            .filter(|branch| !branch.active_actions.is_empty())
+            .map(|branch| (branch.branch_id.clone(), &branch.active_actions))
+            .collect()
     }
     pub fn capability_view(&self) -> Option<&Value> {
         self.capability_view.as_ref()
@@ -100,27 +104,10 @@ impl SpeculativeTree {
         Some(launch)
     }
 
-    pub fn task_finishing(&self) -> bool {
-        self.task_finishing
-    }
-
-    pub(crate) fn finish_task(&mut self) {
-        self.task_finishing = true;
-    }
-
-    pub(crate) fn cancel_task(&mut self) -> io::Result<Vec<AgentCommand>> {
-        self.task_finishing = true;
-        self.interrupt()
-    }
-
-    pub(crate) fn complete_task(&mut self) {
-        self.task_finishing = false;
-    }
-
     pub fn task_writers_drained(&self) -> bool {
-        self.active_actions
+        self.branches
             .values()
-            .all(|actions| actions.is_empty())
+            .all(|branch| branch.active_actions.is_empty())
             && !self.pending_work()
             && !self.pending_commands()
             && self.branches.values().all(|branch| {
@@ -131,10 +118,27 @@ impl SpeculativeTree {
                         && self.has_live_environment_dependents(&branch.branch_id))
             })
     }
-    pub fn drain_observations(
-        &mut self,
-    ) -> Vec<crate::control_plane::observation::ObservationContent> {
-        std::mem::take(&mut self.pending_observations)
+    pub(crate) fn drain_events(&mut self) -> Vec<TreeEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    pub(super) fn observe(&mut self, content: ObservationContent) {
+        self.pending_events.push(TreeEvent::Observation(content));
+    }
+
+    pub(super) fn record_session_interruption(&mut self, branch_id: Option<&str>, reason: &'static str) {
+        self.pending_events.push(TreeEvent::SessionInterrupted {
+            branch_id: branch_id.map(str::to_owned),
+            reason,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn drain_observations(&mut self) -> Vec<ObservationContent> {
+        self.drain_events().into_iter().filter_map(|event| match event {
+            TreeEvent::Observation(content) => Some(content),
+            _ => None,
+        }).collect()
     }
 
     pub fn drain_records(&mut self) -> Vec<Value> {
@@ -148,37 +152,38 @@ impl SpeculativeTree {
         reason: &str,
     ) -> io::Result<()> {
         if status.is_discarded() {
-            self.cancel_ui_prompts(Some(id), "Branch is closing");
+            self.record_session_interruption(Some(id), "Branch is closing");
         }
-        let current = self.branch(id)?.clone();
+        let current = self.branch(id)?;
         if current.status == status {
             return Ok(());
         }
         let clear_yield_boundary = current.role == BranchRole::Candidate && !current.allow_promote
             && (status == BranchStatus::Blocked(BlockedReason::ExtentReached)
                 || status == BranchStatus::Finished && !current.execution_state.turn_active);
-        if clear_yield_boundary {
-            self.yield_boundary_results.remove(id);
-        }
+        let policy_changed = status.is_discarded() && !current.policy_state.is_empty();
         if current.role == BranchRole::Candidate && current.chance_id.is_some()
             && !current.status.is_live_candidate() && status.is_live_candidate()
         {
             advance_version(&mut self.candidate_version);
         }
-        let branch = if status.is_discarded() && self.policy_state.contains_key(id) {
+        let branch = if policy_changed {
             self.prediction_mut(id)?
         } else {
             self.branch_mut(id)?
         };
         branch.status = status;
-        self.epoch += 1;
-        if status.is_discarded() {
-            self.policy_state.remove(id);
+        if clear_yield_boundary {
+            branch.yield_boundary_results = None;
         }
+        if status.is_discarded() {
+            branch.policy_state.clear();
+        }
+        self.epoch += 1;
         if status.is_discarded() {
             self.invalidate_chances_on_branch(id, reason)?;
         }
-        self.pending_observations.push(
+        self.observe(
             crate::control_plane::observation::ObservationContent::StatusChanged {
                 branch_id: id.into(),
                 status,
@@ -202,7 +207,7 @@ impl SpeculativeTree {
     ) -> io::Result<()> {
         if self.branch(id)?.cleanup_state != state {
             self.branch_mut(id)?.cleanup_state = state;
-            self.pending_observations.push(
+            self.observe(
                 crate::control_plane::observation::ObservationContent::CleanupStateChanged {
                     branch_id: id.into(),
                     cleanup_state: state,
@@ -243,27 +248,15 @@ impl SpeculativeTree {
         let previous = self.authority_branch_id.replace(id.into());
         if let Some(old) = &previous {
             self.prediction_mut(old)?.role = BranchRole::Candidate;
-            self.cancel_ui_prompts(Some(old), "Branch is no longer the authority");
+            self.record_session_interruption(Some(old), "Branch is no longer the authority");
         }
         self.prediction_mut(id)?.role = BranchRole::Authority;
-        self.pending_observations.push(
+        self.observe(
             crate::control_plane::observation::ObservationContent::AuthorityChanged {
                 branch_id: id.into(),
                 previous_authority: previous,
             },
         );
-        for (prompt_id, (owner, prompt, visible)) in &mut self.ui_prompts {
-            if owner == id && !*visible {
-                *visible = true;
-                self.pending_observations.push(
-                    crate::control_plane::observation::ObservationContent::UiPromptRequested {
-                        branch_id: id.into(),
-                        prompt_id: prompt_id.clone(),
-                        prompt: prompt.clone(),
-                    },
-                );
-            }
-        }
         Ok(())
     }
     pub fn with_workspace_path(
@@ -327,8 +320,8 @@ impl SpeculativeTree {
     }
 
     pub fn next_deadline(&self) -> Option<u64> {
-        if self.stopping {
-            return self.shutdown_deadline;
+        if self.is_stopping() {
+            return self.shutdown_deadline();
         }
         self.startup_deadlines()
             .map(|(_, deadline)| deadline)
@@ -359,15 +352,31 @@ impl SpeculativeTree {
             .next_generation
             .checked_add(1)
             .ok_or_else(|| invalid_input("generation counter exhausted"))?;
-        if let Some(state) = parent_branch_id.as_ref().and_then(|id| self.policy_state.get(id)) {
-            self.policy_state.insert(branch_id.into(), state.clone());
-        }
+        let policy_state = parent_branch_id
+            .as_ref()
+            .and_then(|id| self.branches.get(id))
+            .map(|branch| branch.policy_state.clone())
+            .unwrap_or_default();
         if role == BranchRole::Candidate {
             advance_version(&mut self.candidate_version);
         }
         self.branches.insert(
             branch_id.to_string(),
             BranchRecord {
+                active_actions: Default::default(),
+                action_facts: Default::default(),
+                speculation: speculation_started_at_ms.map(|started_at_ms| SpeculationRecord {
+                    started_at_ms,
+                    kind: speculation_kind,
+                    settled: false,
+                }),
+                model_usage: Default::default(),
+                tool_finished_at_ms: Default::default(),
+                policy_state,
+                yielded_results: Default::default(),
+                yield_boundary_results: Default::default(),
+                deferred_validation: Default::default(),
+                extent_disposed: Default::default(),
                 version: 0,
                 prediction_version: 0,
                 branch_id: branch_id.to_string(),
@@ -386,7 +395,7 @@ impl SpeculativeTree {
                 execution_state: Default::default(),
             },
         );
-        self.pending_observations.push(
+        self.observe(
             crate::control_plane::observation::ObservationContent::BranchCreated {
                 branch_id: branch_id.into(),
                 parent_branch_id: self.branch(branch_id)?.parent_branch_id.clone(),
@@ -396,18 +405,8 @@ impl SpeculativeTree {
                 speculation_started_at_ms,
             },
         );
-        if let Some(started_at_ms) = speculation_started_at_ms {
-            self.speculations.insert(
-                branch_id.to_string(),
-                SpeculationRecord {
-                    started_at_ms,
-                    kind: speculation_kind,
-                    settled: false,
-                },
-            );
-        }
         self.epoch += 1;
-        self.pending_observations.push(
+        self.observe(
             crate::control_plane::observation::ObservationContent::StatusChanged {
                 branch_id: branch_id.into(),
                 status,
@@ -528,9 +527,12 @@ impl SpeculativeTree {
             target_suspended,
             part,
             reuse_tool_result: self.pending_acceptance.as_ref()
-                .filter(|(candidate, _)| candidate == branch_id)
-                .and_then(|(_, record)| record["part"].get("reuse_tool_result"))
-                .cloned(),
+                .filter(|pending| pending.branch_id == branch_id)
+                .and_then(PendingAcceptance::request)
+                .and_then(|request| match &request.kind {
+                    AcceptanceKind::Part(part) => part.reuse.as_ref().map(|reuse| serde_json::json!(reuse)),
+                    AcceptanceKind::Full => None,
+                }),
             command_id,
             generation,
         })

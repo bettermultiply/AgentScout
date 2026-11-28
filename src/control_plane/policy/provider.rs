@@ -28,9 +28,6 @@ impl ModelProviderProcess {
         serde_json::from_value(response).map_err(invalid)
     }
 
-    pub fn complete(&self, request: &Value, deadline: Instant) -> io::Result<Value> {
-        self.complete_cancellable(request, deadline, None)
-    }
     pub fn complete_cancellable(
         &self,
         request: &Value,

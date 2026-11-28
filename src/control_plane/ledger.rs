@@ -1,7 +1,8 @@
 
 use super::observation::{ObservationContent, ObservationEvent};
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, BufRead, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 struct ObservationIndex {
     path: std::path::PathBuf,
     sequence: u64,
+    end_offsets: HashMap<u64, u64>,
     connected: bool,
 }
 
@@ -25,17 +27,34 @@ impl LedgerReader {
         self.index.0.lock().unwrap().connected
     }
     pub fn read_saved_after(&self, after: u64) -> Result<Vec<ObservationEvent>, String> {
-        use std::io::BufRead;
-        let (path, through) = {
+        // Copy the committed range under the lock, then read it without the writer.
+        let (path, through, start, end) = {
             let index = self.index.0.lock().unwrap();
-            (index.path.clone(), index.sequence)
+            (
+                index.path.clone(),
+                index.sequence,
+                index.end_offsets.get(&after).copied(),
+                index.end_offsets.get(&index.sequence).copied(),
+            )
         };
         if through <= after {
             return Ok(Vec::new());
         }
-        let file = File::open(path).map_err(|e| e.to_string())?;
+        let mut file = File::open(path).map_err(|e| e.to_string())?;
+        let length = file.metadata().map_err(|e| e.to_string())?.len();
+        let start = start
+            .filter(|&offset| after > 0 && offset <= length)
+            .unwrap_or(0);
+        if start > 0 {
+            file.seek(SeekFrom::Start(start))
+                .map_err(|e| e.to_string())?;
+        }
+        let end = end
+            .filter(|&offset| offset >= start)
+            .unwrap_or(length)
+            .min(length);
         let mut events = Vec::new();
-        for line in io::BufReader::new(file).split(b'\n') {
+        for line in io::BufReader::new(file.take(end - start)).split(b'\n') {
             let line = line.map_err(|e| e.to_string())?;
             let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
                 continue;
@@ -172,19 +191,30 @@ struct LedgerWriter {
 
 impl LedgerWriter {
     pub fn open(path: &Path) -> io::Result<Self> {
-        use std::io::BufRead;
         let file = OpenOptions::new()
             .create(true)
             .read(true)
             .append(true)
             .open(path)?;
         let mut sequence = 0;
+        let mut end_offsets = HashMap::new();
         if file.metadata()?.is_file() {
-            for line in io::BufReader::new(File::open(path)?).split(b'\n') {
-                let line = line?;
+            let mut reader = io::BufReader::new(File::open(path)?);
+            let mut line = Vec::new();
+            let mut offset = 0;
+            loop {
+                line.clear();
+                let bytes = reader.read_until(b'\n', &mut line)?;
+                if bytes == 0 {
+                    break;
+                }
+                offset += bytes as u64;
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
                     if let Some(saved) = value["observation"]["sequence"].as_u64() {
                         sequence = sequence.max(saved);
+                        if line.ends_with(b"\n") {
+                            end_offsets.insert(saved, offset);
+                        }
                     }
                 }
             }
@@ -199,6 +229,7 @@ impl LedgerWriter {
                     Mutex::new(ObservationIndex {
                         path: path.to_owned(),
                         sequence,
+                        end_offsets,
                         connected: true,
                     }),
                     Condvar::new(),
@@ -238,7 +269,11 @@ impl LedgerWriter {
             content,
         };
         self.record(serde_json::json!({"message": "observation", "observation": event}))?;
+        let end_offset = self.file.stream_position().ok();
         let mut index = self.reader.index.0.lock().unwrap();
+        if let Some(offset) = end_offset {
+            index.end_offsets.insert(sequence, offset);
+        }
         index.sequence = sequence;
         if let Some(connected) = connected {
             index.connected = connected;

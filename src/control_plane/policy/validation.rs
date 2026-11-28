@@ -8,7 +8,8 @@ use std::path::{Component, Path};
 use serde_json::Value;
 use yaml_rust2::scanner::{Scanner, TokenType};
 
-use super::compile::{Binding, CANDIDATE_FIELDS};
+use super::compile::{Binding, CANDIDATE_FIELDS, EffectBinding, ExtentBinding, MatchBinding, PredictBinding, SelectBinding};
+use crate::control_plane::gateway::agent::protocol::ActionKind;
 use super::decision::Decision;
 
 pub(super) fn invalid(message: impl std::fmt::Display) -> io::Error {
@@ -100,7 +101,7 @@ pub(super) fn open_source(root: &File, name: &str) -> io::Result<File> {
     Ok(directory)
 }
 
-pub(super) fn check_yaml(text: &str) -> io::Result<()> {
+pub(super) fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
     let mut scanner = Scanner::new(text.chars());
     let mut depth = 0_usize;
     for token in scanner.by_ref() {
@@ -158,7 +159,8 @@ pub(super) fn check_yaml(text: &str) -> io::Result<()> {
         }
         Ok(())
     }
-    walk(&value)
+    walk(&value)?;
+    serde_yaml::from_value(value).map_err(invalid)
 }
 
 pub(super) fn check_json(value: &Value, depth: usize) -> io::Result<()> {
@@ -210,72 +212,36 @@ pub(super) fn validate_binding(
     binding: &Binding,
     files: &BTreeMap<String, String>,
 ) -> io::Result<()> {
-    if binding.launch_mode.is_some() {
-        require(decision == Decision::Launch, "launch_mode is only supported by launch")?;
-        return require(*binding == Binding { launch_mode: binding.launch_mode, ..Binding::default() },
-            "built-in launch does not accept a function, inputs or policy_config");
-    }
-    require(decision == Decision::Select || (binding.max_active_candidates.is_none() && binding.order.is_none()),
-        "max_active_candidates and order are only supported by select")?;
-    require(!binding.independent || decision == Decision::Launch,
-        "independent is only supported by launch")?;
-    require(binding.history.as_ref().is_none_or(|history| {
-        decision == Decision::Predict && history.mode == "transcript_tail"
-            && (1..=64).contains(&history.max_entries) && binding.inputs.iter().any(|input| input == "history")
-    }), "invalid history projection")?;
-    require(binding.outcome.as_ref().is_none_or(|outcome| {
-        decision == Decision::Match && outcome == "tool_output" && binding.inputs.iter().any(|input| input == "outcome")
-    }), "invalid outcome projection")?;
-    if let Some(draft) = &binding.draft {
-        require(decision == Decision::Predict && *binding == Binding {
-            draft: Some(draft.clone()), ..Binding::default()
-        }, "predict.draft cannot be combined with a function, inputs or other configuration")?;
-        check_json(draft, 0)?;
-        return require(draft.get("payload").is_none() && valid_proposal(draft, false), "invalid predict.draft");
-    }
-    require(binding.defaults.is_empty() || (decision == Decision::Predict && binding.has_function()
-        && binding.defaults.keys().all(|key| CANDIDATE_FIELDS.contains(&key.as_str()))
-        && valid_candidate_fields(&serde_json::to_value(&binding.defaults)?, false)), "invalid predict.defaults")?;
-    if decision == Decision::Dispose && !binding.has_function() {
-        return require(*binding == Binding::default(), "built-in dispose does not accept inputs or policy_config");
-    }
-    require(binding.max_steps.is_none_or(|steps| decision == Decision::Extent && (1..=(1u64 << 53) - 1).contains(&steps)),
-        "extent.max_steps must be a positive safe integer")?;
-    require(binding.stop_at.is_none_or(|phase| decision == Decision::Extent && matches!(phase,
-        crate::control_plane::gateway::agent::protocol::ActionKind::ModelInference |
-        crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution)), "invalid extent.stop_at")?;
-    if binding.disabled {
-        return require(decision == Decision::Rebalance
-            && *binding == Binding { disabled: true, ..Binding::default() },
-            "disabled rebalance cannot declare a binding");
-    }
-    if let Some(exact) = binding.exact {
-        return require(decision == Decision::Match
-            && *binding == Binding { exact: Some(exact), ..Binding::default() },
-            "exact match cannot declare a Python binding or inputs");
-    }
-    require(decision == Decision::Effect || (binding.tools.is_empty() && binding.default.is_none()),
-        "tools and default only apply to effect")?;
-    if decision == Decision::Effect {
-        require(binding.tools.keys().all(|name| !name.trim().is_empty()), "invalid effect tool name")?;
-        if !binding.has_function() {
-            return require(binding.policy_config.is_empty() && binding.inputs.is_empty(),
-                "declarative effect cannot declare Python inputs or policy_config");
+    match binding {
+        Binding::Predict(PredictBinding::Draft { draft }) => {
+            check_json(draft, 0)?;
+            require(draft.get("payload").is_none() && valid_proposal(draft, false), "invalid predict.draft")?;
         }
-    }
-    if decision == Decision::Extent && !binding.has_function() {
-        return require((binding.max_steps.is_some() || binding.stop_at.is_some())
-            && binding.policy_config.is_empty() && binding.inputs.is_empty(),
-            "declarative extent requires max_steps or stop_at and does not accept policy_config or inputs");
-    }
-    if decision == Decision::Select {
-        if binding.declarative_select() {
-            require(binding.max_active_candidates.is_some(), "declarative select requires max_active_candidates")?;
-            return require(binding.policy_config.is_empty() && binding.inputs.is_empty(),
-                "declarative select does not accept policy_config or inputs");
+        Binding::Predict(PredictBinding::Python(binding)) => {
+            let options = &binding.options;
+            require(options.history.as_ref().is_none_or(|history| history.mode == "transcript_tail"
+                && (1..=64).contains(&history.max_entries)), "invalid history projection")?;
+            require(options.defaults.keys().all(|key| CANDIDATE_FIELDS.contains(&key.as_str()))
+                && valid_candidate_fields(&serde_json::to_value(&options.defaults)?, false), "invalid predict.defaults")?;
         }
-        require(binding.order.is_none(), "order only applies to declarative select")?;
+        Binding::Match(MatchBinding::Python(binding)) => {
+            require(binding.options.outcome.as_deref().is_none_or(|outcome| outcome == "tool_output"), "invalid outcome projection")?;
+        }
+        Binding::Extent(extent) => {
+            let limits = extent.limits();
+            require(limits.max_steps.is_none_or(|steps| (1..=(1u64 << 53) - 1).contains(&steps)),
+                "extent.max_steps must be a positive safe integer")?;
+            require(limits.stop_at.is_none_or(|phase| matches!(phase, ActionKind::ModelInference | ActionKind::ToolExecution)),
+                "invalid extent.stop_at")?;
+            require(matches!(extent, ExtentBinding::Python(_)) || limits.max_steps.is_some() || limits.stop_at.is_some(),
+                "declarative extent requires max_steps or stop_at")?;
+        }
+        Binding::Effect(EffectBinding::Builtin(options) | EffectBinding::Python(super::compile::WithPython { options, .. })) => {
+            require(options.tools.keys().all(|name| !name.trim().is_empty()), "invalid effect tool name")?;
+        }
+        _ => {}
     }
+    let Some(binding) = binding.python() else { return Ok(()) };
     require(
         files.contains_key(&binding.file) && binding.file.ends_with(".py"),
         "entry file must be a declared Python file",
@@ -312,21 +278,16 @@ pub(super) fn validate_binding(
     check_json(&serde_json::to_value(&binding.policy_config)?, 0)
 }
 
-pub(super) fn validate_fidelity(fidelity: &str, has_absent: bool) -> io::Result<()> {
-    require(!has_absent || fidelity != "Trajectory-equivalent",
-        "launch: absent is incompatible with Trajectory-equivalent fidelity")?;
-    require(fidelity == "Best-effort", "only Best-effort is supported; stronger guarantees are not implemented")
-}
-
 pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value) -> io::Result<()> {
     check_json(data, 0)?;
+    let inputs = binding.inputs();
     let map = data
         .as_object()
         .ok_or_else(|| invalid("Decision data must be an object"))?;
     let (required, _) = decision.fields();
     require(
         required.iter().all(|k| map.contains_key(*k))
-            && binding.inputs.iter().all(|k| {
+            && inputs.iter().all(|k| {
                 let mut value = data;
                 for part in k.split('.') {
                     if let Some(next) = value.get(part) {
@@ -341,7 +302,7 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
     )?;
     require(
         map.keys()
-            .all(|k| required.contains(&k.as_str()) || binding.inputs.contains(k)
+            .all(|k| required.contains(&k.as_str()) || inputs.contains(k)
                 || (k == "policy_state" && map[k].is_object())),
         "input is outside this Decision's declared data",
     )?;
@@ -352,7 +313,7 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
         require(
             state.keys().all(|k| {
                 ["steps_completed", "phase"].contains(&k.as_str())
-                    || binding.inputs.contains(&format!("process_state.{k}"))
+                    || inputs.contains(&format!("process_state.{k}"))
             }),
             "undeclared process_state metric",
         )?;
@@ -378,12 +339,13 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
     match decision {
         Decision::AdmitCheck => require(data["op"]["kind"].is_string(), "op must contain kind")?,
         Decision::Select => {
+            let Binding::Select(select) = binding else { unreachable!("select binding") };
             ids(&data["frontier_view"], "chance_id")?;
-            if binding.max_active_candidates.is_some() {
+            if select.max_active_candidates().is_some() {
                 require(nonnegative_usize(&data["scheduling_context"]["active_candidate_count"]).is_some(),
                     "select requires a nonnegative active_candidate_count")?;
             }
-            if binding.declarative_select() {
+            if matches!(select, SelectBinding::Builtin { .. }) {
                 require(data["frontier_view"].as_array().unwrap().iter()
                     .all(|chance| nonnegative_usize(&chance["assumption_depth"]).is_some()),
                     "declarative select requires a nonnegative assumption_depth")?;
@@ -439,9 +401,7 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
         _ => {}
     }
     for key in required.iter().copied().chain(
-        binding
-            .inputs
-            .iter()
+        inputs.iter()
             .map(String::as_str)
             .filter(|k| !k.contains('.')),
     ) {
@@ -470,22 +430,19 @@ pub(super) fn nonnegative_usize(value: &Value) -> Option<usize> {
     usize::try_from(value.as_u64()?).ok()
 }
 
-pub(super) fn validate_evaluation(decision: Decision, data: &Value, output: &Value) -> io::Result<()> {
-    check_json(output, 0)?;
+pub(super) fn evaluation_result<'a>(data: &Value, output: &'a mut Value) -> io::Result<&'a mut Value> {
     if let Some(patch) = output.get("policy_state_patch") {
         require(data.get("policy_state").is_some_and(Value::is_object), "Decision has no Policy state")?;
         require(patch.as_object().is_some_and(|patch| !patch.contains_key("delivered_results")),
             "policy_state_patch must be an object and cannot update delivered_results")?;
         require(output.as_object().is_some_and(|fields| fields.len() == 2), "invalid Policy result envelope")?;
-        let result = output.get("result").ok_or_else(|| invalid("missing Policy result"))?;
-        validate_result(decision, data, result)
+        output.get_mut("result").ok_or_else(|| invalid("missing Policy result"))
     } else {
-        validate_result(decision, data, output)
+        Ok(output)
     }
 }
 
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
-    check_json(result, 0)?;
     let valid = match decision {
         Decision::AdmitCheck | Decision::Launch => {
             result.is_boolean()

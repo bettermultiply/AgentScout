@@ -369,12 +369,13 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
         let (dispose, _) = preempt.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, reason) if reason == "preempted")).unwrap();
         tree.complete_work(
             *dispose,
-            Ok(ControlResult::Disposition(
-                false,
-                "incompatible".into(),
-                None,
-                None,
-            )),
+            Ok(ControlResult::Validation(ValidationOutcome {
+                compatible: false,
+                verdict: "incompatible".into(),
+                validated_at_ms: None,
+                intent: DispositionIntent::Discard,
+                audit: None,
+            })),
         )
         .unwrap();
         assert_eq!(tree.pending_candidates().len(), 1);
@@ -448,12 +449,13 @@ fn pure_discard_releases_wait_once_before_discard_receipt() {
     let actions = tree
         .complete_work(
             validation,
-            Ok(ControlResult::Disposition(
-                false,
-                "mismatch".into(),
-                None,
-                Some(1),
-            )),
+            Ok(ControlResult::Validation(ValidationOutcome {
+                compatible: false,
+                verdict: "mismatch".into(),
+                validated_at_ms: Some(1),
+                intent: DispositionIntent::Discard,
+                audit: None,
+            })),
         )
         .unwrap();
     assert!(actions.commands.iter().any(|command| matches!(
@@ -535,9 +537,13 @@ fn model_result_does_not_wait_for_notification_only_candidates() {
             assert_eq!(releases(&commands), 0, "a replacement is still possible");
             let (id, _) = operations.into_iter().find(|(_, work)|
                 matches!(work, ControlOperation::Validate(branch) if branch == &sibling)).unwrap();
-            commands.extend(tree.complete_work(id, Ok(ControlResult::Disposition(
-                false, "incompatible".into(), None, None,
-            ))).unwrap().commands);
+            commands.extend(tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
+                compatible: false,
+                verdict: "incompatible".into(),
+                validated_at_ms: None,
+                intent: DispositionIntent::Discard,
+                audit: None,
+            }))).unwrap().commands);
         }
         commands.extend(tree.progress(&capabilities).unwrap().commands);
         assert_eq!(releases(&commands), 1, "with replacement sibling: {with_sibling}");
@@ -560,10 +566,13 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
         // The earlier, running snapshot has already returned an empty Yield.
         let mut scheduled = ControlActions::default();
         tree.schedule(ControlOperation::Dispose(baseline.clone(), "rejected".into()), &mut scheduled);
-        let early = tree.complete_work(scheduled.operations[0].0, Ok(ControlResult::AcceptanceDisposition(
-            false, "indeterminate".into(), None, None, false,
-            Some(json!({"intent":"Yield","results":[]})), None,
-        ))).unwrap();
+        let early = tree.complete_work(scheduled.operations[0].0, Ok(ControlResult::Validation(ValidationOutcome {
+            compatible: false,
+            verdict: "indeterminate".into(),
+            validated_at_ms: None,
+            intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield","results":[]}))),
+            audit: None,
+        }))).unwrap();
         assert!(early.commands.is_empty());
         tree.handle_message(if extent_reached {
             AgentMessage::BranchSuspended { branch_id: baseline.clone(), reason: BlockedReason::ExtentReached, detail: None }
@@ -574,10 +583,13 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
         let (id, _) = actions.operations.into_iter().find(|(_, work)|
             matches!(work, ControlOperation::Dispose(branch, _) if branch == &baseline))
             .unwrap_or_else(|| panic!("stopped candidate was not disposed: extent_reached={extent_reached}"));
-        let delivery = tree.complete_work(id, Ok(ControlResult::AcceptanceDisposition(
-            false, "indeterminate".into(), None, None, false,
-            Some(json!({"intent":"Salvage","results":[{"id":"check","files":[],"notification":"baseline passed"}]})), None,
-        ))).unwrap();
+        let delivery = tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
+            compatible: false,
+            verdict: "indeterminate".into(),
+            validated_at_ms: None,
+            intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage","results":[{"id":"check","files":[],"notification":"baseline passed"}]}))),
+            audit: None,
+        }))).unwrap();
         assert!(matches!(delivery.commands.as_slice(), [
             AgentCommand::ResolvePending { outcome: Some(outcome), .. }, AgentCommand::Discard { branch_id, .. }
         ] if outcome["notification"] == "baseline passed" && outcome["phase"] == "notify"
@@ -753,6 +765,16 @@ fn authority_branch_failure_fails_the_run_without_discard() {
     tree.branches.insert(
         "authority".into(),
         BranchRecord {
+            active_actions: Default::default(),
+            action_facts: Default::default(),
+            speculation: Default::default(),
+            model_usage: Default::default(),
+            tool_finished_at_ms: Default::default(),
+            policy_state: Default::default(),
+            yielded_results: Default::default(),
+            yield_boundary_results: Default::default(),
+            deferred_validation: Default::default(),
+            extent_disposed: Default::default(),
             branch_id: "authority".into(),
             environment_id: Some("environment-authority".into()),
             parent_branch_id: None,
@@ -788,24 +810,37 @@ fn authority_branch_failure_fails_the_run_without_discard() {
 #[test]
 fn archiving_branch_removes_only_its_transcript() {
     let mut tree = tree();
-    tree.branches.insert("candidate".into(), BranchRecord {
-        branch_id: "candidate".into(),
-        environment_id: None,
-        parent_branch_id: Some("authority".into()),
-        role: BranchRole::Candidate,
-        status: BranchStatus::Discarded,
-        generation: 1,
-        execution_position: Default::default(),
-        chance_id: None,
-        assumption_set: Vec::new(),
-        allow_promote: true,
-        yielded_action_ids: Default::default(),
-        version: 0,
-        prediction_version: 0,
-        startup_deadline: None,
-        cleanup_state: CleanupState::Done,
-        execution_state: Default::default(),
-    });
+    tree.branches.insert(
+        "candidate".into(),
+        BranchRecord {
+            active_actions: Default::default(),
+            action_facts: Default::default(),
+            speculation: Default::default(),
+            model_usage: Default::default(),
+            tool_finished_at_ms: Default::default(),
+            policy_state: Default::default(),
+            yielded_results: Default::default(),
+            yield_boundary_results: Default::default(),
+            deferred_validation: Default::default(),
+            extent_disposed: Default::default(),
+            branch_id: "candidate".into(),
+            environment_id: None,
+            parent_branch_id: Some("authority".into()),
+            role: BranchRole::Candidate,
+            status: BranchStatus::Discarded,
+            generation: 1,
+            execution_position: Default::default(),
+            chance_id: None,
+            assumption_set: Vec::new(),
+            allow_promote: true,
+            yielded_action_ids: Default::default(),
+            version: 0,
+            prediction_version: 0,
+            startup_deadline: None,
+            cleanup_state: CleanupState::Done,
+            execution_state: Default::default(),
+        },
+    );
     tree.authority_branch_id = Some("authority".into());
     let authority = json!({"role":"user", "content":"task"});
     tree.transcripts.append("authority".into(), authority.clone());
@@ -830,6 +865,16 @@ fn late_or_duplicate_branch_started_is_ignored() {
         tree.branches.insert(
             "candidate".into(),
             BranchRecord {
+                active_actions: Default::default(),
+                action_facts: Default::default(),
+                speculation: Default::default(),
+                model_usage: Default::default(),
+                tool_finished_at_ms: Default::default(),
+                policy_state: Default::default(),
+                yielded_results: Default::default(),
+                yield_boundary_results: Default::default(),
+                deferred_validation: Default::default(),
+                extent_disposed: Default::default(),
                 branch_id: "candidate".into(),
                 environment_id: Some("environment-candidate".into()),
                 parent_branch_id: None,

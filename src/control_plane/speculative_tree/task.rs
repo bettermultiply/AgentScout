@@ -1,0 +1,336 @@
+use super::*;
+use crate::protocol::contract::OperationResult;
+use serde_json::json;
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(super) enum TaskLifecycle {
+    #[default]
+    Idle,
+    Finishing(FinishingTask),
+    Stopping {
+        deadline: u64,
+        finishing: Option<FinishingTask>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct FinishingTask {
+    end: TaskEnd,
+    materialization: Materialization,
+}
+
+impl TaskLifecycle {
+    fn finishing(&self) -> Option<&FinishingTask> {
+        match self {
+            Self::Idle => None,
+            Self::Finishing(task) => Some(task),
+            Self::Stopping { finishing, .. } => finishing.as_ref(),
+        }
+    }
+
+    fn finishing_mut(&mut self) -> Option<&mut FinishingTask> {
+        match self {
+            Self::Idle => None,
+            Self::Finishing(task) => Some(task),
+            Self::Stopping { finishing, .. } => finishing.as_mut(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum TaskEnd {
+    Completed,
+    Terminating {
+        exit: bool,
+        failed: bool,
+        aborted: BTreeSet<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+enum Materialization {
+    #[default]
+    Pending,
+    InFlight,
+    Received(Result<OperationResult, String>),
+    Failed,
+}
+
+pub(crate) type MaterializationCompletion = (Vec<AgentCommand>, bool, Result<(), String>);
+
+impl SpeculativeTree {
+    pub fn task_finishing(&self) -> bool {
+        self.task.finishing().is_some()
+    }
+
+    pub(crate) fn task_terminating(&self) -> bool {
+        self.task
+            .finishing()
+            .is_some_and(|task| matches!(task.end, TaskEnd::Terminating { .. }))
+    }
+
+    pub(crate) fn finish_task(&mut self) {
+        let finishing = || FinishingTask {
+            end: TaskEnd::Completed,
+            materialization: Materialization::Pending,
+        };
+        match &mut self.task {
+            TaskLifecycle::Idle => self.task = TaskLifecycle::Finishing(finishing()),
+            TaskLifecycle::Stopping {
+                finishing: task, ..
+            } => {
+                task.get_or_insert_with(finishing);
+            }
+            TaskLifecycle::Finishing(_) => {}
+        }
+    }
+
+    pub(super) fn complete_task(&mut self) {
+        match &mut self.task {
+            TaskLifecycle::Stopping { finishing, .. } => *finishing = None,
+            _ => self.task = TaskLifecycle::Idle,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn materialization_failed(&self) -> bool {
+        self.task
+            .finishing()
+            .is_some_and(|task| matches!(task.materialization, Materialization::Failed))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exit_requested(&self) -> bool {
+        self.task
+            .finishing()
+            .is_some_and(|task| matches!(task.end, TaskEnd::Terminating { exit: true, .. }))
+    }
+
+    pub(crate) fn retry_materialization(&mut self) {
+        if let Some(FinishingTask {
+            materialization: phase @ Materialization::Failed,
+            ..
+        }) = self.task.finishing_mut()
+        {
+            *phase = Materialization::Pending;
+        }
+    }
+
+    pub(crate) fn progress_cancellation(&mut self) -> io::Result<Vec<AgentCommand>> {
+        // A Promote receipt can select a new writer while cancellation is in transit.
+        let commands_pending = self.pending_commands();
+        if let Some(FinishingTask {
+            end: TaskEnd::Terminating { aborted, .. },
+            ..
+        }) = self.task.finishing_mut()
+            && !commands_pending
+            && self
+                .authority_branch_id
+                .as_ref()
+                .is_some_and(|id| aborted.insert(id.clone()))
+        {
+            return self.interrupt();
+        }
+        Ok(Vec::new())
+    }
+
+    pub(crate) fn cancel_task(&mut self, exit: bool) -> io::Result<Vec<AgentCommand>> {
+        if self.is_stopping() {
+            return Ok(Vec::new());
+        }
+        if let Some(FinishingTask {
+            end: TaskEnd::Terminating {
+                exit: requested, ..
+            },
+            ..
+        }) = self.task.finishing_mut()
+        {
+            *requested |= exit;
+            self.retry_materialization();
+            return self.retry_cleanup();
+        }
+        if !self.task_finishing()
+            && !self.authority_running()
+            && !self.pending_work()
+            && self.task_writers_drained()
+        {
+            return if exit {
+                self.begin_shutdown()
+            } else {
+                Ok(Vec::new())
+            };
+        }
+        self.finish_task();
+        if let Some(FinishingTask { end, .. }) = self.task.finishing_mut() {
+            *end = TaskEnd::Terminating {
+                exit,
+                failed: false,
+                aborted: self.authority_branch_id.iter().cloned().collect(),
+            };
+        }
+        self.interrupt()
+    }
+
+    pub(crate) fn fail_task(&mut self, exit: bool) {
+        self.finish_task();
+        if let Some(FinishingTask { end, .. }) = self.task.finishing_mut() {
+            match end {
+                TaskEnd::Completed => {
+                    *end = TaskEnd::Terminating {
+                        exit,
+                        failed: true,
+                        aborted: BTreeSet::new(),
+                    }
+                }
+                TaskEnd::Terminating {
+                    exit: requested,
+                    failed,
+                    ..
+                } => {
+                    *requested |= exit;
+                    *failed = true;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn fail_task_and_exit(&mut self) -> io::Result<Vec<AgentCommand>> {
+        self.fail_task(true);
+        self.interrupt()
+    }
+
+    pub fn is_stopping(&self) -> bool {
+        matches!(self.task, TaskLifecycle::Stopping { .. })
+    }
+
+    pub(super) fn shutdown_deadline(&self) -> Option<u64> {
+        match self.task {
+            TaskLifecycle::Stopping { deadline, .. } => Some(deadline),
+            _ => None,
+        }
+    }
+
+    pub fn begin_shutdown(&mut self) -> io::Result<Vec<AgentCommand>> {
+        self.record_session_interruption(None, "Session shutdown");
+        if !self.is_stopping() {
+            // Forced shutdown can overlap a task that is still draining or materializing.
+            let finishing = match std::mem::take(&mut self.task) {
+                TaskLifecycle::Finishing(task) => Some(task),
+                _ => None,
+            };
+            self.task = TaskLifecycle::Stopping {
+                deadline: now_ms() + 10_000,
+                finishing,
+            };
+            self.queued_prompts.clear();
+        }
+        self.shutdown_cleanup()
+    }
+
+    pub(crate) fn shutdown_ready(&mut self) -> io::Result<bool> {
+        Ok(self.is_stopping() && !self.cleanup_pending()? && !self.pending_work())
+    }
+
+    pub(crate) fn start_materialization(&mut self) -> Option<String> {
+        if !self
+            .task
+            .finishing()
+            .is_some_and(|task| matches!(task.materialization, Materialization::Pending))
+            || self.authority_running()
+            || !self.task_writers_drained()
+        {
+            return None;
+        }
+        let authority = self.authority_branch_id.as_ref();
+        let environment = authority
+            .and_then(|id| self.branches.get(id))
+            .and_then(|branch| branch.environment_id.clone());
+        let Some(FinishingTask {
+            materialization: phase,
+            ..
+        }) = self.task.finishing_mut()
+        else {
+            unreachable!()
+        };
+        if environment.is_some() {
+            *phase = Materialization::InFlight;
+            self.pending_records
+                .push(json!({"message":"materialization_started","branch_id":authority}));
+        } else {
+            *phase =
+                Materialization::Received(Err("authority Branch or Environment missing".into()));
+        }
+        environment
+    }
+
+    pub(crate) fn materialized(&mut self, result: Result<OperationResult, String>) {
+        if let Some(FinishingTask {
+            materialization: phase @ Materialization::InFlight,
+            ..
+        }) = self.task.finishing_mut()
+        {
+            *phase = Materialization::Received(result);
+        }
+    }
+
+    pub(crate) fn finish_materialization(
+        &mut self,
+        failed: bool,
+    ) -> io::Result<Option<MaterializationCompletion>> {
+        if !self
+            .task
+            .finishing()
+            .is_some_and(|task| matches!(task.materialization, Materialization::Received(_)))
+            || self.authority_running()
+            || !self.task_writers_drained()
+        {
+            return Ok(None);
+        }
+        let Some(FinishingTask {
+            end,
+            materialization: phase,
+        }) = self.task.finishing_mut()
+        else {
+            unreachable!()
+        };
+        let Materialization::Received(result) = std::mem::take(phase) else {
+            unreachable!()
+        };
+        let authority = &self.authority_branch_id;
+        match result {
+            Ok(result) => {
+                let (exit, status) = match end {
+                    TaskEnd::Completed => (false, if failed { "failed" } else { "succeeded" }),
+                    TaskEnd::Terminating {
+                        exit,
+                        failed: task_failed,
+                        ..
+                    } => (
+                        *exit,
+                        if failed || *task_failed {
+                            "failed"
+                        } else {
+                            "cancelled"
+                        },
+                    ),
+                };
+                self.pending_records.push(json!({"message":"materialization_completed","branch_id":authority,"filesystem":result.filesystem}));
+                self.pending_records.push(
+                    json!({"message":"task_completed","branch_id":authority,"status":status}),
+                );
+                self.complete_task();
+                let commands = if exit {
+                    self.begin_shutdown()?
+                } else {
+                    Vec::new()
+                };
+                Ok(Some((commands, !exit, Ok(()))))
+            }
+            Err(error) => {
+                *phase = Materialization::Failed;
+                self.pending_records.push(json!({"message":"materialization_failed","branch_id":authority,"reason":error}));
+                Ok(Some((Vec::new(), false, Err(error))))
+            }
+        }
+    }
+}

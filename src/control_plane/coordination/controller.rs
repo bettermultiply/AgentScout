@@ -1,7 +1,15 @@
 
 use super::*;
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
-use crate::control_plane::policy::{ExactMatch, ModelProviderProcess};
+use crate::control_plane::policy::{ExactMatch, ModelCapability, ModelProviderProcess};
+use crate::control_plane::speculative_tree::{
+    AcceptanceKind, DispositionIntent, NotifiedResult, PartialDisposition, PartialSelection,
+    Promotion, ToolReuse, ValidationOutcome, ValidationVerdict,
+};
+use crate::protocol::contract::{
+    Acceptance, AgentLaunch, EnvironmentBase, PartSelection, PathScope, ResultStatus,
+};
+use serde::Deserialize;
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashSet},
@@ -12,73 +20,156 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) enum DispatchedOperation {
+    Ready(ControlResult),
+    Runtime {
+        environment: String,
+        operation: Operation,
+    },
+    Mark {
+        environment: String,
+        mark_id: String,
+    },
+    Establish {
+        parent: String,
+        agent: Option<AgentLaunch>,
+        base: EnvironmentBase,
+        mark_id: Option<String>,
+    },
+    Accept {
+        target: String,
+        transfer: Result<AcceptanceTransfer, String>,
+    },
+    Evaluate(PolicyInput),
+    DeclarativeSelect {
+        active: usize,
+        frontier: Vec<(usize, String)>,
+    },
+    Predict {
+        input: PolicyInput,
+        tool_context: Option<(String, String)>,
+    },
+    Disposition(Box<DispositionInput>),
+}
+
+pub(super) enum AcceptanceTransfer {
+    Ineligible,
+    Eligible {
+        source: String,
+        full: bool,
+        part: Option<PartSelection>,
+    },
+}
+
+pub(super) struct PolicyInput {
+    decision: Decision,
+    branch: Option<String>,
+    rule_name: Option<String>,
+    data: Value,
+}
+
+impl PolicyInput {
+    fn new(
+        tree: &SpeculativeTree,
+        decision: Decision,
+        branch: Option<&str>,
+        rule_name: Option<&str>,
+        mut data: Value,
+    ) -> Self {
+        data["policy_state"] = Value::Object(
+            branch
+                .and_then(|id| tree.branches.get(id))
+                .map(|record| record.policy_state.clone())
+                .unwrap_or_default(),
+        );
+        Self {
+            decision,
+            branch: branch.map(str::to_owned),
+            rule_name: rule_name.map(str::to_owned),
+            data,
+        }
+    }
+}
+
+pub(super) struct DispositionInput {
+    matching: Option<MatchInput>,
+    dispose: PolicyInput,
+    allow_promote: bool,
+    initial_workspace: bool,
+    results: BTreeMap<String, ResultMetadata>,
+    tool_reuse: Option<(String, HashSet<String>)>,
+}
+
+struct MatchInput {
+    input: PolicyInput,
+    exact: Option<(ExactMatch, Value, bool)>,
+}
+
+struct ResultMetadata {
+    kind: ActionKind,
+    status: ActionStatus,
+    has_result: bool,
+    files: Result<Vec<std::path::PathBuf>, &'static str>,
+}
+
 impl SpeculationCoordinator {
-    pub fn perform(
-        &self,
+    pub(super) fn prepare(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
-        engine: &PolicyEngine,
-        runtime: &dyn Runtime,
         capabilities: &RuntimeCapabilities,
         work: &ControlOperation,
-    ) -> Result<ControlResult, String> {
-        self.state_updates.borrow_mut().clear();
-        let result = self.perform_operation(tree, policy, engine, runtime, capabilities, work)?;
-        let updates = std::mem::take(&mut *self.state_updates.borrow_mut());
-        Ok(if updates.is_empty() { result } else {
-            ControlResult::WithPolicyState { result: Box::new(result), updates }
-        })
-    }
-
-    fn perform_operation(
-        &self, tree: &SpeculativeTree, policy: &CompiledPolicy, engine: &PolicyEngine,
-        runtime: &dyn Runtime, capabilities: &RuntimeCapabilities, work: &ControlOperation,
-    ) -> Result<ControlResult, String> {
+    ) -> Result<DispatchedOperation, String> {
+        use DispatchedOperation::*;
         let call = |branch, operation| {
-            super::execution::runtime_call(runtime, Self::environment_for(tree, branch)?, operation)
-                .map(|_| ControlResult::Completed)
-                .map_err(|error| error.to_string())
+            Ok(Runtime {
+                environment: Self::environment_for(tree, branch)?.into(),
+                operation,
+            })
         };
         match work {
-            ControlOperation::Select(ids) => self
-                .select(tree, policy, engine, ids)
-                .map(ControlResult::Selected)
-                .map_err(|error| error.to_string()),
+            ControlOperation::Select(ids) => Ok(Self::prepare_select(tree, policy, ids)),
             ControlOperation::Predict(tool) => {
-                self.perform_predict(tree, policy, engine, runtime, capabilities, tool)
+                let tool_context = capabilities
+                    .tools
+                    .iter()
+                    .any(|declared| declared.name == tool.tool_name)
+                    .then(|| {
+                        Ok::<_, String>((
+                            Self::environment_for(tree, &tool.branch_id)?.to_owned(),
+                            tool.tool_name.clone(),
+                        ))
+                    })
+                    .transpose()?;
+                let input =
+                    Self::prepare_predict(tree, policy, tool).map_err(|error| error.to_string())?;
+                Ok(Predict {
+                    input,
+                    tool_context,
+                })
             }
-            ControlOperation::Launch(tool) => self
-                .custom_launch_allowed(tree, policy, engine, tool)
-                .map(ControlResult::Launch)
+            ControlOperation::Launch(tool) => Self::prepare_launch(tree, tool)
+                .map(Evaluate)
                 .map_err(|error| error.to_string()),
-            ControlOperation::Mark(tool) => {
-                if !capabilities.branch_environment {
-                    return Ok(ControlResult::Mark(None));
-                }
-                use crate::protocol::contract::ResultStatus;
-                let parent = Self::environment_for(tree, &tool.branch_id)?;
-                let mark_id = tool.chance_id.clone();
-                let result = runtime.call(parent, Operation::MarkEnvironment { mark_id: mark_id.clone() })
-                    .map_err(|error| error.to_string())?;
-                match result.status {
-                    ResultStatus::Completed => Ok(ControlResult::Mark(Some(mark_id))),
-                    ResultStatus::NotApplicable | ResultStatus::Unsupported => Ok(ControlResult::Mark(None)),
-                    _ => Err(result.reason.unwrap_or("Runtime mark failed".into())),
-                }
-            }
-            ControlOperation::ReleaseMark(branch, id) => call(branch, Operation::ReleaseMark { mark_id: id.clone() }),
-            ControlOperation::Rebalance => self
-                .rebalance(tree, policy, engine)
-                .map(ControlResult::Rebalance)
-                .map_err(|error| error.to_string()),
+            ControlOperation::Mark(tool) if capabilities.branch_environment => Ok(Mark {
+                environment: Self::environment_for(tree, &tool.branch_id)?.into(),
+                mark_id: tool.chance_id.clone(),
+            }),
+            ControlOperation::Mark(_) => Ok(Ready(ControlResult::Mark(None))),
+            ControlOperation::ReleaseMark(branch, id) => call(
+                branch,
+                Operation::ReleaseMark {
+                    mark_id: id.clone(),
+                },
+            ),
+            ControlOperation::Rebalance => Ok(Self::prepare_rebalance(tree, policy)),
             ControlOperation::Validate(candidate) => {
-                self.perform_validate_or_dispose(tree, policy, engine, candidate, None)
+                Self::prepare_validation(tree, policy, candidate, None)
             }
             ControlOperation::Dispose(candidate, resolution) => {
-                self.perform_validate_or_dispose(tree, policy, engine, candidate, Some(resolution))
+                Self::prepare_validation(tree, policy, candidate, Some(resolution))
             }
             ControlOperation::Establish(command) => {
-                Self::perform_establish(tree, runtime, capabilities, command)
+                Self::prepare_establish(tree, capabilities, command)
             }
             ControlOperation::SuspendAcceptance(candidate) => {
                 let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
@@ -90,24 +181,127 @@ impl SpeculationCoordinator {
             ControlOperation::ResumeAcceptance(parent) => {
                 call(parent, Operation::ResumeEnvironment)
             }
-            ControlOperation::Promote(candidate, record) if record.get("full").is_some() => {
-                Self::perform_accept(tree, runtime, candidate, record)
+            ControlOperation::Promote(candidate, Promotion::Suspended(request)) => {
+                Self::prepare_accept(tree, candidate, &request.kind)
             }
-            ControlOperation::Promote(candidate, _) => {
+            ControlOperation::Promote(candidate, Promotion::Legacy(_)) => {
                 let source_environment_id = Self::environment_for(tree, candidate)?.to_owned();
-                call(candidate, Operation::AcceptEnvironment {
-                    source_environment_id,
-                    full: true,
-                    part: None,
-                    target_suspended: false,
+                Ok(Runtime {
+                    environment: source_environment_id.clone(),
+                    operation: Operation::AcceptEnvironment {
+                        source_environment_id,
+                        full: true,
+                        part: None,
+                        target_suspended: false,
+                    },
                 })
             }
-            ControlOperation::Cleanup(branch) => Self::perform_environment_lifecycle(
-                tree,
-                runtime,
-                branch,
-                Operation::CleanupEnvironment,
+            ControlOperation::Cleanup(branch) => Ok(
+                match tree
+                    .branch(branch)
+                    .map_err(|error| error.to_string())?
+                    .environment_id()
+                {
+                    Some(environment) => Runtime {
+                        environment: environment.into(),
+                        operation: Operation::CleanupEnvironment,
+                    },
+                    None => Ready(ControlResult::Completed),
+                },
             ),
+        }
+    }
+
+    pub(super) fn perform(
+        &self,
+        policy: &CompiledPolicy,
+        engine: &PolicyEngine,
+        runtime: &dyn Runtime,
+        work: DispatchedOperation,
+    ) -> Result<ControlResult, String> {
+        self.state_updates.borrow_mut().clear();
+        let result = self.perform_operation(policy, engine, runtime, work)?;
+        let updates = std::mem::take(&mut *self.state_updates.borrow_mut());
+        Ok(if updates.is_empty() { result } else {
+            ControlResult::WithPolicyState { result: Box::new(result), updates }
+        })
+    }
+
+    fn perform_operation(
+        &self,
+        policy: &CompiledPolicy,
+        engine: &PolicyEngine,
+        runtime: &dyn Runtime,
+        work: DispatchedOperation,
+    ) -> Result<ControlResult, String> {
+        use DispatchedOperation::*;
+        match work {
+            Ready(result) => Ok(result),
+            Runtime {
+                environment,
+                operation,
+            } => super::execution::runtime_call(runtime, &environment, operation)
+                .map(|_| ControlResult::Completed)
+                .map_err(|error| error.to_string()),
+            Mark {
+                environment,
+                mark_id,
+            } => {
+                let result = runtime
+                    .call(
+                        &environment,
+                        Operation::MarkEnvironment {
+                            mark_id: mark_id.clone(),
+                        },
+                    )
+                    .map_err(|error| error.to_string())?;
+                match result.status {
+                    ResultStatus::Completed => Ok(ControlResult::Mark(Some(mark_id))),
+                    ResultStatus::NotApplicable | ResultStatus::Unsupported => Ok(ControlResult::Mark(None)),
+                    _ => Err(result.reason.unwrap_or("Runtime mark failed".into())),
+                }
+            }
+            Establish {
+                parent,
+                agent,
+                base,
+                mark_id,
+            } => Self::perform_establish(runtime, &parent, agent, base, mark_id),
+            Accept { target, transfer } => Self::perform_accept(runtime, &target, transfer),
+            Evaluate(input) => self
+                .perform_evaluation(engine, policy, input)
+                .map_err(|error| error.to_string()),
+            DeclarativeSelect { active, frontier } => {
+                let (order, slots) = policy
+                    .declarative_select(active)
+                    .expect("prepared declarative Select");
+                Ok(ControlResult::Selected(
+                    order.select(frontier, slots).collect(),
+                ))
+            }
+            Predict {
+                mut input,
+                tool_context,
+            } => {
+                if let Some((environment, tool_name)) = tool_context {
+                    let observation = super::execution::runtime_call(
+                        runtime,
+                        &environment,
+                        Operation::ToolContext { tool_name },
+                    )
+                    .ok()
+                    .and_then(|result| result.output)
+                    .and_then(|output| serde_json::from_str(&output.stdout).ok());
+                    input.data["process_context"]["observation"] =
+                        observation.unwrap_or(Value::Null);
+                }
+                self.perform_evaluation(engine, policy, input)
+                    .map_err(|error| error.to_string())
+            }
+            Disposition(input) => self
+                .perform_disposition(policy, engine, *input)
+                .map(ControlResult::Validation)
+                .map_err(|error| error.to_string()),
         }
     }
 
@@ -118,54 +312,26 @@ impl SpeculationCoordinator {
             .ok_or_else(|| format!("unknown Branch {branch}"))
     }
 
-    fn perform_predict(
-        &self,
+    fn prepare_validation(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
-        engine: &PolicyEngine,
-        runtime: &dyn Runtime,
-        capabilities: &RuntimeCapabilities,
-        tool: &ToolPending,
-    ) -> Result<ControlResult, String> {
-        let observation = if capabilities
-            .tools
-            .iter()
-            .any(|declared| declared.name == tool.tool_name)
-        {
-            super::execution::runtime_call(
-                runtime,
-                Self::environment_for(tree, &tool.branch_id)?,
-                Operation::ToolContext {
-                    tool_name: tool.tool_name.clone(),
-                },
-            )
-            .ok()
-            .and_then(|result| result.output)
-            .and_then(|output| serde_json::from_str(&output.stdout).ok())
-        } else {
-            None
-        };
-        self.predict(tree, policy, engine, tool, observation.as_ref())
-            .map_err(|error| error.to_string())
-    }
-
-    fn perform_validate_or_dispose(
-        &self,
-        tree: &SpeculativeTree,
-        policy: &CompiledPolicy,
-        engine: &PolicyEngine,
         candidate: &str,
         resolution: Option<&str>,
-    ) -> Result<ControlResult, String> {
+    ) -> Result<DispatchedOperation, String> {
         let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
         let Some(chance_id) = branch.chance_id.as_ref() else {
-            return Ok(ControlResult::Disposition(false, "incompatible".into(), None, None));
+            return Ok(DispatchedOperation::Ready(ControlResult::Validation(ValidationOutcome {
+                compatible: false,
+                verdict: "incompatible".into(),
+                validated_at_ms: None,
+                intent: DispositionIntent::Discard,
+                audit: None,
+            })));
         };
         let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
         let proposal = tree.branch_proposal(candidate).ok_or("candidate Proposal is missing")?;
-        self.disposition_for_resolution(
+        Self::prepare_disposition(
             policy,
-            engine,
             tree,
             candidate,
             proposal,
@@ -174,28 +340,15 @@ impl SpeculationCoordinator {
             tree.candidate_outcome(candidate).unwrap_or(&Value::Null),
             resolution,
         )
-        .map(
-            |(compatible, verdict, notification, validated_at_ms, full, part, audit)| {
-                ControlResult::AcceptanceDisposition(
-                    compatible,
-                    verdict,
-                    notification,
-                    validated_at_ms,
-                    full,
-                    part,
-                    audit,
-                )
-            },
-        )
+        .map(|input| DispatchedOperation::Disposition(Box::new(input)))
         .map_err(|error| error.to_string())
     }
 
-    fn perform_establish(
+    fn prepare_establish(
         tree: &SpeculativeTree,
-        runtime: &dyn Runtime,
         capabilities: &RuntimeCapabilities,
         command: &AgentCommand,
-    ) -> Result<ControlResult, String> {
+    ) -> Result<DispatchedOperation, String> {
         if !capabilities.branch_environment {
             return Err("Runtime cannot create a Candidate Environment".into());
         }
@@ -208,13 +361,27 @@ impl SpeculationCoordinator {
             return Err("Establish requires a StartCandidate command".into());
         };
         let parent = Self::environment_for(tree, parent_branch_id)?;
-        use crate::protocol::contract::EnvironmentBase;
         let environment_base = tree.branch_proposal(branch_id).map_or(EnvironmentBase::Parent, |proposal| proposal.environment_base);
         let base_mark_id = (environment_base == EnvironmentBase::Parent).then(|| {
             tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_ref())
                 .and_then(|id| tree.chances.get(id)).and_then(|chance| chance.base_mark_id.clone())
         }).flatten();
         let agent = tree.agent_launch_for(branch_id);
+        Ok(DispatchedOperation::Establish {
+            parent: parent.into(),
+            agent,
+            base: environment_base,
+            mark_id: base_mark_id,
+        })
+    }
+
+    fn perform_establish(
+        runtime: &dyn Runtime,
+        parent: &str,
+        agent: Option<AgentLaunch>,
+        environment_base: EnvironmentBase,
+        base_mark_id: Option<String>,
+    ) -> Result<ControlResult, String> {
         let result = if environment_base == EnvironmentBase::Parent && base_mark_id.is_none() {
             runtime.branch(parent, agent)
         } else {
@@ -232,12 +399,7 @@ impl SpeculationCoordinator {
             }
             return Err(reason);
         }
-        if result.environment_id.is_empty()
-            || tree
-                .branches()
-                .values()
-                .any(|record| record.environment_id() == Some(result.environment_id.as_str()))
-        {
+        if result.environment_id.is_empty() {
             return Err("Runtime returned an empty or already bound Environment identity".into());
         }
         Ok(ControlResult::Environment(
@@ -246,13 +408,11 @@ impl SpeculationCoordinator {
         ))
     }
 
-    fn perform_accept(
+    fn prepare_accept(
         tree: &SpeculativeTree,
-        runtime: &dyn Runtime,
         candidate: &str,
-        record: &Value,
-    ) -> Result<ControlResult, String> {
-        use crate::protocol::contract::{Acceptance, PartResult, PartSelection, ResultStatus};
+        kind: &AcceptanceKind,
+    ) -> Result<DispatchedOperation, String> {
         let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
         let parent = tree
             .chance_parent(branch)
@@ -260,46 +420,51 @@ impl SpeculationCoordinator {
         let target = Self::environment_for(tree, parent)?;
         let source = Self::environment_for(tree, candidate)?;
         let transfer = || {
-            let full = record["full"] == true;
+            let (full, part) = match kind {
+                AcceptanceKind::Full => (true, None),
+                AcceptanceKind::Part(part) => (false, Some(part)),
+            };
             if tree.transfer_target(branch, !full) != Some(parent)
-                || record["part"].get("reuse_tool_result").is_some_and(|reuse| {
+                || part.and_then(|part| part.reuse.as_deref()).is_some_and(|reuse| {
                     !tree.valid_tool_reuse(branch, reuse)
                 })
             {
+                return Ok(AcceptanceTransfer::Ineligible);
+            }
+            let part = part.map(PartialDisposition::runtime_selection);
+            if matches!(&part, Some(PartSelection::Results { results }) if !PartSelection::valid_results(results)) {
+                return Err("invalid part result dependencies".into());
+            }
+            Ok(AcceptanceTransfer::Eligible {
+                source: source.into(),
+                full,
+                part,
+            })
+        };
+        Ok(DispatchedOperation::Accept {
+            target: target.into(),
+            transfer: transfer(),
+        })
+    }
+
+    fn perform_accept(
+        runtime: &dyn Runtime,
+        target: &str,
+        transfer: Result<AcceptanceTransfer, String>,
+    ) -> Result<ControlResult, String> {
+        let accept = || {
+            let AcceptanceTransfer::Eligible { source, full, part } = transfer? else {
                 return Ok(ControlResult::Acceptance(
                     None,
                     None,
                     Some("acceptance target is no longer eligible".into()),
                 ));
-            }
-            let part = if let Some(results) = record["part"]["results"].as_array() {
-                let results = results
-                    .iter()
-                    .map(|result| {
-                        serde_json::from_value::<PartResult>(json!({
-                            "id": result["id"], "files": result["files"],
-                        }))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|error| error.to_string())?;
-                if !PartSelection::valid_results(&results) {
-                    return Err("invalid part result dependencies".into());
-                }
-                Some(PartSelection::Results { results })
-            } else {
-                record["part"]
-                    .get("scopes")
-                    .cloned()
-                    .map(serde_json::from_value)
-                    .transpose()
-                    .map_err(|error| error.to_string())?
-                    .map(PartSelection::Scopes)
             };
             let result = runtime
                 .call(
                     target,
                     Operation::AcceptEnvironment {
-                        source_environment_id: source.into(),
+                        source_environment_id: source.clone(),
                         full,
                         part: part.clone(),
                         target_suspended: true,
@@ -362,25 +527,12 @@ impl SpeculationCoordinator {
                 )),
             }
         };
-        let result = transfer();
+        let result = accept();
         super::execution::runtime_call(runtime, target, Operation::ResumeEnvironment)
             .map_err(|error| format!("Could not resume acceptance target: {error}"))?;
         result
     }
 
-    fn perform_environment_lifecycle(
-        tree: &SpeculativeTree,
-        runtime: &dyn Runtime,
-        branch: &str,
-        operation: Operation,
-    ) -> Result<ControlResult, String> {
-        let branch = tree.branch(branch).map_err(|error| error.to_string())?;
-        if let Some(environment) = branch.environment_id() {
-            super::execution::runtime_call(runtime, environment, operation)
-                .map_err(|error| error.to_string())?;
-        }
-        Ok(ControlResult::Completed)
-    }
 }
 
 #[derive(Clone, Default)]
@@ -417,29 +569,39 @@ impl SpeculationCoordinator {
         &self,
         engine: &PolicyEngine,
         policy: &CompiledPolicy,
-        decision: Decision,
-        tree: &SpeculativeTree,
-        branch: Option<&str>,
-        rule_name: Option<&str>,
-        mut data: Value,
+        input: &mut PolicyInput,
     ) -> io::Result<Value> {
-        let mut state = branch.and_then(|id| tree.policy_state.get(id)).cloned().unwrap_or_default();
+        let decision = input.decision;
+        let branch = &input.branch;
+        let rule_name = &input.rule_name;
+        let data = &mut input.data;
+        let branch = branch.as_deref();
+        let rule_name = rule_name.as_deref();
         if let Some(patch) = branch.and_then(|id| self.state_updates.borrow().get(id).cloned()) {
-            state.extend(patch);
+            data["policy_state"].as_object_mut().unwrap().extend(patch);
         }
-        data["policy_state"] = Value::Object(state);
         let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.evaluate",
             decision = decision.as_str(), rule_name = rule_name, result = tracing::field::Empty, allowed = tracing::field::Empty,
             result_count = tracing::field::Empty);
         crate::telemetry::parent(&span, crate::telemetry::current());
         let started_at_ms = super::execution::now_ms();
         let started = Instant::now();
-        let result = span.in_scope(|| self.evaluate_inner(engine, policy, decision, rule_name, &data)).and_then(|output| {
-            let Some(patch) = output.get("policy_state_patch").and_then(Value::as_object) else { return Ok(output) };
-            let branch = branch.ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
-            self.state_updates.borrow_mut().entry(branch.into()).or_default().extend(patch.clone());
-            Ok(output["result"].clone())
-        });
+        let result = span
+            .in_scope(|| self.evaluate_inner(engine, policy, decision, rule_name, data))
+            .and_then(|output| {
+                let Some(patch) = output.get("policy_state_patch").and_then(Value::as_object)
+                else {
+                    return Ok(output);
+                };
+                let branch = branch
+                    .ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
+                self.state_updates
+                    .borrow_mut()
+                    .entry(branch.into())
+                    .or_default()
+                    .extend(patch.clone());
+                Ok(output["result"].clone())
+            });
         let ended_at_ms = started_at_ms + started.elapsed().as_millis() as u64;
         if let Ok(value) = &result {
             if let Some(allowed) = value.as_bool() { span.record("allowed", allowed); }
@@ -467,35 +629,28 @@ impl SpeculationCoordinator {
         &self, engine: &PolicyEngine, policy: &CompiledPolicy,
         decision: Decision, rule_name: Option<&str>, data: &Value,
     ) -> io::Result<Value> {
-        if let Some(grant) = policy
-            .policy_model_grant()
+        if let Some((grant, provider)) = policy.policy_model_grant()
             .filter(|grant| grant.decisions.contains(&decision))
+            .zip(self.provider.as_ref())
         {
-            let Some(provider) = self.provider.as_ref() else {
-                return engine.evaluate(policy, decision, rule_name, data);
-            };
-            engine.evaluate_with_provider_cancellable(
-                policy,
-                decision,
-                rule_name,
-                data,
-                &grant.models,
-                grant.max_requests,
-                provider,
-                &self.cancelled,
-                Some(Duration::from_millis(grant.timeout_ms)),
-            )
+            engine.evaluate(policy, decision, rule_name, data, Some(ModelCapability {
+                models: &grant.models,
+                requests: grant.max_requests,
+                complete: &mut |request, deadline| {
+                    provider.complete_cancellable(request, deadline, Some(&self.cancelled))
+                },
+                cancelled: Some(&self.cancelled),
+                timeout: Some(Duration::from_millis(grant.timeout_ms)),
+            }))
         } else {
-            engine.evaluate(policy, decision, rule_name, data)
+            engine.evaluate(policy, decision, rule_name, data, None)
         }
     }
-    pub fn select(
-        &self,
+    fn prepare_select(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
-        engine: &PolicyEngine,
         ids: &[String],
-    ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    ) -> DispatchedOperation {
         let mut frontier: Vec<_> = ids.iter().filter_map(|id| tree.chances.get(id)).collect();
         // The final component is the sequence assigned when the Chance enters the tree.
         frontier.sort_by_key(|chance| chance.chance_id.rsplit('-').next()
@@ -504,9 +659,15 @@ impl SpeculationCoordinator {
             tree.branches[&chance.parent_branch_id].assumption_set.len()
         };
         let active = tree.pending_candidates();
-        if let Some((order, slots)) = policy.declarative_select(active.len()) {
-            let frontier = frontier.into_iter().map(|chance| (depth(chance), &chance.chance_id)).collect();
-            return Ok(order.select(frontier, slots).cloned().collect());
+        if policy.declarative_select(active.len()).is_some() {
+            let frontier = frontier
+                .into_iter()
+                .map(|chance| (depth(chance), chance.chance_id.clone()))
+                .collect();
+            return DispatchedOperation::DeclarativeSelect {
+                active: active.len(),
+                frontier,
+            };
         }
         let frontier: Vec<Value> = frontier.into_iter().map(|chance| {
                 json!({
@@ -526,33 +687,25 @@ impl SpeculationCoordinator {
             chance.stage == crate::control_plane::speculative_tree::ChanceStage::Pending
         }).count();
         let branches: Vec<_> = active.iter().map(|id| candidate_summary(tree, &tree.branches[id])).collect();
-        let selected = self.evaluate(
-            engine,
-            policy,
-            Decision::Select, tree, tree.authority_branch_id.as_deref(), None,
+        DispatchedOperation::Evaluate(PolicyInput::new(
+            tree,
+            Decision::Select,
+            tree.authority_branch_id.as_deref(),
+            None,
             json!({"frontier_view": frontier, "scheduling_context": {
                 "active_candidate_count": active.len(),
                 "blocked_candidate_count": blocked,
                 "pending_chance_count": pending,
                 "active_branches": branches,
             }}),
-        )?;
-        Ok(selected
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|id| id.as_str().map(str::to_string))
-            .collect())
+        ))
     }
 
-    pub fn predict(
-        &self,
+    fn prepare_predict(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
-        engine: &PolicyEngine,
         tool: &ToolPending,
-        observation: Option<&Value>,
-    ) -> Result<ControlResult, Box<dyn std::error::Error>> {
+    ) -> io::Result<PolicyInput> {
         let assumptions: Vec<Value> = tree
             .branches
             .get(&tool.branch_id)
@@ -579,7 +732,7 @@ impl SpeculationCoordinator {
                 "process_context": {
                     "workspace": tree.workspace(),
                     "task_id": tree.execution_id(),
-                    "observation": observation,
+                    "observation": Value::Null,
                     "active_branches": tree.pending_candidates().iter()
                         .map(|id| candidate_summary(tree, &tree.branches[id])).collect::<Vec<_>>(),
                     "authority_active_tools": active_tools(tree, tree.authority_branch_id.as_deref()),
@@ -600,26 +753,16 @@ impl SpeculationCoordinator {
         if declares_input(policy, Decision::Predict, rule_name, "history") {
             data["history"] = json!(branch_history(tree, &tool.branch_id, &tool.operation_id, policy.history_max_entries(rule_name)));
         }
-        let result = self.evaluate(engine, policy, Decision::Predict, tree, Some(&tool.branch_id), rule_name, data)?;
-        if result["abstain"] == true {
-            return Ok(ControlResult::Abstain(result["reason"].as_str().map(str::to_owned)));
-        }
-        let Value::Object(mut result) = result else {
-            return Err("Predict result is not an object".into());
-        };
-        let Some(Value::Array(proposals)) = result.remove("proposals") else {
-            return Err("Predict result is missing a proposals array".into());
-        };
-        Ok(ControlResult::Predictions(proposals))
+        Ok(PolicyInput::new(
+            tree,
+            Decision::Predict,
+            Some(&tool.branch_id),
+            rule_name,
+            data,
+        ))
     }
 
-    fn custom_launch_allowed(
-        &self,
-        tree: &SpeculativeTree,
-        policy: &CompiledPolicy,
-        engine: &PolicyEngine,
-        tool: &ToolPending,
-    ) -> Result<bool, Box<dyn std::error::Error>> {
+    fn prepare_launch(tree: &SpeculativeTree, tool: &ToolPending) -> io::Result<PolicyInput> {
         let authority = tree.branches.get(&tool.branch_id).map_or_else(|| json!({}), |branch| {
             json!({
                 "branch_id": branch.branch_id,
@@ -634,10 +777,11 @@ impl SpeculationCoordinator {
             .iter()
             .map(|id| candidate_summary(tree, &tree.branches[id]))
             .collect();
-        let allowed = self.evaluate(
-            engine,
-            policy,
-            Decision::Launch, tree, Some(&tool.branch_id), tree.chance(&tool.chance_id)?.rule_name.as_deref(),
+        Ok(PolicyInput::new(
+            tree,
+            Decision::Launch,
+            Some(&tool.branch_id),
+            tree.chance(&tool.chance_id)?.rule_name.as_deref(),
             json!({
                 "chance_context": {
                     "chance_id": tool.chance_id,
@@ -648,27 +792,33 @@ impl SpeculationCoordinator {
                 "authority_state": authority,
                 "candidate_view": candidates
             }),
-        )?;
-        Ok(allowed == true)
+        ))
     }
 
-    pub fn rebalance(
-        &self,
-        tree: &SpeculativeTree,
-        policy: &CompiledPolicy,
-        engine: &PolicyEngine,
-    ) -> Result<Vec<(String, String)>, Box<dyn std::error::Error>> {
+    fn prepare_rebalance(tree: &SpeculativeTree, policy: &CompiledPolicy) -> DispatchedOperation {
         if !policy.rebalance_enabled() {
-            return Ok(Vec::new());
+            return DispatchedOperation::Ready(ControlResult::Rebalance(Vec::new()));
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| duration.as_millis() as u64);
         let view = |branch: &crate::control_plane::speculative_tree::BranchRecord| {
-            let facts = tree.action_facts.get(&branch.branch_id);
-            let count = |status| facts.into_iter().flat_map(|facts| facts.values())
-                .filter(|fact| fact.action_kind == ActionKind::ToolExecution && fact.status == status).count();
-            let started_at_ms = tree.speculations.get(&branch.branch_id).map_or(0, |branch| branch.started_at_ms);
-            let speculation_kind = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id))
+            let count = |status| {
+                branch
+                    .action_facts
+                    .values()
+                    .filter(|fact| {
+                        fact.action_kind == ActionKind::ToolExecution && fact.status == status
+                    })
+                    .count()
+            };
+            let started_at_ms = branch
+                .speculation
+                .as_ref()
+                .map_or(0, |branch| branch.started_at_ms);
+            let speculation_kind = branch
+                .chance_id
+                .as_ref()
+                .and_then(|id| tree.chances.get(id))
                 .and_then(|chance| chance.speculation_kind);
             json!({"branch_id": branch.branch_id, "chance_id": branch.chance_id,
                 "started_at_ms": started_at_ms,
@@ -676,7 +826,7 @@ impl SpeculationCoordinator {
                 "steps_completed": completed_rounds(tree, &branch.branch_id),
                 "allow_promote": branch.allow_promote,
                 "tool_counts": {"succeeded": count(ActionStatus::Succeeded), "failed": count(ActionStatus::Failed)},
-                "tokens_used": tree.model_usage.get(&branch.branch_id).into_iter().flatten().map(|usage| usage.tokens_used).sum::<u64>(),
+                "tokens_used": branch.model_usage.iter().map(|usage| usage.tokens_used).sum::<u64>(),
                 "age_ms": now.saturating_sub(started_at_ms),
             })
         };
@@ -695,59 +845,69 @@ impl SpeculationCoordinator {
             .collect();
         let authority = tree.authority_branch_id.as_deref();
         let recent_actions = authority.map_or_else(Vec::new, |id| recent_completed_actions(tree, id, "", 30));
-        let actions = self.evaluate(
-            engine,
-            policy,
-            Decision::Rebalance, tree, authority, None,
+        DispatchedOperation::Evaluate(PolicyInput::new(
+            tree,
+            Decision::Rebalance,
+            authority,
+            None,
             json!({"active_view": active, "paused_view": paused,
                 "scheduling_context": {
                     "waiting_chance": !tree.selectable_chances().is_empty(),
                     "authority_recent_actions": recent_actions,
                     "authority_active_tools": active_tools(tree, authority),
                 }}),
-        )?;
-        Ok(actions
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| {
-                Some((
-                    item["branch_id"].as_str()?.to_string(),
-                    item["action"].as_str()?.to_string(),
-                ))
-            })
-            .collect())
+        ))
     }
 
-    pub fn disposition(
+    fn perform_evaluation(
         &self,
-        policy: &CompiledPolicy,
         engine: &PolicyEngine,
-        tree: &SpeculativeTree,
-        candidate_id: &str,
-        proposal: &ProposalRecord,
-        operation_id: &str,
-        evidence: &Value,
-        outcome: &Value,
-    ) -> Result<
-        (
-            bool,
-            String,
-            Option<String>,
-            Option<u64>,
-            bool,
-            Option<Value>,
-            Option<Value>,
-        ),
-        Box<dyn std::error::Error>,
-    > {
-        self.disposition_for_resolution(policy, engine, tree, candidate_id, proposal, operation_id, evidence, outcome, None)
+        policy: &CompiledPolicy,
+        mut input: PolicyInput,
+    ) -> Result<ControlResult, Box<dyn std::error::Error>> {
+        let decision = input.decision;
+        let mut result = self.evaluate(engine, policy, &mut input)?;
+        Ok(match decision {
+            Decision::Select => ControlResult::Selected(
+                result
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|id| id.as_str().map(str::to_owned))
+                    .collect(),
+            ),
+            Decision::Rebalance => ControlResult::Rebalance(
+                result
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|item| {
+                        Some((
+                            item["branch_id"].as_str()?.to_owned(),
+                            item["action"].as_str()?.to_owned(),
+                        ))
+                    })
+                    .collect(),
+            ),
+            Decision::Launch => ControlResult::Launch(result == true),
+            Decision::Predict if result["abstain"] == true => {
+                ControlResult::Abstain(result["reason"].as_str().map(str::to_owned))
+            }
+            Decision::Predict => {
+                let Value::Object(ref mut result) = result else {
+                    return Err("Predict result is not an object".into());
+                };
+                let Some(Value::Array(proposals)) = result.remove("proposals") else {
+                    return Err("Predict result is missing a proposals array".into());
+                };
+                ControlResult::Predictions(proposals)
+            }
+            _ => unreachable!("decision uses its own evaluation path"),
+        })
     }
 
-    fn disposition_for_resolution(
-        &self,
+    pub(super) fn prepare_disposition(
         policy: &CompiledPolicy,
-        engine: &PolicyEngine,
         tree: &SpeculativeTree,
         candidate_id: &str,
         proposal: &ProposalRecord,
@@ -755,18 +915,7 @@ impl SpeculationCoordinator {
         evidence: &Value,
         outcome: &Value,
         resolution: Option<&str>,
-    ) -> Result<
-        (
-            bool,
-            String,
-            Option<String>,
-            Option<u64>,
-            bool,
-            Option<Value>,
-            Option<Value>,
-        ),
-        Box<dyn std::error::Error>,
-    > {
+    ) -> Result<DispositionInput, Box<dyn std::error::Error>> {
         let branch = tree.branch(candidate_id)?;
         let parent = tree.chance_parent(branch);
         let rule_name = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id))
@@ -789,7 +938,7 @@ impl SpeculationCoordinator {
             data["match_context"]["authority"]["arguments"] = chance.arguments.clone();
             if let Some(start) = chance.speculation_started_at_ms {
                 let parent = &chance.parent_branch_id;
-                let tools: Vec<_> = tree.action_facts.get(parent).into_iter().flat_map(|facts| facts.values())
+                let tools: Vec<_> = tree.branches.get(parent).map(|branch| &branch.action_facts).into_iter().flat_map(|facts| facts.values())
                     .filter(|fact| fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start)
                     .map(|fact| json!({"tool_name": fact.result.as_ref().and_then(|result| result.get("tool_name")),
                         "status": fact.status, "action_id": fact.action_id})).collect();
@@ -800,13 +949,6 @@ impl SpeculationCoordinator {
         if declares_input(policy, Decision::Match, rule_name, "outcome") {
             data["outcome"] = outcome.clone();
         }
-        let mut result = Value::Null;
-        // Match is the validation operation; Dispose and Promote may take
-        // arbitrarily longer. Capture here before either is invoked.
-        let validated_at_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()
-            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
         let task_prompt: String = parent
             .into_iter()
             .flat_map(|id| tree.transcript_history(id))
@@ -842,7 +984,7 @@ impl SpeculationCoordinator {
         data["match_context"]["sibling_candidate_count"] = json!(sibling_candidate_count);
         let candidate_execution = tree.transcript_delta(candidate_id, parent);
         // Terminal disposal sees all results, including work completed after an Authority boundary.
-        let boundary = tree.yield_boundary_results.get(candidate_id);
+        let boundary = branch.yield_boundary_results.as_ref();
         data["match_context"]["candidate"]["round_boundary"] = json!(boundary.is_some());
         data["match_context"]["candidate_results"] = Value::Array(
             candidate_results(tree, candidate_id, candidate_execution).into_iter().filter(|entry| {
@@ -858,25 +1000,118 @@ impl SpeculationCoordinator {
             authority_history = Value::Array(history);
             authority_observations = Value::Array(observations);
         }
-        if resolution.is_none() {
-            let authority = &data["match_context"]["authority"];
-            result = if let Some(exact) = policy.exact_match(rule_name) {
-                let calls = candidate_fact.and_then(|fact| fact.tool_calls.as_ref()).unwrap_or(&Value::Null);
-                exact.evaluate(proposal.payload.as_ref().unwrap_or(&Value::Null), calls,
-                    outcome, evidence, &authority["tool_calls"],
-                    authority["status"] == "failed" || (exact == ExactMatch::ToolCalls
-                        && candidate_fact.is_some_and(|fact| fact.status == ActionStatus::Failed)))
-            } else {
-                self.evaluate(engine, policy, Decision::Match, tree, parent, rule_name, data.clone())?
+        let mut dispose = PolicyInput::new(
+            tree,
+            Decision::Dispose,
+            parent,
+            rule_name,
+            json!({
+                "branch": {"operation_id": operation_id, "branch_id": candidate_id, "proposal": proposal_view},
+                "resolution": resolution,
+                "context": {
+                    "workspace": tree.workspace(),
+                    "authority_outcome": outcome,
+                    "candidate_proposal": proposal_view,
+                    "authority_history": authority_history,
+                    "authority_observations": authority_observations,
+                },
+            }),
+        );
+        let matching = if resolution.is_none() {
+            let exact = policy.exact_match(rule_name).map(|exact| {
+                let failed = data["match_context"]["authority"]["status"] == "failed"
+                    || (exact == ExactMatch::ToolCalls
+                        && candidate_fact.is_some_and(|fact| fact.status == ActionStatus::Failed));
+                (
+                    exact,
+                    candidate_fact
+                        .and_then(|fact| fact.tool_calls.clone())
+                        .unwrap_or(Value::Null),
+                    failed,
+                )
+            });
+            Some(MatchInput {
+                input: PolicyInput::new(tree, Decision::Match, parent, rule_name, data),
+                exact,
+            })
+        } else {
+            dispose.data["context"]["candidate"] = data["match_context"]["candidate"].take();
+            dispose.data["context"]["candidate_results"] =
+                data["match_context"]["candidate_results"].take();
+            None
+        };
+        let results = result_metadata(branch, &tree.workspace());
+        let tool_reuse = tree.tool_reuse_boundary(branch).map(|(id, calls)| {
+            let mut targets = HashSet::new();
+            let mut repeated = HashSet::new();
+            for target in calls.iter().filter_map(|call| call["id"].as_str()) {
+                if !targets.insert(target) {
+                    repeated.insert(target);
+                }
+            }
+            (
+                id.to_owned(),
+                targets
+                    .difference(&repeated)
+                    .map(|target| (*target).to_owned())
+                    .collect(),
+            )
+        });
+        Ok(DispositionInput {
+            matching,
+            dispose,
+            allow_promote: branch.allow_promote,
+            initial_workspace: proposal.environment_base == EnvironmentBase::Initial,
+            results,
+            tool_reuse,
+        })
+    }
+
+    pub(super) fn perform_disposition(
+        &self,
+        policy: &CompiledPolicy,
+        engine: &PolicyEngine,
+        input: DispositionInput,
+    ) -> Result<ValidationOutcome, Box<dyn std::error::Error>> {
+        let DispositionInput {
+            matching,
+            mut dispose,
+            allow_promote,
+            initial_workspace,
+            results,
+            tool_reuse,
+        } = input;
+        // Capture the validation timestamp before Match or Dispose is invoked.
+        let validated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+        let result = if let Some(MatchInput { mut input, exact }) = matching {
+            let result = match exact {
+                Some((exact, calls, failed)) => exact.evaluate(
+                    &input.data["proposal"]["payload"],
+                    &calls,
+                    &dispose.data["context"]["authority_outcome"],
+                    &input.data["evidence"],
+                    &input.data["match_context"]["authority"]["tool_calls"],
+                    failed,
+                ),
+                None => self.evaluate(engine, policy, &mut input)?,
             };
-        }
-        let allow_promote = branch.allow_promote;
+            dispose.data["context"]["candidate"] = input.data["match_context"]["candidate"].take();
+            dispose.data["context"]["candidate_results"] =
+                input.data["match_context"]["candidate_results"].take();
+            result
+        } else {
+            Value::Null
+        };
         let verdict = result["verdict"]
             .as_str()
             .unwrap_or("indeterminate")
-            .to_string();
-        let explicit_resolution = resolution.is_some();
-        let resolution = resolution.unwrap_or(match (allow_promote, verdict.as_str()) {
+            .to_owned();
+        let explicit = dispose.data["resolution"].as_str();
+        let explicit_resolution = explicit.is_some();
+        let resolution = explicit.unwrap_or(match (allow_promote, verdict.as_str()) {
             (false, _) => "rejected",
             (_, "compatible") => "accepted",
             (_, "indeterminate") => "indeterminate",
@@ -884,58 +1119,45 @@ impl SpeculationCoordinator {
             _ => "rejected",
         });
         let accepted = resolution == "accepted";
-        let disposition = self.evaluate(
-            engine,
-            policy,
-            Decision::Dispose, tree, parent, rule_name,
-            json!({
-                "branch": {"operation_id": operation_id, "branch_id": candidate_id, "proposal": proposal_view},
-                "resolution": resolution,
-                "context": {
-                    "match": result,
-                    "workspace": tree.workspace(),
-                    "authority_outcome": outcome,
-                    "candidate_proposal": proposal_view,
-                    "candidate": data["match_context"]["candidate"],
-                    "candidate_results": data["match_context"]["candidate_results"],
-                    "authority_history": authority_history,
-                    "authority_observations": authority_observations
-                }
-            }),
-        )?;
+        let builtin_dispose = policy.builtin_dispose(dispose.rule_name.as_deref());
+        dispose.data["resolution"] = json!(resolution);
+        dispose.data["context"]["match"] = result.clone();
+        let disposition = self.evaluate(engine, policy, &mut dispose)?;
         let action = &disposition["actions"][0];
         let notification = action["notification"].as_str().map(str::to_owned);
-        let full = action["intent"] == "Promote";
-        let mut part = resolve_partial_acceptance(tree, candidate_id, action, notification.as_deref(), accepted)?;
-        if let Some(reuse) = action.get("reuse_tool_result") {
-            if !tree.valid_tool_reuse(branch, reuse) {
-                return Err("invalid tool reuse at the current Authority boundary".into());
-            }
-            let (model_action_id, _) = tree.tool_reuse_boundary(branch).unwrap();
-            if let Some(part) = part.as_mut() {
-                let mappings = part["reuse_tool_result"].as_array_mut().unwrap();
-                for mapping in mappings {
-                    mapping["model_action_id"] = json!(model_action_id);
+        let intent = match action["intent"].as_str() {
+            Some("Promote") => DispositionIntent::Promote { notification },
+            Some(intent @ ("Salvage" | "Yield")) => {
+                let part = resolve_partial_acceptance(&results, action, notification, accepted, tool_reuse)?;
+                if intent == "Salvage" {
+                    DispositionIntent::Salvage(part)
+                } else {
+                    DispositionIntent::Yield(part)
                 }
             }
-        }
-        if proposal.environment_base == crate::protocol::contract::EnvironmentBase::Initial
-            && (full || part.as_ref().is_some_and(|part| !part["scopes"].is_null()
-                || part["results"].as_array().is_some_and(|items| {
-                    items.iter().any(|result| result["files"] != json!([]))
-                })))
-        {
+            Some("Discard") => DispositionIntent::Discard,
+            _ => DispositionIntent::Wait,
+        };
+        let partial = match &intent {
+            DispositionIntent::Salvage(part) | DispositionIntent::Yield(part) => Some(part),
+            _ => None,
+        };
+        let full = matches!(intent, DispositionIntent::Promote { .. });
+        if initial_workspace && (full || partial.is_some_and(|part| {
+            part.results().is_none_or(|results| results.iter().any(|result| !result.files.is_empty()))
+        })) {
             return Err("initial workspace candidates may only transfer notifications".into());
         }
-        let verdict = if explicit_resolution && action.is_null() {
-            "wait".into()
-        } else if (explicit_resolution && part.is_none())
-            || (action["intent"] == "Discard" && policy.builtin_dispose(rule_name)
+        let verdict = if explicit_resolution && matches!(intent, DispositionIntent::Wait) {
+            ValidationVerdict::Wait
+        } else if (explicit_resolution && partial.is_none())
+            || (matches!(intent, DispositionIntent::Discard)
+                && builtin_dispose
                 && (!allow_promote || verdict == "indeterminate"))
         {
-            "discard".into()
+            ValidationVerdict::Discard
         } else {
-            verdict
+            verdict.as_str().into()
         };
         let audit = result["details"]["audit"].as_str().map(|finding| {
             json!({
@@ -945,23 +1167,33 @@ impl SpeculationCoordinator {
                 "reply_chars": result["details"]["audit_reply_chars"],
             })
         });
-        Ok((
-            accepted && (full || part.is_some()),
+        Ok(ValidationOutcome {
+            compatible: accepted && (full || partial.is_some()),
             verdict,
-            notification,
             validated_at_ms,
-            full,
-            part,
+            intent,
             audit,
-        ))
+        })
     }
 }
 
 fn completed_rounds(tree: &SpeculativeTree, branch: &str) -> usize {
-    let Some(facts) = tree.action_facts.get(branch) else { return 0 };
-    let active = tree.active_actions.get(branch);
-    let active_tools = active.is_some_and(|actions| actions.values().any(|action| action.action_kind == ActionKind::ToolExecution));
-    let mut models: Vec<_> = facts.values().filter(|fact| fact.action_kind == ActionKind::ModelInference).collect();
+    let Some(facts) = tree.branches.get(branch).map(|branch| &branch.action_facts) else {
+        return 0;
+    };
+    let active = tree
+        .branches
+        .get(branch)
+        .map(|branch| &branch.active_actions);
+    let active_tools = active.is_some_and(|actions| {
+        actions
+            .values()
+            .any(|action| action.action_kind == ActionKind::ToolExecution)
+    });
+    let mut models: Vec<_> = facts
+        .values()
+        .filter(|fact| fact.action_kind == ActionKind::ModelInference)
+        .collect();
     models.sort_by_key(|fact| (fact.timestamp_ms, &fact.action_id));
     let finished_tool = |id: &str| !active.is_some_and(|actions| actions.contains_key(id)) && facts.get(id)
         .is_some_and(|fact| fact.action_kind == ActionKind::ToolExecution && fact.status != ActionStatus::Cancelled);
@@ -987,8 +1219,9 @@ fn candidate_results(
     candidate_execution: &[Value],
 ) -> Vec<Value> {
     let mut completed: Vec<_> = tree
-        .action_facts
+        .branches
         .get(candidate_id)
+        .map(|branch| &branch.action_facts)
         .into_iter()
         .flat_map(|facts| facts.values())
         .filter(|fact| {
@@ -1022,64 +1255,120 @@ fn candidate_results(
     candidate_results
 }
 
-fn resolve_partial_acceptance(
-    tree: &SpeculativeTree,
-    candidate_id: &str,
-    action: &Value,
-    notification: Option<&str>,
-    accepted: bool,
-) -> Result<Option<Value>, Box<dyn std::error::Error>> {
-    if !matches!(action["intent"].as_str(), Some("Salvage" | "Yield")) {
-        return Ok(None);
-    }
-    let mut part = action.clone();
-    if let Some(results) = part["results"].as_array_mut() {
-        for result in results {
-            let fact = tree
-                .action_facts
-                .get(candidate_id)
-                .and_then(|facts| facts.get(result["id"].as_str()?))
-                .filter(|fact| {
-                    let notification_only = result["files"] == json!([]);
-                    match fact.action_kind {
-                        ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
-                        ActionKind::ToolExecution => fact.status == ActionStatus::Succeeded
-                            || (!accepted || action.get("reuse_tool_result").is_some())
-                                && fact.status == ActionStatus::Failed && notification_only,
-                        _ => false,
-                    }
-                })
-                .ok_or("partial disposition references an ineligible action result")?;
-            if result.get("files").is_some() {
-                continue;
-            }
-            let fact = fact.result.as_ref().ok_or("missing tool result")?;
-            let files = match fact["tool_name"].as_str() {
-                Some("edit" | "write" | "read") => {
-                    let path = fact["arguments"]["path"]
+fn result_metadata(
+    branch: &crate::control_plane::speculative_tree::BranchRecord,
+    workspace: &std::path::Path,
+) -> BTreeMap<String, ResultMetadata> {
+    branch
+        .action_facts
+        .iter()
+        .map(|(id, fact)| {
+            let files = fact
+                .result
+                .as_ref()
+                .ok_or("missing tool result")
+                .and_then(|result| match result["tool_name"].as_str() {
+                    Some("edit" | "write" | "read") => result["arguments"]["path"]
                         .as_str()
-                        .ok_or("missing result file")?;
-                    let path = path.strip_prefix("./").unwrap_or(path);
-                    vec![tree.workspace().join(path)]
-                }
-                Some("bash") => Vec::new(),
-                _ => {
-                    return Err(
-                        "cannot determine the file dependencies of the selected result".into(),
-                    );
-                }
-            };
-            result["files"] = json!(files);
+                        .ok_or("missing result file")
+                        .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
+                    Some("bash") => Ok(Vec::new()),
+                    _ => Err("cannot determine the file dependencies of the selected result"),
+                });
+            (
+                id.clone(),
+                ResultMetadata {
+                    kind: fact.action_kind,
+                    status: fact.status,
+                    has_result: fact.result.is_some(),
+                    files,
+                },
+            )
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PolicyPartialSelection {
+    Results { results: Vec<PolicyPartResult>, reuse_tool_result: Option<Vec<ToolReuse>> },
+    Scopes { scopes: Vec<String>, reuse_tool_result: Option<Vec<ToolReuse>> },
+}
+
+#[derive(Deserialize)]
+struct PolicyPartResult {
+    id: String,
+    files: Option<Vec<String>>,
+    notification: String,
+}
+
+fn resolve_partial_acceptance(
+    facts: &BTreeMap<String, ResultMetadata>,
+    action: &Value,
+    notification: Option<String>,
+    accepted: bool,
+    tool_reuse: Option<(String, HashSet<String>)>,
+) -> Result<PartialDisposition, Box<dyn std::error::Error>> {
+    let (selection, reuse) = match PolicyPartialSelection::deserialize(action)? {
+        PolicyPartialSelection::Results { results, reuse_tool_result } => {
+            let results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
+                let notification_only = files.as_ref().is_some_and(Vec::is_empty);
+                let fact = facts.get(&id).filter(|fact| match fact.kind {
+                    ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
+                    ActionKind::ToolExecution => fact.status == ActionStatus::Succeeded
+                        || (!accepted || reuse_tool_result.is_some())
+                            && fact.status == ActionStatus::Failed && notification_only,
+                    _ => false,
+                }).ok_or("partial disposition references an ineligible action result")?;
+                let files = match files {
+                    Some(files) => files,
+                    None => fact.files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
+                        path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
+                    }).collect::<Result<_, _>>()?,
+                };
+                Ok::<_, &str>(NotifiedResult { id, files, notification })
+            }).collect::<Result<_, _>>()?;
+            (PartialSelection::Results { results }, reuse_tool_result)
         }
-    } else if let Some(scopes) = action["scopes"].as_array().filter(|scopes| {
-        scopes
-            .iter()
-            .all(|scope| scope.as_str().is_some_and(|path| path.starts_with('/')))
-    }) {
-        part = json!({"intent": action["intent"], "results": [{"id": "selected-paths",
-            "files": scopes, "notification": notification.unwrap_or("Selected files transferred")}]});
-    }
-    Ok(Some(part))
+        PolicyPartialSelection::Scopes { scopes, reuse_tool_result }
+            if scopes.iter().all(|scope| scope.starts_with('/')) =>
+        {
+            (PartialSelection::Results { results: vec![NotifiedResult {
+                id: "selected-paths".into(),
+                files: scopes,
+                notification: notification.clone().unwrap_or_else(|| "Selected files transferred".into()),
+            }] }, reuse_tool_result)
+        }
+        PolicyPartialSelection::Scopes { scopes, reuse_tool_result } => {
+            let scopes = scopes.iter().map(|scope| match scope.as_str() {
+                "workspace" => Ok(PathScope::Workspace),
+                "tmp" => Ok(PathScope::Tmp),
+                _ => Err("invalid part scope"),
+            }).collect::<Result<_, _>>()?;
+            (PartialSelection::Scopes { scopes }, reuse_tool_result)
+        }
+    };
+    let reuse = if let Some(mut mappings) = reuse {
+        let Some((model_action_id, targets)) = tool_reuse else {
+            return Err("invalid tool reuse at the current Authority boundary".into());
+        };
+        for mapping in &mut mappings {
+            if !targets.contains(&mapping.target_action_id)
+                || !facts.get(&mapping.source_action_id).is_some_and(|fact| {
+                    fact.kind == ActionKind::ToolExecution
+                        && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                        && fact.has_result
+                })
+            {
+                return Err("invalid tool reuse at the current Authority boundary".into());
+            }
+            mapping.model_action_id = Some(model_action_id.clone());
+        }
+        Some(mappings)
+    } else {
+        None
+    };
+    Ok(PartialDisposition { selection, notification, reuse })
 }
 
 fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {
@@ -1109,8 +1398,19 @@ fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: 
     let observed_ids: HashSet<_> = observations.iter()
         .filter_map(|entry| entry["action_id"].as_str())
         .collect();
-    history.retain(|entry| entry["action_id"].as_str().is_none_or(|id| !observed_ids.contains(id)));
-    observations.extend(tree.yielded_results.get(parent).into_iter().flatten().cloned());
+    history.retain(|entry| {
+        entry["action_id"]
+            .as_str()
+            .is_none_or(|id| !observed_ids.contains(id))
+    });
+    observations.extend(
+        tree.branches
+            .get(parent)
+            .map(|branch| &branch.yielded_results)
+            .into_iter()
+            .flatten()
+            .cloned(),
+    );
     (history, observations)
 }
 
@@ -1165,10 +1465,16 @@ fn content(value: &Value) -> String {
     content
 }
 
-fn recent_completed_actions(tree: &SpeculativeTree, branch: &str, operation: &str, max_entries: usize) -> Vec<Value> {
+fn recent_completed_actions(
+    tree: &SpeculativeTree,
+    branch: &str,
+    operation: &str,
+    max_entries: usize,
+) -> Vec<Value> {
     let mut facts: Vec<_> = tree
-        .action_facts
+        .branches
         .get(branch)
+        .map(|branch| &branch.action_facts)
         .into_iter()
         .flat_map(|facts| facts.values())
         .filter(|fact| fact.action_id != operation && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed))
@@ -1187,7 +1493,7 @@ fn recent_completed_actions(tree: &SpeculativeTree, branch: &str, operation: &st
 }
 
 fn active_tools(tree: &SpeculativeTree, branch: Option<&str>) -> Vec<Value> {
-    branch.and_then(|id| tree.active_actions.get(id)).into_iter().flat_map(|actions| actions.iter())
+    branch.and_then(|id| tree.branches.get(id).map(|branch| &branch.active_actions)).into_iter().flat_map(|actions| actions.iter())
         .filter(|(_, action)| action.action_kind == ActionKind::ToolExecution && action.arguments.is_some())
         .map(|(id, action)| json!({"action_id": id, "tool_name": action.name, "arguments": action.arguments, "started_at_ms": action.started_at_ms})).collect()
 }
@@ -1200,10 +1506,12 @@ fn match_facts(
     fact: Option<&crate::control_plane::speculative_tree::ActionFinishedFact>,
 ) -> Value {
     let branch = branch_id.and_then(|id| tree.branches.get(id));
-    let usage = branch_id.and_then(|id| tree.model_usage.get(id));
-    let fact = fact.or_else(|| branch_id
-        .and_then(|id| tree.action_facts.get(id))
-        .and_then(|facts| facts.get(operation_id)));
+    let usage = branch_id.and_then(|id| tree.branches.get(id).map(|branch| &branch.model_usage));
+    let fact = fact.or_else(|| {
+        branch_id
+            .and_then(|id| tree.branches.get(id).map(|branch| &branch.action_facts))
+            .and_then(|facts| facts.get(operation_id))
+    });
     let fact_result = fact.and_then(|item| item.result.as_ref());
     let fact_evidence = fact.and_then(|item| item.evidence.as_ref());
     let selected_result = result
@@ -1254,20 +1562,34 @@ mod tests {
 
     fn finish(tree: &mut SpeculativeTree, id: &str, kind: ActionKind, time: u64, result: Value) {
         let tool_calls = result.get("tool_calls").cloned();
-        tree.action_facts.entry("child".into()).or_default().insert(id.into(), ActionFinishedFact {
-            action_id: id.into(), action_kind: kind, status: ActionStatus::Succeeded,
-            timestamp_ms: time, started_at_ms: None, result: Some(result), evidence: None, tool_calls,
-        });
+        tree.branches.get_mut("child").unwrap().action_facts.insert(
+            id.into(),
+            ActionFinishedFact {
+                action_id: id.into(),
+                action_kind: kind,
+                status: ActionStatus::Succeeded,
+                timestamp_ms: time,
+                started_at_ms: None,
+                result: Some(result),
+                evidence: None,
+                tool_calls,
+            },
+        );
     }
 
     #[test]
     fn dispose_history_keeps_only_tools_missing_from_own_observations() {
         let mut tree = SpeculativeTree::new("fixture".into());
+        tree.create_authority("child", "").unwrap();
         for (time, tool) in ["bash", "read", "edit", "write"].into_iter().enumerate() {
             finish(&mut tree, tool, ActionKind::ToolExecution, time as u64, json!({"tool_name":tool}));
         }
         let yielded = json!({"action_id":"edit", "source_branch_id":"sibling", "tool_name":"bash"});
-        tree.yielded_results.insert("child".into(), vec![yielded.clone()]);
+        tree.branches
+            .get_mut("child")
+            .unwrap()
+            .yielded_results
+            .push(yielded.clone());
 
         let (history, observations) = dispose_authority_history(&tree, "child", 10);
         let action_ids = |entries: &[Value]| entries.iter().map(|entry| entry["action_id"].clone()).collect::<Vec<_>>();
@@ -1279,16 +1601,36 @@ mod tests {
     #[test]
     fn counts_complete_rounds_and_projects_inflight_tools() {
         let mut tree = SpeculativeTree::new("fixture".into());
+        tree.create_authority("child", "").unwrap();
         finish(&mut tree, "model-1", ActionKind::ModelInference, 1, json!({"tool_calls": [{"id":"one"},{"id":"two"}]}));
         finish(&mut tree, "one", ActionKind::ToolExecution, 2, json!(null));
         assert_eq!(completed_rounds(&tree, "child"), 0);
-        tree.active_actions.entry("child".into()).or_default().insert("two".into(), ActionRecord {
-            action_kind: ActionKind::ToolExecution, name: "bash".into(),
-            arguments: Some(json!({"command":"pytest"})), parent_action_id: None, started_at_ms: None,
-        });
-        assert_eq!(active_tools(&tree, Some("child")), vec![json!({"action_id":"two","tool_name":"bash","arguments":{"command":"pytest"},"started_at_ms":null})]);
+        tree.branches
+            .get_mut("child")
+            .unwrap()
+            .active_actions
+            .insert(
+                "two".into(),
+                ActionRecord {
+                    action_kind: ActionKind::ToolExecution,
+                    name: "bash".into(),
+                    arguments: Some(json!({"command":"pytest"})),
+                    parent_action_id: None,
+                    started_at_ms: None,
+                },
+            );
+        assert_eq!(
+            active_tools(&tree, Some("child")),
+            vec![
+                json!({"action_id":"two","tool_name":"bash","arguments":{"command":"pytest"},"started_at_ms":null})
+            ]
+        );
         assert_eq!(completed_rounds(&tree, "child"), 0);
-        tree.active_actions.get_mut("child").unwrap().remove("two");
+        tree.branches
+            .get_mut("child")
+            .unwrap()
+            .active_actions
+            .remove("two");
         finish(&mut tree, "two", ActionKind::ToolExecution, 3, json!(null));
         assert_eq!(completed_rounds(&tree, "child"), 1);
         finish(&mut tree, "model-2", ActionKind::ModelInference, 4, json!({"tool_calls": []}));
@@ -1298,6 +1640,7 @@ mod tests {
     #[test]
     fn model_outputs_can_be_selected_only_as_successful_notifications() {
         let mut tree = SpeculativeTree::new("fixture".into());
+        tree.create_authority("child", "").unwrap();
         let result = json!({"content":[{"type":"thinking","thinking":"reason"},{"type":"text","text":"answer"}]});
         finish(&mut tree, "model", ActionKind::ModelInference, 1, result.clone());
         let projected = candidate_results(&tree, "child", &[]);
@@ -1305,12 +1648,46 @@ mod tests {
         assert_eq!(projected[0]["result"], result);
         for intent in ["Salvage", "Yield"] {
             let mut action = json!({"intent":intent,"results":[{"id":"model","notification":"answer","files":[]}]});
-            assert_eq!(resolve_partial_acceptance(&tree, "child", &action, None, false).unwrap(), Some(action.clone()));
+            assert_eq!(
+                resolve_partial_acceptance(
+                    &result_metadata(&tree.branches["child"], &tree.workspace()),
+                    &action,
+                    None,
+                    false,
+                    None,
+                )
+                .unwrap().ledger(intent),
+                action
+            );
             action["results"][0]["files"] = json!(["edited.txt"]);
-            assert!(resolve_partial_acceptance(&tree, "child", &action, None, false).is_err());
+            assert!(
+                resolve_partial_acceptance(
+                    &result_metadata(&tree.branches["child"], &tree.workspace()),
+                    &action,
+                    None,
+                    false,
+                    None,
+                )
+                .is_err()
+            );
         }
-        tree.action_facts.get_mut("child").unwrap().get_mut("model").unwrap().status = ActionStatus::Failed;
+        tree.branches
+            .get_mut("child")
+            .unwrap()
+            .action_facts
+            .get_mut("model")
+            .unwrap()
+            .status = ActionStatus::Failed;
         let failed = json!({"intent":"Salvage","results":[{"id":"model","notification":"answer","files":[]}]});
-        assert!(resolve_partial_acceptance(&tree, "child", &failed, None, false).is_err());
+        assert!(
+            resolve_partial_acceptance(
+                &result_metadata(&tree.branches["child"], &tree.workspace()),
+                &failed,
+                None,
+                false,
+                None,
+            )
+            .is_err()
+        );
     }
 }

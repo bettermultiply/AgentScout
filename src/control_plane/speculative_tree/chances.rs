@@ -34,8 +34,9 @@ impl SpeculativeTree {
     ) -> io::Result<String> {
         let parent_chance_id = self.branch_mut(parent)?.chance_id.clone();
         let speculation_kind = self
-            .active_actions
+            .branches
             .get(parent)
+            .map(|branch| &branch.active_actions)
             .and_then(|actions| actions.get(operation_id))
             .map(|action| action.action_kind);
         let chance_id = if let Some(scope) = self.reopened_execution_scope() {
@@ -80,8 +81,7 @@ impl SpeculativeTree {
             },
         );
         self.epoch += 1;
-        self.pending_observations
-            .push(ObservationContent::ChanceCreated {
+        self.observe(ObservationContent::ChanceCreated {
                 chance_id: chance_id.clone(),
                 rule_name,
                 parent_branch_id: parent.to_string(),
@@ -113,8 +113,7 @@ impl SpeculativeTree {
             None
         };
         self.epoch += 1;
-        self.pending_observations
-            .push(ObservationContent::ChanceStageChanged {
+        self.observe(ObservationContent::ChanceStageChanged {
                 chance_id: chance_id.into(),
                 stage,
                 reason: Some(reason.into()),
@@ -134,8 +133,7 @@ impl SpeculativeTree {
         let chance = self.chance_mut(chance_id)?;
         chance.authority = state;
         self.epoch += 1;
-        self.pending_observations
-            .push(ObservationContent::AuthorityStateChanged {
+        self.observe(ObservationContent::AuthorityStateChanged {
                 chance_id: chance_id.into(),
                 state,
             });
@@ -155,7 +153,7 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn chance_waiting_live(&self, chance: &ChanceRecord) -> bool {
-        !self.stopping
+        !self.is_stopping()
             && self
                 .branches
                 .get(&chance.parent_branch_id)
@@ -272,8 +270,7 @@ impl SpeculativeTree {
         validation_id: u64,
         validated_at_ms: Option<u64>,
     ) {
-        self.pending_observations
-            .push(ObservationContent::ProposalValidated {
+        self.observe(ObservationContent::ProposalValidated {
                 chance_id: chance_id.into(),
                 proposal_id: proposal_id.into(),
                 validation_id,
@@ -291,51 +288,6 @@ impl SpeculativeTree {
         chance.authority_outcome = Some(outcome);
         chance.authority_evidence = evidence;
         self.change_authority_state(chance_id, AuthorityState::Arrived)
-    }
-
-    pub(crate) fn record_public_nle_map_action(
-        &mut self,
-        branch_id: &str,
-        action_id: &str,
-        evidence: &Value,
-    ) -> io::Result<()> {
-        let Some(action) = evidence.get("action").and_then(Value::as_u64) else {
-            return Ok(());
-        };
-        let Some(before) = evidence.get("before") else {
-            return Ok(());
-        };
-        let Some(after) = evidence.get("after") else {
-            return Ok(());
-        };
-        let public_observation = |observation: &Value| {
-            let chars = observation.get("chars")?.as_array()?;
-            let blstats = observation.get("blstats")?.as_array()?;
-            if !chars.iter().all(Value::is_string) || !blstats.iter().all(Value::is_number) {
-                return None;
-            }
-            let mut value = serde_json::Map::new();
-            value.insert("chars".into(), Value::Array(chars.clone()));
-            value.insert("blstats".into(), Value::Array(blstats.clone()));
-            if let Some(message) = observation.get("message").and_then(Value::as_str) {
-                value.insert("message".into(), Value::String(message.into()));
-            }
-            Some(Value::Object(value))
-        };
-        let (Some(before), Some(after)) = (public_observation(before), public_observation(after))
-        else {
-            return Ok(());
-        };
-        self.pending_observations.push(
-            crate::control_plane::observation::ObservationContent::NleMapAction {
-                branch_id: branch_id.into(),
-                action_id: action_id.into(),
-                action,
-                before,
-                after,
-            },
-        );
-        Ok(())
     }
 
     pub(crate) fn sweep_chances(&mut self, actions: &mut ControlActions) -> io::Result<()> {

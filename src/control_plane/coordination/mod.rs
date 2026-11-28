@@ -1,8 +1,8 @@
 mod controller;
 pub mod execution;
+pub(crate) mod interaction;
 pub mod resume;
 pub mod session;
-pub mod task;
 
 #[cfg(test)]
 mod tests;

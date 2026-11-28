@@ -1,3 +1,4 @@
+use super::interaction::Interaction;
 use super::session::{self, Prepared, Session};
 use super::{ControlActions, ControlResult, SpeculationCoordinator};
 use super::{Operation, Runtime, RuntimeCapabilities, RuntimeExecutionState, SpeculativeTree};
@@ -9,6 +10,7 @@ use crate::control_plane::gateway::{
 use crate::control_plane::ledger::Ledger;
 use crate::control_plane::observation::ObservationContent;
 use crate::control_plane::policy::{CompiledPolicy, PolicyEngine};
+use crate::control_plane::speculative_tree::TreeEvent;
 use crate::control_plane::system_log::SystemLog;
 use crate::control_plane::ui_projection::UiProjection;
 use crate::protocol::contract::{AgentLaunch, OperationResult};
@@ -204,6 +206,7 @@ pub struct Execution<'a> {
     last_status: Option<ObservationContent>,
     trace: Option<tracing::Span>,
     trace_context: Context,
+    interaction: Interaction,
     action_starts: BTreeMap<(String, String), (u64, String)>,
 }
 
@@ -242,6 +245,7 @@ impl<'a> Execution<'a> {
             last_status,
             trace: None,
             trace_context: Context::new(),
+            interaction: Interaction::default(),
             action_starts: BTreeMap::new(),
         }
     }
@@ -353,12 +357,36 @@ impl<'a> Execution<'a> {
 
     fn flush_observations(&mut self, tree: &mut SpeculativeTree) -> io::Result<()> {
         let mut failure = None;
-        for content in tree.drain_observations() {
+        project_tree_events(tree, &mut self.interaction);
+        for content in self.interaction.drain_observations() {
             if let Err(error) = self.append_observation(tree.execution_id(), content) {
                 failure.get_or_insert(error);
             }
         }
         failure.map_or(Ok(()), Err)
+    }
+
+    fn interaction_request(
+        &mut self,
+        tree: &mut SpeculativeTree,
+        request: Request,
+    ) -> io::Result<Option<AgentCommand>> {
+        project_tree_events(tree, &mut self.interaction);
+        match request {
+            Request::UiPromptAnswer {
+                prompt_id,
+                answer,
+                cancelled,
+            } => self
+                .interaction
+                .answer_ui_prompt(tree, prompt_id, answer, cancelled)
+                .map(Some),
+            Request::GetCommands { request_id } => self
+                .interaction
+                .get_commands(tree, request_id)
+                .map(|()| None),
+            _ => Err(io::Error::other("Invalid interaction request")),
+        }
     }
 
     fn agent_observation(&mut self, task_id: &str, message: &AgentMessage) {
@@ -488,6 +516,66 @@ impl<'a> Execution<'a> {
     }
 }
 
+pub(crate) fn project_tree_events(tree: &mut SpeculativeTree, interaction: &mut Interaction) {
+    for event in tree.drain_events() {
+        match event {
+            TreeEvent::Observation(content) => {
+                let authority = match &content {
+                    ObservationContent::AuthorityChanged { branch_id, .. } => Some(branch_id.clone()),
+                    _ => None,
+                };
+                interaction.observations.push(content);
+                if let Some(branch_id) = authority {
+                    interaction.reveal_prompts(&branch_id);
+                }
+            }
+            TreeEvent::SessionInterrupted { branch_id, reason } => {
+                interaction.cancel_ui_prompts(branch_id.as_deref(), reason);
+            }
+            TreeEvent::AuthorityToolOutcome {
+                branch_id,
+                action_id,
+                evidence,
+            } => {
+                interaction
+                    .observations
+                    .extend(nle_map_action(branch_id, action_id, &evidence));
+            }
+        }
+    }
+}
+
+fn nle_map_action(
+    branch_id: String,
+    action_id: String,
+    evidence: &Value,
+) -> Option<ObservationContent> {
+    let action = evidence.get("action")?.as_u64()?;
+    let before = evidence.get("before")?;
+    let after = evidence.get("after")?;
+    let public_observation = |observation: &Value| {
+        let chars = observation.get("chars")?.as_array()?;
+        let blstats = observation.get("blstats")?.as_array()?;
+        if !chars.iter().all(Value::is_string) || !blstats.iter().all(Value::is_number) {
+            return None;
+        }
+        let mut value = serde_json::Map::new();
+        value.insert("chars".into(), Value::Array(chars.clone()));
+        value.insert("blstats".into(), Value::Array(blstats.clone()));
+        if let Some(message) = observation.get("message").and_then(Value::as_str) {
+            value.insert("message".into(), Value::String(message.into()));
+        }
+        Some(Value::Object(value))
+    };
+    Some(ObservationContent::NleMapAction {
+        branch_id,
+        action_id,
+        action,
+        before: public_observation(before)?,
+        after: public_observation(after)?,
+    })
+}
+
 struct Task<'a, 'b> {
     tree: &'a mut SpeculativeTree,
     connection: &'a mut agent::Connection,
@@ -560,7 +648,12 @@ impl<'a> Task<'a, '_> {
     {
         let capabilities = self.capabilities;
         for (id, operation) in operations {
-            let tree_state = self.tree.clone();
+            let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                SpeculationCoordinator::prepare(self.tree, policy, capabilities, &operation)
+            }))
+            .unwrap_or_else(|_| Err("Control operation preparation panicked".into()));
+            let task_id = self.tree.execution_id().to_owned();
+            let run_id = self.tree.run_id().to_owned();
             let mut coordinator = coordinator.clone();
             let sender = events.clone();
             let context = incoming
@@ -573,20 +666,15 @@ impl<'a> Task<'a, '_> {
                 telemetry::parent(&span, telemetry::current());
                 let _entered = span.enter();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    coordinator.perform(
-                        &tree_state,
-                        policy,
-                        engine,
-                        runtime,
-                        capabilities,
-                        &operation,
-                    )
+                    prepared.and_then(|operation| {
+                        coordinator.perform(policy, engine, runtime, operation)
+                    })
                 }))
                 .unwrap_or_else(|_| Err("Control operation panicked".into()));
                 let mut phase_timings = coordinator.take_phase_timings();
                 for timing in &mut phase_timings {
-                    timing["task_id"] = json!(tree_state.execution_id());
-                    timing["run_id"] = json!(tree_state.run_id());
+                    timing["task_id"] = json!(task_id);
+                    timing["run_id"] = json!(run_id);
                 }
                 telemetry::finish(&span, &result);
                 let _ = sender.send(Event::Completed(id, result, phase_timings));
@@ -600,48 +688,32 @@ impl<'a> Task<'a, '_> {
         events: &mpsc::Sender<Event>,
         runtime: &'scope dyn Runtime,
     ) -> io::Result<(Vec<AgentCommand>, bool, bool)> {
-        let started = self.started;
-        let ledger = &mut self.execution.ledger;
-        let system_log = self.execution.system_log;
-        let run_id = self.tree.run_id().to_string();
-        let task_id = self.tree.execution_id().to_string();
-        let mut completed = None;
-        let (commands, wake, finish) = self.control.settle(
-            self.tree,
-            self.draining,
-            |mut value| {
-                value["t_ms"] = json!(started.elapsed().as_millis() as u64);
-                value["task_id"] = json!(task_id);
-                if value["message"] == "task_completed" {
-                    completed = value["status"].as_str().map(str::to_owned);
-                }
-                if let Err(error) = ledger.record(value) {
-                    system_log.history_failure(&run_id, &format!("record append failed: {error}"));
-                }
-                Ok(())
-            },
-            |environment| {
-                let sender = events.clone();
-                let context = telemetry::current();
-                scope.spawn(move || {
-                    let _context = context.attach();
-                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        runtime_call(runtime, &environment, Operation::MaterializeAuthority)
-                            .map_err(|error| error.to_string())
-                    }))
-                    .unwrap_or_else(|_| Err("Materialization panicked".into()));
-                    let _ = sender.send(Event::Materialized(result));
-                });
-            },
-        )?;
-        if let Some(status) = completed {
-            if let Some(span) = self.execution.trace.take() {
-                span.record("result", status.as_str());
-                if status == "failed" {
-                    telemetry::finish(&span, &Err::<(), _>(()));
-                }
-            }
+        if let Some(environment) = self.tree.start_materialization() {
+            self.flush_records()?;
+            let sender = events.clone();
+            let context = telemetry::current();
+            scope.spawn(move || {
+                let _context = context.attach();
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    runtime_call(runtime, &environment, Operation::MaterializeAuthority)
+                        .map_err(|error| error.to_string())
+                }))
+                .unwrap_or_else(|_| Err("Materialization panicked".into()));
+                let _ = sender.send(Event::Materialized(result));
+            });
         }
+        let terminating = self.tree.task_terminating();
+        let (commands, wake, result) = match self
+            .tree
+            .finish_materialization(self.control.input_error().is_some())?
+        {
+            Some((commands, wake, result)) => (commands, wake, Some(result)),
+            None => (Vec::new(), false, None),
+        };
+        self.flush_records()?;
+        self.control
+            .update_task_notice(self.tree, result, terminating);
+        let finish = !self.draining && self.tree.shutdown_ready()?;
         Ok((commands, wake, finish))
     }
 
@@ -690,10 +762,19 @@ impl<'a> Task<'a, '_> {
         Ok(())
     }
 
+    fn progress(&mut self, actions: ControlActions) -> io::Result<ControlActions> {
+        let interaction = &mut self.execution.interaction;
+        self.control
+            .progress(self.tree, self.capabilities, actions, |tree| {
+                project_tree_events(tree, interaction);
+                interaction.drain_ui_commands()
+            })
+    }
+
     fn handle(&mut self, event: Event) -> io::Result<Option<ControlActions>> {
         let mut actions = match event {
             Event::Interaction(request, reply) => {
-                let result = self.control.interaction(self.tree, request);
+                let result = self.execution.interaction_request(self.tree, request);
                 match result {
                     Ok(command) => {
                         let _ = reply.send(Ok(()));
@@ -716,7 +797,7 @@ impl<'a> Task<'a, '_> {
                 self.tree.complete_work(id, result)?
             }
             Event::Materialized(result) => {
-                self.control.materialized(result);
+                self.tree.materialized(result);
                 ControlActions::default()
             }
             Event::Delivered(command, result) => match result {
@@ -750,14 +831,22 @@ impl<'a> Task<'a, '_> {
                         });
                         self.delivery_failed = true;
                         let actions = self.control.fail_and_exit(self.tree, &error)?;
-                        return Ok(Some(self.control.progress(
-                            self.tree,
-                            self.capabilities,
-                            actions,
-                        )?));
+                        return Ok(Some(self.progress(actions)?));
                     }
                 };
-                let actions = self.control.agent(self.tree, &message)?;
+                let actions = match &message {
+                    AgentMessage::UiPromptRequested { .. }
+                    | AgentMessage::UiPromptCancelled { .. }
+                    | AgentMessage::UiNotification { .. }
+                    | AgentMessage::CommandsListed { .. } => {
+                        project_tree_events(self.tree, &mut self.execution.interaction);
+                        ControlActions {
+                            commands: self.execution.interaction.agent(self.tree, message.clone()),
+                            ..Default::default()
+                        }
+                    }
+                    _ => self.control.agent(self.tree, &message)?,
+                };
                 let _ = self.execution.flush_observations(self.tree);
                 self.execution
                     .agent_observation(self.tree.execution_id(), &message);
@@ -780,14 +869,32 @@ impl<'a> Task<'a, '_> {
                 actions
             }
         };
-        actions = self
-            .control
-            .progress(self.tree, self.capabilities, actions)?;
+        actions = self.progress(actions)?;
         Ok(Some(actions))
     }
 
     fn flush_records(&mut self) -> io::Result<()> {
         for record in self.tree.drain_records() {
+            if matches!(
+                record["message"].as_str(),
+                Some(
+                    "materialization_started"
+                        | "materialization_completed"
+                        | "materialization_failed"
+                        | "task_completed"
+                )
+            ) {
+                if let Some(status) = record["status"].as_str()
+                    && let Some(span) = self.execution.trace.take()
+                {
+                    span.record("result", status);
+                    if status == "failed" {
+                        telemetry::finish(&span, &Err::<(), _>(()));
+                    }
+                }
+                self.record(record)?;
+                continue;
+            }
             if record["message"] == "feedback_conflict" {
                 if let Err(error) = self.execution.system_log.write(
                     "ERROR",

@@ -1,4 +1,4 @@
-use ascout::control_plane::policy::{Decision, ModelProviderProcess, PolicyEngine};
+use ascout::control_plane::policy::{Decision, ModelCapability, ModelProviderProcess, PolicyEngine};
 use serde_json::json;
 use std::{
     path::Path,
@@ -38,31 +38,33 @@ def provider_test_effect(data, *, policy_config, capabilities):
         arguments: vec!["tests/fixtures/policy-provider-service.mjs".into()],
         environment: Default::default(),
     };
+    let evaluate_with_provider = |requests, provider: &ModelProviderProcess, cancelled| {
+        engine.evaluate(&policy, Decision::Effect, Some("model_explore"), &data, Some(ModelCapability {
+            models: &models, requests, cancelled, timeout: None,
+            complete: &mut |request, deadline| provider.complete_cancellable(request, deadline, cancelled),
+        }))
+    };
     for _ in 0..2 {
         assert_eq!(
-            engine
-                .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 1, &provider)
+            evaluate_with_provider(1, &provider, None)
                 .unwrap(),
             json!({"mode":"allow"})
         );
     }
-    assert!(engine.evaluate(&policy, Decision::Effect, Some("model_explore"), &data).is_err());
+    assert!(engine.evaluate(&policy, Decision::Effect, Some("model_explore"), &data, None).is_err());
     assert!(
-        engine
-            .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 0, &provider)
+        evaluate_with_provider(0, &provider, None)
             .is_err()
     );
     assert!(
         engine
-            .evaluate_with_capabilities(
-                &policy,
-                Decision::Effect,
-                Some("model_explore"),
-                &data,
-                &models,
-                1,
-                &mut |_, _| Ok(json!({"text":"invalid"}))
-            )
+            .evaluate(&policy, Decision::Effect, Some("model_explore"), &data, Some(ModelCapability {
+                models: &models,
+                requests: 1,
+                complete: &mut |_, _| Ok(json!({"text":"invalid"})),
+                cancelled: None,
+                timeout: None,
+            }))
             .is_err()
     );
     let blocked = ModelProviderProcess {
@@ -76,31 +78,18 @@ def provider_test_effect(data, *, policy_config, capabilities):
             std::thread::sleep(Duration::from_millis(100));
             cancelled.store(true, Ordering::Release);
         });
-        let error = engine
-            .evaluate_with_provider_cancellable(
-                &policy,
-                Decision::Effect,
-                Some("model_explore"),
-                &data,
-                &models,
-                1,
-                &blocked,
-                &cancelled,
-                None,
-            )
+        let error = evaluate_with_provider(1, &blocked, Some(&cancelled))
             .unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
     });
     assert_eq!(
-        engine
-            .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 1, &blocked)
+        evaluate_with_provider(1, &blocked, None)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::TimedOut
     );
     assert_eq!(
-        engine
-            .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 1, &provider)
+        evaluate_with_provider(1, &provider, None)
             .unwrap(),
         json!({"mode":"allow"})
     );
@@ -119,10 +108,12 @@ def provider_test_effect(data, *, policy_config, capabilities):
             {"tool_name":"edit", "arguments":{"path":"src.py"}, "status":"succeeded", "timestamp_ms":2}
         ]
     });
-    let result = engine.evaluate_with_provider_cancellable(
-        &policy, Decision::Predict, Some("model_explore"), &predict, &["deepseek/deepseek-flash".into()], 1,
-        &unavailable, &AtomicBool::new(false), Some(Duration::from_secs(10)),
-    ).unwrap();
+    let not_cancelled = AtomicBool::new(false);
+    let result = engine.evaluate(&policy, Decision::Predict, Some("model_explore"), &predict, Some(ModelCapability {
+        models: &["deepseek/deepseek-flash".into()], requests: 1,
+        complete: &mut |request, deadline| unavailable.complete_cancellable(request, deadline, Some(&not_cancelled)),
+        cancelled: Some(&not_cancelled), timeout: Some(Duration::from_secs(10)),
+    })).unwrap();
     assert_eq!(result["proposals"][0]["payload"]["tool_calls"][0]["arguments"]["command"], "pytest tests");
     assert_eq!(result["proposals"][0]["provenance"]["label"], "active_post_edit_test");
 }
@@ -160,31 +151,26 @@ def blocked_predict(data, *, policy_config, capabilities):
         let (release, blocked) = mpsc::channel();
         let (engine, policy) = (&engine, &policy);
         let prediction = scope.spawn(move || {
-            engine.evaluate_with_capabilities(
-                policy,
-                Decision::Predict,
-                Some("model_explore"),
-                &predict,
-                &["fake/small".into()],
-                1,
-                &mut |_, _| {
+            engine.evaluate(policy, Decision::Predict, Some("model_explore"), &predict, Some(ModelCapability {
+                models: &["fake/small".into()], requests: 1, cancelled: None, timeout: None,
+                complete: &mut |_, _| {
                     started.send(()).unwrap();
                     blocked.recv_timeout(Duration::from_secs(3)).unwrap();
                     Ok(json!({}))
                 },
-            )
+            }))
         });
         waiting.recv_timeout(Duration::from_secs(3)).unwrap();
         let start = Instant::now();
         assert_eq!(
             engine
-                .evaluate(policy, Decision::Match, Some("model_explore"), &match_data)
+                .evaluate(policy, Decision::Match, Some("model_explore"), &match_data, None)
                 .unwrap()["verdict"],
             "incompatible"
         );
         assert_eq!(
             engine
-                .evaluate(policy, Decision::Dispose, Some("model_explore"), &dispose)
+                .evaluate(policy, Decision::Dispose, Some("model_explore"), &dispose, None)
                 .unwrap()["actions"],
             json!([{"intent": "Promote"}])
         );

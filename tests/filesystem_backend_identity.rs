@@ -58,12 +58,12 @@ fn filesystem_hello_confirms_policy_runtime_backend_identity() {
     adapter.join().unwrap();
 
     assert_eq!(hello.capabilities.backends, vec!["filesystem"]);
-    engine
-        .confirm_backends(&policy, &hello.capabilities)
+    policy
+        .confirm_backends(&hello.capabilities)
         .unwrap();
     let mut missing = hello.capabilities;
     missing.backends.clear();
-    let error = engine.confirm_backends(&policy, &missing).unwrap_err();
+    let error = policy.confirm_backends(&missing).unwrap_err();
     assert!(
         error
             .to_string()

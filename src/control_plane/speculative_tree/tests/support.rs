@@ -6,3 +6,12 @@ pub(super) fn tree() -> SpeculativeTree {
     tree.workspace_root = PathBuf::from("/memory");
     tree
 }
+
+
+pub(super) fn partial_disposition(ledger: Value) -> PartialDisposition {
+    PartialDisposition {
+        selection: serde_json::from_value(ledger).unwrap(),
+        notification: None,
+        reuse: None,
+    }
+}

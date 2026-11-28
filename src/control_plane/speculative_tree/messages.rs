@@ -1,67 +1,15 @@
 
 use super::*;
+use crate::protocol::contract::Acceptance;
 
 impl SpeculativeTree {
     pub fn handle_message(&mut self, message: AgentMessage) -> io::Result<Vec<AgentCommand>> {
         match message {
             AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. } => Ok(Vec::new()),
-            AgentMessage::UiPromptRequested {
-                branch_id,
-                prompt_id,
-                prompt,
-            } => self.handle_ui_prompt_requested(branch_id, prompt_id, prompt),
-            AgentMessage::UiPromptCancelled {
-                branch_id,
-                prompt_id,
-            } => {
-                if self
-                    .ui_prompts
-                    .get(&prompt_id)
-                    .is_some_and(|(owner, _, _)| owner == &branch_id)
-                {
-                    self.close_ui_prompt(&prompt_id, true, Some("Agent cancelled prompt".into()));
-                }
-                Ok(vec![])
-            }
-            AgentMessage::UiNotification {
-                branch_id,
-                text,
-                level,
-            } => {
-                if self.authority_branch_id.as_ref() == Some(&branch_id) {
-                    self.pending_observations.push(
-                        crate::control_plane::observation::ObservationContent::UiNotification {
-                            branch_id,
-                            text,
-                            level,
-                        },
-                    );
-                }
-                Ok(vec![])
-            }
-            AgentMessage::CommandsListed {
-                branch_id,
-                request_id,
-                commands,
-            } => {
-                if (request_id == "startup"
-                    || self.command_queries.remove(&request_id).as_ref() == Some(&branch_id))
-                    && self.authority_branch_id.as_ref() == Some(&branch_id)
-                {
-                    if self.command_catalog.is_some() {
-                        return Ok(vec![]);
-                    }
-                    self.command_catalog = Some(commands.clone());
-                    self.pending_observations.push(
-                        crate::control_plane::observation::ObservationContent::CommandsListed {
-                            branch_id,
-                            request_id,
-                            commands,
-                        },
-                    );
-                }
-                Ok(vec![])
-            }
+            AgentMessage::UiPromptRequested { .. }
+            | AgentMessage::UiPromptCancelled { .. }
+            | AgentMessage::UiNotification { .. }
+            | AgentMessage::CommandsListed { .. } => Ok(vec![]),
             AgentMessage::TurnFailed { .. } | AgentMessage::ModelChanged { .. } => Ok(vec![]),
             AgentMessage::AgentConnected { agent_id, .. } if agent_id == self.agent_id => {
                 Ok(vec![])
@@ -142,10 +90,10 @@ impl SpeculativeTree {
                     )?;
                 }
                 if active
-                    && !self.stopping
+                    && !self.is_stopping()
                     && self.authority_branch_id.as_deref() == Some(&branch_id)
                 {
-                    self.task_finishing = true;
+                    self.finish_task();
                 }
                 Ok(vec![])
             }
@@ -172,10 +120,8 @@ impl SpeculativeTree {
                 finished_at_ms,
                 ..
             } => {
-                self.branch_mut(&branch_id)?;
-                self.model_usage
-                    .entry(branch_id)
-                    .or_default()
+                self.branch_mut(&branch_id)?
+                    .model_usage
                     .push(ModelUsageFact {
                         action_id,
                         model,
@@ -237,56 +183,6 @@ impl SpeculativeTree {
         }
     }
 
-    fn handle_ui_prompt_requested(
-        &mut self,
-        branch_id: String,
-        prompt_id: String,
-        prompt: UiPrompt,
-    ) -> io::Result<Vec<AgentCommand>> {
-        let cancel = |reason: &str| {
-            Ok(vec![AgentCommand::UiPromptAnswer {
-                branch_id: branch_id.clone(),
-                prompt_id: prompt_id.clone(),
-                answer: Value::Null,
-                cancelled: true,
-                reason: Some(reason.into()),
-            }])
-        };
-        if !matches!(
-            prompt.kind.as_str(),
-            "confirm" | "select" | "input" | "editor"
-        ) {
-            return cancel("Unsupported text prompt kind");
-        }
-        let Ok(branch) = self.branch(&branch_id) else {
-            return cancel("Unknown Branch");
-        };
-        if self.stopping
-            || branch.status.is_discarded()
-        {
-            return cancel("Branch is closing");
-        }
-        if self.ui_prompts.contains_key(&prompt_id) {
-            // The Agent reuses prompt ids; close the recorded prompt
-            // first so the reused id does not stay answerable.
-            self.close_ui_prompt(&prompt_id, true, Some("Duplicate prompt_id".into()));
-            return cancel("Duplicate prompt_id");
-        }
-        let visible = self.authority_branch_id.as_ref() == Some(&branch_id);
-        if visible {
-            self.pending_observations.push(
-                crate::control_plane::observation::ObservationContent::UiPromptRequested {
-                    branch_id: branch_id.clone(),
-                    prompt_id: prompt_id.clone(),
-                    prompt: prompt.clone(),
-                },
-            );
-        }
-        self.ui_prompts
-            .insert(prompt_id, (branch_id, prompt, visible));
-        Ok(vec![])
-    }
-
     fn check_agent(&self, agent_id: &str) -> io::Result<()> {
         if agent_id != self.agent_id {
             return Err(invalid_input("agent id does not match controller"));
@@ -319,8 +215,8 @@ impl SpeculativeTree {
     }
 
     fn handle_branch_resumed(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
-        self.extent_disposals.remove(branch_id);
         let branch = self.branch_mut(branch_id)?;
+        branch.extent_disposed = false;
         if matches!(
             branch.status,
             BranchStatus::Running
@@ -364,12 +260,8 @@ impl SpeculativeTree {
         if task_id != self.execution_id {
             return Err(invalid_input("action task does not match tree"));
         }
-        self.branch(&branch_id)?;
-        if let Some(previous) = self
-            .action_facts
-            .get(&branch_id)
-            .and_then(|facts| facts.get(&action_id))
-        {
+        let branch = self.branch(&branch_id)?;
+        if let Some(previous) = branch.action_facts.get(&action_id) {
             if previous.status != status
                 || previous.action_kind != action_kind
                 || previous.result.as_ref() != Some(&result)
@@ -388,31 +280,25 @@ impl SpeculativeTree {
                 .and_then(|value| value.get("tool_calls"))
                 .cloned()
         });
-        let started_at_ms = self.active_actions.get(&branch_id)
-            .and_then(|actions| actions.get(&action_id))
-            .and_then(|action| action.started_at_ms);
-        self.branch_mut(&branch_id)?;
-        self.action_facts
-            .entry(branch_id.clone())
-            .or_default()
-            .insert(
-                action_id.clone(),
-                ActionFinishedFact {
-                    action_id: action_id.clone(),
-                    action_kind,
-                    status,
-                    timestamp_ms,
-                    started_at_ms,
-                    result: Some(result.clone()),
-                    evidence: evidence.clone(),
-                    tool_calls,
-                },
-            );
-        if !self
+        let started_at_ms = branch
             .active_actions
-            .get(&branch_id)
-            .is_some_and(|actions| actions.contains_key(&action_id))
-        {
+            .get(&action_id)
+            .and_then(|action| action.started_at_ms);
+        let branch = self.branch_mut(&branch_id)?;
+        branch.action_facts.insert(
+            action_id.clone(),
+            ActionFinishedFact {
+                action_id: action_id.clone(),
+                action_kind,
+                status,
+                timestamp_ms,
+                started_at_ms,
+                result: Some(result.clone()),
+                evidence: evidence.clone(),
+                tool_calls,
+            },
+        );
+        if !branch.active_actions.contains_key(&action_id) {
             return Ok(vec![]);
         }
         let mut pending_commands = Vec::new();
@@ -524,7 +410,7 @@ impl SpeculativeTree {
             parent == branch_id && operation == action_id
         }) {
             self.pending_model_admission = None;
-            self.yield_boundary_results.clear();
+            self.clear_yield_boundaries();
         }
         if release {
             // A failed stream can leave the adapter's post-inference hold in place.
@@ -575,7 +461,11 @@ impl SpeculativeTree {
         status: ActionStatus,
         timestamp_ms: u64,
     ) -> io::Result<()> {
-        let Some(actions) = self.active_actions.get_mut(branch_id) else {
+        let Some(actions) = self
+            .branches
+            .get_mut(branch_id)
+            .map(|branch| &mut branch.active_actions)
+        else {
             return Ok(());
         };
         let Some(action) = actions.get(operation_id) else {
@@ -606,9 +496,10 @@ impl SpeculativeTree {
         // Completed tools update the projected scheduling facts even if no status changed.
         self.select_epoch = None;
         self.rebalance_epoch = None;
-        self.tool_finished_at_ms
-            .entry(branch_id.to_string())
-            .or_default()
+        self.branches
+            .get_mut(branch_id)
+            .unwrap()
+            .tool_finished_at_ms
             .insert(operation_id.to_string(), timestamp_ms);
         let ids: Vec<_> = self.chances.values().filter(|chance| {
             chance.parent_branch_id == branch_id && chance.operation_id == operation_id && chance.wait.is_some()
@@ -648,17 +539,14 @@ impl SpeculativeTree {
         if branch.status.is_discarded() {
             return Ok(vec![]);
         }
-        let existing = self.active_actions.get(branch_id).and_then(|actions| actions.get(&action_id));
+        let existing = branch.active_actions.get(&action_id);
         if existing.is_none_or(|record| {
             record.arguments.is_none() && action.arguments.is_some()
                 || record.started_at_ms.is_none() && action.started_at_ms.is_some()
         }) {
             self.branch_mut(branch_id)?;
         }
-        let actions = self
-            .active_actions
-            .entry(branch_id.to_string())
-            .or_default();
+        let actions = &mut self.branches.get_mut(branch_id).unwrap().active_actions;
         actions.entry(action_id).and_modify(|registered| {
             if registered.arguments.is_none() {
                 registered.arguments.clone_from(&action.arguments);
@@ -671,9 +559,9 @@ impl SpeculativeTree {
     }
 
     fn handle_branch_released(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
-        self.cancel_ui_prompts(Some(branch_id), "Branch released");
-        self.active_actions.remove(branch_id);
+        self.record_session_interruption(Some(branch_id), "Branch released");
         let branch = self.branch_mut(branch_id)?;
+        branch.active_actions.clear();
         if branch.execution_state.agent != AgentExecutionState::Released {
             branch.execution_state.agent = AgentExecutionState::Stopped;
         }
@@ -682,9 +570,10 @@ impl SpeculativeTree {
     }
 
     fn handle_agent_session_released(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
-        self.cancel_ui_prompts(Some(branch_id), "Agent session released");
-        self.active_actions.remove(branch_id);
-        self.branch_mut(branch_id)?.execution_state.agent = AgentExecutionState::Released;
+        self.record_session_interruption(Some(branch_id), "Agent session released");
+        let branch = self.branch_mut(branch_id)?;
+        branch.active_actions.clear();
+        branch.execution_state.agent = AgentExecutionState::Released;
         self.branch_mut(branch_id)?.execution_state.turn_active = false;
         Ok(vec![])
     }
@@ -727,9 +616,9 @@ impl SpeculativeTree {
         branch_id: &str,
         reason: String,
     ) -> io::Result<Vec<AgentCommand>> {
-        self.cancel_ui_prompts(Some(branch_id), "Branch failed");
-        let branch = self.branch(branch_id)?.clone();
-        if branch.status.is_discarded() {
+        self.record_session_interruption(Some(branch_id), "Branch failed");
+        let status = self.branch(branch_id)?.status;
+        if status.is_discarded() {
             return Ok(vec![]);
         }
         self.branch_mut(branch_id)?.startup_deadline = None;
@@ -741,7 +630,7 @@ impl SpeculativeTree {
         }
         // Promote may already be in flight. Do not discard until the
         // Agent has answered whether the authority switch happened.
-        if branch.status == BranchStatus::Promoting {
+        if status == BranchStatus::Promoting {
             return Ok(vec![]);
         }
         self.discard_candidate(
@@ -806,14 +695,18 @@ impl SpeculativeTree {
         branch: &str,
         reason: &str,
     ) -> io::Result<Vec<AgentCommand>> {
-        let suspended = self.pending_acceptance.take().is_some_and(|(_, record)| record["suspended"] == true);
+        let suspended = self.pending_acceptance.take().is_some_and(|pending| matches!(pending.stage, AcceptanceStage::Preparing { .. }));
         let authority_branch_id = self.chance_parent(self.branch(branch)?)
             .ok_or_else(|| invalid_input("missing acceptance parent"))?.to_owned();
         let mut commands =
             self.discard_candidate_subtree(branch, DiscardedReason::Failed, reason, true)?;
-        if !self.stopping {
+        if !self.is_stopping() {
             if suspended {
-                self.pending_acceptance = Some((branch.into(), serde_json::json!({"resume_parent": authority_branch_id})));
+                self.pending_acceptance = Some(PendingAcceptance {
+                    branch_id: branch.into(),
+                    interrupted: false,
+                    stage: AcceptanceStage::ResumingTarget { parent_branch_id: authority_branch_id },
+                });
             } else {
                 commands.push(self.make_cancel_acceptance(&authority_branch_id)?);
             }
@@ -838,16 +731,18 @@ impl SpeculativeTree {
             }
             (CommandOperation::PrepareAcceptance, CommandStatus::Applied)
                 if branch_status == BranchStatus::Promoting
-                    && self.pending_acceptance.as_ref().is_some_and(|(id, record)| {
-                        id == branch_id && record["interrupted"] != true
+                    && self.pending_acceptance.as_ref().is_some_and(|pending| {
+                        pending.branch_id == branch_id && !pending.interrupted
+                            && matches!(pending.stage, AcceptanceStage::Parking { .. } | AcceptanceStage::Preparing { .. })
                     })
                     && self.transfer_target(self.branch(branch_id)?, self.pending_partial_acceptance(branch_id)).is_some() =>
             {
-                if let Some((id, record)) = self.pending_acceptance.as_mut()
-                    && id == branch_id
-                {
-                    let field = if record["suspended"] == true { "prepared" } else { "parked" };
-                    record[field] = Value::Bool(true);
+                if let Some(PendingAcceptance {
+                    stage: AcceptanceStage::Parking { acknowledged, .. }
+                        | AcceptanceStage::Preparing { acknowledged, .. },
+                    ..
+                }) = self.pending_acceptance.as_mut() {
+                    *acknowledged = true;
                 }
                 Ok(vec![])
             }
@@ -870,8 +765,8 @@ impl SpeculativeTree {
                 if self
                     .pending_acceptance
                     .as_ref()
-                    .is_some_and(|(id, record)| {
-                        id == branch_id && record.get("outcome").is_some()
+                    .is_some_and(|pending| {
+                        pending.branch_id == branch_id && matches!(pending.stage, AcceptanceStage::Committing { .. })
                     }) =>
             {
                 if status != CommandStatus::Applied {
@@ -879,15 +774,18 @@ impl SpeculativeTree {
                         "Agent could not apply committed Runtime acceptance",
                     ));
                 }
-                let (_, record) = self.pending_acceptance.take().ok_or_else(|| {
-                    io::Error::other("committed Runtime acceptance has no pending record")
-                })?;
+                let Some(PendingAcceptance {
+                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted },
+                    ..
+                }) = self.pending_acceptance.take() else {
+                    return Err(io::Error::other("committed Runtime acceptance has no pending state"));
+                };
                 let old = self.chance_parent(self.branch(branch_id)?)
                     .ok_or_else(|| invalid_input("missing acceptance parent"))?.to_owned();
-                let part = record["disposition"] == "Salvage";
+                let part = !matches!(outcome, Acceptance::Full);
                 let invalidated = self.authority_branch_id.as_deref() != Some(&old)
                     && self.acceptance_target(self.branch(branch_id)?).is_none();
-                if !part && record["kept_source_environment"] != true {
+                if !part && !kept_source_environment {
                     let target = self.branch_mut(&old)?.environment_id.take();
                     let source = std::mem::replace(&mut self.branch_mut(branch_id)?.environment_id, target);
                     if source.is_some() {
@@ -904,19 +802,6 @@ impl SpeculativeTree {
                     );
                 }
                 if part {
-                    if let Some(ids) = record["outcome"]["results"].as_array() {
-                        let facts = self.action_facts.get(branch_id);
-                        let delivered: Vec<_> = ids.iter().filter_map(|id| {
-                            let id = id.as_str()?;
-                            let fact = facts?.get(id)?;
-                            let output = fact.result.as_ref()?;
-                            Some(serde_json::json!({"tool_name":output["tool_name"], "arguments":output["arguments"],
-                                "action_id":id, "status":fact.status, "result":output,
-                                "started_at_ms":fact.started_at_ms, "timestamp_ms":fact.timestamp_ms}))
-                        }).collect();
-                        self.record_policy_deliveries(branch_id, &old, &delivered);
-                    }
-                    let accepted = record["accepted"] == true;
                     if accepted {
                         self.record_accepted_chance(branch_id, "Salvage applied")?;
                     }
@@ -925,7 +810,7 @@ impl SpeculativeTree {
                     // Release the target before the salvaged candidate's discard and
                     // cleanup, which can outlast the transfer by seconds.
                     let mut commands = Vec::new();
-                    if !self.stopping {
+                    if !self.is_stopping() {
                         commands.push(self.make_cancel_acceptance(&old)?);
                     }
                     commands.extend(self.discard_candidate_subtree(
@@ -953,8 +838,6 @@ impl SpeculativeTree {
                 let mut commands = if self.authority_branch_id.as_deref() == Some(&old) {
                     self.apply_promote(branch_id)?
                 } else {
-                    let previous_status = serde_json::from_value(record["previous_status"].clone())
-                        .map_err(io::Error::other)?;
                     self.apply_local_full_acceptance(branch_id, &old, previous_status)?
                 };
                 if self.branch(branch_id)?.execution_state.failure.is_some()
@@ -965,7 +848,7 @@ impl SpeculativeTree {
                         DiscardedReason::Failed,
                         "Accepted speculative continuation failed",
                     )?);
-                } else if !self.stopping {
+                } else if !self.is_stopping() {
                     commands.push(self.make_cancel_acceptance(branch_id)?);
                 }
                 Ok(commands)
@@ -1011,9 +894,17 @@ impl SpeculativeTree {
         parent: &str,
         previous_status: BranchStatus,
     ) -> io::Result<Vec<AgentCommand>> {
-        let parent_record = self.branch(parent)?.clone();
-        let outer_chance = parent_record.chance_id.ok_or_else(|| invalid_input("missing outer Chance"))?;
-        let inner_chance = self.branch(winner)?.chance_id.clone().ok_or_else(|| invalid_input("missing inner Chance"))?;
+        let parent_record = self.branch(parent)?;
+        let parent_operation = parent_record.execution_position.operation_id.clone();
+        let outer_chance = parent_record
+            .chance_id
+            .clone()
+            .ok_or_else(|| invalid_input("missing outer Chance"))?;
+        let inner_chance = self
+            .branch(winner)?
+            .chance_id
+            .clone()
+            .ok_or_else(|| invalid_input("missing inner Chance"))?;
         self.record_accepted_chance(winner, "Full acceptance applied within speculative parent")?;
         self.queue_settlement(winner, true)?;
 
@@ -1022,7 +913,7 @@ impl SpeculativeTree {
         self.chance_mut(&outer_chance)?.branch_ids.push(winner.to_owned());
         let branch = self.prediction_mut(winner)?;
         branch.chance_id = Some(outer_chance);
-        branch.execution_position.operation_id = parent_record.execution_position.operation_id;
+        branch.execution_position.operation_id = parent_operation;
         let status = if matches!(previous_status, BranchStatus::Blocked(_)) {
             previous_status
         } else if branch.execution_state.turn_active {
@@ -1030,8 +921,8 @@ impl SpeculativeTree {
         } else {
             BranchStatus::Finished
         };
-        if let Some(speculation) = self.speculations.remove(parent) {
-            self.speculations.insert(winner.to_owned(), speculation);
+        if let Some(speculation) = self.branches.get_mut(parent).unwrap().speculation.take() {
+            self.branches.get_mut(winner).unwrap().speculation = Some(speculation);
         }
         self.change_status(winner, status, "Full acceptance applied within speculative parent")?;
         self.transcripts.materialize(winner);
@@ -1049,7 +940,7 @@ impl SpeculativeTree {
         self.change_authority(branch_id)?;
         self.change_status(branch_id, BranchStatus::Promoted, "Agent promotion applied")?;
         if !self.branch(branch_id)?.execution_state.turn_active {
-            self.task_finishing = true;
+            self.finish_task();
         }
         self.record_accepted_chance(branch_id, "Promotion applied")?;
         self.retire_acceptance_parent(branch_id, &old_authority)

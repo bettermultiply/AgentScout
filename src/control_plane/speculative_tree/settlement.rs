@@ -7,8 +7,17 @@ impl SpeculativeTree {
         self.queue_disposition_settlement(branch_id, hit, if hit { "Promote" } else { "Discard" })
     }
 
-    pub(super) fn queue_disposition_settlement(&mut self, branch_id: &str, hit: bool, disposition: &str) -> io::Result<()> {
-        let Some(speculation) = self.speculations.get(branch_id) else {
+    pub(super) fn queue_disposition_settlement(
+        &mut self,
+        branch_id: &str,
+        hit: bool,
+        disposition: &str,
+    ) -> io::Result<()> {
+        let Some(speculation) = self
+            .branches
+            .get(branch_id)
+            .and_then(|branch| branch.speculation.as_ref())
+        else {
             return Ok(());
         };
         if speculation.settled {
@@ -16,18 +25,20 @@ impl SpeculativeTree {
         }
         let started_at_ms = speculation.started_at_ms;
         let kind = speculation.kind;
-        let branch = self.branch(branch_id)?.clone();
+        let branch = self.branch(branch_id)?;
         let (time_ms, money, currency) = if hit {
-            self.hit_settlement(&branch, kind, started_at_ms)
+            self.hit_settlement(branch, kind, started_at_ms)
         } else {
-            self.miss_settlement(&branch)
+            self.miss_settlement(branch)
         };
-        self.speculations
+        self.branches
             .get_mut(branch_id)
+            .unwrap()
+            .speculation
+            .as_mut()
             .expect("speculation exists")
             .settled = true;
-        self.pending_observations
-            .push(ObservationContent::Settlement {
+        self.observe(ObservationContent::Settlement {
                 branch_id: branch_id.into(),
                 hit,
                 disposition: Some(disposition.into()),
@@ -47,8 +58,14 @@ impl SpeculativeTree {
         match kind {
             Some(ActionKind::ToolExecution) => {
                 // Promote 后才到达的权威结果不回填已发出的结算。
-                let finished = self.chance_parent(branch).or(branch.parent_branch_id.as_deref())
-                    .and_then(|parent| self.tool_finished_at_ms.get(parent))
+                let finished = self
+                    .chance_parent(branch)
+                    .or(branch.parent_branch_id.as_deref())
+                    .and_then(|parent| {
+                        self.branches
+                            .get(parent)
+                            .map(|branch| &branch.tool_finished_at_ms)
+                    })
                     .and_then(|actions| {
                         branch
                             .execution_position
@@ -65,11 +82,15 @@ impl SpeculativeTree {
             }
             Some(ActionKind::ModelInference) => {
                 let operation = branch.execution_position.operation_id.as_deref();
-                let fast = self.fast_model_usage(branch, operation);
-                let authority = self.chance_parent(branch).or(branch.parent_branch_id.as_deref()).zip(operation).and_then(
-                    |(parent, operation)| {
-                        self.model_usage
+                let fast = Self::fast_model_usage(branch, operation);
+                let authority = self
+                    .chance_parent(branch)
+                    .or(branch.parent_branch_id.as_deref())
+                    .zip(operation)
+                    .and_then(|(parent, operation)| {
+                        self.branches
                             .get(parent)?
+                            .model_usage
                             .iter()
                             .find(|usage| usage.action_id.as_deref() == Some(operation))
                     },
@@ -106,12 +127,11 @@ impl SpeculativeTree {
         }
     }
 
-    fn fast_model_usage(
-        &self,
-        branch: &BranchRecord,
+    fn fast_model_usage<'a>(
+        branch: &'a BranchRecord,
         operation: Option<&str>,
-    ) -> Option<&ModelUsageFact> {
-        let usages = self.model_usage.get(&branch.branch_id)?;
+    ) -> Option<&'a ModelUsageFact> {
+        let usages = &branch.model_usage;
         if let Some(usage) = operation.and_then(|operation| {
             usages
                 .iter()
@@ -130,15 +150,15 @@ impl SpeculativeTree {
     ) -> (ObservationAmount, ObservationAmount, Option<String>) {
         let time = missing();
         // 缺少任一调用的费用时，累计费用未知。
-        let costs = self.model_usage.get(&branch.branch_id).and_then(|usages| {
-            if usages.is_empty() {
-                return None;
-            }
-            usages
-                .iter()
-                .map(|usage| usage.cost)
-                .collect::<Option<Vec<_>>>()
-        });
+        let costs = (!branch.model_usage.is_empty())
+            .then(|| {
+                branch
+                    .model_usage
+                    .iter()
+                    .map(|usage| usage.cost)
+                    .collect::<Option<Vec<_>>>()
+            })
+            .flatten();
         let money = costs
             .map(|costs| measured(-costs.iter().sum::<f64>()))
             .unwrap_or_else(missing);

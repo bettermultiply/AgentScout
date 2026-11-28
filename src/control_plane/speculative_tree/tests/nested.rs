@@ -19,31 +19,62 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
     let batch = json!({"tool_calls":[{"id":"authority-write","name":"write","arguments":args},
         {"id":"authority-read","name":"read","arguments":{"path":"b.txt"}}]});
     tree.record_authority_outcome(&chance, batch, None).unwrap();
-    tree.action_facts.entry("authority".into()).or_default().insert("model".into(), ActionFinishedFact {
-        action_id: "model".into(), action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
-        timestamp_ms: 2, started_at_ms: Some(1), result: None, evidence: None, tool_calls: None,
-    });
-    tree.register_action(&child, "candidate-write".into(), ActionRecord {
-        action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args.clone()),
-        parent_action_id: None, started_at_ms: Some(3),
-    }).unwrap();
-    let mappings = json!([{"source_action_id":"candidate-write", "target_action_id":"authority-write"}]);
+    tree.branches
+        .get_mut("authority")
+        .unwrap()
+        .action_facts
+        .insert(
+            "model".into(),
+            ActionFinishedFact {
+                action_id: "model".into(),
+                action_kind: ActionKind::ModelInference,
+                status: ActionStatus::Succeeded,
+                timestamp_ms: 2,
+                started_at_ms: Some(1),
+                result: None,
+                evidence: None,
+                tool_calls: None,
+            },
+        );
+    tree.register_action(
+        &child,
+        "candidate-write".into(),
+        ActionRecord {
+            action_kind: ActionKind::ToolExecution,
+            name: "write".into(),
+            arguments: Some(args.clone()),
+            parent_action_id: None,
+            started_at_ms: Some(3),
+        },
+    )
+    .unwrap();
+    let mappings: Vec<ToolReuse> = serde_json::from_value(json!([
+        {"source_action_id":"candidate-write", "target_action_id":"authority-write"}
+    ])).unwrap();
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &mappings));
 
-    tree.active_actions.get_mut(&child).unwrap().clear();
+    tree.branches
+        .get_mut(&child)
+        .unwrap()
+        .active_actions
+        .clear();
     let fact = ActionFinishedFact {
         action_id: "candidate-write".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Cancelled,
         timestamp_ms: 4, started_at_ms: Some(3), tool_calls: None, evidence: None,
         result: Some(json!({"is_error":false,"tool_name":"write","arguments":args})),
     };
-    let facts = tree.action_facts.entry(child.clone()).or_default();
+    let facts = &mut tree.branches.get_mut(&child).unwrap().action_facts;
     facts.insert(fact.action_id.clone(), fact.clone());
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &mappings));
-    tree.action_facts.get_mut(&child).unwrap().get_mut(&fact.action_id).unwrap().status = ActionStatus::Succeeded;
+    tree.branches
+        .get_mut(&child)
+        .unwrap()
+        .action_facts
+        .get_mut(&fact.action_id)
+        .unwrap()
+        .status = ActionStatus::Succeeded;
     assert!(tree.valid_tool_reuse(&tree.branches[&child], &mappings));
-    assert!(!tree.valid_tool_reuse(&tree.branches[&child], &json!([
-        {"source_action_id":"candidate-write", "target_action_id":"unknown"}
-    ])));
+    assert!(!tree.valid_tool_reuse(&tree.branches[&child], &[ToolReuse { target_action_id: "unknown".into(), ..mappings[0].clone() }]));
     tree.register_action("authority", "authority-write".into(), ActionRecord {
         action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args),
         parent_action_id: None, started_at_ms: Some(5),
@@ -158,12 +189,13 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
     let actions = tree
         .complete_work(
             validate,
-            Ok(ControlResult::Disposition(
-                true,
-                "compatible".into(),
-                None,
-                Some(123),
-            )),
+            Ok(ControlResult::Validation(ValidationOutcome {
+                compatible: true,
+                verdict: "compatible".into(),
+                validated_at_ms: Some(123),
+                intent: DispositionIntent::LegacyPromote { notification: None },
+                audit: None,
+            })),
         )
         .unwrap();
     assert!(
@@ -263,19 +295,23 @@ fn accept_transfer(
         tree,
         |op| matches!(op, ControlOperation::Validate(id) if id == candidate),
     );
-    let part = (!full).then(|| json!({"results":[{"id":"report","files":["/work/report"],"notification":"local report"}]}));
+    let intent = if full {
+        DispositionIntent::Promote { notification: None }
+    } else {
+        DispositionIntent::Salvage(partial_disposition(json!({
+            "results":[{"id":"report","files":["/work/report"],"notification":"local report"}]
+        })))
+    };
     let actions = tree
         .complete_work(
             validate,
-            Ok(ControlResult::AcceptanceDisposition(
-                true,
-                "compatible".into(),
-                None,
-                Some(cutoff),
-                full,
-                part,
-                None,
-            )),
+            Ok(ControlResult::Validation(ValidationOutcome {
+                compatible: true,
+                verdict: "compatible".into(),
+                validated_at_ms: Some(cutoff),
+                intent,
+                audit: None,
+            })),
         )
         .unwrap();
     assert!(
@@ -424,15 +460,22 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
     let mut actions = ControlActions::default();
     tree.schedule(ControlOperation::Validate(candidate.clone()), &mut actions);
     let id = actions.operations[0].0;
-    let delivery = tree.complete_work(id, Ok(ControlResult::AcceptanceDisposition(
-        false, "incompatible".into(), None, None, false,
-        Some(json!({"intent":"Yield", "results":[]})), None,
-    ))).unwrap();
+    let delivery = tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
+        compatible: false,
+        verdict: "incompatible".into(),
+        validated_at_ms: None,
+        intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield", "results":[]}))),
+        audit: None,
+    }))).unwrap();
     assert!(matches!(delivery.commands.as_slice(), [AgentCommand::ResolvePending { branch_id, outcome: Some(outcome), .. }]
         if branch_id == "authority" && outcome["phase"] == "continue"));
     assert!(!tree.branches[&candidate].allow_promote);
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Running);
-    assert!(tree.active_actions[&candidate].contains_key("verify"));
+    assert!(
+        tree.branches[&candidate]
+            .active_actions
+            .contains_key("verify")
+    );
     assert!(!tree.can_promote(&candidate, true));
     assert!(tree.accept_candidate(&candidate).is_err());
     assert!(!tree.candidate_due(&candidate));
@@ -459,10 +502,13 @@ fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     let actions = tree.progress(&capabilities).unwrap();
     let validation = actions.operations.iter().find(|(_, operation)|
         matches!(operation, ControlOperation::Validate(id) if id == &candidate)).unwrap().0;
-    let delivery = tree.complete_work(validation, Ok(ControlResult::AcceptanceDisposition(
-        false, "incompatible".into(), None, None, false,
-        Some(json!({"intent": "Yield", "results": []})), None,
-    ))).unwrap();
+    let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+        compatible: false,
+        verdict: "incompatible".into(),
+        validated_at_ms: None,
+        intent: DispositionIntent::Yield(partial_disposition(json!({"intent": "Yield", "results": []}))),
+        audit: None,
+    }))).unwrap();
     assert!(delivery.commands.is_empty());
     assert!(delivery.records.is_empty());
     assert!(!tree.yield_pending(&candidate));
@@ -516,10 +562,13 @@ fn check_stopped_yield_batch(finishing: bool) {
     assert!(!tree.candidate_due(&candidate));
     let mut actions = ControlActions::default();
     tree.schedule(ControlOperation::Dispose(candidate.clone(), "preempted".into()), &mut actions);
-    let delivery = tree.complete_work(actions.operations[0].0, Ok(ControlResult::AcceptanceDisposition(
-        false, "incompatible".into(), None, None, false,
-        Some(json!({"intent":"Salvage", "results":[{"id":"first", "files":[], "notification":"first output"}]})), None,
-    ))).unwrap();
+    let delivery = tree.complete_work(actions.operations[0].0, Ok(ControlResult::Validation(ValidationOutcome {
+        compatible: false,
+        verdict: "incompatible".into(),
+        validated_at_ms: None,
+        intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage", "results":[{"id":"first", "files":[], "notification":"first output"}]}))),
+        audit: None,
+    }))).unwrap();
     assert!(delivery.commands.is_empty());
     if finishing {
         tree.finish_task();
@@ -530,15 +579,18 @@ fn check_stopped_yield_batch(finishing: bool) {
     let actions = tree.progress(&capabilities).unwrap();
     let validation = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Validate(id) if id == &candidate)).unwrap().0;
     assert!(!actions.commands.iter().any(|op| matches!(op, AgentCommand::ResolvePending { operation_id, .. } if operation_id == "next-model")));
-    let delivery = tree.complete_work(validation, Ok(ControlResult::AcceptanceDisposition(
-        false, "incompatible".into(), None, None, false,
-        Some(json!({"intent":"Salvage", "results":[
+    let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+        compatible: false,
+        verdict: "incompatible".into(),
+        validated_at_ms: None,
+        intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage", "results":[
             {"id":"first", "files":[], "notification":"Tool reference\nfirst\noutput"},
             {"id":"second", "files":[], "notification":"Tool reference\nsecond…"},
             {"id":"third", "files":[], "notification":"Reference\nthird output"}
-        ]})), None,
-    ))).unwrap();
-    let notices = &tree.yielded_results["authority"];
+        ]}))),
+        audit: None,
+    }))).unwrap();
+    let notices = &tree.branches["authority"].yielded_results;
     assert!(notices[0].get("notification").is_none());
     assert_eq!(notices[1]["notification"], "Tool reference\nsecond…");
     assert_eq!(notices[2]["notification"], "Reference\nthird output");
@@ -583,10 +635,13 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     assert!(!tree.chances.contains_key("chance-3"));
     assert!(actions.commands.is_empty());
     let validation = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Validate(id) if id == &candidate)).unwrap().0;
-    let delivery = tree.complete_work(validation, Ok(ControlResult::AcceptanceDisposition(
-        false, "incompatible".into(), None, None, false,
-        Some(json!({"intent":"Yield", "results":[{"id":"read", "files":[], "notification":"new output"}]})), None,
-    ))).unwrap();
+    let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+        compatible: false,
+        verdict: "incompatible".into(),
+        validated_at_ms: None,
+        intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield", "results":[{"id":"read", "files":[], "notification":"new output"}]}))),
+        audit: None,
+    }))).unwrap();
     assert!(matches!(delivery.commands.as_slice(), [AgentCommand::ResolvePending { outcome: Some(outcome), .. }]
         if outcome["notification"] == "new output"));
     let progressed = tree.progress(&capabilities).unwrap();

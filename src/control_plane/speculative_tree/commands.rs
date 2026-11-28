@@ -2,98 +2,6 @@
 use super::*;
 
 impl SpeculativeTree {
-    pub fn drain_ui_commands(&mut self) -> Vec<AgentCommand> {
-        std::mem::take(&mut self.ui_commands)
-    }
-
-    pub(super) fn close_ui_prompt(&mut self, id: &str, cancelled: bool, reason: Option<String>) {
-        if let Some((branch_id, _, visible)) = self.ui_prompts.remove(id) {
-            if visible {
-                self.pending_observations.push(
-                    crate::control_plane::observation::ObservationContent::UiPromptResolved {
-                        branch_id,
-                        prompt_id: id.into(),
-                        cancelled,
-                        reason,
-                    },
-                );
-            }
-        }
-    }
-
-    pub(super) fn cancel_ui_prompts(&mut self, branch: Option<&str>, reason: &str) {
-        let ids: Vec<_> = self
-            .ui_prompts
-            .iter()
-            .filter(|(_, (owner, _, _))| branch.is_none_or(|branch| owner == branch))
-            .map(|(id, (owner, _, _))| (id.clone(), owner.clone()))
-            .collect();
-        for (prompt_id, branch_id) in ids {
-            self.close_ui_prompt(&prompt_id, true, Some(reason.into()));
-            self.ui_commands.push(AgentCommand::UiPromptAnswer {
-                branch_id,
-                prompt_id,
-                answer: Value::Null,
-                cancelled: true,
-                reason: Some(reason.into()),
-            });
-        }
-    }
-
-    pub fn answer_ui_prompt(
-        &mut self,
-        prompt_id: String,
-        answer: Value,
-        cancelled: bool,
-    ) -> io::Result<AgentCommand> {
-        let (branch_id, prompt, _) = self
-            .ui_prompts
-            .get(&prompt_id)
-            .ok_or_else(|| invalid_input("Unknown, already answered or cancelled prompt_id"))?;
-        if self.stopping || self.authority_branch_id.as_ref() != Some(branch_id) {
-            return Err(invalid_input(
-                "Prompt does not belong to the current authority",
-            ));
-        }
-        if !cancelled
-            && !match prompt.kind.as_str() {
-                "confirm" => answer.is_boolean(),
-                "select" => answer
-                    .as_str()
-                    .is_some_and(|s| prompt.options.iter().any(|o| o == s)),
-                "input" | "editor" => answer.is_string(),
-                _ => false,
-            }
-        {
-            return Err(invalid_input("Invalid answer for this prompt"));
-        }
-        let branch_id = branch_id.clone();
-        self.close_ui_prompt(&prompt_id, cancelled, None);
-        Ok(AgentCommand::UiPromptAnswer {
-            branch_id,
-            prompt_id,
-            answer,
-            cancelled,
-            reason: None,
-        })
-    }
-
-    pub fn get_commands(&mut self, request_id: String) -> io::Result<Option<AgentCommand>> {
-        let branch_id = self
-            .authority_branch_id
-            .clone()
-            .ok_or_else(|| invalid_input("No authority session"))?;
-        if let Some(commands) = &self.command_catalog {
-            self.pending_observations.push(
-                crate::control_plane::observation::ObservationContent::CommandsListed {
-                    branch_id,
-                    request_id,
-                    commands: commands.clone(),
-                },
-            );
-        }
-        Ok(None)
-    }
     pub(crate) fn dispatch_checkpoint(&self) -> (u64, u64) {
         (self.next_command_id, self.next_work)
     }
@@ -154,8 +62,8 @@ impl SpeculativeTree {
     }
 
     pub fn input_ready(&self) -> bool {
-        !self.task_finishing
-            && !self.stopping
+        !self.task_finishing()
+            && !self.is_stopping()
             && self.queued_prompts.is_empty()
             && self.authority_ready()
             && !self.authority_running()
@@ -166,8 +74,8 @@ impl SpeculativeTree {
     }
 
     pub fn continue_authority(&mut self, prompt: String) -> io::Result<Option<AgentCommand>> {
-        if self.task_finishing
-            || self.stopping
+        if self.task_finishing()
+            || self.is_stopping()
             || !self.authority_ready()
             || self.authority_running()
             || self
@@ -182,10 +90,6 @@ impl SpeculativeTree {
         Ok(Some(AgentCommand::Prompt { branch_id, prompt }))
     }
 
-    pub fn is_stopping(&self) -> bool {
-        self.stopping
-    }
-
     pub(super) fn startup_deadlines(&self) -> impl Iterator<Item = (&str, u64)> {
         self.branches.values().filter_map(|branch| {
             let deadline = branch.startup_deadline?;
@@ -197,7 +101,7 @@ impl SpeculativeTree {
 
     pub fn check_command_deadlines(&mut self) -> io::Result<()> {
         if self
-            .shutdown_deadline
+            .shutdown_deadline()
             .is_some_and(|deadline| deadline <= now_ms())
         {
             return Err(io::Error::new(
@@ -205,7 +109,7 @@ impl SpeculativeTree {
                 "Agent shutdown incomplete: cleanup or connection drain timed out",
             ));
         }
-        if self.stopping {
+        if self.is_stopping() {
             // Keep accepting late receipts while the shutdown deadline governs draining.
             return Ok(());
         }
@@ -236,13 +140,13 @@ impl SpeculativeTree {
 
     pub fn interrupt(&mut self) -> io::Result<Vec<AgentCommand>> {
         self.pending_model_admission = None;
-        self.yield_boundary_results.clear();
-        self.cancel_ui_prompts(None, "Execution interrupted");
+        self.clear_yield_boundaries();
+        self.record_session_interruption(None, "Execution interrupted");
         self.queued_prompts.clear();
-        if let Some((_, record)) = self.pending_acceptance.as_mut()
-            && record.get("outcome").is_none()
+        if let Some(pending) = self.pending_acceptance.as_mut()
+            && pending.request().is_some()
         {
-            record["interrupted"] = Value::Bool(true);
+            pending.interrupted = true;
         }
         let waits: Vec<_> = self.chances.values().filter(|chance| chance.wait.is_some())
             .map(|chance| chance.chance_id.clone()).collect();
@@ -277,21 +181,11 @@ impl SpeculativeTree {
 
     pub(super) fn acceptance_in_flight(&self) -> bool {
         self.work_operations().any(|work| match work {
-            ControlOperation::Promote(_, record) => record.get("full").is_some(),
+            ControlOperation::Promote(_, Promotion::Suspended(_)) => true,
             ControlOperation::SuspendAcceptance(_) | ControlOperation::ResumeAcceptance(_) => true,
             _ => false,
         })
-            || self.pending_acceptance.as_ref().is_some_and(|(_, record)| record.get("outcome").is_some())
-    }
-
-    pub fn begin_shutdown(&mut self) -> io::Result<Vec<AgentCommand>> {
-        self.cancel_ui_prompts(None, "Session shutdown");
-        if !self.stopping {
-            self.stopping = true;
-            self.shutdown_deadline = Some(now_ms() + 10_000);
-            self.queued_prompts.clear();
-        }
-        self.shutdown_cleanup()
+            || self.pending_acceptance.as_ref().is_some_and(|pending| matches!(pending.stage, AcceptanceStage::Committing { .. }))
     }
 
     pub(super) fn shutdown_cleanup(&mut self) -> io::Result<Vec<AgentCommand>> {
@@ -406,8 +300,7 @@ impl SpeculativeTree {
             _ => Some(true),
         };
         let configuration = BTreeMap::new();
-        self.pending_observations
-            .push(ObservationContent::EnvironmentChanged {
+        self.observe(ObservationContent::EnvironmentChanged {
                 branch_id: branch_id.into(),
                 state,
                 independent_instance,
@@ -415,8 +308,7 @@ impl SpeculativeTree {
                 configuration,
             });
         if state == RuntimeExecutionState::Cleaned {
-            self.pending_observations
-                .push(ObservationContent::EnvironmentCleaned {
+            self.observe(ObservationContent::EnvironmentCleaned {
                     branch_id: branch_id.into(),
                     succeeded: true,
                     reason: Some("Runtime environment cleanup confirmed".into()),

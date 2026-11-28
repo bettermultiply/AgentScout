@@ -28,17 +28,16 @@ impl Drop for Worker {
     }
 }
 
+pub(super) fn runner_script(manifest: &Value) -> io::Result<String> {
+    Ok(format!("import json\nMANIFEST = json.loads({})\n{RUNNER}",
+        serde_json::to_string(&manifest.to_string())?))
+}
+
 impl Worker {
     pub fn start(manifest: &Value, python: &Path) -> io::Result<Self> {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("runner.py");
-        std::fs::write(
-            &path,
-            format!(
-                "import json\nMANIFEST = json.loads({})\n{RUNNER}",
-                serde_json::to_string(&manifest.to_string())?
-            ),
-        )?;
+        std::fs::write(&path, runner_script(manifest)?)?;
         let (pipe, remote) = UnixStream::pair()?;
         let input = remote.try_clone()?;
         let reader = pipe.try_clone()?;

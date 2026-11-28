@@ -45,9 +45,11 @@ fn policy_state_versions_reject_an_async_write_even_after_the_value_is_restored(
         tree.schedule(ControlOperation::Rebalance, &mut scheduled);
         tree.complete_work(scheduled.operations.last().unwrap().0, patch(value)).unwrap();
     }
+    assert_eq!(tree.branches["authority"].policy_state["key"], json!(0));
     let mut tree: SpeculativeTree = serde_json::from_value(serde_json::to_value(tree).unwrap()).unwrap();
+    assert!(tree.branches["authority"].policy_state.is_empty());
     tree.complete_work(stale, patch(99)).unwrap();
-    assert_eq!(tree.policy_state["authority"]["key"], json!(0));
+    assert!(tree.branches["authority"].policy_state.is_empty());
 }
 
 #[test]
@@ -56,6 +58,16 @@ fn command_results_require_exact_pending_identity_and_are_consumed() {
     tree.branches.insert(
         "parent".into(),
         BranchRecord {
+            active_actions: Default::default(),
+            action_facts: Default::default(),
+            speculation: Default::default(),
+            model_usage: Default::default(),
+            tool_finished_at_ms: Default::default(),
+            policy_state: Default::default(),
+            yielded_results: Default::default(),
+            yield_boundary_results: Default::default(),
+            deferred_validation: Default::default(),
+            extent_disposed: Default::default(),
             branch_id: "parent".into(),
             environment_id: Some("environment-parent".into()),
             parent_branch_id: None,
@@ -77,6 +89,16 @@ fn command_results_require_exact_pending_identity_and_are_consumed() {
     tree.branches.insert(
         "candidate".into(),
         BranchRecord {
+            active_actions: Default::default(),
+            action_facts: Default::default(),
+            speculation: Default::default(),
+            model_usage: Default::default(),
+            tool_finished_at_ms: Default::default(),
+            policy_state: Default::default(),
+            yielded_results: Default::default(),
+            yield_boundary_results: Default::default(),
+            deferred_validation: Default::default(),
+            extent_disposed: Default::default(),
             branch_id: "candidate".into(),
             environment_id: Some("environment-candidate".into()),
             parent_branch_id: Some("parent".into()),
@@ -145,6 +167,8 @@ fn command_results_require_exact_pending_identity_and_are_consumed() {
 }
 #[test]
 fn text_prompts_wait_for_authority_and_cached_commands_survive_authority_change() {
+    use crate::control_plane::coordination::{execution::project_tree_events, interaction::Interaction};
+    use crate::control_plane::gateway::agent::protocol::UiPrompt;
     use crate::control_plane::observation::ObservationContent;
     use serde_json::json;
     let mut tree = tree();
@@ -153,8 +177,10 @@ fn text_prompts_wait_for_authority_and_cached_commands_survive_authority_change(
     candidate.branch_id = "candidate".into();
     candidate.role = BranchRole::Candidate;
     tree.branches.insert("candidate".into(), candidate);
-    tree.drain_observations();
-    tree.handle_message(AgentMessage::UiPromptRequested {
+    let mut interaction = Interaction::default();
+    project_tree_events(&mut tree, &mut interaction);
+    interaction.drain_observations();
+    interaction.agent(&tree, AgentMessage::UiPromptRequested {
         branch_id: "candidate".into(),
         prompt_id: "question".into(),
         prompt: UiPrompt {
@@ -165,35 +191,34 @@ fn text_prompts_wait_for_authority_and_cached_commands_survive_authority_change(
             placeholder: None,
             prefill: Some("one\ntwo".into()),
         },
-    })
-    .unwrap();
-    assert!(tree.drain_observations().is_empty());
+    });
+    assert!(interaction.drain_observations().is_empty());
     assert!(
-        tree.answer_ui_prompt("question".into(), json!("answer"), false)
+        interaction.answer_ui_prompt(&tree, "question".into(), json!("answer"), false)
             .is_err()
     );
-    tree.handle_message(AgentMessage::CommandsListed {
+    interaction.agent(&tree, AgentMessage::CommandsListed {
         branch_id: "authority".into(),
         request_id: "startup".into(),
         commands: json!([{"name":"loaded"}]),
-    })
-    .unwrap();
+    });
     tree.change_authority("candidate").unwrap();
-    assert!(tree.drain_observations().iter().any(|o| matches!(o, ObservationContent::UiPromptRequested { prompt_id, .. } if prompt_id == "question")));
+    project_tree_events(&mut tree, &mut interaction);
+    assert!(interaction.drain_observations().iter().any(|o| matches!(o, ObservationContent::UiPromptRequested { prompt_id, .. } if prompt_id == "question")));
     assert!(
-        tree.answer_ui_prompt("question".into(), json!(true), false)
+        interaction.answer_ui_prompt(&tree, "question".into(), json!(true), false)
             .is_err()
     );
     assert!(
-        matches!(tree.answer_ui_prompt("question".into(), json!("one\ntwo"), false).unwrap(), AgentCommand::UiPromptAnswer { answer, cancelled: false, .. } if answer == json!("one\ntwo"))
+        matches!(interaction.answer_ui_prompt(&tree, "question".into(), json!("one\ntwo"), false).unwrap(), AgentCommand::UiPromptAnswer { answer, cancelled: false, .. } if answer == json!("one\ntwo"))
     );
     assert!(
-        tree.answer_ui_prompt("question".into(), json!("late"), false)
+        interaction.answer_ui_prompt(&tree, "question".into(), json!("late"), false)
             .is_err()
     );
-    assert!(tree.get_commands("reconnect".into()).unwrap().is_none());
-    assert!(tree.drain_observations().iter().any(|o| matches!(o, ObservationContent::CommandsListed { branch_id, commands, .. } if branch_id == "candidate" && commands[0]["name"] == "loaded")));
-    tree.handle_message(AgentMessage::UiPromptRequested {
+    assert!(interaction.get_commands(&tree, "reconnect".into()).is_ok());
+    assert!(interaction.drain_observations().iter().any(|o| matches!(o, ObservationContent::CommandsListed { branch_id, commands, .. } if branch_id == "candidate" && commands[0]["name"] == "loaded")));
+    interaction.agent(&tree, AgentMessage::UiPromptRequested {
         branch_id: "candidate".into(),
         prompt_id: "cancel".into(),
         prompt: UiPrompt {
@@ -204,12 +229,12 @@ fn text_prompts_wait_for_authority_and_cached_commands_survive_authority_change(
             placeholder: None,
             prefill: None,
         },
-    })
-    .unwrap();
+    });
     tree.change_authority("authority").unwrap();
-    assert!(tree.drain_ui_commands().iter().any(|c| matches!(c, AgentCommand::UiPromptAnswer { prompt_id, cancelled: true, .. } if prompt_id == "cancel")));
+    project_tree_events(&mut tree, &mut interaction);
+    assert!(interaction.drain_ui_commands().iter().any(|c| matches!(c, AgentCommand::UiPromptAnswer { prompt_id, cancelled: true, .. } if prompt_id == "cancel")));
     assert!(
-        tree.answer_ui_prompt("cancel".into(), json!("late"), false)
+        interaction.answer_ui_prompt(&tree, "cancel".into(), json!("late"), false)
             .is_err()
     );
 }

@@ -60,7 +60,7 @@ impl SpeculativeTree {
         let chance_record = self.chance_mut(chance_id)?;
         chance_record.proposals.push(proposal.clone());
         chance_record.branch_ids.push(branch_id.clone());
-        self.pending_observations.push(
+        self.observe(
             crate::control_plane::observation::ObservationContent::ProposalAdded {
                 chance_id: chance_id.into(),
                 proposal,
@@ -142,10 +142,14 @@ impl SpeculativeTree {
             return false;
         }
         if !branch.allow_promote {
-            return (branch.is_decidable() || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
-                && (self.task_finishing || self.chance_parent(branch).is_some_and(|parent| {
-                    self.pending_model_admission.as_ref().is_some_and(|(owner, ..)| owner == parent)
-                }))
+            return (branch.is_decidable()
+                || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
+                && (self.task_finishing()
+                    || self.chance_parent(branch).is_some_and(|parent| {
+                        self.pending_model_admission
+                            .as_ref()
+                            .is_some_and(|(owner, ..)| owner == parent)
+                    }))
                 && self.yield_pending(candidate);
         }
         let outcome = self.candidate_outcome(candidate);
@@ -179,12 +183,14 @@ impl SpeculativeTree {
         });
         (outcome.is_some() || held_proposal)
             && branch.is_decidable()
-            && !self.deferred_validations.get(candidate)
+            && !branch
+                .deferred_validation
+                .as_ref()
                 .is_some_and(|saved| self.validation_deferred(candidate, saved))
     }
 
     pub(crate) fn candidate_model_fact(&self, candidate: &str) -> Option<&ActionFinishedFact> {
-        let facts = self.action_facts.get(candidate)?;
+        let facts = &self.branches.get(candidate)?.action_facts;
         facts.values().filter(|fact| fact.action_kind == ActionKind::ModelInference)
             .min_by_key(|fact| (fact.timestamp_ms, fact.action_id.as_str()))
     }
@@ -219,8 +225,9 @@ impl SpeculativeTree {
         };
         let parent = &chance.parent_branch_id;
         let origin_finished = self
-            .action_facts
+            .branches
             .get(parent)
+            .map(|branch| &branch.action_facts)
             .and_then(|facts| facts.get(&chance.operation_id));
         let cutoff = origin_finished
             .map(|origin| origin.timestamp_ms)
@@ -235,14 +242,19 @@ impl SpeculativeTree {
         let Some(cutoff) = cutoff else { return false };
         !self.authority_advanced_past(candidate)
             && !self
-                .active_actions
+                .branches
                 .get(parent)
+                .map(|branch| &branch.active_actions)
                 .is_some_and(|actions| actions.keys().any(|id| id != &chance.operation_id))
-            && !self.action_facts.get(parent).is_some_and(|facts| {
-                facts
-                    .values()
-                    .any(|fact| fact.action_id != chance.operation_id && fact.timestamp_ms > cutoff)
-            })
+            && !self
+                .branches
+                .get(parent)
+                .map(|branch| &branch.action_facts)
+                .is_some_and(|facts| {
+                    facts.values().any(|fact| {
+                        fact.action_id != chance.operation_id && fact.timestamp_ms > cutoff
+                    })
+                })
     }
 
     pub(crate) fn chance_parent(&self, candidate: &BranchRecord) -> Option<&str> {
@@ -318,21 +330,27 @@ impl SpeculativeTree {
         Some((&chance.operation_id, chance.authority_outcome.as_ref()?["tool_calls"].as_array()?))
     }
 
-    pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &Value) -> bool {
+    pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((_, calls)) = self.tool_reuse_boundary(candidate) else { return false };
-        let Some(mappings) = mappings.as_array() else { return false };
         mappings.iter().all(|mapping| {
-            mapping["source_action_id"].as_str().and_then(|id| {
-                self.action_facts.get(&candidate.branch_id)?.get(id)
-            }).is_some_and(|fact| fact.action_kind == ActionKind::ToolExecution
-                && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
-                && fact.result.is_some())
-                && calls.iter().filter(|call| call["id"] == mapping["target_action_id"]).count() == 1
+            candidate.action_facts.get(&mapping.source_action_id)
+                .is_some_and(|fact| {
+                    fact.action_kind == ActionKind::ToolExecution
+                        && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                        && fact.result.is_some()
+                })
+                && calls
+                    .iter()
+                    .filter(|call| call["id"] == mapping.target_action_id)
+                    .count()
+                    == 1
         })
     }
 
     pub(crate) fn pending_partial_acceptance(&self, candidate: &str) -> bool {
-        self.pending_acceptance.as_ref().is_some_and(|(id, record)| id == candidate && record["full"] == false)
+        self.pending_acceptance.as_ref().filter(|pending| pending.branch_id == candidate)
+            .and_then(PendingAcceptance::request)
+            .is_some_and(|request| matches!(request.kind, AcceptanceKind::Part(_)))
     }
 
     fn acceptance_busy(&self) -> bool {
@@ -383,7 +401,7 @@ impl SpeculativeTree {
     pub(crate) fn candidate_summary(&self, branch: &BranchRecord) -> Value {
         let proposal = self.branch_proposal(&branch.branch_id);
         let mut counts = BTreeMap::new();
-        for fact in self.action_facts.get(&branch.branch_id).into_iter().flatten().map(|(_, fact)| fact) {
+        for fact in branch.action_facts.values() {
             if fact.action_kind == ActionKind::ToolExecution
                 && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
                 && let Some(name) = fact.result.as_ref().and_then(|v| v["tool_name"].as_str())
@@ -406,16 +424,7 @@ impl SpeculativeTree {
         if self.branches.get(branch_id).is_some_and(|branch| branch.chance_id.is_some()) {
             self.task_branches.push(self.candidate_summary(&self.branches[branch_id]));
         }
-        self.policy_state.remove(branch_id);
         self.transcripts.remove(branch_id);
-        self.yielded_results.remove(branch_id);
-        self.active_actions.remove(branch_id);
-        self.action_facts.remove(branch_id);
-        self.speculations.remove(branch_id);
-        self.extent_disposals.remove(branch_id);
-        self.deferred_validations.remove(branch_id);
-        self.model_usage.remove(branch_id);
-        self.tool_finished_at_ms.remove(branch_id);
         self.branches
             .remove(branch_id)
             .ok_or_else(|| invalid_input("branch does not exist"))
@@ -471,7 +480,7 @@ impl SpeculativeTree {
                 || (after_acceptance && id == branch_id && status == BranchStatus::Promoting)
             {
                 self.change_status(&id, BranchStatus::Discarded, reason)?;
-                self.deferred_validations.remove(&id);
+                self.branches.get_mut(&id).unwrap().deferred_validation = None;
                 commands.push(self.make_discard_command(&id)?);
                 chance_ids.extend(self.branch(&id)?.chance_id.clone());
             }

@@ -1,9 +1,11 @@
 
+mod acceptance;
 mod actions;
 mod candidates;
 mod chances;
 mod commands;
 mod messages;
+mod task;
 mod settlement;
 mod transcripts;
 mod tree;
@@ -15,12 +17,21 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::observation::ObservationContent;
+
 use crate::control_plane::gateway::agent::protocol::{
     ActionKind, ActionStatus, AgentCommand, AgentMessage, BlockedReason, BranchRole,
-    CommandOperation, CommandStatus, UiPrompt,
+    CommandOperation, CommandStatus,
 };
 
 use crate::control_plane::policy::{Launch, LaunchMode};
+
+use acceptance::{AcceptanceStage, PendingAcceptance};
+pub use acceptance::{
+    AcceptanceKind, AcceptanceRequest, DispositionIntent, NotifiedResult, PartialDisposition,
+    PartialSelection, Promotion, ToolReuse,
+    ValidationOutcome, ValidationVerdict,
+};
 
 pub use actions::{ControlActions, ControlOperation, ControlResult, ToolPending};
 
@@ -159,7 +170,7 @@ pub enum RuntimeExecutionState {
     Failed,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BranchRecord {
     #[serde(default)]
     pub(crate) version: u64,
@@ -192,6 +203,26 @@ pub struct BranchRecord {
     pub(crate) cleanup_state: CleanupState,
     #[serde(default)]
     pub(crate) execution_state: BranchExecutionState,
+    #[serde(skip)]
+    pub(crate) active_actions: BTreeMap<String, ActionRecord>,
+    #[serde(skip)]
+    pub(crate) action_facts: BTreeMap<String, ActionFinishedFact>,
+    #[serde(skip)]
+    pub(crate) speculation: Option<SpeculationRecord>,
+    #[serde(skip)]
+    pub(crate) model_usage: Vec<ModelUsageFact>,
+    #[serde(skip)]
+    pub(crate) tool_finished_at_ms: BTreeMap<String, u64>,
+    #[serde(skip)]
+    pub(crate) policy_state: serde_json::Map<String, Value>,
+    #[serde(skip)]
+    pub(crate) yielded_results: Vec<Value>,
+    #[serde(skip)]
+    pub(crate) yield_boundary_results: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    deferred_validation: Option<actions::DeferredValidation>,
+    #[serde(skip)]
+    pub(crate) extent_disposed: bool,
 }
 
 impl BranchRecord {
@@ -332,11 +363,6 @@ pub struct SpeculativeTree {
     pub(crate) branches: BTreeMap<String, BranchRecord>,
     #[serde(default)]
     pub(crate) chances: BTreeMap<String, ChanceRecord>,
-    /// Only live actions are retained; completed facts belong to the Ledger.
-    #[serde(default)]
-    pub(crate) active_actions: BTreeMap<String, BTreeMap<String, ActionRecord>>,
-    #[serde(default)]
-    pub(crate) action_facts: BTreeMap<String, BTreeMap<String, ActionFinishedFact>>,
     #[serde(default)]
     pub(crate) task_branches: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -358,28 +384,18 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pending_work: BTreeMap<u64, actions::PendingWork>,
     #[serde(default)]
-    pending_acceptance: Option<(String, Value)>,
+    pending_acceptance: Option<PendingAcceptance>,
     #[serde(default)]
     retained_source_environments: BTreeSet<String>,
-    #[serde(default)]
-    deferred_validations: BTreeMap<String, actions::DeferredValidation>,
     // The Authority model request remains parked until completed candidate results are settled.
     #[serde(default)]
     pending_model_admission: Option<(String, String, AgentMessage)>,
-    #[serde(default)]
-    pub(crate) yield_boundary_results: BTreeMap<String, BTreeSet<String>>,
     #[serde(default)]
     capability_revision: u64,
     #[serde(default)]
     authority_version: u64,
     #[serde(default)]
     candidate_version: u64,
-    #[serde(default)]
-    pub(crate) speculations: BTreeMap<String, SpeculationRecord>,
-    #[serde(default)]
-    pub(crate) model_usage: BTreeMap<String, Vec<ModelUsageFact>>,
-    #[serde(default)]
-    pub(crate) tool_finished_at_ms: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
     next_work: u64,
     #[serde(default = "first_id")]
@@ -391,35 +407,18 @@ pub struct SpeculativeTree {
     #[serde(skip)]
     pub(crate) rebalance_disabled: bool,
     rebalance_epoch: Option<u64>,
-    extent_disposals: BTreeSet<String>,
-    #[serde(default)]
-    stopping: bool,
-    #[serde(default)]
-    task_finishing: bool,
-    #[serde(default)]
-    shutdown_deadline: Option<u64>,
+    #[serde(skip)]
+    task: task::TaskLifecycle,
     #[serde(default = "first_id")]
     next_generation: u64,
     #[serde(default = "first_id")]
     next_command_id: u64,
     #[serde(skip)]
-    pending_observations: Vec<crate::control_plane::observation::ObservationContent>,
-    #[serde(skip)]
-    ui_prompts: BTreeMap<String, (String, UiPrompt, bool)>,
-    #[serde(default)]
-    command_catalog: Option<Value>,
-    #[serde(skip)]
-    ui_commands: Vec<AgentCommand>,
-    #[serde(skip)]
-    command_queries: BTreeMap<String, String>,
+    pending_events: Vec<TreeEvent>,
     #[serde(skip)]
     pending_records: Vec<Value>,
     #[serde(default)]
     transcripts: transcripts::Transcripts,
-    #[serde(default)]
-    pub(crate) policy_state: BTreeMap<String, serde_json::Map<String, Value>>,
-    #[serde(default)]
-    pub(crate) yielded_results: BTreeMap<String, Vec<Value>>,
     #[serde(default)]
     pub(crate) agent_launch: Option<crate::protocol::contract::AgentLaunch>,
 }
@@ -434,8 +433,6 @@ impl SpeculativeTree {
             authority_branch_id: None,
             branches: BTreeMap::new(),
             chances: BTreeMap::new(),
-            active_actions: BTreeMap::new(),
-            action_facts: BTreeMap::new(),
             task_branches: Vec::new(),
             capability_view: None,
             local_policy_digest: None,
@@ -448,36 +445,22 @@ impl SpeculativeTree {
             pending_work: BTreeMap::new(),
             pending_acceptance: None,
             retained_source_environments: BTreeSet::new(),
-            deferred_validations: BTreeMap::new(),
             pending_model_admission: None,
-            yield_boundary_results: BTreeMap::new(),
             capability_revision: 0,
             authority_version: 0,
             candidate_version: 0,
-            speculations: BTreeMap::new(),
-            model_usage: BTreeMap::new(),
-            tool_finished_at_ms: BTreeMap::new(),
             next_work: 1,
             next_chance: 1,
             epoch: 0,
             select_epoch: None,
             rebalance_disabled: false,
             rebalance_epoch: None,
-            extent_disposals: BTreeSet::new(),
-            stopping: false,
-            task_finishing: false,
-            shutdown_deadline: None,
+            task: Default::default(),
             next_generation: 1,
             next_command_id: 1,
-            pending_observations: Vec::new(),
-            ui_prompts: BTreeMap::new(),
-            command_catalog: None,
-            ui_commands: Vec::new(),
-            command_queries: BTreeMap::new(),
+            pending_events: Vec::new(),
             pending_records: Vec::new(),
             transcripts: Default::default(),
-            policy_state: BTreeMap::new(),
-            yielded_results: BTreeMap::new(),
             agent_launch: None,
         }
     }
@@ -570,3 +553,18 @@ fn first_id() -> u64 {
 
 #[cfg(test)]
 mod tests;
+
+// Keep lifecycle changes and tool outcomes ordered with the observations they accompany.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum TreeEvent {
+    Observation(ObservationContent),
+    SessionInterrupted {
+        branch_id: Option<String>,
+        reason: &'static str,
+    },
+    AuthorityToolOutcome {
+        branch_id: String,
+        action_id: String,
+        evidence: Value,
+    },
+}
