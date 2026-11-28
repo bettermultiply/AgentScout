@@ -114,31 +114,6 @@ impl Transcripts {
         history.inherited = None;
     }
 
-    pub(super) fn validate(&self, branches: &BTreeMap<String, BranchRecord>) -> io::Result<()> {
-        let valid = self.0.iter().all(|(id, history)| {
-            let prefix_len = history.inherited_len();
-            if let Some(parent) = &history.inherited {
-                prefix_len > 0
-                    && prefix_len.checked_add(history.entries.len()).is_some()
-                    && self.0.get(parent).is_some_and(|prefix| {
-                        prefix.inherited_len().saturating_add(prefix.entries.len()) >= prefix_len
-                    })
-                    && branches
-                        .get(id)
-                        .zip(branches.get(parent))
-                        .is_some_and(|(child, parent)| parent.generation < child.generation)
-            } else {
-                history
-                    .fork_len
-                    .is_none_or(|len| len <= history.entries.len())
-            }
-        });
-        if !valid {
-            return Err(invalid_input("invalid recovery transcript prefix"));
-        }
-        Ok(())
-    }
-
     pub(super) fn remove(&mut self, branch: &str) {
         let children: Vec<_> = self
             .0
@@ -154,9 +129,6 @@ impl Transcripts {
 }
 
 impl SpeculativeTree {
-    pub(crate) fn validate_recovery_transcripts(&self) -> io::Result<()> {
-        self.transcripts.validate(&self.branches)
-    }
     pub(crate) fn transcript_history(&self, branch: &str) -> impl Iterator<Item = &Value> {
         self.transcripts.history(branch)
     }
@@ -201,7 +173,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn candidate_transcript_shares_frozen_prefix_across_recovery_and_removal() {
+    fn candidate_transcript_shares_frozen_prefix_after_parent_removal() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("root", "").unwrap();
         tree.handle_message(AgentMessage::BranchStarted {
@@ -247,23 +219,19 @@ mod tests {
         tree.transcripts
             .append(grandchild.clone(), json!("grandchild entry"));
 
-        let mut restored: SpeculativeTree =
-            serde_json::from_value(serde_json::to_value(&tree).unwrap()).unwrap();
-        restored.validate_recovery_transcripts().unwrap();
         let recent = |tree: &SpeculativeTree, n| {
             tree.recent_transcript(&grandchild, n)
                 .cloned()
                 .collect::<Vec<_>>()
         };
         assert_eq!(
-            recent(&restored, 2),
+            recent(&tree, 2),
             [json!("grandchild entry"), json!("child entry")]
         );
         // Archive the transcript independently of the structural branch links.
-        restored.transcripts.remove("root");
-        restored.validate_recovery_transcripts().unwrap();
+        tree.transcripts.remove("root");
         assert_eq!(
-            recent(&restored, 3),
+            recent(&tree, 3),
             [
                 json!("grandchild entry"),
                 json!("child entry"),
@@ -271,7 +239,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            restored.transcript_delta(&child, None),
+            tree.transcript_delta(&child, None),
             [json!("child entry"), json!("late child")]
         );
     }

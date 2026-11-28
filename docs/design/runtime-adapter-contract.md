@@ -76,7 +76,7 @@ control plane 与 runtime proxy 之间的交互使用 Runtime 创建的环境标
 
 ### 3.1 身份与关联
 
-建立初始 Environment 的请求不携带预定环境身份；派生请求携带 Parent 的 `environment_id`、环境基准和启动参数。创建成功的结果中，`environment_id` 表示新建 Environment，而非 Parent。control plane 收到结果后绑定 `BranchRecord.environment_id`，并向已启动的候选会话交付执行地址。创建前允许无绑定，不得填占位身份。失败后若已有需清理的环境，结果仍报告其身份，control plane 保存绑定并执行失败清理。恢复通过 Runtime load 复用保存的身份，再从每个活跃 Environment 的启动结果取得当前执行地址。后续操作均引用该绑定。control plane 为每次操作分配请求标识；结果和相关事件携带对应的请求标识，以及当时已确定的环境标识；建立开始时尚无环境标识。
+建立初始 Environment 的请求不携带预定环境身份；派生请求携带 Parent 的 `environment_id`、环境基准和启动参数。创建成功的结果中，`environment_id` 表示新建 Environment，而非 Parent。control plane 收到结果后绑定 `BranchRecord.environment_id`，并向已启动的候选会话交付执行地址。创建前允许无绑定，不得填占位身份。失败后若已有需清理的环境，结果仍报告其身份，control plane 保存绑定并执行失败清理。续聊同样发起初始 Environment 请求，并从启动结果取得本次执行地址。后续操作均引用该绑定。control plane 为每次操作分配请求标识；结果和相关事件携带对应的请求标识，以及当时已确定的环境标识；建立开始时尚无环境标识。
 
 重发同一请求标识表示重试同一次操作。runtime proxy 必须识别重试，返回同一逻辑结果，不得因此制造第二个逻辑环境，也不得掩盖第一次操作留下的部分状态。
 

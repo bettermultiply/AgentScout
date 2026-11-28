@@ -133,7 +133,7 @@ impl SpeculativeTree {
         cleanup
     }
 
-    pub fn recovery_pending_commands(&self) -> bool {
+    pub fn pending_commands(&self) -> bool {
         !self.pending_commands.is_empty()
     }
     pub fn queue_prompt(&mut self, prompt: String) {
@@ -143,9 +143,6 @@ impl SpeculativeTree {
     }
 
     pub fn next_prompt(&mut self) -> io::Result<Option<AgentCommand>> {
-        if self.recovering {
-            return Ok(None);
-        }
         let Some(prompt) = self.queued_prompts.front().cloned() else {
             return Ok(None);
         };
@@ -158,7 +155,6 @@ impl SpeculativeTree {
 
     pub fn input_ready(&self) -> bool {
         !self.task_finishing
-            && !self.recovering
             && !self.stopping
             && self.queued_prompts.is_empty()
             && self.authority_ready()
@@ -171,7 +167,6 @@ impl SpeculativeTree {
 
     pub fn continue_authority(&mut self, prompt: String) -> io::Result<Option<AgentCommand>> {
         if self.task_finishing
-            || self.recovering
             || self.stopping
             || !self.authority_ready()
             || self.authority_running()
@@ -194,7 +189,7 @@ impl SpeculativeTree {
     pub(super) fn startup_deadlines(&self) -> impl Iterator<Item = (&str, u64)> {
         self.branches.values().filter_map(|branch| {
             let deadline = branch.startup_deadline?;
-            (branch.status == BranchStatus::Created
+            (branch.execution_state.agent == AgentExecutionState::StartRequested
                 && !self.work_operations().any(|work| work.branch() == Some(branch.branch_id.as_str())))
                 .then_some((branch.branch_id.as_str(), deadline))
         })
@@ -254,7 +249,7 @@ impl SpeculativeTree {
         for id in waits {
             self.finish_chance_wait(&id)?;
         }
-        let mut commands = Vec::new();
+        let mut commands = self.retry_cleanup()?;
         for candidate in self.pending_candidates() {
             if self.pending_candidates().contains(&candidate) {
                 commands.extend(self.discard_candidate(
@@ -307,28 +302,30 @@ impl SpeculativeTree {
         let ids: Vec<_> = self
             .branches
             .values()
-            .filter(|branch| {
-                !matches!(
-                    branch.status,
-                    BranchStatus::Discarding
-                        | BranchStatus::Discarded
-                        | BranchStatus::Cleaning
-                        | BranchStatus::Cleaned
-                )
-            })
-            .filter(|branch| {
-                !self.pending_commands.values().any(|command| {
-                    command.branch_id == branch.branch_id
-                        && command.operation == CommandOperation::Cleanup
-                })
-            })
+            .filter(|branch| !branch.status.is_discarded())
             .map(|branch| branch.branch_id.clone())
             .collect();
         ids.into_iter().map(|id| self.begin_cleanup(&id)).collect()
     }
 
+    pub(crate) fn retry_cleanup(&mut self) -> io::Result<Vec<AgentCommand>> {
+        let failed: Vec<_> = self.branches.values()
+            .filter(|branch| branch.cleanup_state == CleanupState::Failed)
+            .map(|branch| (branch.branch_id.clone(), branch.execution_state.agent))
+            .collect();
+        let mut commands = Vec::new();
+        for (id, agent) in failed {
+            if agent == AgentExecutionState::Released {
+                self.change_cleanup_state(&id, CleanupState::Pending, "Retrying Runtime cleanup")?;
+            } else {
+                commands.push(self.begin_cleanup(&id)?);
+            }
+        }
+        Ok(commands)
+    }
+
     pub fn cleanup_pending(&self) -> io::Result<bool> {
-        if self.branches.values().any(|branch| branch.cleanup_failed) {
+        if self.branches.values().any(|branch| branch.cleanup_state == CleanupState::Failed) {
             return Err(io::Error::other("Agent cleanup failed"));
         }
         Ok(self
@@ -392,7 +389,7 @@ impl SpeculativeTree {
         }
         self.branch_mut(branch_id)?.execution_state.runtime = state;
         self.emit_environment(branch_id, state)?;
-        Ok(())
+        self.refresh_cleanup(branch_id)
     }
 
     pub(super) fn emit_environment(
@@ -433,9 +430,10 @@ impl SpeculativeTree {
         let command = self.make_cleanup_command(branch_id)?;
         self.change_status(
             branch_id,
-            BranchStatus::Cleaning,
+            BranchStatus::Discarded,
             "Agent session cleanup requested",
         )?;
+        self.change_cleanup_state(branch_id, CleanupState::Pending, "Agent session cleanup requested")?;
         Ok(command)
     }
 
@@ -459,7 +457,7 @@ impl SpeculativeTree {
             &branch_id,
             None,
             BranchRole::Authority,
-            BranchStatus::Created,
+            BranchStatus::Running,
             None,
             (None, None),
         )?;

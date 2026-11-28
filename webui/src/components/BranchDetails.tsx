@@ -10,6 +10,7 @@ import {
   runtimeStateLabel,
   speculationKindLabel,
   statusLabel,
+  cleanupStateLabel,
   type BranchState,
   type ChanceState,
 } from '../fold'
@@ -150,6 +151,14 @@ export function BranchDetails({
               <span className="field-note"> · {branch.statusReason}</span>
             ) : null}
           </Field>
+          {branch.cleanupState !== 'not_needed' && (
+            <Field label="资源清理">
+              {cleanupStateLabel(branch.cleanupState)}
+              {branch.cleanupState === 'failed' && branch.cleanupReason && (
+                <span className="field-note"> · {branch.cleanupReason}</span>
+              )}
+            </Field>
+          )}
           <Field label="模型">{model ?? <span className="muted">未上报</span>}</Field>
           <Field label="投机来源">{speculationKindLabel(branch.speculationKind)}</Field>
           <Field label="Chance">
@@ -158,7 +167,7 @@ export function BranchDetails({
           <Field label="Chance 阶段">
             {chance ? chanceStageLabel(chance.stage) : <span className="muted">未上报</span>}
           </Field>
-          <Field label="权威状态">
+          <Field label="真实结果状态">
             {chance ? (
               authorityStateLabel(chance.authorityState)
             ) : (

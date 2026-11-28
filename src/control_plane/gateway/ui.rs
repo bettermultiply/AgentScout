@@ -38,8 +38,6 @@ pub enum Request {
         prompt: String,
     },
     Interrupt,
-    Pause,
-    Continue,
     Shutdown,
 }
 

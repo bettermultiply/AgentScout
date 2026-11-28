@@ -121,12 +121,6 @@ pub enum WorkspaceBase {
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
     MaterializeAuthority,
-    SaveRuntime {
-        path: std::path::PathBuf,
-    },
-    LoadRuntime {
-        path: std::path::PathBuf,
-    },
     EstablishEnvironment,
     OperateEnvironment {
         command: Vec<String>,
@@ -309,7 +303,7 @@ pub struct OperationRequest {
     /// Fences delayed filesystem results; legacy callers default to zero.
     #[serde(default)]
     pub generation: u64,
-    /// Absent for establish and Runtime-wide save/load. Never a proposed identity.
+    /// Absent for establish. Never a proposed identity.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub environment_id: String,
     pub operation: Operation,

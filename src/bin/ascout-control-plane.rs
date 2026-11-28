@@ -1,4 +1,4 @@
-use ascout::control_plane::coordination::session;
+use ascout::control_plane::{coordination::{resume::EndedRun, session}, policy::PolicyRecord};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -171,15 +171,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("Usage: ascout [pi-root] [options]. See ascout --help.".into());
     }
     let pi_root = resolve_pi_root(&config, args.pop())?;
-    let workspace = fs::canonicalize(cwd.map(PathBuf::from).unwrap_or(env::current_dir()?))
-        .map_err(|e| format!("Workspace cannot be opened: {e}"))?;
-    let selected_policy = if !resume || policy_name.is_some() {
-        Some(config.select_policy(policy_name)?)
+    let (run_id, run_dir) = config.run(resume_id.as_deref())?;
+    let _run_lock = foreground::lock_run(&run_id, &run_dir)?;
+    let ended = resume.then(|| EndedRun::open(&run_dir)).transpose()?;
+    let workspace = fs::canonicalize(
+        cwd.map(PathBuf::from)
+            .or_else(|| ended.as_ref().and_then(|ended| ended.workspace.clone()))
+            .unwrap_or(env::current_dir()?),
+    )
+    .map_err(|e| format!("Workspace cannot be opened: {e}"))?;
+    let saved_policy = if resume && policy_name.is_none() {
+        PolicyRecord::read(&run_dir)?
     } else {
         None
     };
-    let (run_id, run_dir) = config.run(resume_id.as_deref())?;
-    if !resume && run_dir.starts_with(&workspace) {
+    let policy_name = policy_name.or_else(|| saved_policy.as_ref().map(|record| record.name.clone()));
+    let selected_policy = config.select_policy(policy_name)?;
+    if run_dir.starts_with(&workspace) {
         return Err(format!("Workspace {} contains the run directory {}. Choose a project subdirectory or use --cwd so AScout's internal fs-state does not overlap the isolated workspace.", workspace.display(), run_dir.display()).into());
     }
     let runtime = if let Some(path) = runtime_option
@@ -192,29 +200,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("Runtime config {} cannot be opened: {e}", path.display()))?,
         )
         .map_err(|e| format!("Runtime config {} is not valid JSON: {e}", path.display()))?;
-        if !resume {
-            validate_explicit_runtime_workspace(&path, &value, &workspace)?;
-        }
+        validate_explicit_runtime_workspace(&path, &value, &workspace)?;
         path
     } else if backend_option.as_deref().unwrap_or(&config.default_backend) == "filesystem" {
         make_runtime_config(&run_dir, &workspace)?
     } else {
         return Err("No Runtime selected. Configure runtime_config, use --runtime, or select filesystem backend".into());
     };
-    let _run_lock = foreground::lock_run(&run_id, &run_dir)?;
     let _run_notice = RunNotice::new(&run_id);
     let prepared = session::Prepared::new(
         run_id,
         run_dir,
-        resume,
+        ended,
         selected_policy,
-        Some(runtime),
+        saved_policy,
+        runtime,
         session::AgentSettings {
             model: model.or(config.default_model),
             models: explicit_models,
             thinking: thinking.or(config.default_thinking),
         },
-        Some(workspace),
+        workspace,
     )?;
     let web_address = web_value
         .map(|value| {

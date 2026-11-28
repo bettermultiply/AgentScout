@@ -84,7 +84,7 @@ Policy 产生推进或处置决策
 
 这里的“control plane 机制检查状态”判断操作在当前控制状态下是否允许。环境和效果操作都要依据 Runtime 返回的实际结果确认，control plane 据实更新控制状态，不能把计划当成完成。
 
-以接受和丢弃为例，Authority 或 validator 提供依据后，control plane 通过 `match` 和 `dispose` 得到处置意图，并经过固定状态入口检查。Runtime 处理相关环境、进程、资源和效果；control plane 依据实际结果更新 Branch 与 Proposal。Policy 选择候选，不代表状态转换和效果处理已经完成。
+以接受和丢弃为例，获得真实结果或 validator 的判断后，control plane 通过 `match` 和 `dispose` 得到处置意图，并经过固定状态入口检查。Runtime 处理相关环境、进程、资源和效果；control plane 依据实际结果更新 Branch 与 Proposal。Policy 选择候选，不代表状态转换和效果处理已经完成。
 
 ## 相关文档
 

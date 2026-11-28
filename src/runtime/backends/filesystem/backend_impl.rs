@@ -79,22 +79,6 @@ impl Backend for FilesystemBackend {
         self.materialize_with_execution(context, previous)
     }
 
-    fn stop_environment_execution(&self) -> Result<(), BackendError> {
-        let _launches = self.launches.lock().map_err(error)?;
-        let mut failure = BackendError::new("failed to stop filesystem execution");
-        for id in self.environments() {
-            let _ = self.wait_for_holder(&id);
-            if let Err(error) = self.process.cleanup(&id) {
-                failure.add_cleanup_failure(id, error.to_string());
-            }
-        }
-        if failure.cleanup_failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failure)
-        }
-    }
-
     fn start_environment_execution(
         &self,
         context: &BackendContext,
@@ -105,32 +89,6 @@ impl Backend for FilesystemBackend {
         } else {
             self.start_holder(context, launch)
         }
-    }
-
-    fn save_runtime(&self, path: &Path) -> Result<(), BackendError> {
-        self.save_runtime_after(path, &mut || Ok(()))
-    }
-
-    fn save_runtime_after(
-        &self,
-        path: &Path,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
-        let _launches = self.launches.lock().map_err(error)?;
-        for id in self.environments() {
-            self.wait_for_holder(&id)?;
-        }
-        self.process.with_frozen(
-            |id| self.state(id) != Some(EnvironmentState::Suspended),
-            || {
-                previous()?;
-                self.save_recovery(path)
-            },
-        )
-    }
-
-    fn load_runtime(&self, path: &Path) -> Result<(), BackendError> {
-        self.load_recovery(path)
     }
 
     fn backend_id(&self) -> &str {

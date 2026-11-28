@@ -8,7 +8,7 @@ import { test } from 'node:test';
 import { runPath, spawnControl } from './control-plane-fixture.mjs';
 import { createInterposer } from '../instrumentation/core/index.ts';
 
-test('extent stops a candidate, survives restore, and clears on promotion', async () => {
+test('extent stops a candidate and clears on promotion', async () => {
     const inputs = [];
     let suspended = Promise.withResolvers();
     const options = {
@@ -36,15 +36,11 @@ test('extent stops a candidate, survives restore, and clears on promotion', asyn
         [1, 2, { model_inferences: 1, tool_executions: 0, failed_tools: 0 }],
     ]);
     assert.equal(inputs[1].result_facts.last_action.name, 'model');
-    const restored = createInterposer(options);
-    restored.restore(JSON.parse(JSON.stringify(access.snapshot())));
-    const reconnected = restored.beforeAction({ ...point, actionId: 'two', admitted: true });
-    await restored.control({ command: 'promote', branch_id: 'candidate' });
-    assert.deepEqual(await reconnected, { kind: 'allow' });
-    await restored.beforeAction({ ...point, actionId: 'three' });
+    await access.control({ command: 'promote', branch_id: 'candidate' });
+    assert.deepEqual(await stopped, { kind: 'allow' });
+    await access.beforeAction({ ...point, actionId: 'three' });
     assert.equal(inputs.length, 2);
-    await access.control({ command: 'cleanup', branch_id: 'candidate' });
-    await stopped;
+
 });
 
 const bindings = {

@@ -9,9 +9,6 @@ Pi 会话宿主不再持有 Authority overlay，Branch 内建文件工具按对�
 同 Branch 工具操作串行使用 upper/work。常驻 Pi 不作为活跃写者，其他直接受管进程
 仍保留物化安全门槛。成功后创建新 upper/work，不清空 live upper。
 
-恢复允许普通宿主 lower，使用恢复时内容，不保存整个挂载；受管增量、候选、
-Agent/Policy 状态独立保存，保存代和代码/配置/依赖校验保留。
-
 新建环境不复制宿主挂载或建立全量物化基准。物化从增量层选取路径，使用只读
 overlay 内核视图导出受影响节点；opaque/redirect 才展开对应子树。所有挂载先导出，
 再逐路径写回；失败保留包与已成功路径回执，不检测或报告冲突。
@@ -27,18 +24,7 @@ overlay 内核视图导出受影响节点；opaque/redirect 才展开对应子�
 这些目录权限不被提前改动；重试跳过已有文件回执。
 
 `tests/authority-filesystem.mjs` 覆盖后台写者等待、两个 task 不重放、文件工具、取消、
-部分失败重试与 SIGINT。`tests/recovery-filesystem.mjs` 当前宿主 lower 加独立 upper
-恢复通过。FS 候选暂停、恢复、晋级、旧父清理后工具写入及再次保存通过，证据
-`/tmp/opencode/authority-active-final5.log` 与 `/tmp/opencode/authority-e2e-final6.log`。
-标记及快照下层链纳入回收；计划切换失败保留旧代和回执由库
-回归覆盖，`/tmp/opencode/authority-lib-final5.log` 为 161/161（包含环境条件跳过的项，
-不代表原生 btrfs 特权验收）。原生 btrfs incremental 本机未通过探测。
-最终联合验证 `node --test --test-concurrency=1 tests/authority-filesystem.mjs tests/recovery-filesystem.mjs tests/recovery-active.mjs`
-7/7 通过，日志 `/tmp/opencode/authority-e2e-final7.log`。证据分别为
-`authority-filesystem-tSXSIp`、`recovery-active-GmHpEZ`、`recovery-filesystem-fyfaLL`
-（均位于 `/tmp/opencode`）。取消与 SIGINT 夹具等待实际写入标记，不以固定延时
-假设工具已开始。`cargo check --all-targets`、`cargo build --bins`、`git diff --check`
-通过。任意扩展宿主代码、深层候选组合及所有属性/链接组合不在此验收覆盖范围。
+部分失败重试与 SIGINT。标记及快照下层链纳入回收，计划切换失败保留旧代和回执。原生 btrfs incremental 本机未通过探测。
 
 ## 已实现
 
@@ -227,7 +213,7 @@ overlay 内核视图导出受影响节点；opaque/redirect 才展开对应子�
     覆盖坏文件。运行期元数据和副本层通过同一文件系统中的临时文件或 staging 目录
     加 `rename` 发布，使用内核页缓存。环境和快照元数据无法读取时跳过并记录日志。
     未完成 rename 的 `.tmp-*` 在下次启动清理。
-  - `/pause` 同步独立保存代的文件、目录及其元数据。最终物化同步宿主目标文件系统
+  - 最终物化同步宿主目标文件系统
     和新的环境元数据。
   - `btrfs send | receive --dump` 并发 drain send stderr，避免大输出死锁。
 
@@ -403,10 +389,9 @@ EINVAL；读取成功但目标未齐时，轮询遗漏检查 child 退出。两�
 当前权威写入留在 branch upper，宿主观察者看不到。系统最终必须物化到现实；
 正常完成须在任务完成、没有存活候选且任务相关写入完成后物化并重置基准，
 不为物化暂停执行。取消、失败、主动退出立即进入物化处理，但写回仍须满足无候选
-及任务相关写入完成。暂停任务保留环境等待继续；旧环境与基准无人引用时释放。
+及任务相关写入完成。旧环境与基准无人引用时释放。
 Agent 完成本轮工作并开始等待用户输入时，task 完成；一个 session 对应一个
-AScoutAgent 和一棵树。Full 接受后胜者 session 使用 AuB 合并后的环境，Part 由 AuB session 继续。Agent 常用 Ctrl-C 或退出均终止任务；暂停由 AScout 独立接口提供，
-保留树、候选和环境。已有退出保存入口尚未对齐，恢复能力保留；接口名称及 UI 待定。
+Session 和一棵树。Full 接受后胜者 session 使用 AuB 合并后的环境，Part 由 AuB session 继续。Agent 常用 Ctrl-C 或退出均终止任务。
 宿主写回按 Authority 增量最终视图覆盖，不做宿主与共同祖先比较或冲突报告，
 不新增全量哈希，不复制整个挂载。运行期间不编辑宿主目录仅为
 使用约定；不为被覆盖的宿主版本保留可恢复副本。目标写回覆盖工作目录及任务

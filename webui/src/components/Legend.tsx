@@ -114,7 +114,7 @@ export function Legend() {
                未采纳
             </li>
           </ul>
-          <p className="legend-note">权威状态</p>
+          <p className="legend-note">真实结果状态</p>
           <ul>
             <li>
               <code>not_requested</code> 未请求 · <code>fetching</code> 正在取得 ·{' '}

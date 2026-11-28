@@ -17,8 +17,6 @@ pub struct BackendSelection {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendOperation {
-    SaveRuntime,
-    LoadRuntime,
     Establish,
     Operate,
     Launch,
@@ -55,8 +53,6 @@ impl BackendOperation {
     pub fn for_operation(operation: &Operation) -> Self {
         match operation {
             Operation::MaterializeAuthority => Self::Materialize,
-            Operation::SaveRuntime { .. } => Self::SaveRuntime,
-            Operation::LoadRuntime { .. } => Self::LoadRuntime,
             Operation::EstablishEnvironment => Self::Establish,
             Operation::OperateEnvironment { .. } => Self::Operate,
             Operation::BranchEnvironment { .. } => Self::Branch,

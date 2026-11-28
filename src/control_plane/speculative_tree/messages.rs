@@ -63,9 +63,6 @@ impl SpeculativeTree {
                 Ok(vec![])
             }
             AgentMessage::TurnFailed { .. } | AgentMessage::ModelChanged { .. } => Ok(vec![]),
-            AgentMessage::RecoverySuspended
-            | AgentMessage::RecoverySaved { .. }
-            | AgentMessage::RecoveryLoaded { .. } => Ok(vec![]),
             AgentMessage::AgentConnected { agent_id, .. } if agent_id == self.agent_id => {
                 Ok(vec![])
             }
@@ -145,7 +142,6 @@ impl SpeculativeTree {
                     )?;
                 }
                 if active
-                    && !self.recovering
                     && !self.stopping
                     && self.authority_branch_id.as_deref() == Some(&branch_id)
                 {
@@ -266,13 +262,7 @@ impl SpeculativeTree {
             return cancel("Unknown Branch");
         };
         if self.stopping
-            || matches!(
-                branch.status,
-                BranchStatus::Discarding
-                    | BranchStatus::Discarded
-                    | BranchStatus::Cleaning
-                    | BranchStatus::Cleaned
-            )
+            || branch.status.is_discarded()
         {
             return cancel("Branch is closing");
         }
@@ -349,15 +339,13 @@ impl SpeculativeTree {
     fn handle_branch_started(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         let branch = self.branch(branch_id)?;
         // Late or duplicate start facts must not revive a discarded Branch or abort fallback.
-        if branch.status == BranchStatus::Created {
+        if branch.status == BranchStatus::Running
+            && branch.execution_state.agent == AgentExecutionState::StartRequested
+        {
             let branch = self.branch_mut(branch_id)?;
             branch.execution_state.agent = AgentExecutionState::Running;
             branch.startup_deadline = None;
-            self.change_status(
-                branch_id,
-                BranchStatus::Running,
-                "Agent Branch start confirmed",
-            )?;
+            self.epoch += 1;
         }
         Ok(vec![])
     }
@@ -429,9 +417,7 @@ impl SpeculativeTree {
         }
         let mut pending_commands = Vec::new();
         match (action_kind, status) {
-            (ActionKind::ToolExecution, status)
-                if !(self.recovering && status == ActionStatus::Cancelled) =>
-            {
+            (ActionKind::ToolExecution, status) => {
                 self.handle_tool_outcome(
                     &branch_id,
                     &action_id,
@@ -606,6 +592,7 @@ impl SpeculativeTree {
                 && status == ActionStatus::Succeeded
                 && branch.role == BranchRole::Candidate
                 && branch.status == BranchStatus::Running
+                && branch.execution_state.agent != AgentExecutionState::StartRequested
                 && !branch.yield_only
             {
                 self.change_status(
@@ -623,11 +610,6 @@ impl SpeculativeTree {
             .entry(branch_id.to_string())
             .or_default()
             .insert(operation_id.to_string(), timestamp_ms);
-        if self.recovering && status == ActionStatus::Cancelled {
-            // Native cancellation ends a Pi frame, not the Chance's real
-            // Runtime operation. Its result/receipt is collected separately.
-            return Ok(());
-        }
         let ids: Vec<_> = self.chances.values().filter(|chance| {
             chance.parent_branch_id == branch_id && chance.operation_id == operation_id && chance.wait.is_some()
         }).map(|chance| chance.chance_id.clone()).collect();
@@ -663,13 +645,7 @@ impl SpeculativeTree {
         action: ActionRecord,
     ) -> io::Result<Vec<AgentCommand>> {
         let branch = self.branch(branch_id)?;
-        if matches!(
-            branch.status,
-            BranchStatus::Discarding
-                | BranchStatus::Discarded
-                | BranchStatus::Cleaning
-                | BranchStatus::Cleaned
-        ) {
+        if branch.status.is_discarded() {
             return Ok(vec![]);
         }
         let existing = self.active_actions.get(branch_id).and_then(|actions| actions.get(&action_id));
@@ -753,13 +729,7 @@ impl SpeculativeTree {
     ) -> io::Result<Vec<AgentCommand>> {
         self.cancel_ui_prompts(Some(branch_id), "Branch failed");
         let branch = self.branch(branch_id)?.clone();
-        if matches!(
-            branch.status,
-            BranchStatus::Discarding
-                | BranchStatus::Discarded
-                | BranchStatus::Cleaning
-                | BranchStatus::Cleaned
-        ) {
+        if branch.status.is_discarded() {
             return Ok(vec![]);
         }
         self.branch_mut(branch_id)?.startup_deadline = None;
@@ -821,8 +791,7 @@ impl SpeculativeTree {
                 .values()
                 .filter(|child| child.parent_branch_id.as_deref() == Some(parent))
             {
-                if child.status != BranchStatus::Cleaned
-                    || child.execution_state.runtime != RuntimeExecutionState::Cleaned
+                if child.cleanup_state != CleanupState::Done
                 {
                     return true;
                 }
@@ -1015,17 +984,21 @@ impl SpeculativeTree {
                     ),
                 ),
             (CommandOperation::Discard, CommandStatus::Applied)
-                if branch_status == BranchStatus::Discarding =>
+                if branch_status == BranchStatus::Discarded =>
             {
                 self.apply_discard(branch_id)
             }
+            (CommandOperation::Discard, _) if branch_status.is_discarded() => {
+                // Cleanup also stops the Agent and can recover from a failed Discard.
+                Ok(vec![self.begin_cleanup(branch_id)?])
+            }
             (CommandOperation::Cleanup, CommandStatus::Applied)
-                if branch_status == BranchStatus::Cleaning =>
+                if branch_status.is_discarded() =>
             {
                 self.apply_cleanup(branch_id)
             }
-            (CommandOperation::Cleanup, _) if branch_status == BranchStatus::Cleaning => {
-                self.branch_mut(branch_id)?.cleanup_failed = true;
+            (CommandOperation::Cleanup, _) if branch_status.is_discarded() => {
+                self.change_cleanup_state(branch_id, CleanupState::Failed, reason.unwrap_or("Agent cleanup failed"))?;
                 Ok(vec![])
             }
             _ => Ok(vec![]),
@@ -1075,7 +1048,7 @@ impl SpeculativeTree {
         }
         self.change_authority(branch_id)?;
         self.change_status(branch_id, BranchStatus::Promoted, "Agent promotion applied")?;
-        if !self.recovering && !self.branch(branch_id)?.execution_state.turn_active {
+        if !self.branch(branch_id)?.execution_state.turn_active {
             self.task_finishing = true;
         }
         self.record_accepted_chance(branch_id, "Promotion applied")?;
@@ -1083,7 +1056,7 @@ impl SpeculativeTree {
     }
 
     fn retire_acceptance_parent(&mut self, winner: &str, parent: &str) -> io::Result<Vec<AgentCommand>> {
-        self.change_status(parent, BranchStatus::Discarding, "Parent continuation replaced")?;
+        self.change_status(parent, BranchStatus::Discarded, "Parent continuation replaced")?;
         let mut commands = vec![self.make_discard_command(parent)?];
         let obsolete: Vec<_> = self
             .pending_candidates()
@@ -1120,7 +1093,7 @@ impl SpeculativeTree {
         branch_id: &str,
         reason: &str,
     ) -> io::Result<Vec<AgentCommand>> {
-        self.change_status(branch_id, BranchStatus::Discarding, reason)?;
+        self.change_status(branch_id, BranchStatus::Discarded, reason)?;
         self.settle_branch_chance(branch_id, reason)?;
         Ok(vec![self.make_discard_command(branch_id)?])
     }
@@ -1128,26 +1101,18 @@ impl SpeculativeTree {
     fn apply_discard(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         self.branch_mut(branch_id)?.execution_state.agent = AgentExecutionState::Stopped;
         self.branch_mut(branch_id)?.execution_state.turn_active = false;
-        self.change_status(branch_id, BranchStatus::Discarded, "Agent discard applied")?;
-        self.change_status(
-            branch_id,
-            BranchStatus::Cleaning,
-            "Agent session cleanup requested after discard",
-        )?;
-        Ok(vec![self.make_cleanup_command(branch_id)?])
+        self.queue_settlement(branch_id, false)?;
+        Ok(vec![self.begin_cleanup(branch_id)?])
     }
 
     fn apply_cleanup(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         self.branch_mut(branch_id)?.execution_state.agent = AgentExecutionState::Released;
         self.branch_mut(branch_id)?.execution_state.turn_active = false;
-        self.change_status(
-            branch_id,
-            BranchStatus::Cleaned,
-            "Agent session cleanup applied",
-        )?;
+        self.queue_settlement(branch_id, false)?;
         // Cleanup is terminal even with earlier commands in flight.
         self.pending_commands
             .retain(|_, command| command.branch_id != branch_id);
+        self.refresh_cleanup(branch_id)?;
         Ok(vec![])
     }
 
@@ -1162,7 +1127,7 @@ impl SpeculativeTree {
         } else {
             self.change_status(
                 candidate,
-                BranchStatus::Discarding,
+                BranchStatus::Discarded,
                 "Runtime promotion failed",
             )?;
             self.settle_branch_chance(candidate, "Runtime promotion failed")?;

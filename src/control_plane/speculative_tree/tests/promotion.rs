@@ -1,6 +1,7 @@
 
 use super::super::*;
 use super::support::*;
+use crate::protocol::contract::RuntimeCapabilities;
 use serde_json::json;
 
 #[test]
@@ -23,7 +24,7 @@ fn candidate_shares_run_workspace_and_promotes() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -45,7 +46,7 @@ fn candidate_shares_run_workspace_and_promotes() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -116,7 +117,7 @@ fn mismatch_discards_and_cleans_candidate() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -138,7 +139,7 @@ fn mismatch_discards_and_cleans_candidate() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -194,7 +195,26 @@ fn mismatch_discards_and_cleans_candidate() {
         reason: None,
     })
     .unwrap();
-    assert_eq!(tree.branches["candidate"].status, BranchStatus::Cleaned);
+    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarded);
+    assert_eq!(tree.branches["candidate"].cleanup_state, CleanupState::Pending);
+    assert!(!tree.task_writers_drained());
+    let capabilities = RuntimeCapabilities::default();
+    let actions = tree.progress(&capabilities).unwrap();
+    let (id, operation) = actions.operations.into_iter().next().unwrap();
+    assert!(matches!(operation, ControlOperation::Terminate(branch) if branch == "candidate"));
+    tree.complete_work(id, Err("Runtime busy".into())).unwrap();
+    assert_eq!(tree.branches["candidate"].cleanup_state, CleanupState::Failed);
+    assert!(!tree.task_writers_drained());
+    assert!(tree.retry_cleanup().unwrap().is_empty());
+    let actions = tree.progress(&capabilities).unwrap();
+    let (id, operation) = actions.operations.into_iter().next().unwrap();
+    assert!(matches!(operation, ControlOperation::Terminate(branch) if branch == "candidate"));
+    let actions = tree.complete_work(id, Ok(ControlResult::Completed)).unwrap();
+    let (id, operation) = actions.operations.into_iter().next().unwrap();
+    assert!(matches!(operation, ControlOperation::Cleanup(branch) if branch == "candidate"));
+    tree.complete_work(id, Ok(ControlResult::Completed)).unwrap();
+    assert_eq!(tree.branches["candidate"].cleanup_state, CleanupState::Done);
+    assert!(tree.task_writers_drained());
 }
 
 #[test]
@@ -217,7 +237,7 @@ fn failed_promotion_discards_without_switching_authority() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -239,7 +259,7 @@ fn failed_promotion_discards_without_switching_authority() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -270,7 +290,7 @@ fn failed_promotion_discards_without_switching_authority() {
             .any(|command| matches!(command, AgentCommand::Discard { .. }))
     );
     assert_eq!(tree.authority_branch_id.as_deref(), Some("parent"));
-    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarding);
+    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarded);
 }
 
 #[test]
@@ -293,7 +313,7 @@ fn branch_failure_during_promotion_waits_for_promote_result() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -315,7 +335,7 @@ fn branch_failure_during_promotion_waits_for_promote_result() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -383,7 +403,7 @@ fn late_promote_result_after_failed_promotion_is_ignored() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -405,7 +425,7 @@ fn late_promote_result_after_failed_promotion_is_ignored() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -434,7 +454,7 @@ fn late_promote_result_after_failed_promotion_is_ignored() {
         reason: Some("promote rejected".into()),
     })
     .unwrap();
-    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarding);
+    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarded);
     assert_eq!(tree.authority_branch_id.as_deref(), Some("parent"));
 
     let commands = tree
@@ -450,7 +470,7 @@ fn late_promote_result_after_failed_promotion_is_ignored() {
         .unwrap();
 
     assert!(commands.is_empty());
-    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarding);
+    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarded);
     assert_eq!(tree.authority_branch_id.as_deref(), Some("parent"));
     assert!(tree.authority_failure().is_none());
 }
@@ -475,7 +495,7 @@ fn candidate_completion_only_marks_readiness_and_cleanup_failure_is_not_cleaned(
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -503,8 +523,7 @@ fn candidate_completion_only_marks_readiness_and_cleanup_failure_is_not_cleaned(
     })
     .unwrap();
     assert_eq!(tree.branches["candidate"].status, BranchStatus::Finished);
-    tree.branches.get_mut("candidate").unwrap().status = BranchStatus::Cleaning;
-    let command = tree.make_cleanup_command("candidate").unwrap();
+    let command = tree.begin_cleanup("candidate").unwrap();
     let (command_id, generation) = match command {
         AgentCommand::Cleanup {
             command_id,
@@ -523,7 +542,9 @@ fn candidate_completion_only_marks_readiness_and_cleanup_failure_is_not_cleaned(
         reason: Some("busy".into()),
     })
     .unwrap();
-    assert_eq!(tree.branches["candidate"].status, BranchStatus::Cleaning);
+    assert_eq!(tree.branches["candidate"].status, BranchStatus::Discarded);
+    assert_eq!(tree.branches["candidate"].cleanup_state, CleanupState::Failed);
+    assert!(!tree.task_writers_drained());
     let command = tree.begin_cleanup("candidate").unwrap();
     let AgentCommand::Cleanup {
         command_id,

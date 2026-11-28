@@ -4,7 +4,7 @@
 One NetHack world lives in this process. Environments have distinct identities
 and lifetimes, while ``branch`` retains a reference to the parent's world.
 Speculation is staged outside the workload: candidates do not act before
-promotion. Save/load reconstructs the saved world, not a world per branch.
+promotion.
 
 Input commands:
 
@@ -26,17 +26,14 @@ command.  Agent permission and Policy admission remain outside this bridge.
 from __future__ import annotations
 
 import argparse
-import hashlib
-import importlib.metadata
 import json
-import os
 import re
 import secrets
 import sys
 import time
 import threading
 import queue
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -48,44 +45,16 @@ class World:
     references: int = 1
     state: str = "available"
     closed: bool = False
-    initial: dict[str, Any] = field(default_factory=dict)
-    actions: list[int] = field(default_factory=list)
-    checks: list[str] = field(default_factory=list)
 
 
-def fingerprint(environment, observation) -> str:
-    """Check every public array plus the native RNG state, not just the screen."""
-    result = hashlib.sha256()
-    for key, value in sorted(observation.items()):
-        result.update(key.encode())
-        result.update(str(value.dtype).encode())
-        result.update(str(value.shape).encode())
-        result.update(value.tobytes())
-    result.update(json.dumps(environment.unwrapped.get_seeds()).encode())
-    return result.hexdigest()
-
-
-def new_world(gym, env_id, seed=None, initial=None):
-    # Disable reseeding to keep reconstruction tied to the initial RNGs.
-    if initial is None:
-        core = int(seed) if seed is not None else secrets.randbits(63)
-        # Keep level generation on the core RNG to reproduce older seeds.
-        initial = {"env_id": env_id, "seeds": [core, secrets.randbits(63), False, None],
-                   "kwargs": {"fix_moon_phase": True}, "nle_version": importlib.metadata.version("nle")}
-    if initial["nle_version"] != importlib.metadata.version("nle"):
-        raise ValueError("NLE version differs from saved environment")
-    environment = gym.make(initial["env_id"], **initial["kwargs"])
+def new_world(gym, env_id, seed=None):
+    core = int(seed) if seed is not None else secrets.randbits(63)
+    environment = gym.make(env_id, fix_moon_phase=True)
     try:
-        environment.unwrapped.seed(*initial["seeds"])
+        # Keep level generation on the core RNG.
+        environment.unwrapped.seed(core, secrets.randbits(63), False, None)
         observation, _ = environment.reset()
-        config = {"options": environment.unwrapped.nethack.options,
-                  "actions": [int(action) for action in environment.unwrapped.actions],
-                  "max_episode_steps": environment.unwrapped._max_episode_steps}
-        if "config" in initial and initial["config"] != config:
-            raise ValueError("NLE configuration differs from saved environment")
-        initial["config"] = config
-        return World(environment, digest(observation), initial=initial,
-                     checks=[fingerprint(environment, observation)])
+        return World(environment, digest(observation))
     except Exception:
         environment.close()
         raise
@@ -93,28 +62,8 @@ def new_world(gym, env_id, seed=None, initial=None):
 
 def step(world, action):
     result = world.environment.step(action)
-    world.actions.append(action)
-    world.checks.append(fingerprint(world.environment, result[0]))
     world.observation = digest(result[0])
     return result
-
-
-def restore_world(gym, record):
-    world = new_world(gym, record["initial"]["env_id"], initial=record["initial"])
-    try:
-        if world.checks[0] != record["checks"][0]:
-            raise ValueError("NLE initial state verification failed")
-        if len(record["checks"]) != len(record["actions"]) + 1:
-            raise ValueError("NLE action/check sequence is incomplete")
-        for index, action in enumerate(record["actions"]):
-            step(world, action)
-            if world.checks[-1] != record["checks"][index + 1]:
-                raise ValueError(f"NLE replay verification failed at action {index}")
-        world.state = record["state"]
-        return world
-    except Exception:
-        world.environment.close()
-        raise
 
 
 def digest(observation: dict[str, Any]) -> dict[str, Any]:
@@ -361,46 +310,6 @@ def main() -> int:
                     raise ValueError("environment is not available for suspend/resume")
                 environment_states[name] = "suspended" if operation == "suspend" else "available"
                 reply(sys.stdout, request_id, ok=True, state=environment_states[name])
-            elif operation == "save":
-                unique = list({id(world): world for world in worlds.values()}.values())
-                records = [{"initial": world.initial, "actions": world.actions,
-                            "checks": world.checks, "state": world.state} for world in unique]
-                record = {"version": 1, "worlds": records,
-                          "environment_states": environment_states,
-                          "environments": {key: unique.index(world) for key, world in worlds.items()}}
-                for saved in records:
-                    probe = restore_world(gym, saved)
-                    probe.environment.close()
-                path = Path(request["path"])
-                temporary = path.with_name(path.name + ".tmp")
-                with temporary.open("x") as output:
-                    json.dump(record, output)
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.replace(temporary, path)
-                reply(sys.stdout, request_id, ok=True)
-            elif operation == "load":
-                if worlds:
-                    raise ValueError("load requires an empty bridge")
-                record = json.loads(Path(request["path"]).read_text())
-                if record["version"] != 1:
-                    raise ValueError("unsupported NLE save version")
-                restored = []
-                try:
-                    for saved in record["worlds"]:
-                        restored.append(restore_world(gym, saved))
-                    names = {key: restored[index] for key, index in record["environments"].items()}
-                    for world in restored:
-                        world.references = sum(value is world for value in names.values())
-                        if not world.references:
-                            raise ValueError("unreferenced saved NLE world")
-                    worlds.update(names)
-                    environment_states.update(record.get("environment_states", {}))
-                except Exception:
-                    for world in restored:
-                        world.environment.close()
-                    raise
-                reply(sys.stdout, request_id, ok=True, states=environment_states)
             elif operation == "terminate":
                 world = require(worlds, name)
                 release(worlds, name)

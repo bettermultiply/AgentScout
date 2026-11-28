@@ -1,6 +1,6 @@
 # Branch 语义设计
 
-本文定义 AScout 的 Branch 与 Speculative Tree 目标语义：Branch 结构、生命周期、依赖、状态可见性、信息传播与 resolution。
+本文定义 AScout 的 Branch 与 Speculative Tree 目标语义：Branch 结构、生命周期、依赖、状态可见性、信息传播与 resolve。
 
 本文只记录已确定的目标语义。仓库包含 Pi/NLE 原型实现；实现覆盖范围、限制与验收状态记录在开发文档中，不能据此把原型描述为完整通用实现。
 
@@ -8,41 +8,25 @@
 
 ## 1. Branch 与 Speculative Tree
 
-Branch 是 Speculative Tree 中的子树，也是可继续运行和继续分叉的计算延续。每个 Branch 的根节点称为 Branch Root；Branch Root 直接拥有自己的 local state，并可包含零个或多个 child Branch Root。
-
-一棵 Speculative Tree 可以直观地表示为：
+Branch 是 Speculative Tree 中的单个分支节点，具有稳定身份并直接拥有自身状态。需要同时指该节点和全部嵌套后代时，使用“Branch 及其子树”。
 
 ```text
 Speculative Tree T
-└── Branch Root r
-    ├── local state of r
-    ├── Branch Root a
-    │   ├── local state of a
-    │   └── Branch Root c
-    │       └── local state of c
-    └── Branch Root b
-        └── local state of b
+└── Branch r
+    ├── Branch a
+    │   └── Branch c
+    └── Branch b
 ```
 
-形式化地，令 `T = (R, parent)` 为一棵以 `r` 为根的有根树，其中 `R` 是 Branch Root 集合，`parent` 描述根之间的派生关系。对任意根 `r_n ∈ R`：
-
-```text
-BranchRoot(r_n) = r_n 及其直接拥有的 local state
-Branch(r_n)     = r_n 及其全部 descendants 构成的子树
-children(r_n)   = r_n 的直接 child Branch Root 集合
-```
-
-因此，`local state of r_n` 不包含 child Branch Root；`Branch r_n` 则包含 `r_n` 以及它的全部 descendants。一个 session 对应一个 AScoutAgent 和一棵 Speculative Tree，多轮 task 在同一树中继续；Agent 完成本轮工作并开始等待用户输入时，task 完成。Speculative Tree 从 root Authority Instance 对应的 root Branch Root 开始；状态本身不是另一棵独立的树。权威 session 文件中记录的父子关系表达整理后的执行历史，不是第二棵控制 Tree，不取代 Branch identity、Instance 或所有权。历史父链按真实结果整理的规则见 [Agent 接入设计](agent-integration.md) §3，不由控制树拓扑直接推导。
-
-一个 AScoutAgent 恰好拥有一棵 control plane Speculative Tree。Branch Root identity、candidate handle、capability、commit/discard 和 resolution 都只在这棵 tree 内有意义；同一部署承载多个 AScoutAgent 不形成更高层的 Branch 关系。
+每个 Session 对应一棵树。树以初始 Authority Branch 为根，多轮 Task 在同一树中继续。Branch 身份、candidate handle、capability、commit、discard 和 resolve 的作用域均为所属树。权威会话文件中的父子关系表达整理后的执行历史。历史父链的整理规则由 Agent 接入设计规定。
 
 ## 2. Branch 状态、身份与依赖
 
-Branch Root 在 Speculative Tree 中存在，与对应执行活动当前是否 running、waiting 或 suspended 是两套正交状态。一个 live Branch Root 可以暂时没有正在占用 CPU 的执行活动，但仍保留 parent/child relationship、Branch 状态和 capabilities，并可在事件到达后恢复。AScout 不为此引入 `lineage` 实体或专门术语。
+Branch 在 Speculative Tree 中存在，与对应执行活动当前是否 running、waiting 或 suspended 是两套正交状态。一个 live Branch 可以暂时没有正在占用 CPU 的执行活动，但仍保留 parent/child relationship、Branch 状态和 capabilities，并可在事件到达后恢复。AScout 不为此引入 `lineage` 实体或专门术语。
 
 Child 不感知 ancestor PID、identity 或 execution liveness，也不依赖 parent Agent 持续运行。
 
-Branch Root 可以关联一个或多个承载其执行活动的 Instance。Instance 绑定到一个 Branch Root，并承载该 Branch Root 所属 Branch 的执行活动；逻辑 Branch 可以在 Instance 建立前先存在并推进。
+每个 Branch 可选绑定一个由 Runtime 建立并返回身份的 Environment，即 `Branch -> Option<Environment>`。逻辑 Branch 可以在环境建立前登记并推进。
 
 每个 candidate Branch 携带其路径上的未决 Proposal 引用集合：
 
@@ -53,11 +37,13 @@ AssumptionSet = frozenset[Assumption]
 
 `AssumptionSet == ∅` 表示当前工作单元是权威工作；非空表示它仍携带未验证的 Proposal 依赖。Proposal 被确认时，从依赖它的工作单元中移除对应引用；集合变空的工作单元才具备提交条件。非空 `AssumptionSet` 产生的数据不能直接进入权威上下文。`chance_id` 属于被 `admit` 接纳的 Chance；Branch 只保存自己所属的 `chance_id`，Proposal 内容与验证依据属于 Chance，不在 Branch 上重复保存。
 
-Chance 具有与 Branch 不同的状态语义。`ChanceStage` 表达投机机会从待选到收敛的过程：Pending 表示已 `admit`、等待 `select`；Running 表示已被选中，正在预测、执行或取得权威值；Resolving 表示权威值已到，正在 `match` 与处置；Accepted(proposal_id) 表示该 Chance 已采用一个 Proposal 的结果；Discarded(reason) 表示机会收敛为抛弃，原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted 或 Failed。与 Chance 并行，`AuthorityState` 表达权威值是否被请求与取得：NotRequested、Fetching、Arrived、Unavailable；`launch` 为 false 只表示暂不取权威值，不取消已创建的 Proposal 或 Branch。
+Chance 具有与 Branch 不同的状态语义。`ChanceStage` 表达投机机会从待选到收敛的过程：Pending 表示已 `admit`、等待 `select`；Running 表示已被选中，正在预测、执行或取得真实结果；Resolving 表示正在按已有依据 `match` 与处置；Accepted(proposal_id) 表示该 Chance 已采用一个 Proposal 的结果；Discarded(reason) 表示机会收敛为抛弃，原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted 或 Failed。与 Chance 并行，`AuthorityState` 表达真实结果是否被请求与取得：NotRequested、Fetching、Arrived、Unavailable；`launch` 为 false 只表示暂不取真实结果，不取消已创建的 Proposal 或 Branch。
 
-Chance 的权威值由它所依附的父 Branch 自己的真实执行产生。父 Branch 不必是整棵 Tree 的当前权威，只要仍作为权威或候选存活；因此候选 Branch 上再次 `admit` 的嵌套 Chance 使用同一套状态、验证和失效规则。嵌套候选 Branch 的 `AssumptionSet` 同时携带祖先未确认的 Proposal。确认内层 Proposal 后，只允许向携带相同未决依赖的直接父级接受结果。向全局权威提交仍要求所有祖先 Proposal 已确认。父 Proposal 被否定、承载它的 Branch 被抛弃时，该 Branch 上所有未收敛的 Chance 以 `AncestorInvalidated` 收敛，依赖它们的后代 Branch 随 Branch 抛弃流程取消和清理。
+Chance 的真实结果由它所依附的父 Branch 自己的真实执行产生。父 Branch 不必是整棵 Tree 的当前权威，只要仍作为权威或候选存活；因此候选 Branch 上再次 `admit` 的嵌套 Chance 使用同一套状态、验证和失效规则。嵌套候选 Branch 的 `AssumptionSet` 同时携带祖先未确认的 Proposal。确认内层 Proposal 后，只允许向携带相同未决依赖的直接父级接受结果。向全局权威提交仍要求所有祖先 Proposal 已确认。父 Proposal 被否定、承载它的 Branch 被抛弃时，该 Branch 上所有未收敛的 Chance 以 `AncestorInvalidated` 收敛，依赖它们的后代 Branch 随 Branch 抛弃流程取消和清理。
 
-Branch 自身的 `BranchStatus` 合并生命周期与运行状态：Created、Running、Blocked(reason)、Finished、Promoting、Promoted、Discarding、Discarded、Cleaning、Cleaned。Blocked 的原因取 ExtentReached、Rebalanced 或 EffectGate，同一时刻只保留最近一次挡住它的 Decision；Finished 表示执行已跑完、等待裁决。Blocked 与 Running 可以随对应 Decision 来回切换，但 Blocked 不使 Branch 失效。等待 Runtime 建立独立环境由 Runtime 执行状态表达，不构成 Policy 阻塞。
+Branch 自身的 `BranchStatus` 合并生命周期与运行状态：Running、Blocked(reason)、Finished、Promoting、Promoted、Discarded。Blocked 的原因取 ExtentReached、Rebalanced 或 EffectGate，同一时刻只保留最近一次挡住它的 Decision；Finished 表示执行已跑完、等待裁决。Blocked 与 Running 可以随对应 Decision 来回切换，但 Blocked 不使 Branch 失效。等待 Runtime 建立独立环境由 Runtime 执行状态表达，不构成 Policy 阻塞。
+
+`CleanupState` 独立跟踪资源释放，取 `NotNeeded`、`Pending`、`Done`、`Failed`。裁定淘汰时立即进入 `Discarded` 并开始跟踪清理，该分支不再参与策略选择或晋级。释放 Agent 会话并清理其 Environment 后进入 `Done`。失败保留 `Discarded` 和失败原因，可再次发起清理。任务物化等待分支清理及相关写入完成。已被保留延续引用的源 Environment 仍需保留至依赖结束，其原分支的 Agent 会话必须先释放。
 
 Branch 的 capabilities 规定 control plane 可以代表哪些主体执行相关生命周期操作，以及哪些受控主体可以获得未来的协作权限。当前生命周期 authority 由 control plane 依据 Policy、task 配置和 Branch 状态维护；Evaluator/resolver 是 control plane 编排中的角色，不是另一种世界实体。未来显式 Agent 感知时，Agent-facing capability 也只能表达受控意图，不能替代 control plane 固定的生命周期、Policy 校验和执行承载约束。
 
@@ -83,9 +69,9 @@ Barrier 必须登记或排空 in-flight operations；少于请求数量的显式
 
 ### 4.2 运行、等待与暂停
 
-在 speculation window 内，control plane 根据 Policy 和当前执行事实协调 parent 的权威 operation、outcome 发布、candidate 推进与 resolution。接受要求 Proposal 有效且 candidate 进展与 parent 相容。没有可接受 candidate 时，parent 从真实 outcome 继续。一次裁决只接受一个 candidate。
+在 speculation window 内，control plane 根据 Policy 和当前执行事实协调 parent 的权威 operation、outcome 发布、candidate 推进与 resolve。接受要求 Proposal 有效且 candidate 进展与 parent 相容。没有可接受 candidate 时，parent 从真实 outcome 继续。一次裁决只接受一个 candidate。
 
-Parent execution 可以在等待 outcome、提交条件或 resolution 事实时暂停，并在事件到达后恢复；具体调度由 control plane 根据 Policy 和执行承载能力编排。Child 的生命周期不由 parent execution 是否持续占用 CPU 决定。
+Parent execution 可以在等待 outcome、提交条件或裁决时挂起，并在事件到达后唤醒；具体调度由 control plane 根据 Policy 和执行承载能力编排。Child 的生命周期不由 parent execution 是否持续占用 CPU 决定。
 
 Parent execution 意外丢失时，children 不会因此自动成为 winner。control plane 根据可用的执行事实、Policy 和恢复状态决定等待、恢复、取消或清理；在无法证明生命周期状态仍然可控时，control plane 必须 fail closed，不能继续推进该 speculation group 的受管活动。具体恢复宽限期与最终清理策略属于故障恢复设计。
 
@@ -95,9 +81,9 @@ control plane 可以将 candidate 的完整 Branch 标记为达到提交条件�
 
 Accept 要求该 Chance 已满足 control plane 的裁决条件。接受范围止于该 Chance 的父级，未决的祖先 obligation 随保留的延续继续有效。Candidate 的 commit summary/evidence 由 control plane 和 Instrumentation 根据执行事实形成并通过受控通道封存；已经披露的信息不能通过 discard 撤销。
 
-### 4.4 Resolution barrier
+### 4.4 resolve
 
-`Resolution barrier` 在 Policy 接受后暂停受影响的执行。先暂停 parent，再等 candidate 自己已经开始的调用和写者收敛。暂停期间关闭新调用和写入的准入。Runtime 确认移交结果后，control plane 才允许胜者或原 parent 继续。
+`resolve` 根据真实结果或可接受性判断验证 Proposal、落实裁决并传播依赖变化。进入 `Promoting` 后关闭相关执行的新调用和写入准入，先挂起目标环境，再等待候选已经开始的调用和写者收敛。Runtime 确认移交后，控制面才允许胜者或原父分支继续。
 
 Proposal 必须声明与真实 outcome 的 compatibility 条件，可以是 exact payload、只依赖受保证字段的 predicate，或受控 virtual-value mapping。实际 payload 无法按声明条件兼容时，control plane 必须将 candidate 导向 discard 或重新执行；AScout 不修补已经基于错误具体值完成的任意计算。
 
@@ -174,13 +160,13 @@ Instrumentation 负责从产品执行接缝中识别并规范化 operation 及�
 
 在这一未来设计中，direct children 的 evaluator／resolver capability 默认由 parent Branch 中的 Agent 持有，可显式委托给 control plane。control plane 校验裁决权限，Runtime 执行收到的 Environment 操作。
 
-Resolver delegation 作为 AScoutAgent 创建或 Branch 创建配置表达，不提供日常 `delegate-resolver` 命令。
+Resolver delegation 作为 Session 或 Branch 的创建配置表达，不提供日常 `delegate-resolver` 命令。
 
 若未来开放显式感知，Agent 可以获得三类生命周期能力：创建 candidate Branch、提交一个 candidate subtree，以及裁决收到的 subtree。Candidate Agent 可以决定何时提交；持有 resolver capability 的授权主体可以决定是否接受、等待或丢弃 candidate subtree。Runtime 不替 Agent 或其 delegate 固化这些运行策略。
 
-未来的 routine Agent-facing control surface 可以保留两类查询和五类 lifecycle/activity operation slots：查询自身 `context`、查询 direct `children`、`branch`、`commit`、`accept`、`discard` 和等待 event。这里的 operation slots 不表示当前 Agent product 已经实际暴露接口。`branch` 表示从当前 Branch 创建一个或多个 direct child；在投机场景中这些 child 才按角色称为 candidate。完整语义中 `branch` 可以携带 candidate 数量、Proposal、outcome slot 和可选 resolver override，未指定 resolver 时使用 AScoutAgent 配置中的默认 resolver。具体参数、返回值、阻塞方式、event model、命令拼写以及 Agent-facing 组件和接入形式，见 [Instrumentation 设计](agent-integration.md)，并须继续受本文件规定的 Branch lifecycle 语义约束。
+未来的 routine Agent-facing control surface 可以保留两类查询和五类 lifecycle/activity operation slots：查询自身 `context`、查询 direct `children`、`branch`、`commit`、`accept`、`discard` 和等待 event。这里的 operation slots 不表示当前 Agent product 已经实际暴露接口。`branch` 表示从当前 Branch 创建一个或多个 direct child；在投机场景中这些 child 才按角色称为 candidate。完整语义中 `branch` 可以携带 candidate 数量、Proposal、outcome slot 和可选 resolver override，未指定 resolver 时使用 Session 配置中的默认 resolver。具体参数、返回值、阻塞方式、event model、命令拼写以及 Agent-facing 组件和接入形式，见 [Instrumentation 设计](agent-integration.md)，并须继续受本文件规定的 Branch lifecycle 语义约束。
 
-显式 Agent 感知不向端用户扩展独立用户会话。端用户始终通过 AScoutAgent 主对话直接操作当前有效的权威执行主线；携带未决 Proposal 的投机 Branch 不能作为正式回复向端用户输出或提问。独立的只读候选观察允许展示候选状态与内容；候选内容与主对话分开，并随 Branch 的角色与状态显示其投机身份。它不建立候选用户对话，不将其内容注入其他 Branch 上下文，也不表示 commit、Accept 或效果提交。Branch 接受、丢弃、重新挂载和清理仍由 Policy、授权 resolver 与 control plane 机制在内部完成，Accept 改变权威路径后，用户继续操作更新后的有效主线。
+显式 Agent 感知不向端用户扩展独立用户会话。端用户始终通过 Session 的主对话直接操作当前有效的权威执行主线；携带未决 Proposal 的投机 Branch 不能作为正式回复向端用户输出或提问。独立的只读候选观察允许展示候选状态与内容；候选内容与主对话分开，并随 Branch 的角色与状态显示其投机身份。它不建立候选用户对话，不将其内容注入其他 Branch 上下文，也不表示 commit、Accept 或效果提交。Branch 接受、丢弃、重新挂载和清理仍由 Policy、授权 resolver 与 control plane 机制在内部完成，Accept 改变权威路径后，用户继续操作更新后的有效主线。
 
 未来的 Agent-facing context 可通过相应 capability 查询当前 depth、lifecycle state、Proposal 和 capabilities，也可以获取 direct children 的受控 metadata view。depth 是 Accept 后树位置的派生信息，权限判断使用稳定 identity。Direct-child 操作使用 session-scoped opaque candidate handle，查询范围受授权视图限制。
 

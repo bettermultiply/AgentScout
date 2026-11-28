@@ -7,7 +7,7 @@ mod validation;
 mod worker;
 pub use provider::ModelProviderProcess;
 
-pub use compile::{CompiledPolicy, PolicyModelGrant};
+pub use compile::{CompiledPolicy, PolicyModelGrant, PolicyRecord};
 pub use decision::Decision;
 pub use engine::PolicyEngine;
 

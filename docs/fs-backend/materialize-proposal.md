@@ -13,11 +13,9 @@ Authority 的基准；不为了物化暂停执行。取消、失败或终止任�
 处理，先结束候选并等待任务相关写入完成，再实际写回。
 Agent 常用的 Ctrl-C 或退出均终止任务；Ctrl-C 保留程序和 session，留在对话中，
 待候选结束、相关写入及物化处理完成后可接下一轮。物化失败须显示失败，不能宣告成功。
-暂停任务由 AScout 提供独立于原 Agent 的 `/pause` 入口，明确继续命令为 `/continue`，
-恢复原任务执行，保留原树、候选和环境关系。暂停期间的普通消息先留着，不解除暂停；`/continue` 之后再按原顺序交给模型。
 它与原 Agent 的 Ctrl-C／退出终止语义分开，不意味着退出程序。
 任务（task）是 session 中 Agent 的一轮工作；Agent 完成本轮工作、开始等待用户
-输入时，task 完成。一个 session 对应一个 AScoutAgent 和一棵投机树，task 完成
+输入时，task 完成。一个 Session 对应一棵投机树，task 完成
 不意味着 session 或树结束。一次操作结束本身不等于本轮工作完成。
 
 Runtime 负责内部整理，并通过接入边界向 control plane 报告物化完成或失败。物化失败
@@ -64,11 +62,8 @@ rename、目录删除等会影响多个路径，必须落实完整受影响路�
 
 - 当前已接入任务完成、写者结束等待、失败重试及新 upper 基准替换。
   Pi 会话宿主不持有 Authority overlay；各 Branch 的内建文件工具读取对应运行计划。
-- `/pause` 保存树和执行状态，`/continue` 已接入专用控制命令。目标语义是暂停期间的普通消息先留着，`/continue` 之后再交给模型；当前代码仍把保存完成后的普通输入当成继续加用户消息，保存未完成时则丢掉。终止与暂停分开。
-  恢复使用恢复时宿主普通 bottom lower，不承诺宿主历史内容；受管增量独立保存。
 - Ctrl-C/SIGINT 已走保留 session 的 Interrupt；SIGTERM 仍走 Shutdown。
-  独立暂停入口的更多 UI 形式未定，实际覆盖见[恢复](../development/recovery.md)。
-- 各项实际验证和剩余缺口见 [当前实现状态](current-state.md) 与 [恢复](../development/recovery.md)。
+- 各项实际验证和剩余缺口见 [当前实现状态](current-state.md)。
   组合 Runtime 候选环境、扩展工具写者、候选嵌套及存储机制须按实际记录验收，
   局部通过不代表整体完成。
 - 属性变更首版仅支持权限位；其他属性修改属于后续扩展，不再列为首版待定。

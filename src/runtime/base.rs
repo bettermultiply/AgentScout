@@ -116,7 +116,7 @@ impl BaseRuntime {
     }
 
     pub(super) fn enter_operation(&self) -> Result<OperationGuard, &'static str> {
-        self.lifecycle.enter(false)
+        self.lifecycle.enter()
     }
 
     pub(super) fn admit_control(
@@ -646,8 +646,6 @@ impl BaseRuntime {
     }
 }
 
-struct RoutedRecovery<'a>(&'a BaseRuntime);
-
 fn normalize_outputs(
     backend_id: &str,
     outputs: Vec<crate::protocol::contract::BackendOutput>,
@@ -667,152 +665,9 @@ fn normalize_outputs(
         .collect()
 }
 
-impl super::recovery::Component for RoutedRecovery<'_> {
-    fn save_after(
-        &self,
-        path: &std::path::Path,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
-        previous()?;
-        let runtime = self.0;
-        let backends: Vec<_> = runtime
-            .connections
-            .iter()
-            .map(|c| c.backend.as_ref())
-            .collect();
-        let backends: Vec<_> = runtime
-            .connections
-            .iter()
-            .zip(&backends)
-            .map(|(connection, backend)| {
-                (
-                    connection.id.as_str(),
-                    backend as &dyn super::recovery::Component,
-                )
-            })
-            .collect();
-        super::recovery::save(
-            path,
-            &backends,
-            serde_json::json!({"participants":*runtime.participants.lock().map_err(|_|BackendError::new("Runtime participants poisoned"))?}),
-        )
-    }
-
-    fn load(&self, path: &std::path::Path) -> Result<(), BackendError> {
-        let runtime = self.0;
-        let backends: Vec<_> = runtime
-            .connections
-            .iter()
-            .map(|c| c.backend.as_ref())
-            .collect();
-        let backends: Vec<_> = runtime
-            .connections
-            .iter()
-            .zip(&backends)
-            .map(|(connection, backend)| {
-                (
-                    connection.id.as_str(),
-                    backend as &dyn super::recovery::Component,
-                )
-            })
-            .collect();
-        let metadata = super::recovery::load(path, &backends)?;
-        let validation = (|| {
-            let participants: HashMap<String, Vec<String>> =
-                if metadata.is_null() && runtime.connections.len() == 1 {
-                    let connection = &runtime.connections[0];
-                    connection
-                        .backend
-                        .environments()
-                        .into_iter()
-                        .map(|environment| (environment, vec![connection.id.clone()]))
-                        .collect()
-                } else if let Some(saved) = metadata.get("previous_participants") {
-                    let mut participants: HashMap<String, Vec<String>> =
-                        serde_json::from_value(saved.clone())
-                            .map_err(|error| BackendError::new(error.to_string()))?;
-                    let outer = runtime.connections.last().unwrap();
-                    for environment in outer.backend.environments() {
-                        participants
-                            .entry(environment)
-                            .or_default()
-                            .insert(0, outer.id.clone());
-                    }
-                    participants
-                } else {
-                    serde_json::from_value(metadata["participants"].clone())
-                        .map_err(|error| BackendError::new(error.to_string()))?
-                };
-            for (environment, ids) in &participants {
-                if ids.is_empty()
-                    || ids.iter().collect::<BTreeSet<_>>().len() != ids.len()
-                    || ids
-                        .iter()
-                        .any(|id| !runtime.connections.iter().any(|c| &c.id == id))
-                {
-                    return Err(BackendError::new("Invalid saved Runtime participants"));
-                }
-                for connection in &runtime.connections {
-                    let present = connection
-                        .backend
-                        .environments()
-                        .iter()
-                        .any(|id| id == environment);
-                    if present != ids.contains(&connection.id) {
-                        return Err(BackendError::new(format!(
-                            "Runtime participant environment mismatch: {environment}/{}",
-                            connection.id
-                        )));
-                    }
-                }
-            }
-            for connection in &runtime.connections {
-                for environment in connection.backend.environments() {
-                    if !participants
-                        .get(&environment)
-                        .is_some_and(|ids| ids.contains(&connection.id))
-                    {
-                        return Err(BackendError::new(format!(
-                            "Untracked runtime participant: {environment}/{}",
-                            connection.id
-                        )));
-                    }
-                }
-            }
-            Ok(participants)
-        })();
-        let participants = validation.map_err(|mut error| {
-            if let Err(cleanup) = runtime.shutdown_connections() {
-                error.add_cleanup_failure(&runtime.id, cleanup.to_string());
-            }
-            error
-        })?;
-        *runtime
-            .participants
-            .lock()
-            .map_err(|_| BackendError::new("Runtime participants poisoned"))? = participants;
-        Ok(())
-    }
-    fn shutdown(&self) -> Result<(), BackendError> {
-        self.0.shutdown_connections()
-    }
-}
-
 impl Backend for BaseRuntime {
     fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
         self.materialize_selected(context)
-    }
-
-    fn save_runtime(&self, path: &std::path::Path) -> Result<(), BackendError> {
-        let _operation = self.enter_operation().map_err(BackendError::new)?;
-        self.lifecycle.preserve();
-        super::recovery::Component::save_after(&RoutedRecovery(self), path, &mut || Ok(()))
-    }
-
-    fn load_runtime(&self, path: &std::path::Path) -> Result<(), BackendError> {
-        let _operation = self.lifecycle.enter(true).map_err(BackendError::new)?;
-        self.lifecycle.preserve();
-        super::recovery::Component::load(&RoutedRecovery(self), path)
     }
 
     fn backend_id(&self) -> &str {
@@ -841,20 +696,6 @@ impl Backend for BaseRuntime {
             )?;
         }
         Ok(fragment)
-    }
-
-    fn stop_environment_execution(&self) -> Result<(), BackendError> {
-        let mut failure = BackendError::new("failed to stop environment execution");
-        for connection in &self.connections {
-            if let Err(error) = connection.backend.stop_environment_execution() {
-                failure.add_cleanup_failure(&connection.id, error.to_string());
-            }
-        }
-        if failure.cleanup_failures.is_empty() {
-            Ok(())
-        } else {
-            Err(failure)
-        }
     }
 
     fn start_environment_execution(
@@ -1177,11 +1018,8 @@ impl Backend for BaseRuntime {
             return Ok(());
         }
         let host = self.agent_supervisor.stop();
-        let environments = if self.lifecycle.drain() {
-            self.stop_environment_execution()
-        } else {
-            self.shutdown_connections()
-        };
+        self.lifecycle.drain();
+        let environments = self.shutdown_connections();
         match (host, environments) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(host), Err(mut environments)) => {

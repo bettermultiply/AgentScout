@@ -91,19 +91,14 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
    assert.equal(completed().at(-1).status,'cancelled','SIGINT must not turn cancellation into success');
    await post({action:'prompt',prompt:'same session after SIGINT'});await wait(()=>completed().length===signalCount+2,'next task after SIGINT');
    const idleCount=completed().length;
-   p.kill('SIGINT');await post({action:'prompt',prompt:'/continue'});
-   await new Promise(r=>setTimeout(r,100));assert.equal(completed().length,idleCount,'idle controls do not create a task');
-   await post({action:'prompt',prompt:'/pause'});
-   await wait(()=>fs.existsSync(runPath(root, 'recovery.json')),'idle pause saved');
-   p.kill('SIGINT');await wait(()=>completed().length===idleCount+1,'interrupt paused session');
-   await post({action:'prompt',prompt:'after paused interrupt'});await wait(()=>completed().length===idleCount+2,'new input after paused interruption');
-    // Keep the non-cancelled case: a live background writer may only publish
-    // after its explicit gate opens, and Pause cannot start a competing save.
+    p.kill('SIGINT');
+    await new Promise(r=>setTimeout(r,100));assert.equal(completed().length,idleCount,'idle interrupt does not create a task');
+    // A live background writer can publish after its explicit gate opens.
     commands[requests]=`printf waiting > natural; (while [ ! -e '${root}/release-natural' ]; do sleep 0.05; done; printf finished > natural-late) >/dev/null 2>&1 &`;
     const naturalCount=completed().length,startedCount=events().filter(e=>e.message==='materialization_started').length;
     await post({action:'prompt',prompt:'natural background completion'});
     await wait(()=>events().filter(e=>e.message==='materialization_started').length>startedCount,'natural writer waiting');
-    await post({action:'pause'});await post({action:'prompt',prompt:'queued until publication'});
+    await post({action:'prompt',prompt:'queued until publication'});
     await new Promise(r=>setTimeout(r,100));
     assert.equal(completed().length,naturalCount);assert.equal(fs.existsSync(runPath(root, 'workspace/natural')),false);
     assert.equal(events().filter(e=>e.message==='materialization_started').length,startedCount+1,'only one publication in flight');

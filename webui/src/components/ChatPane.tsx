@@ -199,7 +199,7 @@ export function ChatPane() {
       pending: true,
       pendingAt: Date.now(),
     }
-    if (!['/pause', '/continue'].includes(text.trim())) setPendingMessages((messages) => [...messages, pending])
+    setPendingMessages((messages) => [...messages, pending])
     try {
       await sendRequest({ action: 'prompt', prompt: text })
       setPrompt('')
@@ -248,9 +248,6 @@ export function ChatPane() {
           {connectionLabel(connection)}
         </span>
         <div className="header-actions">
-          <button type="button" disabled={!connected} onClick={() => {
-            void sendRequest({ action: 'pause' }).catch(error => setRequestError(String(error)))
-          }}>暂停</button>
           <label className="model-control"><span>模型</span><input aria-label="模型 provider/model" placeholder={activeModel} value={model} onChange={event => setModel(event.target.value)} /></label>
           <label className="model-control"><span>Thinking</span><input aria-label="thinking level" placeholder={activeThinking} value={thinking} onChange={event => setThinking(event.target.value)} /></label>
           <button type="button" disabled={!connected || !model.trim()} onClick={() => {

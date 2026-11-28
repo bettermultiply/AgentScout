@@ -416,29 +416,6 @@ pub trait Backend: Send + Sync {
 
     fn environments(&self) -> Vec<String>;
 
-    /// Explicit opt-in: serializing an environment ID is not a saved execution.
-    fn save_runtime(&self, _path: &std::path::Path) -> Result<(), BackendError> {
-        Err(BackendError::new(
-            "Runtime does not support restart recovery",
-        ))
-    }
-
-    /// Runs after earlier saves. Quiescence may cover more than this backend's capture.
-    fn save_runtime_after(
-        &self,
-        path: &std::path::Path,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
-        previous()?;
-        self.save_runtime(path)
-    }
-
-    fn load_runtime(&self, _path: &std::path::Path) -> Result<(), BackendError> {
-        Err(BackendError::new(
-            "Runtime does not support restart recovery",
-        ))
-    }
-
     fn shutdown(&self) -> Result<(), BackendError> {
         let mut failures = Vec::new();
         for environment_id in self.environments() {
@@ -474,10 +451,6 @@ pub trait Backend: Send + Sync {
         _context: &BackendContext,
         _launch: &crate::protocol::contract::AgentLaunch,
     ) -> Result<(), BackendError> {
-        Ok(())
-    }
-
-    fn stop_environment_execution(&self) -> Result<(), BackendError> {
         Ok(())
     }
 

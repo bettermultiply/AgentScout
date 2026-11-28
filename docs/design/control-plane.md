@@ -8,11 +8,11 @@ control plane 的主要目的是协调整个投机执行过程，并为 Policy �
 
 control plane 是抽象责任模型中 Mechanism 的实现主体，也是 Speculation Contract 的实现方。其主要目的是协调整个投机执行过程，并为 Policy 与 runtime proxy 的接入和运行提供协调与验证，避免策略意图与后端能力之间因语义不匹配而无法正确执行。
 
-每个 session 的 AScoutAgent 拥有自己的一棵 Speculative Tree，Tree 属于 control plane。task 是 session 中 Agent 的一轮工作，Agent 完成本轮工作并开始等待用户输入时完成；多轮 task 共用该控制域。对外这棵树以单一 Agent 的形式呈现给用户，对内我们将这棵树视作整个投机执行生命周期中由多个子树组成的派生嵌套关系。这个单一 Agent 视图和控制域称为 `AScoutAgent`。用户请求经 Gateway 进入相应控制逻辑；control plane 负责建立 Agent 控制上下文，Runtime 负责实际启动对应的 Agent 与接入进程，不要求用户手工启动具体 Agent 产品或接入组件。
+每个 Session 对应控制面中的一棵 Speculative Tree，多轮 Task 共用此树。Task 是 Agent 的一轮工作，Agent 完成本轮工作并开始等待输入时结束执行。用户通过同一主对话操作当前权威主线。用户请求经 Gateway 进入相应控制逻辑；control plane 负责建立 Agent 控制上下文，Runtime 负责实际启动对应的 Agent 与接入进程，不要求用户手工启动具体 Agent 产品或接入组件。
 
-control plane 当前以前台程序运行，每次启动管理一个 run。正常关闭进程时收尾该 run 的 task 并清理受管资源，暂停保存需要显式触发。是否采用常驻部署另行决定。多 run 调度是独立议题，各 Tree 的状态与顺序处理边界按 §2.4 保持。
+control plane 当前以前台程序运行，每次启动管理一个 run。正常关闭进程时收尾该 run 的 task 并清理受管资源。是否采用常驻部署另行决定。多 run 调度是独立议题，各 Tree 的状态与顺序处理边界按 §2.4 保持。
 
-`ascout-control-plane <pi-root> --resume <run-id>` 按原 run id 打开运行记录，由 Ledger 区分已保存暂停与已结束。暂停恢复原 task 和树，等待显式 `/continue`。已结束时通过原权威 Agent session 引用打开会话，显示原对话，保持空闲直到下一条 prompt 创建新 task。旧 task 的终态和操作历史保留，旧 Branch 与待执行命令不进入新 task。只有显式新建 run 才分配新 run id。当前实现范围见[恢复开发记录](../development/recovery.md)。
+`ascout-control-plane <pi-root> --resume <run-id>` 打开最新 task 已成功结束的运行，使用 Ledger 中记录的权威 Agent session 引用显示历史，等待下一条 prompt 建立新 task。已有运行账本保留，启动时根据当前工作区建立空 Tree 和新根环境。续聊默认沿用策略名和参数，显式 `--policy` 使用选定策略和它的当前配置。[续聊实现](../development/recovery.md)
 
 允许修改 Policy。control plane 对外宣告任务成功必须等待 Runtime 报告物化成功；Runtime 报告的物化失败等同操作失败。task 完成及物化条件见 [Runtime 设计](runtime.md)。
 
@@ -56,17 +56,19 @@ Runtime 通过现有 hello 能力报告提供 backend 身份。control plane 启
 
 ### 2.4 Speculation Coordinator
 
-Environment 创建由 Runtime 完成并返回身份。协调侧先登记无环境绑定的 Branch，再发出建立请求；派生只传 Parent 的 Environment 身份及启动参数。Runtime 返回后，协调侧把身份写入 BranchRecord 并交付 Agent 启动命令。后续操作及恢复使用该持久化绑定，不生成环境身份。创建失败但已产生环境时仍保存返回绑定，以便清理；未产生环境的 Branch 清理不调用 Runtime。
+Environment 创建由 Runtime 完成并返回身份。协调侧先登记无环境绑定的 Branch，再发出建立请求；派生只传 Parent 的 Environment 身份及启动参数。Runtime 返回后，协调侧把身份写入 BranchRecord 并交付 Agent 启动命令。后续操作使用该持久化绑定，不生成环境身份。创建失败但已产生环境时仍保存返回绑定，以便清理；未产生环境的 Branch 清理不调用 Runtime。
 
-control plane 围绕 Speculative Tree 组织。建立 session 的 AScoutAgent 时建立对应的树，树持有该 session 的 Chance、Branch、Proposal、`AssumptionSet`、待选机会、调度状态和未完成操作，以及逻辑状态与 Runtime 实际事实之间的对应关系。树的方法检查转换是否合法，更新状态并产生后续操作要求；策略选择由 Policy 函数计算。
+control plane 围绕 Speculative Tree 组织。建立 Session 时建立对应的树，树持有该 session 的 Chance、Branch、Proposal、`AssumptionSet`、待选机会、调度状态和未完成操作，以及逻辑状态与 Runtime 实际事实之间的对应关系。树的方法检查转换是否合法，更新状态并产生后续操作要求；策略选择由 Policy 函数计算。
 
 Speculation Coordinator 协调树、Policy 和外部操作，可以服务多棵树。Speculation Coordinator 不拥有 Tree，也不持有某个 session 的第二份投机状态；共享服务、连接与全局配置可以由协调侧持有。Policy 是一组决策函数，按处理点提供事实并求值，返回策略选择；其返回值须经树的当前状态检查后应用。
 
-保存、恢复及任务结束也遵循同一所有权边界：Tree 拥有恢复暂停、继续和任务结束的控制状态及合法转换。协调侧处理事件和异步反馈，组织操作调度、命令交付、保存、加载、物化、清理和归档。交付 Prompt 前须先持久化 `task_started`。恢复资料由 control plane 校验后发布和读取。Gateway 只交付请求和回执。可执行入口负责参数、装配、呈现及转交输入和信号。
+`resolve` 由协调侧编排。真实结果或其他可接受性判断进入验证和处置，树复核接受条件并传播 Proposal 依赖的变化。晋级期间，树关闭相关分支的新调用准入，等待已开始的调用和写入收敛，再依据 Runtime 与 Agent 的回执完成切换。
+
+Tree 拥有任务结束的控制状态及合法转换。协调侧处理事件和异步反馈，组织操作调度、命令交付、物化、清理和归档。交付 Prompt 前须先持久化 `task_started`。Gateway 只交付请求和回执。可执行入口负责参数、装配、呈现及转交输入和信号。
 
 Speculation Coordinator 通过 Policy Engine 对会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的 Decision（包括 `predict`）求值并落实，所缺的本地事实由 Instrumentation 计算后提交，并接收 Instrumentation 已经完成的 `admit.opportunity_pass`、`admit.feasibility_pass`、`extent` 和 `effect` 本地 Decision 结果；对已经满足本地范围条件的 Decision 不重复求值。它根据 Policy Decision 和当前全局视图形成操作意图，经 Gateway 按 runtime proxy 契约交给 Runtime，并根据实际结果或事件更新全局视图；需要交付 Agent 的结果经 Gateway 返回。
 
-每棵树维护通过 `admit` 但尚未启动的待选机会及其有效性，向 Policy 提供同一 AScoutAgent 内的待选、运行和暂停工作，以及预算、资源压力、等待时间、依赖和成本等事实；接收 `select` 对当前启动机会的选择和 `rebalance` 对已启动工作的暂停、恢复或抢占意图，并在 Contract、资源与正确性硬约束内执行。每个 Branch 在 Tree 中显式绑定独占的 `environment_id`；Candidate 创建时必须通过 runtime proxy 请求 Runtime 创建自己的 Environment，不复用 parent Environment。独立环境尚未建立完成时，Coordinator 不把预期状态当作 Runtime 已确认的事实。未被选择的有效机会继续保留；pending result 到达、任务结束、祖先依赖被否定或其他必要前提失效时，Coordinator 将其移出集合。task 的预算计数归对应树，协调侧读取这些事实进行求值和操作协调。
+每棵树维护通过 `admit` 但尚未启动的待选机会及其有效性，向 Policy 提供同一 Session 内的待选、运行和暂停工作，以及预算、资源压力、等待时间、依赖和成本等事实；接收 `select` 对当前启动机会的选择和 `rebalance` 对已启动工作的暂停、恢复或抢占意图，并在 Contract、资源与正确性硬约束内执行。每个 Branch 在 Tree 中可以绑定一个独占的 `environment_id`；Candidate 创建时必须通过 runtime proxy 请求 Runtime 创建自己的 Environment，不复用 parent Environment。独立环境尚未建立完成时，Coordinator 不把预期状态当作 Runtime 已确认的事实。未被选择的有效机会继续保留；pending result 到达、任务结束、祖先依赖被否定或其他必要前提失效时，Coordinator 将其移出集合。task 的预算计数归对应树，协调侧读取这些事实进行求值和操作协调。
 
 Coordinator 不使用固定价值公式替代 Policy 的跨 Chance 权衡，也不在 `select` 前重复 `admit` 精判。启动或调整运行状态前的有效性、后端能力与硬约束复核属于机制校验；条件暂时不满足时可以延后执行 Policy 的意图。`rebalance` 的抢占结果以 `preempted` 原因进入 `dispose`，而不是由 Coordinator 自行决定清理方式。
 
@@ -100,15 +102,15 @@ UI Projection 不拥有 Tree，不裁决投机，不把画面状态或报警写�
 
 Ledger 记录运行事实，不承担合规或安全取证 audit；持久、tamper-evident audit 由具体 Runtime 按部署需求提供，control plane 正确性不依赖它。
 
-Ledger 以异步旁路记录日常运行事实；显式保存的恢复完成记录必须同步持久化成功后才报告保存成功。日常记录包括 Policy 决策、Branch 与 Proposal 状态变化、验证依据、效果与 obligation 处理结果、资源使用、取消与清理结果、runtime proxy 映射结果与 Runtime 失败。它用于状态对齐、问题定位、shadow/replay 和契约校验；它不从记录中重新决定生命周期，也不代替 Runtime 持有执行状态。
+Ledger 以异步旁路记录日常运行事实。日常记录包括 Policy 决策、Branch 与 Proposal 状态变化、验证依据、效果与 obligation 处理结果、资源使用、取消与清理结果、runtime proxy 映射结果与 Runtime 失败。它用于状态对齐、问题定位、shadow/replay 和契约校验；它不从记录中重新决定生命周期，也不代替 Runtime 持有执行状态。
 
-Ledger 只追加并保存记录，是观察事件日志的唯一保存者，在成功追加时分配同一运行内连续递增的序号；读取只从已保存的记录按序号取出，不以完整内存历史替代失败的文件写入。读取完整历史不得阻塞追加。Tree 在创建 Branch、切换 Authority、改变生命周期和环境状态的统一入口产生事件，由协调循环取走并交给 Ledger；事件记录实际转换及其原因，保留同一次处理中连续经过的中间状态。观察日志只承担观察和事实记录，不要求据此在崩溃后重建整棵树，也不为恢复逐次记录完整树状态。
+Ledger 只追加并保存记录，是观察事件日志的唯一保存者，在成功追加时分配同一运行内连续递增的序号；读取只从已保存的记录按序号取出，不以完整内存历史替代失败的文件写入。读取完整历史不得阻塞追加。Tree 在创建 Branch、切换 Authority、改变生命周期和环境状态的统一入口产生事件，由协调循环取走并交给 Ledger；事件记录实际转换及其原因，保留同一次处理中连续经过的中间状态。观察日志只承担观察和事实记录，不要求据此在崩溃后重建整棵树。
 
 已经退出活动控制范围、移交 Ledger 的 Branch，首次归档写入失败后先重试一次。重试前必须安全恢复完整行的追加边界，避免把部分写入和重试拼接；无法安全恢复时明确报告恢复失败及重试无法完成。最终失败先将 run id、Branch id 与失败原因写入系统运行日志并经既有 UI Projection 通道报警，再释放 BranchRecord；不永久保留未归档集合，不放回活动 Tree，不恢复已结束的控制状态。系统日志写入失败时以 stderr 回退，仍保留上述身份与原因。失败记录不发布为观察事件。记录成功写出的判定不包含强制 `flush`。
 
-恢复资料归 Ledger 所在运行目录。显式保存先写入 Agent 控制位置和环境附件，完成关联及绑定校验，再向 Ledger 追加包含控制快照、附件摘要、Branch 对应 Pi session 引用的恢复完成记录。该记录持久化是保存完成边界；同一路径的普通追加与完成记录追加、同步及失败回退必须共用写入所有权和失败状态，不能另开独立句柄绕过失败。恢复直接从完成记录的控制快照重建 Tree，附件只补充 Agent／Runtime 状态并接受关联校验，兼容索引不决定恢复代。必需写入失败保持暂停及旧完成状态并报警；兼容索引更新失败只记系统日志警告，不否定已完成保存。该边界不等于所有后端及外部引用具备断电恢复保证，当前同步范围和缺口见 [恢复开发记录](../development/recovery.md)。恢复选择最新完整有效保存，不从观察事件推测控制状态。Pi session 由 Pi 公开接口保存和打开，ASCout 只保存其引用，不推断 Pi 目录结构。正常结束记录使旧 task 不再恢复；权威会话仍可通过 Pi 引用打开。UI Projection 只读取 observation，不公开恢复内部对象。
+Instrumentation 通过 Pi 公开接口持久化最终权威会话。Ledger 记录原生会话引用供续聊使用。UI Projection 读取已发布的 observation。
 
-session 记录由 Instrumentation 完整持久化并汇总为单一最终权威 session，其真实结果整理规则见 [Agent 接入设计](agent-integration.md) §3。Ledger 的 transcript 事实只保存 Branch id、消息记录 id 与 role，并记录文件位置，不重复保存正文。必须先写文件、后写引用；允许文件存在未被 Ledger 引用的记录，不承诺两者原子提交。运行期多 session 汇总时，Instrumentation 必须保持引用可定位；引用不承诺恢复完整活动 Tree，也不能把整理后的父链当作原始模型请求上下文。产品格式与读取位置提示不构成 control plane 裁决；内部记录引用不直接扩大只读观察接口公开范围。
+session 记录由 Instrumentation 完整持久化并汇总为单一最终权威 session，其真实结果整理规则见 [Agent 接入设计](agent-integration.md) §3。Ledger 的 transcript 事实只保存 Branch id、消息记录 id 与 role，并记录文件位置，不重复保存正文。必须先写文件、后写引用；允许文件存在未被 Ledger 引用的记录，不承诺两者原子提交。运行期多 session 汇总时，Instrumentation 必须保持引用可定位；整理后的父链表示权威会话的历史。产品格式与读取位置提示不构成 control plane 裁决；内部记录引用不直接扩大只读观察接口公开范围。
 
 ## 3. 失败处理：消除失败执行的有效影响
 
@@ -122,9 +124,9 @@ control plane 通过 runtime proxy 这一接入边界使用 Runtime，而不依�
 
 ## 5. 只读观察
 
-control plane 对外提供受限的观察事件，不直接公开 Speculative Tree、控制命令、checkpoint 或 Runtime 内部对象。首次读取取得状态事件集及其对应的最新序号；状态事件集是从第 1 号到该序号的完整有序事件读取，同时给出由这些事件折叠出的 Chance 当前列表（id、父 Branch/父 Chance、operation、tool、阶段、权威值状态、Proposal 与关联 Branch），客户端自行折叠得到展示状态。之后通过 SSE 持续接收增量，断线后携带最后收到的序号补发，不维护另一套独立的树事实。每个事件包含序号、记录时刻和所属 task。序号在同一 run 内递增，覆盖该 run 的所有观察事件。
+control plane 对外提供受限的观察事件，不直接公开 Speculative Tree、控制命令、checkpoint 或 Runtime 内部对象。首次读取取得状态事件集及其对应的最新序号；状态事件集是从第 1 号到该序号的完整有序事件读取，同时给出由这些事件折叠出的 Chance 当前列表（id、父 Branch/父 Chance、operation、tool、阶段、真实结果状态、Proposal 与关联 Branch），客户端自行折叠得到展示状态。之后通过 SSE 持续接收增量，断线后携带最后收到的序号补发，不维护另一套独立的树事实。每个事件包含序号、记录时刻和所属 task。序号在同一 run 内递增，覆盖该 run 的所有观察事件。
 
-树结构事件描述 Branch 创建（identity、Parent、Authority/Candidate、所属 Chance、投机对象类型）、Chance 创建与阶段变化、权威值取得状态以及权威切换（新旧 Authority）。Branch 生命周期事件使用 `BranchStatus` 的 Created、Running、Blocked(reason)、Finished、Promoting、Promoted、Discarding、Discarded、Cleaning、Cleaned，记录新状态与已知原因；`Blocked` 的原因取 ExtentReached、Rebalanced 或 EffectGate，同一时刻只记最近一次挡住它的 Decision，`Blocked` 与 Running 可以随对应 Decision 来回切换。Chance 阶段使用 `ChanceStage` 的 Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)，抛弃原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted 或 Failed；权威值取得状态使用属于 Chance 的 `AuthorityState` 的 NotRequested、Fetching、Arrived、Unavailable，与 Chance 的 Running 并行。环境事件描述已确认的执行承载、独立 Instance、隔离环境嵌套及关键配置摘要，并区分环境清理结果。未知事实保持未知，命令已发送不表示环境已建立或清理成功。
+树结构事件描述 Branch 创建（identity、Parent、Authority/Candidate、所属 Chance、投机对象类型）、Chance 创建与阶段变化、真实结果取得状态以及权威切换（新旧 Authority）。Branch 生命周期事件使用 `BranchStatus` 的 Running、Blocked(reason)、Finished、Promoting、Promoted、Discarded，记录新状态与已知原因。`cleanup_state_changed` 独立记录清理进度（`NotNeeded`、`Pending`、`Done`、`Failed`）和原因；`Blocked` 的原因取 ExtentReached、Rebalanced 或 EffectGate，同一时刻只记最近一次挡住它的 Decision，`Blocked` 与 Running 可以随对应 Decision 来回切换。`Discarded` 从裁定时起生效，关闭策略与晋级路径。Chance 阶段使用 `ChanceStage` 的 Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)，抛弃原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted 或 Failed；真实结果取得状态使用属于 Chance 的 `AuthorityState` 的 NotRequested、Fetching、Arrived、Unavailable，与 Chance 的 Running 并行。环境事件描述已确认的执行承载、独立 Environment、隔离环境嵌套及关键配置摘要，并区分环境清理结果。未知事实保持未知，命令已发送不表示环境已建立或清理成功。
 
 对话事件仅提示某 Branch 的消息发生变化；内容通过独立的按 Branch 只读接口按需取得，响应同时给出该 Branch 当前的角色与状态。候选内容与主对话分开展示，并随 Branch 的角色与状态显示其投机身份；选择观察对象不改变权威路由或生命周期裁决。
 

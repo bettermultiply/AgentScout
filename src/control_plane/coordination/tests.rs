@@ -432,9 +432,7 @@ fn missing_materialization_authority_is_visible_and_retryable() {
 
 #[test]
 fn materialization_is_single_flight_and_waits_for_abort_receipt_before_next_task() {
-    use crate::control_plane::gateway::ui::Request;
-    let (mut tree, root) = task();
-    let mut session = session::Session::new(root.path(), None);
+    let (mut tree, _root) = task();
     tree.finish_task();
     let mut lifecycle = task::Task::default();
     let mut records = Vec::new();
@@ -456,14 +454,6 @@ fn materialization_is_single_flight_and_waits_for_abort_receipt_before_next_task
     let abort = lifecycle.cancel(&mut tree, false).unwrap();
     assert_eq!(abort.len(), 1);
     assert!(lifecycle.cancel(&mut tree, false).unwrap().is_empty());
-    assert!(
-        session
-            .request(&mut tree, Request::Pause, 1)
-            .unwrap()
-            .commands
-            .is_empty()
-    );
-    assert!(!tree.recovering());
     tree.queue_prompt("next task".into());
     assert!(tree.next_prompt().unwrap().is_none());
     // A Runtime result alone cannot release the task before Abort is applied.
@@ -655,65 +645,13 @@ fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
 }
 
 #[test]
-fn continue_command_is_not_a_chat_prompt_and_pause_cannot_block_termination() {
+fn repeated_interrupt_does_not_start_another_turn() {
     use crate::control_plane::gateway::ui::Request;
-    let (mut tree, root) = task();
-    let mut session = session::Session::new(root.path(), None);
-    session
-        .request(
-            &mut tree,
-            Request::Prompt {
-                prompt: "/continue".into(),
-            },
-            1,
-        )
-        .unwrap();
-    assert_eq!(
-        session.input_sequence(),
-        0,
-        "idle continue is not a user turn"
-    );
-    assert!(tree.next_prompt().unwrap().is_none());
-    tree.continue_authority("work".into()).unwrap();
-    session.request(&mut tree, Request::Interrupt, 2).unwrap();
-    session.request(&mut tree, Request::Pause, 3).unwrap();
-    assert!(
-        !tree.recovering(),
-        "pause must not block termination/materialization"
-    );
-}
-
-#[test]
-fn ordinary_prompt_is_queued_while_paused_until_continue() {
-    use crate::control_plane::gateway::ui::Request;
-    let (mut tree, root) = task();
-    let mut session = session::Session::new(root.path(), None);
-    session.request(&mut tree, Request::Pause, 1).unwrap();
-    session
-        .request(
-            &mut tree,
-            Request::Prompt {
-                prompt: "queued".into(),
-            },
-            2,
-        )
-        .unwrap();
-    assert!(tree.recovering());
-    assert!(tree.next_prompt().unwrap().is_none());
-    session.agent(&mut tree, &AgentMessage::RecoveryLoaded { error: None }).unwrap();
-    let commands = session.request(&mut tree, Request::Continue, 3).unwrap();
-    assert!(commands.commands.iter().any(|command| matches!(command, AgentCommand::Continue { .. })));
-    assert!(matches!(tree.next_prompt().unwrap(), Some(AgentCommand::Prompt { prompt, .. }) if prompt == "queued"));
-}
-
-#[test]
-fn repeated_interrupt_and_idle_continue_do_not_start_another_turn() {
-    use crate::control_plane::gateway::ui::Request;
-    let (mut tree, root) = task();
-    let mut session = session::Session::new(root.path(), None);
+    let (mut tree, _root) = task();
+    let mut session = session::Session::new();
     assert!(
         session
-            .request(&mut tree, Request::Interrupt, 1)
+            .request(&mut tree, Request::Interrupt)
             .unwrap()
             .commands
             .is_empty()
@@ -722,21 +660,14 @@ fn repeated_interrupt_and_idle_continue_do_not_start_another_turn() {
     tree.continue_authority("work".into()).unwrap();
     assert!(
         !session
-            .request(&mut tree, Request::Interrupt, 2)
+            .request(&mut tree, Request::Interrupt)
             .unwrap()
             .commands
             .is_empty()
     );
     assert!(
         session
-            .request(&mut tree, Request::Interrupt, 3)
-            .unwrap()
-            .commands
-            .is_empty()
-    );
-    assert!(
-        session
-            .request(&mut tree, Request::Continue, 4)
+            .request(&mut tree, Request::Interrupt)
             .unwrap()
             .commands
             .is_empty()
@@ -1258,19 +1189,18 @@ fn branch_cannot_be_archived_while_its_environment_is_still_being_created() {
 
 #[test]
 fn cancelled_creation_keeps_late_resource_for_cleanup() {
-    let (mut tree, root) = task();
+    let (mut tree, _root) = task();
     let chance = tree.admit_chance("authority", "op", "tool", json!({}), None, None).unwrap();
     let command = tree.start_candidate(&chance, json!("guess")).unwrap();
     let AgentCommand::StartCandidate { branch_id: child, .. } = &command else { unreachable!() };
     let child = child.clone();
     let mut scheduled = ControlActions::default();
     tree.schedule(ControlOperation::Establish(command), &mut scheduled);
-    let mut session = session::Session::new(root.path(), None);
+    let mut session = session::Session::new();
     session
         .request(
             &mut tree,
             crate::control_plane::gateway::ui::Request::Shutdown,
-            0,
         )
         .unwrap();
     let actions = tree

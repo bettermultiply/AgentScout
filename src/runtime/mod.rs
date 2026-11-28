@@ -13,7 +13,6 @@ pub mod launch_plan;
 mod lifecycle;
 pub(crate) mod process;
 pub mod proxy;
-mod recovery;
 pub mod selection;
 
 

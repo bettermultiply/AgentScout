@@ -192,7 +192,7 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
     );
     assert_eq!(
         tree.branches[&nested_branch].status,
-        BranchStatus::Discarding
+        BranchStatus::Discarded
     );
 }
 
@@ -405,8 +405,8 @@ fn nested_transfer_preserves_outer_choice_and_descendants() {
             )
             .unwrap();
             assert_eq!(tree.authority_branch_id(), Some("authority"));
-            assert_eq!(tree.branches[continuation].status, BranchStatus::Discarding);
-            assert_eq!(tree.branches[&descendant].status, BranchStatus::Discarding);
+            assert_eq!(tree.branches[continuation].status, BranchStatus::Discarded);
+            assert_eq!(tree.branches[&descendant].status, BranchStatus::Discarded);
         }
     }
 }
@@ -440,7 +440,7 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
     tree.finish_task();
     let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
     assert!(actions.commands.iter().any(|command| matches!(command, AgentCommand::Discard { branch_id, .. } if branch_id == &candidate)));
-    assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarding);
+    assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
     assert!(!tree.task_writers_drained());
 }
 

@@ -85,7 +85,7 @@ export function branchTone(branch: BranchState, isAuthorityPath: boolean, isCurr
   if (isAuthorityPath || branch.role === 'authority' || branch.status === 'promoted' || branch.status === 'promoting') {
     return 'authority-finished'
   }
-  if (branch.status === 'discarded' || branch.status === 'cleaned' || branch.status === 'discarding' || branch.status === 'cleaning') {
+  if (branch.status === 'discarded') {
     return 'aborted'
   }
   return 'candidate'

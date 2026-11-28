@@ -111,7 +111,7 @@ fn authority_model_admission_waits_for_select_predict_and_candidate_setup() {
     assert!(!selected.commands.iter().any(is_release));
     let predicted = tree.complete_work(predict, Ok(ControlResult::Predictions(vec![json!({"model":"fixture/fast"})]))).unwrap();
     let [AgentCommand::StartCandidate { branch_id: candidate, environment_id: None, .. }] = predicted.commands.as_slice() else { panic!("expected unbound candidate start") };
-    assert_eq!(tree.branches[candidate].status, BranchStatus::Created);
+    assert_eq!(tree.branches[candidate].status, BranchStatus::Running);
     assert!(predicted.operations.is_empty());
     // Pi has yet to create its session or send any readiness receipt.
     assert!(tree.progress_with_launch(&capabilities, true).unwrap().commands.is_empty());
@@ -179,13 +179,7 @@ fn terminal_model_inference_retires_its_deadline() {
             action_kind: ActionKind::ModelInference, status, result: json!({"tool_calls": []}),
             evidence: None, timestamp_ms: 51_052,
         };
-        // Recovery cancellation ends the model stream, even while runtime tools
-        // may have separate receipts to replay.
-        if status == ActionStatus::Cancelled {
-            tree.load_recovery();
-        }
         let commands = tree.handle_message(finished.clone()).unwrap();
-        tree.continue_recovery(60_000);
         assert!(tree.handle_message(finished).unwrap().is_empty());
 
         tree.check_command_deadlines().unwrap();
@@ -193,7 +187,7 @@ fn terminal_model_inference_retires_its_deadline() {
         assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Unavailable);
         assert_eq!(tree.chances["chance-1"].stage, ChanceStage::Discarded(DiscardedReason::Failed));
         assert!(tree.chances["chance-1"].authority_outcome.is_none());
-        assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarding);
+        assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
         assert!(commands.iter().any(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == &candidate)));
         assert!(commands.iter().any(|cmd| matches!(cmd, AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
             if operation_id == "model-23" && *outcome == json!({"phase":"continue"}))));
@@ -672,7 +666,7 @@ fn unavailable_tool_result_discards_candidates_and_releases_parent() {
         AuthorityState::Unavailable
     );
     assert!(!tree.chance(&chance).unwrap().tool_continuation_pending);
-    assert_eq!(tree.branches[&branch_id].status, BranchStatus::Discarding);
+    assert_eq!(tree.branches[&branch_id].status, BranchStatus::Discarded);
     assert!(actions.commands.iter().any(
         |command| matches!(command, AgentCommand::Discard { branch_id: id, .. } if id == &branch_id)
     ));
@@ -699,7 +693,7 @@ fn authority_branch_failure_fails_the_run_without_discard() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -725,7 +719,7 @@ fn archiving_branch_removes_only_its_transcript() {
         environment_id: None,
         parent_branch_id: Some("authority".into()),
         role: BranchRole::Candidate,
-        status: BranchStatus::Cleaned,
+        status: BranchStatus::Discarded,
         generation: 1,
         execution_position: Default::default(),
         chance_id: None,
@@ -735,7 +729,7 @@ fn archiving_branch_removes_only_its_transcript() {
         version: 0,
         prediction_version: 0,
         startup_deadline: None,
-        cleanup_failed: false,
+        cleanup_state: CleanupState::Done,
         execution_state: Default::default(),
     });
     tree.authority_branch_id = Some("authority".into());
@@ -753,12 +747,11 @@ fn archiving_branch_removes_only_its_transcript() {
 #[test]
 fn late_or_duplicate_branch_started_is_ignored() {
     let mut tree = tree();
-    for status in [
-        BranchStatus::Running,
-        BranchStatus::Discarding,
-        BranchStatus::Discarded,
-        BranchStatus::Cleaning,
-        BranchStatus::Cleaned,
+    for (status, cleanup_state) in [
+        (BranchStatus::Running, CleanupState::NotNeeded),
+        (BranchStatus::Discarded, CleanupState::Pending),
+        (BranchStatus::Discarded, CleanupState::Done),
+        (BranchStatus::Discarded, CleanupState::Failed),
     ] {
         tree.branches.insert(
             "candidate".into(),
@@ -778,7 +771,7 @@ fn late_or_duplicate_branch_started_is_ignored() {
                 version: 0,
                 prediction_version: 0,
                 startup_deadline: None,
-                cleanup_failed: false,
+                cleanup_state,
                 execution_state: Default::default(),
             },
         );

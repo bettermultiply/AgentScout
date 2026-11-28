@@ -6,7 +6,7 @@
 
 实际输入依赖：Select 保存原 frontier 中 Chance 的内容与计数及父 Branch 生命周期；scheduling_context 当前为空。Predict 的 tool/arguments/operation 来自不可变 ToolPending，observation 是本次执行取得的值；检查假设、Chance kind/stage、generation 与 Runtime capability_view。Validate 保存候选与权威 Branch、Proposal、关联 Chance 及计数、action_facts、model_usage；authority 身份变化也使其失效。Launch 保存原 authority_state、candidate_view 各 Branch 和候选成员列表；新增/删除候选也会使其失效。Rebalance 检查各条结果对应的 Branch 身份、状态、角色、Chance 及生命周期计数。Validate 失效后不使用旧判定；若权威已经越过原等待点，仍沿既有 Discard 路径清理。
 
-操作终态只允许第一次写入。ActionFinished 在检查 task 身份后保存第一份事实，重复事实不再推进，冲突事实保留第一份。操作及 Agent 终态冲突进入 `feedback_conflict`，由执行循环写 ERROR 系统日志。complete_work 在消费 pending_work 时保存结果的 SHA-256 指纹，只保留最近 256 个已消费操作；窗口内相同反馈不推进，冲突反馈进入同一 `feedback_conflict` 路径，窗口外旧操作仍因不在 pending_work 中而不能再次执行，但不再判断冲突。指纹随内存中的协调树销毁，不作为恢复资料。Runtime 冲突由 Gateway 收集并唤醒控制循环，写入 ERROR 系统日志。
+操作终态只允许第一次写入。ActionFinished 在检查 task 身份后保存第一份事实，重复事实不再推进，冲突事实保留第一份。操作及 Agent 终态冲突进入 `feedback_conflict`，由执行循环写 ERROR 系统日志。complete_work 在消费 pending_work 时保存结果的 SHA-256 指纹，只保留最近 256 个已消费操作；窗口内相同反馈不推进，冲突反馈进入同一 `feedback_conflict` 路径，窗口外旧操作仍因不在 pending_work 中而不能再次执行，但不再判断冲突。指纹随内存中的协调树销毁。Runtime 冲突由 Gateway 收集并唤醒控制循环，写入 ERROR 系统日志。
 
 Agent wire 新增 delivery（id、command）与 received（id）；公共 AgentAccessCore 和实际 Pi 启动器均接收 delivery。两者在连接内使用连续已受理序号和 256 指纹窗口，乱序身份暂存上限 1024；重复交付确认接收但不再次执行，冲突或过期身份明确报错并关闭连接，不确认未知内容。command_id 的关联也有 1024 条硬上限，标准 command-N-* 序号连续后淘汰旧记录；无可压缩序号及长期缺口达到上限时拒绝新增命令。Pi 恢复资料保存 commandPrefix/commandAhead 和当前命令窗口，load 后已知受理但没有结果记录的身份明确拒绝，不重新执行。同一业务命令以新 delivery id 再次发送仍视为新交付，原有 command_id 关联继续有效。旧 command 入口仍可被现有测试直接使用，但 Gateway 的 send 使用 delivery，只有 received 才返回成功。对端确认的是进程内接收，不能据此宣称业务完成或跨进程重启持久化。
 
@@ -18,13 +18,12 @@ Agent 的首批命令、控制动作及 settle 命令统一进入每连接一个
 
 发送错误交给 Tree 的命令/Branch 失败入口：有待处理 command_id 时使用原操作身份完成失败，已完成的命令不再推进；启动成功事实已被接收时，随后到达的接收超时不再把该启动改成失败。权威 Branch 交付失败结束 task 并请求退出清理；连接断开也进入该入口，Abort 交付失败后转入 shutdown 清理，不重复产生 Abort。Agent 无法确认清理时仍返回失败，由外层既有 Runtime 清理负责回收，不能宣称 Agent 已确认清理。
 
-保证边界：交付窗口属于连接；runtime proxy 当前不自动重连后重放未知状态请求。Pi load 恢复 command_id 去重进度，delivery 序号则属于新连接。没有承诺进程崩溃、跨重启或旧格式恢复文件的 exactly-once。容量耗尽是明确拒绝，不静默遗忘身份。
+保证边界：交付窗口属于连接；runtime proxy 当前不自动重连后重放未知状态请求。Pi command_id 去重进度和 delivery 序号属于本次连接。容量耗尽是明确拒绝，不静默遗忘身份。
 
 未覆盖所有系统级重复/迟到/断线/截止组合；后续增加故障场景时应沿用当前边界。
 
 2026-11-17 补齐验证：标准 Runtime 请求连续执行 599 次后重放 req-1，明确 rejected/expired，后端调用数不变；窗口测试以 req-2 先于 req-1 的顺序受理，并验证约 2000 个请求后身份表仍有界。TypeScript 窗口同样覆盖乱序、过期及非序号身份容量耗尽。已有重复内容冲突、结果缓存淘汰、取消等待确认、断线清理测试继续通过。真实 Pi 启动器原先收到 delivery 会报 Unexpected message direction；已补齐接收及 received，并用伪模型单步和五步 E2E 验证。
 
-整合提交 `1c6eec7` 的恢复回归已完成验证：重建实际 bins 后串行运行 `tests/recovery-active.mjs` 与 `tests/recovery-filesystem.mjs`，6 项全部通过。retry 恢复后全部 Branch 继续推进；continue 成功收尾后保存且恢复的树仅保留一个权威 Branch。暂停期间普通 Prompt 仅入队，必须显式 `/continue`。Pi turn finalizer 保留 saving 期间 suspendedHooks 对应的动作，不提前报告取消；恢复后接回原工具等待。证据：`/tmp/ascout-recovery.log`，retry `/tmp/opencode/recovery-active-ZcUSAK`，continue `/tmp/opencode/recovery-active-mGEbBQ`。
 
 本次整合验收：`cargo check --all-targets`、`cargo build --bins` 通过；串行 `cargo test --lib --bins -- --test-threads=1` 为 205 个库测试、4 个 control-plane 测试通过；Gateway delivery、身份窗口、Pi access、通知适配、恢复绑定与恢复源、ASC proxy 共 23 项 Node 测试通过；相邻 Pi checkout 的 `tsc --noEmit` 通过。日志分别为 `/tmp/ascout-check.log`、`/tmp/ascout-build.log`、`/tmp/ascout-tests.log`、`/tmp/ascout-node.log`、`/tmp/ascout-pi-tsc.log`。使用伪模型和伪连接，真实模型调用为 0；未改变 Ledger 恢复用途及 Pi session 目录。
 

@@ -2,7 +2,7 @@
 
 本文记录当前代码，不替代 [Policy Engine 目标语义](../design/control-plane/policy-engine.md)。
 
-当前首版范围：一个 session 对应一个 AScoutAgent 和一棵树，同一 session 加载的 Policy 固定，多轮 task 使用同一份 Policy，不实现运行期间修改或切换。端侧交付、异步求值及保存／恢复必须保持该 Policy 一致；本轮仅收敛文档，不宣称代码已全部对齐。
+每次启动建立一个 Session 和一棵树，运行进程内多个 task 使用同一份 Policy。续聊时按运行记录选择 Policy，也可在 CLI 指定。
 
 长期设计保留 Policy 修改能力；切换时机及活动 Chance 如何使用旧／新 Policy 留到后续支持该能力时确定，不再作为首版待定或阻塞项。已有编译产物、留档与恢复验证不证明运行期间修改已支持。
 
@@ -56,23 +56,13 @@ policy_model_grant:
 
 离线回归通过 `cargo check --all-targets`、`cargo build --bins`、当时的 Rust 测试集 和项目的 Node 离线测试集。Rust 使用 `RUST_TEST_THREADS=1` 串行运行涉及挂载的测试。端到端回归使用本机假模型，其中一笔 `predict` 请求延迟超过 5 秒，以验证声明的超时生效。真实模型请求次数为 0。
 
-### 正常运行的 Policy 留档（2026-11-13）
+### 运行策略记录
 
-control plane 在启动 Adapter 前保存 run 内 `policy.json`，复用 `CompiledPolicy` artifact。它包含同次编译读取的原 YAML 文本、原来源绝对路径、`files` 声明的完整 UTF-8 源码/资源、所有 Decision 绑定和配置、Python 标识、digest，以及 Runtime 引用按启动工作目录解析的路径。不是加载完成后重新读取外部文件；`files` 中的包与相对 import 继续由既有内嵌 source loader 解析。源码在编译期间逐个读取，不承诺外部多文件编辑的事务快照。
+run 目录的 `policy.json` 记录 `name`、`parameters` 和可选的 `source`。`parameters` 按 Decision 名称保存实际使用的 `policy_config`。control plane 在 Agent 连接后用同目录临时文件发布记录，之后才接受本轮输入。
 
-保存使用同目录私有临时文件、sync 和不覆盖发布；失败明确返回错误，不启动 Adapter。已有 `policy.json` 的普通启动拒绝覆盖。保存成功但后续基础设施启动失败会留下完整 artifact，不自动删除运行资料。`CompiledPolicy::load` 校验既有 executable digest，Tree 的原生 Policy binding 另外绑定 artifact 字节 SHA-256；YAML/来源元数据不改变原 Decision digest 算法。
+续聊按上次记录的名称从当前策略目录编译，使用记录的参数。显式 `--policy` 使用所选策略的当前参数。旧格式仍可提取名称、来源和参数；缺少记录的运行使用正常的策略选择。
 
-普通启动也拒绝含原生 session/events、recovery 或 Agent socket 的已有运行目录。恢复的完整文件摘要校验和反序列化使用同一份字节，不二次读取产物。写入／发布失败不留下半份目标文件；发布后目录同步失败时完整文件可能已经存在，仍报告失败，不启动 Adapter。示例 compile 的输出文件必须尚不存在，重新编译使用新输出路径；仅含 basename 的输出路径仍可使用。
-
-`--resume` 无 Policy 参数时读取 run 内 artifact，不重新编译外部源。有显式 Policy 参数时先编译核对 digest，仍使用留档版本；artifact 存在但损坏或绑定不符直接失败。artifact 缺失时要求显式提供 YAML，原 digest 与 Runtime 路径/内容检查通过才保存补充的 artifact，不回退默认策略。现有无 `policy_model_grant` 的产物仍可按原摘要加载。
-
-Runtime 环境变量仍是显式覆盖入口；恢复未指定时使用保存的 Runtime binding，照旧校验路径、内容和能力。普通启动的 Policy Runtime 相对路径仍按启动 cwd 解析，artifact 中另存解析路径，避免误改为 run 目录或 YAML 目录。Runtime 配置文件及环境仍需保留；本轮不复制完整 Runtime。自包含范围为 YAML 与已声明文件，不包括 Python 可执行文件、标准库、动态库、第三方服务或未声明动态依赖。
-
-验证：`cargo check --all-targets`、`cargo build --bins --example policy`、当时的 Policy 集成检查（1/1）、Policy 模块已有测试（3/3）、`node --test tests/recovery-active.mjs`（4/4）通过，无真实模型请求。手构造 `/tmp/opencode/check-policy-record.py` 验证原 YAML/源码逐字一致、声明包相对导入、源删除后求值、已有 artifact 不覆盖及临时文件清理；删除 `/tmp/opencode/recovery-active-owpWLQ/policy` 后不传 Policy/Runtime 覆盖，真实恢复并再次保存通过；追加验证 artifact 篡改、缺失、显式策略 digest 变化、已有运行保护与源码缺失时不发布 artifact/不启动基础设施均通过，最终证据 `/tmp/opencode/policy-record-o7sd7v9d`。该脚本前两轮在恢复握手完成前请求 Shutdown 超时，最终等待本轮 recovery_loaded 后通过；不据此声称启动期退出竞态已修复。
-
-接续独立验证：`cargo test --lib control_plane` 首次 25/26，一项手构造 `CompiledPolicy` fixture 缺少新必需字段；只补齐三个字段后 26/26，无新增测试或兼容默认值。当时的 Policy 集成检查 1/1；`node --test tests/recovery-active.mjs tests/recovery-filesystem.mjs` 5/5（真实 Pi/NLE/FS 与本地假模型）。`python3 /tmp/opencode/policy-save-check.py` 在首个隔离进程调用时（作者文件已读取、编译尚未返回）刻意改写原 YAML 与包脚本，保存内容仍逐字等于实际加载版本；删除整个源码目录后求值、十个绑定、来源、相对 Runtime 解析、basename 输出、重复保存不覆盖、发布失败清理、缺少文件和损坏摘要拒绝均通过，证据 `/tmp/opencode/policy-save-check-79vgyts5`。第一次该手工检查漏传现有必需的 `hook_count` 而失败，补齐输入后通过，未修改生产输入校验。
-
-`python3 /tmp/opencode/policy-cli-check.py` 通过真实正常启动→主动保存→删除外部 Policy 目录→不传 Policy 默认恢复；完整文件绑定摘要、已有 run 保护、显式不同 Policy 拒绝、缺失 artifact 明确报错及显式补充、篡改拒绝、进程退出均通过，证据 `/tmp/opencode/policy-cli-check-4zcbwh9l`。此检查只配置不可连接的本地假模型端点，不发送 prompt 或模型请求；不代表完整交互回放已实现。
+独立 `policy` 示例的显式编译与求值接口如下。
 
 ```rust
 use std::path::Path;
@@ -80,7 +70,7 @@ use ascout::control_plane::policy::{Decision, PolicyEngine};
 use serde_json::json;
 
 let engine = PolicyEngine::default();
-let policy = engine.compile(Path::new("assets/policy/policy/policy.yaml"))?;
+let policy = engine.compile(Path::new("assets/policy/coding/policy.yaml"))?;
 let result = engine.evaluate(&policy, Decision::Extent, &json!({
     "process_state": {"steps_completed": 5, "hook_count": 5, "phase": "reasoning"}
 }))?;
@@ -91,7 +81,7 @@ assert_eq!(result, "stop");
 可运行示例（输出目录请自行选择）：
 
 ```sh
-cargo run --example policy -- compile assets/policy/policy/policy.yaml /tmp/opencode/policy.json
+cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
 printf '%s\n' '{"process_state":{"steps_completed":5,"hook_count":5,"phase":"reasoning"}}' | cargo run --example policy -- evaluate /tmp/opencode/policy.json extent -
 ```
 
@@ -101,7 +91,7 @@ printf '%s\n' '{"process_state":{"steps_completed":5,"hook_count":5,"phase":"rea
 
 ## 2. 首版 YAML 与调用约定
 
-本地默认策略见 `assets/policy/policy/policy.yaml` 和 `assets/policy/policy/decisions.py`。顶层必需字段是 `version: 1`、`language: python`、`files`、`fidelity: Best-effort`、`decisions`。可选顶层字段 `runtime` 指定该 Policy 使用的 Runtime 配置路径，路径按 control plane 当前工作目录解析；control plane 优先使用 `ASCOUT_RUNTIME_CONFIG` 覆盖。默认 `select` 的 `max_chances: 0` 不选择任何待选 Chance，保持普通执行。
+本地默认策略见 `assets/policy/coding/policy.yaml` 和 `assets/policy/policy/decisions.py`。顶层必需字段是 `version: 1`、`language: python`、`files`、`fidelity: Best-effort`、`decisions`。可选顶层字段 `runtime` 指定该 Policy 使用的 Runtime 配置路径，路径按 control plane 当前工作目录解析；control plane 优先使用 `ASCOUT_RUNTIME_CONFIG` 覆盖。默认 `select` 的 `max_chances: 0` 不选择任何待选 Chance，保持普通执行。
 
 ### 本地策略目录（2026-11-14）
 
@@ -169,7 +159,7 @@ def extent(data, *, policy_config, capabilities):
 
 控制面向每次 Policy 求值传入顶层 `data["policy_state"]` 对象。Select 和 Rebalance 使用 Authority 的便签，Predict 和 Launch 使用 Chance 所属分支的便签，Match 和 Dispose 使用正在结算的 Chance 父分支的便签。端侧 Decision 使用原有输入。
 
-可返回 `{"result": <通常的结果>, "policy_state_patch": {"key": <JSON 值>}}`。控制面验证结果和补丁后，在工作结果有效时对目标分支按键写入。`null` 是普通值。便签的实际变更推进分支版本；基于旧版本的结果及其补丁一同被拒绝，即使便签已改回原值。Coding 的初始基线预测写入当前 task 标识，避免并发机会重复启动同一基线。分支创建时复制父分支便签，丢弃或归档时清理，`/pause` 随 Tree 保存并在恢复时加载。
+可返回 `{"result": <通常的结果>, "policy_state_patch": {"key": <JSON 值>}}`。控制面验证结果和补丁后，在工作结果有效时对目标分支按键写入。`null` 是普通值。便签的实际变更推进分支版本；基于旧版本的结果及其补丁一同被拒绝，即使便签已改回原值。Coding 的初始基线预测写入当前 task 标识，避免并发机会重复启动同一基线。分支创建时复制父分支便签，丢弃或归档时清理。
 
 异步任务只登记与该任务有关的整数版本。验证记录 Authority 身份以及候选、父分支和 Chance 的版本；等待新事实的裁决复用同一组版本。Select、Rebalance 分别按 Chance 或分支过滤过期条目，保留未变更条目。Predict 允许真实动作并行推进：检查 Authority 身份、Runtime 能力和发起分支的角色、假设与便签版本，并要求 Chance 仍处于运行阶段。纯调度标记（例如 Launch 的尝试轮次）不推进 Chance 版本。
 
@@ -177,7 +167,7 @@ def extent(data, *, policy_config, capabilities):
 
 `delivered_results` 由控制面维护，记录 Yield 已排入交付和 Part 已应用回执的 Bash 结果，每分支保留最近 32 条。Coding 策略根据结构化命令、执行时间和退出码判断测试覆盖，通知标题只用于呈现。验证启动早于最新编辑时，不能覆盖该编辑。独立的候选实验继续以参考消息交付。
 
-旧 Python `opportunity_pass` 需迁为 YAML `rules`，空列表拒绝全部。每条规则的字段须全部相等，任一规则命中即通过。允许的字段为 `kind`、`name`、`authority`、`produces_result`、`result_pending`、`has_predictor`。更复杂的判断写在 `feasibility_pass`。旧 AST 格式的 `policy.json` 与当前编译产物不兼容，旧快照无法直接跨此版本恢复。
+旧 Python `opportunity_pass` 需迁为 YAML `rules`，空列表拒绝全部。每条规则的字段须全部相等，任一规则命中即通过。允许的字段为 `kind`、`name`、`authority`、`produces_result`、`result_pending`、`has_predictor`。更复杂的判断写在 `feasibility_pass`。
 
 ## Chance id 的当前实现
 
@@ -189,9 +179,9 @@ def extent(data, *, policy_config, capabilities):
 
 `extent` 与 `effect` 由 Instrumentation 的通用层在真实执行边界按同一编译 Policy 求值，并通过 `branch_suspended` 的原因让 control plane 记录 Blocked；`rebalance` 由 control plane 在 Tree 版本变化后求值并下发 pause/resume/preempt。control plane 不重复求值 extent/effect，因此没有其它接入形式的实现时，这两类 Decision 不会在 control plane 侧单独生效。
 
-`extent` 仅在候选分支执行模型或工具前求值。`steps_completed` 从候选创建时的 0 开始，按完成的轮次递增。一轮包含一次模型推理及其所有工具调用，纯文本推理和注入的 `predicted_tool_calls` 批次各自单独计一轮。下一次模型推理求值前结清上一轮，同一轮内的工具之间计数保持不变。`phase` 表示下一动作类型。只有声明了相应 `inputs` 才提供进入边界的次数 `hook_count`、自创建以来的秒数 `active_time`、分类完成计数 `resource_counters`、最近完成动作摘要 `result_facts` 和 `semantic_facts` 中的下一动作类型、名称、参数及布尔值 `yield_only`。已准入动作重连沿用原计数。全局晋升释放 `extent` 等待，权威分支跳过 `extent`。停止时分支报告 `extent_reached`，`resolve_pending` 或取消也可结束等待。
+`extent` 仅在候选分支执行模型或工具前求值。`steps_completed` 从候选创建时的 0 开始，按完成的轮次递增。一轮包含一次模型推理及其所有工具调用，纯文本推理和注入的 `predicted_tool_calls` 批次各自单独计一轮。下一次模型推理求值前结清上一轮，同一轮内的工具之间计数保持不变。`phase` 表示下一动作类型。只有声明了相应 `inputs` 才提供进入边界的次数 `hook_count`、自创建以来的秒数 `active_time`、分类完成计数 `resource_counters`、最近完成动作摘要 `result_facts` 和 `semantic_facts` 中的下一动作类型、名称、参数及布尔值 `yield_only`。全局晋升释放 `extent` 等待，权威分支跳过 `extent`。停止时分支报告 `extent_reached`，`resolve_pending` 或取消也可结束等待。
 
-`admit` 的 `op` 提供动作标识、参数、结果是否待定，以及预测和权威状态。`admit.feasibility_pass` 还接收 `is_candidate`、`assumption_depth`、`steps_completed`、按工具名统计的成功与失败次数 `tool_counts`、最近最多 16 条已完成动作 `recent_actions`。候选继承父分支的工具统计与最近动作，自己的步数从 0 开始。保存与恢复保留这些值、未结清的轮次和 `yield_only` 状态。
+`admit` 的 `op` 提供动作标识、参数、结果是否待定，以及预测和权威状态。`admit.feasibility_pass` 还接收 `is_candidate`、`assumption_depth`、`steps_completed`、按工具名统计的成功与失败次数 `tool_counts`、最近最多 16 条已完成动作 `recent_actions`。候选继承父分支的工具统计与最近动作，自己的步数从 0 开始。
 
 `predict` 只在声明 `history` 时接收有界历史摘要，条数由声明中的 `max_entries` 限制。`match` 只在声明 `outcome` 时接收顶层实际结果。`dispose` 的 `candidate_results` 保留已经报告的工具标识、参数和详情。`effect` 仅在候选工具边界求值，隔离能力与 Policy 同时允许时才执行工具。`block` 挂起至放行、丢弃或清理。`rebalance` 按 Policy 返回的分支标识执行 pause、resume、preempt。
 
@@ -207,11 +197,11 @@ control plane 入口仍内嵌 Pi 启动参数；目标是入口不内嵌产品�
 
 control plane 从 `~/.config/ascout/config.toml` 读取 `policy_dir`、`runs_dir`、`default_policy` 与 `log_path`，默认分别为 `~/.local/share/ascout/policies`、`~/.local/share/ascout/runs`、`policy` 与 `~/.local/share/ascout/ascout.log`。仓库开发配置须显式指向本仓库 `assets/policy`。Policy 文件结构保持不变。
 
-入口为 `ascout-control-plane <pi-root> [--policy <name>]`，交互终端启动前允许改选；非交互不等待。新运行使用 tempfile 的操作系统随机目录名（`run-` 前缀），同一名字用作 run id 和 execution identity；在 `runs_dir` 下原子创建，不接受调用方传入运行目录。结束输出 run id；`runs` 列出已有目录名，`--resume <run-id>` 恢复并检查保存的身份。
+入口为 `ascout-control-plane <pi-root> [--policy <name>]`，交互终端启动前允许改选；非交互不等待。新运行使用 tempfile 的操作系统随机目录名（`run-` 前缀），同一名字用作 run id 和 execution identity；在 `runs_dir` 下原子创建，不接受调用方传入运行目录。结束输出 run id；`runs` 列出已有目录名，`--resume <run-id>` 打开已完成运行的权威会话。
 
 Policy 不新增 backend 列表。`PolicyEngine::confirm_backends` 读取该 Policy 已引用的 Runtime 配置，以单个 `backend` 或 `backends` 数组中各项的 `id` 对照 Runtime hello 的 `capabilities.backends`；没有引用 Runtime 或配置未声明 backend 时不检查。此检查不改变 Policy 摘要或编译产物结构。失败走既有 Adapter teardown。接口解析仍属于 Runtime，不构成环境保证验证。
 
-调用方迁移：主入口、回放入口和五份本地 fixture 已切换到配置/session 路径，fixture 使用私有 HOME 配置、不写用户主目录。fixture 在启动 Runtime 前同步复制 workspace，消除 stderr 通知后的复制竞态。恢复中的 `launch evaluation: Broken pipe` 根因是缓存 worker 的 `--die-with-parent` 随创建线程退出杀死进程；由 Worker 的 Drop 负责清理后，新增线程退出回归测试通过（原实现先复现失败，日志 `/tmp/ascout-worker-before.log`）。最终 `cargo check --all-targets`、当时的 Rust 测试集 通过；`node --test tests/recovery-active.mjs tests/recovery-filesystem.mjs` 6/6 通过，日志 `/tmp/ascout-recovery-final.log`。回放新 session 必须选 `--policy NAME`，不加载源 session artifact；下游外部脚本仍需按新接口核查。
+主入口、回放入口和本地 fixture 均使用配置目录与 run id。回放通过 `--policy NAME` 选择执行策略。
 
 `predict.chance_context` 携带工具参数，`process_context` 携带工作区路径 `workspace`、`observation`、`steps_completed`、`authority_active_tools` 和与 `select.scheduling_context.active_branches` 同构的 `active_branches`。策略可用 `history: {mode: transcript_tail, max_entries: 30}` 声明历史投影，或用 `match.outcome: tool_output` 声明真实输出。历史保留自定义消息的 `custom_type`，供 Policy 区分已交付的通知与普通消息。声明历史后，`dispose` 可读取有界的 `authority_history`，以及来自工具完成事实和已交付候选结果的 `authority_observations`；`match` 只判定裁决事实，不接收这两项历史。`authority_observations` 保留请求与输出，供 Policy 比较内容；`source_branch_id` 和 `action_id` 保存已交付候选结果的来源，仅供 Policy 和事件追溯，`notification` 是当时交付的文字。候选实验以 `Reference` 开头，按顺序重复 `Command` 和 `Output`，保留原 Bash 调用（含 heredoc 和过滤管道）及工具返回文本，结构化编辑显示原请求字段及结果。旧记录可能只有整个管道的输出，不能从聚合状态判断哪次写入成功，也不能恢复没有记录的文件差异。候选实验不进入权威验证。`rebalance` 的分支视图另提供 `started_at_ms`（毫秒整数）与 `speculation_kind`（`model_inference` 或 `tool_execution`）。`scheduling_context.authority_recent_actions` 复用有界的最近已完成动作摘要，包含 `timestamp_ms`、已知时的 `started_at_ms`、`tool_name`、`arguments` 和 `status`。`authority_active_tools` 仅列出正在运行的工具及其 `tool_name` 和 `arguments`。阶段识别和是否抢占由 Policy 决定。工具完成会刷新调度事实，即使分支状态没有变化。
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -19,16 +19,36 @@ async function freePort() {
     return port;
 }
 
-test('normal CLI opens finished Pi history and can save and resume its next task', {timeout: 90000}, async t => {
+test('normal CLI resumes finished Pi history with a fresh workspace and selectable Policy', {timeout: 90000}, async t => {
     const root = fs.mkdtempSync('/tmp/as-resume-');
     console.log('evidence', root);
-    for (const dir of ['home/.config/ascout', 'pi', 'policy/policy', 'tmp', 'workspace']) fs.mkdirSync(`${root}/${dir}`, {recursive:true});
+    for (const dir of ['home/.config/ascout', 'pi', 'policy/policy', 'policy/override', 'tmp', 'workspace']) fs.mkdirSync(`${root}/${dir}`, {recursive:true});
     fs.writeFileSync(`${root}/home/.config/ascout/config.toml`, `runs_dir = "${root}/runs"\npolicy_dir = "${root}/policy"\nlog_path = "${root}/system.log"\n`);
-    for (const name of ['decisions.py', 'policy.yaml']) {
-        fs.copyFileSync(`assets/policy/serial-baseline/${name}`, `${root}/policy/policy/${name}`);
-    }
+    const coding = fs.readFileSync('assets/policy/coding/policy.yaml', 'utf8')
+        .replace(/policy_model_grant:[\s\S]*?(?=^decisions:)/m, '')
+        .replace(/      rules:\n(?:        - .*\n)+/, '      rules: []\n');
+    const policyFile = `${root}/policy/policy/policy.yaml`;
+    fs.writeFileSync(policyFile, coding);
+    fs.copyFileSync('assets/policy/coding/decisions.py', `${root}/policy/policy/decisions.py`);
+    const override = coding.replace('rules: []', 'rules: [{kind: bash, authority: true}]')
+        .replace('function: feasibility_pass', 'function: allow')
+        .replace('function: predict\n', 'function: predict_output\n')
+        .replace('function: launch', 'function: allow')
+        .replace('function: match_proposal', 'function: never_match');
+    fs.writeFileSync(`${root}/policy/override/policy.yaml`, override);
+    fs.writeFileSync(`${root}/policy/override/decisions.py`,
+        fs.readFileSync(`${root}/policy/policy/decisions.py`, 'utf8') + `
+
+def allow(data, *, policy_config, capabilities):
+    return True
+
+def predict_output(data, *, policy_config, capabilities):
+    return {'proposals': [{'payload': 'predicted result'}], 'generation': 'batch'}
+
+def never_match(data, *, policy_config, capabilities):
+    return {'verdict': 'incompatible'}
+`);
     const requests = [], sessionIds = [];
-    let finish;
     const fake = http.createServer(async (req, res) => {
         let body = '';
         for await (const chunk of req) body += chunk;
@@ -38,11 +58,19 @@ test('normal CLI opens finished Pi history and can save and resume its next task
         res.writeHead(200, {'content-type':'text/event-stream'});
         const send = event => res.write(`data: ${JSON.stringify(event)}\n\n`);
         const id = `resp_${requests.length}`;
-        const item = requests.length === 1
-            ? {type:'function_call', id:'fc_original', call_id:'original-tool', name:'bash',
-                arguments:JSON.stringify({command:'printf old-tool-output'}), status:'completed'}
+        const input = requests.at(-1).input;
+        const user = input.findLast(message => message.role === 'user');
+        const isPrompt = input.at(-1) === user;
+        const tool = isPrompt && ({
+            'first prompt': ['original-tool', 'printf old-tool-output'],
+            'second prompt': ['current-tool', 'cat changed.txt'],
+            'third prompt': ['speculative-tool', 'sleep 1; printf actual-result'],
+        })[user?.content?.[0]?.text ?? user?.content];
+        const item = tool
+            ? {type:'function_call', id:`fc_${id}`, call_id:tool[0], name:'bash',
+                arguments:JSON.stringify({command:tool[1]}), status:'completed'}
             : {type:'message', id:`msg_${id}`, role:'assistant', status:'completed',
-                content:[{type:'output_text', text:requests.length === 3 ? 'second answer' : 'saved answer', annotations:[]}]};
+                content:[{type:'output_text', text:requests.length === 2 ? 'saved answer' : 'follow-up answer', annotations:[]}]};
         send({type:'response.created', response:{id}});
         send({type:'response.output_item.added', output_index:0, item});
         const complete = () => {
@@ -50,8 +78,7 @@ test('normal CLI opens finished Pi history and can save and resume its next task
             send({type:'response.completed', response:{id, status:'completed'}});
             res.end();
         };
-        if (requests.length === 3) finish = complete;
-        else complete();
+        complete();
     });
     const fakePort = await listen(fake);
     t.after(() => {fake.closeAllConnections(); fake.close();});
@@ -82,9 +109,9 @@ test('normal CLI opens finished Pi history and can save and resume its next task
         };
         await import(${JSON.stringify(pathToFileURL(resolve('instrumentation/pi/main.ts')).href)});
     `);
-    function start(runId, holdHistory = false) {
+    function start(runId, holdHistory = false, policy) {
         const entry = holdHistory ? {ASCOUT_AGENT_ENTRY:gatedEntry} : {};
-        const child = spawn('target/debug/ascout-control-plane', [resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), '--web', web.slice(7), ...(runId ? ['--resume', runId] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
+        const child = spawn('target/debug/ascout-control-plane', [resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), '--web', web.slice(7), ...(runId ? ['--resume', runId, ...(policy ? ['--policy', policy] : [])] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
             env:{...process.env, ...entry, PI_OFFLINE:'1', HOME:`${root}/home`, TMPDIR:`${root}/tmp`, PI_CODING_AGENT_DIR:`${root}/pi`, ASCOUT_RUNTIME_CONFIG:`${root}/runtime.json`}, stdio:['ignore','ignore','pipe'],
         });
         child.log = '';
@@ -131,7 +158,13 @@ test('normal CLI opens finished Pi history and can save and resume its next task
     await post('prompt', 'first prompt');
     await wait(child, () => count('task_completed') === 1, 'first task completed');
     await shutdown(child);
-    assert.equal(count('recovery_complete'), 0);
+    const readPolicy = () => JSON.parse(fs.readFileSync(`${run}/policy.json`, 'utf8'));
+    const originalPolicy = readPolicy();
+    assert.deepEqual(Object.keys(originalPolicy).sort(), ['name', 'parameters', 'source']);
+    assert.equal(originalPolicy.name, 'policy');
+    assert.equal(originalPolicy.parameters.select.max_active_candidates, 6);
+    fs.writeFileSync(policyFile, coding.replaceAll('max_active_candidates: 6', 'max_active_candidates: 1'));
+    fs.writeFileSync(`${root}/workspace/changed.txt`, 'workspace changed after shutdown');
     const original = history();
     const originalFile = fs.realpathSync(`${run}/session.jsonl`);
     const rootSessionId = JSON.parse(original.split('\n')[0]).id;
@@ -140,7 +173,7 @@ test('normal CLI opens finished Pi history and can save and resume its next task
     const ledgerPath = `${run}/events.jsonl`;
     const historicalLedger = fs.readFileSync(ledgerPath);
     fs.writeFileSync(ledgerPath, events().filter(event => event.message !== 'agent_released').map(event => {
-        if (event.message === 'session_file') delete event.bindings;
+        if (event.message === 'session_file') delete event.workspace_path;
         return JSON.stringify(event);
     }).join('\n') + '\n');
     child = start(runId, true);
@@ -173,40 +206,38 @@ test('normal CLI opens finished Pi history and can save and resume its next task
     assert.equal(fs.realpathSync(`${run}/session.jsonl`), originalFile);
     assert.equal(requests.length, 2);
     await post('prompt', 'second prompt');
-    await wait(child, () => finish, 'second prompt reaches provider');
+    await wait(child, () => count('task_completed') === 2, 'second task completed');
+    assert.deepEqual(readPolicy(), originalPolicy, 'reuse recorded parameters with current sources');
     assert.match(JSON.stringify(requests[2].input), /first prompt.*old-tool-output.*saved answer.*second prompt/s);
-    await post('pause');
-    finish();
-    await wait(child, () => count('recovery_complete') === 1, 'next task saved');
-    const checkpoint = events().find(event => event.message === 'recovery_complete');
-    assert.equal(checkpoint.control.authority_branch_id, await currentAuthority());
-    assert.equal(checkpoint.task_id, events().filter(event => event.message === 'task_started').at(-1).task_id);
-    assert.notEqual(checkpoint.task_id, events().filter(event => event.message === 'task_started')[0].task_id);
-    const exited = once(child, 'exit');
-    child.kill('SIGKILL');
-    await exited;
-    child = start(runId);
-    await wait(child, () => events().some(event => event.message === 'recovery_loaded' && !event.error), 'next task restored');
-    await post('prompt', 'queued prompt');
-    await delay(300);
-    assert.equal(requests.length, 3);
-    await post('continue');
-    await wait(child, () => count('task_completed') >= 2 && requests.length === 4, 'continue runs queued prompt');
-    assert.match(JSON.stringify(requests[3].input), /second prompt.*second answer.*queued prompt/s);
-    assert.deepEqual(requests.map(request => request.prompt_cache_key), Array(4).fill(rootSessionId));
-    assert.deepEqual(sessionIds, Array(4).fill(rootSessionId));
-    assert.notEqual(JSON.parse(history().split('\n')[0]).id, rootSessionId,
-        'recovery gives the assembled session a new native ID');
+    assert.match(history(), /workspace changed after shutdown/);
+    assert.equal(JSON.parse(history().split('\n')[0]).id, rootSessionId);
     await shutdown(child);
-    const loads = count('recovery_loaded');
-    child = start(runId);
+
+    child = start(runId, false, 'override');
     await ready(child);
-    assert.equal(count('recovery_loaded'), loads, 'old checkpoint no longer restores the ended task');
-    assert.equal(requests.length, 4);
-    assert.match(history(), /queued prompt/);
-    assert.equal(events().filter(e => e.message === 'action_started' && e.action_id?.split('|')[0] === 'original-tool').length, 1);
-    assert.deepEqual(fs.readdirSync(`${root}/runs`), [runId]);
+    assert.equal(readPolicy().name, 'override');
+    assert.notEqual(await currentAuthority(), reopenedBranch);
+    await post('prompt', 'third prompt');
+    await wait(child, () => count('task_completed') === 3, 'third task completed');
+    const completed = events().findLast(event => event.message === 'task_completed');
+    assert.ok(events().some(event => event.task_id === completed.task_id &&
+        event.message === 'branch_started' && event.branch_id?.startsWith('candidate-')),
+        'an overridden Policy can launch speculation after resume');
+    const roots = events().filter(event => event.message === 'runtime_event' &&
+        event.event.request_id === 'req-1' && event.event.payload.event === 'operation_finished')
+        .map(event => event.event.environment_id);
+    assert.equal(roots.length, 3);
+    assert.equal(new Set(roots).size, roots.length, 'each opening establishes a fresh root');
+    assert.deepEqual(new Set(requests.map(request => request.prompt_cache_key)), new Set([rootSessionId]));
+    assert.deepEqual(new Set(sessionIds), new Set([rootSessionId]));
     await shutdown(child);
+    const listed = spawnSync('target/debug/ascout-control-plane', ['runs'], {
+        env: {...process.env, HOME: `${root}/home`}, encoding: 'utf8',
+    });
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.equal(listed.stdout.trim(), runId);
+    assert.equal(events().filter(e => e.message === 'action_started' && e.action_id?.split('|')[0] === 'original-tool').length, 1);
+    const requestCount = requests.length;
     const last = events().filter(event => event.message === 'task_completed').at(-1);
     const ledgerBeforeFailure = events();
     const release = ledgerBeforeFailure.find(event => event.message === 'agent_released' && event.task_id === last.task_id);
@@ -218,5 +249,5 @@ test('normal CLI opens finished Pi history and can save and resume its next task
     assert.deepEqual(await once(child, 'exit'), [1, null]);
     assert.match(child.log, /Pi session reference is unavailable/);
     assert.equal(history(), beforeFailure);
-    assert.equal(requests.length, 4);
+    assert.equal(requests.length, requestCount);
 });

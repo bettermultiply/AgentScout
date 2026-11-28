@@ -18,7 +18,7 @@
 
 验证：`npm run check --prefix tools/replay` 通过；现有 Node 回归 14/14，加 `tests/pi-notification.mjs` 共 15/15；B1、native、B1-PI 通过。native 产物 `/tmp/opencode/replay-native-KpiYwi`；B1-PI 产物 `/tmp/opencode/ascout-replay-b1-pi-pFLH3Q`，两请求命中、并行调用及后续请求解析、报告计数、四子进程退出和两个动态端口关闭均通过。
 
-`/tmp/opencode/replay-ts-run1.mjs` 在 `/tmp/opencode/replay-ts-run1-ruRFrZ` 对已有 `/tmp/opencode/run-1` 跑两个全新环境：每轮 40 hits/consumed、23 成功、17 客户端取消、2 输入完成，misses/exhausted/pending/unconsumed/cancel_timeouts 均 0；启动 pause 零输入、resume 后完成，完成后保持交互。一轮工具 quit、另一轮 AScout API shutdown，双方退出 0 且 recovery 文件存在；源 session/events/policy 哈希未变，运行目录相关子进程无残留。只使用本地录制输出，未接触用户 8180 服务或调用真实模型。
+`/tmp/opencode/replay-ts-run1.mjs` 在 `/tmp/opencode/replay-ts-run1-ruRFrZ` 对已有 `/tmp/opencode/run-1` 跑两个全新环境：每轮 40 hits/consumed、23 成功、17 客户端取消、2 输入完成，misses/exhausted/pending/unconsumed/cancel_timeouts 均 0；启动 pause 零输入、resume 后完成，完成后保持交互。一轮工具 quit、另一轮 AScout API shutdown，双方退出 0 ；源 session/events/policy 哈希未变，运行目录相关子进程无残留。只使用本地录制输出，未接触用户 8180 服务或调用真实模型。
 
 此验收不扩大既有保证：任意源的工具环境重建、扩展未持久化改写、非文本输入、同键碰撞与取消调度仍受原限制。run-1 两轮不能替代机制的全部端到端验收。普通模型／恢复仍使用原系统实现，本轮没有修改对应 control plane 或 Pi 行为。
 
@@ -34,7 +34,7 @@
 
 Replay 套件的职责仅限于读取已有运行的模型响应并按顺序提供给被测系统，不恢复或重演原运行的全部状态。套件本身须保证响应供给正确；借助它编写的测试才检查投机执行、Promote／Discard、隔离环境等机制。在投机逻辑和策略不变的前提下，用户要求回放的执行逻辑保持一致；具体判定范围、依据及环境和时序前提仍待讨论，顺序响应的具体交付规则也尚未确定，未批准全局 FIFO。当前同键队列是实现事实，不代替上述规则的确认，见 [Discussion 第 39 项](../../Discussion.md)。
 
-源目录只读。每次直接读取指定源目录，在内存准备回复队列，不生成额外 recording、导出缓存或源记录副本。正常系统使用独立新 run，照常持久化 session/events、Policy、日志和主动退出恢复资料；不把新 run 自动当作下次回放源。没有层数参数、固定 prompt、候选或步数。
+源目录只读。每次直接读取指定源目录，在内存准备回复队列，不生成额外 recording、导出缓存或源记录副本。正常系统使用独立新 run，照常持久化 session/events、Policy和日志；不把新 run 自动当作下次回放源。没有层数参数、固定 prompt、候选或步数。
 
 导出与伪造端点放在 [`tools/replay/`](../../tools/replay/README.md)，使用 Node 26，只读取已有 run 内 `events.jsonl` 和 `session.jsonl`。记录是系统原生能力，测试套件不执行录制；低层 B1／B1-PI 保留手构造原生数据验证，B1-PI 也可接收已有样例目录。
 
@@ -45,17 +45,17 @@ node tools/replay/run.ts /path/to/source-run ../pi \
   --runtime /path/to/runtime.json --web 127.0.0.1:8080
 ```
 
-新 replay session 必须通过 `--policy NAME` 选择配置目录中的 Policy；源 session 的 `policy.json` 仅用于源 session 自身恢复，不可作为启动参数加载。外部工具要求显式 `--runtime`；配置须使用 `control_address` TCP 地址，不得位于源目录。新 session 的 Runtime 可写路径和初始环境由调用方明确提供，工具不会猜测目录布局或拿退出快照当初始状态。
+新 replay session 必须通过 `--policy NAME` 选择配置目录中的 Policy；外部工具要求显式 `--runtime`；配置须使用 `control_address` TCP 地址，不得位于源目录。新 session 的 Runtime 可写路径和初始环境由调用方明确提供，工具不会猜测目录布局或拿退出快照当初始状态。
 
 `tools/replay/recording.ts` 每次启动读取原生 session/events，在内存恢复候选请求上下文。外部本地 HTTP 服务以 OpenAI SSE 返回记录回复，通过通用 `--models` 追加模型配置；普通 Pi 模型、认证和扩展仍可用，重复 provider 拒绝覆盖。运行侧不导入测试工具。按 events 文件顺序、原生 ID 去重，仅将已消费 `message.role=user` 的纯文本输入经 `POST /api/request` 送入当前权威；通知不作为用户输入。不重现墙钟时刻、Interrupt 或未消费队列。
 
 HTTP 202 只确认排队。通用 `GET /api/input-status` 返回本次进程已处理输入序号 `sequence`、`ready` 和当前权威输入失败原因 `error`。外部工具等待序号推进及 `ready=true` 后才提交下一输入；可输入要求权威轮次结束、无排队输入或待确认 Promote、不在恢复／关闭／模型切换中，不要求所有候选结束。此接口是当前状态，序号不跨重启保留，不是每条输入的持久回执。
 
-工具终端 `pause` 暂停后续自动输入，当前轮次继续；`resume` 恢复，`status` 查看消费及错误，`quit` 请求正常保存退出。用户手动输入或切换模型前先暂停工具，工具不检测人工操作。自动输入完成静默停输入；缺键、耗尽或请求失败报告具体原因停输入，不退回真实模型，两者均保留 AScout 及服务管理。任一方主动退出时另一方退出，复用正常 Shutdown/save。浏览器模型 API 为 `POST /api/request` 的 `{"action":"model","model":"provider/model"}`；须等权威空闲，不能在 Promote/Runtime 工作/恢复中改模型。解析或认证失败保留原模型和会话；候选保留自己的模型，新候选继承实际 parent。
+工具终端 `pause` 暂停后续自动输入，当前轮次继续；`resume` 恢复，`status` 查看消费及错误，`quit` 请求正常退出。用户手动输入或切换模型前先暂停工具，工具不检测人工操作。自动输入完成静默停输入；缺键、耗尽或请求失败报告具体原因停输入，不退回真实模型，两者均保留 AScout 及服务管理。任一方主动退出时另一方退出，复用正常 Shutdown。浏览器模型 API 为 `POST /api/request` 的 `{"action":"model","model":"provider/model"}`；须等权威空闲，不能在 Promote/Runtime 工作/恢复中改模型。解析或认证失败保留原模型和会话；候选保留自己的模型，新候选继承实际 parent。
 
 普通模型请求失败以 turn_failed 报告并结束本轮，权威会话保留；候选执行失败和 Runtime/协议故障仍走原 Branch 生命周期，不扩大为任意故障恢复。主动退出与 `--resume` 保持正常持久路径。当前回放模型本身未持久化队列：退出后若要接着交互，使用普通 `--resume --model provider/model`，不承诺恢复自动回放进度。
 
-**本轮实测**：`node /tmp/opencode/check-external-replay.mjs`，产物 `/tmp/opencode/external-replay-LUunGA`。已有手造原生记录经外部工具→普通 AScout→真实 bash→工具结果续跑，两条历史输入顺序完成；启动暂停期间零轮次、恢复后正常完成；完成和缺键均保持系统；保留的普通 Pi 本地模型可切换继续；AScout API shutdown 和工具 quit 双向退出都正常保存 recovery.json；源记录 SHA-256 不变且没有 recording 缓存。全部模型请求为本地伪模型。扩展环境仍须与源一致，未持久化的上下文改写可能造成缺键。
+**本轮实测**：`node /tmp/opencode/check-external-replay.mjs`，产物 `/tmp/opencode/external-replay-LUunGA`。已有手造原生记录经外部工具→普通 AScout→真实 bash→工具结果续跑，两条历史输入顺序完成；启动暂停期间零轮次、恢复后正常完成；完成和缺键均保持系统；保留的普通 Pi 本地模型可切换继续；AScout API shutdown 和工具 quit 双向退出均正常退出；源记录 SHA-256 不变且没有 recording 缓存。全部模型请求为本地伪模型。扩展环境仍须与源一致，未持久化的上下文改写可能造成缺键。
 
 本轮相关检查：Rust library 148/148、native/B1/B1-PI 通过。完整 Runtime 留档、初始环境自动重建、非文本输入、长历史同键碰撞和取消时序仍不保证；没有确定性调度。普通保存和 resume 仍归 AScout；自动回放进度不持久化。
 
@@ -71,7 +71,7 @@ HTTP 202 只确认排队。通用 `GET /api/input-status` 返回本次进程已�
 
 `cancellation.test.ts` 的四项取消／延迟回归修前全部失败，修后通过；端到端又发现跨 HTTP chunk 的 UTF-8 字符被 Buffer 字符串拼接损坏，新增真实分块请求回归先得到 400，改用 `req.setEncoding("utf8")` 后通过。归一化及上下文重建规则保持原有行为。
 
-独立真实 NLE 验证 `/tmp/opencode/run1-cancel-STTMVB`：源 `/tmp/opencode/run-1` 的两条输入 `cd8248f0`、`fdbd1515` 顺序完成，`finished=true`、`sequence=2`、`error=null`；40 requests/hits/consumed，23 成功、17 客户端取消，misses/exhausted/unconsumed/pending/cancel_timeouts 均为 0。原首错 `bc8aef78…` 正常命中；中途新增缺键 `813e77c9…` 的 UTF-8 根因也已消除。使用原 `nle-runtime.json` 的初始配置，仅更换 control_address；保留正常 Pi 环境，模型服务均为本地录制回复。源 session/events/policy SHA-256 前后一致。`result.json`、`report.json`、`requests.jsonl`、原生 run 和日志保留证据，`cleanup.json` 确认退出码 0 和正常 recovery 保存。原 8180 实例未操作。
+独立真实 NLE 验证 `/tmp/opencode/run1-cancel-STTMVB`：源 `/tmp/opencode/run-1` 的两条输入 `cd8248f0`、`fdbd1515` 顺序完成，`finished=true`、`sequence=2`、`error=null`；40 requests/hits/consumed，23 成功、17 客户端取消，misses/exhausted/unconsumed/pending/cancel_timeouts 均为 0。原首错 `bc8aef78…` 正常命中；中途新增缺键 `813e77c9…` 的 UTF-8 根因也已消除。使用原 `nle-runtime.json` 的初始配置，仅更换 control_address；保留正常 Pi 环境，模型服务均为本地录制回复。源 session/events/policy SHA-256 前后一致。`result.json`、`report.json`、`requests.jsonl`、原生 run 和日志保留证据，`cleanup.json` 确认退出码 0 。原 8180 实例未操作。
 
 此次证明该源两输入完成与请求消费正确，不宣称任意源的取消时序或同键碰撞均确定。验证中间产物 `/tmp/opencode/run1-cancel-dxvq5D`、`/tmp/opencode/run1-cancel-CF1SI7` 保留 UTF-8 修复前的失败。B1、B1-PI、native 和 8 项 Node 回归通过；没有付费模型调用。
 
@@ -79,7 +79,7 @@ HTTP 202 只确认排队。通用 `GET /api/input-status` 返回本次进程已�
 
 当前 Pi 接入由 `instrumentation/pi/session-tree.ts` 维护每个 Branch 的原生持久 SessionManager，Candidate 从待决 checkpoint 复制原生记录及 ID，并由 Instrumentation 汇总最终文件。文件使用 Pi JSONL 格式，记录 id 与 parentId 表达记录的父子关系，不是第二棵控制 Tree。
 
-文件尾部的 `customType=authority` 自定义记录（authority 标记）只是给 Pi 重开文件的读取位置提示，使 resume 的叶子落在权威路径末端。它不进入模型上下文、不作权威裁决；与 Ledger 最后一次 Promote 不一致时以 Ledger 为准。2026-11-16 确认当前不做基于 Ledger 历史查询、活动状态重建的恢复工具；已有保存及正常 resume 保留。同一文件不等于同一个运行 session，winner 保留自己的 session 和在飞进展；历史整理不能据此直接替换运行上下文。
+文件尾部的 `customType=authority` 自定义记录（authority 标记）只是给 Pi 重开文件的读取位置提示，使 resume 的叶子落在权威路径末端。它不进入模型上下文、不作权威裁决；与 Ledger 最后一次 Promote 不一致时以 Ledger 为准。2026-11-16 确认当前不做基于 Ledger 历史查询、活动状态重建的恢复工具。同一文件不等于同一个运行 session，winner 保留自己的 session 和在飞进展；历史整理不能据此直接替换运行上下文。
 
 ### 已确认的历史语义与迁移缺口（2026-11-13）
 
@@ -91,7 +91,7 @@ HTTP 202 只确认排队。通用 `GET /api/input-status` 返回本次进程已�
 
 第一后续记录可以是 custom、compaction、context_edit 或 custom_message，不限 assistant。通知以 details.command_id 关联 applied Promote。还原后按最新 compaction 的保留区间、context_edit replacement、branch_summary/custom_message 构造当前 Pi 模型上下文；失败 assistant 排除，当前待决调用的较早同 toolCallId 结果被后续结果替换。缺原生引用、注入批次不全、未知消息角色或无法唯一确定重挂边时明确失败，不加旧格式回退。未持久化的扩展改写及任意 provider 转换不在保证内。
 
-本轮验证：B1 与 B1-PI 通过，后者从已有 `/tmp/opencode/ascout-replay-b1-pi-hyZBIv` 开始导出、经真实 Pi stream 消费两个输出，hits/consumed=2、misses/exhausted/unconsumed=0；`native.ts` 覆盖自定义首后续、反序并行完成、嵌套、compaction/edit/notification、时钟重置、源文件不变与歧义报错。已有 `/tmp/opencode/recovery-active-BITw2r` 并行恢复样例导出成功，candidate-2 的 4b5fdb14 上下文使用预测批次 02901c7e → 204d72b4。所有模型请求仅到 loopback。
+本轮验证：B1 与 B1-PI 通过，后者从已有 `/tmp/opencode/ascout-replay-b1-pi-hyZBIv` 开始导出、经真实 Pi stream 消费两个输出，hits/consumed=2、misses/exhausted/unconsumed=0；`native.ts` 覆盖自定义首后续、反序并行完成、嵌套、compaction/edit/notification、时钟重置、源文件不变与歧义报错。所有模型请求仅到 loopback。
 
 失败 Branch 对有效执行、成功产物和副作用的影响须等效于没有创建过，但审计记录必须存在；旁支不得重新执行或对权威生效。
 
@@ -119,7 +119,7 @@ HTTP 202 只确认排队。通用 `GET /api/input-status` 返回本次进程已�
 
 ### 已定位的初始化回归与旧基线失败
 
-`e89533d` 的保存／恢复实现把原先 `seed(core)` 改成了
+旧实现曾把 `seed(core)` 改成
 `seed(core, random_disp, False, random_lgen)`，同时启用 `fix_moon_phase=True`。
 独立 lgen RNG 会改变地图生成，不是 core seed 没有生效。当前最小修复保留
 `lgen=None`（沿用 core RNG）；不删除保存／恢复、指纹或版本检查，已保存记录仍按其
@@ -143,7 +143,7 @@ Python 和仓库 bridge。实际路径为 NleBackend::new 启动
 
 初始化修复的小回归证据为 `/tmp/opencode/nle-initialization-before.log`、`/tmp/opencode/nle-initialization-after.log`；`/tmp/opencode/current-disp-probe.json` 记录 disp=11/22/99 对动作 [1] 和 [1,2,3,4] 共六次短轨迹的全部 before/after 一致。这不构成任意长轨迹或全游戏保证。
 
-实际路径：`src/runtime/backends/nle.rs:69-108` 启动配置的 Python 与 `examples/nle-runtime-bridge.py`，通过 stdin/stdout JSONL 逐请求调用，Mutex 串行化请求（114-138）。`invoke_tool` 只把 bridge 的 result/evidence 包装回传（270-299）。Runtime 配置可由 `ASCOUT_RUNTIME_CONFIG` 覆盖，或由启动时加载的 Policy 的 runtime 路径选择（`src/bin/ascout-control-plane.rs:292-296`）；不是每个 Prompt 的参数。此为已有实现路径记录；当前首版同一 session 的 Policy 固定，不实现修改或切换，保存／恢复须保持一致，范围见 [Policy 开发说明](policy-engine.md)。
+实际路径：`src/runtime/backends/nle.rs:69-108` 启动配置的 Python 与 `examples/nle-runtime-bridge.py`，通过 stdin/stdout JSONL 逐请求调用，Mutex 串行化请求（114-138）。`invoke_tool` 只把 bridge 的 result/evidence 包装回传（270-299）。Runtime 配置可由 `ASCOUT_RUNTIME_CONFIG` 覆盖，或由启动时加载的 Policy 的 runtime 路径选择（`src/bin/ascout-control-plane.rs:292-296`）；不是每个 Prompt 的参数。此为已有实现路径记录；当前启动进程内的 Policy 固定，续聊时可重新选择。[Policy 开发说明](policy-engine.md)
 
 `NleConfig.seed` 默认 None，establish 才下发；当前 bridge 显式保存 core、随机 disp、reseed=False、lgen=None，并固定日期效果。NLE `nle/env/base.py:480-513` 说明 None 的 disp 随机选取，lgen=None 不启用独立地图生成 RNG。未配置 seed 时 core 也随机。当前配置不能单独指定 disp、reseed、lgen 或日期策略；固定一个 core seed 不代表整个游戏的完整复现保证。
 
@@ -170,13 +170,12 @@ explicit core+disp changed byte_equal= False bytes= 49961 51146
 
 Candidate 不取得 NLE 快照、不 fork 进程、不重放动作。control plane 为每个 Branch 分配独占的 Environment；NLE Backend 的内部世界实现不构成 control plane 的 Environment 共享契约。候选复制 Agent checkpoint 并注入预测工具结果（main.ts:247-278），推进推理；真实工具在接受前 gate，tools.execute 还有角色检查（main.ts:86-90）。所有 Branch 实际共享一个 NLE 进程和 RNG，没有独立复制的 RNG 状态；bridge 的 branch 操作本身也只是 World 别名（187-194），不是实际隔离能力。
 
-结论：仅替换模型输出在限定动作轨迹上可行，但不能无条件保证旧运行逐字复现。需固定完整 RNG 配置、NLE/NetHack 版本、日期策略、初始状态与动作顺序，并防止候选提前真实动作和重试重复动作。bridge 的运行恢复保存已包含 initial 种子、kwargs、版本和配置，但旧 run 没有这些原生保存资料；不能向 session/events 补写测试专用元数据。异步调度不因模型输出固定就自动稳定。
+结论：仅替换模型输出在限定动作轨迹上可行，但不能无条件保证旧运行逐字复现。需固定完整 RNG 配置、NLE/NetHack 版本、日期策略、初始状态与动作顺序，并防止候选提前真实动作和重试重复动作。不能向 session/events 补写测试专用元数据。异步调度不因模型输出固定就自动稳定。
 
 ## Pi 端点核实
 
-追加 provider 配置由普通 AScout 复制为 run 的 `models.json`，并将配置内容保存到 Agent recovery 记录；恢复从已校验的记录重建，不能依赖外部工具的临时路径。恢复时显式提供不同的 `--models` 内容会被拒绝。`--resume --model provider/model` 先按保存的模型完成原有恢复校验，再在空闲权威上走普通模型切换；thinking、工具、Pi 配置与扩展绑定仍校验，回放队列不保存。
+追加 provider 配置由普通 AScout 复制为 run 的 `models.json`。续聊可以用 `--model provider/model` 选择模型，也可用 `--models` 提供本次的追加配置。
 
-2026-11-14 恢复补验：修复前 `/tmp/opencode/resume-replay-Jp4eQ9/resume.log` 实际报 `Recovery model, thinking level or tool configuration changed`。修复后 `/tmp/opencode/resume-replay-Dy8cjl` 完成外部工具 quit 保存退出→普通 `--resume --model local/fake`→recovery_loaded 无错误→model_changed→新输入 turn_completed→正常退出。脚本 `/tmp/opencode/resume-replay-check.mjs`，全部为本地伪模型。`/tmp/opencode/check-replay-stop.mjs` 在第三条历史输入仍待提交时制造第二轮缺键，等待 1.2 秒后输入序号仍为 2；证据 `/tmp/opencode/external-replay-759N0k`，退出后按运行路径及回放脚本检查进程无匹配。后续并行工作移除了旧 Policy YAML，扩大复跑因此受夹具路径缺失阻塞；不将该复跑报告为通过。
 
 Pi `ModelRuntime` 支持通用追加 provider；外部工具以临时独立 models 文件提供本地端点，不改写用户的 models/auth 文件。普通启动的 `main.ts` 仍接受 `--model`、`--models` 与 `--thinking`；重名 provider 报错而不覆盖。手动切换继续使用普通 `provider/model`。
 

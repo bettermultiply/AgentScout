@@ -29,8 +29,6 @@ export function spawnControl(binary, fixtureArgs, options) {
     for (const backend of runtime.backends ?? []) configure(backend.config);
     fs.writeFileSync(runtimePath,JSON.stringify(runtime));
   }
-  const resume = rest.indexOf('--resume');
-  if (resume >= 0) rest.splice(resume,1,'--resume',path.basename(path.dirname(runPath(root,'recovery.json'))));
   // Seed synchronously in the adapter launcher, before Runtime can observe the workspace.
   const launcher = path.join(root, 'runtime-launcher.cjs');
   const adapter = options.env.ASCOUT_RUNTIME_ADAPTER ?? path.join(path.dirname(binary), 'ascout-runtime-adapter');
@@ -39,7 +37,7 @@ const fs = require('node:fs'), path = require('node:path'), cp = require('node:c
 const root = ${JSON.stringify(root)};
 const runs = path.join(root, 'runs');
 const ids = fs.readdirSync(runs);
-if (${resume < 0} && fs.existsSync(path.join(root, 'workspace'))) {
+if (fs.existsSync(path.join(root, 'workspace'))) {
   if (ids.length !== 1) throw Error('Fixture expected one run');
   fs.cpSync(path.join(root, 'workspace'), path.join(runs, ids[0], 'workspace'), {recursive:true});
 }

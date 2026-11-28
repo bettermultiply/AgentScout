@@ -121,16 +121,9 @@ impl Shared {
         request: &OperationRequest,
         cancel: &CancelHandle,
     ) -> OperationResult {
-        let _operation = if matches!(
-            request.operation,
-            Operation::SaveRuntime { .. } | Operation::LoadRuntime { .. }
-        ) {
-            None
-        } else {
-            match self.runtime.enter_operation() {
-                Ok(operation) => Some(operation),
-                Err(reason) => return self.reasoned_failure(request, None, reason),
-            }
+        let _operation = match self.runtime.enter_operation() {
+            Ok(operation) => operation,
+            Err(reason) => return self.reasoned_failure(request, None, reason),
         };
         let mut environments = vec![environment_id.to_owned()];
         match &request.operation {
@@ -173,12 +166,6 @@ impl Shared {
                 }
                 Err(error) => self.backend_error(request, environment_id, error),
             },
-            Operation::SaveRuntime { path } => {
-                self.recovery_result(request, state, self.runtime.save_runtime(path))
-            }
-            Operation::LoadRuntime { path } => {
-                self.recovery_result(request, state, self.runtime.load_runtime(path))
-            }
             Operation::EstablishEnvironment => {
                 self.execute_establish(environment_id, request, state, &context)
             }
@@ -259,23 +246,6 @@ impl Shared {
             | Operation::FilesystemDiscard { .. } => {
                 self.execute_filesystem(environment_id, request, state, &context, cancel)
             }
-        }
-    }
-
-    fn recovery_result(
-        &self,
-        request: &OperationRequest,
-        state: Option<EnvironmentState>,
-        result: Result<(), BackendError>,
-    ) -> OperationResult {
-        match result {
-            Ok(()) => make_result(
-                request,
-                ResultStatus::Completed,
-                self.runtime.state(&request.environment_id),
-                false,
-            ),
-            Err(error) => self.reasoned_failure(request, state, &error.to_string()),
         }
     }
 

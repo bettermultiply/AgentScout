@@ -7,6 +7,7 @@ import type {
   BranchObservationEvent,
   BranchRole,
   BranchStatus,
+  CleanupState,
   ChanceStage,
   DiscardedReason,
   EnvironmentChangedEvent,
@@ -56,6 +57,8 @@ export interface BranchState {
   parentBranchId: string | null
   role: BranchRole
   status: BranchStatus
+  cleanupState: CleanupState
+  cleanupReason: string | null
   statusReason: string | null
   chanceId: string | null
   speculationKind: ActionKind | null
@@ -130,7 +133,9 @@ function newBranch(
     branchId,
     parentBranchId: null,
     role: 'candidate',
-    status: 'created',
+    status: 'running',
+    cleanupState: 'not_needed',
+    cleanupReason: null,
     statusReason: null,
     chanceId: null,
     speculationKind: null,
@@ -311,12 +316,14 @@ export function applyEvent(state: RunState, event: ObservationEvent): RunState {
         branch.statusReason = event.reason
         if (
           branch.terminalAtMs === null &&
-          (event.status === 'promoted' ||
-            event.status === 'discarded' ||
-            event.status === 'cleaned')
+          isTerminalStatus(event.status)
         ) {
           branch.terminalAtMs = event.timestamp_ms
         }
+        break
+      case 'cleanup_state_changed':
+        branch.cleanupState = event.cleanup_state
+        branch.cleanupReason = event.reason
         break
       case 'environment_changed':
         branch.environment = environmentFromEvent(event)
@@ -397,7 +404,7 @@ export function authorityWindows(task: TaskState | null): BranchState[] {
 }
 
 export function isTerminalStatus(status: BranchStatus): boolean {
-  return status === 'promoted' || status === 'discarded' || status === 'cleaned'
+  return status === 'promoted' || status === 'discarded'
 }
 
 export function isBlockedStatus(
@@ -451,8 +458,6 @@ export function blockedReasonLabel(reason: BlockedReason): string {
 export function statusLabel(status: BranchStatus): string {
   if (isBlockedStatus(status)) return `已阻塞：${blockedReasonLabel(status.blocked)}`
   switch (status) {
-    case 'created':
-      return '已创建'
     case 'running':
       return '运行中'
     case 'finished':
@@ -461,14 +466,17 @@ export function statusLabel(status: BranchStatus): string {
       return '正在晋级'
     case 'promoted':
       return '已晋级'
-    case 'discarding':
-      return '正在丢弃'
     case 'discarded':
       return '未采纳'
-    case 'cleaning':
-      return '正在清理'
-    case 'cleaned':
-      return '已结束'
+  }
+}
+
+export function cleanupStateLabel(state: CleanupState): string {
+  switch (state) {
+    case 'not_needed': return '无需清理'
+    case 'pending': return '清理待完成'
+    case 'done': return '已清理'
+    case 'failed': return '清理失败'
   }
 }
 

@@ -30,7 +30,7 @@ async function freePort() {
 
 async function fixture(t, respond, prepare, {
     checkUiNotice = false, modelIds = ['agent'], reasoning = false, authorityModel = 'agent', responses = false, cliModel = true,
-    recoveryBarrier, extraIsolatedPaths = [], allowPassthrough = true,
+    extraIsolatedPaths = [], allowPassthrough = true,
 } = {}) {
     const root = fs.mkdtempSync(join(tmpdir(), 'ascout-coding-'));
     for (const dir of ['workspace', 'pi']) fs.mkdirSync(join(root, dir));
@@ -90,9 +90,9 @@ async function fixture(t, respond, prepare, {
         adapter_instance: 'coding-fixture', filesystem: {state_directory: join(root, 'fs'),
             isolated_paths: [join(root, 'workspace'), ...extraIsolatedPaths.map(path => join(root, path))],
             passthrough_rw: allowPassthrough ? [root] : []}}));
-    const start = (resume = false) => spawnControl(binary, [root, resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), policy,
+    const start = () => spawnControl(binary, [root, resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), policy,
         '--web', address, ...(cliModel ? ['--model', `fixture/${authorityModel}`, '--models', models] : []),
-        '--thinking', reasoning ? 'medium' : 'off', ...(resume ? ['--resume'] : [])], {
+        '--thinking', reasoning ? 'medium' : 'off'], {
         env: {...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: join(root, 'pi'), ASCOUT_RUNTIME_CONFIG: runtime},
         stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -128,33 +128,10 @@ async function fixture(t, respond, prepare, {
             await exit;
             clearTimeout(timeout);
         }
-        if (t.passed) {
-            try { fs.rmSync(root, {recursive: true, force: true}); }
-            catch (error) {
-                if (!recoveryBarrier || error.code !== 'EACCES') throw error;
-                t.diagnostic(`Recovery fixture retained at ${root}`);
-            }
-        }
+        if (t.passed) fs.rmSync(root, {recursive: true, force: true});
     });
     await wait(event => event.message === 'branch_ready', 'Pi startup');
     assert.equal((await post('prompt', {prompt: 'Verify the software and report the outcome.'})).status, 202);
-    if (recoveryBarrier) {
-        const release = await recoveryBarrier();
-        await wait(event => event.disposition === 'Promote', 'candidate promotion before save');
-        assert.equal((await post('pause')).status, 202);
-        await waitFor(() => fs.readdirSync(runPath(root, '.')).some(name => name.startsWith('recovery-')),
-            'control plane accepted pause');
-        release();
-        await wait(event => event.message === 'recovery_complete', 'candidate session saved');
-        child.kill('SIGKILL');
-        await exit;
-        child = start(true);
-        exit = collect(child);
-        const loaded = await wait(event => event.message === 'recovery_loaded', 'candidate session loaded');
-        assert.equal(loaded.error ?? null, null);
-        assert.equal((await post('prompt', {prompt: 'Confirm the recovered verification.'})).status, 202);
-        assert.equal((await post('continue')).status, 202);
-    }
     const done = await wait(event => event.message === 'task_completed', 'task completion');
     if (checkUiNotice) {
         const urlNotices = stderr.split('\n').filter(line => line.includes(`http://${address}`));
@@ -233,12 +210,9 @@ async function waitFor(predicate, label) {
     assert.fail(label);
 }
 
-for (const scenario of ['pass', 'fail', 'recovery']) test(`Verify ${scenario === 'fail' ? 'Fail salvages only the read'
-    : scenario === 'recovery' ? 'Pass restores the actual result after Promote' : 'Pass promotes with complete output'}`, {timeout: 45000}, async t => {
+for (const scenario of ['pass', 'fail']) test(`Verify ${scenario === 'fail' ? 'Fail salvages only the read'
+    : 'Pass promotes with complete output'}`, {timeout: 45000}, async t => {
     const failure = scenario === 'fail';
-    const recovering = scenario === 'recovery';
-    let promotedRequest = false, recoveredRequest = false;
-    const resumeRequest = Promise.withResolvers();
     const command = failure ? './pytest > .pytest.log 2>&1; rc=$?; tail -500 .pytest.log; exit "$rc"' : './pytest';
     const realOutput = `START_OF_TEST\n${'test output line\n'.repeat(420)}END_OF_TEST${failure ? '\n1 failed' : ''}`;
     const expected = failure ? 'The command failed. Do not rerun it. Inspect the source code you think may have caused the test failure.' : 'All tests passed.';
@@ -262,22 +236,13 @@ for (const scenario of ['pass', 'fail', 'recovery']) test(`Verify ${scenario ===
             fs.writeFileSync(join(root, 'candidate-ready'), '');
             return tool('candidate-retest', 'bash', {command: './pytest second'});
         }
-        if (!failure && (id === 'candidate-retest' || id === 'before-save')) {
+        if (!failure && id === 'candidate-retest') {
             assert.equal(verification.content, `${realOutput}\n`);
             assert.equal(messages.filter(message => message.role === 'tool'
                 && message.tool_call_id?.split('|')[0] === 'verify').length, 1);
             assert.match(messages.find(message => message.role === 'tool'
                 && message.tool_call_id?.split('|')[0] === 'verify-sibling').content, /different/);
             assert.doesNotMatch(input, /Additional message for reference:|All tests passed\./);
-            if (id === 'before-save') {
-                recoveredRequest = true;
-                return {content: 'Recovered actual result'};
-            }
-            if (recovering && id === 'candidate-retest') {
-                promotedRequest = true;
-                await resumeRequest.promise;
-                return tool('before-save', 'read', {path: 'app.py'});
-            }
         }
         if (id === 'candidate-retest') {
             assert.match(last.content, /CANDIDATE_VERIFIED/);
@@ -308,16 +273,8 @@ def initial_verification_only(data, *, policy_config, capabilities):
             .replace('function: feasibility_pass', 'function: initial_verification_only')
             .replace('max_steps: 12', 'max_steps: 3'));
         return manifest;
-    }, {modelIds: ['agent', 'candidate'], recoveryBarrier: recovering ? async () => {
-        await waitFor(() => promotedRequest, 'candidate receives the actual result before save');
-        return resumeRequest.resolve;
-    } : undefined});
+    }, {modelIds: ['agent', 'candidate']});
     const events = rows();
-    if (recovering) {
-        assert.equal(recoveredRequest, true);
-        const loaded = events.findIndex(e => e.message === 'recovery_loaded');
-        assert.ok(loaded >= 0 && loaded < events.findIndex(e => e.action_id === 'before-save' && e.message === 'action_finished'));
-    }
     assert.ok(!events.some(e => e.policy_error || e.message === 'policy_error'));
     if (failure) {
         assert.equal(events.find(e => e.message === 'action_finished' && e.branch_id === 'authority'
@@ -1198,7 +1155,7 @@ exit 1
     await shutdown();
 });
 
-for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'recovery', 'changed', 'different-timeout', 'static-history']) {
+for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'changed', 'different-timeout', 'static-history']) {
     test('post-edit verification ' + scenario, {timeout: 45000}, async t => {
         const staticHistory = scenario === 'static-history';
         const salvage = scenario === 'salvage';
@@ -1217,8 +1174,7 @@ for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'r
                 .split('\n').slice(0, -1).map(JSON.parse).find(predicate), label);
             return found;
         }
-        let continuation, release, predictedExecution, releasePolicy, policyStarted, runningRelease;
-        const pending = new Promise(resolve => { release = resolve; });
+        let continuation, predictedExecution, releasePolicy, policyStarted, runningRelease;
         const policyPending = new Promise(resolve => { releasePolicy = resolve; });
         const {done, rows, root, requests, shutdown} = await fixture(t, async (messages, model, root) => {
             if (model === 'precheck') {
@@ -1229,24 +1185,13 @@ for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'r
                 return {content: JSON.stringify(command)};
             }
             const id = lastTool(messages)?.tool_call_id?.split('|')[0];
-            if (JSON.stringify(messages).includes('Confirm the recovered verification.')) {
-                assert.match(JSON.stringify(messages), /POST_EDIT_RESULT/);
-                return {content: 'Recovered verification confirmed'};
-            }
             if (model === 'candidate') return {content: 'No speculative work'};
-            if (id === 'candidate-step' && scenario === 'recovery') {
-                continuation = true;
-                await pending;
-                return tool('recovery-step', 'read', {path: 'value.txt'});
-            }
-            if (id === 'recovery-step' && scenario === 'recovery') return {content: 'Candidate verification finished'};
             if (id?.startsWith('pred-')) {
                 assert.equal(model, authorityModel);
                 assert.equal(lastTool(messages).content, fails
                     ? 'POST_EDIT_RESULT\n\n\nCommand exited with code 1' : 'POST_EDIT_RESULT\n');
                 assert.equal(messages.filter(message => message.role === 'tool' && message.content.includes('POST_EDIT_RESULT')).length, 1);
                 assert.doesNotMatch(JSON.stringify(messages), /Additional message for reference:/);
-                if (scenario === 'recovery') return tool('candidate-step', 'read', {path: 'value.txt'});
                 continuation = true;
                 return {content: 'Candidate verification finished'};
             }
@@ -1306,8 +1251,7 @@ for (const scenario of ['running', 'finished', 'failure', 'yield', 'salvage', 'r
 
 def after_source_edit_only(data, *, policy_config, capabilities):
     state = data['state']
-    return state['steps_completed'] == 2${scenario === 'recovery'
-        ? " and not any(action['name'] == 'read' for action in state['recent_actions'])" : ''}
+    return state['steps_completed'] == 2
 `);
             const config = fs.readFileSync(policy, 'utf8').replace('function: feasibility_pass', 'function: after_source_edit_only');
             fs.writeFileSync(policy, staticHistory ? config.replace('function: predict\n', 'function: predict_from_history\n') : config);
@@ -1318,11 +1262,7 @@ def after_source_edit_only(data, *, policy_config, capabilities):
                 + (salvage ? `echo ${diagnostic}\n` : '')
                 + (fails ? 'exit 1\n' : ''), true);
             return policy;
-        }, {authorityModel, modelIds: [authorityModel, 'candidate', 'precheck'], responses: true,
-            recoveryBarrier: scenario === 'recovery' ? async () => {
-            await waitFor(() => continuation, 'promoted candidate should reach its next inference');
-            return release;
-        } : undefined});
+        }, {authorityModel, modelIds: [authorityModel, 'candidate', 'precheck'], responses: true});
         await runningRelease;
         const events = rows();
         const execution = events.find(toolStarted);
@@ -1355,18 +1295,10 @@ def after_source_edit_only(data, *, policy_config, capabilities):
             const call = session.find(e => e.message?.content?.some?.(p => p.id === execution.action_id));
             const result = session.find(e => e.message?.toolCallId === execution.action_id);
             assert.equal(result.parentId, call.id);
-            if (scenario !== 'recovery') {
-                assert.equal(requests.filter(request => request.toolId === execution.action_id).length, 1);
-            }
+            assert.equal(requests.filter(request => request.toolId === execution.action_id).length, 1);
         }
-        if (scenario === 'recovery') {
-            assert.equal(events.filter(e => e.message === 'action_started' && e.action_id === execution.action_id).length, 1);
-            assert.equal(new Set(requests.filter(request => request.model !== 'precheck')
-                .map(request => request.cacheKey)).size, 1);
-        } else {
-            assertSharedCacheKey(root, requests.filter(request => request.model !== 'precheck'),
-                diverges ? ['authority'] : ['authority', candidate]);
-        }
+        assertSharedCacheKey(root, requests.filter(request => request.model !== 'precheck'),
+            diverges ? ['authority'] : ['authority', candidate]);
         await shutdown();
     });
 }

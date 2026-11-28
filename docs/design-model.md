@@ -32,13 +32,13 @@ Gateway 统一承接 Instrumentation、UI 与 Runtime 的通信，负责接入�
 
 ## 2. 工作模型
 
-一个 session 对应一个 AScoutAgent 和一棵 Speculative Tree。task 是 Agent 的一轮工作；Agent 完成本轮工作并开始等待用户输入时，task 完成，多轮 task 在同一控制域中继续。长期设计允许修改 Policy；当前首版同一 session 加载的 Policy 固定，不实现修改或切换，范围见 [Policy 开发说明](development/policy-engine.md)。Runtime 向 control plane 报告物化完成或失败，物化失败等同操作失败；control plane 必须等物化成功后才能宣告任务成功，物化前提见 [Runtime 设计](design/runtime.md)。
+一个 Session 对应一棵 Speculative Tree。task 是 Agent 的一轮工作；Agent 完成本轮工作并开始等待用户输入时，task 完成，多轮 task 在同一控制域中继续。长期设计允许修改 Policy；当前首版同一 session 加载的 Policy 固定，不实现修改或切换，范围见 [Policy 开发说明](development/policy-engine.md)。Runtime 向 control plane 报告物化完成或失败，物化失败等同操作失败；control plane 必须等物化成功后才能宣告任务成功，物化前提见 [Runtime 设计](design/runtime.md)。
 
 Full 接受保留候选 session，使用 AuB 合并后的环境。Part 保留 AuB session，只采用选中的结果和所需状态。两者均受祖先依赖与效果约束。Agent 常用 Ctrl-C 或退出终止任务，结束候选及相关写入后物化；Ctrl-C 保留程序和 session，待处理完成后在同一对话中接下一轮，物化失败须显示失败，不能宣告成功。暂停由 AScout 独立接口提供，保留树、候选和环境等待继续。
 
 ### 2.1 投机执行过程
 
-投机执行的最小条件，是后续工作暂时依赖一个尚未确认的 Proposal，并且之后存在能够验证或接受这个 Proposal 的依据。这个依据可以来自 Authority 提供的真实结果，也可以来自独立 validator 给出的可接受性判断。
+投机执行的最小条件，是后续工作暂时依赖一个尚未确认的 Proposal，并且之后存在能够验证或接受这个 Proposal 的依据。这个依据可以来自 真实结果，也可以来自独立 validator 给出的可接受性判断。
 
 等待真实结果是其中最常见的一类。此时，当 Agent 正在进行某一特定行为时，这一行为会被捕获并触发投机执行系统。系统首先根据 Agent 当前状态、系统资源条件和投机执行深度等因素，判断当前是否适合进行投机执行。
 
@@ -48,7 +48,7 @@ Agent 默认无需感知背后的投机分支，仍可按原方式完成任务�
 
 当真实结果到达时，系统将它与各 Proposal 对照，从中选择至多一个兼容的过程。不兼容的投机执行过程被终止并回收；兼容的过程则复用其结果。如果不存在需要并行运行的权威行为，系统也可以依据独立 validator 判断 Proposal 是否达到可接受标准。至此，一次投机执行结束。
 
-需要注意：上述"等待真实结果"的流程是典型流程，不是投机执行的普遍前提；当 Authority 为空、阶段被替换或省略，或者嵌套投机等复杂行为共同作用时，系统流程并不限于这一线性描述。
+需要注意：上述"等待真实结果"的流程是典型流程，不是投机执行的普遍前提；当没有真实结果、阶段被替换或省略，或者嵌套投机等复杂行为共同作用时，系统流程并不限于这一线性描述。
 
 投机执行由一组可组合的阶段构成，而不是固定的线性流程。Policy 可以根据任务、执行对象、可用信息和 Runtime 能力选择其中的阶段，并决定各阶段的具体实现与组合方式。某些阶段可以缺失，但被启用的阶段仍需遵守必要的数据依赖和 AScout 固定的正确性、隔离、资源与副作用约束。
 
@@ -56,10 +56,10 @@ Agent 默认无需感知背后的投机分支，仍可按原方式完成任务�
 
 1. **机会发现**：在 Instrumentation 识别并规范化 operation 及其 `pending-result boundary`，并把该边界上潜在的投机机会按 Edge 模型描述；此阶段没有 id，机会通过 `admit` 后才成为拥有 id 的 Chance。具体的命令拦截、Hook、CLI、embedded adapter 或进程观察方式属于接入实现，不是投机执行的固定前提。
 2. **待选准入**：由 Policy 判断当前机会是否值得登记并保留；通过后由 AScout 暂存，尚不表示立即启动。
-3. **启动选择**：Policy 在同一 AScoutAgent 内所有仍然有效的待选机会之间进行全局权衡，直接选择现在启动哪些；control plane 只在固定正确性、Contract 和资源硬约束内落实。
+3. **启动选择**：Policy 在同一 Session 内所有仍然有效的待选机会之间进行全局权衡，直接选择现在启动哪些；control plane 只在固定正确性、Contract 和资源硬约束内落实。
 4. **预测生成**：产生一个或多个 Proposal，为后续投机工作提供暂时依据。Proposal 可以来自模型、规则、历史轨迹、外部系统或其他来源。
 5. **过程执行**：基于 Proposal 提前执行投机工作。投机工作可以是模型推理、工具调用、命令执行、远程请求或其他计算；Policy 可以在已启动工作之间决定暂停、恢复或抢占。
-6. **验证**：获取用于验证 Proposal 的权威依据，并按 Policy 规定的条件判断 Proposal 是否兼容或达到可接受标准。权威依据可以来自 Authority 提供的真实执行、用户输入、环境反馈或远程服务；Authority 可以为空，此时由独立的 validator 或其他可接受性判断完成验证。
+6. **验证**：获取用于验证 Proposal 的权威依据，并按 Policy 规定的条件判断 Proposal 是否兼容或达到可接受标准。权威依据可以来自 真实执行、用户输入、环境反馈或远程服务；真实结果可以缺席，此时由独立的 validator 或其他可接受性判断完成验证。
 7. **处置与提交**：根据验证结果复用、继续、取消、重新执行、清理、残值回收、补偿或以其他方式处理投机工作，并将符合条件的结果、状态变化和外部效果纳入后续执行；没有需要提交的结果或副作用时，可以不设置独立的提交阶段。
 
 这些阶段在职责和实现上相互独立，每个阶段中都有多个决策点(Policy decision)，Policy 可以选择、替换和组合它们，但并不意味着阶段之间完全分离。例如，基于 Proposal 的投机工作需要先获得某种暂时依据；没有权威依据时，验证必须改用 validator 或其他可接受性判断；结果和副作用在满足相应条件前不能进入最终执行状态。Policy 决定执行策略，Mechanism 保证策略在既定约束内执行。这些决策点的组合视图（决策面）与其作用对象 Chance，见 §3.1。
@@ -70,11 +70,13 @@ Agent 默认无需感知背后的投机分支，仍可按原方式完成任务�
 
 我们对一次投机执行进行进一步抽象。令一个会产生结果的行为 `u`，`u` 的真实结果为 `i`，依赖该结果才能继续的后续行为 `v`。将 `i` 视作 `u` 和 `v` 之间的连线，我们就可以得到 `u --i--> v`。假设我们对这一过程进行投机执行，也就是使用虚拟的 `i^n`（或者称作 Proposal） 替代 `i` 来提前启动 `v^n` ，并最终将 `v` 和 `v^n` '合并' 成一个结果。我们将这一过程建模成 "投机边 Edge"。
 
-Edge 是描述投机如何进行的抽象模型，给出这一通用过程的形状；它不是运行时对象，没有 id，代码中不需要 Edge 实体类型。Edge 的一个具体实例称为 Chance，即被 `admit` 接纳的投机机会：从 `admit` 通过起拥有 id，直到被验证后接受或抛弃、整个过程收敛为止。某次具体执行由 Branch 承载。Proposal 是 Chance 边界上的不可变候选输入，Branch 以 Candidate 角色承载基于 Proposal 的实际展开；一个 Chance 可以有多个 Proposal 和多个 Branch，每个 Proposal/Branch 只对应一个 Chance。
+Edge 是描述投机如何进行的抽象模型，给出这一通用过程的形状；它不是运行时对象，没有 id，代码中不需要 Edge 实体类型。Chance 是被 `admit` 接纳的具体投机触发点，也是运行时追踪对象：从 `admit` 通过起拥有 id，直到被验证后接受或抛弃、整个过程收敛为止。某次具体执行由 Branch 承载。Proposal 是 Chance 边界上的不可变候选输入，Branch 以 Candidate 角色承载基于 Proposal 的实际展开；一个 Chance 可以有多个 Proposal 和多个 Branch，每个 Proposal/Branch 只对应一个 Chance。
 
 九类 Policy Decision 的语义定义在 Edge 模型上，运行时作用于具体的 Chance。Policy Decision 是 Policy 可以根据任务、上下文、资源和 Runtime 能力作出的可替换决策，通过对不同 Policy Decision 的组合可以生成不同的执行策略。单个 Chance 上的局部决策、跨 Chance 的全局选择和已启动工作的调整由九类 policy decision 刻画：`admit`、`select`、`rebalance`、`extent`、`predict`、`launch`、`effect`、`match`、`dispose`。对每个 decision 的详细描述见 [Policy Decisions 设计](design/policy-decisions.md)。
 
 组合与嵌套：同一 Chance 可以生成多个并行候选；候选 Branch 在继续执行时也可能遇到新的投机机会（admit 后成为新的 Chance），由此形成嵌套。嵌套工作依赖自身以及祖先路径上尚未确认的 Proposal，任一前提被否定或发生变化都会使依赖它的后续工作失效；当前阶段不修复或重新对齐这类 Branch。父级仍在投机时，内层结果可由携带相同未决依赖的直接父级接受。Full 延续保留后代与隔离环境，并承接父级的外层依赖。只有外层依赖清空后，结果才能进入全局权威路径。AScout 以树形、single-winner 和受控信息流约束这些关系。Proposal 依赖、确认与否定、Branch 取消、父 Branch salvage 以及用户输入传播的完整语义见 [Policy Decisions 设计](design/policy-decisions.md) §4。
+
+`resolve` 根据真实结果或 validator 的判断验证 Proposal，落实裁决并沿 Proposal 依赖传播结果。
 
 ### 3.2 状态与效果
 
@@ -88,7 +90,7 @@ Runtime 整体负责动作的执行承载、环境边界以及动作产生的效
 
 Speculation Contract 约束 Policy 的表达以及 Runtime 通过接入边界呈现的可观察行为，把策略表达、Runtime 能力与实际运行之间必须保持的语义对齐固定为可检查、可执行的契约。它使 Policy 能在统一决策面内表达需求，也使不同 Runtime 以统一操作和事件接入，而不让策略语义隐藏在特定实现中。control plane 与 Runtime 共同落实这份契约：control plane 编排受管操作，Runtime 实际执行并返回结果和事件。
 
-Policy Engine 在加载或任务准入时检查 Policy 的决策取值能否由当前接入的后端能力承载；无法满足时必须拒绝，或明确报告降级。运行期间，control plane 通过 Authority、validator、效果处理和 Runtime 返回的实际结果检查声明是否被兑现。
+Policy Engine 在加载或任务准入时检查 Policy 的决策取值能否由当前接入的后端能力承载；无法满足时必须拒绝，或明确报告降级。运行期间，control plane 通过真实结果、validator、效果处理和 Runtime 返回的实际结果检查声明是否被兑现。
 
 Contract 不拥有 Branch 或 Runtime 的运行状态，也不直接规定 Runtime 内部实现。总体关系见 [Speculation Contract 设计](design/speculation-contract.md)，runtime proxy 的具体接入契约、校验路径、降级结果和运行期证据见 [runtime proxy 契约设计](design/runtime-adapter-contract.md)，control plane 如何落实见 [control plane 设计](design/control-plane.md)。
 

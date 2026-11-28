@@ -12,7 +12,7 @@
 
 2026-11-16 纯 FS 正常装配已修复，本地预检后唯一真实 FS 短 session 成功；覆盖 Authority 四步、候选隔离只读执行、自然 Discard、正常物化与清理。5 Candidate／5 Discard／0 Promote，晋级后续跑、候选写入发布和恢复仍未在本次覆盖，纯 FS 入口持久回归仍待补齐。旧 FS 脚本使用 NLE inner，不代替纯 FS 证据。原始记录与费用边界见 [参考负载](docs/development/reference-workload.md) 和 [测试讨论](docs/development/test-discussion.md)，不再将入口列为当前阻塞。
 
-2026-11-16 Environment 身份边界已确定并落到实现：Runtime 创建并返回身份，控制面保存 Branch 独占绑定；创建前允许无绑定，恢复沿用保存身份并显式 load。正式语义见 [runtime proxy 契约](docs/design/runtime-adapter-contract.md#31-身份与关联)，实现及验证范围见 [Runtime 开发讨论](docs/development/runtime-lifecycle.md) 和 [恢复](docs/development/recovery.md)，不再作为待决问题。
+2026-11-16 Environment 身份边界已确定并落到实现：Runtime 创建并返回身份，控制面保存 Branch 独占绑定；创建前允许无绑定。正式语义见 [runtime proxy 契约](docs/design/runtime-adapter-contract.md#31-身份与关联)，实现及验证范围见 [Runtime 开发讨论](docs/development/runtime-lifecycle.md)，不再作为待决问题。
 
 2026-11-13 通用回放剩余范围：完整 Runtime 留档、初始环境自动重建、非文本用户输入、长历史同键碰撞和取消时序仍未保证。已实现范围与本轮证据见 [回放](docs/development/replay.md)，不再将正常模型切换、模型请求失败保留会话列为未实现。
 
@@ -25,11 +25,11 @@
 | 8 | 原型闭环验收 | 剩余为候选数量与嵌套的端到端覆盖、跨组件取消／超时及可重复演示。基础接受／丢弃、失败清理、迟到／重复消息和嵌套失效已有控制面回归，不重复列为未实现。 | 局部回归通过、剩余整体验收；[参考负载](docs/development/reference-workload.md) |
 | 15 | runtime proxy 部署与配置 | 部署方式与配置文件组织方式尚待讨论。 | 启动入口已承担本地配置装配与旧 JSON 规范化。部署仍待讨论。[runtime proxy 契约 §1](docs/design/runtime-adapter-contract.md#1-契约边界)、[Runtime 接入](docs/development/runtime-adapter.md#当前-firecracker-实现) |
 | 16 | Runtime 按需组合 | 现有原型支持显式 backend 路由及编译内实例的配置装配。剩余为按隔离需求发现和管理 backend 以及逐层 Runtime 关系的完整语义。Backend 允许哪些包含关系和层次顺序，是否检查、在哪检查、如何检查？用户倾向固定顺序，尚未定案。候选晋级所需的文件差异如何交接及验证？已有 FS 差异合入和会话历史整理见 [session 与状态交接](#2026-11-13-session-与状态交接讨论收敛)。 | 部分实现、剩余设计；[Runtime](docs/design/runtime.md)、[Runtime 语义](docs/development/default-runtime-semantics.md) |
-| 18 | Authority 物化 | Ctrl-C/SIGINT 终止当前 task 后保留程序与 session；SIGTERM/显式 Shutdown 退出；`/pause` 保存整树，`/continue` 明确继续原任务且不进入模型，普通消息解除暂停兼容现状。上述入口已实现，候选环境承接、task 完成信号、Runtime 物化回报及控制面成功报告仍需扩展组合核查与验证，局部通过不能宣称全部 Authority 完成。物化失败显示失败且不能报告成功。属性变更首版仅支持权限位，其他属性不新增修改支持，未改属性及链接结构保留仍需实现验证，详见提案。 | 入口实现，剩余覆盖见[物化提案](docs/fs-backend/materialize-proposal.md)、[恢复现状](docs/development/recovery.md) |
+| 18 | Authority 物化 | Ctrl-C/SIGINT 终止当前 task 后保留程序与 session；SIGTERM/显式 Shutdown 退出；上述入口已实现，候选环境承接、task 完成信号、Runtime 物化回报及控制面成功报告仍需扩展组合核查与验证，局部通过不能宣称全部 Authority 完成。物化失败显示失败且不能报告成功。属性变更首版仅支持权限位，其他属性不新增修改支持，未改属性及链接结构保留仍需实现验证，详见提案。 | 入口实现，剩余覆盖见[物化提案](docs/fs-backend/materialize-proposal.md) |
 | 19 | Runtime 嵌套与压平 | 父候选 Promote 后，保留后代进展并调整底层快照／写时复制层引用；先查 Firecracker 派生方式，再明确何时适合压平及事实来源。 | 暂缓；触发于需要保留后代进展的深度嵌套 Promote；[Policy 实现](docs/development/policy-engine.md)、[FS 现状](docs/fs-backend/current-state.md) |
 | 20 | FS 执行覆盖 | 剩余为嵌套挂载、进程组后备冻结路径对逃逸后代的覆盖及真实环境验证。BaseRuntime 已编排 FS fork／mark／accept 的冻结、操作、解冻；cgroup 冻结路径应单独验收，不能套用进程组限制。 | 编排回归通过、剩余实现／环境验证；[FS 现状](docs/fs-backend/current-state.md)、[Runtime 接入](docs/development/runtime-adapter.md) |
 | 21 | 原子转换与失败 | Execution、Workspace、Input、Effect、Outcome 的可观察原子性、可见性、失败收敛及 cleanup result；不规定 Runtime 内部算法。 | 待细化契约；[Runtime 契约](docs/design/runtime-adapter-contract.md) |
-| 22 | Control session 与 Workspace 身份 | 已有请求身份、会话内去重与有界结果缓存、等待超时、环境队列及断线 shutdown；剩余为跨重启幂等／恢复契约、完整事件顺序及 Workspace revision／object identity 与并发写线性化。 | 部分实现、剩余契约；[Runtime 生命周期](docs/development/runtime-lifecycle.md)、[Runtime 契约](docs/design/runtime-adapter-contract.md) |
+| 22 | Control session 与 Workspace 身份 | 已有请求身份、会话内去重与有界结果缓存、等待超时、环境队列及断线 shutdown；剩余为跨重启幂等、完整事件顺序及 Workspace revision／object identity 与并发写线性化。 | 部分实现、剩余契约；[Runtime 生命周期](docs/development/runtime-lifecycle.md)、[Runtime 契约](docs/design/runtime-adapter-contract.md) |
 | 23 | Branch 执行上下文 | 已有 generation、执行位置、Chance 归属、假设集、未决操作和执行状态，Chance 保存权威结果与证据；剩余为能力／约束及 Runtime 对齐契约是否充分的审查。 | 基础状态已实现、剩余契约复核；[Branch 语义](docs/design/branch-semantics.md) |
 | 24 | 信息与约束传播 | 用户／parent 向 descendants 的传播、child 向 parent 的 proposal／outcome summary，以及 sibling 不直接协作的边界。 | 排队；[Branch 语义](docs/design/branch-semantics.md) |
 | 25 | Resolution 与策略组合 | winner、旧 parent 和接受前提的关系；accept 选择后续有效执行，不等于宣布候选是客观真值；Policy、自定义操作与 Adapter 证明责任的组合边界。 | 待对照现有契约收敛剩余细节；[Branch 语义](docs/design/branch-semantics.md)、[Policy Decisions](docs/design/policy-decisions.md) |
@@ -40,7 +40,7 @@
 | 33 | 嵌套端到端覆盖 | 活跃祖先 Candidate 被 Discard 后的嵌套 Chance 端到端执行、自然重复键与消费顺序；嵌套失效已有单元回归，不能替代端到端验证。 | 剩余端到端验证；[回放](docs/development/replay.md) |
 | 34 | `has_predictor` 的来源 | 不应由已编译 Policy 是否含 `predict` 决定。先记下，暂不展开。 | 用户要求只记录 |
 | 35 | 观察与统计 | 未命中造成的权威额外延迟、校验耗时与模型投机生产路径；长运行折叠／内存成本、像普通 chatbot 一样通过列表回看以前聊天。树图已复用未变化的节点与几何，剩余长运行性能验证见 WebUI。 | 数据／实现缺口；[观察](docs/development/observation.md)、[WebUI](docs/development/web-ui.md#性能目标与实现差距2026-11-14) |
-| 36 | 原生插件接入与当前实现缺陷 | 留待 Instrumentation 讨论。普通插件不能承接并行候选、待决工具恢复和 session 继续，因此当前保留 SDK 宿主；命令发现已改用原生 `getCommands()`。模型完成通知顺序已修，仍依赖新增的模型执行 Hook。`before_provider_request` 上的取消不能保证请求尚未发出。插件直接使用宿主文件或进程接口不自动获得 Branch 视图，此项已作为当前设计妥协接受。`executeTool()` 不单独进入会话记录只说明工具内部调用没有独立边界；嵌套投机是 Branch 之间的嵌套，不把该现象重新列为嵌套投机缺陷。 | 用户要求先记录、暂不展开 |
+| 36 | 原生插件接入与当前实现缺陷 | 留待 Instrumentation 讨论。普通插件不能承接并行候选、待决工具交付和 session 继续，因此当前保留 SDK 宿主；命令发现已改用原生 `getCommands()`。模型完成通知顺序已修，仍依赖新增的模型执行 Hook。`before_provider_request` 上的取消不能保证请求尚未发出。插件直接使用宿主文件或进程接口不自动获得 Branch 视图，此项已作为当前设计妥协接受。`executeTool()` 不单独进入会话记录只说明工具内部调用没有独立边界；嵌套投机是 Branch 之间的嵌套，不把该现象重新列为嵌套投机缺陷。 | 用户要求先记录、暂不展开 |
 
 ### 必要前提
 
@@ -68,9 +68,7 @@ Gateway 共识入口：[控制面 §2.1](docs/design/control-plane.md#21-gateway
 
 Gateway 实现及验证范围见 [Gateway 实现核查](docs/development/gateway.md)；部署与统一启停见 [控制面 §2.1](docs/design/control-plane.md#21-gateway)。
 
-2026-11-14 候选环境及终止／暂停已收敛：接受后由候选环境承接后续执行，嵌套接受不越过祖先约束；Agent 常用 Ctrl-C／退出终止任务，AScout 以独立于原 Agent 的 `/pause` 入口暂停并保留树、候选和环境，暂停不意味着退出程序。目标见 [Runtime](docs/design/runtime.md)、[Agent 接入](docs/design/agent-integration.md)；现有退出保存入口调整及物化仍为实现缺口，保存恢复能力保留，见 [恢复](docs/development/recovery.md)。选择理由与废弃表述归[开发决策](docs/development/decisions.md)。
-
-2026-11-16 Environment 归属已收敛：控制面独占 `Branch -> Environment`；Runtime 用 Environment 和 operation 关联执行与取消，创建及恢复启动结果交付执行地址。所有 backend 实例走同一登记和生命周期路径，每个 Environment 可以使用多个 backend。独立程序通过执行帧收发工具操作及结果。实现与验证见 [Runtime 生命周期协议](docs/development/runtime-lifecycle.md)；不在本清单重复作为待讨论选型。
+2026-11-16 Environment 归属已收敛：控制面独占 `Branch -> Environment`；Runtime 用 Environment 和 operation 关联执行与取消，环境启动结果交付执行地址。所有 backend 实例走同一登记和生命周期路径，每个 Environment 可以使用多个 backend。独立程序通过执行帧收发工具操作及结果。实现与验证见 [Runtime 生命周期协议](docs/development/runtime-lifecycle.md)；不在本清单重复作为待讨论选型。
 
 session／task 与物化职责已收敛：task 是 Agent 完成本轮工作并开始等待用户输入时结束的一轮工作；一个 session 对应一个 AScoutAgent 和一棵树。Runtime 报告物化完成／失败，控制面等待物化成功后宣告任务成功。目标见 [心智模型](docs/mental-model.md) 与 [物化提案](docs/fs-backend/materialize-proposal.md)；代码待核查，物化剩余事项归第 18 项。
 
@@ -78,23 +76,19 @@ session／task 与物化职责已收敛：task 是 Agent 完成本轮工作并�
 
 2026-11-14 Policy 目录整理已确定：每份策略独立拥有声明与算法，当前策略暂不 Git 跟踪；本地布局、配置限制与交付前提见 [Policy 实现](docs/development/policy-engine.md)，废弃路径归开发决策。
 
-2026-11-13 通用回放收敛：用户重新批准 subagent 执行，主 agent 审查。指定源 run 每次现读原生 session/events，在内存提供旧回复；使用正常新 run 实际执行 Runtime/Policy，允许正常 session/events/日志/恢复资料持久化，禁止额外 recording 缓存或源记录副本。按真实 user 消息消费顺序自动送入，custom 通知不算用户；源 Policy artifact 优先，缺失原配置显式提供，不猜测试目录布局。完成或缺键后保留系统，通过普通模型切换继续。多输入/真实 bash/切换后继续/缺键保留/正常恢复均用本地伪模型实测。源码、命令、资料和限制归 [回放](docs/development/replay.md)，废弃历史归开发决策；用户独立树形改动不在本次提交范围。
-
-2026-11-13 Policy 留档已收敛并实施：正常运行在 run 内原生保存完整 `policy.json` artifact，包含实际同次加载的原 YAML、全部声明源码/资源、编译绑定及原来源；恢复目录优先，缺失允许显式补充且核对原 digest，不回退默认策略、不覆盖已有资料。Runtime 引用保留原 cwd 解析关系，完整 Runtime 保存和交互回放不在本轮。实现、失败边界及无真实模型验证见 [Policy 实现](docs/development/policy-engine.md)；不新增项目概念、回放 session/events 字段或动态依赖保证。
+2026-11-13 通用回放收敛：用户重新批准 subagent 执行，主 agent 审查。指定源 run 每次现读原生 session/events，在内存提供旧回复；使用正常新 run 实际执行 Runtime/Policy，允许正常 session/events/日志持久化，禁止额外 recording 缓存或源记录副本。按真实 user 消息消费顺序自动送入，custom 通知不算用户；回放显式选择 Policy，不猜测试目录布局。完成或缺键后保留系统，通过普通模型切换继续。多输入/真实 bash/切换后继续/缺键保留均用本地伪模型实测。源码、命令、资料和限制归 [回放](docs/development/replay.md)，废弃历史归开发决策；用户独立树形改动不在本次提交范围。
 
 叶茎完成位置、宽度及同侧 placement 的已定规则见[参数](docs/development/tree-parameters.md)；连接实现与本轮验证见[连接状态](docs/development/tree-connection-repair.md)。
 
-通用比较与 NLE 修复事实：按键集合及每键完整回复队列比较，保留同键顺序；Policy 随机子集按配置顺序输出；NLE 使用 lgen=None，保留保存／恢复检查。现有小回归保留，短轨迹结果不构成长轨迹、完整环境或机制确定性的保证。依据见 [回放](docs/development/replay.md)。
+通用比较与 NLE 修复事实：按键集合及每键完整回复队列比较，保留同键顺序；Policy 随机子集按配置顺序输出；NLE 使用 lgen=None。现有小回归保留，短轨迹结果不构成长轨迹、完整环境或机制确定性的保证。依据见 [回放](docs/development/replay.md)。
 
 2026-11-13 记录回放：记录是系统原生能力，测试套件不执行录制；已有 session.jsonl/events.jsonl 先导出，再回放核对。导出仅用原生 ID、Candidate/Chance/applied Promote 还原预测批次之后第一条记录的父边，处理并行／嵌套及 Pi compaction/custom/context_edit，不读取遗留专用键，不改运行期或源记录，不加旧格式兼容。B1、已有 B1-PI 的导出→真实 Pi provider 回放闭环及手构造还原回归通过；真实 NLE 单层／四层整链因新工具结果与源记录不同而缺键失败，严格断言保留，不声称完成整链验收。当前证据和边界归 [回放](docs/development/replay.md)。
 
 根枝起点提前量规则及零首段方向回退已实现，见[参数](docs/development/tree-parameters.md)。
 
-2026-11-13 主动退出恢复本轮收敛：FS + Pi 真实主入口、独立 lower、保存失败暂停重试与旧 manifest 不变、加载中途失败资源清理、package/glob 扩展变化拒绝、独立 rollback 保留 ref 及 Runtime 参与环境集合核对已实现并验证；未调用真实模型。snapshot-copy 与普通 overlay 的恢复后 fork／再次保存通过。原生 btrfs incremental backend 因本机探测不可用仍未验收；系统版本绑定、外部依赖覆盖与失败目录残留等精确限制归 [恢复](docs/development/recovery.md)，不再将上述已完成整链列为待办，不扩展为崩溃恢复承诺。
-
 投机树形态复核已收敛。子枝按父枝落点距离与可用夹角排布，保留准入时间、宽度及连接语义。采用窄尖叶、暖灰与灰绿配色、Chance 圆环。悬停枝的绘制区域时，其子树整体置顶。规则、离线样例与限制见[WebUI](docs/development/web-ui.md)及[参数](docs/development/tree-parameters.md)。
 
-2026-11-13 实现核查：本轮依据当前源码缩小第 8、16、20、22、23、28、33 项等主题的范围；历史编号及验证证据见[实现核查](docs/development/implementation-audit-2026-11-13.md)。现有控制面测试 22 项、Runtime 组合与冻结编排测试 13 项、Pi／地图／树形测试 14 项通过；未调用真实模型，未运行特权环境或深度回放验收。这些主题仍有剩余事项，不能按主题数量统计已完成功能数。原第 29 项已收敛，见上方 2026-11-16 条目。执行承载、资源清理与恢复的当前范围见 [Runtime 生命周期](docs/development/runtime-lifecycle.md#当前范围执行承载资源清理与恢复)。
+2026-11-13 实现核查：本轮依据当前源码缩小第 8、16、20、22、23、28、33 项等主题的范围；历史编号及验证证据见[实现核查](docs/development/implementation-audit-2026-11-13.md)。现有控制面测试 22 项、Runtime 组合与冻结编排测试 13 项、Pi／地图／树形测试 14 项通过；未调用真实模型，未运行特权环境或深度回放验收。这些主题仍有剩余事项，不能按主题数量统计已完成功能数。原第 29 项已收敛，见上方 2026-11-16 条目。执行承载与资源清理的当前范围见 [Runtime 生命周期](docs/development/runtime-lifecycle.md#当前范围执行承载与资源清理)。
 
 2026-11-14 根部连接收敛：用户已接受当前画面，完成小范围代码和文档清理；当前直接构造与验证限制见[连接状态](docs/development/tree-connection-repair.md)。既有默认值、范围和锚点规则保持，见[参数](docs/development/tree-parameters.md)；废弃记录归开发决策。
 
@@ -116,7 +110,7 @@ session／task 与物化职责已收敛：task 是 Agent 完成本轮工作并�
 
 ## 2026-11-13 session 与状态交接讨论收敛
 
-用户已批准：正确状态交接由机制保证；最终单一权威 session 是经过验证、用真实结果整理后的历史，保留预测输入，将预测输入后第一条后续记录改接真实结果 ID，保留原主／丢弃历史，不额外强制另存完整投机后续路径。真实结果通知由 Policy 决定，默认完全不追加；不新增 Policy 名称或类别。原始运行与整理后恢复上下文可能不同。
+用户已批准：正确状态交接由机制保证；最终单一权威 session 是经过验证、用真实结果整理后的历史，保留预测输入，将预测输入后第一条后续记录改接真实结果 ID，保留原主／丢弃历史，不额外强制另存完整投机后续路径。真实结果通知由 Policy 决定，默认完全不追加；不新增 Policy 名称或类别。原始运行与整理后的会话上下文可能不同。
 
 目标语义归 [Agent 接入设计](docs/design/agent-integration.md) §3、[Branch 语义](docs/design/branch-semantics.md)；Pi 原生完整持久化、多 session 过渡、接入侧汇总及临时文件删除条件归 [接入实现](docs/development/agent-access.md) §4。compaction/custom 必须保存；其引用／摘要、在飞推理、rollback 外部资源关联仍有开发差距。系统外导出已接通历史重挂还原，验证边界见回放文档。FS 共同快照差异合入 winner 仅为讨论方向。
 
@@ -128,10 +122,6 @@ session／task 与物化职责已收敛：task 是 Agent 完成本轮工作并�
 
 - **多步投机的可行性**：区分“候选执行多步”与“一个 Proposal 由多步组成”；不因历史整理方案确认就宣布二者均已支持。
 - **脱离 AgentScout 后继续原任务**：仍需证明工具、环境与外部资源能够完整交接；不以单一最终 session 替代验证。相关实现差距见 [Agent 接入实现](docs/development/agent-access.md) §4。
-
-## 保存与恢复实现入口
-
-整棵有效树、原上下文与候选环境的保存恢复能力继续保留；当前 Shutdown／退出信号的实际行为、验证证据及其与终止／暂停目标的实现差距集中在 [恢复](docs/development/recovery.md)。既有能力不代表物化完成；入口语义已确定，剩余具体接口与实现事项归第 18 项。此前退出保留候选的目标记录归[开发决策](docs/development/decisions.md)。
 
 ## 2026-11-13 实现核查补记
 
@@ -151,8 +141,8 @@ session／task 与物化职责已收敛：task 是 Agent 完成本轮工作并�
 
 ### WebUI/TUI 按 session 选择 Policy 与 Backend
 
-当前一个 run 的 Tree、Policy 和 Runtime 绑定在启动时建立，界面不能在同一 run 内按 session 动态切换 Policy 或 Backend。后续需要先明确切换时机、在飞操作使用旧配置还是新配置、暂停任务如何处理，以及恢复记录如何验证配置身份，再决定是否支持动态重建 Tree/Runtime。
+当前一个 run 的 Tree、Policy 和 Runtime 绑定在启动时建立，界面不能在同一 run 内按 session 动态切换 Policy 或 Backend。后续需要先明确切换时机、在飞操作使用旧配置还是新配置，再决定是否支持动态重建 Tree/Runtime。
 
 ### 长耗时上游请求的重试控制
 
-模型请求失败或上游 524 超时时，界面需要继续显示等待和重试阶段。后续需要明确重试次数、退避方式、用户取消入口以及恢复时如何记录未完成请求，避免把重试策略固化成 control plane 的机制限制。
+模型请求失败或上游 524 超时时，界面需要继续显示等待和重试阶段。后续需要明确重试次数、退避方式、用户取消入口以及如何记录未完成请求，避免把重试策略固化成 control plane 的机制限制。

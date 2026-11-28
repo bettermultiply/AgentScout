@@ -252,7 +252,7 @@ impl SpeculativeTree {
         self.yield_boundary_results = self.pending_candidates().into_iter().filter(|id| {
             let candidate = &self.branches[id];
             self.chance_parent(candidate) == Some(branch) && (candidate.yield_only
-                || candidate.status.is_decidable() && self.candidate_outcome(id).is_some())
+                || candidate.is_decidable() && self.candidate_outcome(id).is_some())
         }).map(|id| {
             let facts = self.action_facts.get(&id).into_iter().flat_map(|facts| facts.keys()).cloned().collect();
             (id, facts)
@@ -294,7 +294,7 @@ impl SpeculativeTree {
                 return false;
             }
             if candidate.yield_only {
-                return (candidate.status.is_decidable() || candidate.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
+                return (candidate.is_decidable() || candidate.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
                     && self.yield_pending(&candidate.branch_id);
             }
             self.yield_boundary_results.contains_key(&candidate.branch_id)
@@ -440,7 +440,7 @@ impl SpeculativeTree {
         let result = match result {
             Ok(ControlResult::WithPolicyState { result, updates }) => {
                 for (branch, patch) in updates {
-                    if self.branches.get(&branch).is_some_and(|b| !b.status.is_discarding_or_later())
+                    if self.branches.get(&branch).is_some_and(|b| !b.status.is_discarded())
                         && patch.iter().any(|(key, value)| self.policy_state.get(&branch)
                             .and_then(|state| state.get(key)) != Some(value))
                     {
@@ -977,7 +977,7 @@ impl SpeculativeTree {
         }
         let parent = chance.parent_branch_id.clone();
         let operation = chance.operation_id.clone();
-        let parent_retired = self.branch(&parent)?.status.is_discarding_or_later();
+        let parent_retired = self.branch(&parent)?.status.is_discarded();
         let can_replace = self.has_replacement_candidate(chance, None);
         if parent_retired || chance.stage.is_terminal()
             || (chance.authority == AuthorityState::Arrived && !can_replace)
@@ -1345,7 +1345,7 @@ impl SpeculativeTree {
         let chance = self.chance(chance_id)?;
         let parent = chance.parent_branch_id.clone();
         let target = self.branch(&parent)?;
-        if !(target.status.is_live_authority() || target.status.is_decidable())
+        if !(target.status.is_live_authority() || target.is_decidable())
             || self.ancestor_assumptions_unresolved(branch)
         {
             return Ok(false);
@@ -1564,7 +1564,11 @@ impl SpeculativeTree {
     ) -> io::Result<()> {
         if let Err(error) = result {
             self.record_runtime_state(branch, RuntimeExecutionState::Failed)?;
-            return Err(io::Error::other(error));
+            self.change_cleanup_state(branch, CleanupState::Failed, &error)?;
+            actions.records.push(json!({
+                "message": "runtime_operation_failed", "branch_id": branch, "reason": error
+            }));
+            return Ok(());
         }
         self.record_runtime_state(branch, state)?;
         if state == RuntimeExecutionState::Terminated {
@@ -1622,16 +1626,10 @@ impl SpeculativeTree {
 
     pub(crate) fn progress_with_launch(
         &mut self,
-        capabilities: &RuntimeCapabilities,
+        _capabilities: &RuntimeCapabilities,
         independent_launch: bool,
     ) -> io::Result<ControlActions> {
         let mut actions = ControlActions::default();
-        if self.recovering {
-            if let Some(command) = self.next_prompt()? {
-                actions.commands.push(command);
-            }
-            return Ok(actions);
-        }
         self.check_command_deadlines()?;
         if self.stopping {
             actions.commands.extend(self.shutdown_cleanup()?);
@@ -1725,36 +1723,44 @@ impl SpeculativeTree {
                 actions.commands.push(command);
             }
         }
-        if capabilities.branch_environment {
-            let clean: Vec<_> = self
-                .branches
-                .values()
-                .filter(|branch| {
-                    branch.status == BranchStatus::Cleaned
-                        && !self.has_live_environment_dependents(&branch.branch_id)
-                        && !self.pending_acceptance.as_ref().is_some_and(|(id, _)| {
+        let released: Vec<_> = self.branches.values()
+            .filter(|branch| branch.cleanup_state == CleanupState::Pending
+                && self.agent_cleanup_confirmed(branch))
+            .map(|branch| branch.branch_id.clone())
+            .collect();
+        for branch in released {
+            self.refresh_cleanup(&branch)?;
+        }
+        let clean: Vec<_> = self
+            .branches
+            .values()
+            .filter(|branch| {
+                branch.cleanup_state == CleanupState::Pending
+                    && self.agent_cleanup_confirmed(branch)
+                    && branch.environment_id.is_some()
+                    && !self.has_live_environment_dependents(&branch.branch_id)
+                    && !self.pending_acceptance.as_ref().is_some_and(|(id, _)| {
+                        self.chance_parent(&self.branches[id]) == Some(&branch.branch_id)
+                    })
+                    && !self.work_operations().any(|work| match work {
+                        ControlOperation::SuspendAcceptance(id) | ControlOperation::Promote(id, _) => {
                             self.chance_parent(&self.branches[id]) == Some(&branch.branch_id)
-                        })
-                        && !self.work_operations().any(|work| match work {
-                            ControlOperation::SuspendAcceptance(id) | ControlOperation::Promote(id, _) => {
-                                self.chance_parent(&self.branches[id]) == Some(&branch.branch_id)
-                            }
-                            _ => false,
-                        })
-                        && !matches!(
-                            branch.execution_state.runtime,
-                            RuntimeExecutionState::Cleaned
-                                | RuntimeExecutionState::TerminationRequested
-                        )
-                        && !self.work_operations()
-                            .any(|work| work.branch() == Some(branch.branch_id.as_str()))
-                })
-                .map(|branch| branch.branch_id.clone())
-                .collect();
-            for branch in clean {
-                self.record_runtime_state(&branch, RuntimeExecutionState::TerminationRequested)?;
-                self.schedule(ControlOperation::Terminate(branch), &mut actions);
-            }
+                        }
+                        _ => false,
+                    })
+                    && !matches!(
+                        branch.execution_state.runtime,
+                        RuntimeExecutionState::Cleaned
+                            | RuntimeExecutionState::TerminationRequested
+                    )
+                    && !self.work_operations()
+                        .any(|work| work.branch() == Some(branch.branch_id.as_str()))
+            })
+            .map(|branch| branch.branch_id.clone())
+            .collect();
+        for branch in clean {
+            self.record_runtime_state(&branch, RuntimeExecutionState::TerminationRequested)?;
+            self.schedule(ControlOperation::Terminate(branch), &mut actions);
         }
         Ok(actions)
     }

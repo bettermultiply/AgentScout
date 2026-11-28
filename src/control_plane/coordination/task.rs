@@ -23,7 +23,7 @@ impl Task {
         // A Promote receipt can select a new writer while cancellation is in
         // transit. Stop that authority before allowing publication.
         if self.terminating
-            && !tree.recovery_pending_commands()
+            && !tree.pending_commands()
             && tree
                 .authority_branch_id
                 .as_ref()
@@ -46,10 +46,9 @@ impl Task {
         }
         if self.terminating {
             self.retry_materialization();
-            return Ok(Vec::new());
+            return tree.retry_cleanup();
         }
-        if !tree.recovering()
-            && !tree.task_finishing()
+        if !tree.task_finishing()
             && !tree.authority_running()
             && !tree.pending_work()
             && tree.task_writers_drained()
@@ -92,7 +91,6 @@ impl Task {
         mut record: impl FnMut(Value) -> io::Result<()>,
     ) -> io::Result<Option<String>> {
         if !tree.task_finishing()
-            || tree.recovering()
             || self.materialization_failed
             || self.materializing
             || tree.authority_running()
@@ -123,7 +121,6 @@ impl Task {
         if !self.materializing
             || self.materialized.is_none()
             || !tree.task_finishing()
-            || tree.recovering()
             || self.materialization_failed
             || tree.authority_running()
             || !tree.task_writers_drained()

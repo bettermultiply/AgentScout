@@ -23,7 +23,7 @@ fn failed_event_cancels_only_unpublished_resolves_and_work() {
         operation: CommandOperation::ResolvePending, status: CommandStatus::Applied,
         generation, reason: None,
     }).unwrap();
-    assert!(!tree.recovery_pending_commands());
+    assert!(!tree.pending_commands());
 }
 
 #[test]
@@ -70,7 +70,7 @@ fn command_results_require_exact_pending_identity_and_are_consumed() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );
@@ -92,7 +92,7 @@ fn command_results_require_exact_pending_identity_and_are_consumed() {
             version: 0,
             prediction_version: 0,
             startup_deadline: None,
-            cleanup_failed: false,
+            cleanup_state: CleanupState::NotNeeded,
             execution_state: Default::default(),
         },
     );

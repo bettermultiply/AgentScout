@@ -4,7 +4,7 @@
 
 ## 1. 执行承载
 
-Runtime 为 Branch 的 Instance 提供执行承载。承载可以从 Branch barrier 建立的 execution base 开始，也可以在逻辑 Branch 已登记后按需建立。Runtime 只报告实际建立、运行、暂停、恢复、终止和清理结果；control plane 不能把预期状态当作实际状态。
+Runtime 为 Branch 提供执行承载。承载可以从 Branch barrier 建立的 execution base 开始，也可以在逻辑 Branch 已登记后按需建立。Runtime 只报告实际建立、运行、暂停、恢复、终止和清理结果；control plane 不能把预期状态当作实际状态。
 
 完整 Agent execution 的进程树、I/O、资源归属和本地管理上下文需要由 Instrumentation 与 Runtime 的组合共同覆盖。具体进程组织、环境布局和承载方式不在本文固定。
 
@@ -23,7 +23,7 @@ Runtime 为 Branch 的 Instance 提供执行承载。承载可以从 Branch barr
 - 资源、权限与环境内控制入口；
 - 停止、残留和 cleanup。
 
-这些内容是 Runtime/Adapter 的能力与验证对象，不是 Branch Root 的结构定义。
+这些内容是 Runtime/Adapter 的能力与验证对象，不是 Branch 的结构定义。
 
 ## 3. 可选的强化语义
 
@@ -41,12 +41,12 @@ Runtime 为 Branch 的 Instance 提供执行承载。承载可以从 Branch barr
 
 ## 4. 与 Branch 语义的连接
 
-Runtime 提供执行承载和环境级结果；Branch 语义决定这些结果如何参与 Branch barrier、resolution、winner continuation、discard 和 cleanup。Runtime 环境结果不能直接变成 Branch accept、discard、commit 或 winner 转换结果。
+Runtime 提供执行承载和环境级结果；Branch 语义决定这些结果如何参与 Branch barrier、resolve、winner continuation、discard 和 cleanup。Runtime 环境结果不能直接变成 Branch accept、discard、commit 或 winner 转换结果。
 
-Branch 之间的业务信息通过 Branch 语义规定的 outcome、输入和其他受控通道传播。Runtime 是否提供更强的环境隔离，不改变 Branch 的树结构、single-winner、obligation 或 resolution 语义。
+Branch 之间的业务信息通过 Branch 语义规定的 outcome、输入和其他受控通道传播。Runtime 是否提供更强的环境隔离，不改变 Branch 的树结构、single-winner、obligation 或 resolve 语义。
 
 ## 相关文档
 
-- [Branch 语义设计](../design/branch-semantics.md)：Branch 结构、生命周期、依赖、状态可见性和 resolution
+- [Branch 语义设计](../design/branch-semantics.md)：Branch 结构、生命周期、依赖、状态可见性和 resolve
 - [runtime proxy 契约设计](../design/runtime-adapter-contract.md)：Adapter 的正式能力声明、验证和环境操作契约
 - [runtime proxy 接入指南](runtime-adapter.md)：Adapter 实现与接入方法

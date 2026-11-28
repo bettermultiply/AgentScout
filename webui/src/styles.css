@@ -424,17 +424,9 @@ select {
   background: transparent;
 }
 
-.badge-status-created,
-.badge-status-cleaned {
-  background: var(--surface-sunken);
-  color: var(--muted);
-}
-
 .badge-status-running,
 .badge-status-finished,
-.badge-status-promoting,
-.badge-status-discarding,
-.badge-status-cleaning {
+.badge-status-promoting {
   background: var(--accent-soft);
   color: var(--accent-strong);
 }

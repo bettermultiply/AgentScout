@@ -22,7 +22,7 @@ docker run --rm --name ascout-jaeger \
 - `ascout.policy.evaluate` 显示 Decision 名称及允许公开的结果类别。`decision=dispose` 的 `result=Promote` 表示 Policy 提议。`ascout.agent.command` 中的 `command=promote`、`result=applied` 表示 Pi 应用了命令。候选区间的 `result=promoted` 标记完整接替发生的时间。
 - `ascout.model` 和 `ascout.tool` 复用 Agent 已报告的执行时间。从模型 span 汇总 input、output、cache 和 total token 及 cost。`ascout.policy.provider` 单独记录 Policy 的模型请求，Pi 侧使用同一 SDK 的用量。外部 Rust Policy provider 进程收到 `TRACEPARENT` 和可选的 `TRACESTATE` 环境变量。
 - `ascout.runtime.operation` 是控制面的 Runtime 请求。`ascout.runtime.tool_rpc` 与 `ascout.runtime.tool_execute` 分别显示 Pi 工具请求和 Runtime 实际执行。W3C Trace Context 经过内部连接和工作线程传递。
-- 暂停恢复目录可能带可选的 `trace-context.json`。找到该字段时，`--resume` 在原 trace 中创建 `ascout.task.resume` 并重新打开执行区间。旧目录在恢复时创建一个新 trace。强制终止进程可能留下仍被子 span 引用、尚未导出的父 span。
+- 续聊后的新 task 创建自己的 trace。
 
 追踪只写入配置的接收端。属性只包含明确允许的类别、状态、模型或工具名称、时间及用量。Prompt、工具参数和输出、Policy 输入与原始返回值、路径、认证信息和错误详情留在各自原有边界。Ledger 与 SSE 继续提供恢复和用户可见记录。
 

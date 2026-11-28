@@ -1,8 +1,6 @@
 // @ts-nocheck
-import { writeFileSync, renameSync, openSync, fsyncSync, closeSync, existsSync } from 'node:fs';
+import { writeFileSync, renameSync, existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import { readFileSync } from 'node:fs';
-import { checksum } from './recovery.ts';
 
 export class SessionTree {
     constructor(manager, authority='authority') {
@@ -100,92 +98,6 @@ export class SessionTree {
     }
 
     stop(branchId) { const branch=this.branches.get(branchId);if(branch)branch.stopped=true; }
-
-    snapshot(directory, checkpointManagers=[]) {
-        const managers=new Map([[this.manager.getSessionFile(),this.manager]]);
-        for(const {manager} of this.branches.values())managers.set(manager.getSessionFile(),manager);
-        for(const input of this.inputs.values())if(input.source)managers.set(input.source.getSessionFile(),input.source);
-        for(const manager of checkpointManagers)managers.set(manager.getSessionFile(),manager);
-        const copies=new Map();
-        if(directory){
-            for(const [file,manager] of managers){
-                SessionTree.persist(manager);
-                if(!existsSync(file))throw Error(`Pi session is not persisted: ${file}`);
-                const saved=manager.constructor.forkFrom(file,manager.getHeader().cwd);
-                const target=saved.getSessionFile();
-                const descriptor=openSync(target,'r');try{fsyncSync(descriptor)}finally{closeSync(descriptor)}
-                copies.set(file,target);
-            }
-        }
-        const sourceFile=file=>copies.get(file)??file;
-        const sources=[...managers].map(([file,manager])=>({file:sourceFile(file),originalFile:file,leaf:manager.getLeafId(),
-            header:manager.constructor.open(sourceFile(file)).getHeader(),entries:structuredClone(manager.getEntries()),
-            checksum:checksum(readFileSync(sourceFile(file)))}));
-        return {authority:this.authority,manager:sourceFile(this.manager.getSessionFile()),sources,
-            branches:[...this.branches].map(([id,{manager,stopped}])=>[id,{file:sourceFile(manager.getSessionFile()),stopped}]),
-            inputs:[...this.inputs].map(([id,input])=>[id,{...input,source:input.source?sourceFile(input.source.getSessionFile()):undefined}]),
-            tails:[...this.tails],originalEntries:[...this.originalEntries],accepted:[...(this.accepted??[])],
-            acceptanceParents:[...this.acceptanceParents]};
-    }
-
-    static restore(record, SessionManager, sessionFile) {
-        const managers=new Map();
-        for(const source of record.sources){
-            if(checksum(readFileSync(source.file))!==source.checksum)throw Error(`Recovery source changed: ${source.file}`);
-            const records=readFileSync(source.file,'utf8').trim().split('\n').map(JSON.parse);
-            const ids=new Set(source.entries.map(e=>e.id));
-            const entries=new Map(source.entries.map(e=>[e.id,e]));
-            if(ids.size!==source.entries.length||source.leaf&&!ids.has(source.leaf))throw Error('Invalid recovery Pi index');
-            if(records.length!==source.entries.length+1)throw Error('Recovery Pi index length mismatch');
-            if(JSON.stringify(records[0])!==JSON.stringify(source.header))throw Error('Recovery Pi header mismatch');
-            for(const entry of source.entries){
-                if(!records.some(e=>e.id===entry.id&&JSON.stringify(e)===JSON.stringify(entry)))throw Error(`Recovery entry missing: ${entry.id}`);
-                if(entry.parentId&&!ids.has(entry.parentId))throw Error(`Recovery parent missing: ${entry.parentId}`);
-                for(const field of ['targetId','firstKeptEntryId','fromId'])if(entry[field]&&entry[field]!=='root'&&!ids.has(entry[field]))throw Error(`Recovery ${field} missing: ${entry[field]}`);
-                const seen=new Set();let current=entry;
-                while(current){
-                    if(seen.has(current.id))throw Error('Cyclic recovery Pi index');
-                    seen.add(current.id);current=entries.get(current.parentId);
-                }
-            }
-        }
-        if(!record.sources.some(s=>s.file===record.manager))throw Error('Recovery assembly source missing');
-        const sources=new Map(record.sources.map(s=>[s.file,s]));
-        if(sources.size!==record.sources.length)throw Error('Duplicate recovery Pi source');
-        const branches=new Map(record.branches),tails=new Map(record.tails);
-        if(branches.size!==record.branches.length||tails.size!==record.tails.length)throw Error('Duplicate recovery branch or tail');
-        if(!branches.has(record.authority))throw Error('Recovery authority source missing');
-        for(const [id,branch] of branches){
-            const source=sources.get(branch.file);
-            if(!source)throw Error('Recovery branch source missing');
-            const tail=tails.get(id);
-            if(tail&&!source.entries.some(e=>e.id===tail))throw Error('Recovery branch tail missing');
-        }
-        for(const [id,input] of record.inputs){
-            if((!branches.has(input.parent)&&!input.source)||input.source&&!sources.has(input.source))throw Error('Recovery prediction source missing');
-        }
-        for(const source of record.sources){
-            const manager=SessionManager.forkFrom(source.file,source.header.cwd);
-            if(source.leaf)manager.branch(source.leaf);else manager.resetLeaf();
-            managers.set(source.file,manager);
-        }
-        const tree=new SessionTree(managers.get(record.manager),record.authority);
-        tree.authority=record.authority;tree.branches=new Map(record.branches.map(([id,b])=>{
-            const manager=managers.get(b.file);if(!manager)throw Error('Recovery branch source missing');
-            return [id,{manager,stopped:b.stopped}];
-        }));
-        tree.inputs=new Map(record.inputs.map(([id,input])=>{
-            const source=input.source?managers.get(input.source):undefined;
-            if(input.source&&!source)throw Error('Recovery prediction source missing');
-            return [id,{...input,source}];
-        }));
-        tree.tails=new Map(record.tails);
-        tree.originalEntries=new Map(record.originalEntries);tree.accepted=new Set(record.accepted);
-        tree.acceptanceParents=new Map(record.acceptanceParents ?? []);
-        // Checkpoints can outlive their source Branch.
-        tree.recoveryManagers=managers;
-        return tree;
-    }
 
     // Assembly may read live managers synchronously but must leave their context intact.
     settle() {

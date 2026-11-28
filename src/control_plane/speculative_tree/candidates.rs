@@ -34,7 +34,7 @@ impl SpeculativeTree {
             &branch_id,
             Some(parent.to_string()),
             BranchRole::Candidate,
-            BranchStatus::Created,
+            BranchStatus::Running,
             Some(chance_id.to_string()),
             (chance.speculation_kind, chance.speculation_started_at_ms),
         )?;
@@ -141,7 +141,7 @@ impl SpeculativeTree {
             return false;
         }
         if branch.yield_only {
-            return (branch.status.is_decidable() || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
+            return (branch.is_decidable() || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
                 && (self.task_finishing || self.chance_parent(branch).is_some_and(|parent| {
                     self.pending_model_admission.as_ref().is_some_and(|(owner, ..)| owner == parent)
                 }))
@@ -169,7 +169,7 @@ impl SpeculativeTree {
                 })
         });
         (outcome.is_some() || held_proposal)
-            && branch.status.is_decidable()
+            && branch.is_decidable()
             && !self.deferred_validations.get(candidate)
                 .is_some_and(|saved| self.validation_deferred(candidate, saved))
     }
@@ -261,7 +261,7 @@ impl SpeculativeTree {
         }
 
         if parent.role != BranchRole::Candidate
-            || !parent.status.is_decidable()
+            || !parent.is_decidable()
             || self.branch_proposal(&parent.branch_id).is_none()
             || !self.active_branch_ids().contains(&parent.branch_id)
         {
@@ -343,7 +343,7 @@ impl SpeculativeTree {
             && self.branch_proposal(candidate).is_some()
             && self.branches.get(candidate).is_some_and(|branch| {
                 branch.role == BranchRole::Candidate
-                    && branch.status.is_decidable()
+                    && branch.is_decidable()
                     && match transfer {
                         Some(full) => self.transfer_target(branch, !full).is_some(),
                         None => !self.authority_advanced_past(branch)
@@ -362,9 +362,7 @@ impl SpeculativeTree {
             })
             .filter(|branch| {
                 branch.branch_id != self.authority_branch_id.as_deref().unwrap_or_default()
-                    && matches!(branch.status, BranchStatus::Cleaned)
-                    && (branch.environment_id.is_none()
-                        || branch.execution_state.runtime == RuntimeExecutionState::Cleaned)
+                    && branch.cleanup_state == CleanupState::Done
                     && !self
                         .pending_commands
                         .values()
@@ -467,7 +465,7 @@ impl SpeculativeTree {
             if status.is_live_candidate()
                 || (after_acceptance && id == branch_id && status == BranchStatus::Promoting)
             {
-                self.change_status(&id, BranchStatus::Discarding, reason)?;
+                self.change_status(&id, BranchStatus::Discarded, reason)?;
                 self.deferred_validations.remove(&id);
                 commands.push(self.make_discard_command(&id)?);
                 chance_ids.extend(self.branch(&id)?.chance_id.clone());
@@ -488,7 +486,7 @@ impl SpeculativeTree {
             .get(branch_id)
             .ok_or_else(|| invalid_input("candidate branch does not exist"))?
             .clone();
-        if candidate.yield_only || candidate.role != BranchRole::Candidate || !candidate.status.is_decidable() {
+        if candidate.yield_only || candidate.role != BranchRole::Candidate || !candidate.is_decidable() {
             return Err(invalid_input("branch is not a decidable candidate"));
         }
         if self.ancestor_assumptions_unresolved(&candidate) {

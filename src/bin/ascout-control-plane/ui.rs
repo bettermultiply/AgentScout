@@ -2,7 +2,7 @@ use ascout::control_plane::coordination::execution::{PresentationUpdate, Present
 use ascout::control_plane::gateway::agent::protocol::BranchRole;
 pub use ascout::control_plane::gateway::ui::Request;
 use ascout::control_plane::observation::{ObservationContent, StateEventSet};
-use ascout::control_plane::speculative_tree::{BranchStatus, RuntimeExecutionState};
+use ascout::control_plane::speculative_tree::{BranchStatus, CleanupState, RuntimeExecutionState};
 use ascout::control_plane::ui_projection::UiProjection;
 use serde::Serialize;
 use serde_json::Value;
@@ -25,7 +25,7 @@ impl Default for Conversation {
             messages: Vec::new(),
             streaming: String::new(),
             role: BranchRole::Authority,
-            status: BranchStatus::Created,
+            status: BranchStatus::Running,
         }
     }
 }
@@ -36,6 +36,8 @@ pub struct ObservedBranch {
     pub parent_branch_id: Option<String>,
     pub role: BranchRole,
     pub status: BranchStatus,
+    pub cleanup_state: CleanupState,
+    pub(super) cleanup_reason: Option<String>,
     pub(super) runtime: Option<RuntimeExecutionState>,
     pub(super) reason: Option<String>,
 }
@@ -102,7 +104,9 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
                         branch_id,
                         parent_branch_id,
                         role,
-                        status: BranchStatus::Created,
+                        status: BranchStatus::Running,
+                        cleanup_state: CleanupState::NotNeeded,
+                        cleanup_reason: None,
                         runtime: None,
                         reason: None,
                     },
@@ -132,6 +136,12 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
                 if let Some(branch) = view.tree.branches.get_mut(&branch_id) {
                     branch.status = status;
                     branch.reason = reason;
+                }
+            }
+            ObservationContent::CleanupStateChanged { branch_id, cleanup_state, reason } => {
+                if let Some(branch) = view.tree.branches.get_mut(&branch_id) {
+                    branch.cleanup_state = cleanup_state;
+                    branch.cleanup_reason = reason;
                 }
             }
             ObservationContent::EnvironmentChanged {

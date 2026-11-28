@@ -1,5 +1,5 @@
 use super::gateway::agent::protocol::{ActionKind, ActionStatus, BranchRole};
-use super::speculative_tree::{AuthorityState, BranchStatus, ChanceStage, RuntimeExecutionState};
+use super::speculative_tree::{AuthorityState, BranchStatus, ChanceStage, CleanupState, RuntimeExecutionState};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -105,6 +105,11 @@ pub enum ObservationContent {
     StatusChanged {
         branch_id: String,
         status: BranchStatus,
+        reason: Option<String>,
+    },
+    CleanupStateChanged {
+        branch_id: String,
+        cleanup_state: CleanupState,
         reason: Option<String>,
     },
     EnvironmentChanged {

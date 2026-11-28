@@ -32,7 +32,7 @@ Product Integration 从被拦截步骤的原调用返回路径自动取得成功
 
 Product Integration 负责完整持久化运行分支的 session 记录，并在 Instrumentation 汇总为单一最终权威 session，再报告可定位的记录引用；通用层只传递文件位置、Branch 与记录引用等契约数据，不解释产品格式。完整记录包括 compaction 和 custom 记录，不限于消息正文。文件写入或读取位置提示不等于 Agent session 释放、Branch 执行释放或 Runtime 清理。
 
-模型输出回放在系统外读取这些记录，通过正常模型服务和用户输入接口驱动普通 AScout。Instrumentation 不承担回放队列、自动历史输入或测试服务编排；普通模型配置、认证、扩展、持久化及恢复仍归正常运行。自动输入依据通用权威轮次完成／可输入状态推进，不要求所有投机分支结束；输入排队成功不是轮次完成。
+模型输出回放在系统外读取这些记录，通过正常模型服务和用户输入接口驱动普通 AScout。Instrumentation 不承担回放队列、自动历史输入或测试服务编排；普通模型配置、认证、扩展、持久化及续聊仍归正常运行。自动输入依据通用权威轮次完成／可输入状态推进，不要求所有投机分支结束；输入排队成功不是轮次完成。
 
 ### 2.2 ASC-Proxy
 
@@ -44,9 +44,9 @@ ASC-Proxy 是 Instrumentation 进程内的受管 Unix socket 客户端，不是�
 
 通信会话建立后，Instrumentation 通过 ASC-Proxy 向 control plane 提交 Agent 执行事实、控制请求、本地 Decision 结果和 outcome；control plane 通过同一会话向 Instrumentation 返回命令、结果和事件。ASC-Proxy 负责消息的发送、接收和传递，不参与 Agent 步骤的执行、Decision 的判断或 Branch 生命周期的处理。Runtime 负责实际启动、监视和回收 Agent 进程，Gateway 管理通信连接，用户不直接管理 ASC-Proxy。
 
-ASC-Proxy 同时拥有控制通信连接与独立的 Runtime 执行连接。创建和恢复启动返回目标 Environment 的执行地址，由 control plane 转交 Instrumentation。执行端点根据 Environment 状态接收操作，并通过同一接口返回增量输出、终态和取消确认。取消必须等待 backend 终态，不能用本地等待结束代替；结果确认后释放正文，保留有界身份窗口以拒绝重放。
+ASC-Proxy 同时拥有控制通信连接与独立的 Runtime 执行连接。环境启动返回目标 Environment 的执行地址，由 control plane 转交 Instrumentation。执行端点根据 Environment 状态接收操作，并通过同一接口返回增量输出、终态和取消确认。取消必须等待 backend 终态，不能用本地等待结束代替；结果确认后释放正文，保留有界身份窗口以拒绝重放。
 
-Branch 取消与执行准入必须具有共同边界：取消覆盖边界前已接受的工作，清理完成前不得接受新工作；已取消的延迟请求不能在清理后复活。取消等待相关操作终态与遗留写者清理，清理失败保持执行关闭但允许重试清理。成功取消不永久禁止保留的 Authority 开始下一轮 task。恢复使用当前 Runtime 提供的执行访问方式，保存时的通信端点不能作为恢复后的访问依据。
+Branch 取消与执行准入必须具有共同边界：取消覆盖边界前已接受的工作，清理完成前不得接受新工作；已取消的延迟请求不能在清理后复活。取消等待相关操作终态与遗留写者清理，清理失败保持执行关闭但允许重试清理。成功取消不永久禁止保留的 Authority 开始下一轮 task。
 
 ### 2.3 Interposer
 
@@ -58,7 +58,7 @@ Agent 接入协议围绕 action，而非工具或 Branch 角色组织。action �
 
 `ActionStarted`、`ActionFinished` 与 `SpeculativeAdmissionRequest` 各自携带 Instrumentation 测量的 Unix 毫秒 `timestamp_ms`，该时刻由 Instrumentation 在事件发生时测量，不使用 control plane 收到消息的时刻。工具的 `ActionStarted` 记录工具真正开始的时刻；`SpeculativeAdmissionRequest` 只表示投机起点，不能作为 action 的开始时间，control plane 也不据此合成开始时间。投机开始以 `SpeculativeAdmissionRequest` 的 `timestamp_ms` 为准；权威路径真实结果到达的时刻以对应 `ActionFinished` 的 `timestamp_ms` 为准。`Usage` 应关联 `action_id`，并报告 Instrumentation 测得的模型请求开始与结束时间；Instrumentation 确实无法把一次模型调用与已上报的 action 配对时（例如该调用没有经过 Instrumentation Hook），仍然上报这次用量，`action_id` 为 null，不伪造 action 身份，也不静默丢弃。control plane 由此得到源侧耗时，而不是用自身记录时刻冒充执行耗时。
 
-当前通用协议提供显式的 `SpeculativeAdmissionRequest` 路径，只有 Instrumentation 本地 Decision 产生该请求时，control plane 才会进入投机准入和预测。Pi 的工具执行前 Hook 已接入下发的 Policy artifact，并按其 `admit` 结果区分普通 action 与投机准入请求；模型推理前已有真实 Hook，位于 Pi 分支的 `sdk.ts`，在请求发出前执行，可延迟请求或抛错阻止。sub-agent 启动前目前仍无统一 Hook，Pi 接入声明 `subagentPreExecutionInterception: false`，暂不支持该边界。Pi 的缓存预热等后台模型调用不经过该 Hook，不得宣称所有模型请求都被拦截。
+当前通用协议提供显式的 `SpeculativeAdmissionRequest` 路径，只有 Instrumentation 本地 Decision 产生该请求时，control plane 才会进入投机准入和预测。Pi 的工具执行前 Hook 已接入下发的本地 Policy，并按其 `admit` 结果区分普通 action 与投机准入请求；模型推理前已有真实 Hook，位于 Pi 分支的 `sdk.ts`，在请求发出前执行，可延迟请求或抛错阻止。sub-agent 启动前目前仍无统一 Hook，Pi 接入声明 `subagentPreExecutionInterception: false`，暂不支持该边界。Pi 的缓存预热等后台模型调用不经过该 Hook，不得宣称所有模型请求都被拦截。
 
 Agent 连接、就绪、断开、失败、释放，以及 Branch 创建、开始、就绪、暂停、恢复、失败、释放，属于各自主体的元事件。Agent session 释放、Branch 执行释放和 Runtime 环境清理分别表达。Agent 不能报告 Tree 已 Promote/Discard，也不能代替 Runtime 确认环境清理。
 
@@ -68,19 +68,19 @@ Interposer 是 Instrumentation 中介入 Agent 执行接缝并落实本地 AScou
 
 属于本地范围的 Decision 由 Interposer 结合当前执行事实直接判断和执行；依赖全局控制状态、资源或 Branch lifecycle 的 Decision，则由 Interposer 通过 ASC-Proxy 将相关事实和请求提交 control plane，并等待 control plane 返回结果或命令。
 
-工具与模型推理都支持 eager 和 speculative-first 两种顺序。选中工具机会且放行父工具时，先固定父环境的只读增量基准，再放行；模型推理不等待标记。候选从 checkpoint 启动，首次环境工具等待绑定。没有独立 Environment 的 Full 胜者直接接替父 Environment 的独占绑定。eager 在候选运行的同时放行原权威调用；speculative-first 将原权威调用保持在执行前，由独立候选 session 使用预测输入或替代模型先行推进。Policy 根据真实结果或明确的可接受性依据裁决。Full 接受候选 session 作为该 Chance 的后续执行，Part 则保留父 session。全部候选不可接受、预测失败或没有候选时，放行原调用一次。取消与重复命令不能导致重复执行。
+工具与模型推理都支持 eager 和 speculative-first 两种顺序。选中工具机会且放行父工具时，先固定父环境的只读增量基准，再放行；模型推理不等待标记。候选从 checkpoint 启动，首次环境工具等待绑定。没有独立 Environment 的 Full 胜者直接接替父 Environment 的独占绑定。eager 在候选运行的同时放行原真实调用；speculative-first 将原真实调用保持在执行前，由独立候选 session 使用预测输入或替代模型先行推进。Policy 根据真实结果或明确的可接受性依据裁决。Full 接受候选 session 作为该 Chance 的后续执行，Part 则保留父 session。全部候选不可接受、预测失败或没有候选时，放行原调用一次。取消与重复命令不能导致重复执行。
 
 Interposer 还负责在 Branch-local 状态或受纳管 Effect 发生前识别相应边界。需要独立 Branch-local 状态时，它通过 ASC-Proxy 向 control plane 请求建立相应的独立执行环境；识别到共享、外部或 Policy 要求纳管的 Effect 时，它在 Effect 发生前将相关请求提交 control plane。真实 operation 保持 once-only；继续执行时，Interposer 从原调用返回路径取得成功、失败或取消结果，将 outcome 归属对应 Branch 并通过 ASC-Proxy 提交 control plane。Interposer 同时记录本地 Decision 的输入事实、求值内容、Policy 版本、结果和执行上下文。
 
 ## 3. Agent 执行接入路径
 
-用户交互入口与后端 Agent 执行实体分离：用户始终使用同一 AScoutAgent 视图，接入实现依据 control plane 已确认的权威执行处理输入、输出和中断路由。Promote 不要求用户重新连接、加载另一个 session 或等待候选会话结束，也不为路由变化取消或重启候选正在进行的执行。已展示内容不可撤回，未获接受的候选内容不得作为正式回复提前发布；切换时必须保持输入归属及输出顺序，旧主路径失去发布权后仍按生命周期规则停止和清理。运行能力不满足时应拒绝该接替路径，不能以路由切换伪造接受或效果处理完成。
+用户交互入口与后端 Agent 执行实体分离：用户始终使用同一 Session 视图，接入实现依据 control plane 已确认的权威执行处理输入、输出和中断路由。Promote 不要求用户重新连接、加载另一个 session 或等待候选会话结束，也不为路由变化取消或重启候选正在进行的执行。已展示内容不可撤回，未获接受的候选内容不得作为正式回复提前发布；切换时必须保持输入归属及输出顺序，旧主路径失去发布权后仍按生命周期规则停止和清理。运行能力不满足时应拒绝该接替路径，不能以路由切换伪造接受或效果处理完成。
 
 用户可通过独立的只读观察查看候选状态及内容，候选内容与主对话分开展示，并随 Branch 的角色与状态显示其投机身份。Instrumentation 按 Branch 报告实际模型、工具和执行活动；control plane 提供预测、比较、处置与生命周期事实。界面应区分请求已发送、实际开始、执行结束和清理确认，不能把未知状态显示为已完成。只读观察不使候选获得用户对话或裁决权限，也不把其内容注入其他 Branch 的上下文。
 
 AScout 管理显示区域、Tree、窗口选择和控制事实，并将用户输入和中断交给相应接入实现。Instrumentation 通过产品公开 SDK 报告消息、思考、工具调用、结果和会话事件；AScout 的 UI 负责排版这些事实，不嵌入或修改产品的终端画面，也不调用产品内部展示组件。浏览器 UI 与 TUI 通过共同的事实和操作接口工作，彼此不依赖绘制实现。窗口切换不等于会话切换或重启；候选观察保持只读。对应产品的交互能力按实际接入范围整合，未支持的能力明确说明，不承诺不同产品的全部交互完全一致；交互接口同样只整合 Instrumentation 实际声明的命令与提示，未声明即不展示。
 
-观察先展示当前 AScoutAgent 整棵 Speculative Tree 的 Branch 关系、当前权威路径与投机状态，再允许选择具体 Branch 深入只读查看。选择 Branch 不改变权威执行、输入路由或接受条件，也不向该候选建立用户对话。用户界面可拦截自己的观察操作，不把它作为普通提示词交给 Agent；本地 TUI 的具体操作见开发文档与术语表。
+观察先展示当前 Session 的整棵 Speculative Tree 的 Branch 关系、当前权威路径与投机状态，再允许选择具体 Branch 深入只读查看。选择 Branch 不改变权威执行、输入路由或接受条件，也不向该候选建立用户对话。用户界面可拦截自己的观察操作，不把它作为普通提示词交给 Agent；本地 TUI 的具体操作见开发文档与术语表。
 
 Agent 按照自身原有流程执行步骤。当 Agent 即将执行处于接入范围内的步骤时，Product Integration 将该步骤交给 Interposer。Interposer 根据本地 Decision 或 control plane 返回的处置结果处理该步骤；需要 control plane 参与时，通过 ASC-Proxy 传递相关事实和请求，并接收结果或命令。Product Integration 落实原调用放行、执行前等待或取消，以及候选 session 的创建与 Promote 接替。预测 toolResult 只注入候选 session。Pi 保留预测中的原生文本和图像块及其顺序，以及显式成功／失败状态和适用的原生消息详情。普通字符串作为文本，其他没有原生内容形式的 JSON 值以文本呈现。工具调用身份由实际 checkpoint 决定。替代模型只在对应候选 session 执行，不替旧父调用完成。
 
@@ -90,7 +90,7 @@ Parent 已被放行并获得真实工具结果后照常接收该结果。该 ope
 
 模型返回的批次仍处于执行前等待点时，Part 可以满足其中可独立成立的工具调用。Runtime 确认该调用所需状态的移交后，接入层将候选的原始工具结果绑定到 Parent 自己的调用 ID。Parent 保留原 session，其余调用沿本批次的正常路径执行。接受占用原 Chance 的唯一赢家名额。若尚未提交的匹配失效、候选被取消或 Runtime 拒绝移交，仍有效的 Parent 批次按正常路径执行。无法把候选调用的效果与后续工作分开的情况不具备复用条件。按 Scope 接收一个调用时，需在发布前确认该 Scope 能一次提交该调用的完整效果。接入层收到同一次提交的回执后才释放批次。若提交结果无法确定，必须暂停该批次，避免重复执行可能已经生效的调用。
 
-最终权威 session 表示经过验证的执行历史，不要求准确复原候选当时收到的预测输入。有对应真实结果时，预测输入节点保留；整理将候选在预测输入之后的第一条后续记录的 `parentId` 改接到真实结果的记录 ID。由独立可接受性判断接受且未执行原权威调用时，保留候选原生历史，不伪造真实结果记录。原主分支和被丢弃分支的历史继续保留，不授予其执行权或发布权，也不改变 single-winner。此规则不额外要求另存一条完整的投机后续路径。
+最终权威 session 表示经过验证的执行历史，不要求准确复原候选当时收到的预测输入。有对应真实结果时，预测输入节点保留；整理将候选在预测输入之后的第一条后续记录的 `parentId` 改接到真实结果的记录 ID。由独立可接受性判断接受且未执行原真实调用时，保留候选原生历史，不伪造真实结果记录。原主分支和被丢弃分支的历史继续保留，不授予其执行权或发布权，也不改变 single-winner。此规则不额外要求另存一条完整的投机后续路径。
 
 最终单一 session 可以由多个运行期 session 形成。Full 保留胜者 session，后续调用关联直接父级合并后的环境。Part 保留父 session，以 Runtime 回执确认的结果作为下一次模型调用的输入。父级仍在投机时，获准内容只进入父级的延续，外层未决依赖继续限制权威路由和效果交付。历史整理不决定权威，也不直接替换运行中的上下文。原始运行上下文与从整理后历史恢复的上下文可能不同，这是上述历史含义的组成部分，不承诺二者必然相同。
 
@@ -126,14 +126,11 @@ Instrumentation 在 Branch 隔离环境外的可信宿主建立本地承载，�
 - [Branch 语义设计](branch-semantics.md)：Agent-facing operation 所受的 lifecycle 约束
 - [control plane 设计](control-plane.md)：Gateway 后的控制路径
 - [Agent 接入状态](../usage/agent-guide.md)：当前实现与可用性
-## 5. 任务终止、暂停与恢复
+## 5. 任务终止与续聊
 
 Agent 常用的 Ctrl-C 或退出均终止任务；Instrumentation 落实中断并报告真实完成事实，control plane 协调结束候选及相关写入，再由 Runtime 物化并报告结果。Ctrl-C 保留程序和 session，留在对话中，待上述处理完成后可接下一轮。物化失败须向用户显示失败，不能宣告任务成功。
 
-暂停任务由 AScout 提供独立于原 Agent 的 `/pause` 入口，明确继续命令为 `/continue`，恢复原任务执行，保留原树、候选和环境关系。暂停期间的普通消息先留着，不解除暂停，也不在暂停期间交给模型；必须先 `/continue`，之后再按原顺序交给模型。它与原 Agent 的 Ctrl-C／退出终止语义分开，暂停不意味着退出程序。需要保存恢复点时，等待原生中断确认、已发出操作与命令的确定回执及所有 backend 状态持久化后再发布。保存失败保留暂停的原运行和上一恢复点，允许用户继续或重试。恢复必须使用各 Branch 的原运行上下文及其等待关系，并与 control plane、环境状态、配置及外部资源身份校验对应关系；不能从整理后的最终历史推定原上下文，也不能因缺少回执重试可能已经执行的工具。保存源与恢复后的可写源必须独立。恢复完成后等待用户输入，与 Pi 原生重新打开 session 的体验一致。实现状态与入口调整缺口见 [恢复](../development/recovery.md)。
+续聊时，Pi 使用公开 `SessionManager.open` 打开运行记录中的原生权威会话，先报告历史再开放输入。收到新 prompt 后，在当前 Runtime 建立的根环境执行，并照常处理投机准入。[续聊实现](../development/recovery.md)
 
-已发布恢复点的原生运行源与继续执行的可写源必须相互独立；保存失败后继续或从恢复点继续，都不得改写此前保存的原生源。
 
-环境中的可变数据同样必须保存独立内容；不能仅以宿主路径或 inode 相同推定内容未变。未复制的系统只读依赖和原生扩展资源须绑定可验证的内容或版本，不满足保存或恢复前提时明确拒绝。恢复中途失败须回收已经启动的运行资源，不得启动 Agent 推理；独立保留的 rollback 对象不依赖原可变 ref 仍存在。
-
-原生工具帧的取消终态与 control plane Chance 的结果等待分别管理。原生取消不能自行表示 Chance 被 Discard；已经发出的真实动作及控制命令必须取得确定回执或保留可恢复关系，已发生的副作用不撤回、不重复。恢复的等待以 Branch、调用、checkpoint 和配对结果身份重建；只有用户继续后才解除恢复暂停并允许有效分支推进。
+原生工具帧的取消终态与 control plane Chance 的结果等待分别管理。原生取消不能自行表示 Chance 被 Discard；已经发出的真实动作及控制命令必须取得确定回执，已发生的副作用不撤回、不重复。

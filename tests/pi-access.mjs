@@ -387,7 +387,7 @@ export async function createAgentSession(options) {
     assert.equal(stderr,'');
 });
 
-for (const injected of [false, true]) test(`round counting survives recovery (${injected ? 'injected tools' : 'model and tools'})`, async () => {
+for (const injected of [false, true]) test(`round counting groups model and tool work (${injected ? 'injected tools' : 'model and tools'})`, async () => {
     const inputs = [];
     const options = {
         taskId: 'rounds', report: async () => {},
@@ -397,7 +397,7 @@ for (const injected of [false, true]) test(`round counting survives recovery (${
             return process_state.semantic_facts.yield_only && process_state.phase === 'model_inference' ? 'stop' : 'continue';
         },
     };
-    let access = createInterposer(options);
+    const access = createInterposer(options);
     access.setPolicy('authority', {digest: 'test', script: 'unused', decision_inputs: {
         extent: ['process_state.semantic_facts', 'process_state.resource_counters'],
     }});
@@ -413,15 +413,9 @@ for (const injected of [false, true]) test(`round counting survives recovery (${
     }
     // Release the effect hold for the two simulated tool hooks while retaining candidate progress.
     access.gate.release('child', 'effect_gate');
-    const state = access.snapshot();
-    access = createInterposer(options);
-    access.restore(state);
     await access.beforeAction(point('tool-1', 'tool_execution'));
     completed('tool-1', 'tool_execution');
     await access.control({command: 'resolve_pending', branch_id: 'authority', outcome: {yield_candidate: 'child'}});
-    const saved = access.snapshot();
-    access = createInterposer(options);
-    access.restore(saved);
     await access.beforeAction(point('tool-2', 'tool_execution'));
     completed('tool-2', 'tool_execution');
     const abort = new AbortController();
@@ -434,7 +428,4 @@ for (const injected of [false, true]) test(`round counting survives recovery (${
         [[0, false], [0, true], [1, true]]);
     assert.deepEqual(inputs.at(-1).resource_counters, {model_inferences: Number(!injected), tool_executions: 2, failed_tools: 0});
 
-    completed('text', 'model_inference', false);
-    access.completeTurn('child');
-    assert.equal(access.snapshot().progress.find(([id]) => id === 'child')[1].state.steps_completed, 2);
 });

@@ -18,6 +18,9 @@ impl BranchRecord {
     pub fn status(&self) -> BranchStatus {
         self.status
     }
+    pub fn cleanup_state(&self) -> CleanupState {
+        self.cleanup_state
+    }
     pub fn generation(&self) -> u64 {
         self.generation
     }
@@ -45,21 +48,6 @@ impl SpeculativeTree {
     pub fn run_id(&self) -> &str {
         self.run_id.as_deref().unwrap_or(&self.execution_id)
     }
-    pub(crate) fn validate_recovery_identity(&self, run_id: Option<&str>) -> io::Result<()> {
-        if Some(self.run_id()) != run_id
-            || self.run_id.as_ref().is_some_and(|id| {
-                self.execution_id
-                    .strip_prefix(id)
-                    .and_then(|suffix| suffix.strip_prefix(':'))
-                    .and_then(|sequence| sequence.parse::<usize>().ok())
-                    .is_none()
-            })
-        {
-            return Err(io::Error::other("Recovery task identity mismatch"));
-        }
-        Ok(())
-    }
-
     pub(crate) fn reopened_execution_scope(&self) -> Option<&str> {
         self.run_id.as_ref()?;
         self.execution_id.rsplit_once(':').map(|(_, scope)| scope)
@@ -79,12 +67,6 @@ impl SpeculativeTree {
     pub fn active_actions(&self) -> &BTreeMap<String, BTreeMap<String, ActionRecord>> {
         &self.active_actions
     }
-    pub fn policy_binding(&self) -> Option<&Value> {
-        self.policy_binding.as_ref()
-    }
-    pub fn runtime_binding(&self) -> Option<&Value> {
-        self.runtime_binding.as_ref()
-    }
     pub fn capability_view(&self) -> Option<&Value> {
         self.capability_view.as_ref()
     }
@@ -96,7 +78,7 @@ impl SpeculativeTree {
     }
 
     pub fn set_execution_id(&mut self, execution_id: String) -> io::Result<()> {
-        if self.authority_branch_id.is_some() && !self.recovering {
+        if self.authority_branch_id.is_some() {
             return Err(invalid_input(
                 "execution identity cannot change during execution",
             ));
@@ -118,42 +100,8 @@ impl SpeculativeTree {
         Some(launch)
     }
 
-    pub fn recovering(&self) -> bool {
-        self.recovering
-    }
-
     pub fn task_finishing(&self) -> bool {
         self.task_finishing
-    }
-
-    pub fn load_recovery(&mut self) {
-        self.recovering = true;
-    }
-
-    pub(crate) fn pause_recovery(&mut self, at: u64) -> AgentCommand {
-        self.recovering = true;
-        self.recovery_paused_at.get_or_insert(at);
-        AgentCommand::SuspendRecovery {
-            branch_id: self.authority_branch_id.clone().unwrap_or_default(),
-        }
-    }
-
-    pub(crate) fn continue_recovery(&mut self, at: u64) {
-        if let Some(paused) = self.recovery_paused_at.take() {
-            let elapsed = at.saturating_sub(paused);
-            for branch in self.branches.values_mut() {
-                if let Some(deadline) = &mut branch.startup_deadline {
-                    *deadline = deadline.saturating_add(elapsed);
-                }
-            }
-            for wait in self.chances.values_mut().filter_map(|chance| chance.wait.as_mut()) {
-                wait.deadline_at = wait.deadline_at.saturating_add(elapsed);
-            }
-            for command in self.pending_commands.values_mut() {
-                command.deadline_at = command.deadline_at.saturating_add(elapsed);
-            }
-        }
-        self.recovering = false;
     }
 
     pub(crate) fn finish_task(&mut self) {
@@ -161,7 +109,6 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn cancel_task(&mut self) -> io::Result<Vec<AgentCommand>> {
-        self.recovering = false;
         self.task_finishing = true;
         self.interrupt()
     }
@@ -175,12 +122,13 @@ impl SpeculativeTree {
             .values()
             .all(|actions| actions.is_empty())
             && !self.pending_work()
-            && !self.recovery_pending_commands()
+            && !self.pending_commands()
             && self.branches.values().all(|branch| {
-                branch.role == BranchRole::Authority
-                    || (branch.status == BranchStatus::Cleaned
-                        && (branch.execution_state.runtime == RuntimeExecutionState::Cleaned
-                            || self.has_live_environment_dependents(&branch.branch_id)))
+                !branch.status.is_discarded() && branch.role == BranchRole::Authority
+                    || branch.cleanup_state == CleanupState::Done
+                    || (branch.cleanup_state == CleanupState::Pending
+                        && branch.execution_state.agent == AgentExecutionState::Released
+                        && self.has_live_environment_dependents(&branch.branch_id))
             })
     }
     pub fn drain_observations(
@@ -199,13 +147,7 @@ impl SpeculativeTree {
         status: BranchStatus,
         reason: &str,
     ) -> io::Result<()> {
-        if matches!(
-            status,
-            BranchStatus::Discarding
-                | BranchStatus::Discarded
-                | BranchStatus::Cleaning
-                | BranchStatus::Cleaned
-        ) {
+        if status.is_discarded() {
             self.cancel_ui_prompts(Some(id), "Branch is closing");
         }
         let current = self.branch(id)?.clone();
@@ -223,17 +165,17 @@ impl SpeculativeTree {
         {
             advance_version(&mut self.candidate_version);
         }
-        let branch = if status.is_discarding_or_later() && self.policy_state.contains_key(id) {
+        let branch = if status.is_discarded() && self.policy_state.contains_key(id) {
             self.prediction_mut(id)?
         } else {
             self.branch_mut(id)?
         };
         branch.status = status;
         self.epoch += 1;
-        if status.is_discarding_or_later() {
+        if status.is_discarded() {
             self.policy_state.remove(id);
         }
-        if matches!(status, BranchStatus::Discarding | BranchStatus::Discarded) {
+        if status.is_discarded() {
             self.invalidate_chances_on_branch(id, reason)?;
         }
         self.pending_observations.push(
@@ -246,7 +188,47 @@ impl SpeculativeTree {
         if status == BranchStatus::Promoted {
             self.queue_settlement(id, true)?;
         } else if status == BranchStatus::Discarded {
-            self.queue_settlement(id, false)?;
+            self.branch_mut(id)?.startup_deadline = None;
+            self.change_cleanup_state(id, CleanupState::Pending, reason)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn change_cleanup_state(
+        &mut self,
+        id: &str,
+        state: CleanupState,
+        reason: &str,
+    ) -> io::Result<()> {
+        if self.branch(id)?.cleanup_state != state {
+            self.branch_mut(id)?.cleanup_state = state;
+            self.pending_observations.push(
+                crate::control_plane::observation::ObservationContent::CleanupStateChanged {
+                    branch_id: id.into(),
+                    cleanup_state: state,
+                    reason: Some(reason.into()),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn agent_cleanup_confirmed(&self, branch: &BranchRecord) -> bool {
+        branch.execution_state.agent == AgentExecutionState::Released
+            && !self.pending_commands.values().any(|command| {
+                command.branch_id == branch.branch_id && command.operation == CommandOperation::Cleanup
+            })
+    }
+
+    pub(super) fn refresh_cleanup(&mut self, id: &str) -> io::Result<()> {
+        let branch = self.branch(id)?;
+        if branch.cleanup_state == CleanupState::Pending
+            && self.agent_cleanup_confirmed(branch)
+            && (branch.execution_state.runtime == RuntimeExecutionState::Cleaned
+                || (branch.environment_id.is_none()
+                    && !self.work_operations().any(|work| work.branch() == Some(id))))
+        {
+            self.change_cleanup_state(id, CleanupState::Done, "Branch resources released")?;
         }
         Ok(())
     }
@@ -304,28 +286,9 @@ impl SpeculativeTree {
         Ok(tree)
     }
 
-    pub(crate) fn reopen_ended(
-        run_dir: &Path,
-        run_id: &str,
-        sequence: usize,
-        bindings: &Value,
-    ) -> io::Result<Self> {
-        let mut tree = Self::with_workspace_path(
-            "agent",
-            run_dir,
-            bindings
-                .get("workspace_path")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| run_dir.join("workspace")),
-        )?;
-        tree.run_id = Some(run_id.into());
-        tree.set_execution_id(format!("{run_id}:{sequence}"))?;
-        tree.policy_binding = bindings.get("policy_binding").cloned();
-        tree.runtime_binding = bindings.get("runtime_binding").cloned();
-        tree.capability_view = bindings.get("capability_view").cloned();
-        tree.local_policy_digest = bindings["local_policy_digest"].as_str().map(str::to_owned);
-        Ok(tree)
+    pub(crate) fn reopen_execution(&mut self, run_id: &str, sequence: usize) -> io::Result<()> {
+        self.run_id = Some(run_id.into());
+        self.set_execution_id(format!("{run_id}:{sequence}"))
     }
 
     pub fn workspace(&self) -> PathBuf {
@@ -352,10 +315,7 @@ impl SpeculativeTree {
             .and_then(|id| self.branches.get(id))
             .is_some_and(|branch| {
                 branch.execution_state.agent == AgentExecutionState::Running
-                    && !matches!(
-                        branch.status,
-                        BranchStatus::Cleaning | BranchStatus::Cleaned
-                    )
+                    && !branch.status.is_discarded()
             })
     }
 
@@ -422,7 +382,7 @@ impl SpeculativeTree {
                 yield_only: false,
                 yielded_action_ids: BTreeSet::new(),
                 startup_deadline: None,
-                cleanup_failed: false,
+                cleanup_state: CleanupState::NotNeeded,
                 execution_state: Default::default(),
             },
         );

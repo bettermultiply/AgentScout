@@ -10,22 +10,16 @@ pub(super) struct Lifecycle {
 #[derive(Default)]
 struct State {
     closed: bool,
-    loading: bool,
-    preserving: bool,
     active: usize,
 }
 
 impl Lifecycle {
-    pub(super) fn enter(self: &Arc<Self>, loading: bool) -> Result<OperationGuard, &'static str> {
+    pub(super) fn enter(self: &Arc<Self>) -> Result<OperationGuard, &'static str> {
         let mut state = self.state.lock().unwrap();
         if state.closed {
             return Err("Runtime is shutting down");
         }
-        if state.loading || (loading && state.active != 0) {
-            return Err("Runtime restore requires an idle session");
-        }
         state.active += 1;
-        state.loading = loading;
         Ok(OperationGuard(self.clone()))
     }
 
@@ -38,15 +32,10 @@ impl Lifecycle {
         self.state.lock().unwrap().closed
     }
 
-    pub(super) fn preserve(&self) {
-        self.state.lock().unwrap().preserving = true;
-    }
-
-    pub(super) fn drain(&self) -> bool {
-        self.drained
+    pub(super) fn drain(&self) {
+        drop(self.drained
             .wait_while(self.state.lock().unwrap(), |state| state.active != 0)
-            .unwrap()
-            .preserving
+            .unwrap());
     }
 }
 
@@ -57,7 +46,6 @@ impl Drop for OperationGuard {
         let mut state = self.0.state.lock().unwrap();
         state.active -= 1;
         if state.active == 0 {
-            state.loading = false;
             self.0.drained.notify_all();
         }
     }

@@ -34,7 +34,7 @@ const entries = session.filter(e => e.type !== "session");
 const byId = new Map(entries.map(e => [e.id, structuredClone(e)]));
 if (byId.size !== entries.length || entries.some(e => !e.id)) throw Error("Missing or duplicate native session ID");
 const owner = new Map<string, string>(), transcripts = new Map<string, string[]>(), candidates = new Map<string, Event>(), chances = new Map<string, Observation>(), promoted = new Set<string>();
-// File order is authoritative. t_ms restarts after recovery.
+// File order is authoritative. t_ms is relative to the current control plane process.
 for (const e of events) {
   if (e.observation?.event === "chance_created") chances.set(e.observation.chance_id, e.observation);
   if (e.message === "candidate_created") {

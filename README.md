@@ -1,6 +1,6 @@
 # AScout
 
-AScout（Agent Scout）是面向 Agent 投机执行的通用底座，位于投机策略与执行机制之间：上层只需设计和组合投机执行策略，不必关心具体实现；下层 Runtime 提供投机执行所需的基本能力，而不与某个特定投机算法耦合。AScout 对外抽象为一个 AScoutAgent；每个 AScoutAgent 在 control plane 拥有一棵 Speculative Tree。在 pending-result boundary，parent 可以继续真实 operation，candidate Branches 则基于不同 Proposal 提前执行。Candidate 提交 commit request，持有 resolver capability 的主体至多接受一个 winner；control plane 通过 runtime proxy 触发 Runtime 的节点级转换和 loser cleanup。
+AScout（Agent Scout）是面向 Agent 投机执行的通用底座，位于投机策略与执行机制之间：上层只需设计和组合投机执行策略，不必关心具体实现；下层 Runtime 提供投机执行所需的基本能力，而不与某个特定投机算法耦合。每个 Session 在控制面对应一棵 Speculative Tree。Authority 指当前权威执行主线。在 pending-result boundary，parent 可以继续真实 operation，candidate Branches 则基于不同 Proposal 提前执行。`resolve` 验证 Proposal 并落实裁决。Candidate 提交 commit request 后，持有 resolver capability 的主体至多接受一个 winner；control plane 通过 runtime proxy 触发 Runtime 的节点级转换和 loser cleanup。
 
 ## 仓库状态
 
@@ -59,7 +59,7 @@ ascout /path/to/pi --runtime /path/to/runtime.json
 
 旧的完整启动方式仍可使用。安装时通过 `PI_ROOT=/path/to/pi make install` 配置 Pi，运行时也可以用位置参数、`ASCOUT_PI_ROOT` 或配置文件覆盖它。手写 `runtime.json` 和设置 `ASCOUT_RUNTIME_ADAPTER` 仍只用于高级配置。
 
-当前程序在前台运行，每次启动管理一个 run。TUI 的 Ctrl-C 中断当前 task 并保留会话，Ctrl-D 请求收尾并退出。Web 模式下关闭浏览器页面只断开页面连接。要正常停止前台进程，可发送 SIGTERM 或使用 Shutdown。保存暂停点需显式使用 `/pause`。
+当前程序在前台运行，每次启动管理一个 run。TUI 的 Ctrl-C 中断当前 task 并保留会话，Ctrl-D 请求收尾并退出。Web 模式下关闭浏览器页面只断开页面连接。要正常停止前台进程，可发送 SIGTERM 或使用 Shutdown。
 
 浏览器 UI 只绑定 loopback；用本机浏览器打开本机 control plane 输出的地址即可。左侧是权威窗口对话，右侧是可隐藏的投机面板（投机树与分支详情）；候选内容始终只读。TUI 与浏览器 UI 不共享绘制代码，只通过 control plane 提供的 AScoutRunView 和操作请求接口工作。界面的开发代理、构建与嵌入方式见 [control plane WebUI](docs/development/web-ui.md)。
 
@@ -71,11 +71,11 @@ node tools/replay/run.ts /path/to/source-run ../pi \
   --web 127.0.0.1:8080
 ```
 
-源 `policy.json` 优先；缺失时用 `--policy <name>` 选择原 Policy。用 `--runtime` 明确提供新运行环境。源目录只读；普通 AScout 负责新 run 的记录和恢复。工具终端输入 `pause` 暂停自动输入后，可在 WebUI 手动输入或切换模型；`resume` 继续，`status` 查看消费情况，`quit` 协调正常保存退出。完成或缺键仅停止自动输入，保留系统。详见[回放工具](tools/replay/README.md)及[开发边界](docs/development/replay.md)。
+用 `--policy <name>` 选择回放时执行的 Policy。用 `--runtime` 明确提供新运行环境。源目录只读；普通 AScout 负责新 run 的记录。工具终端输入 `pause` 暂停自动输入后，可在 WebUI 手动输入或切换模型；`resume` 继续，`status` 查看消费情况，`quit` 协调正常退出。完成或缺键仅停止自动输入，保留系统。详见[回放工具](tools/replay/README.md)及[开发边界](docs/development/replay.md)。
 
-唯一位置参数是 Pi 源码路径。运行记录目录由系统在配置的运行根目录下创建，结束时输出 run id。`ascout runs` 列出已有运行。`ascout --resume <run-id>` 按原 id 打开运行：已保存暂停的 task 等待 `/continue`，已结束的 Agent 会话显示原权威对话并等待下一条 prompt 开始新 task。旧 `session-*` 目录名仍是有效的 run id，无需迁移目录或提供 Agent 的 session 路径。Agent 原生 session id 保持独立。agent supervisor 在 Branch 环境外启动 Agent 与 Instrumentation，control plane 只选择产品并传入路径与版本；模型可用 `--model <provider>/<model>` 指定，认证仍用 Pi 自身配置，不写死 provider。Pi 原生加载主 `models.json`，包括内置 provider 的 `baseUrl` 覆盖。Agent 和 Policy provider 使用同一个 Pi 配置目录，优先采用非空的 `PI_CODING_AGENT_DIR`，其次采用 AScout 配置项 `models` 所指向的 `models.json` 的父目录，最后采用 Pi 默认目录 `~/.pi/agent`。相对的 `PI_CODING_AGENT_DIR` 从启动 AScout 的目录解析。隔离运行请使用正常可写的 Pi 配置目录，以便 Pi 创建锁和更新模型缓存。显式 `--models <file>` 独立追加 provider，重复的 provider 名称仍会报错。Pi 接入通过公开 SDK 报告消息和执行事实，AScout 自己排版，不使用或修改 Pi 主界面。TUI 中输入 `/ascout` 查看当前 Tree，再输入编号查看 Branch；输入 `/events` 查看事件记录；再次输入对应命令或按 Esc 返回主对话。浏览器 UI 提供权威窗口对话与只读的投机树、分支详情。TUI 中 ↑/↓ 滚动。运行记录目录及 `agent.log` 保留用于检查。
+唯一位置参数是 Pi 源码路径。运行记录目录由系统在配置的运行根目录下创建，结束时输出 run id。`ascout runs` 列出已有运行。`ascout --resume <run-id>` 按原 id 打开已正常结束的 Pi 权威会话，以当前工作区内容新建根环境和空 Tree，下一条 prompt 可正常启动投机执行。工作区默认沿用上次路径，也可通过 `--cwd` 选择。run 内 `policy.json` 记录策略名称、各 Decision 的参数及源码路径，续聊时加载当前策略源码并沿用记录的参数，显式 `--policy <name>` 可改用指定策略及其当前配置。旧 `session-*` 目录名仍是有效的 run id，无需迁移目录或提供 Agent 的 session 路径。Agent 原生 session id 保持独立。agent supervisor 在 Branch 环境外启动 Agent 与 Instrumentation，control plane 只选择产品并传入路径与版本；模型可用 `--model <provider>/<model>` 指定，认证仍用 Pi 自身配置，不写死 provider。Pi 原生加载主 `models.json`，包括内置 provider 的 `baseUrl` 覆盖。Agent 和 Policy provider 使用同一个 Pi 配置目录，优先采用非空的 `PI_CODING_AGENT_DIR`，其次采用 AScout 配置项 `models` 所指向的 `models.json` 的父目录，最后采用 Pi 默认目录 `~/.pi/agent`。相对的 `PI_CODING_AGENT_DIR` 从启动 AScout 的目录解析。隔离运行请使用正常可写的 Pi 配置目录，以便 Pi 创建锁和更新模型缓存。显式 `--models <file>` 独立追加 provider，重复的 provider 名称仍会报错。Pi 接入通过公开 SDK 报告消息和执行事实，AScout 自己排版，不使用或修改 Pi 主界面。TUI 中输入 `/ascout` 查看当前 Tree，再输入编号查看 Branch；输入 `/events` 查看事件记录；再次输入对应命令或按 Esc 返回主对话。浏览器 UI 提供权威窗口对话与只读的投机树、分支详情。TUI 中 ↑/↓ 滚动。运行记录目录及 `agent.log` 保留用于检查。
 
-已接通工具与模型执行前等待点：Candidate 在独立 session 使用预测工具结果或替代模型续跑。eager 并行放行权威调用；speculative-first 保持原调用等待，由 Policy 依据真实结果或明确的可接受性规则裁决。接受时 Promote 候选 session 并取消旧 Parent，不向旧调用注入候选结果；全部候选不可接受时原调用放行一次。用户仍使用同一个主对话。默认 Policy 禁用候选；可显式启用字符串枚举预测示例：
+已接通工具与模型执行前等待点：Candidate 在独立 session 使用预测工具结果或替代模型续跑。eager 并行放行真实调用；speculative-first 保持原调用等待，由 Policy 依据真实结果或明确的可接受性规则裁决。接受时 Promote 候选 session 并取消旧 Parent，不向旧调用注入候选结果；全部候选不可接受时原调用放行一次。用户仍使用同一个主对话。默认 Policy 禁用候选；可显式启用字符串枚举预测示例：
 
 ```sh
 ASCOUT_RUNTIME_CONFIG=/path/to/runtime.json \

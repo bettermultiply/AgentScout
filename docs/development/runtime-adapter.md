@@ -167,14 +167,14 @@ Pi Integration 独立适配参数、schema 和结果，一次工具调用对应�
 - `cargo test --test runtime_relative_endpoint` 通过。真实 FS Runtime 写入和读回 33 MiB + 17 字节。测试拆分首行和内容帧，验证提前 EOF 时文件不变，重试与重新分帧不会再次写入，同身份不同字节被拒绝。取消后重试按相同顺序返回原始输出和终态，确认后释放结果。
 - `cargo test --test firecracker_e2e pi_sdk_tools_cross_the_real_environment_boundary_without_a_model -- --exact` 通过，7 项过滤。真实 VM 走 Pi → Proxy → Rust 接收端 → guest，验证 33 MiB + 17 字节非 UTF-8 往返、多帧编辑文本、二进制 stdin／stdout／stderr、1 GiB 稀疏文件小范围、图片回退和两个 VM 的独立队列。
 - `cargo test --lib runtime::adapter` 11 项，`cargo test --lib guest_agent` 6 项，`cargo test --lib range_regressions` 4 项，`cargo test --lib namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace` 1 项通过。guest 的 socket pair 测试覆盖长度不足的终止帧和进程组取消。
-- `node --no-warnings --experimental-strip-types --import ../pi/packages/coding-agent/src/experimental/source-resolver.ts --test tests/pi-filesystem-tools.mjs tests/pi-asc-proxy.mjs` 11 项通过，覆盖 holder 直接收到截断 body、独立环境和代理取消顺序。相同 Node 参数运行 `tests/pi-access.mjs tests/pi-notification-adapter.mjs tests/pi-recovery-binding.mjs tests/pi-recovery-sources.mjs`，17 项通过。`python3 tests/holder-queue.py` 验证同环境别名确实等待同一把锁。
+- `node --no-warnings --experimental-strip-types --import ../pi/packages/coding-agent/src/experimental/source-resolver.ts --test tests/pi-filesystem-tools.mjs tests/pi-asc-proxy.mjs` 11 项通过，覆盖 holder 直接收到截断 body、独立环境和代理取消顺序。`python3 tests/holder-queue.py` 验证同环境别名确实等待同一把锁。
 
 - `cargo check --all-targets`、`cargo build --bins`、Proxy／工具的 TypeScript 严格检查及相邻 Pi 的 `tsc --noEmit -p ../pi/tsconfig.json` 通过。
 
 ### Pi 工作目录与退出状态复核
 
 - `node --no-warnings --experimental-strip-types --import ../pi/packages/coding-agent/src/experimental/source-resolver.ts --test --test-name-pattern='Pi paths|exec streams' tests/pi-filesystem-tools.mjs` 在修复前两项失败。相对写入落在 holder 的只读宿主 session 路径，Pi 原生工具包装器收到退出码 7 时缺少 `isError`。日志 `/tmp/opencode/ascout-pi-integration-red.log`。
-- 相同 Node 参数去掉名称筛选，运行 `tests/pi-filesystem-tools.mjs tests/pi-asc-proxy.mjs tests/pi-access.mjs tests/pi-notification-adapter.mjs tests/pi-recovery-binding.mjs tests/pi-recovery-sources.mjs`，29 项通过。holder 覆盖相对和绝对路径、链接后的 `..`、默认 cwd 和显式通用 exec cwd。工具包装器保留退出码、输出和失败标记，超时与取消分别验证。日志 `/tmp/opencode/ascout-pi-integration-green.log`。
+- holder 覆盖相对和绝对路径、链接后的 `..`、默认 cwd 和显式通用 exec cwd。工具包装器保留退出码、输出和失败标记，超时与取消分别验证。日志 `/tmp/opencode/ascout-pi-integration-green.log`。
 - `cargo test --test firecracker_e2e pi_sdk_tools_cross_the_real_environment_boundary_without_a_model -- --exact --nocapture` 通过。默认镜像的工作目录为 `/root`，与宿主目录不同。Pi 相对写入通过通用 `read_file` 在 `/root` 下的绝对路径读回，Pi `pwd` 返回 `/root`，通用 `exec` 显式指定 `/tmp` 仍生效。原有二进制往返及终态检查均通过。日志 `/tmp/opencode/ascout-pi-integration-vm.log`。
 - `node --test --test-name-pattern='Pi reports a delivered nonzero' tests/authority-filesystem.mjs` 通过。真实 Pi、control plane 和 FS Runtime 使用本地假模型。退出 7 报告 `action_finished: failed` 并保留输出及退出提示，退出 0 报告 `succeeded`，两次写入各发生一次。日志 `/tmp/opencode/ascout-pi-integration-action.log`，事件目录 `/tmp/opencode/authority-filesystem-OmjGwo`。
 

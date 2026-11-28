@@ -29,7 +29,7 @@ for(const kind of ['model_inference','nle_action'])test(`saved Policy receives p
     assert.equal(reports.filter(m=>m.message==='speculative_admission_request').length,1);
 });
 
-test('predictor availability follows delivery, inheritance, restore and cleanup; admission remains Policy-owned',async()=>{
+test('predictor availability follows delivery, inheritance and cleanup; admission remains Policy-owned',async()=>{
     const calls=[];
     const access=createInterposer({taskId:'facts',report:async()=>{},evaluate:async(_a,d)=>{calls.push(d);return false}});
     assert.equal(await access.hasPredictor('authority'),false);
@@ -37,10 +37,7 @@ test('predictor availability follows delivery, inheritance, restore and cleanup;
     assert.equal(await access.hasPredictor('authority'),true);
     await access.control({command:'start_candidate',branch_id:'candidate',parent_branch_id:'authority'});
     assert.equal(await access.hasPredictor('candidate'),true);
-    const restored=createInterposer({taskId:'restore',report:async()=>{},evaluate:async()=>{throw Error('must not evaluate')}});
-    restored.restore(access.snapshot());
-    assert.equal(await restored.hasPredictor('candidate'),true);
-    assert.deepEqual(calls,[],'availability, inheritance and restore must not execute any Decision');
+    assert.deepEqual(calls,[],'availability, and inheritance must not execute any Decision');
     assert.equal((await access.beforeAction({branch:'authority',actionId:'deny',actionKind:'model_inference',name:'model',op:{kind:'model_inference',has_predictor:true},admit:true})).kind,'allow');
     assert.deepEqual(calls,['admit.feasibility_pass']);
     await access.control({command:'cleanup',branch_id:'candidate'});

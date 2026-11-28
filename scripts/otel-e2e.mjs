@@ -133,21 +133,17 @@ function verifyTrace(trace, ledger, fakeRequests, speculation) {
 }
 
 async function scenario(mode) {
-    const startedAt = Date.now();
     const speculation = mode === 'speculation';
-    const paused = mode === 'resume' || mode === 'legacy';
     const root = fs.mkdtempSync(join(tmpdir(), `ascout-otel-${mode}-`));
     for (const dir of ['workspace','pi','policy']) fs.mkdirSync(join(root, dir));
     fs.writeFileSync(join(root,'workspace/a.txt'), `before\n`);
     const policy = writePolicy(root, speculation);
-    let requests = 0, release;
-    const waitForPause = new Promise(resolve => { release = resolve; });
+    let requests = 0;
     let child, exit, logs = '', collectorRequests = 0;
     const fake = http.createServer(async (req,res) => {
         const body = JSON.parse(Buffer.concat(await Array.fromAsync(req)).toString());
         requests++;
         const hasTool = body.messages.some(message => message.role === 'tool');
-        if (paused && requests === 1) await waitForPause;
         const delta = hasTool ? {content:`done ${marker}`} : {tool_calls:[{index:0,id:'edit-1',type:'function',function:{name:'edit',arguments:encode({path:'a.txt',edits:[{oldText:'before',newText:`after ${marker}`}]})}}]};
         const chunk = (value, finish_reason) => ({id:'fixture', object:'chat.completion.chunk', created:1,
             model:body.model, choices:[{index:0,delta:value,finish_reason}]});
@@ -172,41 +168,25 @@ async function scenario(mode) {
     };
     const post = async (action, extra = {}) => assert.equal((await fetch(`${url}/api/request`, {method:'POST',signal:AbortSignal.timeout(5000),
         headers:{origin:url,'content-type':'application/json'}, body:encode({action,...extra})})).status, 202);
-    async function start(resume = false) {
+    async function start() {
         const env = {...process.env, PI_CODING_AGENT_DIR:join(root,'pi'), ASCOUT_RUNTIME_CONFIG:runtime,
             OTEL_EXPORTER_OTLP_ENDPOINT:localEndpoint, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:'', OTEL_EXPORTER_OTLP_HEADERS:'',
             OTEL_SDK_DISABLED:mode === 'disabled' ? 'true' : 'false'};
-        if (mode === 'no-endpoint' || (mode === 'legacy' && !resume)) delete env.OTEL_EXPORTER_OTLP_ENDPOINT;
-        child = spawnControl(resolve('target/debug/ascout-control-plane'), [root,pi,policy,'--web',address,'--model','fixture/agent','--models',models,'--thinking','off',...(resume?['--resume']:[])], {
+        if (mode === 'no-endpoint') delete env.OTEL_EXPORTER_OTLP_ENDPOINT;
+        child = spawnControl(resolve('target/debug/ascout-control-plane'), [root,pi,policy,'--web',address,'--model','fixture/agent','--models',models,'--thinking','off'], {
             env, stdio:['ignore','pipe','pipe'],
         });
         for (const stream of [child.stdout,child.stderr]) stream.on('data',data => { logs += data; });
         exit = once(child,'exit');
         await until(async () => {
             assert.equal(child.exitCode,null,logs);
-            try { return (await fetch(`${url}/api/observation/state-event-set`)).ok && rows().some(row => row.message === (resume ? 'recovery_loaded' : 'branch_ready')); }
+            try { return (await fetch(`${url}/api/observation/state-event-set`)).ok && rows().some(row => row.message === 'branch_ready'); }
             catch { return false; }
         }, 'ready');
     }
     try {
         await start();
         await post('prompt',{prompt:`Edit a.txt ${marker}`});
-        if (paused) {
-            await until(() => requests === 1, 'active fake model');
-            await post('pause');
-            release();
-            const saved = await until(() => rows().find(row => row.message === 'recovery_complete'), 'paused generation');
-            const sidecar = join(dirname(saved.manifest.files['agent.json'].path),'trace-context.json');
-            if (mode === 'legacy') assert.ok(!fs.existsSync(sidecar));
-            else await until(() => fs.existsSync(sidecar), 'trace sidecar');
-            child.kill('SIGKILL');
-            await exit;
-            await delay(500);
-            await start(true);
-            const before = await readSse(url, 4);
-            assert.deepEqual(await readSse(url, 2, before[1].id), before.slice(2));
-            await post('continue');
-        }
         const completed = await until(() => rows().find(row => row.message === 'task_completed'), 'task completion');
         assert.equal(completed.status, 'succeeded');
         const replay = await readSse(url, rows().filter(row => row.observation).length);
@@ -228,23 +208,6 @@ async function scenario(mode) {
             assert.match(started.trace_id, /^[0-9a-f]{32}$/);
             const trace = await traceById(started.trace_id, spans => spans.some(span => span.operationName === 'ascout.runtime.tool_execute') && spans.filter(span => span.operationName === 'ascout.model').length === requests);
             result = {...result,...verifyTrace(trace, rows(), requests, speculation)};
-        } else if (mode === 'resume') {
-            const trace = await traceById(started.trace_id, spans => spans.some(span => span.operationName === 'ascout.task.resume'));
-            const span = trace.spans.find(span => span.operationName === 'ascout.task.resume');
-            assert.equal(tags(span).result,'succeeded');
-            assert.equal(span.references[0].traceID,started.trace_id);
-            assert.ok(trace.spans.some(span => span.operationName === 'ascout.branch.authority' && tags(span).recovered === true));
-            result.traceID = started.trace_id;
-        } else if (mode === 'legacy') {
-            assert.equal(started.trace_id,undefined);
-            const trace = await until(async () => {
-                const query = await fetch(`${jaeger}/api/traces?service=ascout-control&operation=ascout.task&limit=20`, {signal:AbortSignal.timeout(2000)});
-                assert.ok(query.ok);
-                const traces = (await query.json()).data;
-                return traces.find(trace => trace.spans.some(span => span.operationName === 'ascout.task'
-                    && span.startTime >= startedAt * 1000 && tags(span).resumed === true && tags(span).result === 'succeeded'));
-            }, 'fresh trace for a legacy paused run');
-            result.traceID = trace.traceID;
         } else if (mode === 'disabled' || mode === 'no-endpoint') {
             assert.equal(started.trace_id,undefined);
             assert.equal(collectorRequests,0);
@@ -259,10 +222,9 @@ async function scenario(mode) {
         console.error(`Fixture ${mode} at ${root}\n${logs}\n${encode(rows().slice(-8))}`);
         throw error;
     } finally {
-        release();
         if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
         for (const server of [fake,collector]) { server.closeAllConnections(); server.close(); }
     }
 }
 const modes = process.argv.slice(2);
-for (const mode of modes.length ? modes : ['baseline','speculation','stopped','stalled','disabled','no-endpoint','resume','legacy']) await scenario(mode);
+for (const mode of modes.length ? modes : ['baseline','speculation','stopped','stalled','disabled','no-endpoint']) await scenario(mode);

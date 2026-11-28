@@ -8,7 +8,7 @@ S = (admit, select, rebalance, extent, predict, launch, effect, match, dispose)
 
 这九类 decision 属于同一个决策面，但不要求按固定顺序调用。其中 `select` 面向多个已经准入但尚未启动的 Chance，`rebalance` 面向已经运行或暂停的投机工作，其他 decision 主要作用于单条 Chance。一次执行仍可按“机会发现、待选准入、启动选择、预测生成、过程执行、验证、处置与提交”理解；决策面表达的是 Policy 在这些阶段中可以选择什么，而不是另一条固定流程。
 
-Decision 作用的状态对象区分 Chance 与 Branch。Chance 使用 `ChanceStage`（Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)，抛弃原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted、Failed），其权威值的取得状态由并行的 `AuthorityState`（NotRequested、Fetching、Arrived、Unavailable）表达。Branch 使用 `BranchStatus`（Created、Running、Blocked(reason)、Finished、Promoting、Promoted、Discarding、Discarded、Cleaning、Cleaned），Blocked 原因取 ExtentReached、Rebalanced 或 EffectGate。`extent`、`effect` 与 `rebalance` 可以暂时把 Branch 置为 Blocked，并在放行后回到 Running；`launch=false` 只推迟权威值取得，不取消 Chance 上已经产生的 Proposal 和 Branch。
+Decision 作用的状态对象区分 Chance 与 Branch。Chance 使用 `ChanceStage`（Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)，抛弃原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted、Failed），其真实结果的取得状态由并行的 `AuthorityState`（NotRequested、Fetching、Arrived、Unavailable）表达。Branch 使用 `BranchStatus`（Running、Blocked(reason)、Finished、Promoting、Promoted、Discarded），清理进度独立记录在 `CleanupState` 中，`Discarded` 立即退出策略选择，`Promoting` 保护晋级期间的调用与写入边界。Blocked 原因取 ExtentReached、Rebalanced 或 EffectGate。`extent`、`effect` 与 `rebalance` 可以暂时把 Branch 置为 Blocked，并在放行后回到 Running；`launch=false` 只推迟真实结果取得，不取消 Chance 上已经产生的 Proposal 和 Branch。
 
 | Decision | Policy 决定什么 | 主要阶段 |
 |---|---|---|
@@ -17,7 +17,7 @@ Decision 作用的状态对象区分 Chance 与 Branch。Chance 使用 `ChanceSt
 | `rebalance` | 在已经运行或暂停的投机工作之间决定暂停、恢复或抢占 | 过程执行 |
 | `extent` | 已开启的投机执行在内部推进到哪里，以及暂停等待裁决的时机 | 过程执行 |
 | `predict` | 预测对象与 Proposal 生成数量与方式 | 预测生成 |
-| `launch` | 是否取得这条 Chance 的权威值以及何时取得 | 启动选择、权威路径启动 |
+| `launch` | 是否取得这条 Chance 的真实结果以及何时取得 | 启动选择、真实调用放行 |
 | `effect` | 投机过程中产生的外部效果采用的处理纪律 | 过程执行、处置与提交 |
 | `match` | Proposal 与验证依据被视为兼容或可接受的时机 | 验证 |
 | `dispose` | 命中、未命中、取消或停止后投机工作的处置 | 处置与提交 |
@@ -157,7 +157,7 @@ Proposal = {
 
 预测对象不局限于某种 Agent 行为。它可以是 action、observation、工具调用、命令、远程请求、用户输入或它们组成的计划，只要后续工作可以暂时依赖该 Proposal，并且存在验证或接受它的依据。
 
-### 2.4 `launch` - 是否取得权威值
+### 2.4 `launch` - 是否取得真实结果
 
 Proposal 的不可变性不保证其运行内 id 跨运行稳定。外部回放可以按操作特征与候选输入匹配，但不得因此改变 Proposal、Promote／Salvage／Discard 或 single-winner 的语义；具体键与碰撞限制留在开发说明。
 
@@ -165,19 +165,19 @@ Proposal 的不可变性不保证其运行内 id 跨运行稳定。外部回放�
 launch(input) -> bool
 ```
 
-`launch` 决定这条 Chance 当前是否启动权威调用，而不是只决定何时读取已经执行完成的结果。返回 `true` 表示放行原权威调用，返回 `false` 表示原调用继续在执行前等待；`false` 只让 Chance 的 `AuthorityState` 保持 NotRequested，不取消已经由 `predict` 产生的 Proposal 或 candidate Branch。调用由 Instrumentation 落实，不由 control plane 代执行。权威值是该 Chance 的真实结果 `i`，其可靠来源包括真实执行、主生成流、用户输入、环境反馈或远程服务；只有拿到它，`match` 才能与 Proposal 对照，拿不到时只能依赖 validator 或其他可接受性判断。
+`launch` 决定这条 Chance 当前是否启动真实调用，而不是只决定何时读取已经执行完成的结果。返回 `true` 表示放行原真实调用，返回 `false` 表示原调用继续在执行前等待；`false` 只让 Chance 的 `AuthorityState` 保持 NotRequested，不取消已经由 `predict` 产生的 Proposal 或 candidate Branch。调用由 Instrumentation 落实，不由 control plane 代执行。真实结果是该 Chance 的真实结果 `i`，其可靠来源包括真实执行、主生成流、用户输入、环境反馈或远程服务；只有拿到它，`match` 才能与 Proposal 对照，拿不到时只能依赖 validator 或其他可接受性判断。
 
-“权威值来自谁”不是 Policy 可以替换的选项，而是这条 Chance 的固有事实：`u` 是谁，真实结果就由谁产生。例如 `u` 是一条命令时真值来自真实执行，`u` 在等待用户输入时真值来自用户。`launch` 决定是否启动、何时启动对应的权威调用，不改变结果来源。系统可以提供常用快捷定义：
+“真实结果来自谁”不是 Policy 可以替换的选项，而是这条 Chance 的固有事实：`u` 是谁，真实结果就由谁产生。例如 `u` 是一条命令时真值来自真实执行，`u` 在等待用户输入时真值来自用户。`launch` 决定是否启动、何时启动对应的真实调用，不改变结果来源。系统可以提供常用快捷定义：
 
 | 快捷定义 | 等价的函数行为 |
 |---|---|
 | **Eager** | 对规定输入恒定返回 `true` |
 | **Absent** | 对规定输入恒定返回 `false` |
-| **Lazy** | 根据当前运行事实决定返回 `true` 或 `false`，例如在候选不可接受后再启动权威路径 |
+| **Lazy** | 根据当前运行事实决定返回 `true` 或 `false`，例如在候选不可接受后再启动真实调用 |
 
 恒定返回 `false` 的函数允许策略放弃本应到来的用户输入，只按可接受性判断放行；这通常降低 Fidelity，一般不可取，但属于 Policy 的合法选择，能否采用由 Fidelity 契约校验。
 
-权威路径能否被“启动”取决于其来源形态。来源是系统内的可发起路径（更强的 target、主生成流、可重跑的真实执行）时，Eager 意味着并行启动、Lazy 意味着稍后补启；来源是系统外的天然输入（用户、环境）时没有可“启动”的路径，Eager/Lazy 只表达“照常等待”还是“必要时才等待”。
+真实调用能否被“启动”取决于其来源形态。来源是系统内的可发起路径（更强的 target、主生成流、可重跑的真实执行）时，Eager 意味着并行启动、Lazy 意味着稍后补启；来源是系统外的天然输入（用户、环境）时没有可“启动”的路径，Eager/Lazy 只表达“照常等待”还是“必要时才等待”。
 
 ### 2.5 `effect` - 管理投机效果
 
@@ -202,7 +202,7 @@ effect(effect_descriptor, context) -> EffectPlan
 | `allow` | 在声明范围内直接执行真实请求 |
 | `deny` | 直接拒绝该效果或拒绝相关投机环节 |
 
-`simulate` 建立在 `stage` 暂存之上，不是与暂存互斥的替代路径。Branch 被接受后才处理暂存的真实请求，丢弃或前提失效则取消；模拟结果不会自动变成真实调用。Runtime 未提供外部效果协调器时，`stage` 和 `simulate` 在 `EffectGate` 阻塞分支并记录原因。Instrumentation 本地求值并落实 `effect`，将模拟操作交给 Runtime 内的 External Effect Coordinator，由它判断能否模拟。不能模拟时，真实请求继续暂存在本机，不离开本机；当前 Branch 不获得模拟结果，在效果边界阻塞并保留已完成进展，不因此直接拒绝整个投机。该 Branch 成为权威后才发出真实请求并继续，丢弃或前提失效则取消请求。可模拟时才返回明确标记来源的临时结果。模拟响应不是真实 Authority，必须明确标记为模拟结果、记录生成来源并作为未验证假设处理；后续仍需通过 Authority、validator 或其他明确规则验证。这即正式语义所称的**伪装执行**，其约束与保证见 [效果管理设计](effect-management.md)。`EffectClass` 描述效果可采用的处理纪律，`StateDomain` 描述效果作用的状态域，二者保持正交；Policy 选择的模式必须经过 Effect Management、Contract 和 Runtime capability 校验。
+`simulate` 建立在 `stage` 暂存之上，不是与暂存互斥的替代路径。Branch 被接受后才处理暂存的真实请求，丢弃或前提失效则取消；模拟结果不会自动变成真实调用。Runtime 未提供外部效果协调器时，`stage` 和 `simulate` 在 `EffectGate` 阻塞分支并记录原因。Instrumentation 本地求值并落实 `effect`，将模拟操作交给 Runtime 内的 External Effect Coordinator，由它判断能否模拟。不能模拟时，真实请求继续暂存在本机，不离开本机；当前 Branch 不获得模拟结果，在效果边界阻塞并保留已完成进展，不因此直接拒绝整个投机。该 Branch 成为权威后才发出真实请求并继续，丢弃或前提失效则取消请求。可模拟时才返回明确标记来源的临时结果。模拟响应不是真实结果，必须明确标记为模拟结果、记录生成来源并作为未验证假设处理；后续仍需通过真实结果、validator 或其他明确规则验证。这即正式语义所称的**伪装执行**，其约束与保证见 [效果管理设计](effect-management.md)。`EffectClass` 描述效果可采用的处理纪律，`StateDomain` 描述效果作用的状态域，二者保持正交；Policy 选择的模式必须经过 Effect Management、Contract 和 Runtime capability 校验。
 
 Policy 可以选择暂存、代理、延迟释放、阻塞、补偿或其他合法处理方式，但不能把效果排除在 AScout 的最低纳管范围之外。Effect Management 必须检查 Runtime 声明的后端能力是否足以落实所选纪律。
 
@@ -216,7 +216,7 @@ Policy 可以选择暂存、代理、延迟释放、阻塞、补偿或其他合�
 match(proposal, evidence, match_context) -> MatchResult
 ```
 
-`evidence` 可以是 `authority` 提供的真实结果，也可以是 validator 提供的可接受性判断。没有 Authority 时，`match` 判断的是 Proposal 是否满足明确的验收条件，而不是假设存在一个可比较的真实值。
+`evidence` 可以是 真实结果，也可以是 validator 提供的可接受性判断。没有真实结果时，`match` 判断的是 Proposal 是否满足明确的验收条件，而不是假设存在一个可比较的真实值。
 
 `MatchResult` 至少区分以下结果：
 
@@ -233,7 +233,7 @@ MatchResult = {
 匹配关系至少应明确以下内容：
 
 - 比较的是 Proposal 本身、其输出，还是对后续行为的影响；
-- 该关系需要权威值，还是只要 validator 的可接受性判断（权威值不可得或 `launch` 始终返回 `false` 时）；
+- 该关系需要真实结果，还是只要 validator 的可接受性判断（真实结果不可得或 `launch` 始终返回 `false` 时）；
 - 判断失败、不确定或 validator 出错时如何处理；
 - 该关系允许的 Fidelity 上界。
 
@@ -279,7 +279,7 @@ Authority 与候选的 Bash 结果使用同一观察粒度。以实际执行的 
 select(frontier_view, scheduling_context) -> ordered subset[ChanceId]
 ```
 
-`frontier_view` 是 AScout 当前维护的、同一 AScoutAgent 中已经通过 `admit` 且仍然有效的全部待选 Chance 快照，而不是单个机会或固定容量窗口。`scheduling_context` 提供可观察的预算、资源压力、机会等待时间、依赖与成本事实。Policy 直接返回现在希望启动的有序 Chance 子集；可以选择一个、多个或暂时一个都不选。排序公式、best-first、浅层优先、深层优先以及 breadth/depth 分配都属于具体 Policy，不是 AScout 的固定规则。
+`frontier_view` 是 AScout 当前维护的、同一 Session 中已经通过 `admit` 且仍然有效的全部待选 Chance 快照，而不是单个机会或固定容量窗口。`scheduling_context` 提供可观察的预算、资源压力、机会等待时间、依赖与成本事实。Policy 直接返回现在希望启动的有序 Chance 子集；可以选择一个、多个或暂时一个都不选。排序公式、best-first、浅层优先、深层优先以及 breadth/depth 分配都属于具体 Policy，不是 AScout 的固定规则。
 
 未被选择的机会继续留在待选集合，之后可以随新的资源和执行事实再次参与选择。AScout 拥有并维护该集合，而 Policy 不拥有可变队列状态。等待期间，如果 pending result 已到达、所属任务结束、祖先依赖被否定或其他必要前提失效，AScout 将机会移出集合；启动前 Speculation Coordinator 还必须复核机会有效性、Contract 与资源硬约束。
 
@@ -294,7 +294,7 @@ rebalance(active_view, paused_view, scheduling_context)
     -> ordered actions[(BranchId, pause | resume | preempt)]
 ```
 
-`rebalance` 面向同一 AScoutAgent 中已经运行或暂停的投机 Branch。Policy 可以要求暂时停止某项工作并保留其执行状态（`pause`）、恢复此前暂停的工作（`resume`），或者终止不再值得继续占用资源的工作（`preempt`）。它不接收尚未启动的机会，也不代替 `select`。
+`rebalance` 面向同一 Session 中已经运行或暂停的投机 Branch。Policy 可以要求暂时停止某项工作并保留其执行状态（`pause`）、恢复此前暂停的工作（`resume`），或者终止不再值得继续占用资源的工作（`preempt`）。它不接收尚未启动的机会，也不代替 `select`。
 
 `rebalance` 与 `extent` 回答不同问题：`extent` 决定单个投机过程基于自身进展应推进到哪里并等待裁决；`rebalance` 在多个已经启动的工作之间，根据当前资源和相对价值重新分配运行机会。暂停和恢复必须在 runtime proxy 声明支持的安全边界上执行。
 
@@ -308,10 +308,10 @@ rebalance(active_view, paused_view, scheduling_context)
 |---|---|---|
 | 机会发现 | `admit` | admit 判断该操作是否可能成为投机入口（粗筛），Mechanism 识别并规范化 operation 及其结果未到达的等待边界。 |
 | 待选准入 | `admit` | admit 精判机会是否值得登记并保留；通过后进入 AScout 维护的待选集合 |
-| 启动选择 | `select`、`launch` | select 在全部待选机会间决定现在启动哪些；launch 决定相应 Chance 的权威值是否取得、何时取得 |
+| 启动选择 | `select`、`launch` | select 在全部待选机会间决定现在启动哪些；launch 决定相应 Chance 的真实结果是否取得、何时取得 |
 | 预测生成 | `predict` | 生成一个或多个 Proposal |
 | 过程执行 | `extent`、`effect`、`rebalance` | 限制单个过程推进、管理每个 step 的外部效果，并在多个已启动工作之间暂停、恢复或抢占 |
-| 验证 | `match` | 获得验证依据并判断 Proposal 是否兼容或可接受；权威值是否可取由 launch 决定 |
+| 验证 | `match` | 获得验证依据并判断 Proposal 是否兼容或可接受；真实结果是否可取由 launch 决定 |
 | 处置与提交 | `dispose` | Salvage、继续、Promote、重执行、清理、回收或补偿 |
 
 一个 decision 可以跨越多个阶段。例如，`effect` 的处理会影响过程执行和最终处置，`launch` 同时影响启动和验证依据的可用时间，`rebalance` 的抢占结果会进入 `dispose`。阶段映射用于说明责任，不应被解释为把九类 decision 串成不可替换的固定流程。
@@ -363,8 +363,8 @@ AssumptionSet(B2) = {(E1, p1), (E2, p2)}
 
 Fidelity 不是独立的 Policy Decision，而是由决策组合、Runtime 能力和 Policy 声明共同形成的契约。它至少受到以下因素影响：
 
-- `launch` 是否取得权威值（始终返回 `false` 意味着放弃真实依据，只能走可接受性裁决）；
-- Chance 的权威来源本身是否定义正确性（固有事实，Policy 不能改变）；
+- `launch` 是否取得真实结果（始终返回 `false` 意味着放弃真实依据，只能走可接受性裁决）；
+- Chance 的真实结果来源本身是否定义正确性（固有事实，Policy 不能改变）；
 - `match` 采用的等价或可接受关系；
 - `effect` 是否在验证前释放外部效果；
 - `dispose` 是否允许重执行、补偿或其他有损处置；

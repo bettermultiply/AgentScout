@@ -1,7 +1,6 @@
-
 mod controller;
 pub mod execution;
-pub mod recovery;
+pub mod resume;
 pub mod session;
 pub mod task;
 

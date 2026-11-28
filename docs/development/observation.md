@@ -21,7 +21,8 @@
 - `authority_state_changed`：chance_id、state。state 取 `not_requested`、`fetching`、`arrived`、`unavailable`。
 - `proposal_added`：chance_id、proposal_id、payload。每次 `predict` 生成一个 Proposal 时发布。
 - `authority_changed`：branch_id、previous_authority。
-- `status_changed`：branch_id、status、reason。status 取 `created`、`running`、`{"blocked": reason}`、`finished`、`promoting`、`promoted`、`discarding`、`discarded`、`cleaning`、`cleaned`；Blocked 的 reason 取 `extent_reached`、`rebalanced` 或 `effect_gate`，同一时刻只记最近一次挡住它的 Decision。
+- `cleanup_state_changed`：branch_id、cleanup_state、reason。清理进度取 `not_needed`、`pending`、`done` 或 `failed`。
+- `status_changed`：branch_id、status、reason。status 取 `running`、`{"blocked": reason}`、`finished`、`promoting`、`promoted`、`discarded`；Blocked 的 reason 取 `extent_reached`、`rebalanced` 或 `effect_gate`，同一时刻只记最近一次挡住它的 Decision。
 - `environment_changed`：branch_id、state、independent_instance、parent_environment、configuration。
 - `environment_cleaned`：branch_id、succeeded、reason。
 - `conversation_updated`：branch_id，不含正文。
@@ -44,7 +45,7 @@ Tree 在 `insert_branch` 收到准入投机的起点时建立内部 `Speculation
 
 - 工具投机命中：`time_ms.measured` = 权威侧同一 `operation_id` 的 `ActionFinished` Instrumentation `timestamp_ms` − 投机起点，`estimated` 为 null；`money` 没有可归属的模型费用差额，两部分都是 null，`currency` 为 null。control plane 为此在 `handle_action_finished` 中按 Branch 和 action 保留已完成工具 action 的 Instrumentation 时刻，不改 action 生命周期。
 - 模型投机命中且有权威模型校验：快速侧取候选 Branch 的模型用量（同一 `operation_id` 下有记录优先，否则只有候选恰好一条模型用量时取它；多于一条且无法对应时视为无数据），权威侧取父 Branch 同一 `operation_id` 的用量。两侧都有 `duration_ms` 时 `time_ms.measured` = 权威耗时 − 快速耗时；两侧都有 `cost.total` 时 `money.measured` = 权威费用 − 快速费用；任一数据缺失时该维度两部分都为 null，不退化为估计。
-- 模型投机命中但没有权威侧同 operation 用量：按“只靠简单校验”处理。被避免的权威调用只能以同一快速调用的 Instrumentation 耗时和费用作为估计依据，因此 `time_ms.estimated` = 快速模型耗时、`money.estimated` = 快速模型费用，实测部分为 null。Pi SDK 的 `cost.total` 按美元计，金额存在时币种写 `"USD"`。
+- 模型投机命中但没有权威侧同 operation 用量：按“只靠简单校验”处理。被避免的真实调用只能以同一快速调用的 Instrumentation 耗时和费用作为估计依据，因此 `time_ms.estimated` = 快速模型耗时、`money.estimated` = 快速模型费用，实测部分为 null。Pi SDK 的 `cost.total` 按美元计，金额存在时币种写 `"USD"`。
 - 任何未命中：`time_ms` 的实测与估计部分都是 null。原因见下方数据缺口：未命中的时间项要记的是投机给权威路径造成的额外延迟，而不是候选存活时长或快速模型自身的耗时。`money.measured` = −(该候选 Branch 所有已记录模型用量的费用之和)；没有任何用量记录或任一已记录用量缺少 `cost.total` 时两部分为 null，不把部分成本当成完整成本。
 - 其他 `ActionKind` 没有定义结算公式，两个维度都不猜测，保持 null。
 
@@ -79,9 +80,9 @@ Pi 接入在每个 Branch 内保存模型 action 队列：模型推理前把 `ac
 
 当前已知限制（属于原型实现，不是目标语义）：权威路径在工具 Hook 处可能需要等待一次本地 Policy 求值；该求值复用常驻 Python 进程，所有报告共用 Pi integration 的一条串行发送队列，control plane 读取较慢时会拖住后续报告。对话正文仍由接入事件实时带来；持久化时 transcript 保存消息引用，正文由权威 session 文件保存，继承关系由记录父链表达。文件位置与引用是内部记录，不直接加入公共观察事件。原生 compaction 可随 SessionManager 汇总保留，未持久化的扩展上下文改写不能还原，见[记录与回放](replay.md)。
 
-Tree 在 `admit` 通过时创建 Chance；`branch_created` 的 `chance_id` 与 `chance_created` 使用同一个不透明 id，初始权威 Branch 为 null。speculation_kind 在创建入口按父 action 的现有 ActionKind 填写，无法关联时为 null。没有 Runtime 嵌套身份报告，parent_environment 为 null，不能拿逻辑 Parent 冒充环境嵌套。Branch 的 Environment 绑定由 control plane 和 Runtime 生命周期真实维护，不能由内部资源共享推导。Failed 不足以判断独立 Instance 是否仍存在，返回 null；Cleaned 表示该 Branch 已不拥有独立 Instance。
+Tree 在 `admit` 通过时创建 Chance；`branch_created` 的 `chance_id` 与 `chance_created` 使用同一个不透明 id，初始权威 Branch 为 null。speculation_kind 在创建入口按父 action 的现有 ActionKind 填写，无法关联时为 null。没有 Runtime 嵌套身份报告，parent_environment 为 null，不能拿逻辑 Parent 冒充环境嵌套。Branch 的 Environment 绑定由 control plane 和 Runtime 生命周期真实维护，不能由内部资源共享推导。Failed 不足以判断独立 Environment 是否仍存在，返回 null；Cleaned 表示该 Branch 已不拥有独立 Environment。
 
-Tree 的 insert_branch、change_status、change_authority、record_runtime_state / emit_environment 是创建、生命周期、角色与环境事件入口。入口修改状态时将事实放入 Tree 的 pending_observations，控制循环通过 drain_observations 取走并交给 Ledger，不依赖 HTTP 或文件格式。状态转换入口提供原因；Discard Applied 后依次记录 Discarded、Cleaning，不遗漏同一次处理内的中间状态。对话提示、模型用量、工具完成与 run_status 保持原有来源，通过 Ledger 追加。清理成功来自 Runtime Cleaned；Runtime Failed 只发布失败状态，尚不能从现有状态区分 terminate、cleanup 或其他操作失败，不伪造 environment_cleaned 失败结果。
+Tree 的 insert_branch、change_status、change_authority、record_runtime_state / emit_environment 是创建、生命周期、角色与环境事件入口。入口修改状态时将事实放入 Tree 的 pending_observations，控制循环通过 drain_observations 取走并交给 Ledger，不依赖 HTTP 或文件格式。状态转换入口提供原因；裁定淘汰时立即记录 Discarded，`cleanup_state_changed` 单独记录资源清理进度与失败原因。对话提示、模型用量、工具完成与 run_status 保持原有来源，通过 Ledger 追加。清理成功来自 Runtime Cleaned；Runtime Failed 只发布失败状态，尚不能从现有状态区分 terminate、cleanup 或其他操作失败，不伪造 environment_cleaned 失败结果。
 
 Ledger 复用 events.jsonl：观察事件记录为 {message: "observation", observation: 公共事件}，与 record 的原始事实和 archive_branch 的归档记录区分。采用同一文件便于一并检查控制事实和观察事实，保留 record / archive_branch 的职责；不逐次保存完整树，不承诺完整 Tree 崩溃恢复。Promote 与消息引用可以提供有限消息定位依据；2026-11-16 确认当前不做 Ledger 历史查询索引、活动状态重建与恢复工具，不影响已有保存及正常 resume。append_observation 在追加时分配连续序号；文件写入失败返回错误，不发布内存事件也不推进已保存序号，报告历史不完整。普通观察写入不自动重试；已退出 Tree 的 Branch 归档按 [UI Projection 开发说明](ui-projection.md) 安全恢复追加边界后重试一次，最终失败先报警再释放。
 
@@ -91,7 +92,7 @@ Ledger::reader 返回只读 LedgerReader；Ledger 和句柄均提供 state_event
 
 新增代码名和接口名需主 Agent 向用户确认，未将它们扩展为新的领域术语。
 
-本轮待确认代码名：StateEventSet / state_event_set / `/api/observation/state-event-set`（状态事件集直译）；LedgerReader / reader（Ledger 只读句柄）；append_observation（Ledger 观察追加入口）；pending_observations / drain_observations（Tree 待发队列与取走入口）；change_status / change_authority / emit_environment / resolve_candidate_with_reason（内部转换及明确原因入口）；flush_observations（控制循环交接）；ObservationBlock / ObservationIndex（私有不可变事件链及末端索引）；observation.rs（公共事件类型模块）；文件记录 message 的 observation 值（区分观察记录）。ObservationEvent、ObservationContent、ObservationAmount、run_view 和现有公共事件名沿用原名，仅移动职责或调用位置；没有新增公共事件名。上一轮新增待确认代码名：Agent 消息字段 `timestamp_ms`（Instrumentation 事件时刻）、`started_at_ms` / `finished_at_ms`（Usage 的 Instrumentation 起止时刻），对话响应字段 `role` / `status`，以及 `tool_finished` 的 `duration_ms`。2026-11-10 树形界面轮新增待确认字段：`tool_finished.tool_name`（来自 ActionStarted.name，缺失为 null）。本轮新增待确认代码名：公共事件 `branch_created` 的 `speculation_started_at_ms`（投机起点）、`model_usage` 与 `tool_finished` 的源侧字段 `started_at_ms` / `finished_at_ms`、Tree 内部入口 `register_action`（登记 action 身份，不记录开始时间）及 `ToolPending` 的同名投机起点字段。`model_usage` 的 `action_id` 沿用原名，正常情况为模型 action id，无法配对时为 null。2026-11-10 结算轮新增公共字段：`time_ms` 与 `money` 的 `measured` / `estimated`（替代原 `value` / `measured`）；内部名：`SpeculationRecord`、`ModelUsageFact`、`queue_settlement`、`fast_model_usage` 与模块 `settlement.rs`，`currency` 沿用原名但改为可空。
+本轮待确认代码名：StateEventSet / state_event_set / `/api/observation/state-event-set`（状态事件集直译）；LedgerReader / reader（Ledger 只读句柄）；append_observation（Ledger 观察追加入口）；pending_observations / drain_observations（Tree 待发队列与取走入口）；change_status / change_authority / emit_environment / resolve_candidate_with_reason（内部转换及明确原因入口）；flush_observations（控制循环交接）；ObservationBlock / ObservationIndex（私有不可变事件链及末端索引）；observation.rs（公共事件类型模块）；文件记录 message 的 observation 值（区分观察记录）。ObservationEvent、ObservationContent、ObservationAmount、run_view 和现有公共事件名沿用原名，仅移动职责或调用位置；上一轮新增待确认代码名：Agent 消息字段 `timestamp_ms`（Instrumentation 事件时刻）、`started_at_ms` / `finished_at_ms`（Usage 的 Instrumentation 起止时刻），对话响应字段 `role` / `status`，以及 `tool_finished` 的 `duration_ms`。2026-11-10 树形界面轮新增待确认字段：`tool_finished.tool_name`（来自 ActionStarted.name，缺失为 null）。本轮新增待确认代码名：公共事件 `branch_created` 的 `speculation_started_at_ms`（投机起点）、`model_usage` 与 `tool_finished` 的源侧字段 `started_at_ms` / `finished_at_ms`、Tree 内部入口 `register_action`（登记 action 身份，不记录开始时间）及 `ToolPending` 的同名投机起点字段。`model_usage` 的 `action_id` 沿用原名，正常情况为模型 action id，无法配对时为 null。2026-11-10 结算轮新增公共字段：`time_ms` 与 `money` 的 `measured` / `estimated`（替代原 `value` / `measured`）；内部名：`SpeculationRecord`、`ModelUsageFact`、`queue_settlement`、`fast_model_usage` 与模块 `settlement.rs`，`currency` 沿用原名但改为可空。
 
 ## Pi 接入的 EOF 与退出
 

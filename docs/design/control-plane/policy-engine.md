@@ -46,7 +46,7 @@ Policy Engine 解析 Policy DSL，展开快捷写法，并检查生成的九类 
 
 编译结果必须可序列化和反序列化，使 control plane 能够跨进程或部署边界交付单个 Decision。它不能包含 control plane 内存对象、进程内函数引用或其他只在编译进程中有效的状态；相同结果在 control plane 和 Instrumentation 求值时必须具有相同语义。
 
-正常运行须在运行目录原生保存实际加载的完整 PolicyDefinition、所引用且受支持的策略源码、编译结果及原来源。保存内容与执行内容必须来自同次加载，不能在加载后重新复制可能已经改变的外部文件。配置保存失败应明确拒绝启动，已有运行资料不得覆盖。恢复优先使用运行目录中的 Policy；缺失时允许显式提供并核对原绑定，不能改用当前默认 Policy。Policy 对 Runtime 配置的引用只表示配置来源关系，不代表已保存完整 Runtime。
+run 目录记录实际使用的策略名、各 Decision 的参数和可选源码路径。续聊时按记录的策略名从配置目录加载当前源码，沿用记录的参数。显式 `--policy` 选用指定策略及其当前配置。
 
 具体编译产物属于实现选择，当前选择见 [开发决策](../../development/decisions.md)。
 
@@ -74,7 +74,7 @@ Policy 可在自身定义的 `policy_model_grant` 中声明外部模型使用范
 
 同一宿主的 Python 求值共享常驻多线程进程。模型能力等待与本地求值分别分配线程。宿主限制消息大小、请求数量和等待期限，并按请求撤销授权。模块全局变量不得承载跨请求策略状态。
 
-分支策略便签是 Speculative Tree 托管的 JSON 对象。控制面将相关分支便签的快照作为 `policy_state` 传入。Decision 可在输出中附带 `policy_state_patch`，由控制面验证，并且只在求值所依赖的状态版本仍有效时写入。分支创建时复制父分支的便签，丢弃或归档时清理，随暂停快照持久化。便签更新不改变提交与丢弃资格，也不替代可见的交付回执。
+分支策略便签是 Speculative Tree 托管的 JSON 对象。控制面将相关分支便签的快照作为 `policy_state` 传入。Decision 可在输出中附带 `policy_state_patch`，由控制面验证，并且只在求值所依赖的状态版本仍有效时写入。分支创建时复制父分支的便签，丢弃或归档时清理。便签更新不改变提交与丢弃资格，也不替代可见的交付回执。
 
 ### 3.2 决定的落实
 
@@ -106,4 +106,4 @@ Policy Engine 编译全部 Decision。会改写全局控制状态或必须在多
 
 Policy Engine 管理固定根目录中的多份 Policy，每份是含 `policy.yaml` 与 `decisions.py` 的独立子目录。配置文件为 `~/.config/ascout/config.toml`，支持 `policy_dir`、`runs_dir`、`default_policy` 与 `log_path` 四个键，缺省分别为 `~/.local/share/ascout/policies`、`~/.local/share/ascout/runs`、`policy` 与 `~/.local/share/ascout/ascout.log`；`log_path` 只配置系统运行日志的路径，格式及进程归属固定，启动时打不开即拒绝启动，不轮转。
 
-交互终端启动前列出 Policy 并询问，允许改选；空输入使用当前默认选择。非交互启动使用显式 Policy 名字，否则使用默认。一次运行内 Policy 固定。系统在运行根目录下创建运行记录目录，以 run id 标识运行，结束时返回该 id；运行列表列出已有 run id，恢复按 id 找到目录，不以路径作为 execution id。
+交互终端启动前列出 Policy 并询问，允许改选；空输入使用当前默认选择。非交互启动使用显式 Policy 名字，否则使用默认。一次运行内 Policy 固定。系统在运行根目录下创建运行记录目录，以 run id 标识运行，结束时返回该 id；运行列表列出已有 run id，续聊按 id 找到目录，不以路径作为 execution id。

@@ -4,13 +4,13 @@
 
 - 原型阶段默认不新增测试。遇到可稳定复现、且可能再次发生的故障时，先让回归测试复现，再修复。
 - 端到端测试从实际 CLI、协议或工具入口检查调用方可见的结果。确定性模拟用手工事件、替身或故障注入验证状态转换、取消、重试和恢复。
-- 删除重复断言和只检查内部字段或布局的用例。仅在保留关键断言和独立故障覆盖时合并启动流程。发布重试与重启恢复、Pi 通知交付与协议重传、Firecracker 的 SSH 与 vsock 各覆盖不同故障边界。
+- 删除重复断言和只检查内部字段或布局的用例。仅在保留关键断言和独立故障覆盖时合并启动流程。发布重试与续聊、Pi 通知交付与协议重传、Firecracker 的 SSH 与 vsock 各覆盖不同故障边界。
 
 ## 执行约束
 
 普通测试的工作目录由本次运行独占，默认通过或失败均清理临时产物。本机日志无需写入文档。用手工事件或本地伪模型验证，真实模型调用须单独授权。
 
-`tests/` 下的 `pi-history-regressions.mjs`、`pi-notification.mjs`、`pi-recovery-binding.mjs`、`pi-recovery-sources.mjs`、`pi-session-history.mjs`、`pi-standalone-continuation.mjs` 当前在 `/var/tmp` 创建独立目录，将 `PI_CODING_AGENT_DIR` 指向各自的 `agent` 子目录，禁用 Jiti 磁盘缓存，并在 `finally` 清理。Authority 和下表两份恢复脚本目前仍会留下运行目录。
+`tests/` 下的 `pi-history-regressions.mjs`、`pi-notification.mjs`、`pi-session-history.mjs`、`pi-standalone-continuation.mjs` 当前在 `/var/tmp` 创建独立目录，将 `PI_CODING_AGENT_DIR` 指向各自的 `agent` 子目录，禁用 Jiti 磁盘缓存，并在 `finally` 清理。Authority 和续聊夹具保留运行目录作为证据。
 
 ## 故障实例与复跑入口
 
@@ -29,7 +29,7 @@
 
 ## 待核实与覆盖缺口
 
-- Authority 发布失败后的公开状态曾读 Ledger 报 `missing field timestamp_ms` 并断开连接，Filesystem 恢复和结束后重开也遇到同一错误。保留公开 API 断言。复跑 `node --test --test-concurrency=1 tests/authority-filesystem.mjs tests/recovery-filesystem.mjs tests/resume-ended.mjs` 前，三份夹具均需处理对已缺失的 `assets/policy/policy/decisions.py` 的引用。另见 [恢复](recovery.md)。
+- Authority 发布失败后的公开状态曾读 Ledger 报 `missing field timestamp_ms` 并断开连接，会话续聊也曾遇到同一错误。回归保留公开 API 断言。
 - btrfs snapshot-copy 的 overlay 挂载曾报 `Device or resource busy`，单项复跑通过，稳定性仍待确认。见 [文件系统测试与基准复跑](../fs-backend/current-state.md#测试与基准复跑)。
 - 真实 NLE 多步验收已在修复 Promote 等待点后补验通过。纯 Filesystem 的真实短任务覆盖隔离、物化和 Discard，仍缺仓库内持久入口及 Promote 后续跑覆盖。实验统计见 [参考负载](reference-workload.md)。
 

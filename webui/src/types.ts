@@ -4,16 +4,12 @@ export type BranchRole = 'authority' | 'candidate'
 export type BlockedReason = 'extent_reached' | 'rebalanced' | 'effect_gate'
 
 export type BranchStatus =
-  | 'created'
   | 'running'
   | { blocked: BlockedReason }
   | 'finished'
   | 'promoting'
   | 'promoted'
-  | 'discarding'
   | 'discarded'
-  | 'cleaning'
-  | 'cleaned'
 
 export type DiscardedReason =
   | 'match_rejected'
@@ -162,6 +158,15 @@ export interface AuthorityChangedEvent extends EventBase {
   previous_authority: string | null
 }
 
+export type CleanupState = 'not_needed' | 'pending' | 'done' | 'failed'
+
+export interface CleanupStateChangedEvent extends EventBase {
+  event: 'cleanup_state_changed'
+  branch_id: string
+  cleanup_state: CleanupState
+  reason: string | null
+}
+
 export interface StatusChangedEvent extends EventBase {
   event: 'status_changed'
   branch_id: string
@@ -270,6 +275,7 @@ export type BranchObservationEvent =
   | BranchCreatedEvent
   | AuthorityChangedEvent
   | StatusChangedEvent
+  | CleanupStateChangedEvent
   | EnvironmentChangedEvent
   | EnvironmentCleanedEvent
   | ConversationUpdatedEvent
@@ -339,8 +345,6 @@ export type Request =
   | { action: 'model'; model: string; thinking?: string }
   | { action: 'prompt'; prompt: string }
   | { action: 'interrupt' }
-  | { action: 'pause' }
-  | { action: 'continue' }
   | { action: 'shutdown' }
 
 export function isChanceEvent(event: ObservationEvent): event is ChanceObservationEvent {

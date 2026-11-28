@@ -1,3 +1,17 @@
+## 第 2 步：投机概念与分支状态
+
+每个 Session 对应一棵树。Branch 是单个节点，可选绑定一个 Environment。Edge 描述策略中的投机过程，Chance 追踪运行中的具体触发点。Authority 指主对话的权威执行主线。Proposal 验证、裁决和依赖传播统称 `resolve`。全局结构按 Agent 接入层、控制面和 Runtime 描述。详见 [心智模型](../mental-model.md) 与 [术语表](../design/glossary.md)。
+
+`BranchStatus` 收敛为六态，以 `Promoting` 关闭晋级期间的新调用和写入准入。分支淘汰时立即进入 `Discarded`。`CleanupState` 独立跟踪 Agent 会话和环境释放，失败保留原因，任务收尾期间可通过中断或再次提交输入重试。当前胜者仍引用的源环境保留到最后一个依赖释放。详见 [Branch 语义](../design/branch-semantics.md)。
+
+验证覆盖无环境与有环境的清理、失败重试及任务物化等待。Firecracker 网络初始化需要沙箱允许提升权限。Terminal-Bench 的四个既有裁决断言在改造前的二进制上也能复现，本步保留原断言。
+
+## 2026-11-27：仅续聊已结束的权威会话
+
+移除暂停后保存与加载活动 Tree、Agent 接入状态及候选环境的路径。`--resume` 沿用运行身份和原生权威会话，按当前工作区建立空 Tree、新根环境，后续 prompt 仍可投机。这样保留原生续聊，省去跨组件状态复制、发布与一致性校验。[续聊实现](recovery.md)
+
+`policy.json` 只记录策略名称、各 Decision 参数和可选源码路径。续聊从当前策略目录加载源码，默认沿用记录的参数，允许显式改选。精简记录保留实验对比需要的配置，策略代码和资源由正常部署管理。[Policy 记录格式](policy-engine.md#运行策略记录)
+
 ## 2026-11-30：裁决间隙不再为 Authority 增加等待
 
 ## 问题 4：Policy 常驻求值与分支便签

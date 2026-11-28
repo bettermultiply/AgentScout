@@ -30,7 +30,6 @@ mod mounts;
 mod ops;
 mod probe;
 mod profile;
-mod recovery;
 mod refs;
 mod replay;
 mod state;
@@ -312,7 +311,6 @@ impl FilesystemBackend {
                             ))
                         })?;
                         for mount in environment.mounts.values() {
-                            // Preserve the live mount's on-disk paths during recovery.
                             if path_exists(&mount.upper) && path_exists(&mount.work) {
                                 ensure_overlay_work(&mount.upper, &mount.work)?;
                             }

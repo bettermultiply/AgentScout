@@ -1,4 +1,4 @@
-export type GateReason = 'recovery_pause' | 'rebalanced' | 'acceptance' | 'extent_reached'
+export type GateReason = 'rebalanced' | 'acceptance' | 'extent_reached'
     | 'effect_gate' | 'environment_binding' | 'result_arbitration';
 
 type Block = [reason: GateReason, operation?: string, scope?: 'model' | 'tool'];
@@ -69,16 +69,6 @@ export class BranchGate {
                 this.listeners.set(branch, listeners);
                 signal?.addEventListener('abort', abort, {once:true});
             });
-        }
-    }
-
-    snapshot() {
-        return [...this.blocks].map(([branch, blocks]) => [branch, [...blocks.values()]] as const);
-    }
-
-    restore(record: ReturnType<BranchGate['snapshot']>) {
-        for (const [branch, blocks] of record) {
-            for (const [reason, operation, scope] of blocks) this.block(branch, reason, operation, scope);
         }
     }
 
@@ -153,15 +143,6 @@ export class ActionHold {
         const actions = this.actions.get(branch);
         this.actions.delete(branch);
         for (const held of actions?.values() ?? []) held.wake?.(error);
-    }
-
-    snapshot() {
-        return [...this.actions].flatMap(([branch, actions]) => [...actions].map(
-            ([id, {kind, released}]) => [branch, id, kind, released] as const));
-    }
-
-    restore(record: ReturnType<ActionHold['snapshot']>) {
-        for (const [branch, id, kind, released] of record) this.add(branch, id, kind, released);
     }
 
     cancelAll() {

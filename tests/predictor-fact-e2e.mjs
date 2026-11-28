@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {savedPolicy,policyDigest} from './fixtures/predictor-fact-policy.mjs';
+import {savedPolicy} from './fixtures/predictor-fact-policy.mjs';
 
 const nestedModes = ['nested-full-accept', 'nested-full-reject', 'nested-part-accept', 'nested-part-reject'];
 for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TEST_ACCEPTANCE_FS==='1'?['selective']:[]), ...nestedModes])test(`NLE with a local model: ${mode}`,{timeout:60000},async t=>{
@@ -134,13 +134,10 @@ def dispose(data, *, policy_config, capabilities):
     const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];
     async function wait(predicate,label){const end=Date.now()+30000;while(Date.now()<end){assert.equal(p.exitCode,null,'control plane exited: '+root);if(await predicate())return;await new Promise(r=>setTimeout(r,20))}assert.fail('timeout '+label+' '+root);}
     await wait(()=>events().some(e=>e.message==='branch_ready'),'Agent ready');
-    const compiled=JSON.parse(fs.readFileSync(runPath(root, 'policy.json')));
-    if(!speculativeFirst) {
-        for(const key of ['definition','version','files','runtime','decisions'])assert.deepEqual(compiled[key],saved[key],`normal startup preserves saved Policy ${key}`);
-        const builtins = Object.fromEntries(Object.keys(compiled.builtin_files).map(path =>
-            [path, fs.readFileSync(`${project}/policy_lib/${path}`,'utf8')]));
-        assert.deepEqual(compiled.builtin_files,builtins);
-        assert.equal(compiled.digest,policyDigest({...saved,python:compiled.python,builtin_files:builtins}));
+    const policyRecord = JSON.parse(fs.readFileSync(runPath(root, 'policy.json')));
+    if (!speculativeFirst) {
+        assert.deepEqual(policyRecord.parameters, Object.fromEntries(Object.entries(saved.decisions)
+            .map(([decision, binding]) => [decision, binding.policy_config ?? {}])));
     }
     if (nested) fs.writeFileSync(runPath(root,'workspace/input.txt'),'real nested outcome');
     assert.equal((await post({action:'prompt',prompt:'Execute one west nle_action, then finish.'})).status,202);

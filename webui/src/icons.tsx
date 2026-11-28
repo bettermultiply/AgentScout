@@ -37,12 +37,6 @@ export function StatusIcon({
     )
   }
   switch (status) {
-    case 'created':
-      return (
-        <Svg size={size}>
-          <circle cx="12" cy="12" r="7" />
-        </Svg>
-      )
     case 'running':
       return (
         <Svg size={size}>
@@ -67,29 +61,10 @@ export function StatusIcon({
           <path d="M5 12.5l4.5 4.5L19 7" />
         </Svg>
       )
-    case 'discarding':
-      return (
-        <Svg size={size}>
-          <path d="M12 5v14M6 13l6 6 6-6" />
-        </Svg>
-      )
     case 'discarded':
       return (
         <Svg size={size}>
           <path d="M6 6l12 12M18 6L6 18" />
-        </Svg>
-      )
-    case 'cleaning':
-      return (
-        <Svg size={size}>
-          <path d="M20 11a8 8 0 1 0-2.3 6.7M20 5v6h-6" />
-        </Svg>
-      )
-    case 'cleaned':
-      return (
-        <Svg size={size}>
-          <circle cx="12" cy="12" r="8" />
-          <path d="M8.5 12.5l2.5 2.5 4.8-5" />
         </Svg>
       )
   }

@@ -1,6 +1,6 @@
 use super::ui::{ObservedBranch, ObservedTree};
 use ascout::control_plane::gateway::agent::protocol::{BlockedReason, BranchRole};
-use ascout::control_plane::speculative_tree::BranchStatus;
+use ascout::control_plane::speculative_tree::{BranchStatus, CleanupState};
 use serde_json::Value;
 
 pub fn role_label(role: BranchRole) -> &'static str {
@@ -12,7 +12,6 @@ pub fn role_label(role: BranchRole) -> &'static str {
 
 pub fn status_label(status: BranchStatus) -> &'static str {
     match status {
-        BranchStatus::Created => "已创建，等待启动",
         BranchStatus::Running => "运行中",
         BranchStatus::Blocked(BlockedReason::ExtentReached) => "已阻塞：达到 extent",
         BranchStatus::Blocked(BlockedReason::Rebalanced) => "已阻塞：被 rebalance 暂停",
@@ -20,16 +19,21 @@ pub fn status_label(status: BranchStatus) -> &'static str {
         BranchStatus::Finished => "已跑完，等待裁决",
         BranchStatus::Promoting => "正在晋级",
         BranchStatus::Promoted => "已晋级",
-        BranchStatus::Discarding => "正在丢弃",
         BranchStatus::Discarded => "已丢弃",
-        BranchStatus::Cleaning => "正在清理",
-        BranchStatus::Cleaned => "已清理",
+    }
+}
+
+pub fn cleanup_label(state: CleanupState) -> &'static str {
+    match state {
+        CleanupState::NotNeeded => "",
+        CleanupState::Pending => " · 清理待完成",
+        CleanupState::Done => " · 已清理",
+        CleanupState::Failed => " · 清理失败",
     }
 }
 
 pub fn branch_details(branch: &ObservedBranch, tree: &ObservedTree, facts: &str) -> String {
     let note = match branch.status {
-        BranchStatus::Cleaned => "\n说明：已清理只表示会话和资源已释放，不等于投机失败。\n",
         BranchStatus::Discarded => "\n说明：已丢弃表示该候选没有被接受，不表示它一定不可行。\n",
         _ => "",
     };
@@ -38,8 +42,13 @@ pub fn branch_details(branch: &ObservedBranch, tree: &ObservedTree, facts: &str)
     } else {
         " · 非当前权威"
     };
+    let cleanup = cleanup_label(branch.cleanup_state);
+    let cleanup_reason = match (branch.cleanup_state, branch.cleanup_reason.as_deref()) {
+        (CleanupState::Failed, Some(reason)) => format!("（{reason}）"),
+        _ => String::new(),
+    };
     format!(
-        "Branch {} · 只读观察\n父分支：{}\n角色：{} · 状态：{}{current}\n{note}观察不会改变主对话或接受候选。\n\n运行事实\n{}",
+        "Branch {} · 只读观察\n父分支：{}\n角色：{} · 状态：{}{cleanup}{cleanup_reason}{current}\n{note}观察不会改变主对话或接受候选。\n\n运行事实\n{}",
         branch.branch_id,
         branch.parent_branch_id.as_deref().unwrap_or("无（根分支）"),
         role_label(branch.role),

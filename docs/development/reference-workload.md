@@ -22,7 +22,7 @@
 
 原 `/tmp/opencode/runtime-id-real-success-20261116` 失败证据保持不变。原事件中，candidate-2 的 model-2 在 12.56 秒开始，13.52 秒 Branch 进入 Promoting 时，其 chance-3 被 sweep 标为 Unavailable／Discarded，17.35 秒模型成功结束时不再进入 `record_authority_outcome` 的非终态 Chance 路径，故正常 `ResolvePending(phase=continue)` 永远不会产生。Pi 在 assistant 结束时创建的 `modelResultHolds` 随后挡住工具 Hook。Promote Applied 已释放 effect／extent gate，现场没有 pause hold；因此不能靠重复 Promote、手动放行或修改 Pi 权限解决。
 
-最小修复位于 `src/control_plane/speculative_tree/chances.rs`：`chance_waiting_live` 将 `Promoting` 也视为现有等待点仍存活。晋级是角色过渡，不是终止该 Branch 的在飞操作；Discarding 及之后的失效传播保持原规则。未修改 Policy、模型准入、暂停语义、Runtime 身份生成或 NLE 单世界。
+最小修复位于 `src/control_plane/speculative_tree/chances.rs`：`chance_waiting_live` 将 `Promoting` 也视为现有等待点仍存活。晋级是角色过渡，不是终止该 Branch 的在飞操作；分支淘汰后的失效传播保持原规则。未修改 Policy、模型准入、暂停语义、Runtime 身份生成或 NLE 单世界。
 
 先红后绿证据集中于 `/tmp/opencode/promote-continuation-20261116`（检查日志原路径为 `/tmp/opencode/promote-*.log`）。新增 Rust 回归先证明 sweep 错删在飞模型 Chance，修复后证明真实 ActionFinished 推进到 Arrived 并由正常 progress 生成 continue。`tests/predictor-fact-e2e.mjs` 新增本地 SSE 延迟响应场景，保留原完整 Policy，真实 Pi→Runtime→NLE；原版在 `/tmp/opencode/predictor-fact-e2e-v6Ti3K` 超时，修复后 `/tmp/opencode/predictor-fact-e2e-yL408f` 完成 5 次实际动作、首次 Promote 后 4 次工具、完整原生最终回复及正常退出（7 次本地伪模型请求、5 个 Candidate）。首次绿色尝试的最终回复断言误查 Ledger output（Ledger 不保存该正文），改为检查原生 session 完整 stop 回复；该脚本失败证据 `/tmp/opencode/predictor-fact-e2e-C3gJPQ` 保留。
 
@@ -46,7 +46,7 @@
 - Runtime `req-1` 返回 `env-2d10e5-18e87efa5ff61e2b-1`，绑定 `authority`；`req-4` 返回 `env-2d10e5-18e87efd8a2c011b-2`，绑定 `candidate-2`。最终 Tree 与返回值一致，两个 Branch 的 ID 不同；该共享 NLE 世界的独立身份不代表世界复制。
 - 约 13.57 秒 Promote Applied，17.35 秒 Candidate 模型成功完成后持续停滞；120 秒监控截止后 Interrupt／Shutdown，最终 `task_completed=cancelled`，**没有最终自然语言总结**。最后模型说明为“第1步返回‘moved’，未报告障碍；第2步继续向西。”，不是最终回答。退出码 0 仅证明正常清理，不代表任务成功。
 - 离线核对的具体挂起边界：`instrumentation/pi/main.ts:347` 在模型 assistant 结束时设置 `modelResultHolds`，`:265–270` 在工具 Hook 等待该 hold，`:629` 仅收到 `ResolvePending(outcome.phase=continue)` 时释放。本次日志存在 `model-2` 完成，但没有之后针对它的 continue 命令，直到中断出现 `Model continuation cancelled`。上游为何未发送 continue 尚需 control plane 回归定位，不能将此直接认定为旧 Chance 路由错误或宣称已修复；付费开始后的阻塞未自动重试。
-- 两 Branch 最终均 Cleaned／Agent Released／Runtime Cleaned，`turn_active=false`；记录到的自有子进程无残留，8080／18180 再次可绑定。只向本次 control plane 发 Interrupt／Shutdown，没有操作无关进程或端口。
+- 两 Branch 最终的会话与运行环境均已释放，`turn_active=false`；记录到的自有子进程无残留，8080／18180 再次可绑定。只向本次 control plane 发 Interrupt／Shutdown，没有操作无关进程或端口。
 
 独立核对入口：`acceptance.json` 汇总；`timeline.json` 为原事件过滤视图；`session/events.jsonl`、`session/session.jsonl`、`session/final-tree.json`、`end-state.json` 保留事实，`run-result.json` 保存进程清单及清理结果，`source-sha256.json` 保存本次关键源码／构建指纹。当前证明真实模型、真实动作、自然比较／Promote、多 Branch 返回身份绑定及清理；**未证明 4–6 步任务成功与最终回答**。
 
@@ -60,7 +60,7 @@
 - Runtime 的 `req-1` 真实建立 NLE Environment，返回 `env-2c4e69-18e87ad0c800b262-1`，与最终 Tree 的 `authority.environment_id` 一致。没有 Candidate，故本次只验证单 Branch 的返回 ID 绑定，未真实验证多 Branch 独占绑定。
 - session 在约 1.75 秒内出现 `task_completed: failed`；首个模型请求前即 `turn_failed: Policy evaluation failed`。模型 action 开始数为 0，实际外部模型请求为 0，实际 NLE 工具动作为 0，Candidate／比较／Promote／Discard 均为 0。原生 session 中 assistant 文本为空、`stopReason=error`；唯一 Usage 是本地失败消息的零 token／零费用记录，不是成功的 provider 回执，也没有服务方账单证据。
 - 离线根因：`instrumentation/pi/main.ts` 的 `beforeModelInference` 在赋值 `op.has_predictor` 之前调用 `access.hasPredictor`；`instrumentation/core/index.ts` 将尚无该字段的 `op` 交给 `admit.opportunity_pass`，现有 NLE Policy 直接读取 `op["has_predictor"]`。使用本次保存的 Policy 源与相同输入离线复现 `KeyError: 'has_predictor'`（`offline-policy-traceback.txt`）；同一输入经 Rust Policy Engine 被拒为 `op must contain kind and the predictor fact`（`offline-admit.stderr`）。后续需修正 predictor 事实的提供与准入求值顺序；本次不以默认真假值绕过准入，也不宣称已修复。
-- Shutdown 正常退出，control plane 退出码 0；Runtime terminate／cleanup completed，最终 Authority 为 Cleaned／Agent Released／Runtime Cleaned，`turn_active=false`。已记录的本 session 子进程均无残留，未操作无关进程。退出码 0 只说明退出清理成功，不代表任务通过。
+- Shutdown 正常退出，control plane 退出码 0；Runtime terminate／cleanup completed，最后的权威分支会话与环境均已释放，`turn_active=false`。已记录的本 session 子进程均无残留，未操作无关进程。退出码 0 只说明退出清理成功，不代表任务通过。
 
 覆盖仅限真实 NLE 建立、Runtime 返回身份绑定、Agent 启动、失败报告和清理；没有证明真实模型推理、4–6 步动作、Candidate 比较或 Promote／Discard。该失败 session 已消耗本轮一次运行额度，未因实际请求数为 0 而自动补跑。
 
@@ -70,7 +70,7 @@
 
 上述失败记录及 `/tmp/opencode/runtime-id-real-e2e-20261116` 原始文件保持原样。后续修复原因和事实来源见 [Policy Engine 开发记录](policy-engine.md)。本轮没有真实模型 API 请求、付费预检或重跑；**尚未真实模型 E2E 通过**。
 
-`tests/predictor-fact-e2e.mjs` 默认从仓库 fixture `tests/fixtures/predictor-fact-policy.json` 读取原失败 Policy 的 YAML 与完整源码，不依赖临时失败 session。fixture 只脱敏不进入 digest 的来源路径；共享 helper 验证留档 digest，E2E 在独立 run 走普通 control plane 启动编译并检查语义和摘要（不同 Python build 仅允许 Python identity 解释变化）。不修改 Policy 函数、配置、预测或选择。独立 Pi 配置仅注册 `fixture/fixture`，端点为本地 loopback SSE。Runtime 使用真实 NLE、seed 7 和 1 秒动作延迟，正常 control plane Web prompt → Runtime 启动 Pi → 首次推理 → `nle_action(action=4)` → 真实西移动作及公开 observation → 任务成功 → Shutdown。最新收口结果、文件工具根因与 Rust 扩展回归失败证据见 [测试讨论](test-discussion.md)。
+`tests/predictor-fact-e2e.mjs` 默认从仓库 fixture `tests/fixtures/predictor-fact-policy.json` 读取原失败 Policy 的 YAML 与完整源码，不依赖临时失败 session。fixture 只脱敏不进入 digest 的来源路径；E2E 在独立 run 走普通 control plane 启动编译并检查策略参数和运行结果。不修改 Policy 函数、配置、预测或选择。独立 Pi 配置仅注册 `fixture/fixture`，端点为本地 loopback SSE。Runtime 使用真实 NLE、seed 7 和 1 秒动作延迟，正常 control plane Web prompt → Runtime 启动 Pi → 首次推理 → `nle_action(action=4)` → 真实西移动作及公开 observation → 任务成功 → Shutdown。最新收口结果、文件工具根因与 Rust 扩展回归失败证据见 [测试讨论](test-discussion.md)。
 
 首次通过证据 `/tmp/opencode/predictor-fact-e2e-SV88y9`：`command.json`、`policy.json`、`requests.jsonl`、`events.jsonl`、`session.jsonl`、`agent.log`、`adapter.log`、`control.log`、`acceptance.json`。3 次本地伪模型请求，3 个模型 action 开始，4 次准入请求，1 个 Candidate；实际西移工具成功并返回 `position=(25,5)` 与地图，模型/工具均经过真实 Policy 准入，任务 succeeded，退出码 0。Ledger 另记录 compatible 后 Discard，不能把“生成候选”或“compatible”写成 Promote 验收。
 
@@ -96,7 +96,7 @@ Pi 握手中的能力字段是接入原语声明，不是模型推理或 sub-age
 
 Rust 协议、控制循环与 Pi 接入使用 `ActionStarted` / `ActionFinished`。action 包含 task/Branch/action identity、类型、可选父 action、结果终态和 evidence，并携带 Instrumentation 测量的 `timestamp_ms`；`SpeculativeAdmissionRequest` 登记执行前的等待身份和准入时刻，不伪造实际开始。`Usage` 关联模型 `action_id` 并提供 Instrumentation 起止时间。Tree 保存活动 action，完成事实进入 Ledger。Pi 从真实请求前 Hook 报告模型开始，从工具 Hook 报告工具 action，输出与使用量可关联模型 action。Candidate 推理不使用角色专用完成事件。Agent session 与 Branch 执行释放分开报告；命令接收/开始回执不提前完成 Tree 操作。runtime proxy 独立报告操作开始/结果及环境事件，环境建立失败不伪装成 Agent 失败。
 
-能力边界：通用协议可表达 sub-agent 等 action，但 Pi 当前只采集模型推理与工具执行；二者的真实执行前 Hook 均执行下发的本地 Decision，Policy 允许时产生 `speculative_admission_request`，通过既有 launch 控制 eager／speculative-first。sub-agent 启动前 Hook 仍为 false；不要把 `message_start` 当作模型推理前 Hook，也不宣称任意 action 均可投机。显式放弃预测或预测失败均放行原权威调用一次。失败记录 `policy_error`。模型开始时间来自真实请求前 Hook，而非首次 assistant message。extent stop 支持工具与模型边界；discard、cleanup、取消和合法恢复释放等待，断线不伪造完成。Agent 自身超时须实际观察后报告。分阶段回执覆盖已有身份管理的 Promote、ResolvePending、Discard、Cleanup；其他命令依其 Branch／回合事实。Runtime 资源清单随 OperationResult 返回，独立资源／效果事件尚未接通。
+能力边界：通用协议可表达 sub-agent 等 action，但 Pi 当前只采集模型推理与工具执行；二者的真实执行前 Hook 均执行下发的本地 Decision，Policy 允许时产生 `speculative_admission_request`，通过既有 launch 控制 eager／speculative-first。sub-agent 启动前 Hook 仍为 false；不要把 `message_start` 当作模型推理前 Hook，也不宣称任意 action 均可投机。显式放弃预测或预测失败均放行原真实调用一次。失败记录 `policy_error`。模型开始时间来自真实请求前 Hook，而非首次 assistant message。extent stop 支持工具与模型边界；discard、cleanup、取消和合法恢复释放等待，断线不伪造完成。Agent 自身超时须实际观察后报告。分阶段回执覆盖已有身份管理的 Promote、ResolvePending、Discard、Cleanup；其他命令依其 Branch／回合事实。Runtime 资源清单随 OperationResult 返回，独立资源／效果事件尚未接通。
 
 ### 模型投机
 
@@ -108,7 +108,7 @@ Pi 在请求前登记 action 与 checkpoint。省略 `payload` 的 Proposal 从�
 
 ### 四个本地脚本场景（不是付费模型证据）
 
-`tests/benchmark-task.mjs` 用本地 scripted SSE provider 驱动同一 FS/Pi/control-plane workload，循环覆盖四个场景：`match`（候选调用与权威调用一致，验证 Promote）、`mismatch`（候选调用不同，验证不能 Promote 且候选写入不落地）、`authority_first`（权威先完成，验证时序竞争）、`fast_failure`（候选模型请求返回 500，验证失败路径）。这四项是本地脚本模拟，不是付费模型调用，也不能证明真实模型的推理质量、成本或服务稳定性；脚本中的 `fixture`／`fast` 只是本地端点模型标识。
+`tests/benchmark-task.mjs` 用本地 scripted SSE provider 驱动同一 FS/Pi/control-plane workload，循环覆盖四个场景：`match`（候选调用与真实调用一致，验证 Promote）、`mismatch`（候选调用不同，验证不能 Promote 且候选写入不落地）、`authority_first`（权威先完成，验证时序竞争）、`fast_failure`（候选模型请求返回 500，验证失败路径）。这四项是本地脚本模拟，不是付费模型调用，也不能证明真实模型的推理质量、成本或服务稳定性；脚本中的 `fixture`／`fast` 只是本地端点模型标识。
 
 该脚本还检查完整任务完成、Candidate 创建、处置结果、丢弃写入不物化以及最终 FS materialization。脚本在 `materialization_started` 前轮询 host workspace，确认工具写入只落在 Branch overlay，而不是宿主工作目录；这验证了 holder 路径实际被执行。它证明的是当前接缝和生命周期在可控输入下的行为，不替代真实模型端到端验收或 Runtime 故障矩阵。
 
@@ -138,7 +138,7 @@ Pi 在请求前登记 action 与 checkpoint。省略 `payload` 的 Proposal 从�
 
 ### Coordinator 状态与操作收敛（2026-11-03）
 
-活动控制事实集中在 `SpeculativeTree`：Chance 保存 Proposal、关联 Branch、权威值取得状态与验证依据；Branch 保存所属 `chance_id`、回合是否仍在进行、失败原因、操作请求与时限；Tree 保存命令回执身份与待执行用户输入。外围循环只转交事件、执行 Speculation Coordinator 发起的 Runtime 请求并发布界面／Ledger 记录，不再维护第二套候选集合、就绪和执行完成标记。
+活动控制事实集中在 `SpeculativeTree`：Chance 保存 Proposal、关联 Branch、真实结果取得状态与验证依据；Branch 保存所属 `chance_id`、回合是否仍在进行、失败原因、操作请求与时限；Tree 保存命令回执身份与待执行用户输入。外围循环只转交事件、执行 Speculation Coordinator 发起的 Runtime 请求并发布界面／Ledger 记录，不再维护第二套候选集合、就绪和执行完成标记。
 
 Candidate 创建通过一次入口登记完整控制上下文。Policy 预测、结果比较和处置由 Speculation Coordinator 协调。Runtime 晋级确认与 Agent 权威切换确认分开记录；仅 Agent Promote Applied 后切换 Authority，并丢弃旧 Parent 与其他候选的依赖子树。晋级等待中不发送下一条用户输入；确认后按新 Authority 的回合事实决定是否续跑。Agent 清理确认后才回收独立环境；共享环境仍由整个 run 退出清理。
 
@@ -150,7 +150,7 @@ Ledger 归档失败按一次重试、最终失败先报警再释放的规则处�
 
 - `/tmp/opencode/nle-coordinator-ugfou9lr`：5 次真实动作结果、5 次 Promote Applied；旧 Authority 的 5 次 Discard 和全部 6 次 Cleanup 均 Applied。最终 Authority `candidate-6` 接收后续无工具用户输入并准确回复“续跑确认”。Shutdown 退出码 0。
 - `/tmp/opencode/nle-coordinator-83xt0z35`：要求连续向西 5 次，第 5 次确实撞墙，Policy 正确预测 `blocked`，仍为 5 次成功晋级。后续输入和 Shutdown 同样通过，退出码 0。
-- 两轮均无 BranchFailed、失败命令、Policy 处置错误或 Runtime 晋级错误；`agent.log` 为空。`final-tree.json` 中 6 个保留 Branch 均为 Cleaned／Agent Released／Runtime Cleaned，`turn_active=false`，命令和输入队列均为空。证据目录包含 `acceptance.json`、动作结束与后续输入结束的运行视图、事件及最终 Tree。
+- 两轮均无 BranchFailed、失败命令、Policy 处置错误或 Runtime 晋级错误；`agent.log` 为空。`final-tree.json` 中 6 个保留 Branch 的会话与运行环境均已释放，`turn_active=false`，命令和输入队列均为空。证据目录包含 `acceptance.json`、动作结束与后续输入结束的运行视图、事件及最终 Tree。
 
 覆盖边界：上述两轮没有出现预测不匹配导致的 Candidate Discard，不能把旧 Authority 的 Discard 当作该路径的真实验收。未注入 Runtime 错误、超时或覆盖独立环境后端。
 
@@ -158,7 +158,7 @@ Ledger 归档失败按一次重试、最终失败先报警再释放的规则处�
 
 - 模型实际执行 11 次动作（提示要求 10 次，未强约束成功）：8 次 Promote Applied、2 次预测不匹配 Discard，旧 Authority 的 10 次 Discard 与全部 11 次 Cleanup 均 Applied。
 - 这次真实验证了不匹配丢弃路径：`candidate-7`、`candidate-9` 预测 `moved`、实际 `incompatible`，被丢弃、清理并从活动 Tree 归档到 Ledger；两者不再出现在 `final-tree.json`。
-- 无 BranchFailed、失败命令、Policy 处置错误或 Runtime 晋级错误，`agent.log` 为空；Shutdown 退出码 0。最终 9 个保留 Branch 均为 Cleaned／Agent Released／Runtime Cleaned，`turn_active=false`，命令与输入队列为空。
+- 无 BranchFailed、失败命令、Policy 处置错误或 Runtime 晋级错误，`agent.log` 为空；Shutdown 退出码 0。最终 9 个保留 Branch 的会话与运行环境均已释放，`turn_active=false`，命令与输入队列为空。
 - 该次未验证候选在 Agent 确认前被取消、Runtime 故障或独立环境后端。
 
 ### control plane 树重构后的十步验证（2026-11-05）
@@ -168,20 +168,20 @@ Ledger 归档失败按一次重试、最终失败先报警再释放的规则处�
 - 运行 `/tmp/opencode/nle-deepseek-ulhc2dif`，模型 `deepseek/deepseek-flash --thinking low`，NLE seed 7／1 秒动作延迟与 NLE 策略不变；提示要求共 10 次 `nle_action`。策略当前本地路径为 `assets/policy/nle/policy.yaml`。
 - 结果：10 次真实动作结果、7 次 Candidate Promote Applied，旧 Authority 的 7 次 Discard 与全部 8 次 Cleanup 均 Applied，退出码 0。
 - 7 次 Candidate 均为 `compatible`，本次没有出现预测不匹配的 Candidate Discard。原因在样例 Policy：确定性格与 `wait` 动作不产生候选，本次未遇到未见过格子的双预测。不能据此声称不匹配路径在本代码版本上已验证。
-- 无 BranchFailed、失败命令、Policy 处置错误或 Runtime 晋级错误，`agent.log` 为空；`final-tree.json` 中 8 个保留 Branch 均为 Cleaned／Agent Released／Runtime Cleaned，`turn_active=false`，命令与输入队列为空；无遗留进程。
+- 无 BranchFailed、失败命令、Policy 处置错误或 Runtime 晋级错误，`agent.log` 为空；`final-tree.json` 中 8 个保留 Branch 的会话与运行环境均已释放，`turn_active=false`，命令与输入队列为空；无遗留进程。
 - 复查发现并修复：旧候选的核对在 Parent 已进入下一次工具调用后才返回时，原实现仍可能 Promote，导致权威回到过时的执行位置。现在 `can_promote` 要求权威仍停在候选对应的工具等待点；权威已请求另一个工具操作时，该候选按 Discard 处置。回归 `validation_cannot_promote_after_parent_enters_a_later_operation` 先复现失败，修复后通过。
 - 未覆盖：异步 Promote 在途期间 Parent 启动下一工具操作的窗口；候选在 Agent 确认前被取消、Runtime 故障注入和独立环境后端。共享 NLE 世界中，Parent 已造成的真实效果不能由 Promote 回滚。
 
 ### 退出验证（2026-11-03）
 
-当前 SIGINT 与 TUI Ctrl-C 走 Interrupt，终止 task 并物化后保留程序和 session；SIGTERM、Shutdown 与 Ctrl-D 退出。保存整树由独立 `/pause` 入口触发，`/continue` 明确继续原任务且不进入模型。Adapter 使用独立进程组，终端发给 control plane 前台进程组的信号不会直接终止子进程。实际验收边界见[恢复](recovery.md)，不将局部入口通过视为全部 Authority 已完成。
+当前 SIGINT 与 TUI Ctrl-C 走 Interrupt，终止 task 并物化后保留程序和 session；SIGTERM、Shutdown 与 Ctrl-D 退出。Adapter 使用独立进程组，终端发给 control plane 前台进程组的信号不会直接终止子进程。
 
 Agent 会话释放和 Runtime 环境清理分开记录；共享环境清理成功时更新 Tree 中仍引用它的所有 Branch。退出后 `final-tree.json` 保存最终状态，已归档 Branch 的历史事实不回写。
 
 验证记录（均为真实 NLE，模型启动参数 `openai/gpt-6-luna`，未改默认配置）：
 
 - `/tmp/opencode/nle-graceful-bkm0dgpn`：5 次真实动作结果后 Shutdown，退出码 0、无失败命令、Agent 日志为空。
-- `/tmp/opencode/nle-sigterm-a3osqvyj`：活跃执行 2 次真实结果后 SIGTERM，3 个保留 Branch 均为 Agent Released／Runtime Cleaned，退出码 0。
+- `/tmp/opencode/nle-sigterm-a3osqvyj`：活跃执行 2 次真实结果后 SIGTERM，3 个保留 Branch 的会话与运行环境均已释放，退出码 0。
 - `/tmp/opencode/nle-sigint-vkvamocm`：空闲 SIGINT，退出码 0，最终状态正确。
 - `/tmp/opencode/nle-process-group-pm8myr0l`：向 control plane 的整个前台进程组发送 SIGINT，正常完成清理，退出码 0、Agent 日志为空。
 
@@ -249,7 +249,7 @@ PY
 
 在 tmux 真实终端启动，确认 Pi 接入成功、Authority 启动、主对话输入送达、模型错误实时回传、Tree 展示和 Branch 详情显示。Pi 默认模型 `gpt-5.5` 的当前服务返回 HTTP 503 `model_not_found`；没有伪造模型成功回答。中断后收到本轮结束事实。Rust 编译与已有两个控制状态测试通过，Pi 完整 `npm run check` 通过。
 
-随后以独立临时 Pi 配置连接本地可控模型接口（脚本，不是真实大模型），使用真实 Pi 工具 `sleep 6; printf 'example'`：Candidate 在工具返回前续跑，返回后在仍流式输出时 Promote，后续输出及 follow-up 使用保留的 Candidate 会话；下一轮 `sleep 6; printf 'different'` 不命中时丢弃候选，Parent 用真实结果继续。Tree 显示旧 Parent／候选经 Instrumentation 清理确认后进入 Cleaned。此验证证明执行接缝和控制路径，不证明真实大模型效果、预测质量或加速收益。
+随后以独立临时 Pi 配置连接本地可控模型接口（脚本，不是真实大模型），使用真实 Pi 工具 `sleep 6; printf 'example'`：Candidate 在工具返回前续跑，返回后在仍流式输出时 Promote，后续输出及 follow-up 使用保留的 Candidate 会话；下一轮 `sleep 6; printf 'different'` 不命中时丢弃候选，Parent 用真实结果继续。Tree 显示旧 Parent／候选的 Agent 会话已由 Instrumentation 确认释放。此验证证明执行接缝和控制路径，不证明真实大模型效果、预测质量或加速收益。
 
 ## 当前等待点与使用范围
 
@@ -279,7 +279,7 @@ PI_CODING_AGENT_DIR=/tmp/opencode/ascout-check-config \
 cargo run --bin ascout-control-plane -- ../pi --policy pi-tool
 ```
 
-输入任意请求触发场景。2026-10-25 实测日志 `/tmp/opencode/ascout-f7tYJy/events.jsonl`：两个 Candidate 均在 Parent 返回前执行完成，真实值 `example` 后一个 Promote、另一个 Discard，旧 Parent 开始默认命令后被取消，Tree 确认旧 Parent 与 loser 已 Cleaned。这是脚本模型接口加真实工具验证，不是真实大模型成功证据。
+输入任意请求触发场景。2026-10-25 实测日志 `/tmp/opencode/ascout-f7tYJy/events.jsonl`：两个 Candidate 均在 Parent 返回前执行完成，真实值 `example` 后一个 Promote、另一个 Discard，旧 Parent 开始默认命令后被取消，Tree 确认旧 Parent 与未选候选的 Agent 会话已释放。这是脚本模型接口加真实工具验证，不是真实大模型成功证据。
 
 同一保留会话继续运行，第六轮真实值为 `false`、两个预测均不匹配：两个 Candidate Discard，Parent 的 `spec fail` 实际完成并作为主对话结果，未发布失败候选输出。Rust 编译、既有两个 Tree 测试和 Pi 完整 check 通过。检查全仓空白时发现原有 `AGENTS.md` 末尾空行提示，本轮未修改该用户文件。
 
@@ -287,7 +287,6 @@ cargo run --bin ascout-control-plane -- ../pi --policy pi-tool
 
 嵌套、并行工具专项验证、非标准消息、Pi 原生消息字段之外的工具专有元数据、Extent/Rebalance 的持续运行管理和完整依赖/效果提交仍未完成。当前不能推广为任意 coding workload 的正确 Promote。普通预测值以文本交付，原生文本和图像块、显式失败状态及适用的消息详情由 Pi 会话保留，详见 [Agent 接入](agent-access.md#4-session-持久化与状态交接已定方向及实现差距)。Candidate 的会话由独立原生 SessionManager 文件承载，可在最终汇总与恢复流程中使用；在飞模型请求和候选推理上下文仍不构成跨进程恢复协议。
 
-候选模型的在飞请求和候选推理上下文目前不构成可跨进程保存的恢复协议；保存恢复会保存已定义的 Tree、原生 session、Policy artifact、模型绑定和 Runtime 绑定，但恢复后不会自动重新推理或自动处置候选。无限阻塞 Runtime、任意外部工具副作用、子进程内存和任意旧 run 的隐藏环境等价性仍不保证；详细限制见 [恢复](recovery.md)。
 
 完整多行编辑、Markdown 和工具专门排版、宽字符排版、产品特有交互、断线恢复、资源硬限制与确认式退出清理尚未实现。当前是简单终端原型，不宣称已达到原 Agent 全部交互能力。
 
@@ -311,7 +310,7 @@ NLE 是 AScout 的外部测试 workload，不属于 AScout 实现。下面描述
 
 `examples/nle-runtime-bridge.py` 在不修改通用 Runtime 契约的前提下，把 NLE 的公开 `reset`／`step` 能力包成 JSON Lines workload 接口。它支持建立、增加世界引用、执行一步、读取最近公开观测、恢复、终止和清理，也提供 `invoke` 工具入口：`nle_action` 返回可读摘要和结构化 evidence，`nethack_guide` 读取官方 Guidebook。它不读取隐藏地图或 NLE 内部状态。`branch` 为新 Environment 保留同一世界的引用；Environment 身份与生命周期由 NleBackend 分别管理。
 
-NLE workload 保持单世界方案，不改变 control plane 的 Branch→Environment 独占绑定；Candidate 创建仍必须得到不同的 Environment id。NleBackend 声明 `branch_environment: true`，表示建立独立身份与生命周期，不表示复制世界。暂停一个 Environment 不暂停其他引用；终止或清理一个引用不销毁其他使用者的世界，最后一个引用释放时才关闭世界。保存恢复继续按唯一世界记录 seed 与公开动作历史，重建世界后恢复各 Environment 原身份和生命周期。Runtime 内部如何组合 Backend instance 不暴露给 control plane。Candidate 的动作在 Instrumentation 被暂存，Promote 前不进入环境；这是该 workload 的共享资源约束，不是 AScout 核心的自动隔离保证。动作前可配置固定延迟（`action_delay_seconds`），用来模拟慢动作并把投机推理的窗口显性化。种子必须通过 `env.unwrapped.seed(seed)` 再 `reset()` 设置；NLE 忽略 `reset(seed=...)`。Agent 权限和 Policy 准入不由这个 bridge 代替。
+NLE workload 保持单世界方案，不改变 control plane 的 Branch→Environment 独占绑定；Candidate 创建仍必须得到不同的 Environment id。NleBackend 声明 `branch_environment: true`，表示建立独立身份与生命周期，不表示复制世界。暂停一个 Environment 不暂停其他引用；终止或清理一个引用不销毁其他使用者的世界，最后一个引用释放时才关闭世界。Runtime 内部如何组合 Backend instance 不暴露给 control plane。Candidate 的动作在 Instrumentation 被暂存，Promote 前不进入环境；这是该 workload 的共享资源约束，不是 AScout 核心的自动隔离保证。动作前可配置固定延迟（`action_delay_seconds`），用来模拟慢动作并把投机推理的窗口显性化。种子必须通过 `env.unwrapped.seed(seed)` 再 `reset()` 设置；NLE 忽略 `reset(seed=...)`。Agent 权限和 Policy 准入不由这个 bridge 代替。
 
 Rust 的 `NleBackend` 通过已有 `Backend` 接口调用该 bridge。运行时 Adapter 配置使用 `"backend": "nle"`、Python 解释器和 bridge 路径。Runtime 在握手中声明 `nle_action` 和 `nethack_guide` 工具；control plane 为每个 Branch 维护独占 Environment，用通用 `tool_context` 查询预测上下文；工具执行由 Instrumentation 经独立连接直接请求 Runtime。NLE backend 的 `invoke_tool` 返回 `result` 与 Policy 匹配证据 `evidence`，两者都只含公开观察。游戏观察的摘要和 `Guidebook` 章节由 bridge 生成，`NleBackend` 只转发；control plane 不解析 `blstats`、`chars` 或 `message`。
 
@@ -341,7 +340,7 @@ EOF
 
 ### control plane 等待点接入（当前实现）
 
-control plane 收到投机准入请求后按 Policy 创建 Candidate，并用 `tool_context` 查询预测上下文。`launch=true` 通过 `ResolvePending` 的 `phase: execute` 放行原权威调用，`false` 则保持执行前等待，不是先执行再延迟读取结果。Pi 通过 ASC-Proxy 的独立执行连接请求 Runtime，真实 `result` 沿原工具调用返回；Instrumentation 上报 action outcome 与 `evidence`，供 control plane 和 Policy 匹配使用。control plane 不发送工具 Invoke、不把真实工具结果注入等待器，也不识别 `nle_action` 或动作编号。
+control plane 收到投机准入请求后按 Policy 创建 Candidate，并用 `tool_context` 查询预测上下文。`launch=true` 通过 `ResolvePending` 的 `phase: execute` 放行原真实调用，`false` 则保持执行前等待，不是先执行再延迟读取结果。Pi 通过 ASC-Proxy 的独立执行连接请求 Runtime，真实 `result` 沿原工具调用返回；Instrumentation 上报 action outcome 与 `evidence`，供 control plane 和 Policy 匹配使用。control plane 不发送工具 Invoke、不把真实工具结果注入等待器，也不识别 `nle_action` 或动作编号。
 
 eager 路径的顺序是：
 
@@ -350,14 +349,14 @@ eager 路径的顺序是：
 → Policy 用当前公开观测枚举该动作可能的结果
 → 每个结果建立 Candidate Branch（Environment 独占，backend 内共享游戏世界）
 → Candidate 在假设结果下推演一步；它的工具调用被暂存
-→ launch 放行原权威调用，由 Instrumentation 直接请求 Runtime 执行工具
+→ launch 放行原真实调用，由 Instrumentation 直接请求 Runtime 执行工具
 → 公开观察作为真实结果返回
 → 原工具调用返回，Instrumentation 上报 ActionFinished
 → Policy match
 → Promote 或 Discard
 ```
 
-Candidate 在 Promote 前可推进推理，游戏工具调用在 effect 闸门等待，不改变世界；接受时 Promote 候选并放行其后续调用，拒绝时丢弃。speculative-first 则先保持原权威调用不执行：候选被接受后取消旧父调用，全部候选不可接受时原调用放行一次；不向旧调用注入候选结果。因此被拒绝的候选不会消耗游戏回合。
+Candidate 在 Promote 前可推进推理，游戏工具调用在 effect 闸门等待，不改变世界；接受时 Promote 候选并放行其后续调用，拒绝时丢弃。speculative-first 则先保持原真实调用不执行：候选被接受后取消旧父调用，全部候选不可接受时原调用放行一次；不向旧调用注入候选结果。因此被拒绝的候选不会消耗游戏回合。
 
 Promote 后 control plane 的权威 Branch 切换到 Candidate，旧 Parent Branch 被清理；候选继续使用自己的 Environment，NLE backend 内仍引用同一个游戏世界，不发生世界复制或切换。Discard 清理对应候选；候选在 Promote 前的游戏工具调用保持挂起，不伪造观察。
 
@@ -499,7 +498,7 @@ ASCOUT_RUNTIME_CONFIG=nle-runtime.json \
 
 ### Control Plane 事件处理与状态所有权（2026-11-05）
 
-2026-11-14 目标调整、代码待核查：一个 session 对应一个 AScoutAgent 和一棵 Speculative Tree，task 是 Agent 完成本轮工作并开始等待用户输入前的一轮工作。以下实现记录中的 `task`／`task_id` 命名尚需逐处核查其实际生命周期，不能据其名称推导“一轮工作创建一棵树”。session 建立、多轮输入、树与预算归属、完成事实、物化报告及对外成功报告路径仍需对齐；本轮未核查代码或重跑以下历史验证，不能据此宣称目标已实现。
+2026-11-14 目标调整、代码待核查：一个 Session 对应一棵 Speculative Tree，task 是 Agent 完成本轮工作并开始等待用户输入前的一轮工作。以下实现记录中的 `task`／`task_id` 命名尚需逐处核查其实际生命周期，不能据其名称推导“一轮工作创建一棵树”。session 建立、多轮输入、树与预算归属、完成事实、物化报告及对外成功报告路径仍需对齐；本轮未核查代码或重跑以下历史验证，不能据此宣称目标已实现。
 
 `SpeculativeTree` 直接拥有 Branch 状态、编号、命令回执、等待点及未完成外部操作。`SpeculationCoordinator` 无 task 状态，通过显式传入的树只读事实调用 Policy 函数或 Runtime。树的方法检查并落实操作，Policy 求值器不修改树。
 

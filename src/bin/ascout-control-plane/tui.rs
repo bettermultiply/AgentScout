@@ -148,12 +148,13 @@ impl TuiState {
             content.push_str("Tree — 只读观察\n");
             for (index, branch) in state.tree.branches.values().enumerate() {
                 content.push_str(&format!(
-                    "\n{}  {}  parent={}  {} / {}{}\n",
+                    "\n{}  {}  parent={}  {} / {}{}{}\n",
                     index + 1,
                     branch.branch_id,
                     branch.parent_branch_id.as_deref().unwrap_or("root"),
                     view::role_label(branch.role),
                     view::status_label(branch.status),
+                    view::cleanup_label(branch.cleanup_state),
                     if Some(&branch.branch_id) == state.tree.authority_branch_id.as_ref() {
                         " [当前主对话]"
                     } else {
@@ -368,11 +369,7 @@ impl TuiState {
                 let line = String::from_utf8_lossy(&self.input).to_string();
                 self.input.clear();
                 self.scroll = 0;
-                if line == "/pause" {
-                    let _ = connection.request(Request::Pause);
-                } else if line == "/continue" {
-                    let _ = connection.request(Request::Continue);
-                } else if line == "/ascout" {
+                if line == "/ascout" {
                     self.observing = true;
                     self.events = false;
                     self.selected = None;

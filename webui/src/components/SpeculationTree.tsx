@@ -12,7 +12,7 @@ import {
   type NodeTypes,
 } from '@xyflow/react'
 import '@xyflow/react/dist/style.css'
-import { statusLabel, type TaskState } from '../fold'
+import { cleanupStateLabel, statusLabel, type TaskState } from '../fold'
 import { LatestIcon } from '../icons'
 import { callDetailLines, type TreeTuning } from '../tree'
 import { buildTree, type TreeGraph } from './treeGraph'
@@ -187,7 +187,7 @@ function TreeCanvas({ graph, tuning, onTuning }: { graph: TreeGraph; tuning: Tre
       {hover && hovered ? createPortal(
         <div className="node-tooltip node-tooltip-float tooltip-below" role="tooltip"
           style={{ left: Math.max(0, Math.min(hover.x, window.innerWidth - 350)), top: hover.y + 10 }}>
-          <span>{hovered.branch.branchId} · {statusLabel(hovered.branch.status)}</span>
+          <span>{hovered.branch.branchId} · {statusLabel(hovered.branch.status)}{hovered.branch.cleanupState !== 'not_needed' && ` · ${cleanupStateLabel(hovered.branch.cleanupState)}`}</span>
           {hoverFork?.chance ? <span>Chance {hoverFork.chance.chanceId} · {hoverFork.chance.toolName ?? '未上报'}</span> : null}
           {hoverFork && hoverFork.candidateBranchIds.length > 1 ? <>
             <span>候选 Branch（点击枝或叶茎查看）</span>

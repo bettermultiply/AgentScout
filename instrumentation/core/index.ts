@@ -36,8 +36,6 @@ export type ExecutionPoint = {
     admissionFacts?: Record<string, unknown> | (() => Record<string, unknown>);
     collectYield?: () => boolean;
     signal?: AbortSignal;
-    /** Reconnect an already admitted hook; do not count or admit it twice. */
-    admitted?: boolean;
 };
 
 export type Disposition =
@@ -112,8 +110,6 @@ export type Interposer = {
     gate: BranchGate;
     actions: ActionHold;
     releaseAll(): void;
-    snapshot(): unknown;
-    restore(record: any): void;
     hasPredictor(branch: string): Promise<boolean>;
 };
 
@@ -283,37 +279,6 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
             return policies.get(branch)?.has_predictor === true;
         },
 
-        snapshot() {
-            return {policies:[...policies],gate:gate.snapshot(),actions:actions.snapshot(),
-                progress:structuredClone([...progress]),countedHooks:[...countedHooks]};
-        },
-
-        restore(record) {
-            for(const [branch,artifact] of record.policies)setPolicy(branch,artifact);
-            gate.restore(record.gate ?? []);
-            actions.restore(record.actions ?? []);
-            // Migrate snapshots written before the shared gate.
-            for (const branch of record.effectHolds ?? []) {
-                gate.block(branch, 'effect_gate', undefined, 'tool');
-                progress.set(branch, newProgress(undefined, true));
-            }
-            for (const branch of record.pauseHolds ?? []) gate.block(branch, 'rebalanced');
-            for (const [branch, count] of record.hookCounts ?? []) branchProgress(branch).hookCount = count;
-            for (const [branch, value] of record.progress ?? []) {
-                value.state.tool_counts = Object.assign(Object.create(null), value.state.tool_counts);
-                if (value.roundOpen === undefined) {
-                    // Legacy snapshots stored action counts and only a bounded action history.
-                    value.roundOpen = false;
-                    value.state.steps_completed = value.modelInferences || Number(value.toolExecutions > 0);
-                }
-                progress.set(branch, value);
-            }
-            for (const branch of record.extentHolds ?? []) {
-                if (progress.get(branch)?.state.is_candidate) gate.block(branch, 'extent_reached');
-            }
-            for(const key of record.countedHooks)countedHooks.add(key);
-        },
-
         async control(command) {
             const branch = command.branch_id;
             switch (command.command) {
@@ -434,7 +399,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
             const policyReasons: GateReason[] = ['effect_gate', 'extent_reached'];
             await gate.waitUntilClear(owner, signal, scope, policyReasons);
             if (rebalanced) await report({message:'branch_resumed', branch_id:owner});
-            if (!point.admitted && managed && !gate.has(owner, 'extent_reached')) await extentGate(point, branch);
+            if (managed && !gate.has(owner, 'extent_reached')) await extentGate(point, branch);
             await gate.waitUntilClear(owner, signal, scope, ['effect_gate']);
             const effectBlocked = effectful && await effectGate(point);
             if (effectBlocked) await gate.waitUntilClear(owner, signal, scope);
@@ -443,7 +408,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                 await actions.wait(owner, actionId, point.actionKind, signal);
                 return {kind:'allow'};
             }
-            if (point.admitted || !managed) return { kind: 'allow' };
+            if (!managed) return { kind: 'allow' };
 
             const admit = typeof point.admit === 'function' ? point.admit() : point.admit;
             const artifact = policies.get(owner);

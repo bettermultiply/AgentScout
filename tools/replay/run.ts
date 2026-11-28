@@ -16,7 +16,6 @@ if (!piRoot) throw Error('usage: node tools/replay/run.ts SOURCE_RUN PI_ROOT [--
 const source = fs.realpathSync(sourceArg);
 const insideSource = (file: string) => file === source || file.startsWith(source + path.sep);
 if (options.some(x => ['--model','--models','--resume'].includes(x))) throw Error('Replay selects its local model and requires a new run');
-if (options.includes('--policy-artifact')) throw Error('Policy artifacts are only used to resume their own session');
 if (!options.includes('--policy')) throw Error('Supply --policy NAME for the new replay session');
 const runtimeIndex = options.indexOf('--runtime');
 if (runtimeIndex < 0 || !options[runtimeIndex + 1]) throw Error('Supply --runtime explicitly for the new environment');

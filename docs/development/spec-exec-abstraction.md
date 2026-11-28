@@ -134,8 +134,8 @@ Edge、Proposal、验证和处置已能表达这些算法的多数局部决策�
 | [Speculate While You Reason](https://arxiv.org/abs/2607.25816) | 同模型双模式预测下一调用，主模式独立产出真实调用，名称和参数匹配后复用；训练交替优化两模式 | 自预测可作为 `predict` 实现，真实调用来自 `launch` 路径，精确 `match` 和结果 `Salvage` 有对应意图 | 已完成的自预测工具结果可经接受裁决与 `Salvage` 移交；共享 KV 的性能能力及联合 RL 不是现有底座自动提供的能力 |
 | [AOSpec](https://arxiv.org/abs/2608.00881) | 隔离运行当前或远期动作；真实动作到来后同时核对动作和执行前环境版本；真实 observation 精确匹配后保留 actor 生成 | 当前动作可对应 action Edge，observation 对应下一 Edge；`match_context` 原则上可带环境事实，`effect` 可隔离写入 | 单步组合和 observation 路线可表达；动作加执行前版本需 Contract 提供事实（§8.9 第 3 项）；远期 fork 跨中间裁决存活与 §4.5 的 sibling 失效规则冲突（§8.9 第 2 项） |
 | [DynBranch](https://arxiv.org/abs/2609.31047) | 路由未定时运行候选子图；选择和精确、新鲜需求共同授权消费；确认结果可跨请求复用；独立 offer 可继续保留 | `predict/select/effect/match/dispose` 可表达单 task 内的互斥分支提前执行；原调用跳过与受控结果交付有接入点 | 单 task 内互斥候选可表达；跨 task 缓存和 dormant offer 不在现有 Tree 生命周期（§8.9 第 6 项）；独立 offer 与 §4.5 的 sibling 失效冲突（§8.9 第 2 项）；读集合新鲜度缺 Contract（§8.9 第 3 项） |
-| [LEAP](https://arxiv.org/abs/2610.02670) | 小模型在环境副本上生成多步；target 在各假设前缀上并发生成；按前缀顺序接受，并采用首个纠正动作或 bonus；接受环境不重跑工具 | 每步 action 可为 Proposal；嵌套 AssumptionSet 可表示前缀；每条 Edge 的 `launch` 在所属候选上下文取得 target 结果；`match` 精确比较 | 逐步 Edge 加嵌套可表达前缀；target 作为 Authority 提供每步真值；接受环境不重跑工具可由 candidate 状态采用表达。剩余是批量验证拆分（§8.9 第 4 项）、每步状态保留和并发 target 调用能力；不需要另一套轨迹树 |
-| [ObsSpec](https://arxiv.org/abs/2610.15246) | 真实动作执行中预测 observation；提前生成后续动作；匹配前不执行下一真实动作；错误则丢弃相关生成 | 工具返回值为 Proposal，真实工具为权威来源，`extent/effect` 限制在生成边界，精确 `match` 后 Salvage/Promote，错误依赖级联清理 | 预测、匹配和剪枝最贴合；真实工具是 Authority，预测 observation 是 Proposal，后续生成是 candidate；采用生成进展时必须保留真实工具完成后的环境。只需明确依赖和清理；RL 训练、token mask 和模型更新由外部训练系统提供 |
+| [LEAP](https://arxiv.org/abs/2610.02670) | 小模型在环境副本上生成多步；target 在各假设前缀上并发生成；按前缀顺序接受，并采用首个纠正动作或 bonus；接受环境不重跑工具 | 每步 action 可为 Proposal；嵌套 AssumptionSet 可表示前缀；每条 Edge 的 `launch` 在所属候选上下文取得 target 结果；`match` 精确比较 | 逐步 Edge 加嵌套可表达前缀；target 调用提供每步真实结果；接受环境不重跑工具可由 candidate 状态采用表达。剩余是批量验证拆分（§8.9 第 4 项）、每步状态保留和并发 target 调用能力；不需要另一套轨迹树 |
+| [ObsSpec](https://arxiv.org/abs/2610.15246) | 真实动作执行中预测 observation；提前生成后续动作；匹配前不执行下一真实动作；错误则丢弃相关生成 | 工具返回值为 Proposal，真实工具调用提供对照结果，`extent/effect` 限制在生成边界，精确 `match` 后 Salvage/Promote，错误依赖级联清理 | 预测、匹配和剪枝最贴合；真实工具调用提供结果，预测 observation 是 Proposal，后续生成是 candidate；采用生成进展时必须保留真实工具完成后的环境。只需明确依赖和清理；RL 训练、token mask 和模型更新由外部训练系统提供 |
 | [SpecAgent](https://arxiv.org/abs/2610.21463) | weak 执行真实读、停在首个写；strong 一次审核返回最长可接受前缀及修正；纯读 K 步无需审核即提交 | 结构化 Proposal、`extent`、写前 `effect=block`、`launch=false` 与 validator 可表达大部分决策；Fidelity 允许弱于逐步轨迹等价 | 真实读可作 PURE 共享环境执行，首个写用 `effect=block` 停住；validator 可做前缀审核；纯读免审是明确的接受规则。剩余是批量证据拆分（§8.9 第 4 项）、修正动作归属和 weak／strong 执行配置（§8.9 第 5 项），不是任意写后回滚问题 |
 
 补充论文事实，避免兼容性判断建立在过强假设上：
@@ -162,7 +162,7 @@ Edge、Proposal、验证和处置已能表达这些算法的多数局部决策�
 
 单次裁决只接受一个候选。纯结果复用和带状态变更的复用需要分别确认结果依据及状态依赖。当前实现范围见 [Runtime 生命周期](runtime-lifecycle.md#full-与-part-接受)。
 
-**受影响文档**：mental-model §2–3、design-model §2.1/§3.1、Policy dispose、Branch resolution/accept、Instrumentation 返回路径与效果约束。Runtime 环境接口是否要变，须在确定具体复用语义后再判断，不先增加私有操作。
+**受影响文档**：mental-model §2–3、design-model §2.1/§3.1、Policy dispose、Branch resolve/accept、Instrumentation 返回路径与效果约束。Runtime 环境接口是否要变，须在确定具体复用语义后再判断，不先增加私有操作。
 
 #### 2. 如何验证并采用一段轨迹的前缀，而不误用后面的结果？
 
@@ -173,7 +173,7 @@ Edge、Proposal、验证和处置已能表达这些算法的多数局部决策�
 - LEAP、ISP、DSP 在假设前缀上调用 target；该 target 对当前局部动作的结果是真实模型执行，但仍以祖先 Proposal 为前提。
 - SpecAgent 一次审核返回前缀长度和修正，SMC 则以锚点确认加模式检查接受后续动作；两者不是逐步强模型精确生成。
 
-`policy-decisions.md` §2.6 允许比较 Proposal 输出及行为影响，也允许 validator；§4.2 已有前缀假设确认后后代保留的机制，因此不能断言“树结构不支持前缀”。但 `MatchResult` 只有 verdict 和 score，没有明确的前缀裁决如何拆成多个受控决定；验证依据本身的 AssumptionSet、可见性和失效规则也未单独规定。`branch-semantics.md` §4.4 主要描述 Proposal 与实际 outcome 兼容，和无 Authority 的 validator 路线尚未完全对齐。
+`policy-decisions.md` §2.6 允许比较 Proposal 输出及行为影响，也允许 validator；§4.2 已有前缀假设确认后后代保留的机制，因此不能断言“树结构不支持前缀”。但 `MatchResult` 只有 verdict 和 score，没有明确的前缀裁决如何拆成多个受控决定；验证依据本身的 AssumptionSet、可见性和失效规则也未单独规定。`branch-semantics.md` §4.4 主要描述 Proposal 与实际 outcome 兼容，和仅依靠 validator 路线尚未完全对齐。
 
 **反例**：p1→p2→p3，各步 target 并发给出 t1、t2、t3。t2 是在 p1 上算出的，不可在 p1 被否定后拿到真实路径上继续使用；若 p1 接受而 p2 拒绝，则应保留 p1 对应的状态，并用此时有效的 t2 纠正，不能留下包含 p2/p3 错误修改的最新环境。单个整块 compatible/incompatible 不足以交代这些转换。
 
@@ -187,7 +187,7 @@ Edge、Proposal、验证和处置已能表达这些算法的多数局部决策�
 
 **涉及算法**：DynBranch 最直接；Memory 的跨 task 经验与它有关，但不是同一种状态。
 
-`branch-semantics.md` §1 将 identity、handle、capability 和 resolution 限定在一棵 Tree 内；`policy-decisions.md` §2.8–2.9 的调度范围为同一 AScoutAgent。一个 session 内多轮 task 共用树，但这本身不证明 DynBranch 已确认结果在后续请求中的消费已实现。现有 Outcome 复用方向和 Ledger 记录尚未规定跨 task 的结果访问授权、寿命与失效；相关能力仍需核查。
+`branch-semantics.md` §1 将 identity、handle、capability 和 resolve 限定在一棵 Tree 内；`policy-decisions.md` §2.8–2.9 的调度范围为同一 Session。一个 session 内多轮 task 共用树，但这本身不证明 DynBranch 已确认结果在后续请求中的消费已实现。现有 Outcome 复用方向和 Ledger 记录尚未规定跨 task 的结果访问授权、寿命与失效；相关能力仍需核查。
 
 **建议，尚未批准**：保留 Tree 和 Branch 的 task 所有权。跨 task 复用若纳入范围，应仅通过明确受控的结果移交／保存，而不是共享活的 Branch、Agent context 或未清空假设的数据。至少核对完整输入、模型与执行版本、状态读依赖、新鲜度、访问权限、保留期限、取消与资源归属；TTL 和参数相等不足以代替这些条件。也可明确将跨 task 缓存交给外部服务，AScout 只校验当前消费的依据与保证，不必自行实现缓存平台。
 
@@ -285,8 +285,8 @@ W&D、AsyncFC、Execution Edits 和 Tracking State Footprints 仍按 survey 作�
 | 2 | `j` 时刻提前算 `j+3` 的动作；`j+1` 接受了另一个候选，而 `j+3` 的结果并不依赖被拒 Proposal | §4.5 规定 Accept 后旧 parent 和 candidate 的 sibling subtrees 失效；AOSpec／DynBranch 要让独立提前结果活到自己的 Edge | 正式条款与论文行为冲突，是真正的模型问题 | **暂按 A（不覆盖 independent offer）**：保守，只支持落在被接受路径上的前缀。备选 B：扩展，允许不依赖被拒 Proposal、执行前状态版本仍匹配的候选继续存活，并在自己的 Edge 上重新参与 `match`／`dispose` | A 只改范围和 survey 表述，不改模型。B 会动 Branch 生命周期、sibling 清理、single-winner、AssumptionSet、状态版本和资源所有权，必须单独设计、实现和测试 |
 | 3 | AOSpec 的动作加执行前环境版本；DynBranch 的读集合新鲜度；TomasuLLM 的实际读依赖 | runtime proxy 只声明隔离属性，不提供状态版本、读集合或新鲜度；现有 command 粒度语义只有 workspace revision，不是通用状态版本 | 能力契约缺口 | 把状态版本和读集合做成可选能力；Policy 需要时由 Contract 校验，后端没有就拒绝或明确降级；`match` 的 evidence 携带这些事实及其来源 | 改 runtime proxy Contract、Capability View 和 `match` 输入；Branch 语义不变。实现需要后端配合，不能只靠 control plane 推断 |
 | 4 | LEAP 一次验证 `k+1` 个上下文；SpecAgent 返回 `(j, reason, replacement)`；SMC 一次接受宏 | `MatchResult` 是开放的，但没有规定一次批量结果如何拆成每条 Edge 的确认／拒绝，也没有规定验证证据自身携带哪些未决 Proposal 依赖 | 规则缺口，不是结构不支持 | **方向：不新增批量原语**：`match`／`dispose` 保持逐 Edge，由 Policy 在一次审核后把结果分发；机制按前缀顺序逐条确认／拒绝，再采用对应状态。需补修正动作入口和证据依赖；确有必要时再给 evidence 增加结构化前缀字段 | 主要改 `policy-decisions.md` §2.6／§4.2 的说明；可能扩展 `MatchResult`／validator 契约。不改树，不新增 Decision |
-| 5 | SpecAgent／LEAP 的 weak–strong；Skim 的快路径执行器 | `predict` 可以用小模型，但候选 Branch 的执行配置没有声明位置；文档没有说明候选能否使用不同的模型、prompt、工具集或执行器 | 能力契约缺口 | 在 candidate／Instance 上声明执行配置，由 Contract 和 Fidelity 校验；`predict` 仍只负责生成 Proposal | 改 Instrumentation、Contract、Instance metadata 和 Fidelity 校验；Edge／Branch／九类 Decision 不变 |
-| 6 | DynBranch 跨 task 缓存已确认结果 | Branch identity、handle、capability 和 resolution 限定在一棵 Tree 内，同 session 的多轮 task 共用树；Outcome 跨 task 消费的授权、寿命和失效规则仍待核查 | 结果复用契约缺口 | 核查后续 task 消费已确认结果的依据、授权与有效性，不以共用树代替结果复用保证 | 若要在 AScout 内置，仍需明确结果存储、授权和寿命契约 |
+| 5 | SpecAgent／LEAP 的 weak–strong；Skim 的快路径执行器 | `predict` 可以用小模型，但候选 Branch 的执行配置没有声明位置；文档没有说明候选能否使用不同的模型、prompt、工具集或执行器 | 能力契约缺口 | 在 候选 Branch 上声明执行配置，由 Contract 和 Fidelity 校验；`predict` 仍只负责生成 Proposal | 改 Instrumentation、Contract、Branch 执行元数据 和 Fidelity 校验；Edge／Branch／九类 Decision 不变 |
+| 6 | DynBranch 跨 task 缓存已确认结果 | Branch identity、handle、capability 和 resolve 限定在一棵 Tree 内，同 session 的多轮 task 共用树；Outcome 跨 task 消费的授权、寿命和失效规则仍待核查 | 结果复用契约缺口 | 核查后续 task 消费已确认结果的依据、授权与有效性，不以共用树代替结果复用保证 | 若要在 AScout 内置，仍需明确结果存储、授权和寿命契约 |
 | 7 | Cost-aware／B-PASTE 的 DAG fan-in、共享子图 | 当前是树；多个消费者共享同一份中间结果需要重复计算，或需要另一套执行模型 | 范围边界 | 明确不覆盖，或以后单独扩展 DAG；不能把 beam 子图共享说成已有能力 | 不改模型；扩 DAG 会改变树、single-winner 和依赖语义，是另一套执行模型 |
 | 8 | ISP 的候选预览、Speculative Interaction Agents 的持续交互；SPORK D3／KV；TomasuLLM 的完全乱序提交 | 当前只向用户呈现权威主线；engine plane 已由 D-013 排除；乱序提交／rebase 超出 Branch replacement 的明确语义 | 范围边界 | 分别保持不覆盖，或用更保守的串行屏障退化；需要时单独设计 | 不改现有模型；不能因论文依赖这些能力就默认扩大 AScout |
 
@@ -294,8 +294,8 @@ W&D、AsyncFC、Execution Edits 和 Tracking State Footprints 仍按 survey 作�
 
 - 不能说“树不支持前缀”：逐步 Edge 加嵌套 Branch，再配合 §4.7 的后代重挂，可以表达“接受前两步、丢掉第三步以后”；问题是批量证据拆分和每步状态保留，不是树结构本身。
 - 不能说“SpecAgent 需要任意写后回滚”：它的真实读是 PURE，首个写是 held；可以建模为共享环境中的 candidate 读，加 `effect=block` 的首个写。问题是 weak／strong 执行配置和 `(j, reason, replacement)` 的归属。
-- 不能说“LEAP 需要另一套轨迹树”：每步一个 Edge、target 作为 Authority、按前缀 Accept 就能表达；问题是并发 target 调用、每步环境状态和批量结果拆分。
-- ObsSpec 是七项中最贴合的：真实工具是 Authority，预测 observation 是 Proposal，后续生成是 candidate；`match`／discard 正好对应。
+- 不能说“LEAP 需要另一套轨迹树”：每步一个 Edge、由 target 调用提供真实结果、按前缀 Accept 就能表达；问题是并发 target 调用、每步环境状态和批量结果拆分。
+- ObsSpec 是七项中最贴合的：真实工具调用提供结果，预测 observation 是 Proposal，后续生成是 candidate；`match`／discard 正好对应。
 - Memory 的跨 task 记忆是预测器输入，不是结果复用；不需要因此把记忆实体放进底座。
 
 #### 建议顺序

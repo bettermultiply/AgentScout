@@ -92,7 +92,7 @@ for line in sys.stdin:
     }
 
     #[test]
-    fn shared_world_lifecycles_and_single_backend_participants_survive_recovery() {
+    fn shared_world_lifecycles_and_single_backend_participants() {
         let root = tempfile::tempdir().unwrap();
         let bridge = root.path().join("bridge.py");
         std::fs::write(&bridge, r#"
@@ -110,10 +110,6 @@ for line in sys.stdin:
         else: reply['observation']={'visible':True}
     elif op=='terminate': states[name]='terminated'
     elif op=='cleanup': worlds.pop(name,None); states[name]='cleaned'
-    elif op=='save':
-        with open(r['path'],'w') as f: json.dump({'environments':worlds,'environment_states':states},f)
-    elif op=='load':
-        with open(r['path']) as f: data=json.load(f); worlds=data['environments']; states=data['environment_states']; reply['states']=states
     print(json.dumps(reply),flush=True)
 "#).unwrap();
         let config = NleConfig {
@@ -141,27 +137,19 @@ for line in sys.stdin:
         runtime
             .operate("parent", &["observe".into()], &CancelHandle::default())
             .unwrap();
-        let save = root.path().join("runtime.json");
-        runtime.save_runtime(&save).unwrap();
-        let restored = make();
-        restored.load_runtime(&save).unwrap();
-        assert_eq!(restored.state("parent"), Some(EnvironmentState::Available));
-        assert_eq!(restored.state("child"), Some(EnvironmentState::Suspended));
-        restored.resume("child").unwrap();
-        restored.terminate("parent").unwrap();
-        restored.cleanup("parent").unwrap();
-        restored
+        assert_eq!(runtime.state("parent"), Some(EnvironmentState::Available));
+        assert_eq!(runtime.state("child"), Some(EnvironmentState::Suspended));
+        runtime.resume("child").unwrap();
+        runtime.terminate("parent").unwrap();
+        runtime.cleanup("parent").unwrap();
+        runtime
             .operate("child", &["observe".into()], &CancelHandle::default())
             .unwrap();
-        let again = root.path().join("again.json");
-        restored.save_runtime(&again).unwrap();
-        let final_runtime = make();
-        final_runtime.load_runtime(&again).unwrap();
         assert_eq!(
-            final_runtime.state("parent"),
+            runtime.state("parent"),
             Some(EnvironmentState::Cleaned)
         );
-        final_runtime
+        runtime
             .operate("child", &["observe".into()], &CancelHandle::default())
             .unwrap();
     }
@@ -377,22 +365,6 @@ fn error(error: impl std::fmt::Display) -> BackendError {
 impl Backend for NleBackend {
     fn acceptance_state_is_shared(&self) -> bool {
         true
-    }
-    fn save_runtime(&self, path: &std::path::Path) -> Result<(), BackendError> {
-        self.request(json!({"op":"save", "path":path,
-            "environment_states": &*self.states.lock().unwrap()}))?;
-        Ok(())
-    }
-
-    fn load_runtime(&self, path: &std::path::Path) -> Result<(), BackendError> {
-        let record: Value =
-            serde_json::from_slice(&std::fs::read(path).map_err(error)?).map_err(error)?;
-        let saved_states: HashMap<String, EnvironmentState> =
-            serde_json::from_value(record["environment_states"].clone()).map_err(error)?;
-        let response = self.request(json!({"op":"load", "path":path}))?;
-        let states = serde_json::from_value(response["states"].clone()).unwrap_or(saved_states);
-        *self.states.lock().unwrap() = states;
-        Ok(())
     }
     fn capabilities(&self) -> RuntimeCapabilities {
         Self::capability_declaration()

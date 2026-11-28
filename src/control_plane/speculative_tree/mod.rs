@@ -25,23 +25,31 @@ pub use actions::{ControlActions, ControlOperation, ControlResult, ToolPending};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchStatus {
-    Created,
+    #[serde(alias = "created")]
     Running,
     Blocked(BlockedReason),
     Finished,
     Promoting,
     Promoted,
-    Discarding,
+    #[serde(alias = "discarding", alias = "cleaning", alias = "cleaned")]
     Discarded,
-    Cleaning,
-    Cleaned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CleanupState {
+    #[default]
+    NotNeeded,
+    Pending,
+    Done,
+    Failed,
 }
 
 impl BranchStatus {
     pub fn is_live_candidate(self) -> bool {
         matches!(
             self,
-            Self::Created | Self::Running | Self::Blocked(_) | Self::Finished
+            Self::Running | Self::Blocked(_) | Self::Finished
         )
     }
 
@@ -56,11 +64,8 @@ impl BranchStatus {
         matches!(self, Self::Running | Self::Promoted | Self::Blocked(_))
     }
 
-    pub fn is_discarding_or_later(self) -> bool {
-        matches!(
-            self,
-            Self::Discarding | Self::Discarded | Self::Cleaning | Self::Cleaned
-        )
+    pub fn is_discarded(self) -> bool {
+        self == Self::Discarded
     }
 }
 
@@ -181,7 +186,7 @@ pub struct BranchRecord {
     #[serde(default)]
     pub(crate) startup_deadline: Option<u64>,
     #[serde(default)]
-    pub(crate) cleanup_failed: bool,
+    pub(crate) cleanup_state: CleanupState,
     #[serde(default)]
     pub(crate) execution_state: BranchExecutionState,
 }
@@ -191,8 +196,13 @@ impl BranchRecord {
         self.role == BranchRole::Candidate && self.status.is_live_candidate() && self.chance_id.is_some()
     }
 
+    pub(crate) fn is_decidable(&self) -> bool {
+        self.execution_state.agent != AgentExecutionState::StartRequested && self.status.is_decidable()
+    }
+
     pub(crate) fn is_running_candidate(&self) -> bool {
         self.role == BranchRole::Candidate
+            && self.execution_state.agent != AgentExecutionState::StartRequested
             && (self.status == BranchStatus::Running
                 || self.status == BranchStatus::Finished && self.execution_state.turn_active)
     }
@@ -325,10 +335,6 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pub(crate) task_branches: Vec<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    policy_binding: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    runtime_binding: Option<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     capability_view: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_policy_digest: Option<String>,
@@ -380,11 +386,7 @@ pub struct SpeculativeTree {
     #[serde(default)]
     stopping: bool,
     #[serde(default)]
-    recovering: bool,
-    #[serde(default)]
     task_finishing: bool,
-    #[serde(default)]
-    recovery_paused_at: Option<u64>,
     #[serde(default)]
     shutdown_deadline: Option<u64>,
     #[serde(default = "first_id")]
@@ -426,8 +428,6 @@ impl SpeculativeTree {
             active_actions: BTreeMap::new(),
             action_facts: BTreeMap::new(),
             task_branches: Vec::new(),
-            policy_binding: None,
-            runtime_binding: None,
             capability_view: None,
             local_policy_digest: None,
             pending_commands: BTreeMap::new(),
@@ -454,9 +454,7 @@ impl SpeculativeTree {
             rebalance_epoch: None,
             extent_disposals: BTreeSet::new(),
             stopping: false,
-            recovering: false,
             task_finishing: false,
-            recovery_paused_at: None,
             shutdown_deadline: None,
             next_generation: 1,
             next_command_id: 1,
@@ -473,9 +471,7 @@ impl SpeculativeTree {
         }
     }
 
-    pub fn bind_execution(&mut self, policy: Value, runtime: Value, capabilities: Value) {
-        self.policy_binding = Some(policy);
-        self.runtime_binding = Some(runtime);
+    pub fn bind_capabilities(&mut self, capabilities: Value) {
         self.capability_revision = self
             .capability_revision
             .checked_add(1)

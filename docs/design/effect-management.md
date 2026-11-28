@@ -62,11 +62,11 @@ Effect Management 处理的是投机执行过程中的某个 operation 环节所
 
 首先，系统识别该 operation 环节可能产生的 Branch-local state、shared observable business change、Outcome 和 operational footprint，并确定它们是否落入 Runtime 的保证范围。纯 Branch-local 且未被 Policy 或 Contract 要求保护的可逆变化，可以继续使用共享执行视图，不要求立即建立独立 Runtime 环境；Instrumentation 识别到需要独立 Branch-local 状态的变化时，必须在变化发生前请求 lazy 创建满足要求的承载。随后，Instrumentation 本地求值 Policy 的 `effect`，结合 Speculation Contract、EffectClass、StateDomain、资源条件和可用执行能力落实处理方式。处理计划除了允许、暂存、转换和补偿，也可以规定在某个效果边界阻塞当前投机执行：分支保留阻塞前的进展，等待后续裁决。只有当 Runtime 无法安全表示该阻塞、无法在接受后继续，或无法在淘汰后清理相关责任时，才必须拒绝相关环节的投机或明确降低整个投机执行过程的保证等级。
 
-伪装执行（`simulate`）建立在暂存之上。Instrumentation 先将真实外部请求暂存在本机，不让请求离开本机；模拟在此基础上返回明确标记来源的临时结果，让 Branch 继续。Branch 被接受后才处理被暂存的真实请求；Branch 被丢弃或前提失效则取消真实请求。模拟结果不会自动变成真实调用。Policy 的 `effect` 决定处理方式，由 Instrumentation 本地求值并落实；被定为模拟的操作交给 Runtime 内的 External Effect Coordinator。不能模拟时，真实请求继续暂存在本机，Branch 不获得模拟结果，而是在效果边界阻塞并保留已完成进展；该 Branch 成为权威后才发出真实请求并继续，丢弃或前提失效则取消请求。不能模拟本身不构成拒绝整个投机的理由。模拟响应不是真实 Authority，也不是真实的观测结果，而是一个未经确认的假设；它必须作为该环节的未验证值参与 AssumptionSet 的确认与否定流程，仍需通过 Authority、validator 或其他明确规则验证后才能被 winner 依赖。若把模拟值静默当作真值使用，后续 step 就会建立在编造的 observation 上，即使 L0 全等匹配也无法掩盖，破坏点发生在验证机制不可见的位置。因此伪装执行只推进 Branch-local 的继续执行；凡由模拟值推导出的共享业务变化仍受 obligation 与 commit barrier 约束，确认前不得释放。Policy 通过 `effect` 决策的 `simulate` 模式选择该方式，选择与合法性检查见 [Policy Decisions](policy-decisions.md) §2.5。
+伪装执行（`simulate`）建立在暂存之上。Instrumentation 先将真实外部请求暂存在本机，不让请求离开本机；模拟在此基础上返回明确标记来源的临时结果，让 Branch 继续。Branch 被接受后才处理被暂存的真实请求；Branch 被丢弃或前提失效则取消真实请求。模拟结果不会自动变成真实调用。Policy 的 `effect` 决定处理方式，由 Instrumentation 本地求值并落实；被定为模拟的操作交给 Runtime 内的 External Effect Coordinator。不能模拟时，真实请求继续暂存在本机，Branch 不获得模拟结果，而是在效果边界阻塞并保留已完成进展；该 Branch 成为权威后才发出真实请求并继续，丢弃或前提失效则取消请求。不能模拟本身不构成拒绝整个投机的理由。模拟响应不是真实的观测结果，而是一个未经确认的假设；它必须作为该环节的未验证值参与 AssumptionSet 的确认与否定流程，仍需通过真实结果、validator 或其他明确规则验证后才能被 winner 依赖。若把模拟值静默当作真值使用，后续 step 就会建立在编造的 observation 上，即使 L0 全等匹配也无法掩盖，破坏点发生在验证机制不可见的位置。因此伪装执行只推进 Branch-local 的继续执行；凡由模拟值推导出的共享业务变化仍受 obligation 与 commit barrier 约束，确认前不得释放。Policy 通过 `effect` 决策的 `simulate` 模式选择该方式，选择与合法性检查见 [Policy Decisions](policy-decisions.md) §2.5。
 
 在执行期间，Branch-local state 按 Policy、Contract 和实际 Runtime 能力进入满足要求的承载环境，并由 Instrumentation 维持 Session 等本地管理上下文；状态可以隔离，也可以在保证允许时共享或采用其他低成本方式。本地文件与进程的隔离由相应 backend 承担；网络外部 API 的模拟由 External Effect Coordinator 与 network backend 协同处理。
 
-当 Authority 或 validator 提供验证依据后，control plane 根据既定决策形成后续处理。满足条件的状态和效果可以随 winner 继续，满足提交条件的暂存效果可以提交；不满足条件、被取消或属于淘汰 Branch 的状态和效果必须取消、清理或按声明的补偿方式处理。结果复用和交付必须通过受控通信完成，不能借此暴露 sibling 的私有状态。Branch 的创建、commit、accept 和 discard 语义由 Branch 语义文档定义；本节只说明这些操作触发的效果处理责任。
+获得真实结果或 validator 的判断后，control plane 根据既定决策形成后续处理。满足条件的状态和效果可以随 winner 继续，满足提交条件的暂存效果可以提交；不满足条件、被取消或属于淘汰 Branch 的状态和效果必须取消、清理或按声明的补偿方式处理。结果复用和交付必须通过受控通信完成，不能借此暴露 sibling 的私有状态。Branch 的创建、commit、accept 和 discard 语义由 Branch 语义文档定义；本节只说明这些操作触发的效果处理责任。
 
 ## 3. 效果处理纪律与状态域
 
@@ -94,7 +94,7 @@ AScout 固定提供以下保证：
 
 - 未满足条件的共享业务变化不会进入保证范围内的最终执行状态。
 - 暂存效果在条件满足前不会被不应看到它的 Branch 观察。
-- 伪装执行产生的模拟响应不会以真实 Authority 或真实观测的身份进入后续语义；它必须明确标记为模拟结果并记录生成来源，作为未验证假设在确认前不驱动 winner 或共享状态。
+- 伪装执行产生的模拟响应不会以真实观测的身份进入后续语义；它必须明确标记为模拟结果并记录生成来源，作为未验证假设在确认前不驱动 winner 或共享状态。
 - 在效果边界阻塞的投机执行会保留阻塞前的进展；该效果在 Branch 被接受前不会发生，Branch 被淘汰时也不会残留。
 - 被淘汰 Branch 的受管状态和效果会被清理、取消或按声明的方式补偿。
 - winner 需要延续的状态和已提交生效的效果不会因 Branch 切换而丢失。

@@ -98,14 +98,13 @@ test(`FS backend recovers original Terminal-Bench files with ${scenario}`,{timeo
   };
     await waitForStatus(e=>e.event==='run_status'&&e.ready===true,'run_status ready');
     while(!fs.existsSync(runPath(root, 'policy.json'))&&Date.now()<sseDeadline){
-     assert.equal(p.exitCode,null,'process exited before policy artifact: '+root);
+     assert.equal(p.exitCode,null,'process exited before policy record: '+root);
      await new Promise(r=>setTimeout(r,20));
     }
-    assert.ok(fs.existsSync(runPath(root, 'policy.json')),'policy artifact exists before prompt: '+root);
-    const policyArtifact=JSON.parse(fs.readFileSync(runPath(root, 'policy.json'),'utf8'));
-   assert.equal(policyArtifact.version,1,'normal YAML startup writes a compiled Policy artifact');
-   assert.equal(typeof policyArtifact.digest,'string');
-   assert.equal(policyArtifact.decisions.predict.policy_config.candidate_model, 'fixture/fast');
+    assert.ok(fs.existsSync(runPath(root, 'policy.json')),'policy record exists before prompt: '+root);
+    const policyRecord=JSON.parse(fs.readFileSync(runPath(root, 'policy.json'),'utf8'));
+   assert.deepEqual(Object.keys(policyRecord).sort(), ['name', 'parameters', 'source']);
+   assert.equal(policyRecord.parameters.predict.candidate_model, 'fixture/fast');
   let leakedBeforePublish=false;
   const watcher=setInterval(()=>{
    if(events().some(e=>e.message==='materialization_started')){clearInterval(watcher);return}

@@ -9,14 +9,13 @@ Runtime 仍在状态目录写入 `tool-plans/<environment>.json`，BaseRuntime �
 - `cargo check --all-targets`、`cargo build --bins`、Pi `asc-proxy.ts/tools.ts` 的定向 `tsc --noEmit` 通过。
 - `cargo test --lib -- --test-threads=1`：212/212 通过，覆盖四条工具／模型启动路径、只放行一次、候选 Promote、暂停消息排队、接收端取消代际和重放窗口。此前默认并行运行 211/212，额外挂载测试报 OverlayFS EBUSY；该测试单独复跑和全库串行复跑均通过，未修改测试断言，也未证明并行冲突已修复。
 当前完整操作回归由 tests/pi-filesystem-tools.mjs 与 tests/pi-asc-proxy.mjs 承载；不依赖原生 SDK 工具实现。
-- 重建后 `node --test --test-concurrency=1 tests/authority-filesystem.mjs tests/recovery-filesystem.mjs tests/recovery-active.mjs`：8/8 通过。最终证据为 `/tmp/opencode/authority-filesystem-e6R7R4`、`/tmp/opencode/recovery-filesystem-Wca7Bk`、`/tmp/opencode/recovery-active-1SafyW`（filesystem）。全部模型响应为本地 fixture。
 - `cargo test --test firecracker_e2e real_microvm_completes_the_full_lifecycle_over_vsock -- --exact --nocapture`：真实 VM 1/1 通过，增加统一执行接收端 write/read/exec 检查。未运行整个 Firecracker 组或模型服务测试。guest 本地回归同时验证二进制文件、2 MiB 流输出和 detached writer 取消。
 
 验证边界见 [Runtime 开发文档](runtime-adapter.md)。内置 FS／Firecracker 尽力终止该操作的进程组，脱离进程组的后代可能存活。独立可执行 backend 由程序接收单操作取消并报告实际终态。旧 SDK 注入实现的通过记录不作为当前实现验收。
 
 当前控制握手核对 `agent_id` 与能力，Tree 校验 Branch/task/action 归属，执行端点检查 Environment 状态、generation 和请求身份窗口。Agent session 是 Product Integration 管理的执行上下文，不是另一个通信对端。这些检查不等于通信凭证认证：当前 ASC-Proxy 没有完整的双向凭证认证或防伪机制，不能以 Unix socket、本地握手或身份窗口推定通用认证授权已完成；相关缺口见 [Gateway 实现核查](gateway.md)。
 
-2026-11-17：完整脚本模型 benchmark 的 match、mismatch、authority_first、fast_failure 均通过；证据分别为 `/tmp/opencode/benchmark-task-gT3UtV`、`/tmp/opencode/benchmark-task-y4bhE3`、`/tmp/opencode/benchmark-task-JaHLiL`、`/tmp/opencode/benchmark-task-JaZYQN`。恢复文件场景通过，证据 `/tmp/opencode/recovery-filesystem-f2BUCi`。provider 在首个流事件前失败时保留 action 身份，供 Pi 随后生成的失败消息关联 Usage；恢复后的运行重新发布当前连接状态，避免历史断开事件阻止 `/continue`。未调用真实模型。
+2026-11-17：完整脚本模型 benchmark 的 match、mismatch、authority_first、fast_failure 均通过；证据分别为 `/tmp/opencode/benchmark-task-gT3UtV`、`/tmp/opencode/benchmark-task-y4bhE3`、`/tmp/opencode/benchmark-task-JaHLiL`、`/tmp/opencode/benchmark-task-JaZYQN`。provider 在首个流事件前失败时保留 action 身份，供 Pi 随后生成的失败消息关联 Usage。未调用真实模型。
 
 执行协议包含接受、增量 output、终态、cancel 和 confirm。取消等待端点接受后转发并等待 backend 返回终态。NLE 工具模拟延迟在 backend 内可取消等待，并用独立动作锁维持共享世界动作顺序，不再占住 bridge 阻塞候选环境创建；请求已进入 bridge 后仍发送取消并等待其终态，动作已进入同步游戏调用时等待调用返回。Branch 取消还调用 holder 的 `drain(cancel:true)`，清理已完成工具留下的后代。确认释放结果正文与增量输出；请求使用已有 `req-N` 连续序号窗口，保留最近身份指纹及未确认操作，超窗旧序号拒绝重放，长期序号缺口或未确认操作占满 1024 槽位时明确拒绝新增操作。回归覆盖连续 1299 个已确认操作，不能将窗口有界理解为终身最多执行 1024 次。
 
@@ -33,11 +32,9 @@ Agent 与 Instrumentation 宿主在所有 BaseRuntime 路径都位于 Branch 隔
 
 四路径回归 `held_authority_four_launch_paths_promote_or_fallback_once` 覆盖工具／模型 × eager／speculative-first × 接受／拒绝的控制状态、执行授权次数、Promote Applied 后父 Discard、无父结果注入及回退一次。它注入 `ControlResult::Disposition`，不是实际 Policy 求值或 Pi SDK 四路径端到端验收。现有 Pi access doubles 覆盖工具执行前等待、独立候选 session、Promote 后执行和各等待点取消；不据此声称模型 held hook 与工具 held hook 的完整矩阵均已端到端验证。
 
-相邻定向检查：`ordinary_prompt_is_queued_while_paused_until_continue`、`cancellation_fences_admission_until_writers_stop_and_old_generation_stays_dead`、`promoting_branch_keeps_its_inflight_model_waiting_point_live` 各一项通过；`cargo test --lib validation -- --test-threads=1` 三项通过；最终 `git diff --check` 通过。未重复父轮完成的 202 lib、37 Pi、7 recovery、6 VM 整组，也未重新运行全目标 check。
 
 speculative-first 在已有 Proposal、launch 已决定且没有在飞 launch 时进入现有 Policy `match/dispose`；没有权威结果时输入为 null，由 Policy 的明确可接受性规则裁决。默认需要真实比较的 Policy 不因此自动具备独立 validator；`Indeterminate` 会保留等待，是否转为 eager 仍由 `launch` 决定。未完成替代模型不伪造 Proposal，候选失败沿 BranchFailed／Discard 收敛并放行父调用。
 
-暂停普通输入只入队，不自动恢复；`/continue` 先恢复原任务，原轮结束后按队列顺序交付消息。恢复时以当前 `execution_accesses` 覆盖 session 和待启动 candidate setup 的旧访问地址；ASC-Proxy 的执行 generation 属于当前 Runtime 端点，重建端点后从其初始 generation 开始，不从保存文件复用。Branch 命令 generation 和执行 generation 是不同协议字段，前者随 Tree 恢复，后者由 `cancel_environment` 的 Runtime 回执更新。
 
 2026-11-17 最终定向复核：`cargo check --all-targets` 无警告通过；`cargo test --lib -- --test-threads=1` 202/202 通过。`cargo test --test firecracker_e2e -- --test-threads=1 --skip codex_starts_and_reaches_the_model_service` 真实 VM 6/6 通过，覆盖生命周期、独立 sibling 快照、退出事件、重试、SSH 和在飞操作中断。模型服务用例排除，因为本轮禁止真实模型请求；早先未排除的整组运行在该用例超时，不能宣称 7/7。fixture 状态目录使用工作区祖先的短 `afc/` 路径，既避开 Unix socket 长度上限，也不把内存快照放入容量不足的 `/tmp` tmpfs。namespace 清理严格接受 `/run/netns` 和 `/var/run/netns` 的缺资源诊断；成功 cleanup 用 backend 回执报告 Cleaned，不依赖可能已移除的 backend 记录。
 
@@ -45,7 +42,6 @@ speculative-first 在已有 Proposal、launch 已决定且没有在飞 launch �
 
 此前 benchmark 独立重跑 4/4：`/tmp/opencode/benchmark-task-YpE6yi`、`/tmp/opencode/benchmark-task-zGiA9N`、`/tmp/opencode/benchmark-task-iZAXXl`、`/tmp/opencode/benchmark-task-0hANuI`；本次未重新执行 benchmark。全仓 `cargo fmt --check` 仍有既有／其他工作差异，原始证据 `/tmp/opencode/instrumentation-fmt-before.log`；只格式化相关 Rust，不批量覆盖共享工作树。
 
-`node --test --test-concurrency=1 tests/authority-filesystem.mjs tests/recovery-active.mjs tests/recovery-filesystem.mjs` 7/7 通过。活跃恢复五场景已连续两组全部通过；最新证据 none `/tmp/opencode/recovery-active-TsQSEH`、retry `/tmp/opencode/recovery-active-RQCi3k`、continue `/tmp/opencode/recovery-active-MV0IBH`、multiple `/tmp/opencode/recovery-active-Rn2sMG`、filesystem `/tmp/opencode/recovery-active-ZAcmf9`。fixture 在实际 before-tool/checkpoint 后、执行前阻塞 sibling，不向生产代码添加 op 编号顺序；continue 场景等 task_completed 后再保存。恢复中的 candidate setup 使用当前 Runtime 下发的 execution access，不复用保存时已失效的 socket。断言保留待决 sibling、候选配对结果及实际动作次数，未放宽重复执行检查。authority 文件测试覆盖后台写者、跨 task 复用、中断和失败重试。
 
 Branch cancellation 与 Execute 使用同一 admission 锁：开始取消时推进 execution generation，关闭新 admission，等待已有操作终态后 drain 写者；成功后开放新 generation，旧 generation 不能复活。drain 失败仍关闭执行，但允许重试 drain，不再永久卡死。确定性回归覆盖活跃操作取消、清理期间新增执行拒绝、drain 失败／重试、延迟旧请求拒绝及存活 authority 的新 task 执行；1299 次确认回归仍通过。
 
@@ -106,7 +102,7 @@ Branch cancellation 与 Execute 使用同一 admission 锁：开始取消时推�
 
 ### 3.1 交互接口（2026-11-16）
 
-目标语义见 [Agent 接入设计](../design/agent-integration.md) §3.1。2026-11-16 已实现：`instrumentation/pi/main.ts` 四处创建 session 后通过共同的 `bindInteraction` 调用 `session.bindExtensions({ uiContext })`，上下文由 `interaction.ts` 提供。`confirm/select/input/editor` 生成 `prompt_id` 并等待 control plane 的回答；AbortSignal、取消、Branch discard/cleanup/abort、恢复暂停及连接退出都结束等待。结束等待一律 resolve 而不 reject：取消、中止、断开都按 Pi RPC 宿主同样的默认答案收尾（`confirm` 为 `false`，其余为 `undefined`），只有不支持的 `custom` 直接 reject。这样扩展拿到的是“未确认／未作答”而非异常，避免未捕获 rejection 终止 Pi 进程；取消之后的结果如何处理仍归 Agent。绑定本身可能触发 `session_start` 提示，因此不占住命令队列；执行等待绑定完成，回答和取消能够独立送达。提示只传文字，答案原样交回 Pi，不增加 Policy Decision 或修改 extent/effect。
+目标语义见 [Agent 接入设计](../design/agent-integration.md) §3.1。2026-11-16 已实现：`instrumentation/pi/main.ts` 四处创建 session 后通过共同的 `bindInteraction` 调用 `session.bindExtensions({ uiContext })`，上下文由 `interaction.ts` 提供。`confirm/select/input/editor` 生成 `prompt_id` 并等待 control plane 的回答；AbortSignal、取消、Branch discard/cleanup/abort及连接退出都结束等待。结束等待一律 resolve 而不 reject：取消、中止、断开都按 Pi RPC 宿主同样的默认答案收尾（`confirm` 为 `false`，其余为 `undefined`），只有不支持的 `custom` 直接 reject。这样扩展拿到的是“未确认／未作答”而非异常，避免未捕获 rejection 终止 Pi 进程；取消之后的结果如何处理仍归 Agent。绑定本身可能触发 `session_start` 提示，因此不占住命令队列；执行等待绑定完成，回答和取消能够独立送达。提示只传文字，答案原样交回 Pi，不增加 Policy Decision 或修改 extent/effect。
 
 命令清单在初始权威 session 的 `bindExtensions` 完成后读取一次：这包括 `session_start` 和随后的 `resources_discover` 资源加载。启动提示先独立发布、可立即回答，不等待清单；执行等待绑定完成，但命令队列不等待提示。清单保存在 Pi 接入进程的 `commandCatalog`，control plane `command_catalog` 保存已发布清单，Ledger 保存 `commands_listed` 供 WebUI/TUI 重连折叠；权威切换不清空、不重取，输入 `/` 只筛选缓存。旧 `get_commands` 入口仅返回缓存，不触发 Pi 资源读取；不引入自动过期或轮询。项保留 `name/description/source/sourceInfo`；生产接入使用原生 inline extension 的公开 `getCommands()`，在绑定与资源发现完成后读取；SDK double 仍可提供 `session.getCommands()` 或原有资源来源。没有硬编码命令表或修改 Pi。选中命令原文交给 session.prompt；Pi 原生终端内建命令不另行复制。
 
@@ -128,7 +124,7 @@ Branch cancellation 与 Execute 使用同一 admission 锁：开始取消时推�
 
 Policy 的 `predict` 通过现有 proposal `payload` 交付预测值。Pi 在实际工具 checkpoint 后追加原生 `toolResult`。支持单个原生 `text`／`image` 块、非空的原生块列表，以及带原生 `content` 列表的结果体。结果体可携带 `isError`、`details`、`usage`、`nestedCalls`、`timestamp`、`durationMs`，调用 ID 和名称取自 checkpoint。没有显式状态时按成功处理，因此布尔 `false` 是成功的文本 `false`。字符串按原样交付，包括描述图像的字符串。其他 JSON 值（包括裸空列表）以 JSON 文本交付；结果体中的 `content: []` 保留为空。模型端的图像支持及请求格式由 Pi provider 决定，原生历史保留块顺序。任意工具专有字段没有通用映射。
 
-`tests/pi-prediction-result.mjs` 通过正常 YAML Policy、control plane、Runtime 和真实 Pi session 接入本地伪 HTTP 模型。回归先复现了结构化结果被保存为 JSON 文本，再验证候选原生历史中的块顺序、失败状态和消息详情，以及下一请求中的文本和图像。同一轮只执行一次权威工具。候选续跑和恢复沿用原生 session 记录，尚未专项验证带图像候选的跨进程恢复。
+`tests/pi-prediction-result.mjs` 通过正常 YAML Policy、control plane、Runtime 和真实 Pi session 接入本地伪 HTTP 模型。回归先复现了结构化结果被保存为 JSON 文本，再验证候选原生历史中的块顺序、失败状态和消息详情，以及下一请求中的文本和图像。同一轮只执行一次权威工具。候选续跑沿用原生 session 记录。
 
 必要状态交接的正确性由机制保证。文件系统可讨论以共同快照为基准，将真实执行的差异合入获胜候选；这只是讨论方向，不是已实现 Backend，也不是通用状态 merge 的授权。
 
@@ -166,10 +162,10 @@ Policy 的 `predict` 通过现有 proposal `payload` 交付预测值。Pi 在实
 
 ## 5. 限制
 
-- 2026-11-16：Pi `custom` 提示立即 reject 并说明不支持；终端组件、主题、状态与编辑器装饰接口仅最小空实现，`notify` 为文字观察事件。AScout TUI 提供 confirm/select/input/editor 回答与取消入口，多行 editor 可用，操作见 [TUI 使用说明](reference-workload.md)。无人回答保持等待，不补默认答案或超时；明确取消才按 Pi 的取消值结束。挂起提示不提供跨崩溃恢复，主动恢复暂停会取消提示。
+- 2026-11-16：Pi `custom` 提示立即 reject 并说明不支持；终端组件、主题、状态与编辑器装饰接口仅最小空实现，`notify` 为文字观察事件。AScout TUI 提供 confirm/select/input/editor 回答与取消入口，多行 editor 可用，操作见 [TUI 使用说明](reference-workload.md)。无人回答保持等待，不补默认答案或超时；明确取消才按 Pi 的取消值结束。挂起提示不提供跨崩溃恢复。
 - 只有 Pi 一个 Product Integration；sub-agent 启动前仍无统一 Hook。
 - effect 只实现 `block` / `deny` 两种最小计划，其他效果模式由独立的效果协调能力承载。
 - extent 计数的是工具执行点的 action 次数，不是模型语义上已完成步骤数；子 Chance 的计数独立于父 Chance。
-- hold 的 Promise 只存在于接入进程内；主动退出保存 hold 所属 Branch 与工具／候选配对描述，跨进程重新建立等待，用户继续后才推进。control plane 仍是 Tree、Chance 和提交资格的唯一权威。实际验收与 backend 边界见 [恢复](recovery.md)。
+- hold 的 Promise 只存在于接入进程内；control plane 仍是 Tree、Chance 和提交资格的唯一权威。
 - 通用层把 control plane 命令落实为 hold 的释放；Product Integration 负责放行或取消原调用，以及候选 session 的创建和接替。候选预测输入不用于替旧父调用完成。
 - `node --test tests/pi-access.mjs` 覆盖 Pi 接入行为，使用伪造 SDK 与手工事件，不调用真实模型；本轮没有新增测试。

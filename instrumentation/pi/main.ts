@@ -1,7 +1,7 @@
 // @ts-nocheck
 import type { ToolCall, ToolResultMessage } from '../../../pi/packages/ai/src/types.ts';
 import { createRequire } from 'node:module';
-import { resolve, dirname, join } from 'node:path';
+import { resolve, join } from 'node:path';
 import * as telemetry from './telemetry.ts';
 import { loadModelRuntime } from './model-runtime.ts';
 import { createInterposer } from '../core/index.ts';
@@ -9,9 +9,6 @@ import { SessionTree } from './session-tree.ts';
 import { Notifications, cleanLegacyNotification, cleanLegacyNotifications } from './notification.ts';
 import { symlinkSync, renameSync, realpathSync, statSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import {save as saveRecovery,load as loadRecovery,checksum} from './recovery.ts';
-import {recoveryBinding,snapshotResources} from './recovery-binding.ts';
-import { readFileSync } from 'node:fs';
 import {AscProxy} from './asc-proxy.ts';
 import {environmentTools} from './tools.ts';
 import { Interaction } from './interaction.ts';
@@ -66,8 +63,7 @@ function openNativeSession(reference) {
     return manager;
 }
 let tree = new SessionTree(nativeReference ? openNativeSession(nativeReference) : SessionManager.create(process.cwd()));
-// Recovery forks the native files and gives them new IDs. Keep the provider key separately.
-let promptCacheSessionId = tree.manager.getSessionId?.() ?? tree.manager.getHeader().id;
+const promptCacheSessionId = tree.manager.getSessionId?.() ?? tree.manager.getHeader().id;
 const nativeTail = nativeReference ? tree.tail(tree.authority) : undefined;
 tree.readOnlyUntilPrompt = Boolean(nativeReference);
 function linkSession(manager = tree.manager) {
@@ -81,7 +77,7 @@ function linkSession(manager = tree.manager) {
     try { renameSync(temporary, sessionFile); }
     finally { rmSync(temporary, {force:true}); }
 }
-if (!nativeReference && !process.env.ASCOUT_LOAD_SESSION) linkSession();
+if (!nativeReference) linkSession();
 const { Type } = require('typebox');
 const args = process.argv.slice(2);
 const socketPath = args.shift();
@@ -98,7 +94,7 @@ type ToolReuse = {
 const reusedToolResults = new Map<string, {source: ToolResultMessage; remainder?: ToolReuse}>();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
-let modelPattern, modelsPath, additionalModels;
+let modelPattern, modelsPath;
 let thinkingLevel = (nativeReference && tree.manager.buildSessionContext().thinkingLevel) || 'low';
 while (args.length) {
     const flag = args.shift(), value = args.shift();
@@ -111,7 +107,7 @@ while (args.length) {
 if (!['off','minimal','low','medium','high','xhigh'].includes(thinkingLevel)) throw Error('Invalid thinking level');
 let modelRuntime, model;
 if (modelPattern || modelsPath) {
-    ({ runtime: modelRuntime, additionalModels } = await loadModelRuntime(() => ModelRuntime.create(), modelsPath));
+    ({ runtime: modelRuntime } = await loadModelRuntime(() => ModelRuntime.create(), modelsPath));
     if (modelPattern) {
     const resolved = resolveCliModel({ cliModel:modelPattern, cliThinking:thinkingLevel, modelRuntime });
     if (resolved.error || !resolved.model) throw Error(resolved.error ?? 'Unknown model');
@@ -140,47 +136,11 @@ const reportedEntries = new Set();
 const candidateWaiters = new Map();
 const branchTasks = new Map();
 const setupTasks = new Map();
-let saving=false;
-const pendingHooks=new Map();
-const suspendedHooks=new Map(), candidateSetups=new Map();
-const reconnectControllers=new Map();
-const interruptedBranches=new Set();
-let recoveryPaused=false;
 const parkedModels=new Set();
 const acceptanceInputs = new Map();
-const paused = () => gate.has(null, 'recovery_pause');
 async function executionBoundary(branch, signal, scope) {
     await gate.waitUntilClear(branch, signal, scope, ['effect_gate']);
     if (cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
-}
-async function waitForPause(){
-    while(paused()){
-        const stable=[...branchTasks.keys()].every(branch=>{
-            const hooks=[...pendingHooks.values()].filter(h=>h.branch===branch);
-            return !hooks.some(h=>h.started)&&(parkedModels.has(branch)||hooks.length>0);
-        });
-        if(stable)return;
-        await new Promise(resolve=>setTimeout(resolve,5));
-    }
-    throw Error('Pause interrupted');
-}
-function captureHooks(){
-    for(const branch of branchTasks.keys())interruptedBranches.add(branch);
-    for(const [id,hook] of pendingHooks){
-        if(hook.started&&!runtimeTools.some(spec=>spec.name===hook.toolCall.name))continue;
-        suspendedHooks.set(id,{...hook,admitted:checkpoints.has(id)});
-    }
-    for(const [branch,session] of sessions){
-        const assistant=[...session.messages].reverse().find(m=>m.role==='assistant');
-        if(!assistant?.content?.some(p=>p.type==='toolCall'))continue;
-        const position=session.messages.indexOf(assistant),following=session.messages.slice(position+1);
-        for(const part of assistant.content)if(part.type==='toolCall'&&!following.some(m=>m.role==='toolResult'&&m.toolCallId===part.id)){
-            const id=key(branch,part.id);
-            if(checkpoints.get(id)?.result)continue;
-            if(pendingHooks.get(id)?.started&&!runtimeTools.some(spec=>spec.name===part.name))continue;
-            if(!suspendedHooks.has(id))suspendedHooks.set(id,{branch,toolCall:structuredClone(part),args:structuredClone(part.arguments),assistantMessage:structuredClone(assistant),admitted:checkpoints.has(id)});
-        }
-    }
 }
 const notifications = new Notifications();
 const interaction = new Interaction(payload => report(payload));
@@ -339,7 +299,7 @@ const report = payload => {
             candidatePhases.delete(payload.branch_id);
         }
     }
-    if(payload.message==='turn_completed' && !saving)access.completeTurn(payload.branch_id);
+    if(payload.message==='turn_completed')access.completeTurn(payload.branch_id);
     payload={source:'agent_adapter',...payload};
     const sent = sendWire({kind:'message',payload,trace_context:telemetry.observe(payload)});
     if (phaseTiming) reportPhase(phaseTiming);
@@ -413,7 +373,7 @@ function predictionResult(call: ToolCall, prediction: unknown): ToolResultMessag
     return message;
 }
 async function finishActions(branch,status) {
-    for(const action of [...activeActions.values()])if(action.branch_id===branch && !(saving && suspendedHooks.has(key(branch,action.action_id))))
+    for(const action of [...activeActions.values()])if(action.branch_id===branch)
         await report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:action.action_kind,status,result:null,timestamp_ms:Date.now()});
 }
 function tools(branch) {
@@ -430,7 +390,7 @@ function tools(branch) {
         return value.result?.content?value.result:{content:[{type:'text',text:text(value.result)}],details:undefined};
     }}))];
     return tools.map(tool => ({...tool, async execute(operation, args, signal, onUpdate) {
-        await gate.waitUntilClear(branch, signal, 'tool', ['recovery_pause', 'effect_gate', 'rebalanced', 'extent_reached']);
+        await gate.waitUntilClear(branch, signal, 'tool', ['effect_gate', 'rebalanced', 'extent_reached']);
         if (cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
         const actionKey = key(branch, operation);
         const reuse = reusedToolResults.get(actionKey);
@@ -501,7 +461,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     }
     await gate.waitUntilClear(branch, signal, 'model', ['rebalanced', 'extent_reached']);
     syncTranscript(branch);
-    if(saving||closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
+    if(closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
     const forkOperation = fork?.steps === 0 ? fork.operation_id : undefined;
     const pending = actions.find(branch, 'model_inference');
     actionId = pending ?? forkOperation ?? `model-${nextAction++}`;
@@ -584,7 +544,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         action.terminalStatus=status??(signal?.aborted?'cancelled':'failed');
     };
     } finally {
-        if (!saving && actionId !== undefined) actions.remove(branch, actionId);
+        if (actionId !== undefined) actions.remove(branch, actionId);
         parkedModels.delete(branch);
     }
 }
@@ -594,27 +554,21 @@ function install(session,branch) {
         if(cancelled.has(branch))throw Error('Tool cancelled');
         await modelRestores.get(branch);
         const hookKey=key(branch,context.toolCall.id);
-        pendingHooks.set(hookKey,{branch,toolCall:structuredClone(context.toolCall),args:structuredClone(context.args),assistantMessage:structuredClone(context.assistantMessage)});
         try {
         await gate.waitUntilClear(branch, signal, 'tool', ['environment_binding', 'rebalanced', 'extent_reached', 'effect_gate']);
         if(gate.has(branch, 'environment_binding')) await report({message:'environment_requested',branch_id:branch});
         await gate.waitUntilClear(branch, signal, 'tool', ['rebalanced', 'extent_reached', 'effect_gate']);
         if(cancelled.has(branch)||!ascProxy.has(branch))throw Error('Candidate execution unavailable');
         const previous=await before?.(context,signal);
-        if(previous?.block||signal?.aborted){pendingHooks.delete(key(branch,context.toolCall.id));return previous;}
+        if(previous?.block||signal?.aborted)return previous;
         let saved, checkpoint;
         const prepareCheckpoint=()=>{
             if(checkpoint)return checkpoint;
-            if(suspendedHooks.get(hookKey)?.admitted)return checkpoints.get(hookKey).checkpoint;
             syncTranscript(branch);
-            const reconnect=suspendedHooks.get(hookKey);
-            const index=reconnect?session.messages.findIndex(m=>m.role==='assistant'&&m.content?.some(p=>p.type==='toolCall'&&p.id===context.toolCall.id)):-1;
-            saved=Object.freeze(session.messages.slice(0,index>=0?index+1:undefined));
+            saved=Object.freeze(session.messages.slice());
             checkpoint={kind:'checkpoint',adapter:'pi',opaqueId:`${branch}:${context.toolCall.id}:${saved.length}`};
-            const manager=tree.branches.get(branch).manager;
-            const treeTail=reconnect?manager.getEntries().find(e=>e.type==='message'&&JSON.stringify(e.message)===JSON.stringify(saved.at(-1)))?.id:tree.assertCheckpoint(branch,saved);
-            if(!treeTail)throw Error('Suspended tool checkpoint missing');
-            checkpoints.set(key(branch,context.toolCall.id),{saved,checkpoint,treeTail,manager:tree.branches.get(branch).manager});
+            const treeTail=tree.assertCheckpoint(branch,saved);
+            checkpoints.set(hookKey,{saved,checkpoint,treeTail,manager:tree.branches.get(branch).manager});
             return checkpoint;
         };
         await access.beforeAction({
@@ -632,26 +586,19 @@ function install(session,branch) {
                 checkpoints.get(hookKey).toolAdmitted = true;
                 return {checkpoint};
             },
-            admitted:suspendedHooks.get(hookKey)?.admitted??false,
             signal,
         });
         await executionBoundary(branch, signal, 'tool');
         const toolCheckpoint=prepareCheckpoint();
         actions.remove(branch, context.toolCall.id);
-        const hook=pendingHooks.get(hookKey);if(hook)hook.started=true;
         await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:context.args,checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
         return previous;
         } catch(error) {
-            if (!saving) {
-                actions.remove(branch, context.toolCall.id);
-                pendingHooks.delete(hookKey);
-            }
+            actions.remove(branch, context.toolCall.id);
             throw error;
         }
     };
     session.agent.afterToolCall=async(context,signal)=>{
-        if(saving&&signal?.aborted)return;
-        pendingHooks.delete(key(branch,context.toolCall.id));
         const resultKey = key(branch,context.toolCall.id);
         const previous=reusedToolResults.has(resultKey) ? undefined : await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
@@ -723,7 +670,6 @@ function install(session,branch) {
 async function runCheckpointTools(session, branch, assistant) {
     const {runToolCall} = require(resolve(root, 'packages/agent/src/index.ts'));
     const controller = new AbortController();
-    reconnectControllers.set(branch, controller);
     try {
         const calls = assistant.content.filter(part => part.type === 'toolCall');
         await Promise.all(calls.map(async toolCall => {
@@ -733,16 +679,15 @@ async function runCheckpointTools(session, branch, assistant) {
                 signal: controller.signal, beforeToolCall: session.agent.beforeToolCall,
                 afterToolCall: session.agent.afterToolCall,
             });
-            if (saving || controller.signal.aborted) return;
+            if (controller.signal.aborted) return;
             const message = {role: 'toolResult', toolCallId: toolCall.id, toolName: toolCall.name,
                 content: outcome.result.content, isError: outcome.isError, timestamp: Date.now()};
             const entry = tree.append(branch, message);
             session.agent.state.messages = tree.context(branch).messages;
             await report({message: 'transcript', branch_id: branch, entry: message, session_entry_id: entry});
         }));
-        if (!saving && !controller.signal.aborted) await session.continue();
+        if (!controller.signal.aborted) await session.continue();
     } finally {
-        reconnectControllers.delete(branch);
     }
 }
 
@@ -758,16 +703,16 @@ function reusedToolResult(branch, parent, mapping: ToolReuse): ToolResultMessage
 
 async function run(session,branch,operation) {
     try { await operation(); }
-    finally { parkedModels.delete(branch);syncTranscript(branch);await finishActions(branch,saving||cancelled.has(branch)||aborting.has(branch)?'cancelled':'failed'); }
+    finally { parkedModels.delete(branch);syncTranscript(branch);await finishActions(branch,cancelled.has(branch)||aborting.has(branch)?'cancelled':'failed'); }
     const last=[...session.messages].reverse().find(m=>m.role==='assistant');
-    if(last?.stopReason==='error'&&!saving)await report({message:branch===authority?'turn_failed':'branch_failed',branch_id:branch,reason:last.errorMessage??'Model failed'});
+    if(last?.stopReason==='error')await report({message:branch===authority?'turn_failed':'branch_failed',branch_id:branch,reason:last.errorMessage??'Model failed'});
     await report({message:'turn_completed',branch_id:branch});
     if(branch===authority)tree.settle();
 }
 // A turn can await a later command, so the queue only orders its setup.
 function executeTurn(session,branch,operation) {
     const task=run(session,branch,async()=>{await extensionBindings.get(branch);if(cancelled.has(branch)||closing) return;await operation()})
-        .catch(error=>saving?undefined:report({message:'branch_failed',branch_id:branch,reason:String(error instanceof Error?error.message:error)}));
+        .catch(error=>report({message:'branch_failed',branch_id:branch,reason:String(error instanceof Error?error.message:error)}));
     tasks.add(task);
     const running=branchTasks.get(branch)??new Set();running.add(task);branchTasks.set(branch,running);
     void task.finally(()=>{running.delete(task);if(!running.size)branchTasks.delete(branch)}).catch(()=>ascProxy.destroy());
@@ -785,158 +730,13 @@ async function handle(command) {
                 if(branchTasks.has(branch)||setupTasks.size)throw Error('Model change requires an idle authority');
                 const resolved=resolveCliModel({cliModel:command.model,cliThinking:session.thinkingLevel,modelRuntime:session.modelRuntime});
                 if(resolved.error||!resolved.model)throw Error(resolved.error??'Unknown model');
-                await session.setModel(resolved.model);model=resolved.model;modelPattern=command.model;
+                await session.setModel(resolved.model);model=resolved.model;
                 await report({message:'model_changed',branch_id:branch,model:command.model,error:null});
             } catch(error){await report({message:'model_changed',branch_id:branch,model:command.model,error:String(error.message)});}
             return;
         }
-        case 'cancel_save':
-            saving=false;
-            recoveryPaused=true;
-            return;
-        case 'save': {
-            saving=true;
-            let error;
-            try {
-                await waitForPause();
-                captureHooks();
-                await commandQueue;
-                await Promise.allSettled([...setupTasks].filter(([branch])=>!candidateWaiters.get(branch)?.size).map(([,task])=>task));
-                for(const [branch,session] of sessions){await notifications.drain(session);syncTranscript(branch)}
-                const commandRecords=[];
-                for(const [id,item] of commands){
-                    const value=JSON.parse(item.serialized);
-                    if(['save','load'].includes(value.command))continue;
-                    commandRecords.push([id,{serialized:item.serialized,reply:!item.settled&&value.command==='start_candidate'?undefined:await item.result}]);
-                }
-                const snapshot=tree.snapshot(dirname(command.path),[...checkpoints.values()].map(c=>c.manager));
-                const sourceFiles=new Map(snapshot.sources.map(source=>[source.originalFile,source.file]));
-                saveRecovery(command.path,{version:1,taskId,tree:{...snapshot,originalEntries:snapshot.originalEntries.map(([id,entry])=>[id,{parentId:entry.parentId}]),sources:snapshot.sources.map(({entries,...reference})=>reference)},authority,nextAction,
-                    resourceBinding:await recoveryBinding(root,snapshot.sources.map(source=>source.header.cwd)),
-                    snapshotResources:snapshotResources(snapshot.sources),
-                    executionConfig:{model:model??null,modelPattern:modelPattern??null,thinkingLevel,runtimeTools},
-                    additionalModels:additionalModels??null, promptCacheSessionId,
-                    access:access.snapshot(),generations:[...generations],acceptanceInputs:[...acceptanceInputs],
-                    reusedToolResults:[...reusedToolResults],
-                    cancelled:[...cancelled],reportedEntries:[...reportedEntries],commands:commandRecords,
-                    commandPrefix,commandAhead:[...commandAhead],
-                    suspendedHooks:[...suspendedHooks],candidateSetups:[...candidateSetups],
-                    yieldCandidates:[...yieldCandidates],
-                    modelForks:[...modelForks].map(([branch,fork])=>[branch,{authorityModel:fork.authorityModel,authorityThinking:fork.authorityThinking,candidateModel:fork.candidateModel,candidateThinking:fork.candidateThinking,candidateGuidance:fork.candidateGuidance,maxSteps:fork.maxSteps,steps:fork.steps,operation_id:fork.operation_id}]),
-                    interruptedBranches:[...interruptedBranches],
-                    checkpoints:[...checkpoints].map(([id,c])=>[id,{...c,manager:sourceFiles.get(c.manager.getSessionFile())}])});
-            }catch(reason){error=String(reason)}
-            await report({message:'recovery_saved',path:command.path,error:error??null});
-            if(error){saving=false;recoveryPaused=true;}
-            return;
-        }
-        case 'load': {
-            for(const [branch,environment] of Object.entries(command.environments))environments.set(branch,environment as string);
-            for(const [branch,access] of Object.entries(command.execution_accesses??{}))ascProxy.bind(branch,access);
-            saving=true;
-            let error;
-            try {
-                if(sessions.size)throw Error('Load requires an empty Agent adapter');
-                const record=loadRecovery(command.path);
-                for(const source of record.tree.sources){
-                    // Verify the file first: Pi's open() creates a missing session.
-                    if(checksum(readFileSync(source.file))!==source.checksum)throw Error(`Recovery source changed: ${source.file}`);
-                    source.entries=SessionManager.open(source.file).getEntries();
-                }
-                const nativeEntries=new Map(record.tree.sources.flatMap(source=>source.entries.map(entry=>[entry.id,entry])));
-                record.tree.originalEntries=record.tree.originalEntries.map(([id,control])=>{
-                    const entry=nativeEntries.get(id);
-                    if(!entry)throw Error(`Recovery Pi entry reference missing: ${id}`);
-                    return [id,{...entry,parentId:control.parentId}];
-                });
-                if(record.commands.length>1024||(record.commandAhead?.length??0)>1024)throw Error('Recovery command identity window exceeds capacity');
-                if(record.taskId!==taskId)throw Error('Recovery task identity mismatch');
-                if(record.resourceBinding&&JSON.stringify(record.resourceBinding)!==JSON.stringify(await recoveryBinding(root,record.tree.sources.map(source=>source.header.cwd))))throw Error('Recovery Pi code, extension or configuration resources changed');
-                snapshotResources(record.tree.sources,record.snapshotResources);
-                const executionConfig={model:model??null,modelPattern:modelPattern??null,thinkingLevel,runtimeTools};
-                const canonical=value=>Array.isArray(value)?value.map(canonical):value&&typeof value==='object'?Object.fromEntries(Object.keys(value).sort().map(key=>[key,canonical(value[key])])):value;
-                if(record.additionalModels&&JSON.stringify(canonical(record.additionalModels))!==JSON.stringify(canonical(additionalModels)))throw Error('Recovery additional model configuration changed');
-                if(record.executionConfig&&JSON.stringify(canonical(record.executionConfig))!==JSON.stringify(canonical(executionConfig)))throw Error('Recovery model, thinking level or tool configuration changed');
-                if(record.authority!==record.tree.authority)throw Error('Recovery authority identity mismatch');
-                const sources=new Map(record.tree.sources.map(source=>[source.file,source]));
-                for(const [id,checkpoint] of record.checkpoints){
-                    const [owner,operation]=JSON.parse(id),source=sources.get(checkpoint.manager);
-                    if(!source||!record.tree.branches.some(([branch])=>branch===owner))throw Error('Recovery checkpoint owner missing');
-                    const entry=source.entries.find(entry=>entry.id===checkpoint.treeTail);
-                    const last=checkpoint.saved.at(-1);
-                    const exact=entry?.type==='message'&&JSON.stringify(entry.message)===JSON.stringify(last)
-                        ||entry?.type==='custom_message'&&last?.role==='custom'&&last.customType===entry.customType
-                            &&JSON.stringify(last.content)===JSON.stringify(entry.content)
-                            &&JSON.stringify(last.details)===JSON.stringify(entry.details);
-                    const boundOperation=checkpoint.model
-                        ? [`${owner}:${operation}`, `${owner}:${operation}:${checkpoint.saved.length}`].includes(checkpoint.checkpoint?.opaqueId)
-                        : entry?.message?.content?.some(part=>part.type==='toolCall'&&part.id===operation);
-                    if(!exact||!boundOperation)throw Error('Recovery checkpoint context mismatch');
-                }
-                const restored=SessionTree.restore(record.tree,SessionManager,sessionFile);
-                const managers=restored.recoveryManagers;
-                for(const [,checkpoint] of record.checkpoints)if(!managers.has(checkpoint.manager))throw Error('Recovery checkpoint manager missing');
-                promptCacheSessionId=record.promptCacheSessionId??sources.get(record.tree.manager).header.id;
-                tree=restored;authority=record.authority;nextAction=record.nextAction;
-                for (const [branch] of record.tree.branches) telemetry.recover(branch, authority);
-                access.restore(record.access);
-                gate.block(null, 'recovery_pause');
-                for(const [id,value] of record.generations)generations.set(id,value);
-                for(const [id,value] of record.reusedToolResults??[])reusedToolResults.set(id,value.source ? value : {source: value});
-                for(const [id,inputs] of record.acceptanceInputs??[])acceptanceInputs.set(id,inputs);
-                for(const value of record.cancelled)cancelled.add(value);
-                for(const value of record.reportedEntries)reportedEntries.add(value);
-                commandPrefix=record.commandPrefix??0;
-                for(const n of record.commandAhead??[])commandAhead.add(n);
-                for(const [id,value] of record.commands)commands.set(id,{serialized:value.serialized,result:Promise.resolve(value.reply),settled:true});
-                for(const [id,c] of record.checkpoints)checkpoints.set(id,{...c,manager:managers.get(c.manager)});
-                for(const [id,hook] of record.suspendedHooks??[])suspendedHooks.set(id,hook);
-                for(const id of record.candidateBindings??[]) {
-                    gate.block(id, 'environment_binding', undefined, 'tool');
-                }
-                for(const [candidate,parent] of record.yieldCandidates??[]){
-                    yieldCandidates.set(candidate,parent);
-                    await access.control({command:'resolve_pending',branch_id:parent,outcome:{yield_candidate:candidate}});
-                }
-                for(const [branch,fork] of record.modelForks??[])modelForks.set(branch,{...fork,maxSteps:fork.maxSteps??Infinity});
-                for(const [id,setup] of record.candidateSetups??[]){
-                    const execution_access=command.execution_accesses?.[id];
-                    if(!execution_access&&!setup.local)throw Error('Recovered candidate execution access missing');
-                    candidateSetups.set(id,{...setup,execution_access});
-                }
-                for(const [branch, operation] of record.modelResultHolds??[]) {
-                    gate.block(branch, 'result_arbitration', operation);
-                }
-                for(const [branch, operations] of record.toolResultHolds??[]) {
-                    for(const operation of operations) gate.block(branch, 'result_arbitration', operation, 'model');
-                }
-                for(const [id] of record.tree.branches) {
-                    if(ascProxy.has(id)) gate.release(id, 'environment_binding');
-                }
-                for(const branch of record.interruptedBranches??[])interruptedBranches.add(branch);
-                for(const [branch,{manager,stopped}] of tree.branches){
-                    if(stopped||candidateSetups.has(branch))continue;
-                    const {session}=await createAgentSession({...filesystemToolSelection,cwd:manager.getHeader().cwd,sessionManager:manager,model,modelRuntime,thinkingLevel,customTools:tools(branch),beforeModelInference:(modelValue,context,signal)=>beforeModelInference(branch,modelValue,context,signal)});
-                    bindInteraction(session,branch);
-                    const fork = modelForks.get(branch);
-                    if (fork) fork.session = session;
-                }
-                await reportSessionHistory(authority, tree.branches.get(authority)?.manager ?? tree.manager);
-                linkSession(tree.manager);
-                saving=false;
-                recoveryPaused=true;
-            }catch(reason){error=String(reason)}
-            await report({message:'recovery_loaded',error:error??null});return;
-        }
         case 'local_policy':
             return;
-        case 'suspend_recovery': {
-            gate.block(null, 'recovery_pause');
-            recoveryPaused=true;
-            await waitForPause();
-            captureHooks();
-            await report({message:'recovery_suspended'});return;
-        }
         case 'start_branch': {
             environments.set(branch,command.environment_id);
             ascProxy.bind(branch,command.execution_access);
@@ -956,64 +756,14 @@ async function handle(command) {
             if(command.prompt)executeTurn(session,branch,()=>session.prompt(command.prompt));
             return;
         }
-        case 'continue':
         case 'prompt': {
-            if (command.command === 'prompt') telemetry.prompt(branch);
-            const continuing=command.command==='continue';
-            if(!continuing)tree.readOnlyUntilPrompt=false;
-            interaction.resume(branch);
-            if(saving)throw Error('Execution is saved and waiting for exit');
+            telemetry.prompt(branch);
             if(branch!==authority)throw Error('Only the authority accepts user input');
             const session=sessions.get(branch);if(!session)throw Error('Session missing');
-            if(recoveryPaused){
-                if(!continuing)return;
-                recoveryPaused=false;
-                const live=new Set(branchTasks.keys());
-                for(const [id,hook] of suspendedHooks)if(live.has(hook.branch))suspendedHooks.delete(id);
-                for(const owner of live)interruptedBranches.delete(owner);
-                gate.release(null, 'recovery_pause');
-                // Rebuild only saved hook positions to avoid replaying Runtime actions.
-                for(const [id,setup] of [...candidateSetups])startSetup(setup);
-                const grouped=new Map();
-                for(const [id,hook] of suspendedHooks){const hooks=grouped.get(hook.branch)??[];hooks.push([id,hook]);grouped.set(hook.branch,hooks)}
-                for(const [owner,hooks] of grouped){
-                    const target=sessions.get(owner);if(!target||cancelled.has(owner))continue;
-                    executeTurn(target,owner,async()=>{
-                        const {runToolCall}=require(resolve(root,'packages/agent/src/index.ts'));
-                        const controller=new AbortController();
-                        reconnectControllers.set(owner,controller);
-                        await Promise.all(hooks.map(async([id,hook])=>{
-                            const outcome=await runToolCall(hook.toolCall,{tools:target.agent.state.tools,assistantMessage:hook.assistantMessage,context:{messages:target.messages,tools:target.agent.state.tools},signal:controller.signal,
-                                beforeToolCall:target.agent.beforeToolCall,afterToolCall:target.agent.afterToolCall});
-                            if(saving)return;
-                            const message={role:'toolResult',toolCallId:hook.toolCall.id,toolName:hook.toolCall.name,content:outcome.result.content,
-                                details:outcome.result.details,isError:outcome.isError,timestamp:Date.now()};
-                            const entry=tree.append(owner,message);target.agent.state.messages=tree.context(owner).messages;
-                            reusedToolResults.delete(id);
-                            suspendedHooks.delete(id);pendingHooks.delete(id);
-                            await report({message:'transcript',branch_id:owner,entry:message,session_entry_id:entry});
-                        }));
-                        reconnectControllers.delete(owner);
-                        if(saving||controller.signal.aborted)return;
-                        const operations=new Set(hooks.map(([,hook])=>hook.toolCall.id));
-                        const latest=new Map();
-                        for(const message of target.messages)if(message.role==='toolResult'&&operations.has(message.toolCallId))latest.set(message.toolCallId,message);
-                        target.agent.state.messages=target.messages.filter(message=>
-                            !(message.role==='toolResult'&&operations.has(message.toolCallId)&&latest.get(message.toolCallId)!==message)
-                            && !(message.role==='assistant'&&['aborted','error'].includes(message.stopReason)));
-                        if(owner===authority&&!continuing)await target.prompt(command.prompt,{streamingBehavior:'followUp'});else await target.continue();
-                    });
-                }
-                for(const [owner,target] of sessions)if((owner!==authority||continuing)&&interruptedBranches.has(owner)&&!grouped.has(owner)&&!candidateSetups.has(owner)&&!cancelled.has(owner)){
-                    const last=target.messages.at(-1);
-                    // Pi excludes aborted assistant output from model context.
-                    if(last?.role==='assistant'&&['aborted','error'].includes(last.stopReason))target.agent.state.messages=target.messages.slice(0,-1);
-                    if(target.messages.at(-1)?.role!=='assistant')executeTurn(target,owner,()=>target.continue());
-                }
-                interruptedBranches.clear();
-                if(grouped.has(branch)||continuing)return;
-            }
-            if(!continuing)executeTurn(session,branch,()=>session.prompt(command.prompt,{streamingBehavior:'followUp'}));return;
+            tree.readOnlyUntilPrompt=false;
+            interaction.resume(branch);
+            executeTurn(session,branch,()=>session.prompt(command.prompt,{streamingBehavior:'followUp'}));
+            return;
         }
         case 'start_candidate': {
             candidatePhases.set(branch,{phase:'candidate_create',startedAt:Date.now()});
@@ -1024,7 +774,6 @@ async function handle(command) {
                 gate.block(branch, 'environment_binding', undefined, 'tool');
             }
             if (command.yield_only === true) yieldCandidates.set(branch,command.parent_branch_id);
-            candidateSetups.set(branch,structuredClone(command));
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
             if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its parent and registered checkpoint');
             const modelPrediction = command.prediction == null;
@@ -1057,9 +806,8 @@ async function handle(command) {
                 const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,checkpoint.manager,tail,false);
                 const session = await createCandidateSession(manager);
                 if(closing||cancelled.has(branch)){await stopSession(branch);return}
-                candidateSetups.delete(branch);
                 await report({message:'branch_created',branch_id:branch});await report({message:'branch_started',branch_id:branch});await report({message:'branch_ready',branch_id:branch});
-                if(!saving&&!recoveryPaused)executeTurn(session,branch,()=>session.continue());else interruptedBranches.add(branch);return;
+                executeTurn(session,branch,()=>session.continue());return;
             }
             if(command.prediction?.kind === 'predicted_tool_calls') {
                 const calls = command.prediction.tool_calls;
@@ -1082,19 +830,16 @@ async function handle(command) {
                 // real tool results stay together when the candidate is adopted.
                 const entry = tree.append(branch, assistant);
                 session.agent.state.messages = tree.context(branch).messages;
-                candidateSetups.delete(branch);
                 await report({message: 'branch_created', branch_id: branch});
                 await report({message: 'transcript', branch_id: branch, entry: assistant, session_entry_id: entry});
                 await report({message: 'branch_started', branch_id: branch});
                 await report({message: 'branch_ready', branch_id: branch});
-                if (!saving && !recoveryPaused) executeTurn(session, branch, () => runCheckpointTools(session, branch, assistant));
-                else interruptedBranches.add(branch);
+                executeTurn(session, branch, () => runCheckpointTools(session, branch, assistant));
                 return;
             }
             const checkpointMessage=checkpoint.saved.findLast(message=>message.role==='assistant'&&message.content?.some(p=>p.type==='toolCall'&&p.id===command.operation_id&&p.name===command.tool_name));
             if(!checkpointMessage)throw Error('Invalid pending checkpoint');
             const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,checkpoint.manager,checkpoint.treeTail,false);
-            if(saving)return;
             const paired: ToolResultMessage[]=[];
             for(const part of checkpointMessage.content){
                 if(part.type!=='toolCall')continue;
@@ -1119,12 +864,11 @@ async function handle(command) {
             tree.inputs.set(branch,{parent:command.parent_branch_id,source:checkpoint.manager,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:pairedEntryIds[paired.findIndex(e=>e.toolCallId===command.operation_id)],pairedTail:pairedEntryIds.at(-1),operations:paired.map(e=>e.toolCallId)});
             const session = await createCandidateSession(manager);
             if(closing||cancelled.has(branch)){await stopSession(branch);return}
-            candidateSetups.delete(branch);
             await report({message:'branch_created',branch_id:branch});
             for(let i=0;i<paired.length;i++)await report({message:'transcript',branch_id:branch,entry:paired[i],session_entry_id:pairedEntryIds[i]});
             await report({message:'branch_started',branch_id:branch});
             await report({message:'branch_ready',branch_id:branch});
-            if(!saving&&!recoveryPaused)executeTurn(session,branch,()=>session.continue());else interruptedBranches.add(branch);return;
+            executeTurn(session,branch,()=>session.continue());return;
         }
         case 'pause':
         case 'resume':
@@ -1317,21 +1061,15 @@ async function handle(command) {
             return;
         }
         case 'abort':
-            gate.release(null, 'recovery_pause');
-            saving=false;
-            recoveryPaused=false;
-            interruptedBranches.delete(branch);
-            for(const [id,hook] of suspendedHooks)if(hook.branch===branch)suspendedHooks.delete(id);
             interaction.cancel(branch);
             aborting.add(branch);
-            reconnectControllers.get(branch)?.abort();
             try { const stopped=sessions.get(branch)?.abort();actions.cancel(branch);gate.clear(branch, 'result_arbitration');await ascProxy.cancel(branch);await stopped;await finishActions(branch,'cancelled');await report({message:'turn_completed',branch_id:branch}); }
             finally { aborting.delete(branch); }
             return;
         case 'discard': {
             yieldCandidates.delete(branch);
             modelForks.delete(branch);
-            interaction.cancel(branch);cancelled.add(branch);reconnectControllers.get(branch)?.abort();candidateSetups.delete(branch);releaseCandidateWaiters(branch);
+            interaction.cancel(branch);cancelled.add(branch);releaseCandidateWaiters(branch);
             await sessions.get(branch)?.abort();await ascProxy.cancel(branch);await finishActions(branch,'cancelled');tree.settle();return;
         }
         case 'cleanup':
@@ -1339,8 +1077,6 @@ async function handle(command) {
             modelForks.delete(branch);
             interaction.cancel(branch);
             cancelled.add(branch);releaseCandidateWaiters(branch);
-            reconnectControllers.get(branch)?.abort();
-            candidateSetups.delete(branch);
             await setupTasks.get(branch)?.catch(()=>{});
             await stopSession(branch);
             await finishActions(branch,'cancelled');
@@ -1358,7 +1094,6 @@ async function applyCommand(command){
     let reason;
     const acknowledgement=status=>({message:'command_result',command_id:command.command_id,branch_id:command.branch_id,operation,status,generation:command.generation??0,...(command.operation_id?{operation_id:command.operation_id}:{})});
     try{
-        if(saving&&!['abort','save','suspend_recovery','cancel_save','cancel_acceptance','resolve_pending','promote','discard','cleanup','start_candidate'].includes(command.command))throw Error('Save in progress; command not applied');
         const generation=generations.get(command.branch_id);
         if(generation!==undefined&&command.generation!==undefined&&generation!==command.generation)throw Error('Stale command generation');
         if(command.generation!==undefined)generations.set(command.branch_id,command.generation);
@@ -1366,12 +1101,7 @@ async function applyCommand(command){
         await handle(command);
     }catch(error){reason=String(error instanceof Error?error.message:error)}
     if(operation&&command.command_id)return {message:'command_result',command_id:command.command_id,branch_id:command.branch_id,operation,status:reason?'failed':'applied',generation:command.generation??0,...(command.operation_id?{operation_id:command.operation_id}:{}),...(reason?{reason}:{})};
-    if(reason&&command.command==='suspend_recovery'&&!paused())return;
-    if(reason&&command.command!=='get_commands'&&!(saving&&command.command==='start_candidate'))return {message:'branch_failed',branch_id:command.branch_id,reason};
-}
-function startSetup(command){
-    const task=dispatch(command);setupTasks.set(command.branch_id,task);
-    void task.then(reply=>reply?report(reply):undefined).finally(()=>setupTasks.delete(command.branch_id));
+    if(reason&&command.command!=='get_commands')return {message:'branch_failed',branch_id:command.branch_id,reason};
 }
 await report({message:'agent_connected',agent_id:agentId,capabilities});
 await report({message:'agent_ready',agent_id:agentId,session:{file:tree.manager.getSessionFile(),id:tree.manager.getHeader().id,cwd:tree.manager.getHeader().cwd}});
@@ -1401,9 +1131,8 @@ try{
             }
             if(!old&&['abort','discard','cleanup'].includes(command.command))interaction.cancel(command.branch_id);
             // Candidate setup can await a tool result that only a later command delivers.
-            // Save must interrupt that wait immediately.
             const dispatchDelivery = () => dispatch(command, wire.payload.trace_context);
-            const result=old?.result??(['save','suspend_recovery','ui_prompt_answer','prepare_acceptance'].includes(command.command)
+            const result=old?.result??(['ui_prompt_answer','prepare_acceptance'].includes(command.command)
                 ?dispatchDelivery():command.command==='start_candidate'
                 ?commandQueue.then(dispatchDelivery)
                 :(commandQueue=commandQueue.then(dispatchDelivery)));
@@ -1421,11 +1150,6 @@ try{
 }catch(error){
     transportError??=error;
 }finally{
-    if(saving){
-        await ascProxy.close();
-        await telemetry.shutdown(true);
-        process.exit(transportError||ascProxy.error?1:0);
-    }
     closing=true;interaction.cancel();access.releaseAll();
     for(const branch of candidateWaiters.keys())releaseCandidateWaiters(branch);
     await commandQueue.catch(()=>{});
@@ -1444,6 +1168,6 @@ try{
     await ascProxy.close();
     // A cancelled local-policy evaluator can leave child stdio open after the socket closes.
     if(transportError)console.error('Agent control connection failed:',transportError);
-    await telemetry.shutdown(false);
+    await telemetry.shutdown();
     process.exit(transportError||ascProxy.error?1:0);
 }

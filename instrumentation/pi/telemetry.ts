@@ -72,12 +72,12 @@ const active = () => trace.getSpanContext(context.active()) ? context.active() :
 const branchContext = (branch: string) => branches.get(branch)?.cx ?? active();
 const actionKey = (branch: string, id: string) => JSON.stringify([branch, id]);
 
-export function startBranch(branch: string, role: 'authority' | 'candidate', parent?: string, local = false, recovered = false) {
+export function startBranch(branch: string, role: 'authority' | 'candidate', parent?: string, local = false) {
     if (!tracer || branches.has(branch)) return;
-    if (role === 'authority' && !recovered && !trace.getSpanContext(task)) task = context.active();
+    if (role === 'authority' && !trace.getSpanContext(task)) task = context.active();
     const cx = parent ? branchContext(parent) : active();
     if (!trace.getSpanContext(cx)) return;
-    const span = tracer.startSpan(`ascout.branch.${role}`, { attributes: { local, recovered } }, cx);
+    const span = tracer.startSpan(`ascout.branch.${role}`, { attributes: { local } }, cx);
     branches.set(branch, { span, cx: trace.setSpan(cx, span), role });
 }
 
@@ -94,12 +94,6 @@ export function prompt(branch: string) {
     closeIntervals('stopped');
     task = context.active();
     startBranch(branch, 'authority');
-}
-
-export function recover(branch: string, authority: string) {
-    if (!tracer) return;
-    task = context.active();
-    startBranch(branch, branch === authority ? 'authority' : 'candidate', undefined, false, true);
 }
 
 export function promote(branch: string, previous: string, authority: boolean) {
@@ -163,7 +157,7 @@ export function observe(payload: any) {
             if (branches.get(branch)?.role === 'authority') endBranch(branch, 'turn_finished');
             break;
     }
-    if (['command_result', 'environment_requested', 'speculation_chance', 'recovery_loaded', 'recovery_saved'].includes(payload.message)) return carrier(cx);
+    if (['command_result', 'environment_requested', 'speculation_chance'].includes(payload.message)) return carrier(cx);
     return undefined;
 }
 
@@ -241,9 +235,9 @@ function closeIntervals(result: string) {
     for (const branch of branches.keys()) endBranch(branch, result);
 }
 
-export async function shutdown(paused: boolean) {
+export async function shutdown() {
     if (!provider) return;
-    closeIntervals(paused ? 'paused' : 'stopped');
+    closeIntervals('stopped');
     let timer: ReturnType<typeof setTimeout> | undefined;
     let shutdownFailed = false;
     try {

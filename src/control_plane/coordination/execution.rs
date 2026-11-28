@@ -9,7 +9,6 @@ use crate::control_plane::gateway::{
 use crate::control_plane::ledger::Ledger;
 use crate::control_plane::observation::ObservationContent;
 use crate::control_plane::policy::{CompiledPolicy, PolicyEngine};
-use crate::control_plane::recovery::Resume;
 use crate::control_plane::system_log::SystemLog;
 use crate::control_plane::ui_projection::UiProjection;
 use crate::protocol::contract::{AgentLaunch, OperationResult};
@@ -64,7 +63,7 @@ pub fn cleanup(
     _capabilities: &RuntimeCapabilities,
     tree: &mut SpeculativeTree,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if tree.recovering() || tree.task_finishing() || tree.authority_branch_id.is_none() {
+    if tree.task_finishing() || tree.authority_branch_id.is_none() {
         return Ok(());
     }
     {
@@ -170,14 +169,9 @@ pub fn execute<Guard>(
         policy,
         engine,
         coordinator,
-        saved,
-        resume_model,
+        policy_record,
         ..
     } = prepared;
-    let generation = match &saved {
-        Some(Resume::Paused(path)) => Some(path.as_path()),
-        _ => None,
-    };
     let mut execution = Execution::new(
         ledger,
         &tree,
@@ -185,21 +179,12 @@ pub fn execute<Guard>(
         system_log,
         presentation,
     );
-    if let Some(generation) = generation {
-        let parent = (|| {
-            use std::io::Read;
-            let file = std::fs::File::open(generation.join("trace-context.json")).ok()?;
-            let mut bytes = Vec::new();
-            file.take(4096).read_to_end(&mut bytes).ok()?;
-            serde_json::from_slice::<Carrier>(&bytes).ok().map(|carrier| carrier.context())
-        })().unwrap_or_default();
-        execution.start_trace(true, parent);
-    }
     let result = (|| {
         let context = execution.trace_context.clone().attach();
         let (mut connection, commands) =
-            execution.connect(&mut tree, runtime, launch, generation, listener, &policy, capabilities)?;
+            execution.connect(&mut tree, runtime, launch, listener, &policy)?;
         drop(context);
+        policy_record.save(&run_dir)?;
         let _guard = before_run()?;
         execution.run(
             &mut connection,
@@ -210,8 +195,6 @@ pub fn execute<Guard>(
             runtime,
             capabilities,
             channel,
-            &run_dir,
-            resume_model,
             commands,
         )
     })();
@@ -245,13 +228,7 @@ impl<'a> Execution<'a> {
             "task_id": tree.execution_id(),
             "session_file": session_file,
             "run_id": run_id,
-            "bindings": {
-                "policy_binding": tree.policy_binding(),
-                "runtime_binding": tree.runtime_binding(),
-                "capability_view": tree.capability_view(),
-                "local_policy_digest": tree.local_policy_digest(),
-                "workspace_path": tree.workspace_path(),
-            },
+            "workspace_path": tree.workspace(),
         })) {
             system_log.history_failure(&run_id, &format!("record append failed: {error}"));
         }
@@ -274,11 +251,8 @@ impl<'a> Execution<'a> {
         }
     }
 
-    fn start_trace(&mut self, resumed: bool, parent: Context) {
-        let name = if resumed && parent.has_active_span() { "ascout.task.resume" } else { "ascout.task" };
-        let span = tracing::info_span!(target: "ascout_otel", "ascout.task", otel.name = name,
-            resumed, result = tracing::field::Empty);
-        telemetry::parent(&span, parent);
+    fn start_trace(&mut self) {
+        let span = tracing::info_span!(target: "ascout_otel", "ascout.task", result = tracing::field::Empty);
         self.trace_context = span.context();
         self.trace = Some(span);
     }
@@ -288,12 +262,10 @@ impl<'a> Execution<'a> {
         tree: &mut SpeculativeTree,
         runtime: &dyn Runtime,
         launch: AgentLaunch,
-        recovery_generation: Option<&Path>,
         listener: &agent::Listener,
         policy: &CompiledPolicy,
-        _capabilities: &RuntimeCapabilities,
     ) -> Result<(agent::Connection, Vec<AgentCommand>), Box<dyn std::error::Error>> {
-        let command = session::start(tree, runtime, launch, recovery_generation)?;
+        let command = session::start(tree, runtime, launch)?;
         let connection = listener.accept("agent", Duration::from_secs(30))?;
         let commands = session::connected(tree, policy, command)?;
         let _ = self.flush_observations(tree);
@@ -310,7 +282,7 @@ impl<'a> Execution<'a> {
         result: Result<(), Box<dyn std::error::Error>>,
     ) -> Vec<String> {
         if let Some(span) = self.trace.take() {
-            span.record("result", if result.is_err() { "failed" } else if tree.recovering() { "paused" } else { "stopped" });
+            span.record("result", if result.is_err() { "failed" } else { "stopped" });
             telemetry::finish(&span, &result);
         }
         let _context = self.trace_context.clone().attach();
@@ -535,11 +507,7 @@ struct Task<'a, 'b> {
 impl<'a> Task<'a, '_> {
     fn next_event(&self, receiver: &mpsc::Receiver<Event>) -> io::Result<Event> {
         let disconnected = || io::Error::other("Control event channel disconnected");
-        let deadline = if self.tree.recovering() {
-            None
-        } else {
-            self.tree.next_deadline()
-        };
+        let deadline = self.tree.next_deadline();
         match deadline {
             Some(deadline) => match receiver
                 .recv_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())))
@@ -570,7 +538,7 @@ impl<'a> Task<'a, '_> {
     fn trace_prompts(&mut self, commands: &[AgentCommand]) -> io::Result<()> {
         for command in commands {
             if let AgentCommand::Prompt { branch_id, .. } = command {
-                self.execution.start_trace(false, Context::new());
+                self.execution.start_trace();
                 let mut row = json!({"message":"task_started","task_id":self.tree.execution_id(),"branch_id":branch_id});
                 let span = self.execution.trace_context.span();
                 if span.span_context().is_valid() {
@@ -636,7 +604,6 @@ impl<'a> Task<'a, '_> {
         scope: &'scope thread::Scope<'scope, '_>,
         events: &mpsc::Sender<Event>,
         runtime: &'scope dyn Runtime,
-        run_dir: &Path,
     ) -> io::Result<(Vec<AgentCommand>, bool, bool)> {
         let started = self.started;
         let ledger = &mut self.execution.ledger;
@@ -646,9 +613,6 @@ impl<'a> Task<'a, '_> {
         let mut completed = None;
         let (commands, wake, finish) = self.control.settle(
             self.tree,
-            runtime,
-            self.capabilities,
-            run_dir,
             self.draining,
             |mut value| {
                 value["t_ms"] = json!(started.elapsed().as_millis() as u64);
@@ -749,7 +713,7 @@ impl<'a> Task<'a, '_> {
                     }
                 }
             }
-            Event::Request(request) => self.control.request(self.tree, request, now_ms())?,
+            Event::Request(request) => self.control.request(self.tree, request)?,
             Event::Completed(id, result, timings) => {
                 for timing in timings {
                     self.record(timing)?;
@@ -880,8 +844,6 @@ impl Execution<'_> {
         runtime: &dyn Runtime,
         capabilities: &RuntimeCapabilities,
         channel: (mpsc::Sender<Event>, mpsc::Receiver<Event>),
-        run_dir: &std::path::Path,
-        resume_model: Option<String>,
         initial_commands: Vec<AgentCommand>,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let (events, receiver) = channel;
@@ -899,7 +861,7 @@ impl Execution<'_> {
             started: Instant::now(),
             draining: false,
             delivery_failed: false,
-            control: Session::new(run_dir, resume_model).with_policy(policy),
+            control: Session::new().with_policy(policy),
         };
         let result = thread::scope(|scope| {
             let completed = events.clone();
@@ -986,7 +948,7 @@ impl Execution<'_> {
                                 ..Default::default()
                             }
                         }
-                        Err(error) if !task.tree.is_stopping() && !task.tree.recovering() => {
+                        Err(error) if !task.tree.is_stopping() => {
                             task.delivery_failed = true;
                             task.publish()?;
                             let actions = task.control.fail_and_exit(task.tree, &error)?;
@@ -1021,7 +983,7 @@ impl Execution<'_> {
                         incoming.as_ref(),
                         actions.operations,
                     );
-                    let (commands, wake, finish) = task.settle(scope, &events, runtime, run_dir)?;
+                    let (commands, wake, finish) = task.settle(scope, &events, runtime)?;
                     outstanding += commands.len();
                     queue_deliveries(&deliveries, &mut pending_deliveries, commands)?;
                     if wake {
@@ -1081,7 +1043,6 @@ fn queue_deliveries(
                 | AgentCommand::StartBranch { .. }
                 | AgentCommand::Prompt { .. }
                 | AgentCommand::ResolvePending { .. }
-                | AgentCommand::Continue { .. }
         ) {
             pending.push((branch.to_owned(), token.clone()));
         }

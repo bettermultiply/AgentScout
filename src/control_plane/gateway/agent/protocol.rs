@@ -90,11 +90,6 @@ impl AgentCommand {
             Self::UiPromptAnswer { branch_id, .. }
             | Self::GetCommands { branch_id, .. }
             | Self::Model { branch_id, .. }
-            | Self::SuspendRecovery { branch_id }
-            | Self::CancelSave { branch_id }
-            | Self::Continue { branch_id }
-            | Self::Save { branch_id, .. }
-            | Self::Load { branch_id, .. }
             | Self::LocalPolicy { branch_id, .. }
             | Self::Prompt { branch_id, .. }
             | Self::Abort { branch_id, .. }
@@ -139,26 +134,6 @@ pub enum AgentCommand {
     Model {
         branch_id: String,
         model: String,
-    },
-    SuspendRecovery {
-        branch_id: String,
-    },
-    CancelSave {
-        branch_id: String,
-    },
-    Continue {
-        branch_id: String,
-    },
-    Save {
-        branch_id: String,
-        path: PathBuf,
-    },
-    Load {
-        branch_id: String,
-        path: PathBuf,
-        environments: BTreeMap<String, String>,
-        #[serde(default)]
-        execution_accesses: BTreeMap<String, crate::protocol::contract::ExecutionAccess>,
     },
     LocalPolicy {
         branch_id: String,
@@ -334,14 +309,6 @@ pub enum AgentMessage {
     ModelChanged {
         branch_id: String,
         model: String,
-        error: Option<String>,
-    },
-    RecoverySuspended,
-    RecoverySaved {
-        path: PathBuf,
-        error: Option<String>,
-    },
-    RecoveryLoaded {
         error: Option<String>,
     },
     Output {

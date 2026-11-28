@@ -70,6 +70,56 @@ pub struct PolicyModelGrant {
     pub timeout_ms: u64,
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+pub struct PolicyRecord {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<std::path::PathBuf>,
+    parameters: BTreeMap<Decision, BTreeMap<String, Value>>,
+}
+
+impl PolicyRecord {
+    pub fn read(run_dir: &std::path::Path) -> io::Result<Option<Self>> {
+        let bytes = match std::fs::read(run_dir.join("policy.json")) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let record: Value = serde_json::from_slice(&bytes)?;
+        if record.get("name").is_some() {
+            return Ok(Some(serde_json::from_value(record)?));
+        }
+        // Older runs wrote the entire compiled Policy. Read its metadata only.
+        let source = record["source"].as_str().map(std::path::PathBuf::from)
+            .ok_or_else(|| invalid("missing saved Policy source"))?;
+        #[derive(Deserialize)]
+        struct Parameters {
+            #[serde(default)]
+            policy_config: BTreeMap<String, Value>,
+        }
+        let decisions: BTreeMap<Decision, Parameters> =
+            serde_json::from_value(record["decisions"].clone())?;
+        Ok(Some(Self {
+            name: policy_name(&source)?,
+            source: Some(source),
+            parameters: decisions.into_iter().map(|(decision, binding)| (decision, binding.policy_config)).collect(),
+        }))
+    }
+
+    pub(crate) fn save(&self, run_dir: &std::path::Path) -> io::Result<()> {
+        use std::io::Write;
+        let mut file = tempfile::NamedTempFile::new_in(run_dir)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.persist(run_dir.join("policy.json")).map_err(|error| error.error)?;
+        Ok(())
+    }
+}
+
+fn policy_name(source: &std::path::Path) -> io::Result<String> {
+    source.parent().and_then(std::path::Path::file_name).and_then(|name| name.to_str())
+        .map(str::to_owned).ok_or_else(|| invalid("missing Policy name"))
+}
+
 /// The digest checks integrity. Only deserialize authenticated artifacts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,7 +131,7 @@ pub struct CompiledPolicy {
     pub(super) version: u32,
     pub(super) python: String,
     pub(super) files: BTreeMap<String, String>,
-    // Snapshot the built-ins so recovery uses the same source after an upgrade.
+    // Built-ins travel with the compiled program to the Policy workers.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) builtin_files: BTreeMap<String, String>,
     #[serde(default)]
@@ -93,6 +143,23 @@ pub struct CompiledPolicy {
 }
 
 impl CompiledPolicy {
+    pub(crate) fn record(&self, selected: &std::path::Path) -> io::Result<PolicyRecord> {
+        Ok(PolicyRecord {
+            name: policy_name(selected)?,
+            source: Some(self.source.clone()),
+            parameters: self.decisions.iter().map(|(&decision, binding)| (decision, binding.policy_config.clone())).collect(),
+        })
+    }
+
+    pub(crate) fn apply_parameters(&mut self, record: &PolicyRecord) -> io::Result<()> {
+        for (decision, parameters) in &record.parameters {
+            self.decisions.get_mut(decision).ok_or_else(|| invalid("missing Policy Decision"))?
+                .policy_config = parameters.clone();
+        }
+        self.digest = self.content_digest()?;
+        self.validate()
+    }
+
     pub fn source(&self) -> &std::path::Path {
         &self.source
     }

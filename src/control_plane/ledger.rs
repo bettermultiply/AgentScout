@@ -124,15 +124,6 @@ impl Ledger {
     pub fn set_system_log(&mut self, log: super::system_log::SystemLog) {
         self.inner.lock().unwrap().system_log = Some(log);
     }
-    pub fn warning(&self, description: &str) {
-        let log = self.inner.lock().unwrap().system_log.clone();
-        let result = log
-            .ok_or_else(|| io::Error::other("System log unavailable"))
-            .and_then(|log| log.write("WARN", "recovery", None, description));
-        if let Err(error) = result {
-            eprintln!("System log write failed: {error}; {description}");
-        }
-    }
     pub fn reader(&self) -> LedgerReader {
         self.inner.lock().unwrap().reader()
     }
