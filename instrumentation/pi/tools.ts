@@ -56,7 +56,11 @@ export function environmentTools(proxy:AscProxy,branch:string,detect:(bytes:Uint
                 const exitCode=result.exit_code;
                 const isError=exitCode!==0;
                 if(isError)output+=`\n\nCommand exited with code ${exitCode}`;
-                return {...text(output,{exitCode}),isError};
+                return {...text(output,{
+                    exitCode,
+                    ...(result.subcommands !== undefined ? {subcommands:result.subcommands} : {}),
+                    ...(result.subcommands_truncated ? {subcommandsTruncated:true} : {}),
+                }),isError};
             }},
     ];
 }

@@ -4,6 +4,7 @@ import ast
 import posixpath
 import re
 import shlex
+from collections import Counter
 from dataclasses import dataclass, field
 
 from . import info_match as shell
@@ -761,6 +762,54 @@ def history_verification_commands(command):
 def verification_masks_exit(command):
     batch = _command(command)
     return bool(batch and batch.checks and batch.masks_exit)
+
+
+def verification_exit_code(result):
+    code = result.get('exit_code')
+    if type(code) is not int and isinstance(result.get('details'), dict):
+        code = result['details'].get('exitCode')
+    return code if type(code) is int else None
+
+
+def verification_outcome(command, result):
+    """Return a completed verification verdict when the result supports one."""
+    batch = _command(command)
+    if not (batch and batch.checks and batch.masks_exit):
+        code = verification_exit_code(result)
+        return code if code in (0, 1) else None
+
+    # Shell status cannot reveal the outcome of a check inside inline Python.
+    if _HEREDOC.search(command) or re.search(rf'\b{_PYTHON}\s+(?:-B\s+)?-c\s', command):
+        return None
+    details = result.get('details') or {}
+    if not isinstance(details, dict):
+        details = {}
+    if result.get('subcommands_truncated') or details.get('subcommandsTruncated'):
+        return None
+    records = result.get('subcommands', details.get('subcommands'))
+    if not isinstance(records, list) or not records:
+        return None
+
+    expected = Counter(signature for signature, _ in batch.checks)
+    observed = Counter()
+    verdict = 0
+    for record in records:
+        if not isinstance(record, dict) or not isinstance(source := record.get('command'), str):
+            return None
+        # A DEBUG callback captures the redirected runner separately from its
+        # log display. Admission of the full command already checked the log.
+        redirect = next((token.start() for token in shell._shell_tokens(source)
+                         if token['operator'] == '>'), None)
+        signature = _signature(source[:redirect])
+        if signature not in expected:
+            continue
+        observed[signature] += 1
+        pipeline = record.get('pipestatus')
+        code = pipeline[0] if isinstance(pipeline, list) and len(pipeline) > 1 else record.get('exit_code')
+        if type(code) is not int or code not in (0, 1):
+            return None
+        verdict = max(verdict, code)
+    return verdict if observed == expected else None
 
 
 def is_verification_command(command):

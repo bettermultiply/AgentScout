@@ -1,3 +1,4 @@
+use ascout::runtime::bash_observation::BashObservation;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -450,10 +451,11 @@ impl Holder {
         request: &Value,
         stdin: Option<File>,
     ) -> io::Result<()> {
+        let source = string(request, "command")?;
         let mut command = Command::new("/bin/bash");
         command
             .arg("-c")
-            .arg(string(request, "command")?)
+            .arg(source)
             .current_dir(
                 Path::new(request["bound_cwd"].as_str().unwrap_or("/"))
                     .join(request["cwd"].as_str().unwrap_or(".")),
@@ -482,6 +484,7 @@ impl Holder {
                 Ok(())
             });
         }
+        let observation = BashObservation::attach(&mut command, source);
         let mut writers = self.writers.lock().unwrap();
         let mut child = command.spawn()?;
         let pid = child.id() as i32;
@@ -519,10 +522,11 @@ impl Holder {
         }
         streamed?;
         let status = status?;
-        header(
-            socket,
-            json!({"exit_code":status.code().unwrap_or_else(|| -status.signal().unwrap_or(1))}),
-        )
+        let mut event = json!({"exit_code":status.code().unwrap_or_else(|| -status.signal().unwrap_or(1))});
+        if let Some(observation) = observation {
+            observation.add_to(&mut event);
+        }
+        header(socket, event)
     }
 }
 

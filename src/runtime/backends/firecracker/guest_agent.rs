@@ -266,6 +266,7 @@ fn execute_environment_command(
     args: &Value,
     input: Option<crate::runtime::execution_wire::Body>,
 ) -> io::Result<()> {
+    use crate::runtime::bash_observation::BashObservation;
     use crate::runtime::execution_wire::{self as wire, Body};
     use std::io::{Seek, SeekFrom};
     let stdin = match input {
@@ -277,14 +278,13 @@ fn execute_environment_command(
         None => Stdio::null(),
         Some(Body::Bytes(_)) => return Err(wire::invalid("expected spooled stdin")),
     };
+    let source = args["command"]
+        .as_str()
+        .ok_or_else(|| io::Error::other("command required"))?;
     let mut command = Command::new("/bin/bash");
     command
         .arg("-c")
-        .arg(
-            args["command"]
-                .as_str()
-                .ok_or_else(|| io::Error::other("command required"))?,
-        )
+        .arg(source)
         .current_dir(
             std::path::Path::new(args["bound_cwd"].as_str().unwrap_or("/"))
                 .join(args["cwd"].as_str().unwrap_or(".")),
@@ -308,6 +308,7 @@ fn execute_environment_command(
             }
         });
     }
+    let observation = BashObservation::attach(&mut command, source);
     let mut child = command.spawn()?;
     let mut pipes: Vec<Box<dyn ReadFd>> = vec![
         Box::new(child.stdout.take().unwrap()),
@@ -420,7 +421,11 @@ fn execute_environment_command(
     let event = if let Some(failure) = failure {
         json!({"error":failure,"error_category":if failure == "Tool timed out" {"timed_out"} else {"cancelled"}})
     } else {
-        json!({"exit_code":status.unwrap().code().unwrap_or(128)})
+        let mut event = json!({"exit_code":status.unwrap().code().unwrap_or(128)});
+        if let Some(observation) = observation {
+            observation.add_to(&mut event);
+        }
+        event
     };
     wire::write_header(&mut stream, &event)
 }

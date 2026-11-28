@@ -3,6 +3,8 @@ mod agent_supervisor;
 pub mod backend;
 pub mod backend_registry;
 pub mod backends;
+#[doc(hidden)]
+pub mod bash_observation;
 pub mod base;
 pub mod capabilities;
 pub mod environment;

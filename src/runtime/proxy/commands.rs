@@ -829,7 +829,14 @@ fn serve(
                 .unwrap();
             // The execute connection carries the output and result. Cancel only acknowledges terminal status.
             let mut receipt = terminal.as_ref().unwrap().meta.clone();
-            for field in ["value", "exit_code", "body_kind", "stdout_length"] {
+            for field in [
+                "value",
+                "exit_code",
+                "body_kind",
+                "stdout_length",
+                "subcommands",
+                "subcommands_truncated",
+            ] {
                 receipt.as_object_mut().unwrap().remove(field);
             }
             drop(terminal);

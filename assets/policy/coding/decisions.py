@@ -759,20 +759,15 @@ def _readonly_results(actions, workspace, authority_entries, *, authority_after=
 
 
 def _verification_exit_code(result):
-    code = result.get('exit_code')
-    if type(code) is not int and isinstance(result.get('details'), dict):
-        code = result['details'].get('exitCode')
-    return code if type(code) is int else None
+    from ascout_policy.verification import verification_exit_code
+
+    return verification_exit_code(result)
 
 
 def _verification_outcome(command, entry):
-    """Return the actual test exit code, not a shell or tool status proxy."""
-    from ascout_policy.verification import verification_masks_exit
+    from ascout_policy.verification import verification_outcome
 
-    if verification_masks_exit(command):
-        return None
-    code = _verification_exit_code(entry.get('result') or entry)
-    return code if code in (0, 1) else None
+    return verification_outcome(command, entry.get('result') or entry)
 
 
 def _fixture_experiment(actions, candidate, observations, workspace):

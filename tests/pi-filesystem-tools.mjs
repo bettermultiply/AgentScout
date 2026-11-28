@@ -156,12 +156,16 @@ test('exec streams, reports nonzero exits and supports timeout and process-group
  assert.equal(result.details.exitCode,7);assert.match(streamed,/out/);assert.match(streamed,/err/);
  assert.match(result.content[0].text,/out/);assert.match(result.content[0].text,/err/);assert.match(result.content[0].text,/code 7/);
  assert.equal(result.isError,true);
+ const pipeline=await bash.execute('status',{command:'false | true; : ascout-status; printf "%s\\n" "$_"; exit 42'});
+ assert.equal(pipeline.content[0].text,'ascout-status\n\n\nCommand exited with code 42');
+ assert.deepEqual(pipeline.details.subcommands[0],{command:'false',exit_code:0,pipestatus:[1,0]});
+ assert.equal(pipeline.details.subcommands.at(-1).exit_code,42);
  assert.equal(fs.readFileSync(join(root,'view','runs'),'utf8'),'x');
  await assert.rejects(tools.bash.execute('timeout',{command:'sleep 30',timeout:0.1}),/timed out/i);
  const controller=new AbortController();
  await assert.rejects(tools.bash.execute('cancel',{command:'printf ready; sleep 30'},controller.signal,()=>controller.abort()),/cancelled/);
  const success=await bash.execute('next',{command:'printf alive'});
- assert.equal(success.details.exitCode,0);assert.equal(success.content[0].text,'alive');assert.notEqual(success.isError,true);
+ assert.deepEqual(success.details,{exitCode:0});assert.equal(success.content[0].text,'alive');assert.notEqual(success.isError,true);
 });
 
 test('holder rejects truncated declared bodies before replacing the target',async t=>{
