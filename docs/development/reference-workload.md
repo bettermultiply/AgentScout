@@ -59,7 +59,7 @@
 - 无付费预检：`cargo build --bins`、`cargo check --all-targets`、`cargo test --lib --bins`（170 个 lib 测试、1 个 bin 测试）、`/usr/bin/node --test tests/pi-access.mjs` 通过；NLE 1.3.0 可导入，Node v26.13.0，18180／8080 启动前空闲。已有 Runtime identity 测试覆盖返回独立身份、重试复用原创建结果及失败创建的身份保留，但不替代真实候选验收。
 - Runtime 的 `req-1` 真实建立 NLE Environment，返回 `env-2c4e69-18e87ad0c800b262-1`，与最终 Tree 的 `authority.environment_id` 一致。没有 Candidate，故本次只验证单 Branch 的返回 ID 绑定，未真实验证多 Branch 独占绑定。
 - session 在约 1.75 秒内出现 `task_completed: failed`；首个模型请求前即 `turn_failed: Policy evaluation failed`。模型 action 开始数为 0，实际外部模型请求为 0，实际 NLE 工具动作为 0，Candidate／比较／Promote／Discard 均为 0。原生 session 中 assistant 文本为空、`stopReason=error`；唯一 Usage 是本地失败消息的零 token／零费用记录，不是成功的 provider 回执，也没有服务方账单证据。
-- 离线根因：`instrumentation/pi/main.ts` 的 `beforeModelInference` 在赋值 `op.has_predictor` 之前调用 `access.hasPredictor`；`instrumentation/core/index.ts` 将尚无该字段的 `op` 交给 `admit.opportunity_pass`，现有 NLE Policy 直接读取 `op["has_predictor"]`。使用本次保存的 Policy 源与相同输入离线复现 `KeyError: 'has_predictor'`（`offline-policy-traceback.txt`）；同一输入经 Rust Policy Engine 被拒为 `op must contain kind and the predictor fact`（`offline-admit.stderr`）。后续需修正 predictor 事实的提供与准入求值顺序；本次不以默认真假值绕过准入，也不宣称已修复。
+- 当时的首次准入失败发生在端侧准备 Policy 输入的过程中。当前准入入口和启动校验见 [Policy Engine 原型](policy-engine.md)。
 - Shutdown 正常退出，control plane 退出码 0；Runtime terminate／cleanup completed，最后的权威分支会话与环境均已释放，`turn_active=false`。已记录的本 session 子进程均无残留，未操作无关进程。退出码 0 只说明退出清理成功，不代表任务通过。
 
 覆盖仅限真实 NLE 建立、Runtime 返回身份绑定、Agent 启动、失败报告和清理；没有证明真实模型推理、4–6 步动作、Candidate 比较或 Promote／Discard。该失败 session 已消耗本轮一次运行额度，未因实际请求数为 0 而自动补跑。
@@ -253,7 +253,7 @@ PY
 
 ## 当前等待点与使用范围
 
-第三个参数可指定本地 Policy YAML，例如 `assets/policy/pi-tool/policy.yaml`：该示例声明字符串枚举 `example`、`true`、`false`，无固定种子地抽取其中两个不同预测。布尔类型也可由 Policy 声明为 `value_type: boolean`，其候选必须是 JSON `true`/`false`，与字符串枚举成员 `"true"`/`"false"` 不同。默认 `assets/policy/policy/policy.yaml` 仍禁用候选（`max_chances: 0`）。编译在终端进入 raw mode 前完成，运行期分别求值 admit/select/predict/launch/match/dispose；Policy 错误回退 Parent，不把未知结果当作接受。
+第三个参数可指定本地 Policy YAML，例如 `assets/policy/pi-tool/policy.yaml`：该示例声明字符串枚举 `example`、`true`、`false`，无固定种子地抽取其中两个不同预测。布尔类型也可由 Policy 声明为 `value_type: boolean`，其候选必须是 JSON `true`/`false`，与字符串枚举成员 `"true"`/`"false"` 不同。默认 `assets/policy/policy/policy.yaml` 仍禁用候选（`select.max_active_candidates: 0`）。编译在终端进入 raw mode 前完成，声明式 `select` 在控制面内存中求值；Policy 错误回退 Parent，不把未知结果当作接受。
 
 该次历史验证在工具等待边界后执行真实工具，并经 Pi 原有 afterToolCall 路径回传真实结果。比较使用 Parent 与 operation 的明确归属。Candidate 在独立目录和独立会话管理器中保存共同消息及配对预测工具结果，以会话的 `continue()` 路径续跑。control plane 只在实际 BranchStarted 后接受 Candidate；缓冲输出只在合法 Promote 后进入主对话，未命中输出不发布。Promote 保留胜出会话并取消旧 Parent 下全部其他 Candidate，含尚在创建的候选。当前 Runtime 结果交付路径以本文开头的实现范围为准。
 

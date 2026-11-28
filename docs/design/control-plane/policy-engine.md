@@ -28,7 +28,7 @@ Policy Engine 不决定 Decision 在哪里运行，也不负责向 Instrumentati
 
 Policy DSL 是 `PolicyDefinition` 的唯一入口。它规定九类 Policy Decision 各自的输入与输出、可读取事实、可使用能力和组合约束。每类 Decision 都按规定的输入作出规定的输出，快捷写法只是其简化表达。
 
-`PolicyDefinition` 由声明部分和其引用的独立算法源码共同组成。声明部分组织各 Decision 的行为、配置和源码引用；算法在系统规定的输入范围内计算并返回对应结果。算法可复用成熟语言，不要求重新设计通用计算语法，也不局限于选择内置算法。被引用源码属于同一 PolicyDefinition，不构成绕过 Policy DSL 的独立加载入口。
+`PolicyDefinition` 由声明部分和其引用的独立算法源码共同组成。声明部分以顶层 `select`、`rebalance` 描述全局调度，并以有序的命名 `rules` 描述局部行为、配置和源码引用；算法在系统规定的输入范围内计算并返回对应结果。算法可复用成熟语言，不要求重新设计通用计算语法，也不局限于选择内置算法。被引用源码属于同一 PolicyDefinition，不构成绕过 Policy DSL 的独立加载入口。
 
 九类 Decision 的具体语义由 [Policy Decisions](../policy-decisions.md) 定义，不由 Policy Engine 另行解释。
 
@@ -42,11 +42,11 @@ Policy Engine 解析 Policy DSL，展开快捷写法，并检查生成的九类 
 
 ### 2.3 编译结果
 
-编译结果由九类 Decision 的决策逻辑组成。control plane 可以按 Decision 查询对应结果；查询只取得已经编译的逻辑，不重新解释或修改 `PolicyDefinition`。
+编译结果由九类 Decision 的决策逻辑组成。control plane 按 Decision 查询全局绑定，按 Chance 保存的 `rule_name` 和 Decision 查询局部绑定；查询只取得已经编译的逻辑，不重新解释或修改 `PolicyDefinition`。
 
 编译结果必须可序列化和反序列化，使 control plane 能够跨进程或部署边界交付单个 Decision。它不能包含 control plane 内存对象、进程内函数引用或其他只在编译进程中有效的状态；相同结果在 control plane 和 Instrumentation 求值时必须具有相同语义。
 
-run 目录记录实际使用的策略名、各 Decision 的参数和可选源码路径。续聊时按记录的策略名从配置目录加载当前源码，沿用记录的参数。显式 `--policy` 选用指定策略及其当前配置。
+run 目录记录实际使用的策略名、各全局 Decision 和各规则组内 Decision 的参数及可选源码路径。续聊时按记录的策略名从配置目录加载当前源码，沿用记录的参数。显式 `--policy` 选用指定策略及其当前配置。
 
 具体编译产物属于实现选择，当前选择见 [开发决策](../../development/decisions.md)。
 
@@ -80,16 +80,16 @@ Policy 可在自身定义的 `policy_model_grant` 中声明外部模型使用范
 
 Policy Engine 返回的只是本次 Policy Decision，不是已经完成的状态变化。把 Policy Decision 应用到 Branch、Speculative Tree、外部效果或 Runtime 不属于 Policy Engine，而由相应状态的拥有组件完成。
 
-例如，Policy Engine 为 `select` 作出决定后只返回 Policy 选择的 Chance；这些 Chance 是否仍然有效、能否启动以及启动后的状态变化，均由 Speculation Coordinator 处理。
+例如，声明式 `select` 在控制面内存中计算，不进入 Python 求值器；配置了函数的 `select` 由 Policy Engine 求值，先校验返回的有序子集，再按声明的容量上限截取。所选 Chance 是否仍然有效、能否启动以及启动后的状态变化，均由 Speculation Coordinator 处理。
 
 ## 4. 跨侧运行与组件边界
 
-Policy Engine 编译全部 Decision。会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的 Decision（包括 `predict`），由 control plane 调用 Policy Engine 求值并落实，所缺的本地事实由 Instrumentation 计算后提交；control plane 经 Gateway 交付端侧 `admit.opportunity_pass`、`admit.feasibility_pass`、`extent` 和 `effect` 的编译结果、声明的输入及适用的模型授权。Instrumentation 按相同语义求值。`admit.opportunity_pass` 依据 YAML 声明的规则在端侧本地匹配。其余本地 Decision 使用同一 Python runner。Instrumentation 不能自行加载、编译或修改 Policy。
+control plane 求值 `select`、`rebalance`、`predict`、`launch`、`match` 和 `dispose`。它经 Gateway 将每组的规则名、`admit.include`、`admit.exclude`、可选 `admit.check`、`extent`、`effect` 的编译结果、输入声明及适用的模型授权交付给 Instrumentation。初筛在端侧内存完成，声明的 Python 决策共享端侧求值器。Instrumentation 将首个通过准入的规则名随请求交回控制面。候选启动时携带其 Chance 所属的规则名，供后续端侧决策使用。
 
 各组件围绕这两项职责与 Policy Engine 协作：
 
 - **Speculation Coordinator** 为相关 Decision 提供输入，并落实本次 Policy Decision。
-- **Runtime** 通过现有 hello 报告 backend 身份。Policy Engine 在 control plane 启动握手后只确认 Policy 要求的 backend 存在；没有要求则不检查，缺少则拒绝启动。接口存在性及可解析性由 Runtime 自行检查，不属于 Policy 编译，也不代表环境保证已验证。
+- **Runtime** 在 hello 声明 backend 身份与能力。Policy 加载时，宿主一次性将 `requires.runtime_features` 与该声明对照，并检查 `requires.models` 中的模型是否已配置。缺失能力时拒绝启动，或按 Policy 声明降级。Policy 引用的 Runtime 配置也须满足 backend 身份检查。
 - **Instrumentation** 本地求值并落实 `effect`，将模拟操作交给 External Effect Coordinator，后者判断能否模拟并明确反馈。
 - **Gateway** 交付编译结果、端侧 Decision 结果和执行记录；Policy Engine 不拥有通信会话或传输状态。
 - **Instrumentation** 对 control plane 交付的 Decision 以相同语义求值，并返回结果和执行记录。

@@ -3,10 +3,8 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Decision {
-    #[serde(rename = "admit.opportunity_pass")]
-    OpportunityPass,
-    #[serde(rename = "admit.feasibility_pass")]
-    FeasibilityPass,
+    #[serde(rename = "admit.check")]
+    AdmitCheck,
     #[serde(rename = "select")]
     Select,
     #[serde(rename = "rebalance")]
@@ -26,23 +24,20 @@ pub enum Decision {
 }
 
 impl Decision {
-    pub const ALL: [Self; 10] = [
-        Self::OpportunityPass,
-        Self::FeasibilityPass,
-        Self::Select,
-        Self::Rebalance,
-        Self::Extent,
-        Self::Predict,
-        Self::Launch,
-        Self::Effect,
-        Self::Match,
-        Self::Dispose,
-    ];
+    pub const GLOBAL: [Self; 2] = [Self::Select, Self::Rebalance];
+    pub const LOCAL: [Self; 6] = [Self::Launch, Self::Predict, Self::Extent, Self::Effect, Self::Match, Self::Dispose];
+    pub const INSTRUMENTATION: [Self; 3] = [Self::AdmitCheck, Self::Extent, Self::Effect];
+
+    pub(super) fn route(self, rule_name: Option<&str>) -> String {
+        match rule_name {
+            Some(name) => format!("{name}/{}", self.as_str()),
+            None => self.as_str().into(),
+        }
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::OpportunityPass => "admit.opportunity_pass",
-            Self::FeasibilityPass => "admit.feasibility_pass",
+            Self::AdmitCheck => "admit.check",
             Self::Select => "select",
             Self::Rebalance => "rebalance",
             Self::Extent => "extent",
@@ -56,8 +51,7 @@ impl Decision {
 
     pub(super) fn fields(self) -> (&'static [&'static str], &'static [&'static str]) {
         match self {
-            Self::OpportunityPass => (&["op"], &[]),
-            Self::FeasibilityPass => (&["op", "state", "contract_context"], &[]),
+            Self::AdmitCheck => (&["op", "state", "contract_context"], &[]),
             Self::Select => (&["frontier_view", "scheduling_context"], &[]),
             Self::Rebalance => (&["active_view", "paused_view", "scheduling_context"], &[]),
             Self::Extent => (&["process_state"], &[]),

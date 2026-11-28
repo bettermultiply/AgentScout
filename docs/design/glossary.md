@@ -57,7 +57,7 @@
 - **Proposal** `î`：具有全局唯一 `ProposalId` 的投机候选输入；候选 Branch 基于其 payload 提前执行后续步骤。（`../design-model.md` §3.1；`policy-decisions.md` §2.3）
 - **AssumptionSet**：候选 Branch 携带的未决 Proposal 引用集合（`frozenset[(chance_id, proposal_id)]`）。`AssumptionSet == ∅ ⟺` 该工作为权威工作。（`../design-model.md` §3.1；`policy-decisions.md` §4.2）
 - **Edge**：描述投机如何进行的通用过程形状的抽象模型（`u --i--> v`，以 Proposal 替代 `i` 提前启动 `v^n`），九类 Policy Decision 的语义定义在它之上。Edge 不是运行时对象，没有 id；它的具体实例是 Chance。（`../design-model.md` §3.1；`policy-decisions.md`）
-- **Chance**：被 `admit` 接纳的具体投机触发点，由运行时追踪。从 `admit` 通过起拥有 id，直到被验证后接受或抛弃、整个过程收敛为止；其下可有多个 Proposal 和多个 Branch，但每个 Proposal/Branch 只对应一个 Chance。`select` 的待选集合、AssumptionSet 中的引用以及运行时 Decision 的作用对象都是 Chance。`admit` 之前的机会发现阶段没有 id，不属于 Chance。Branch 仍是具体执行，Proposal 仍是不可变候选输入，Candidate 仍只是 Branch 的角色。（`../design-model.md` §3.1；`policy-decisions.md`）
+- **Chance**：被 `admit` 接纳的具体投机触发点，由运行时追踪。从 `admit` 通过起拥有 id 和首个通过准入的规则名，直到被验证后接受或抛弃、整个过程收敛为止；其下可有多个 Proposal 和多个 Branch，但每个 Proposal/Branch 只对应一个 Chance。`select` 的待选集合、AssumptionSet 中的引用以及运行时 Decision 的作用对象都是 Chance。`admit` 之前的机会发现阶段没有 id，不属于 Chance。Branch 仍是具体执行，Proposal 仍是不可变候选输入，Candidate 仍只是 Branch 的角色。（`../design-model.md` §3.1；`policy-decisions.md`）
 - **pending-result boundary**：真实 operation 结果未到的执行边界（时机语义）；control plane 在此登记多个逻辑 Branch，并为每个 Branch 绑定独占 Environment。（`branch-semantics.md`；术语收敛）
 - **Authority（Authority Branch）**：当前权威执行主线，主对话的输入和正式输出沿该主线路由。（`../mental-model.md` §4.2）
 - **真实结果**：父 Branch 的真实调用或原有输入产生的结果。来源是 Chance 的既有事实。无真实结果时可以依据 validator 裁决。（`policy-decisions.md` §2.4）

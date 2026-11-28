@@ -89,13 +89,18 @@ impl Prepared {
         self.coordinator = SpeculationCoordinator::with_provider(provider);
     }
 
+    pub fn required_models(&self) -> &[String] {
+        self.policy.required_models()
+    }
+
     pub fn bind_runtime(
         &mut self,
         capabilities: &RuntimeCapabilities,
+        configured_models: &[String],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.engine.confirm_backends(&self.policy, capabilities)?;
+        self.engine.confirm_contract(&self.policy, capabilities, configured_models)?;
         self.tree.bind_capabilities(serde_json::to_value(capabilities)?);
-        self.tree.bind_local_policy(self.policy.digest());
+        self.tree.bind_local_policy(self.policy.digest(), self.policy.launch_modes());
         Ok(())
     }
 
@@ -177,17 +182,8 @@ pub fn connected(
         .clone()
         .ok_or("authority missing")?;
     tree.record_runtime_state(&authority, RuntimeExecutionState::Ready)?;
-    let local = [
-        Decision::OpportunityPass,
-        Decision::FeasibilityPass,
-        Decision::Extent,
-        Decision::Effect,
-    ];
-    let decision_inputs = local.into_iter().filter_map(|decision| {
-        Some((decision.as_str().to_owned(), policy.decision_inputs(decision)?.to_vec()))
-    }).collect();
     let policy_model_grant = policy.policy_model_grant().cloned().and_then(|mut grant| {
-        grant.decisions.retain(|decision| local.contains(decision));
+        grant.decisions.retain(|decision| Decision::INSTRUMENTATION.contains(decision));
         (!grant.decisions.is_empty()).then_some(grant)
     });
     let script = policy.shared_script()?;
@@ -195,10 +191,8 @@ pub fn connected(
         AgentCommand::LocalPolicy {
             branch_id: authority,
             policy_digest: policy.digest().into(),
-            has_predictor: policy.has_decision(Decision::Predict),
             script,
-            opportunity_rules: policy.opportunity().to_vec(),
-            decision_inputs: Some(decision_inputs),
+            rules: policy.instrumentation_rules(),
             policy_model_grant,
         },
         command,
@@ -212,7 +206,6 @@ pub struct Session {
     input_error: Option<String>,
     pending_model: Option<String>,
     model_changing: bool,
-    independent_launch: bool,
 }
 
 impl Session {
@@ -234,13 +227,7 @@ impl Session {
             input_error: None,
             pending_model: None,
             model_changing: false,
-            independent_launch: false,
         }
-    }
-
-    pub(super) fn with_policy(mut self, policy: &CompiledPolicy) -> Self {
-        self.independent_launch = policy.independent_launch();
-        self
     }
 
     pub fn interaction(
@@ -359,7 +346,7 @@ impl Session {
             if self.model_changing || self.pending_model.is_some() {
                 ControlActions::default()
             } else {
-                tree.progress_with_launch(capabilities, self.independent_launch)?
+                tree.progress(capabilities)?
             };
         actions.commands.extend(progress.commands);
         let mut ui_commands = tree.drain_ui_commands();

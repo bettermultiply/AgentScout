@@ -1,12 +1,26 @@
 import { ActionHold, BranchGate, type GateReason } from './waits.ts';
 
+type AdmitFilter = {
+    readonly kind?: string;
+    readonly names?: string | readonly string[];
+    readonly max_depth?: number;
+};
+
+type PolicyRule = {
+    readonly name: string;
+    readonly admit: {
+        readonly include: readonly AdmitFilter[];
+        readonly exclude: readonly AdmitFilter[];
+        readonly check: boolean;
+    };
+    readonly decision_inputs: Readonly<Record<string, readonly string[]>>;
+};
+
 export type PolicyArtifact = {
     readonly digest: string;
-    readonly has_predictor?: boolean;
-    /** Shared Python runner for every Decision; a single process runs the Python bindings. */
+    /** Shared Python runner for every local Decision. */
     readonly script: string;
-    readonly opportunity_rules: readonly Readonly<Record<string, string | boolean>>[];
-    readonly decision_inputs?: Readonly<Record<string, readonly string[]>>;
+    readonly rules: readonly PolicyRule[];
     readonly policy_model_grant?: {
         readonly decisions: readonly string[];
         readonly models: readonly string[];
@@ -40,7 +54,7 @@ export type ExecutionPoint = {
 
 export type Disposition =
     | { kind: 'allow' }
-    | { kind: 'admit'; policyDigest: string };
+    | { kind: 'admit'; policyDigest: string; ruleName: string };
 
 export type ControlCommand = {
     command: string;
@@ -79,6 +93,7 @@ type BranchState = {
 };
 
 type BranchProgress = {
+    ruleName?: string;
     proposalProvenance?: unknown;
     workspaceBase?: unknown;
     state: BranchState;
@@ -110,7 +125,6 @@ export type Interposer = {
     gate: BranchGate;
     actions: ActionHold;
     releaseAll(): void;
-    hasPredictor(branch: string): Promise<boolean>;
 };
 
 type Options = {
@@ -124,15 +138,15 @@ type Options = {
 };
 
 export function createInterposer({ taskId, report, reportPhase, evaluate, awaitAdmission = false, now = Date.now, traceEvaluation = (_decision, _path, run) => run() }: Options): Interposer {
-    const reportEvaluation = (branch: string, decision: string, actionId: string | undefined, startedAt: number) =>
+    const reportEvaluation = (branch: string, decision: string, actionId: string | undefined, startedAt: number, rule_name?: string) =>
         reportPhase?.({message: 'phase_timing', task_id: taskId, branch_id: branch, action_id: actionId,
-            phase: 'policy_evaluation', decision, started_at_ms: startedAt, ended_at_ms: Math.max(startedAt, now())});
-    const timed = async <T>(branch: string, decision: string, actionId: string | undefined, run: () => Promise<T>): Promise<T> => {
+            phase: 'policy_evaluation', decision, rule_name, started_at_ms: startedAt, ended_at_ms: Math.max(startedAt, now())});
+    const timed = async <T>(branch: string, decision: string, actionId: string | undefined, run: () => Promise<T>, ruleName?: string): Promise<T> => {
         const startedAt = now();
         try {
             return await run();
         } finally {
-            reportEvaluation(branch, decision, actionId, startedAt);
+            reportEvaluation(branch, decision, actionId, startedAt, ruleName);
         }
     };
     const timedSync = <T>(branch: string, decision: string, actionId: string | undefined, run: () => T): T => {
@@ -173,6 +187,8 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
     async function extentGate(point: ExecutionPoint, branch: BranchProgress) {
         const artifact = policies.get(point.branch);
         if (!artifact || !branch.state.is_candidate) return;
+        const rule = artifact.rules.find(rule => rule.name === branch.ruleName);
+        if (!rule) return;
         const eventKey = `${point.branch}\u0000${point.actionId}`;
         if (!countedHooks.has(eventKey)) {
             countedHooks.add(eventKey);
@@ -182,7 +198,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
             steps_completed: branch.state.steps_completed,
             phase: point.actionKind,
         };
-        for (const input of artifact.decision_inputs?.extent ?? []) {
+        for (const input of rule.decision_inputs.extent ?? []) {
             switch (input) {
                 case 'process_state.hook_count': process_state.hook_count = branch.hookCount; break;
                 case 'process_state.active_time': process_state.active_time = Math.max(0, now() - branch.startedAt) / 1000; break;
@@ -210,7 +226,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     break;
             }
         }
-        if (await timed(point.branch, 'extent', point.actionId, () => evaluate(artifact, 'extent', {process_state}, point.signal)) !== 'stop'
+        if (await timed(point.branch, 'extent', point.actionId, () => evaluate(artifact, `${rule.name}/extent`, {process_state}, point.signal), rule.name) !== 'stop'
             || !branch.state.is_candidate || point.signal?.aborted || progress.get(point.branch) !== branch) return;
         if (gate.block(point.branch, 'extent_reached')) {
             await report({ message: 'branch_suspended', branch_id: point.branch, reason: 'extent_reached' });
@@ -221,10 +237,11 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
         if (!gate.has(point.branch, 'effect_gate')) return false;
         const artifact = policies.get(point.branch);
         let detail: string | undefined;
-        if (artifact) {
+        const rule = artifact?.rules.find(rule => rule.name === progress.get(point.branch)?.ruleName);
+        if (artifact && rule) {
             const plan = await timed(point.branch, 'effect', point.actionId, () => evaluate(
                 artifact,
-                'effect',
+                `${rule.name}/effect`,
                 {
                     effect_descriptor: {
                         kind: point.actionKind,
@@ -234,7 +251,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     context: { branch_id: point.branch, capabilities:point.contractContext },
                 },
                 point.signal,
-            ));
+            ), rule.name);
             const effect = plan as {mode?: string; reason?: string} | null;
             if (effect?.mode === 'allow' && (point.contractContext as any)?.isolated === true) return false;
             if (effect?.mode === 'stage' || effect?.mode === 'simulate') {
@@ -251,44 +268,46 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
         return true;
     }
 
-    async function localAdmission(point: ExecutionPoint) {
-        const artifact = policies.get(point.branch);
-        if (!artifact) return false;
-        const opportunity = 'admit.opportunity_pass';
-        if (!timedSync(point.branch, opportunity, point.actionId, () =>
-            traceEvaluation(opportunity, 'rules', () => artifact.opportunity_rules.some(rule =>
-                Object.entries(rule).every(([key, value]) => point.op[key] === value))))) return false;
-        return await timed(point.branch, 'admit.feasibility_pass', point.actionId, () => evaluate(
-            artifact, 'admit.feasibility_pass', {
-                op:point.op, state:branchProgress(point.branch).state, contract_context:point.contractContext ?? {},
-            }, point.signal)) === true;
+    async function localAdmission(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState) {
+        const matches = ({kind, names, max_depth}: AdmitFilter) =>
+            (kind === undefined || kind === point.op.kind || (kind === 'tool' && point.actionKind === 'tool_execution'))
+            && (names === undefined || (typeof names === 'string' ? names === point.op.name : names.some(name => name === point.op.name)))
+            && (max_depth === undefined || state.assumption_depth < max_depth);
+        let index = 0;
+        const nextEligible = () => timedSync(point.branch, 'admit', point.actionId, () =>
+            traceEvaluation('admit', 'rules', () => {
+                while (index < artifact.rules.length) {
+                    const rule = artifact.rules[index++];
+                    if (rule.admit.include.some(matches) && !rule.admit.exclude.some(matches)) return rule;
+                }
+            }));
+        for (let rule = nextEligible(); rule; rule = nextEligible()) {
+            if (!rule.admit.check || await timed(point.branch, 'admit.check', point.actionId, () => evaluate(
+                artifact, `${rule.name}/admit.check`, {
+                    op: point.op, state, contract_context: point.contractContext ?? {},
+                }, point.signal), rule.name) === true) return rule.name;
+        }
     }
 
     function setPolicy(branch: string, artifact: PolicyArtifact) {
-        if (typeof artifact.digest !== 'string' || typeof artifact.script !== 'string') {
+        if (typeof artifact.digest !== 'string' || typeof artifact.script !== 'string' || !Array.isArray(artifact.rules)) {
             throw Error('Invalid local Policy artifact');
         }
-        policies.set(branch, { ...artifact, has_predictor: artifact.has_predictor === true, opportunity_rules: artifact.opportunity_rules ?? [] });
+        policies.set(branch, artifact);
     }
 
     return {
         gate,
         actions,
         setPolicy,
-        async hasPredictor(branch) {
-            return policies.get(branch)?.has_predictor === true;
-        },
-
         async control(command) {
             const branch = command.branch_id;
             switch (command.command) {
                 case 'local_policy': {
                     setPolicy(branch, {
                         digest: command.policy_digest as string,
-                        has_predictor: command.has_predictor === true,
                         script: command.script as string,
-                        opportunity_rules: command.opportunity_rules as PolicyArtifact['opportunity_rules'],
-                        decision_inputs: command.decision_inputs as PolicyArtifact['decision_inputs'],
+                        rules: command.rules as PolicyArtifact['rules'],
                         policy_model_grant: command.policy_model_grant as PolicyArtifact['policy_model_grant'],
                     });
                     return;
@@ -300,6 +319,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     if (!progress.has(branch)) {
                         const candidate = newProgress(progress.get(parent)?.state, true);
                         const prediction = command.prediction as {kind?: string} | undefined;
+                        candidate.ruleName = command.rule_name as string | undefined;
                         candidate.proposalProvenance = command.proposal_provenance;
                         candidate.workspaceBase = command.workspace_base;
                         candidate.yieldOnly = command.yield_only === true;
@@ -326,12 +346,21 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                     }
                     return;
                 }
-                case 'promote':
-                    branchProgress(branch).state.is_candidate = false;
-                    branchProgress(branch).state.assumption_depth = 0;
-                    gate.release(branch, 'effect_gate');
+                case 'promote': {
+                    const winner = branchProgress(branch);
+                    const parent = progress.get(command.parent_branch_id as string);
+                    winner.state.is_candidate = parent?.state.is_candidate === true;
+                    winner.state.assumption_depth = parent?.state.assumption_depth ?? 0;
+                    winner.ruleName = parent?.ruleName;
+                    winner.speculationKind = parent?.speculationKind;
+                    winner.predictionKind = parent?.predictionKind;
+                    winner.proposalProvenance = parent?.proposalProvenance;
+                    winner.workspaceBase = parent?.workspaceBase;
+                    winner.yieldOnly = parent?.yieldOnly;
+                    if (!winner.state.is_candidate) gate.release(branch, 'effect_gate');
                     gate.release(branch, 'extent_reached');
                     return;
+                }
                 case 'discard':
                     if (progress.has(branch)) progress.get(branch)!.state.is_candidate = false;
                     actions.cancel(branch);
@@ -412,8 +441,9 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
 
             const admit = typeof point.admit === 'function' ? point.admit() : point.admit;
             const artifact = policies.get(owner);
-            const policyDigest = branch.yieldOnly !== true && admit && artifact && point.op.has_predictor !== false
-                && await localAdmission(point) ? artifact.digest : undefined;
+            const ruleName = branch.yieldOnly !== true && admit && artifact
+                ? await localAdmission(point, artifact, branch.state) : undefined;
+            const policyDigest = ruleName === undefined ? undefined : artifact!.digest;
             if (policyDigest === undefined && !point.collectYield?.()) return { kind: 'allow' };
             const facts = policyDigest === undefined ? undefined : typeof point.admissionFacts === 'function'
                 ? point.admissionFacts()
@@ -422,6 +452,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                 message: 'speculative_admission_request',
                 task_id: taskId,
                 policy_digest: policyDigest,
+                rule_name: ruleName,
                 branch_id: owner,
                 action_id: actionId,
                 action_kind: point.actionKind,
@@ -432,7 +463,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
             });
             if (awaitAdmission) await actions.wait(owner, actionId, point.actionKind, signal, request);
             else await request();
-            return policyDigest === undefined ? {kind:'allow'} : {kind:'admit', policyDigest};
+            return policyDigest === undefined || ruleName === undefined ? {kind:'allow'} : {kind:'admit', policyDigest, ruleName};
         },
 
         releaseAll() {

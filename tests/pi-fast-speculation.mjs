@@ -7,16 +7,14 @@ import { test } from 'node:test';
 import { runPath, spawnControl } from './control-plane-fixture.mjs';
 
 const guess = 'predicted result';
-const decisions = {
-    admit: {
-        opportunity_pass: {rules:[{name:'bash',authority:true}]},
-        feasibility_pass: {file:'decisions.py', function:'feasibility_pass'},
-    },
-    ...Object.fromEntries(['select','rebalance','extent','predict','launch','effect','match','dispose']
-        .map(name => [name, {file:'decisions.py', function:name, ...(name === 'match' ? {inputs:['outcome']} : {})}])),
+const entry = name => ({file: 'decisions.py', function: name});
+const rule = {
+    name: 'bash',
+    admit: {include: [{kind: 'tool', name: 'bash', max_depth: 1}]},
+    ...Object.fromEntries(['extent', 'predict', 'launch', 'effect', 'match', 'dispose']
+        .map(name => [name, {...entry(name), ...(name === 'match' ? {inputs: ['outcome']} : {})}])),
 };
 const implementations = {
-    feasibility_pass: 'return True',
     select: "return [chance['chance_id'] for chance in data['frontier_view']]",
     launch: 'return True',
     predict: `return {'generation':'batch','proposals':[{'payload':${JSON.stringify(guess)}}]}`,
@@ -47,7 +45,7 @@ for (const scenario of ['hit','miss','bind']) test(`candidate environment ${scen
     fs.writeFileSync(join(root,'policy/decisions.py'), Object.entries(implementations)
         .map(([name, body]) => `def ${name}(data, *, policy_config, capabilities):\n    ${body.replace('VERDICT', score)}\n`).join('\n'));
     const policy = join(root,'policy/policy.yaml');
-    fs.writeFileSync(policy, JSON.stringify({version:1, language:'python', files:['decisions.py'], fidelity:'Best-effort', decisions}));
+    fs.writeFileSync(policy, JSON.stringify({version:1, language:'python', files:['decisions.py'], fidelity:'Best-effort', select: entry('select'), rebalance: entry('rebalance'), rules: [rule]}));
     const requests = [];
     let failure;
     const fake = http.createServer(async (req,res) => {

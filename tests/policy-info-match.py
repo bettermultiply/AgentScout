@@ -963,21 +963,22 @@ class CodingPolicyTests(unittest.TestCase):
         except ImportError:
             self.skipTest('PyYAML is unavailable')
         policy = yaml.safe_load((CODING_POLICY / 'policy.yaml').read_text(encoding='utf-8'))
-        config = policy['decisions']['predict']['policy_config']
+        rule = next(rule for rule in policy['rules'] if rule['name'] == 'model_explore')
+        config = rule['predict']['policy_config']
         self.assertIsInstance(config['candidate_thinking'], str)
         self.assertIs(config['speculate_early_modify'], False)
         self.assertEqual(config['fail_candidate_guidance'],
                          'The command failed. Do not rerun it. '
                          'Inspect the source code you think may have caused the test failure.')
         for decision in ('match', 'dispose'):
-            self.assertNotIn('safe_result_chars', policy['decisions'][decision]['policy_config'])
-            self.assertNotIn('safe_result_count', policy['decisions'][decision]['policy_config'])
+            self.assertNotIn('safe_result_chars', rule[decision]['policy_config'])
+            self.assertNotIn('safe_result_count', rule[decision]['policy_config'])
         result = self.decisions['predict']({'chance_context': {'kind': 'model_inference'}},
                                            policy_config=config, capabilities={})
         self.assertEqual(result['proposals'][0]['model'], config['candidate_model'])
         self.assertEqual(result['proposals'][0]['thinking'], config['candidate_thinking'])
         self.assertEqual(result['proposals'][0]['candidate_guidance'], config['explore_candidate_guidance'])
-        self.assertEqual(policy['decisions']['dispose']['policy_config']['max_batch_chars'], 24000)
+        self.assertEqual(rule['dispose']['policy_config']['max_batch_chars'], 24000)
         verification = self.decisions['predict']({
             'chance_context': {'kind': 'bash', 'arguments': {'command': 'pytest tests'}},
             'process_context': {'is_authority': True, 'runtime_backends': ['filesystem']},

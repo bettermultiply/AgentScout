@@ -1,5 +1,5 @@
 
-use std::{collections::BTreeMap, path::PathBuf};
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -138,13 +138,9 @@ pub enum AgentCommand {
     LocalPolicy {
         branch_id: String,
         policy_digest: String,
-        has_predictor: bool,
         /// Shared Python runner for the local Python Decisions.
         script: String,
-        #[serde(default)]
-        opportunity_rules: Vec<BTreeMap<String, Value>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        decision_inputs: Option<BTreeMap<String, Vec<String>>>,
+        rules: Vec<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_model_grant: Option<crate::control_plane::policy::PolicyModelGrant>,
     },
@@ -169,6 +165,8 @@ pub enum AgentCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_access: Option<crate::protocol::contract::ExecutionAccess>,
         parent_branch_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_name: Option<String>,
         operation_id: String,
         tool_name: String,
         workspace: PathBuf,
@@ -339,6 +337,8 @@ pub enum AgentMessage {
         /// Omitted for an Authority model boundary that only collects Yield.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         policy_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_name: Option<String>,
         branch_id: String,
         action_id: String,
         action_kind: ActionKind,
@@ -397,6 +397,8 @@ pub enum AgentMessage {
         request_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         decision: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_name: Option<String>,
         phase: String,
         started_at_ms: u64,
         ended_at_ms: u64,

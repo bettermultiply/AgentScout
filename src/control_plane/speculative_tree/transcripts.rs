@@ -182,7 +182,7 @@ mod tests {
         .unwrap();
         tree.transcripts.append("root".into(), json!("root entry"));
         let chance = tree
-            .admit_chance("root", "op", "read", json!({}), None, Some(1))
+            .admit_chance("root", "op", "read", Some("default".into()), json!({}), None, Some(1))
             .unwrap();
         let AgentCommand::StartCandidate {
             branch_id: child,
@@ -205,7 +205,7 @@ mod tests {
         .unwrap();
         tree.transcripts.append(child.clone(), json!("child entry"));
         let chance = tree
-            .admit_chance(&child, "nested", "read", json!({}), None, Some(2))
+            .admit_chance(&child, "nested", "read", Some("default".into()), json!({}), None, Some(2))
             .unwrap();
         let AgentCommand::StartCandidate {
             branch_id: grandchild,

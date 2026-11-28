@@ -10,7 +10,7 @@
 
 ### 求值进程
 
-控制面每个 Policy Engine 复用一个 Python 进程。编译固定来源文件并检查语法、入口及函数签名。启动时加载模块，后续调用普通同步函数。Instrumentation 在本地匹配 `admit.opportunity_pass.rules`，其余三个端侧 Decision 使用同一份 Python runner，在 Agent 宿主上复用一个进程，由 Pi 的 `packages/pi-integration/src/policy-worker.ts` 管理。
+控制面每个 Policy Engine 复用一个 Python 进程。编译固定来源文件并检查语法、入口及函数签名。启动时加载模块，后续调用普通同步函数。Instrumentation 本地匹配各组的 `admit.include` 和 `admit.exclude`。端侧的 `admit.check`、`extent` 与 `effect` 使用同一份 Python runner，在 Agent 宿主上复用一个进程，由 Pi 的 `packages/pi-integration/src/policy-worker.ts` 管理。
 
 宿主在标准输入发送逐行 JSON，Python 通过独立的协议输出返回带长度前缀的 JSON 帧。请求 ID 区分各求值和能力往返。Python 为普通求值和有模型授权的求值分别保留 4 与 16 个线程，各最多接收 32 个未完成请求。模型等待在后台线程进行，普通决策可以同时完成。函数输入和配置为每次调用独有的数据，禁止通过模块全局变量跨请求保存状态。
 
@@ -24,15 +24,9 @@
 
 `select`、`predict` 与 `launch` 只在控制面求值。控制面创建 Proposal 和候选后立即发送 `StartCandidate`；候选到达第一个需要环境的工具时等待 `bind_environment`。选中的工具机会在放行父工具前记录一次只读增量标记，候选从该标记建立环境。候选没有调用工具时，可直接丢弃、移交通知或在 Full 接受时继承父环境。
 
-### Instrumentation predictor 事实与准入顺序修复（2026-11-16）
+### 规则组路由
 
-依据 `docs/design/policy-decisions.md` §2.1，`has_predictor` 是粗筛之前已有的“对该结果可用的预测手段”事实，粗筛本身不做预测。`CompiledPolicy` 要求十个函数绑定完整。所有 `predict` 均由 control plane 求值。当前没有另一个按操作类别声明 predictor 的注册表或配置。
-
-因此 `Interposer.hasPredictor(branch)` 只读取 control plane 已交付的 `has_predictor` 事实，不调用任何 Decision，不依赖 `op` 或 `admit` 的结果；模型和工具 Hook 都先由该事实填充 `op.has_predictor`，再执行既有 `beforeAction`。工具入口同时保留原本查询时已有的 `authority` 事实，传入真正的准入输入。`admit` 仍决定当前具体操作是否值得作为入口；`predict` 仍决定当前输入能否产生 Proposal，允许空集合后走权威路径。可调用入口不承诺非空预测或预测正确性，不能把当前完整 Policy 总有 predict 绑定误解为对所有操作强制投机。未来若需按操作声明更细的预测能力，应先确认设计，不能在此修复中添加配置或工具白名单。
-
-原实现通过 `admit.opportunity_pass` 计算 `has_predictor`，构成循环依赖；模型首次请求和工具首次调用都可复现。修复没有改示例 Policy、预测算法、默认配置、control plane 裁决、single-winner 或 commit/discard，没有捕获并转换 Policy 异常。已交付 Policy 的继承、恢复和清理直接决定该事实，无额外缓存。
-
-回归 `tests/predictor-fact.mjs` 覆盖已交付的 predictor 事实、查表准入、Python 可行性判断，以及继承、恢复和清理。交付的端侧 runner 只绑定 `admit.feasibility_pass`、`extent` 和 `effect`。
+`LocalPolicy` 交付按顺序编译的规则组、声明的 Decision 输入和共用 Python 脚本。`SpeculativeAdmissionRequest` 携带 Policy 摘要和首个通过准入的 `rule_name`。控制面校验已交付摘要与规则名，将规则名记录在 Chance 及创建观察事件中，随 `StartCandidate` 发给 Instrumentation。局部 Python 入口使用 `<rule_name>/<decision>` 定位，模型授权仍按 Decision 类型检查。嵌套 Full 接受后的延续承接父分支外层 Chance 的规则。全局决定继续使用顶层 `select` 和 `rebalance`。
 
 ### Policy 模型授权
 
@@ -58,9 +52,9 @@ policy_model_grant:
 
 ### 运行策略记录
 
-run 目录的 `policy.json` 记录 `name`、`parameters` 和可选的 `source`。`parameters` 按 Decision 名称保存实际使用的 `policy_config`。control plane 在 Agent 连接后用同目录临时文件发布记录，之后才接受本轮输入。
+run 目录的 `policy.json` 记录 `name`、`parameters` 和可选的 `source`。`parameters` 用 Decision 名保存全局参数，用 `<rule_name>/<decision>` 保存局部参数。control plane 在 Agent 连接后用同目录临时文件发布记录，之后才接受本轮输入。
 
-续聊按上次记录的名称从当前策略目录编译，使用记录的参数。显式 `--policy` 使用所选策略的当前参数。旧格式仍可提取名称、来源和参数；缺少记录的运行使用正常的策略选择。
+续聊按上次记录的名称从当前策略目录编译，使用记录的参数。声明式 `select` 记录有效的 `max_active_candidates` 和 `order`（包括默认值）；自定义 `select` 配置上限时，记录该上限并将函数参数放在同一项的 `policy_config` 下。迁移到声明式策略时，旧记录中的 `max_chances` 也可作为上限读取；未记录顺序时使用当前 YAML 的顺序。显式 `--policy` 使用所选策略的当前参数。旧格式仍可提取名称、来源和参数；缺少记录的运行使用正常的策略选择。
 
 独立 `policy` 示例的显式编译与求值接口如下。
 
@@ -71,8 +65,8 @@ use serde_json::json;
 
 let engine = PolicyEngine::default();
 let policy = engine.compile(Path::new("assets/policy/coding/policy.yaml"))?;
-let result = engine.evaluate(&policy, Decision::Extent, &json!({
-    "process_state": {"steps_completed": 5, "hook_count": 5, "phase": "reasoning"}
+let result = engine.evaluate(&policy, Decision::Extent, Some("model_explore"), &json!({
+    "process_state": {"steps_completed": 12, "phase": "model_inference", "result_facts": {}, "semantic_facts": {}}
 }))?;
 assert_eq!(result, "stop");
 # Ok::<(), std::io::Error>(())
@@ -82,26 +76,22 @@ assert_eq!(result, "stop");
 
 ```sh
 cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
-printf '%s\n' '{"process_state":{"steps_completed":5,"hook_count":5,"phase":"reasoning"}}' | cargo run --example policy -- evaluate /tmp/opencode/policy.json extent -
+printf '%s\n' '{"process_state":{"steps_completed":12,"phase":"model_inference","result_facts":{},"semantic_facts":{}}}' | cargo run --example policy -- evaluate /tmp/opencode/policy.json model_explore/extent -
 ```
 
 `evaluate` 的输入文件参数可以写成 `-`，此时从标准输入读取一份不超过 1 MiB 的 JSON；供 Pi 等接入进程直接传递本次 Decision 数据，不必先落临时文件。
 
-第一条命令输出内容摘要并写入编译产物；第二条命令应输出 `"stop"`。将 YAML 中 `max_steps` 改成 `6` 后重新编译，同一输入会返回 `"continue"`。仅修改原始源码、没有重新编译，不会影响已生成产物。
+第一条命令输出内容摘要并写入编译产物；第二条命令应输出 `"stop"`。将 `model_explore` 中的 `max_steps` 改成 `13` 后重新编译，同一输入会返回 `"continue"`。仅修改原始源码、没有重新编译，不会影响已生成产物。
 
 ## 2. 首版 YAML 与调用约定
 
-本地默认策略见 `assets/policy/coding/policy.yaml` 和 `assets/policy/policy/decisions.py`。顶层必需字段是 `version: 1`、`language: python`、`files`、`fidelity: Best-effort`、`decisions`。可选顶层字段 `runtime` 指定该 Policy 使用的 Runtime 配置路径，路径按 control plane 当前工作目录解析；control plane 优先使用 `ASCOUT_RUNTIME_CONFIG` 覆盖。默认 `select` 的 `max_chances: 0` 不选择任何待选 Chance，保持普通执行。
+顶层必需字段为 `version: 1`、`language: python`、`files`、`fidelity: Best-effort`、`select`、`rebalance` 和 `rules`。可选 `runtime` 相对于启动 cwd 解析，可由 `ASCOUT_RUNTIME_CONFIG` 选择实际使用的 Runtime 配置。`requires` 和 `policy_model_grant` 均可省略。
 
-### 本地策略目录（2026-11-14）
+`rules` 是有序列表。每项声明 Policy 内唯一的 `name`、`admit.include`、可选 `admit.exclude` 和 `admit.check`，以及 `launch`、`predict`、`extent`、`effect`、`match`、`dispose` 的绑定。用 `rules: []` 表达全程串行。单个初筛条目支持 `kind`、`name` 或 `names`，以及非负整数 `max_depth`。规则组可通过绑定同一 Python 入口复用算法，各组配置独立。
 
-一份策略一个独立目录：`assets/policy/policy/`、`assets/policy/nle/`、`assets/policy/pi-tool/` 各自包含声明 `policy.yaml` 和算法 `decisions.py`。目录组织同时适用于示例和未来正式内置策略，当前三份策略均不成熟，整个 `assets/policy/` 暂不纳入 Git，克隆仓库后需另行准备本地文件，依赖它们的示例及现有测试也需要这些文件。
+仓库自带 `coding`、`nle`、`pi-tool`、`policy` 和 `serial-baseline` 五份策略，均位于 `assets/policy/<name>/`。其中 `coding` 的 `model_explore` 在主线模型推理处直接准入，`bash_verification` 进一步用 Python 检查命令。`policy` 与 `serial-baseline` 使用空规则列表。
 
-单个 `decisions.py` 是当前简单策略的组织方式，不限制 Engine 的多文件声明、包与相对导入能力。NLE 的观测预测与验证、Pi 工具示例的准入和抽样分别位于自己的算法文件；默认策略保留配置驱动的抽样分支及不选择 Chance 的行为。YAML 的声明文件仍相对 YAML 目录读取，Runtime 引用仍相对启动 cwd 解析。
-
-现有默认声明的 `predict` 缺少算法要求的 `enum_values`，`match` 缺少 `value_type`；直接调用相应非空结果路径会报错，不能仅把 `max_chances` 改成正数就认为投机配置完整。默认输入样例也尚缺 `extent` 声明要求的 `hook_count`。本次仅整理目录与分离算法，保留声明内容和这些既有限制。
-
-本轮验证：三份声明逐字迁移、三份策略均经真实 Engine 编译，NLE／Pi Runtime 路径仍绑定启动 cwd；301 组手构造输入比较拆分前后适用分支的输出及异常一致。现有候选顺序测试 1/1、Policy 集成测试 1/1、control plane 测试 26/26、恢复测试 5/5 通过，`cargo check --all-targets` 与 `cargo build --bins --example policy` 通过。恢复测试显式组合抽样预测与 NLE verifier，使用本地伪模型，无真实模型请求；测试与示例依赖本地未跟踪策略，不构成干净克隆后的自包含交付。
+顶层 `select` 不可省略。声明式写法为 `select: {max_active_candidates: 6, order: shallowest_first}`；上限须为非负整数，`0` 不选任何 Chance，`order` 可省略也可设为 `fifo`。控制面按待选集合入队顺序处理 FIFO，浅层优先时同层仍为 FIFO；求值不调用 Python。自定义写法为 `select: {file: decisions.py, function: select}`，可加 `policy_config` 或 `max_active_candidates`，但不能同时声明 `order`。配置上限时，每轮返回的 Chance ID 数量不得超过剩余候选名额。名额检查在选择阶段按 Chance 计数，不改变后续 `predict` 对一个 Chance 可返回多个 Proposal 的契约。
 
 每个函数绑定使用 `file`、`function`，可选 `policy_config` 和 `inputs`：
 
@@ -122,7 +112,7 @@ def extent(data, *, policy_config, capabilities):
 - 参数只传给对应函数；省略 `policy_config` 时传空映射。不支持全局参数、继承或覆盖。
 - `inputs` 选择该类允许的可选输入；声明后调用方必须提供，未声明的数据被拒绝。
 - `capabilities.model_complete(request)` 仅在宿主为本次 Decision 授权时可用。普通启动依据所选 Policy 的 `policy_model_grant` 构造该授权。声明 `requirements`、`outputs` 等尚未实现的 DSL 字段仍会报错。
-- 九类行为都必须显式绑定；不补系统默认函数。入口必须是模块顶层、未装饰的普通同步函数，能按上述形式调用；生成器和异步函数被拒绝。
+- 顶层 `select`、`rebalance` 和各组的六个运行期局部 Decision 均须显式声明。Python 入口必须是模块顶层、未装饰的普通同步函数，能按上述形式调用；生成器和异步函数被拒绝。
 - YAML 拒绝重复键（包括参数内部）、锚点、别名、tag、指令、merge key、多文档、非字符串键及非有限数值。只按 YAML 1.2 规则识别布尔值，不将 `yes`／`on` 当成布尔值。
 - YAML 和全部声明源码分别限 1 MiB，文件最多 128 个，数据嵌套最多 32 层，整数限有符号 64 位。文件采用 UTF-8 文本；二进制资源尚不支持。
 - 文件路径是 YAML 目录内规范化的相对路径，不接受绝对路径、`..`、`.`、空路径段、反斜线或 NUL。Python 模块路径必须是 ASCII 标识符，各级包的 `__init__.py` 必须显式列出。不允许覆盖标准库模块。声明文件逐级以目录 fd 和 `O_NOFOLLOW` 打开，拒绝符号链接和非普通文件；YAML 文件本身也不接受符号链接。传入的 YAML 上级目录属于调用方选择的根，不要求其全部祖先目录都不是符号链接。
@@ -134,8 +124,7 @@ def extent(data, *, policy_config, capabilities):
 
 | 入口 | 必需顶层字段 | 可声明的可选字段 | 当前接受的输出 |
 |---|---|---|---|
-| `admit.opportunity_pass` | `op` | 无 | 布尔值 |
-| `admit.feasibility_pass` | `op`、`state`、`contract_context` | 无 | 布尔值 |
+| `admit.check` | `op`、`state`、`contract_context` | 无 | 布尔值 |
 | `select` | `frontier_view`、`scheduling_context` | 无 | 输入 Chance ID（字段名 `chance_id`） 的无重复有序子集 |
 | `rebalance` | `active_view`、`paused_view`、`scheduling_context` | 无 | 输入 Branch 的 `pause`／`resume`／`preempt` 动作，每 Branch 最多一次 |
 | `extent` | `process_state` | `process_state.hook_count`、`process_state.active_time`、`process_state.resource_counters`、`process_state.result_facts`、`process_state.semantic_facts` | `stop`／`continue` |
@@ -145,7 +134,7 @@ def extent(data, *, policy_config, capabilities):
 | `match` | `proposal`、`evidence`、`match_context` | `outcome` | 四类 `verdict`，可附数字 `score` 和对象 `details` |
 | `dispose` | `branch`、`resolution`、`context` | 无 | `Promote`、`Salvage`（未接受时须加 `Discard`）、`Yield` 或 `Discard`。`indeterminate`／`error`／`extent_reached` 可返回空动作列表 |
 
-`op` 包含 `kind`、`produces_result`、`result_pending`、`has_predictor`；后三者是布尔值。`process_state` 至少包含非负整数 `steps_completed` 和字符串 `phase`。`frontier_view` 每项有 `chance_id`；active／paused 视图每项有 `branch_id`，集合不得重叠。`assumption_set` 是无重复的 `(chance_id, proposal_id)` 引用数组。
+`op` 提供 `kind`、操作名称和端侧传入的上下文事实。`process_state` 至少包含非负整数 `steps_completed` 和字符串 `phase`。`frontier_view` 每项有 `chance_id`；active／paused 视图每项有 `branch_id`，集合不得重叠。`assumption_set` 是无重复的 `(chance_id, proposal_id)` 引用数组。
 
 增量预测及外部效果协调器尚未接入。`stage`／`simulate` 在效果边界暂停并记录原因。引擎验证处置契约，控制面复核分支生命周期、等待点和 single-winner，Runtime 检查文件冲突后交付。`Salvage` 可以从验证裁决、范围暂停或抢占进入。任务级中断直接取消尚未提交的工作。
 
@@ -167,11 +156,9 @@ def extent(data, *, policy_config, capabilities):
 
 `delivered_results` 由控制面维护，记录 Yield 已排入交付和 Part 已应用回执的 Bash 结果，每分支保留最近 32 条。Coding 策略根据结构化命令、执行时间和退出码判断测试覆盖，通知标题只用于呈现。验证启动早于最新编辑时，不能覆盖该编辑。独立的候选实验继续以参考消息交付。
 
-旧 Python `opportunity_pass` 需迁为 YAML `rules`，空列表拒绝全部。每条规则的字段须全部相等，任一规则命中即通过。允许的字段为 `kind`、`name`、`authority`、`produces_result`、`result_pending`、`has_predictor`。更复杂的判断写在 `feasibility_pass`。
-
 ## Chance id 的当前实现
 
-`select.scheduling_context` 提供只读调度事实。`active_candidate_count` 和 `active_branches` 包含仍参与投机的候选，`blocked_candidate_count` 是其中处于 `Blocked` 状态的数量。`pending_chance_count` 是处于 `Pending` 状态的 Chance 数量。`active_branches` 每项包含 `branch_id`、`chance_id`、`assumption_depth`、`status`、布尔值 `yield_only`、可为空的 `speculation_kind` 和 `proposal_provenance`，以及 `active_tools` 数组。每个在途工具项包含 `tool_name` 和 `arguments`，与 `authority_active_tools` 同构。`frontier_view` 每个机会也包含 `speculation_kind`，例如 `model_inference` 或 `tool_execution`。
+`select.scheduling_context` 提供只读调度事实。`active_candidate_count` 和 `active_branches` 包含仍参与投机的候选，`blocked_candidate_count` 是其中处于 `Blocked` 状态的数量。`pending_chance_count` 是处于 `Pending` 状态的 Chance 数量。`active_branches` 每项包含 `branch_id`、`chance_id`、`assumption_depth`、`status`、布尔值 `yield_only`、可为空的 `speculation_kind` 和 `proposal_provenance`，以及 `active_tools` 数组。每个在途工具项包含 `tool_name` 和 `arguments`，与 `authority_active_tools` 同构。`frontier_view` 每个机会包含 `chance_id`、`assumption_depth`、命中的 `rule_name` 和 `speculation_kind`，后者例如 `model_inference` 或 `tool_execution`。
 
 `launch.authority_state` 只包含 `branch_id`、`status`、`assumption_depth` 和 `turn_active`，父分支缺失时为 `{}`。`launch.candidate_view` 使用与 `select` 的 `active_branches` 相同的候选摘要。
 
@@ -181,7 +168,7 @@ def extent(data, *, policy_config, capabilities):
 
 `extent` 仅在候选分支执行模型或工具前求值。`steps_completed` 从候选创建时的 0 开始，按完成的轮次递增。一轮包含一次模型推理及其所有工具调用，纯文本推理和注入的 `predicted_tool_calls` 批次各自单独计一轮。下一次模型推理求值前结清上一轮，同一轮内的工具之间计数保持不变。`phase` 表示下一动作类型。只有声明了相应 `inputs` 才提供进入边界的次数 `hook_count`、自创建以来的秒数 `active_time`、分类完成计数 `resource_counters`、最近完成动作摘要 `result_facts` 和 `semantic_facts` 中的下一动作类型、名称、参数及布尔值 `yield_only`。全局晋升释放 `extent` 等待，权威分支跳过 `extent`。停止时分支报告 `extent_reached`，`resolve_pending` 或取消也可结束等待。
 
-`admit` 的 `op` 提供动作标识、参数、结果是否待定，以及预测和权威状态。`admit.feasibility_pass` 还接收 `is_candidate`、`assumption_depth`、`steps_completed`、按工具名统计的成功与失败次数 `tool_counts`、最近最多 16 条已完成动作 `recent_actions`。候选继承父分支的工具统计与最近动作，自己的步数从 0 开始。
+`admit` 的 `op` 提供动作标识、参数以及预测和权威状态。`admit.check` 还接收 `is_candidate`、`assumption_depth`、`steps_completed`、按工具名统计的成功与失败次数 `tool_counts`、最近最多 16 条已完成动作 `recent_actions`。候选继承父分支的工具统计与最近动作，自己的步数从 0 开始。
 
 `predict` 只在声明 `history` 时接收有界历史摘要，条数由声明中的 `max_entries` 限制。`match` 只在声明 `outcome` 时接收顶层实际结果。`dispose` 的 `candidate_results` 保留已经报告的工具标识、参数和详情。`effect` 仅在候选工具边界求值，隔离能力与 Policy 同时允许时才执行工具。`block` 挂起至放行、丢弃或清理。`rebalance` 按 Policy 返回的分支标识执行 pause、resume、preempt。
 
@@ -195,11 +182,11 @@ control plane 入口仍内嵌 Pi 启动参数；目标是入口不内嵌产品�
 
 ## 配置目录与启动检查
 
-control plane 从 `~/.config/ascout/config.toml` 读取 `policy_dir`、`runs_dir`、`default_policy` 与 `log_path`，默认分别为 `~/.local/share/ascout/policies`、`~/.local/share/ascout/runs`、`policy` 与 `~/.local/share/ascout/ascout.log`。仓库开发配置须显式指向本仓库 `assets/policy`。Policy 文件结构保持不变。
+control plane 从 `~/.config/ascout/config.toml` 读取 `policy_dir`、`runs_dir`、`default_policy` 与 `log_path`，默认分别为 `~/.local/share/ascout/policies`、`~/.local/share/ascout/runs`、`policy` 与 `~/.local/share/ascout/ascout.log`。仓库开发配置须显式指向本仓库 `assets/policy`。
 
 入口为 `ascout-control-plane <pi-root> [--policy <name>]`，交互终端启动前允许改选；非交互不等待。新运行使用 tempfile 的操作系统随机目录名（`run-` 前缀），同一名字用作 run id 和 execution identity；在 `runs_dir` 下原子创建，不接受调用方传入运行目录。结束输出 run id；`runs` 列出已有目录名，`--resume <run-id>` 打开已完成运行的权威会话。
 
-Policy 不新增 backend 列表。`PolicyEngine::confirm_backends` 读取该 Policy 已引用的 Runtime 配置，以单个 `backend` 或 `backends` 数组中各项的 `id` 对照 Runtime hello 的 `capabilities.backends`；没有引用 Runtime 或配置未声明 backend 时不检查。此检查不改变 Policy 摘要或编译产物结构。失败走既有 Adapter teardown。接口解析仍属于 Runtime，不构成环境保证验证。
+control plane 在 Runtime hello 后、启动 Agent 前做一次 Contract 检查。`requires.runtime_features` 对照 Runtime 的 `capabilities.features` 及既有 `branch_environment` 能力。模型以 `provider/model` 查询 Pi 的本地模型注册表，沿用 Agent 与 Policy provider 的配置目录和 `--models` 追加文件。宿主只查询模型定义，不发出推理或模型目录网络请求。缺少任一项时启动报错，当前原型统一采用严格要求。`runtime` 引用的 backend 身份仍与 `capabilities.backends` 对照。失败走既有 Adapter teardown。
 
 主入口、回放入口和本地 fixture 均使用配置目录与 run id。回放通过 `--policy NAME` 选择执行策略。
 

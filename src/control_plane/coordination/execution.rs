@@ -861,7 +861,7 @@ impl Execution<'_> {
             started: Instant::now(),
             draining: false,
             delivery_failed: false,
-            control: Session::new().with_policy(policy),
+            control: Session::new(),
         };
         let result = thread::scope(|scope| {
             let completed = events.clone();

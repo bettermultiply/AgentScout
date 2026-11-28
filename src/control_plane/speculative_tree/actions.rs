@@ -333,7 +333,7 @@ impl SpeculativeTree {
     }
 
     pub fn speculative_admission(&mut self, message: AgentMessage) -> io::Result<ControlActions> {
-        let AgentMessage::SpeculativeAdmissionRequest { task_id, branch_id, action_id, action_kind, policy_digest, .. } = &message else {
+        let AgentMessage::SpeculativeAdmissionRequest { task_id, branch_id, action_id, action_kind, policy_digest, rule_name, .. } = &message else {
             return Err(invalid_input("expected speculative admission request"));
         };
         if task_id != &self.execution_id {
@@ -341,9 +341,10 @@ impl SpeculativeTree {
         }
         let authority_model = *action_kind == ActionKind::ModelInference
             && self.authority_branch_id.as_deref() == Some(branch_id);
-        match policy_digest {
-            Some(digest) if self.local_policy_digest.as_ref() == Some(digest) => {},
-            None if authority_model => {},
+        match (policy_digest, rule_name) {
+            (Some(digest), Some(name)) if self.local_policy_digest.as_ref() == Some(digest)
+                && self.local_policy_rules.contains_key(name) => {},
+            (None, None) if authority_model => {},
             _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied,
                 "speculative admission does not use the delivered local Policy")),
         }
@@ -366,7 +367,7 @@ impl SpeculativeTree {
 
     fn admit_action(&mut self, message: AgentMessage, actions: &mut ControlActions) -> io::Result<()> {
         let AgentMessage::SpeculativeAdmissionRequest {
-            branch_id, policy_digest, action_id: operation_id, name: tool_name, arguments,
+            branch_id, policy_digest, rule_name, action_id: operation_id, name: tool_name, arguments,
             checkpoint, action_kind, parent_action_id, timestamp_ms, ..
         } = message else { unreachable!() };
         self.register_action(&branch_id, operation_id.clone(), ActionRecord {
@@ -391,6 +392,7 @@ impl SpeculativeTree {
             &branch_id,
             &operation_id,
             &tool_name,
+            rule_name,
             arguments,
             checkpoint,
             Some(timestamp_ms),
@@ -1577,7 +1579,7 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    fn progress_chances(&mut self, actions: &mut ControlActions, independent_launch: bool) -> io::Result<()> {
+    fn progress_chances(&mut self, actions: &mut ControlActions) -> io::Result<()> {
         let selectable = self.selectable_chances();
         if !selectable.is_empty()
             && self.select_epoch != Some(self.epoch)
@@ -1604,7 +1606,8 @@ impl SpeculativeTree {
                 self.authorize_authority(&id, actions)?;
             } else if chance.stage == ChanceStage::Running
                 && chance.launch_epoch != Some(self.epoch)
-                && (independent_launch || !self.work_operations().any(|work| {
+                && (chance.rule_name.as_ref().and_then(|name| self.local_policy_rules.get(name)) == Some(&true)
+                    || !self.work_operations().any(|work| {
                     matches!(work, ControlOperation::Predict(tool) if tool.chance_id == id)
                 }))
             {
@@ -1620,15 +1623,7 @@ impl SpeculativeTree {
         !self.pending_work.is_empty()
     }
 
-    pub fn progress(&mut self, capabilities: &RuntimeCapabilities) -> io::Result<ControlActions> {
-        self.progress_with_launch(capabilities, false)
-    }
-
-    pub(crate) fn progress_with_launch(
-        &mut self,
-        _capabilities: &RuntimeCapabilities,
-        independent_launch: bool,
-    ) -> io::Result<ControlActions> {
+    pub fn progress(&mut self, _capabilities: &RuntimeCapabilities) -> io::Result<ControlActions> {
         let mut actions = ControlActions::default();
         self.check_command_deadlines()?;
         if self.stopping {
@@ -1657,7 +1652,7 @@ impl SpeculativeTree {
         }
         self.sweep_chances(&mut actions)?;
         if !self.stopping {
-            self.progress_chances(&mut actions, independent_launch)?;
+            self.progress_chances(&mut actions)?;
             for candidate in self.pending_candidates() {
                 if self.work_operations().any(|work| work.branch() == Some(candidate.as_str())) {
                     continue;

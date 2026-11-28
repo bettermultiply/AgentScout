@@ -5,6 +5,10 @@ node_modules/
 !/assets/policy/
 /assets/policy/*
 !/assets/policy/coding/
+!/assets/policy/nle/
+!/assets/policy/pi-tool/
+!/assets/policy/policy/
+!/assets/policy/serial-baseline/
 /docs/survey/[0-9]*.pdf
 /docs/survey/[0-9]*.txt
 /Discussion.md

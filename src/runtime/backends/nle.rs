@@ -208,6 +208,7 @@ impl NleBackend {
                     }),
                 },
             ],
+            features: vec!["tool_context".into()],
             branch_environment: true,
             filesystem_fast_delete: None,
             filesystem_fork_cost: None,

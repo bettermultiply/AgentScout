@@ -66,6 +66,8 @@ pub enum ObservationContent {
     },
     ChanceCreated {
         chance_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_name: Option<String>,
         parent_branch_id: String,
         parent_chance_id: Option<String>,
         operation_id: String,
@@ -202,6 +204,8 @@ pub struct ObservationAmount {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObservedChance {
     pub chance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
     pub parent_branch_id: String,
     pub parent_chance_id: Option<String>,
     pub operation_id: String,
@@ -228,6 +232,7 @@ impl StateEventSet {
             match &event.content {
                 ObservationContent::ChanceCreated {
                     chance_id,
+                    rule_name,
                     parent_branch_id,
                     parent_chance_id,
                     operation_id,
@@ -237,6 +242,7 @@ impl StateEventSet {
                     speculation_started_at_ms,
                 } => chances.push(ObservedChance {
                     chance_id: chance_id.clone(),
+                    rule_name: rule_name.clone(),
                     parent_branch_id: parent_branch_id.clone(),
                     parent_chance_id: parent_chance_id.clone(),
                     operation_id: operation_id.clone(),

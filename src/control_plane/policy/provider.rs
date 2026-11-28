@@ -15,6 +15,19 @@ pub struct ModelProviderProcess {
     pub environment: std::collections::BTreeMap<String, String>,
 }
 impl ModelProviderProcess {
+    pub fn configured_models(&self, required: &[String]) -> io::Result<Vec<String>> {
+        if required.is_empty() {
+            return Ok(Vec::new());
+        }
+        let response = self.exchange(
+            &["--check-models"],
+            &serde_json::json!(required),
+            Instant::now() + Duration::from_secs(10),
+            None,
+        ).map_err(|error| io::Error::new(error.kind(), format!("Cannot check Policy model requirements: {error}")))?;
+        serde_json::from_value(response).map_err(invalid)
+    }
+
     pub fn complete(&self, request: &Value, deadline: Instant) -> io::Result<Value> {
         self.complete_cancellable(request, deadline, None)
     }
@@ -33,7 +46,7 @@ impl ModelProviderProcess {
             .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
             .filter(|limit| *limit < deadline && deadline.saturating_duration_since(*limit) >= Duration::from_millis(100));
         let result = span.in_scope(|| {
-            self.complete_inner(request, request_deadline.unwrap_or(deadline), cancelled)
+            self.exchange(&[], request, request_deadline.unwrap_or(deadline), cancelled)
         });
         crate::telemetry::finish(&span, &result);
         match result {
@@ -44,8 +57,8 @@ impl ModelProviderProcess {
         }
     }
 
-    fn complete_inner(
-        &self, request: &Value, deadline: Instant,
+    fn exchange(
+        &self, extra_args: &[&str], request: &Value, deadline: Instant,
         cancelled: Option<&std::sync::atomic::AtomicBool>,
     ) -> io::Result<Value> {
         let (mut pipe, remote) = UnixStream::pair()?;
@@ -56,6 +69,7 @@ impl ModelProviderProcess {
         }
         let mut child = command
             .args(&self.arguments)
+            .args(extra_args)
             .envs(&self.environment)
             .stdin(Stdio::from(std::os::fd::OwnedFd::from(remote.try_clone()?)))
             .stdout(Stdio::from(std::os::fd::OwnedFd::from(remote)))

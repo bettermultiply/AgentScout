@@ -17,7 +17,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Some("evaluate") if args.len() == 4 => {
             let policy = CompiledPolicy::load(Path::new(&args[1]))?;
-            let decision: Decision = serde_json::from_value(args[2].clone().into())?;
+            let (rule, name) = args[2].rsplit_once('/').map_or((None, args[2].as_str()), |(rule, name)| (Some(rule), name));
+            let decision: Decision = serde_json::from_value(name.into())?;
             let bytes = if args[3] == "-" {
                 let mut bytes = Vec::new();
                 io::stdin().take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
@@ -29,9 +30,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 fs::read(&args[3])?
             };
             let data = serde_json::from_slice(&bytes)?;
-            println!("{}", engine.evaluate(&policy, decision, &data)?);
+            println!("{}", engine.evaluate(&policy, decision, rule, &data)?);
         }
-        _ => return Err("usage: cargo run --example policy -- compile <policy.yaml> <artifact.json> | evaluate <artifact.json> <decision> <input.json>".into()),
+        _ => return Err("usage: cargo run --example policy -- compile <policy.yaml> <artifact.json> | evaluate <artifact.json> <[rule/]decision> <input.json>".into()),
     }
     Ok(())
 }

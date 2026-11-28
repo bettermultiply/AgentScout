@@ -11,13 +11,14 @@ use crate::protocol::contract::{
 };
 use crate::protocol::transport;
 use std::net::TcpStream;
+use std::time::Duration;
 
 fn task() -> (SpeculativeTree, tempfile::TempDir) {
     let root = tempfile::tempdir().unwrap();
     let mut tree = SpeculativeTree::with_workspace("agent", root.path()).unwrap();
     std::fs::create_dir_all(tree.workspace()).unwrap();
     tree.set_execution_id(String::new()).unwrap();
-    tree.bind_local_policy("test-policy");
+    tree.bind_local_policy("test-policy", [("default".into(), false)].into());
     tree.create_authority("authority", "").unwrap();
     tree.bind_environment("authority", "runtime-authority".into()).unwrap();
     tree.handle_message(AgentMessage::BranchStarted {
@@ -30,7 +31,7 @@ fn task() -> (SpeculativeTree, tempfile::TempDir) {
 fn waiting() -> AgentMessage {
     AgentMessage::SpeculativeAdmissionRequest {
         task_id: String::new(),
-        policy_digest: Some("test-policy".into()),
+        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
         parent_action_id: None,
         action_kind: crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution,
         branch_id: "authority".into(),
@@ -39,6 +40,54 @@ fn waiting() -> AgentMessage {
         arguments: json!({}),
         checkpoint: None,
         timestamp_ms: 0,
+    }
+}
+
+#[test]
+fn declarative_select_runs_without_python_and_custom_select_is_capped() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("policy.yaml");
+    std::fs::write(root.path().join("decisions.py"), r#"
+def rebalance(data, *, policy_config, capabilities):
+    return []
+
+def select(data, *, policy_config, capabilities):
+    assert [c['rule_name'] for c in data['frontier_view']] == ['default', 'other', 'default']
+    assert data['scheduling_context']['active_candidate_count'] == 1
+    return [c['chance_id'] for c in reversed(data['frontier_view'])]
+"#).unwrap();
+    let (mut tree, _workspace) = task();
+    tree.speculative_admission(waiting()).unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } =
+        tree.start_candidate("chance-1", json!("guess")).unwrap()
+    else { unreachable!() };
+    for (id, parent, rule, timestamp) in [
+        ("chance-session-2", branch_id.as_str(), "default", 3),
+        ("chance-session-3", "authority", "other", 2),
+        ("chance-session-10", "authority", "default", 1),
+    ] {
+        let mut chance = tree.chances["chance-1"].clone();
+        chance.chance_id = id.into();
+        chance.parent_branch_id = parent.into();
+        chance.rule_name = Some(rule.into());
+        chance.speculation_started_at_ms = Some(timestamp);
+        chance.stage = ChanceStage::Pending;
+        tree.chances.insert(id.into(), chance);
+    }
+    let ids = ["chance-session-10", "chance-session-3", "chance-session-2"].map(str::to_owned);
+    let coordinator = SpeculationCoordinator::default();
+    let compiler = PolicyEngine::default();
+    let no_python = PolicyEngine::new(root.path().join("no-python"), Duration::from_secs(1)).unwrap();
+    for (select, expected) in [
+        ("{max_active_candidates: 0}", vec![]),
+        ("{max_active_candidates: 3}", vec!["chance-session-3", "chance-session-10"]),
+        ("{max_active_candidates: 3, order: fifo}", vec!["chance-session-2", "chance-session-3"]),
+        ("{file: decisions.py, function: select, max_active_candidates: 2}", vec!["chance-session-10"]),
+    ] {
+        std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nfidelity: Best-effort\nselect: {select}\nrebalance: {{file: decisions.py, function: rebalance}}\nrules: []\n")).unwrap();
+        let policy = compiler.compile(&path).unwrap();
+        let engine = if select.contains("function") { &compiler } else { &no_python };
+        assert_eq!(coordinator.select(&tree, &policy, engine, &ids).unwrap(), expected);
     }
 }
 
@@ -798,7 +847,7 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
     };
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: String::new(),
-        policy_digest: Some("test-policy".into()),
+        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
         parent_action_id: None,
         action_kind: crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution,
         branch_id: parent,
@@ -953,7 +1002,7 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
 fn candidate_authority_outcome_is_bound_to_its_chance_not_latest_operation() {
     let (mut tree, _root) = task();
     let first = tree
-        .admit_chance("authority", "first", "tool", json!({}), None, None)
+        .admit_chance("authority", "first", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let AgentCommand::StartCandidate {
         branch_id: first_candidate,
@@ -969,7 +1018,7 @@ fn candidate_authority_outcome_is_bound_to_its_chance_not_latest_operation() {
     )
     .unwrap();
     let second = tree
-        .admit_chance("authority", "second", "tool", json!({}), None, None)
+        .admit_chance("authority", "second", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let AgentCommand::StartCandidate {
         branch_id: second_candidate,
@@ -1014,26 +1063,23 @@ version: 1
 language: python
 files: [decisions.py]
 fidelity: Best-effort
-decisions:
-  admit:
-    opportunity_pass: {rules: []}
-    feasibility_pass: {file: decisions.py, function: unused}
-  select: {file: decisions.py, function: unused}
-  rebalance: {file: decisions.py, function: unused}
-  extent: {file: decisions.py, function: unused}
-  predict: {file: decisions.py, function: unused}
-  launch: {file: decisions.py, function: unused}
-  effect: {file: decisions.py, function: unused}
-  match: {file: decisions.py, function: match_proposal, outcome: tool_output}
-  dispose: {file: decisions.py, function: dispose}
+select: {file: decisions.py, function: unused}
+rebalance: {file: decisions.py, function: unused}
+rules:
+  - name: default
+    admit: {include: []}
+    extent: {file: decisions.py, function: unused}
+    predict: {file: decisions.py, function: unused}
+    launch: {file: decisions.py, function: unused}
+    effect: {file: decisions.py, function: unused}
+    match: {file: decisions.py, function: match_proposal, outcome: tool_output}
+    dispose: {file: decisions.py, function: dispose}
 "#,
     )
     .unwrap();
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def opportunity_pass(data, *, policy_config, capabilities):
-    return {"admit": False}
 def unused(data, *, policy_config, capabilities):
     raise AssertionError("unexpected policy decision")
 def match_proposal(data, *, policy_config, capabilities):
@@ -1089,26 +1135,23 @@ version: 1
 language: python
 files: [decisions.py]
 fidelity: Best-effort
-decisions:
-  admit:
-    opportunity_pass: {rules: []}
-    feasibility_pass: {file: decisions.py, function: unused}
-  select: {file: decisions.py, function: unused}
-  rebalance: {file: decisions.py, function: unused}
-  extent: {file: decisions.py, function: unused}
-  predict: {file: decisions.py, function: unused, history: {mode: transcript_tail, max_entries: 30}}
-  launch: {file: decisions.py, function: unused}
-  effect: {file: decisions.py, function: unused}
-  match: {file: decisions.py, function: match_proposal, outcome: tool_output}
-  dispose: {file: decisions.py, function: dispose}
+select: {file: decisions.py, function: unused}
+rebalance: {file: decisions.py, function: unused}
+rules:
+  - name: default
+    admit: {include: []}
+    extent: {file: decisions.py, function: unused}
+    predict: {file: decisions.py, function: unused, history: {mode: transcript_tail, max_entries: 30}}
+    launch: {file: decisions.py, function: unused}
+    effect: {file: decisions.py, function: unused}
+    match: {file: decisions.py, function: match_proposal, outcome: tool_output}
+    dispose: {file: decisions.py, function: dispose}
 "#,
     )
     .unwrap();
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def opportunity_pass(data, *, policy_config, capabilities):
-    return {"admit": False}
 def unused(data, *, policy_config, capabilities):
     raise AssertionError("unexpected policy decision")
 def match_proposal(data, *, policy_config, capabilities):
@@ -1153,7 +1196,7 @@ def dispose(data, *, policy_config, capabilities):
 fn branch_cannot_be_archived_while_its_environment_is_still_being_created() {
     let (mut tree, _root) = task();
     let chance = tree
-        .admit_chance("authority", "op", "tool", json!({}), None, None)
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let command = tree.start_candidate(&chance, json!("guess")).unwrap();
     let child = match &command {
@@ -1190,7 +1233,7 @@ fn branch_cannot_be_archived_while_its_environment_is_still_being_created() {
 #[test]
 fn cancelled_creation_keeps_late_resource_for_cleanup() {
     let (mut tree, _root) = task();
-    let chance = tree.admit_chance("authority", "op", "tool", json!({}), None, None).unwrap();
+    let chance = tree.admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None).unwrap();
     let command = tree.start_candidate(&chance, json!("guess")).unwrap();
     let AgentCommand::StartCandidate { branch_id: child, .. } = &command else { unreachable!() };
     let child = child.clone();
@@ -1253,7 +1296,7 @@ fn cancelled_creation_keeps_late_resource_for_cleanup() {
 #[test]
 fn failed_delivery_uses_branch_failure_and_ignores_completed_start() {
     let (mut tree, _root) = task();
-    let chance = tree.admit_chance("authority", "op", "tool", json!({}), None, None).unwrap();
+    let chance = tree.admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None).unwrap();
     let command = tree.start_candidate(&chance, json!("guess")).unwrap();
     let AgentCommand::StartCandidate { branch_id: child, .. } = &command else { unreachable!() };
     let child = child.clone();
@@ -1277,7 +1320,7 @@ fn failed_delivery_uses_branch_failure_and_ignores_completed_start() {
 fn failed_creation_preserves_runtime_identity_without_starting_candidate() {
     let (mut tree, _root) = task();
     let chance = tree
-        .admit_chance("authority", "op", "tool", json!({}), None, None)
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let command = tree.start_candidate(&chance, json!("guess")).unwrap();
     let child = match &command {
@@ -1321,7 +1364,7 @@ fn failed_creation_preserves_runtime_identity_without_starting_candidate() {
 fn firecracker_style_capabilities_route_establish_through_branch_environment() {
     let (mut tree, _root) = task();
     let chance = tree
-        .admit_chance("authority", "op", "tool", json!({}), None, None)
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let command = tree.start_candidate(&chance, json!("guess")).unwrap();
     let child = match &command {
@@ -1337,6 +1380,8 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
         "files": {},
         "runtime": null,
         "decisions": {},
+        "rules": [],
+        "requires": {},
         "digest": "test"
     }))
     .unwrap();

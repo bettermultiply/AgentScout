@@ -311,12 +311,13 @@ const reportPhase = (payload: Record<string, unknown>) => {
 };
 let policyModelRuntime;
 ascProxy.phase = reportPhase;
-const access = createInterposer({taskId,report,reportPhase,awaitAdmission:true,traceEvaluation:telemetry.evaluate,evaluate:(artifact, decision, data, signal) => telemetry.evaluate(decision, 'python', async () => {
+const access = createInterposer({taskId,report,reportPhase,awaitAdmission:true,traceEvaluation:telemetry.evaluate,evaluate:(artifact, route, data, signal) => telemetry.evaluate(route.slice(route.lastIndexOf('/') + 1), 'python', async () => {
+    const decision = route.slice(route.lastIndexOf('/') + 1);
     const grant = artifact.policy_model_grant;
-    if (!grant?.decisions.includes(decision)) return evaluatePolicyArtifact(artifact, decision, data, signal);
+    if (!grant?.decisions.includes(decision)) return evaluatePolicyArtifact(artifact, route, data, signal);
     const runtime = modelRuntime ?? await (policyModelRuntime ??= ModelRuntime.create());
-    return evaluatePolicyArtifact(artifact, decision, data, signal, {
-        decision, models: grant.models, requests: grant.max_requests, timeoutMs: grant.timeout_ms,
+    return evaluatePolicyArtifact(artifact, route, data, signal, {
+        decision: route, models: grant.models, requests: grant.max_requests, timeoutMs: grant.timeout_ms,
         complete: ((complete) => (...args) => telemetry.policyModel(() => complete(...args)))(piModelComplete({
             getModel: runtime.getModel.bind(runtime),
             complete: async (...args) => {
@@ -469,8 +470,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     const modelArguments={model:`${modelValue.provider}/${modelValue.id}`,message_count:context.messages.length};
     const contractContext={...modelArguments,runtime_capabilities:runtimeTools};
     const predictingModel = fork?.operation_id !== undefined;
-    const op={kind:'model_inference',name:'model',produces_result:true,result_pending:true,arguments:{model:modelArguments.model},branch_id:branch,predicting:predictingModel,authority:branch===authority};
-    op.has_predictor=await access.hasPredictor(branch);
+    const op={kind:'model_inference',name:'model',arguments:{model:modelArguments.model},branch_id:branch,predicting:predictingModel,authority:branch===authority};
     await access.beforeAction({
         branch,
         workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
@@ -578,7 +578,7 @@ function install(session,branch) {
             actionKind:'tool_execution',
             name:context.toolCall.name,
             arguments:context.args,
-            op:{kind:context.toolCall.name,name:context.toolCall.name,produces_result:true,result_pending:true,arguments:context.args??{},authority:branch===authority,has_predictor:await access.hasPredictor(branch)},
+            op:{kind:context.toolCall.name,name:context.toolCall.name,arguments:context.args??{},authority:branch===authority},
             contractContext:{arguments:context.args,runtime_capabilities:runtimeTools,isolated:!runtimeTools.some(t=>t.name===context.toolCall.name)},
             admit:()=>(!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null) && (branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name)),
             admissionFacts:()=>{
@@ -1039,7 +1039,7 @@ async function handle(command) {
                     await fork.session.setThinkingLevel(authoritySession?.thinkingLevel ?? fork.authorityThinking);
                 }
             }
-            await access.control(command);
+            await access.control({...command, parent_branch_id:parent});
             telemetry.promote(branch, parent, replacesAuthority);
             tree.settle();
             if(command.notification!==undefined){

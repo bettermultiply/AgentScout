@@ -1,0 +1,50 @@
+version: 1
+language: python
+files:
+  - decisions.py
+fidelity: Best-effort
+runtime: nle-runtime.json
+select:
+  max_active_candidates: 4
+  order: fifo
+rebalance:
+  file: decisions.py
+  function: rebalance
+rules:
+  - name: example_tools
+    admit:
+      include: [{kind: tool, names: [read, ls, find, grep, bash]}]
+      check:
+        file: decisions.py
+        function: check_example_tool
+        policy_config: {example_tools_only: true}
+    launch:
+      independent: true
+      file: decisions.py
+      function: launch
+    predict:
+      file: decisions.py
+      function: predict
+      policy_config:
+        candidates: ["example", "true", "false"]
+        value_type: enum
+        enum_values: ["example", "true", "false"]
+        sample_count: 2
+    extent:
+      file: decisions.py
+      function: extent
+      inputs: [process_state.hook_count]
+      policy_config:
+        max_steps: 5
+    effect:
+      file: decisions.py
+      function: effect
+    match:
+      file: decisions.py
+      function: match_proposal
+      policy_config:
+        value_type: enum
+        enum_values: ["example", "true", "false"]
+    dispose:
+      file: decisions.py
+      function: dispose

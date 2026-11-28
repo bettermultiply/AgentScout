@@ -417,6 +417,7 @@ impl SpeculationCoordinator {
         decision: Decision,
         tree: &SpeculativeTree,
         branch: Option<&str>,
+        rule_name: Option<&str>,
         mut data: Value,
     ) -> io::Result<Value> {
         let mut state = branch.and_then(|id| tree.policy_state.get(id)).cloned().unwrap_or_default();
@@ -425,12 +426,12 @@ impl SpeculationCoordinator {
         }
         data["policy_state"] = Value::Object(state);
         let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.evaluate",
-            decision = decision.as_str(), result = tracing::field::Empty, allowed = tracing::field::Empty,
+            decision = decision.as_str(), rule_name = rule_name, result = tracing::field::Empty, allowed = tracing::field::Empty,
             result_count = tracing::field::Empty);
         crate::telemetry::parent(&span, crate::telemetry::current());
         let started_at_ms = super::execution::now_ms();
         let started = Instant::now();
-        let result = span.in_scope(|| self.evaluate_inner(engine, policy, decision, &data)).and_then(|output| {
+        let result = span.in_scope(|| self.evaluate_inner(engine, policy, decision, rule_name, &data)).and_then(|output| {
             let Some(patch) = output.get("policy_state_patch").and_then(Value::as_object) else { return Ok(output) };
             let branch = branch.ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
             self.state_updates.borrow_mut().entry(branch.into()).or_default().extend(patch.clone());
@@ -451,6 +452,7 @@ impl SpeculationCoordinator {
             "message": "phase_timing",
             "source": "control_plane",
             "decision": decision.as_str(),
+            "rule_name": rule_name,
             "phase": "policy_evaluation",
             "started_at_ms": started_at_ms,
             "ended_at_ms": ended_at_ms,
@@ -460,18 +462,19 @@ impl SpeculationCoordinator {
 
     fn evaluate_inner(
         &self, engine: &PolicyEngine, policy: &CompiledPolicy,
-        decision: Decision, data: &Value,
+        decision: Decision, rule_name: Option<&str>, data: &Value,
     ) -> io::Result<Value> {
         if let Some(grant) = policy
             .policy_model_grant()
             .filter(|grant| grant.decisions.contains(&decision))
         {
             let Some(provider) = self.provider.as_ref() else {
-                return engine.evaluate(policy, decision, data);
+                return engine.evaluate(policy, decision, rule_name, data);
             };
             engine.evaluate_with_provider_cancellable(
                 policy,
                 decision,
+                rule_name,
                 data,
                 &grant.models,
                 grant.max_requests,
@@ -480,7 +483,7 @@ impl SpeculationCoordinator {
                 Some(Duration::from_millis(grant.timeout_ms)),
             )
         } else {
-            engine.evaluate(policy, decision, data)
+            engine.evaluate(policy, decision, rule_name, data)
         }
     }
     pub fn select(
@@ -491,19 +494,28 @@ impl SpeculationCoordinator {
         ids: &[String],
     ) -> Result<Vec<String>, Box<dyn std::error::Error>> {
         let mut frontier: Vec<_> = ids.iter().filter_map(|id| tree.chances.get(id)).collect();
-        frontier.sort_by_key(|chance| (chance.speculation_started_at_ms.unwrap_or(u64::MAX),
-            chance.chance_id.strip_prefix("chance-").and_then(|value| value.parse::<u64>().ok())));
+        // The final component is the sequence assigned when the Chance enters the tree.
+        frontier.sort_by_key(|chance| chance.chance_id.rsplit('-').next()
+            .and_then(|value| value.parse::<u64>().ok()));
+        let depth = |chance: &crate::control_plane::speculative_tree::ChanceRecord| {
+            tree.branches[&chance.parent_branch_id].assumption_set.len()
+        };
+        let active = tree.pending_candidates();
+        if let Some((order, slots)) = policy.declarative_select(active.len()) {
+            let frontier = frontier.into_iter().map(|chance| (depth(chance), &chance.chance_id)).collect();
+            return Ok(order.select(frontier, slots).cloned().collect());
+        }
         let frontier: Vec<Value> = frontier.into_iter().map(|chance| {
                 json!({
                     "chance_id": chance.chance_id,
                     "tool_name": chance.tool_name,
                     "arguments": chance.arguments,
-                    "assumption_depth": tree.branches[&chance.parent_branch_id].assumption_set.len(),
+                    "assumption_depth": depth(chance),
+                    "rule_name": chance.rule_name,
                     "speculation_kind": chance.speculation_kind,
                 })
             })
             .collect();
-        let active = tree.pending_candidates();
         let blocked = active.iter().filter(|id| {
             matches!(tree.branches[*id].status, BranchStatus::Blocked(_))
         }).count();
@@ -514,7 +526,7 @@ impl SpeculationCoordinator {
         let selected = self.evaluate(
             engine,
             policy,
-            Decision::Select, tree, tree.authority_branch_id.as_deref(),
+            Decision::Select, tree, tree.authority_branch_id.as_deref(), None,
             json!({"frontier_view": frontier, "scheduling_context": {
                 "active_candidate_count": active.len(),
                 "blocked_candidate_count": blocked,
@@ -581,10 +593,11 @@ impl SpeculationCoordinator {
                     "prediction_types": ["string", "boolean", "enum"],
                 },
         });
-        if declares_input(policy, Decision::Predict, "history") {
-            data["history"] = json!(branch_history(tree, &tool.branch_id, &tool.operation_id, policy.history_max_entries()));
+        let rule_name = tree.chance(&tool.chance_id)?.rule_name.as_deref();
+        if declares_input(policy, Decision::Predict, rule_name, "history") {
+            data["history"] = json!(branch_history(tree, &tool.branch_id, &tool.operation_id, policy.history_max_entries(rule_name)));
         }
-        let result = self.evaluate(engine, policy, Decision::Predict, tree, Some(&tool.branch_id), data)?;
+        let result = self.evaluate(engine, policy, Decision::Predict, tree, Some(&tool.branch_id), rule_name, data)?;
         if result["abstain"] == true {
             return Ok(ControlResult::Abstain(result["reason"].as_str().map(str::to_owned)));
         }
@@ -621,7 +634,7 @@ impl SpeculationCoordinator {
         let allowed = self.evaluate(
             engine,
             policy,
-            Decision::Launch, tree, Some(&tool.branch_id),
+            Decision::Launch, tree, Some(&tool.branch_id), tree.chance(&tool.chance_id)?.rule_name.as_deref(),
             json!({
                 "chance_context": {
                     "chance_id": tool.chance_id,
@@ -679,7 +692,7 @@ impl SpeculationCoordinator {
         let actions = self.evaluate(
             engine,
             policy,
-            Decision::Rebalance, tree, authority,
+            Decision::Rebalance, tree, authority, None,
             json!({"active_view": active, "paused_view": paused,
                 "scheduling_context": {
                     "waiting_chance": !tree.selectable_chances().is_empty(),
@@ -750,6 +763,8 @@ impl SpeculationCoordinator {
     > {
         let branch = tree.branch(candidate_id)?;
         let parent = tree.chance_parent(branch);
+        let rule_name = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id))
+            .and_then(|chance| chance.rule_name.as_deref());
         let proposal_view = json!({"id": proposal.proposal_id, "payload": proposal.payload, "provenance": proposal.provenance, "model_options": proposal.model_options, "yield_only": proposal.yield_only, "workspace_base": proposal.workspace_base});
         let candidate_fact = proposal.payload.is_none().then(|| tree.candidate_model_fact(candidate_id)).flatten();
         let mut data = json!({
@@ -776,7 +791,7 @@ impl SpeculationCoordinator {
                 data["match_context"]["authority"]["active_tools"] = json!(active_tools(tree, Some(parent)));
             }
         }
-        if declares_input(policy, Decision::Match, "outcome") {
+        if declares_input(policy, Decision::Match, rule_name, "outcome") {
             data["outcome"] = outcome.clone();
         }
         let mut result = Value::Null;
@@ -832,13 +847,13 @@ impl SpeculationCoordinator {
         // the history stays out of its input and its payload.
         let mut authority_history = Value::Null;
         let mut authority_observations = Value::Null;
-        if declares_input(policy, Decision::Predict, "history") && let Some(parent) = parent {
-            let (history, observations) = dispose_authority_history(tree, parent, policy.history_max_entries());
+        if declares_input(policy, Decision::Predict, rule_name, "history") && let Some(parent) = parent {
+            let (history, observations) = dispose_authority_history(tree, parent, policy.history_max_entries(rule_name));
             authority_history = Value::Array(history);
             authority_observations = Value::Array(observations);
         }
         if resolution.is_none() {
-            result = self.evaluate(engine, policy, Decision::Match, tree, parent, data.clone())?;
+            result = self.evaluate(engine, policy, Decision::Match, tree, parent, rule_name, data.clone())?;
         }
         let yield_only = branch.yield_only;
         let verdict = result["verdict"]
@@ -857,7 +872,7 @@ impl SpeculationCoordinator {
         let disposition = self.evaluate(
             engine,
             policy,
-            Decision::Dispose, tree, parent,
+            Decision::Dispose, tree, parent, rule_name,
             json!({
                 "branch": {"operation_id": operation_id, "branch_id": candidate_id, "proposal": proposal_view},
                 "resolution": resolution,
@@ -1063,9 +1078,9 @@ fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::spec
     })
 }
 
-fn declares_input(policy: &CompiledPolicy, decision: Decision, input: &str) -> bool {
+fn declares_input(policy: &CompiledPolicy, decision: Decision, rule_name: Option<&str>, input: &str) -> bool {
     policy
-        .decision_inputs(decision)
+        .decision_inputs(decision, rule_name)
         .is_some_and(|inputs| inputs.iter().any(|name| name == input))
 }
 

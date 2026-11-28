@@ -208,7 +208,6 @@ pub fn run(
         adapter_override,
     )?;
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        prepared.bind_runtime(&capabilities)?;
         let agent_entry = resolve_agent_entry()?;
         let mut agent_args = vec![
             "--import=".to_string()
@@ -259,11 +258,14 @@ pub fn run(
                 .ok_or("Pi agent directory must be UTF-8")?;
             env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
         }
-        prepared.bind_policy_provider(ascout::control_plane::policy::ModelProviderProcess {
+        let policy_provider = ascout::control_plane::policy::ModelProviderProcess {
             executable: node.clone(),
             arguments: provider_args,
             environment: env.clone(),
-        });
+        };
+        let configured_models = policy_provider.configured_models(prepared.required_models())?;
+        prepared.bind_runtime(&capabilities, &configured_models)?;
+        prepared.bind_policy_provider(policy_provider);
         let launch =
             prepared.agent_launch(&capabilities, node.display().to_string(), agent_args, env)?;
         let (events, receiver) = mpsc::channel();

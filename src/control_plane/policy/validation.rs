@@ -184,23 +184,21 @@ pub(super) fn check_json(value: &Value, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+pub(super) fn model_id(id: &str) -> bool {
+    id.split_once('/').is_some_and(|(provider, model)| {
+        !provider.is_empty() && !model.is_empty()
+            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+    })
+}
+
 pub(super) fn validate_model_grant(grant: &super::PolicyModelGrant) -> io::Result<()> {
-    require(
-        !grant.decisions.contains(&Decision::OpportunityPass),
-        "policy_model_grant cannot include admit.opportunity_pass",
-    )?;
     require(
         !grant.decisions.is_empty()
             && grant.decisions.iter().collect::<BTreeSet<_>>().len() == grant.decisions.len(),
         "policy_model_grant decisions must be nonempty and unique",
     )?;
     require(
-        !grant.models.is_empty() && grant.models.iter().all(|id| {
-            id.split_once('/').is_some_and(|(provider, model)| {
-                !provider.is_empty() && !model.is_empty()
-                    && !id.chars().any(|c| c.is_whitespace() || c.is_control())
-            })
-        }),
+        !grant.models.is_empty() && grant.models.iter().all(|id| model_id(id)),
         "policy_model_grant models must use provider/model format",
     )?;
     require((1..=16).contains(&grant.max_requests), "invalid policy_model_grant max_requests")?;
@@ -212,22 +210,25 @@ pub(super) fn validate_binding(
     binding: &Binding,
     files: &BTreeMap<String, String>,
 ) -> io::Result<()> {
-    if decision == Decision::OpportunityPass {
-        return require(
-            binding.file.is_empty() && binding.function.is_empty() && binding.inputs.is_empty()
-                && binding.policy_config.is_empty() && !binding.independent
-                && binding.rules.as_ref().is_some_and(|rules| rules.len() <= 64 && rules.iter().all(|rule| {
-                    !rule.is_empty() && rule.iter().all(|(key, value)| match key.as_str() {
-                        "kind" | "name" => value.is_string(),
-                        "authority" | "produces_result" | "result_pending" | "has_predictor" => value.is_boolean(),
-                        _ => false,
-                    })
-                })),
-            "admit.opportunity_pass requires declarative rules",
-        );
+    require(decision == Decision::Select || (binding.max_active_candidates.is_none() && binding.order.is_none()),
+        "max_active_candidates and order are only supported by select")?;
+    require(!binding.independent || decision == Decision::Launch,
+        "independent is only supported by launch")?;
+    require(binding.history.as_ref().is_none_or(|history| {
+        decision == Decision::Predict && history.mode == "transcript_tail"
+            && (1..=64).contains(&history.max_entries) && binding.inputs.iter().any(|input| input == "history")
+    }), "invalid history projection")?;
+    require(binding.outcome.as_ref().is_none_or(|outcome| {
+        decision == Decision::Match && outcome == "tool_output" && binding.inputs.iter().any(|input| input == "outcome")
+    }), "invalid outcome projection")?;
+    if decision == Decision::Select {
+        if binding.declarative_select() {
+            require(binding.max_active_candidates.is_some(), "declarative select requires max_active_candidates")?;
+            return require(binding.policy_config.is_empty() && binding.inputs.is_empty(),
+                "declarative select does not accept policy_config or inputs");
+        }
+        require(binding.order.is_none(), "order only applies to declarative select")?;
     }
-    require(binding.rules.is_none() && (!binding.independent || decision == Decision::Launch),
-        "rules are only supported by opportunity_pass and independent only by launch")?;
     require(
         files.contains_key(&binding.file) && binding.file.ends_with(".py"),
         "entry file must be a declared Python file",
@@ -322,20 +323,18 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
         }
     }
     match decision {
-        Decision::OpportunityPass | Decision::FeasibilityPass => {
-            let op = data["op"]
-                .as_object()
-                .ok_or_else(|| invalid("op must be an object"))?;
-            require(
-                op.get("kind").is_some_and(Value::is_string)
-                    && ["has_predictor"]
-                        .iter()
-                        .all(|k| op.get(*k).is_some_and(Value::is_boolean)),
-                "op must contain kind and the predictor fact",
-            )?;
-        }
+        Decision::AdmitCheck => require(data["op"]["kind"].is_string(), "op must contain kind")?,
         Decision::Select => {
             ids(&data["frontier_view"], "chance_id")?;
+            if binding.max_active_candidates.is_some() {
+                require(nonnegative_usize(&data["scheduling_context"]["active_candidate_count"]).is_some(),
+                    "select requires a nonnegative active_candidate_count")?;
+            }
+            if binding.declarative_select() {
+                require(data["frontier_view"].as_array().unwrap().iter()
+                    .all(|chance| nonnegative_usize(&chance["assumption_depth"]).is_some()),
+                    "declarative select requires a nonnegative assumption_depth")?;
+            }
         }
         Decision::Rebalance => {
             let active = ids(&data["active_view"], "branch_id")?;
@@ -414,6 +413,10 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
     Ok(())
 }
 
+pub(super) fn nonnegative_usize(value: &Value) -> Option<usize> {
+    usize::try_from(value.as_u64()?).ok()
+}
+
 pub(super) fn validate_evaluation(decision: Decision, data: &Value, output: &Value) -> io::Result<()> {
     check_json(output, 0)?;
     if let Some(patch) = output.get("policy_state_patch") {
@@ -431,7 +434,7 @@ pub(super) fn validate_evaluation(decision: Decision, data: &Value, output: &Val
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
     check_json(result, 0)?;
     let valid = match decision {
-        Decision::OpportunityPass | Decision::FeasibilityPass | Decision::Launch => {
+        Decision::AdmitCheck | Decision::Launch => {
             result.is_boolean()
         }
         Decision::Extent => result

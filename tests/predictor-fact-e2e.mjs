@@ -5,7 +5,6 @@ import fs from 'node:fs';
 import http from 'node:http';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {savedPolicy} from './fixtures/predictor-fact-policy.mjs';
 
 const nestedModes = ['nested-full-accept', 'nested-full-reject', 'nested-part-accept', 'nested-part-reject'];
 for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TEST_ACCEPTANCE_FS==='1'?['selective']:[]), ...nestedModes])test(`NLE with a local model: ${mode}`,{timeout:60000},async t=>{
@@ -18,13 +17,14 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
     const project=process.cwd(),root=fs.mkdtempSync('/tmp/opencode/predictor-fact-e2e-');
     console.log('evidence',root);
     for(const dir of ['workspace','pi','policy'])fs.mkdirSync(`${root}/${dir}`);
-    const saved=savedPolicy();
-    let definition = saved.definition;
-    if (nested) definition = definition.replace('rules: [{has_predictor: true}]',
-        'rules: [{has_predictor: true, kind: nle_action, authority: true}, {has_predictor: true, kind: read, authority: false}]');
-    if (speculativeFirst) definition = definition.replace('    independent: true\n', '');
+    const policyDir = new URL('../assets/policy/nle/', import.meta.url);
+    let definition = fs.readFileSync(new URL('policy.yaml', policyDir), 'utf8');
+    if (nested) definition = definition.replace('include: [{kind: nle_action}]',
+        'include: [{kind: nle_action, max_depth: 1}, {kind: tool, name: read, max_depth: 2}]\n      check: {file: decisions.py, function: check_nested_admission}');
+    if (speculativeFirst) definition = definition.replace('      independent: true\n', '');
     fs.writeFileSync(root+'/policy/policy.yaml',definition);
-    for(const [path,original] of Object.entries(saved.files)){
+    for (const path of ['decisions.py']) {
+        const original = fs.readFileSync(new URL(path, policyDir), 'utf8');
         let source=original;
         if(speculativeFirst&&path==='decisions.py') {
             source=source.replace('def launch(data, *, policy_config, capabilities):\n    return True', 'def launch(data, *, policy_config, capabilities):\n    return False');
@@ -41,6 +41,9 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
                 source = source.replace(/^def (predict|launch|match_proposal|dispose)\(/gm, 'def unused_$1(');
                 source = source.replace('return {"mode": "block"}', 'return {"mode": "allow"}');
                 source += `
+
+def check_nested_admission(data, *, policy_config, capabilities):
+    return data['op']['kind'] == 'nle_action' or data['state']['is_candidate']
 
 def predict(data, *, policy_config, capabilities):
     payload = 'nested guess' if data['chance_context']['tool_name'] == 'read' else 'moved'
@@ -126,7 +129,7 @@ def dispose(data, *, policy_config, capabilities):
         :undefined;
     fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'predictor-fact',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,action_delay_seconds:1,env_id:'NetHackScore-v0',filesystem}));
     const argv=[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json','--thinking','off'];
-    fs.writeFileSync(root+'/command.json',JSON.stringify({argv,model_endpoint:`http://127.0.0.1:${fake.address().port}/v1`,saved_policy_digest:saved.digest}));
+    fs.writeFileSync(root+'/command.json',JSON.stringify({argv,model_endpoint:`http://127.0.0.1:${fake.address().port}/v1`}));
     const p=spawnControl(project+'/target/debug/ascout-control-plane',argv,{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});
     for(const stream of [p.stdout,p.stderr])stream.on('data',b=>fs.appendFileSync(root+'/control.log',b));
     const post=body=>fetch(`http://127.0.0.1:${port}/api/request`,{method:'POST',headers:{origin:`http://127.0.0.1:${port}`,'content-type':'application/json'},body:JSON.stringify(body)});
@@ -135,10 +138,8 @@ def dispose(data, *, policy_config, capabilities):
     async function wait(predicate,label){const end=Date.now()+30000;while(Date.now()<end){assert.equal(p.exitCode,null,'control plane exited: '+root);if(await predicate())return;await new Promise(r=>setTimeout(r,20))}assert.fail('timeout '+label+' '+root);}
     await wait(()=>events().some(e=>e.message==='branch_ready'),'Agent ready');
     const policyRecord = JSON.parse(fs.readFileSync(runPath(root, 'policy.json')));
-    if (!speculativeFirst) {
-        assert.deepEqual(policyRecord.parameters, Object.fromEntries(Object.entries(saved.decisions)
-            .map(([decision, binding]) => [decision, binding.policy_config ?? {}])));
-    }
+    assert.deepEqual(policyRecord.parameters.select, {max_active_candidates: 4, order: 'fifo'});
+    assert.deepEqual(policyRecord.parameters['movement/predict'].enum_values, ['moved', 'blocked']);
     if (nested) fs.writeFileSync(runPath(root,'workspace/input.txt'),'real nested outcome');
     assert.equal((await post({action:'prompt',prompt:'Execute one west nle_action, then finish.'})).status,202);
     if (nested) {
@@ -204,8 +205,7 @@ def dispose(data, *, policy_config, capabilities):
         assert.match(tool.result.payload,/position=\(25,5\).*\nmap:/s,'tool received the real west-step public observation, not its predicted label');
         assert.equal(tool.evidence.is_error,false);
     }
-    assert.ok(rows.some(e=>e.message==='speculative_admission_request'&&e.action_kind==='model_inference'));
-    assert.ok(rows.some(e=>e.message==='speculative_admission_request'&&e.action_kind==='tool_execution'));
+    assert.ok(rows.some(e=>e.message==='speculative_admission_request'&&e.action_kind==='tool_execution'&&e.rule_name==='movement'));
     assert.equal(rows.find(e=>e.message==='task_completed').status,'succeeded');
     let acceptanceBinding;
     if(speculativeFirst) {

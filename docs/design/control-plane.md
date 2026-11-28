@@ -44,7 +44,7 @@ Gateway 的通信职责包括：管理连接、会话、握手与断线；进行
 
 Policy Engine 是可替换 Policy 进入 control plane 的固定入口，只有两项职责：编译 Policy，以及根据规定输入作出本次 Policy Decision。解析、展开、检查和形成编译结果都属于编译过程，不另列为组件职责。
 
-编译结果可以按单个 Decision 查询，并且必须可序列化和反序列化。control plane 仅将 Instrumentation 实际求值的 `admit.opportunity_pass`、`admit.feasibility_pass`、`extent` 和 `effect` 编译结果经 Gateway 交付给 Instrumentation；会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的 Decision（包括 `predict`）由 control plane 求值并落实，所缺的本地事实由 Instrumentation 计算后提交。本地四项 Decision 的事实不为求值而汇集到 control plane，常驻求值器只处理必须依据全局状态协调的 Decision。Policy Engine 不决定运行位置，也不负责交付。
+编译结果可以按全局 Decision 或按 `rule_name` 与局部 Decision 查询，支持序列化和反序列化。control plane 经 Gateway 交付各规则组端侧使用的 `admit`、`extent` 与 `effect`。`select`、`rebalance`、`predict`、`launch`、`match` 和 `dispose` 由 control plane 求值。Policy Engine 不决定运行位置，也不负责交付。
 
 需要全局控制状态的 Decision 由 Policy Engine 根据 control plane 组件按输入约定提供的数据求值，不向算法开放任意访问内部状态的入口。Policy Engine 只返回策略选择；相应状态的拥有组件负责复核、落实选择并更新实际状态。完整边界见 [Policy Engine 设计](control-plane/policy-engine.md)。
 
@@ -66,7 +66,7 @@ Speculation Coordinator 协调树、Policy 和外部操作，可以服务多棵�
 
 Tree 拥有任务结束的控制状态及合法转换。协调侧处理事件和异步反馈，组织操作调度、命令交付、物化、清理和归档。交付 Prompt 前须先持久化 `task_started`。Gateway 只交付请求和回执。可执行入口负责参数、装配、呈现及转交输入和信号。
 
-Speculation Coordinator 通过 Policy Engine 对会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的 Decision（包括 `predict`）求值并落实，所缺的本地事实由 Instrumentation 计算后提交，并接收 Instrumentation 已经完成的 `admit.opportunity_pass`、`admit.feasibility_pass`、`extent` 和 `effect` 本地 Decision 结果；对已经满足本地范围条件的 Decision 不重复求值。它根据 Policy Decision 和当前全局视图形成操作意图，经 Gateway 按 runtime proxy 契约交给 Runtime，并根据实际结果或事件更新全局视图；需要交付 Agent 的结果经 Gateway 返回。
+Speculation Coordinator 通过 Policy Engine 对会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的 Decision（包括 `predict`）求值并落实，所缺的本地事实由 Instrumentation 计算后提交，并接收 Instrumentation 已经完成的 `admit`、`extent` 和 `effect` 本地 Decision 结果；对已经满足本地范围条件的 Decision 不重复求值。它根据 Policy Decision 和当前全局视图形成操作意图，经 Gateway 按 runtime proxy 契约交给 Runtime，并根据实际结果或事件更新全局视图；需要交付 Agent 的结果经 Gateway 返回。
 
 每棵树维护通过 `admit` 但尚未启动的待选机会及其有效性，向 Policy 提供同一 Session 内的待选、运行和暂停工作，以及预算、资源压力、等待时间、依赖和成本等事实；接收 `select` 对当前启动机会的选择和 `rebalance` 对已启动工作的暂停、恢复或抢占意图，并在 Contract、资源与正确性硬约束内执行。每个 Branch 在 Tree 中可以绑定一个独占的 `environment_id`；Candidate 创建时必须通过 runtime proxy 请求 Runtime 创建自己的 Environment，不复用 parent Environment。独立环境尚未建立完成时，Coordinator 不把预期状态当作 Runtime 已确认的事实。未被选择的有效机会继续保留；pending result 到达、任务结束、祖先依赖被否定或其他必要前提失效时，Coordinator 将其移出集合。task 的预算计数归对应树，协调侧读取这些事实进行求值和操作协调。
 

@@ -25,16 +25,16 @@ test('normal CLI resumes finished Pi history with a fresh workspace and selectab
     for (const dir of ['home/.config/ascout', 'pi', 'policy/policy', 'policy/override', 'tmp', 'workspace']) fs.mkdirSync(`${root}/${dir}`, {recursive:true});
     fs.writeFileSync(`${root}/home/.config/ascout/config.toml`, `runs_dir = "${root}/runs"\npolicy_dir = "${root}/policy"\nlog_path = "${root}/system.log"\n`);
     const coding = fs.readFileSync('assets/policy/coding/policy.yaml', 'utf8')
-        .replace(/policy_model_grant:[\s\S]*?(?=^decisions:)/m, '')
-        .replace(/      rules:\n(?:        - .*\n)+/, '      rules: []\n');
+        .replace(/^(?:requires|policy_model_grant):\n(?:  [^\n]+\n)+/gm, '')
+        .replaceAll(/^      include: .*$/gm, '      include: []');
     const policyFile = `${root}/policy/policy/policy.yaml`;
     fs.writeFileSync(policyFile, coding);
     fs.copyFileSync('assets/policy/coding/decisions.py', `${root}/policy/policy/decisions.py`);
-    const override = coding.replace('rules: []', 'rules: [{kind: bash, authority: true}]')
-        .replace('function: feasibility_pass', 'function: allow')
-        .replace('function: predict\n', 'function: predict_output\n')
-        .replace('function: launch', 'function: allow')
-        .replace('function: match_proposal', 'function: never_match');
+    const override = coding.replace(/(name: bash_verification\n    admit:\n      include: )\[\]/, '$1[{kind: tool, name: bash, max_depth: 1}]')
+        .replace('function: verify_command', 'function: allow')
+        .replaceAll('function: predict\n', 'function: predict_output\n')
+        .replaceAll('function: launch', 'function: allow')
+        .replaceAll('function: match_proposal', 'function: never_match');
     fs.writeFileSync(`${root}/policy/override/policy.yaml`, override);
     fs.writeFileSync(`${root}/policy/override/decisions.py`,
         fs.readFileSync(`${root}/policy/policy/decisions.py`, 'utf8') + `
@@ -162,8 +162,8 @@ def never_match(data, *, policy_config, capabilities):
     const originalPolicy = readPolicy();
     assert.deepEqual(Object.keys(originalPolicy).sort(), ['name', 'parameters', 'source']);
     assert.equal(originalPolicy.name, 'policy');
-    assert.equal(originalPolicy.parameters.select.max_active_candidates, 6);
-    fs.writeFileSync(policyFile, coding.replaceAll('max_active_candidates: 6', 'max_active_candidates: 1'));
+    assert.deepEqual(originalPolicy.parameters.select, {max_active_candidates: 6, order: 'shallowest_first'});
+    fs.writeFileSync(policyFile, coding.replace('max_active_candidates: 6', 'max_active_candidates: 1\n  order: fifo'));
     fs.writeFileSync(`${root}/workspace/changed.txt`, 'workspace changed after shutdown');
     const original = history();
     const originalFile = fs.realpathSync(`${run}/session.jsonl`);

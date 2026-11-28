@@ -27,7 +27,9 @@ pub(super) struct Binding {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(super) function: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) rules: Option<Vec<BTreeMap<String, Value>>>,
+    pub(super) max_active_candidates: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) order: Option<SelectOrder>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) independent: bool,
     #[serde(default)]
@@ -40,6 +42,63 @@ pub(super) struct Binding {
     pub(super) outcome: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SelectOrder {
+    #[default]
+    ShallowestFirst,
+    Fifo,
+}
+
+impl SelectOrder {
+    pub(crate) fn select<T>(self, mut frontier: Vec<(usize, T)>, slots: usize) -> impl Iterator<Item = T> {
+        if matches!(self, Self::ShallowestFirst) {
+            frontier.sort_by_key(|(depth, _)| *depth);
+        }
+        frontier.into_iter().take(slots).map(|(_, id)| id)
+    }
+}
+
+impl Binding {
+    pub(super) fn declarative_select(&self) -> bool {
+        self.file.is_empty() && self.function.is_empty()
+    }
+
+    pub(super) fn select_slots(&self, active: usize) -> usize {
+        self.max_active_candidates.map_or(usize::MAX, |max| max.saturating_sub(active))
+    }
+
+    fn parameters(&self, decision: Decision) -> BTreeMap<String, Value> {
+        if decision != Decision::Select || self.max_active_candidates.is_none() {
+            return self.policy_config.clone();
+        }
+        let mut parameters = BTreeMap::from([("max_active_candidates".into(), json!(self.max_active_candidates))]);
+        if self.declarative_select() {
+            parameters.insert("order".into(), json!(self.order.unwrap_or_default()));
+        } else {
+            parameters.insert("policy_config".into(), json!(self.policy_config));
+        }
+        parameters
+    }
+
+    fn apply_select_parameters(&mut self, parameters: &BTreeMap<String, Value>) -> io::Result<()> {
+        if self.declarative_select() {
+            if let Some(max) = parameters.get("max_active_candidates").or_else(|| parameters.get("max_chances")) {
+                self.max_active_candidates = Some(serde_json::from_value(max.clone())?);
+            }
+            if let Some(order) = parameters.get("order") {
+                self.order = Some(serde_json::from_value(order.clone())?);
+            }
+        } else if let (Some(max), Some(config)) = (parameters.get("max_active_candidates"), parameters.get("policy_config")) {
+            self.max_active_candidates = Some(serde_json::from_value(max.clone())?);
+            self.policy_config = serde_json::from_value(config.clone())?;
+        } else {
+            self.policy_config.clone_from(parameters);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct HistoryInput {
@@ -47,7 +106,7 @@ pub(super) struct HistoryInput {
     pub max_entries: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Definition {
     pub(super) version: u32,
@@ -56,9 +115,79 @@ pub(super) struct Definition {
     pub(super) fidelity: String,
     #[serde(default)]
     pub(super) runtime: Option<String>,
-    pub(super) decisions: BTreeMap<String, Value>,
+    pub(super) select: Binding,
+    pub(super) rebalance: Binding,
+    pub(super) rules: Vec<RuleDefinition>,
+    #[serde(default)]
+    pub(super) requires: Requirements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_model_grant: Option<PolicyModelGrant>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Requirements {
+    #[serde(default)]
+    pub(super) models: Vec<String>,
+    #[serde(default)]
+    pub(super) runtime_features: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RuleDefinition {
+    pub(super) name: String,
+    pub(super) admit: AdmitDefinition,
+    pub(super) launch: Binding,
+    pub(super) predict: Binding,
+    pub(super) extent: Binding,
+    pub(super) effect: Binding,
+    pub(super) r#match: Binding,
+    pub(super) dispose: Binding,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AdmitDefinition {
+    pub(super) include: Vec<AdmitFilter>,
+    #[serde(default)]
+    pub(super) exclude: Vec<AdmitFilter>,
+    pub(super) check: Option<Binding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum ToolNames { One(String), Many(Vec<String>) }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AdmitFilter {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kind: Option<String>,
+    #[serde(default, alias = "name", skip_serializing_if = "Option::is_none")]
+    names: Option<ToolNames>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_depth: Option<u64>,
+}
+
+impl AdmitFilter {
+    fn valid(&self) -> bool {
+        let nonblank = |value: &String| !value.trim().is_empty();
+        self.kind.as_ref().is_none_or(nonblank)
+            && self.names.as_ref().is_none_or(|names| match names {
+                ToolNames::One(name) => nonblank(name),
+                ToolNames::Many(names) => names.iter().all(nonblank),
+            })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Rule {
+    pub(super) name: String,
+    pub(super) include: Vec<AdmitFilter>,
+    pub(super) exclude: Vec<AdmitFilter>,
+    pub(super) decisions: BTreeMap<Decision, Binding>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +204,7 @@ pub struct PolicyRecord {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<std::path::PathBuf>,
-    parameters: BTreeMap<Decision, BTreeMap<String, Value>>,
+    parameters: BTreeMap<String, BTreeMap<String, Value>>,
 }
 
 impl PolicyRecord {
@@ -97,7 +226,7 @@ impl PolicyRecord {
             #[serde(default)]
             policy_config: BTreeMap<String, Value>,
         }
-        let decisions: BTreeMap<Decision, Parameters> =
+        let decisions: BTreeMap<String, Parameters> =
             serde_json::from_value(record["decisions"].clone())?;
         Ok(Some(Self {
             name: policy_name(&source)?,
@@ -137,6 +266,8 @@ pub struct CompiledPolicy {
     #[serde(default)]
     pub(super) runtime: Option<String>,
     pub(super) decisions: BTreeMap<Decision, Binding>,
+    pub(super) rules: Vec<Rule>,
+    pub(super) requires: Requirements,
     pub(super) digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) policy_model_grant: Option<PolicyModelGrant>,
@@ -147,14 +278,32 @@ impl CompiledPolicy {
         Ok(PolicyRecord {
             name: policy_name(selected)?,
             source: Some(self.source.clone()),
-            parameters: self.decisions.iter().map(|(&decision, binding)| (decision, binding.policy_config.clone())).collect(),
+            parameters: self.bindings().map(|(name, decision, binding)|
+                (decision.route(name), binding.parameters(decision))).collect(),
         })
     }
 
     pub(crate) fn apply_parameters(&mut self, record: &PolicyRecord) -> io::Result<()> {
-        for (decision, parameters) in &record.parameters {
-            self.decisions.get_mut(decision).ok_or_else(|| invalid("missing Policy Decision"))?
-                .policy_config = parameters.clone();
+        for (&decision, binding) in &mut self.decisions {
+            if let Some(parameters) = record.parameters.get(decision.as_str()) {
+                if decision == Decision::Select {
+                    binding.apply_select_parameters(parameters)?;
+                } else {
+                    binding.policy_config.clone_from(parameters);
+                }
+            }
+        }
+        for rule in &mut self.rules {
+            for (&decision, binding) in &mut rule.decisions {
+                if let Some(parameters) = record.parameters.get(&decision.route(Some(&rule.name)))
+                    .or_else(|| record.parameters.get(decision.as_str())) {
+                    binding.policy_config.clone_from(parameters);
+                }
+            }
+        }
+        for key in record.parameters.keys().filter(|key| key.contains('/')) {
+            require(self.bindings().any(|(name, decision, _)| decision.route(name) == *key),
+                &format!("missing saved Policy Decision {key}"))?;
         }
         self.digest = self.content_digest()?;
         self.validate()
@@ -197,23 +346,54 @@ impl CompiledPolicy {
         &self.digest
     }
 
+    pub(crate) fn required_models(&self) -> &[String] {
+        &self.requires.models
+    }
+
     pub fn policy_model_grant(&self) -> Option<&PolicyModelGrant> {
         self.policy_model_grant.as_ref()
     }
 
-    pub(crate) fn history_max_entries(&self) -> usize {
-        self.decisions.get(&Decision::Predict).and_then(|binding| binding.history.as_ref())
+    pub(crate) fn history_max_entries(&self, rule_name: Option<&str>) -> usize {
+        self.binding(Decision::Predict, rule_name).and_then(|binding| binding.history.as_ref())
             .map_or(16, |history| history.max_entries)
     }
 
-    pub fn decision_inputs(&self, decision: Decision) -> Option<&[String]> {
-        self.decisions
-            .get(&decision)
-            .map(|binding| binding.inputs.as_slice())
+    pub fn decision_inputs(&self, decision: Decision, rule_name: Option<&str>) -> Option<&[String]> {
+        self.binding(decision, rule_name).map(|binding| binding.inputs.as_slice())
     }
 
-    pub fn has_decision(&self, decision: Decision) -> bool {
-        self.decisions.contains_key(&decision)
+    pub(crate) fn declarative_select(&self, active: usize) -> Option<(SelectOrder, usize)> {
+        let binding = &self.decisions[&Decision::Select];
+        binding.declarative_select().then(|| (binding.order.unwrap_or_default(), binding.select_slots(active)))
+    }
+
+    pub(super) fn binding(&self, decision: Decision, rule_name: Option<&str>) -> Option<&Binding> {
+        match rule_name {
+            Some(name) => self.rules.iter().find(|rule| rule.name == name)?.decisions.get(&decision),
+            None => self.decisions.get(&decision),
+        }
+    }
+
+    fn bindings(&self) -> impl Iterator<Item = (Option<&str>, Decision, &Binding)> {
+        self.decisions.iter().map(|(&decision, binding)| (None, decision, binding)).chain(
+            self.rules.iter().flat_map(|rule| rule.decisions.iter().map(|(&decision, binding)|
+                (Some(rule.name.as_str()), decision, binding))))
+    }
+
+    pub(crate) fn launch_modes(&self) -> BTreeMap<String, bool> {
+        self.rules.iter().map(|rule| (rule.name.clone(), rule.decisions[&Decision::Launch].independent)).collect()
+    }
+
+    pub(crate) fn instrumentation_rules(&self) -> Vec<Value> {
+        self.rules.iter().map(|rule| json!({
+            "name": rule.name,
+            "admit": {"include": rule.include, "exclude": rule.exclude,
+                "check": rule.decisions.contains_key(&Decision::AdmitCheck)},
+            "decision_inputs": Decision::INSTRUMENTATION.iter().filter_map(|&decision|
+                self.decision_inputs(decision, Some(&rule.name)).map(|inputs| (decision.as_str(), inputs)))
+                .collect::<BTreeMap<_, _>>(),
+        })).collect()
     }
 
     pub fn runtime(&self) -> Option<&str> {
@@ -223,7 +403,10 @@ impl CompiledPolicy {
     pub(super) fn manifest(&self, local: bool) -> Value {
         let mut sources = self.files.clone();
         sources.extend(self.builtin_files.clone());
-        let decisions: BTreeMap<_, _> = self.decisions.iter().filter(|(decision, _)| **decision != Decision::OpportunityPass && (!local || matches!(decision, Decision::FeasibilityPass | Decision::Extent | Decision::Effect))).collect();
+        let decisions: BTreeMap<_, _> = self.bindings()
+            .filter(|(_, decision, _)| !local || Decision::INSTRUMENTATION.contains(decision))
+            .filter(|(_, decision, binding)| *decision != Decision::Select || !binding.declarative_select())
+            .map(|(name, decision, binding)| (decision.route(name), binding)).collect();
         json!({"python": self.python, "files": sources, "decisions": decisions})
     }
 
@@ -233,14 +416,6 @@ impl CompiledPolicy {
             serde_json::to_string(&self.manifest(true).to_string())?))
     }
 
-    pub fn opportunity(&self) -> &[BTreeMap<String, Value>] {
-        self.decisions[&Decision::OpportunityPass].rules.as_deref().unwrap_or_default()
-    }
-
-    pub(crate) fn independent_launch(&self) -> bool {
-        self.decisions[&Decision::Launch].independent
-    }
-
     pub(super) fn content_digest(&self) -> io::Result<String> {
         let content = (
             self.version,
@@ -248,6 +423,8 @@ impl CompiledPolicy {
             &self.files,
             &self.runtime,
             &self.decisions,
+            &self.rules,
+            &self.requires,
             RUNNER,
         );
         let bytes = match (&self.policy_model_grant, self.builtin_files.is_empty()) {
@@ -261,8 +438,8 @@ impl CompiledPolicy {
     pub(super) fn validate(&self) -> io::Result<()> {
         require(self.version == 1, "unsupported compiled Policy version")?;
         require(
-            self.decisions.keys().copied().collect::<BTreeSet<_>>() == Decision::ALL.into(),
-            "incomplete Decision bindings",
+            self.decisions.keys().copied().collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
+            "incomplete global Decision bindings",
         )?;
         require(
             !self.files.is_empty() && self.files.len() <= MAX_FILES,
@@ -285,9 +462,23 @@ impl CompiledPolicy {
         if !self.builtin_files.is_empty() {
             require(self.builtin_files.contains_key("ascout_policy/__init__.py"), "missing built-in package initializer")?;
         }
-        for (&decision, binding) in &self.decisions {
+        let mut names = BTreeSet::new();
+        for rule in &self.rules {
+            require(!rule.name.trim().is_empty() && names.insert(&rule.name),
+                "Policy rule names must be nonempty and unique")?;
+            require(rule.include.iter().chain(&rule.exclude).all(AdmitFilter::valid),
+                &format!("invalid admit filter in rule {}", rule.name))?;
+            require(rule.decisions.keys().copied().filter(|decision| *decision != Decision::AdmitCheck)
+                .collect::<BTreeSet<_>>() == Decision::LOCAL.into(),
+                &format!("incomplete local Decision bindings in rule {}", rule.name))?;
+        }
+        for (_, decision, binding) in self.bindings() {
             validate_binding(decision, binding, &self.files)?;
         }
+        require(self.requires.models.iter().all(|id| super::validation::model_id(id)),
+            "requires.models must use provider/model format")?;
+        require(self.requires.runtime_features.iter().all(|feature| !feature.trim().is_empty()),
+            "requires.runtime_features must contain nonempty feature names")?;
         if let Some(grant) = &self.policy_model_grant {
             validate_model_grant(grant)?;
         }

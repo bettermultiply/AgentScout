@@ -6,7 +6,7 @@ use serde_json::json;
 fn admit(tree: &mut SpeculativeTree, operation: &str, kind: ActionKind) {
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
+        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
         branch_id: "authority".into(),
         action_id: operation.into(),
         action_kind: kind,
@@ -22,7 +22,7 @@ fn admit(tree: &mut SpeculativeTree, operation: &str, kind: ActionKind) {
 fn selection_tree() -> SpeculativeTree {
     let mut tree = tree();
     tree.execution_id = "task-1".into();
-    tree.bind_local_policy("test-policy");
+    tree.bind_local_policy("test-policy", [("default".into(), false)].into());
     tree.create_authority("authority", "").unwrap();
     tree.handle_message(AgentMessage::BranchStarted {
         branch_id: "authority".into(),
@@ -46,9 +46,10 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                     .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap();
                 let is_launch = |(_, work): &(u64, ControlOperation)| matches!(work, ControlOperation::Launch(_));
                 assert!(!tree.progress(&capabilities).unwrap().operations.iter().any(is_launch));
-                let (launch, _) = tree.progress_with_launch(&capabilities, true).unwrap().operations
+                tree.local_policy_rules.insert("default".into(), true);
+                let (launch, _) = tree.progress(&capabilities).unwrap().operations
                     .into_iter().find(is_launch).unwrap();
-                assert!(!tree.progress_with_launch(&capabilities, true).unwrap().operations.iter().any(is_launch));
+                assert!(!tree.progress(&capabilities).unwrap().operations.iter().any(is_launch));
                 let launch = tree.complete_work(launch, Ok(ControlResult::Launch(true))).unwrap();
                 let mut commands = launch.commands;
                 for (id, work) in launch.operations {
@@ -68,7 +69,7 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                 }).unwrap();
                 if authority_first {
                     commands.extend(finish(&mut tree));
-                    commands.extend(tree.progress_with_launch(&capabilities, true).unwrap().commands);
+                    commands.extend(tree.progress(&capabilities).unwrap().commands);
                 }
                 let prediction = if predict_failed { Err("predict failed".into()) }
                     else { Ok(ControlResult::Abstain(None)) };
@@ -78,7 +79,7 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                 }
                 assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Arrived);
                 for _ in 0..2 {
-                    commands.extend(tree.progress_with_launch(&capabilities, true).unwrap().commands);
+                    commands.extend(tree.progress(&capabilities).unwrap().commands);
                 }
                 let phases: Vec<_> = commands.iter().filter_map(|command| match command {
                     AgentCommand::ResolvePending { operation_id, outcome: Some(value), .. }
@@ -101,7 +102,7 @@ fn authority_model_admission_waits_for_select_predict_and_candidate_setup() {
             if operation_id == "next-model" && outcome["phase"] == "execute");
 
     admit(&mut tree, "next-model", ActionKind::ModelInference);
-    let scheduled = tree.progress_with_launch(&capabilities, true).unwrap();
+    let scheduled = tree.progress(&capabilities).unwrap();
     let select = scheduled.operations.iter()
         .find(|(_, work)| matches!(work, ControlOperation::Select(_))).unwrap().0;
 
@@ -114,7 +115,7 @@ fn authority_model_admission_waits_for_select_predict_and_candidate_setup() {
     assert_eq!(tree.branches[candidate].status, BranchStatus::Running);
     assert!(predicted.operations.is_empty());
     // Pi has yet to create its session or send any readiness receipt.
-    assert!(tree.progress_with_launch(&capabilities, true).unwrap().commands.is_empty());
+    assert!(tree.progress(&capabilities).unwrap().commands.is_empty());
 }
 
 #[test]
@@ -340,7 +341,7 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
 fn pure_discard_releases_wait_once_before_discard_receipt() {
     let mut tree = selection_tree();
     let chance = tree
-        .admit_chance("authority", "op", "tool", json!({}), None, None)
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let AgentCommand::StartCandidate { branch_id: candidate, .. } = tree
         .start_candidate(&chance, json!("guess"))
@@ -565,7 +566,7 @@ fn authority_continuation_waits_for_promotion_and_prunes_only_after_confirmation
     })
     .unwrap();
     let chance = tree
-        .admit_chance("authority", "op", "tool", json!({}), None, None)
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let first = tree.start_candidate(&chance, json!("first")).unwrap();
     let AgentCommand::StartCandidate {
@@ -636,7 +637,7 @@ fn unavailable_tool_result_discards_candidates_and_releases_parent() {
     })
     .unwrap();
     let chance = tree
-        .admit_chance("authority", "op", "tool", json!({}), None, None)
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
         .unwrap();
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate(&chance, json!("guess")).unwrap()

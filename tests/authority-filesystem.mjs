@@ -1,5 +1,4 @@
 import {spawnControl, runPath} from './control-plane-fixture.mjs';
-import {savedPolicy} from './fixtures/predictor-fact-policy.mjs';
 import fs from 'node:fs';
 import http from 'node:http';
 import {once} from 'node:events';
@@ -24,9 +23,8 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
  const freePort=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
  const [port,runtimePort]=await Promise.all([freePort(),freePort()]);
  fs.writeFileSync(root+'/models.json',JSON.stringify({providers:{fixture:{baseUrl:`http://127.0.0.1:${fake.address().port}/v1`,api:'openai-completions',apiKey:'fake',models:[{id:'fixture',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256}]}}}));
-  const {definition,files}=savedPolicy();
-  fs.writeFileSync(root+'/policy/policy.yaml',definition.replace('max_steps: 5','max_steps: 100'));
-  for(const [name,source] of Object.entries(files))fs.writeFileSync(root+'/policy/'+name,source);
+ const serialPolicy = new URL('../assets/policy/serial-baseline/', import.meta.url);
+ for (const name of ['policy.yaml','decisions.py']) fs.copyFileSync(new URL(name, serialPolicy), root+'/policy/'+name);
  fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'fs',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,filesystem:{state_directory:root+'/fs-state',isolated_paths:[runPath(root, 'workspace')],passthrough_rw:[root]}}));
  const p=spawnControl(project+'/target/debug/ascout-control-plane',[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
  p.stderr.on('data',b=>fs.appendFileSync(root+'/stderr.log',b));

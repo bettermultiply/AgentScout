@@ -94,7 +94,7 @@ Branch cancellation 与 Execute 使用同一 admission 锁：开始取消时推�
 
 ## 3. 当前覆盖
 
-- `admit.opportunity_pass` 与 `admit.feasibility_pass` 在通用层求值。`speculative_admission_request` 携带 Policy 摘要表示申请准入。权威模型只需收集 `Yield` 时使用同一请求，省略 Policy 摘要。
+- 通用层按顺序执行各规则组的元信息初筛和可选 `admit.check`，在 `speculative_admission_request` 中携带命中的 `rule_name` 和 Policy 摘要。权威模型只需收集 `Yield` 时使用同一请求，省略这两个字段。
 - `extent` 按 Branch 和 action identity 计数，在工具与模型执行前求值；结果为 `stop` 时上报 `branch_suspended(extent_reached)` 并等待 `resolve_pending` 或取消释放。
 - `effect` 只对 `tool_execution` 执行点求值；`deny` 直接抛错，`block` 上报 `branch_suspended(effect_gate)` 并等待 Promote、Discard 或清理释放。模型推理是 PURE 步骤，不经过 effect 闸门。
 - `rebalance` 的 pause/resume 与 extent/effect hold 都由通用层保存和释放；`branch_suspended` / `branch_resumed` 由通用层上报。

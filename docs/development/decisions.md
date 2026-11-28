@@ -6,6 +6,14 @@
 
 验证覆盖无环境与有环境的清理、失败重试及任务物化等待。Firecracker 网络初始化需要沙箱允许提升权限。Terminal-Bench 的四个既有裁决断言在改造前的二进制上也能复现，本步保留原断言。
 
+## Policy 全局调度、命名局部规则组与准入契约
+
+`select` 和 `rebalance` 读取整棵树，置于顶层。按操作组织的局部规则组在一个 Chance 的整个生命周期内提供一致的配置和函数。按声明次序准入，保留一个操作对应至多一个 Chance 的语义。元信息用本地 `include`／`exclude` 判断，只有需要上下文或算法判断的规则才配置 `check`，由此省去常见路径的 Python IPC。依赖模型和 Runtime 能力由 `requires` 在启动时集中校验，省去每个执行边界的重复判断。
+
+### `select` 的声明式调度与函数覆盖
+
+将常见的容量限制和排序交给控制面内存执行，省去每轮 Python 求值。Policy 必须显式声明 `select`，可以使用非负的 `max_active_candidates` 和排序选项，也可使用自定义 Python 函数；自定义函数得到每个机会命中的 `rule_name`，配置了上限时仍由机制限制返回的选择数量。五份内置策略改用声明式配置，续聊沿用记录的上限与顺序。此次不改变选择之后的预测、启动或处置契约。[目标语义](../design/policy-decisions.md#28-select---从待选集合中选择启动机会)；[配置与实现](policy-engine.md#2-首版-yaml-与调用约定)。
+
 ## 2026-11-27：仅续聊已结束的权威会话
 
 移除暂停后保存与加载活动 Tree、Agent 接入状态及候选环境的路径。`--resume` 沿用运行身份和原生权威会话，按当前工作区建立空 Tree、新根环境，后续 prompt 仍可投机。这样保留原生续聊，省去跨组件状态复制、发布与一致性校验。[续聊实现](recovery.md)
@@ -16,7 +24,7 @@
 
 ## 问题 4：Policy 常驻求值与分支便签
 
-控制面与端侧各复用一个多线程 Python 进程，普通同步函数继续使用原有调用签名。`admit.opportunity_pass` 使用 YAML 查表。此次删除两套手写解释器和 Policy 沙箱进程池，策略源按可信代码部署。外部模型仍通过宿主按请求授权。`launch.independent` 显式保留与预测并行启动 Authority 的调度选择。
+控制面与端侧各复用一个多线程 Python 进程，普通同步函数继续使用原有调用签名。准入初筛使用 YAML 查表。此次删除两套手写解释器和 Policy 沙箱进程池，策略源按可信代码部署。外部模型仍通过宿主按请求授权。`launch.independent` 显式保留与预测并行启动 Authority 的调度选择。
 
 Speculative Tree 托管分支便签和交付事实，控制面校验 `policy_state_patch` 并写回对应分支。Coding 策略用已交付的结构化 Bash 事实判断覆盖。暂停恢复保存便签，分支丢弃及归档清理便签。下方旧执行方案和性能数据是历史记录，现行接口以 [Policy Engine 原型](policy-engine.md) 为准。
 
@@ -34,7 +42,7 @@ Speculative Tree 托管分支便签和交付事实，控制面校验 `policy_sta
 
 ## 2026-11-26：Node 侧本地 Policy 求值复用常驻 worker
 
-Rust 侧按 Policy digest 复用共享编译脚本的常驻 worker 之后，Node 侧的本地 Decision 仍按每个 Decision 各下发一份脚本并在每次求值时冷启动 bwrap 与 python3，`admit.feasibility_pass` 与 `effect` 的中位耗时停在 60 ms 以上。
+Rust 侧按 Policy digest 复用共享编译脚本的常驻 worker 之后，Node 侧的本地 Decision 仍按每个 Decision 各下发一份脚本并在每次求值时冷启动 bwrap 与 python3，准入细筛与 `effect` 的中位耗时停在 60 ms 以上。
 
 现在 `LocalPolicy` 只下发一份共享脚本，Node 侧按 Policy digest 复用常驻 worker：每次求值借出一个空闲 worker，没有空闲就新启动一个；发送 Decision、输入、请求 ID 和能力开关，读取长度前缀的 JSON 响应并校验请求 ID 与 `result` 类型；成功后把 worker 归还空闲池。失败、超时或取消只杀死该 worker 并等待回收，之后按需重建。两侧的空闲上限（16）与并发上限（64）一致。空闲 worker 不再阻止 Node 进程退出，退出处理器同步杀死进程并删除临时目录。
 
@@ -90,7 +98,7 @@ AScout 确立自身的编码哲学，优先考虑性能并避免过早优化，�
 
 ## 纯表达式内存求值
 
-编译后的纯表达式树供 Rust 和 Node 共用。两侧校验输入和输出。`admit.opportunity_pass` 必须编译出纯表达式树。静态无法编译时返回 `InvalidInput`，并且该 Decision 不可请求模型能力。其他 Decision 在无法纯内存求值时可使用 Python 沙箱。表达式表是编译派生数据，保留既有 executable digest，并随完整 artifact 进行来源与完整性检查。
+编译后的纯表达式树供 Rust 和 Node 共用。两侧校验输入和输出。当时的准入初筛必须编译成纯表达式树。静态无法编译时返回 `InvalidInput`，并且该 Decision 不可请求模型能力。其他 Decision 在无法纯内存求值时可使用 Python 沙箱。表达式表是编译派生数据，保留既有 executable digest，并随完整 artifact 进行来源与完整性检查。
 
 ## Filesystem 运行期写入与 holder 启动
 
@@ -184,7 +192,7 @@ Pi session 的宿主 cwd 仅用于会话。文件工具将原始路径交给绑�
 
 用户明确授权将 `instrumentation/core/index.ts` 的 `createAgentAccess` 改名为 `createInterposer`，导出类型 `AgentAccess` 改名为 `Interposer`，使通用 Instrumentation API 与已确认的 Interposer 术语一致。生产调用、测试和当前接口映射同步更新；下文旧工厂名仅表示当时的历史名称。本次仅改名，不改变行为，不保留兼容包装，不新增概念名称，不涉及 backend 重设计；保留既有文档清理及恢复相关未提交改动。不调用子 Agent、真实模型或 Firecracker，不提交或推送。
 
-验证：通用层 `tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck instrumentation/core/index.ts` 通过（使用 `../pi/node_modules/.bin/tsc`）；`node --test --test-concurrency=1 tests/predictor-fact.mjs tests/pi-access.mjs` 共 10 项，8 通过、2 失败，其中 Pi SDK double 6/6、predictor 2/4。失败均为留档 Policy 的模型／工具准入求值报 `Policy evaluation failed`；使用任务开始时保存的原始 core 和测试副本在临时目录复跑，仍为相同 2 项失败、2 项通过，未在改名任务内修复。`git diff --check` 通过。当前接口文档删除不存在的 `.predict` 调用说明，按现有代码描述 `Interposer.hasPredictor` 读取已交付事实；未改变预测实现。
+验证：通用层 `tsc --noEmit --strict --target es2022 --module nodenext --moduleResolution nodenext --skipLibCheck instrumentation/core/index.ts` 通过（使用 `../pi/node_modules/.bin/tsc`）；`node --test --test-concurrency=1 tests/predictor-fact.mjs tests/pi-access.mjs` 共 10 项，8 通过、2 失败，其中 Pi SDK double 6/6、predictor 2/4。失败均为留档 Policy 的模型／工具准入求值报 `Policy evaluation failed`；使用任务开始时保存的原始 core 和测试副本在临时目录复跑，仍为相同 2 项失败、2 项通过，未在改名任务内修复。`git diff --check` 通过。当前接口文档删除不存在的 `.predict` 调用说明，保留预测算法。
 
 ## 2026-11-18：Instrumentation 对齐后的文档清理
 
@@ -314,7 +322,7 @@ SIGINT 与 SIGTERM 分离：SIGINT、TUI Ctrl-C、Web Interrupt 共用 task 终�
 
 真实 DeepSeek Flash 的最终验证为 `/tmp/opencode/deepseek-flash-final-FTGsuO`：在当前代码与本地脚本全部通过后只提交一次原始 instruction prompt，未设置 `PI_CODING_AGENT_DIR`、未复制 credentials，使用宿主默认 `~/.pi/agent`。运行产生 3 个真实 `branch_model` Candidate，Authority 先返回，三个 Candidate 均以 incompatible／late 取消并清理，没有伪造 Proposal 或 Promote；`task_completed` succeeded、materialization `published=true`、`materialization_started` 前 host workspace 未被写入，fixture 原始验收 3 项通过。
 
-同日更早的 `/tmp/opencode/deepseek-flash-branch-AxlJOR` 是在补充 `ASCOUT_FILESYSTEM_TOOL_PLANS` 宿主环境与修正真实运行 Policy 之前提交的预验证，工具没有经过 holder，且 Policy 的 `opportunity_pass` 场景未命中；它被排除在最终验证之外，最终验证本身只提交一次 prompt。修复前的 `/tmp/opencode/real-branch-model-1` 是旧二进制、0 Candidate，已终止其残留进程，也不作为本轮证据。
+同日更早的 `/tmp/opencode/deepseek-flash-branch-AxlJOR` 是在补充 `ASCOUT_FILESYSTEM_TOOL_PLANS` 宿主环境与修正真实运行 Policy 之前提交的预验证，工具没有经过 holder，且 Policy 初筛场景未命中；它被排除在最终验证之外，最终验证本身只提交一次 prompt。修复前的 `/tmp/opencode/real-branch-model-1` 是旧二进制、0 Candidate，已终止其残留进程，也不作为本轮证据。
 
 ## 2026-11-15：Pi 默认目录使用宿主 `~/.pi/agent`（取代 HOME overlay 方案）
 

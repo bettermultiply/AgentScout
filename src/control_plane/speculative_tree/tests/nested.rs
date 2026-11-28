@@ -9,7 +9,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
     let mut tree = tree();
     tree.create_authority("authority", "").unwrap();
     tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
-    let chance = tree.admit_chance("authority", "model", "model", json!({}), None, Some(1)).unwrap();
+    let chance = tree.admit_chance("authority", "model", "model", Some("default".into()), json!({}), None, Some(1)).unwrap();
     tree.chance_mut(&chance).unwrap().speculation_kind = Some(ActionKind::ModelInference);
     let args = json!({"path":"a.txt", "content":"changed"});
     let AgentCommand::StartCandidate { branch_id: child, .. } = tree.start_candidate(&chance,
@@ -54,7 +54,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
 fn nested_tree() -> (SpeculativeTree, String, String) {
     let mut tree = tree();
     tree.execution_id = "task-1".into();
-    tree.bind_local_policy("test-policy");
+    tree.bind_local_policy("test-policy", [("default".into(), false)].into());
     tree.create_authority("authority", "").unwrap();
     tree.handle_message(AgentMessage::BranchStarted {
         branch_id: "authority".into(),
@@ -62,7 +62,7 @@ fn nested_tree() -> (SpeculativeTree, String, String) {
     .unwrap();
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
+        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
         branch_id: "authority".into(),
         action_id: "op-1".into(),
         action_kind: ActionKind::ToolExecution,
@@ -87,7 +87,7 @@ fn nested_tree() -> (SpeculativeTree, String, String) {
 
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
+        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
         branch_id: branch_id.clone(),
         action_id: "op-2".into(),
         action_kind: ActionKind::ToolExecution,
@@ -476,7 +476,7 @@ fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
 fn request_model_boundary(tree: &mut SpeculativeTree) {
     let actions = tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: "task-1".into(), branch_id: "authority".into(), action_id: "next-model".into(),
-        policy_digest: None, action_kind: ActionKind::ModelInference, name: "model".into(),
+        policy_digest: None, rule_name: None, action_kind: ActionKind::ModelInference, name: "model".into(),
         arguments: json!({}), checkpoint: None, parent_action_id: None, timestamp_ms: 12,
     }).unwrap();
     assert!(actions.commands.is_empty());
@@ -572,7 +572,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
         result: json!("new output"), evidence: None, timestamp_ms: 11,
     }).unwrap();
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(), policy_digest: Some("test-policy".into()),
+        task_id: "task-1".into(), policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
         branch_id: "authority".into(), action_id: "next-model".into(),
         action_kind: ActionKind::ModelInference, parent_action_id: None,
         name: "model_inference".into(), arguments: json!({}), checkpoint: None,
@@ -671,7 +671,7 @@ fn nested_transfer_uses_its_parent_outcome_and_progress() {
 fn admit(tree: &mut SpeculativeTree, branch: &str, action: &str) -> String {
     tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
         task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
+        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
         branch_id: branch.into(),
         action_id: action.into(),
         action_kind: ActionKind::ToolExecution,

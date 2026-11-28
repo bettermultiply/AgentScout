@@ -90,6 +90,8 @@ pub struct RuntimeCapabilities {
     pub backends: Vec<String>,
     #[serde(default)]
     pub tools: Vec<RuntimeTool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub features: Vec<String>,
     /// 能从父环境派生出具有独立身份和生命周期的子环境；不承诺复制内部资源。
     #[serde(default)]
     pub branch_environment: bool,

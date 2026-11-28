@@ -21,7 +21,7 @@ make
 PI_ROOT=/path/to/pi make install
 ```
 
-`make install` 在 `PI_ROOT` 未提供且相邻 `../pi` 不存在时会明确失败。安装配置会写入 Pi 根目录，运行时可从任意项目目录使用 `ascout --web`。首次安装会创建 `~/.config/ascout/config.toml`、安装内置 `coding` Policy，并保留已有配置。卸载使用 `make uninstall`，彻底清理配置和运行记录使用 `make purge`。两个命令都会拒绝删除仍被 `run.lock` 持有的活跃运行。
+`make install` 在 `PI_ROOT` 未提供且相邻 `../pi` 不存在时会明确失败。安装配置会写入 Pi 根目录，运行时可从任意项目目录使用 `ascout --web`。首次安装会创建 `~/.config/ascout/config.toml`、安装仓库自带的 Policy，并保留已有配置。卸载使用 `make uninstall`，彻底清理配置和运行记录使用 `make purge`。两个命令都会拒绝删除仍被 `run.lock` 持有的活跃运行。
 配置文件为 `~/.config/ascout/config.toml`。
 
 ```sh
@@ -75,7 +75,7 @@ node tools/replay/run.ts /path/to/source-run ../pi \
 
 唯一位置参数是 Pi 源码路径。运行记录目录由系统在配置的运行根目录下创建，结束时输出 run id。`ascout runs` 列出已有运行。`ascout --resume <run-id>` 按原 id 打开已正常结束的 Pi 权威会话，以当前工作区内容新建根环境和空 Tree，下一条 prompt 可正常启动投机执行。工作区默认沿用上次路径，也可通过 `--cwd` 选择。run 内 `policy.json` 记录策略名称、各 Decision 的参数及源码路径，续聊时加载当前策略源码并沿用记录的参数，显式 `--policy <name>` 可改用指定策略及其当前配置。旧 `session-*` 目录名仍是有效的 run id，无需迁移目录或提供 Agent 的 session 路径。Agent 原生 session id 保持独立。agent supervisor 在 Branch 环境外启动 Agent 与 Instrumentation，control plane 只选择产品并传入路径与版本；模型可用 `--model <provider>/<model>` 指定，认证仍用 Pi 自身配置，不写死 provider。Pi 原生加载主 `models.json`，包括内置 provider 的 `baseUrl` 覆盖。Agent 和 Policy provider 使用同一个 Pi 配置目录，优先采用非空的 `PI_CODING_AGENT_DIR`，其次采用 AScout 配置项 `models` 所指向的 `models.json` 的父目录，最后采用 Pi 默认目录 `~/.pi/agent`。相对的 `PI_CODING_AGENT_DIR` 从启动 AScout 的目录解析。隔离运行请使用正常可写的 Pi 配置目录，以便 Pi 创建锁和更新模型缓存。显式 `--models <file>` 独立追加 provider，重复的 provider 名称仍会报错。Pi 接入通过公开 SDK 报告消息和执行事实，AScout 自己排版，不使用或修改 Pi 主界面。TUI 中输入 `/ascout` 查看当前 Tree，再输入编号查看 Branch；输入 `/events` 查看事件记录；再次输入对应命令或按 Esc 返回主对话。浏览器 UI 提供权威窗口对话与只读的投机树、分支详情。TUI 中 ↑/↓ 滚动。运行记录目录及 `agent.log` 保留用于检查。
 
-已接通工具与模型执行前等待点：Candidate 在独立 session 使用预测工具结果或替代模型续跑。eager 并行放行真实调用；speculative-first 保持原调用等待，由 Policy 依据真实结果或明确的可接受性规则裁决。接受时 Promote 候选 session 并取消旧 Parent，不向旧调用注入候选结果；全部候选不可接受时原调用放行一次。用户仍使用同一个主对话。默认 Policy 禁用候选；可显式启用字符串枚举预测示例：
+已接通工具与模型执行前等待点：Candidate 在独立 session 使用预测工具结果或替代模型续跑。eager 并行放行真实调用；speculative-first 保持原调用等待，由 Policy 依据真实结果或明确的可接受性规则裁决。接受时 Promote 候选 session 并取消旧 Parent，不向旧调用注入候选结果；全部候选不可接受时原调用放行一次。用户仍使用同一个主对话。可用 `--policy serial-baseline` 顺序执行，或显式启用字符串枚举预测示例：
 
 ```sh
 ASCOUT_RUNTIME_CONFIG=/path/to/runtime.json \
@@ -88,11 +88,11 @@ runtime proxy 可以在握手中声明环境工具及其参数结构。control p
 
 Parent 已放行并收到真实结果后立即继续，验证并行进行；仅 Promote 时停止旧 Parent。已接入同一等待点的两个 Candidate，至多一个胜出，其余被取消。工具等待点逐项交给 Policy；并行消息续跑需补齐其他工具的真实结果，不重跑这些工具。工具预测支持普通文本、布尔值等 JSON 值的文本形式，以及 Pi 的原生文本／图像内容、显式结果状态和适用的消息详情。工具专有元数据的通用映射、非标准上下文、嵌套、完整效果隔离、backend 能力的独立验证、多行编辑及确认式退出清理仍未完成。详见 [当前实现与验证边界](docs/development/reference-workload.md)。
 
-Policy YAML 编译与受限 Python 求值已可独立运行。本地策略按 `assets/policy/<策略目录>/` 独立保存声明和算法，目前均不随 Git 交付；以下命令及相关测试需要先准备这些本地文件，布局见 [Policy Engine 原型](docs/development/policy-engine.md)。默认 `policy/policy.yaml` 禁用候选：
+每份 Policy 位于 `assets/policy/<策略目录>/`。顶层 `select`、`rebalance` 为全局调度，`rules` 按操作定义局部决策。一个待决操作由第一个通过 `admit` 的规则组产生 Chance。`coding` 用 `model_explore` 直接准入主线推理，用 `bash_verification` 检查验证命令。启动时，`requires` 对照 Pi 已配置模型和 Runtime 声明的能力，缺少要求时明确报错。`coding` 要求 `deepseek/deepseek-flash`，可用 `--policy serial-baseline` 运行串行策略。独立编译与求值示例如下。
 
 ```sh
 cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
-printf '%s\n' '{"process_state":{"steps_completed":5,"hook_count":5,"phase":"reasoning"}}' | cargo run --example policy -- evaluate /tmp/opencode/policy.json extent -
+printf '%s\n' '{"process_state":{"steps_completed":12,"phase":"model_inference","result_facts":{},"semantic_facts":{}}}' | cargo run --example policy -- evaluate /tmp/opencode/policy.json model_explore/extent -
 ```
 
 Policy 求值需要 Linux 和 Python 3，只加载可信策略。当前接口、支持范围及未完成能力见 [Policy Engine 原型](docs/development/policy-engine.md)；这条路径不等同于完整 Branch 生命周期接入。

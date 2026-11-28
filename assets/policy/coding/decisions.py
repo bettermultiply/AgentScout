@@ -234,19 +234,10 @@ def _detect_stage(history, current_op, readonly_reset_steps, workspace, *, mutat
     return ('modify_ready' if main_command else 'modify_early'), main_command, edits
 
 
-def feasibility_pass(data, *, policy_config, capabilities):
+def verify_command(data, *, policy_config, capabilities):
     from ascout_policy.verification import is_verification_command
 
-    if data['state']['assumption_depth'] >= policy_config.get('max_assumption_depth', 1):
-        return False
-    op = data['op']
-    return op['kind'] == 'model_inference' or is_verification_command(op.get('arguments', {}).get('command'))
-
-
-def select(data, *, policy_config, capabilities):
-    available = max(0, policy_config['max_active_candidates'] - data['scheduling_context']['active_candidate_count'])
-    frontier = sorted(data['frontier_view'], key=lambda chance: chance['assumption_depth'])
-    return [chance['chance_id'] for chance in frontier[:available]]
+    return is_verification_command(data['op'].get('arguments', {}).get('command'))
 
 
 def launch(data, *, policy_config, capabilities):

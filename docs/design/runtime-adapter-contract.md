@@ -62,7 +62,7 @@ Runtime 可以在能力声明中登记环境工具及其参数结构。环境工
 
 环境工具使用两个统一扩展操作：
 
-- `tool_context`：读取工具当前可用的公开上下文，供 Policy 预测；不得读取隐藏状态；
+- `tool_context`：读取工具当前可用的公开上下文，供 Policy 预测；不得读取隐藏状态。支持该能力的 Runtime 通过启动握手的 `capabilities.features` 声明 `tool_context`，供 Policy 的 `requires.runtime_features` 校验；
 
 Instrumentation 经独立 Runtime 执行端点调用指定 Environment 的工具。Runtime 可返回 `result` 与 `evidence`，分别供 Agent 工具通道和 Policy 使用。两者只包含 Runtime 愿意公开的事实。
 

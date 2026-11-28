@@ -83,7 +83,7 @@ async function fixture(t, respond, prepare, {
     fs.writeFileSync(models, JSON.stringify({providers: {fixture: {
         baseUrl: `http://127.0.0.1:${modelPort}/v1`, api: responses ? 'openai-responses' : 'openai-completions', apiKey: 'fake',
         compat: responses ? {sessionAffinityFormat: 'openai'} : {supportsReasoningEffort: true},
-        models: modelIds.map(id => ({id, reasoning, input: ['text'], contextWindow: 32768, maxTokens: 1024,
+        models: [...new Set([...modelIds, 'candidate'])].map(id => ({id, reasoning, input: ['text'], contextWindow: 32768, maxTokens: 1024,
             cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0}})),
     }}}));
     fs.writeFileSync(runtime, JSON.stringify({backend: 'filesystem', control_address: `127.0.0.1:${runtimePort}`,
@@ -184,12 +184,10 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false,
     fs.cpSync(coding, dir, {recursive: true});
     const manifest = join(dir, 'policy.yaml');
     const config = fs.readFileSync(manifest, 'utf8')
-        .replace(/rules:\n(?:        - .*\n)+/, `rules: ${JSON.stringify([
-            ...(fast ? [{kind:'model_inference',authority:true}] : []),
-            ...(tools ? [{kind:'bash',produces_result:true,result_pending:true}] : []),
-        ])}\n`)
-        .replace('baseline_enabled: true', `baseline_enabled: ${baseline}`)
-        .replaceAll('candidate_model: deepseek/deepseek-flash', 'candidate_model: fixture/candidate')
+        .replace('include: [{kind: model_inference, max_depth: 1}]', `include: ${fast ? '[{kind: model_inference, max_depth: 1}]' : '[]'}`)
+        .replace('include: [{kind: tool, name: bash, max_depth: 1}]', `include: ${tools ? '[{kind: tool, name: bash, max_depth: 1}]' : '[]'}`)
+        .replaceAll('baseline_enabled: true', `baseline_enabled: ${baseline}`)
+        .replaceAll('deepseek/deepseek-flash', 'fixture/candidate')
         .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, precheck
             ? 'policy_model_grant:\n  decisions: [predict, dispose]\n  models: [fixture/precheck]\n  max_requests: 1\n  timeout_ms: 10000\n'
             : '');
@@ -200,6 +198,11 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false,
     }
     fs.writeFileSync(manifest, config);
     return manifest;
+}
+
+function withAdmissionCheck(config, entry) {
+    return config.replace(/^      check: .*function: verify_command.*\n/m, '')
+        .replace(/^(      include: .*)$/gm, `$1\n      check: {file: decisions.py, function: ${entry}}`);
 }
 
 async function waitFor(predicate, label) {
@@ -269,9 +272,8 @@ for (const scenario of ['pass', 'fail']) test(`Verify ${scenario === 'fail' ? 'F
 def initial_verification_only(data, *, policy_config, capabilities):
     return data['op'].get('arguments', {}).get('command') == ${JSON.stringify(command)}
 `);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: feasibility_pass', 'function: initial_verification_only')
-            .replace('max_steps: 12', 'max_steps: 3'));
+        fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'initial_verification_only')
+            .replaceAll('max_steps: 12', 'max_steps: 3'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     const events = rows();
@@ -327,8 +329,7 @@ test('Explore yields novel reads before inference and retires after an Authority
     }, (root, write) => {
         const manifest = modelPolicy(root, write);
         fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\n\ndef initial_only(data, *, policy_config, capabilities):\n    return data['state']['steps_completed'] == 0\n`);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: feasibility_pass', 'function: initial_only'));
+        fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'initial_only'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     assert.equal(done.branch_id, 'authority');
@@ -461,11 +462,10 @@ def feasibility_initial_replay(data, *, policy_config, capabilities):
 def extent_replay(data, *, policy_config, capabilities):
     return 'continue'
 `);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: extent', 'function: extent_replay')
-            .replace('function: match_proposal', 'function: match_replay')
-            .replace('function: dispose', 'function: dispose_replay')
-            .replace('function: feasibility_pass', 'function: feasibility_initial_replay'));
+        fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8')
+            .replaceAll('function: extent', 'function: extent_replay')
+            .replaceAll('function: match_proposal', 'function: match_replay')
+            .replaceAll('function: dispose', 'function: dispose_replay'), 'feasibility_initial_replay'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     assert.equal(done.status, 'succeeded');
@@ -582,9 +582,9 @@ def feasibility_next_explore(data, *, policy_config, capabilities):
 def extent_keep_running(data, *, policy_config, capabilities):
     return 'continue'
 `);
-        let config = fs.readFileSync(manifest, 'utf8').replace('function: extent', 'function: extent_keep_running');
-        if (admit) config = config.replace('candidate_count: 1', 'candidate_count: 2');
-        fs.writeFileSync(manifest, config.replace('function: feasibility_pass', admit ? 'function: feasibility_next_explore' : 'function: feasibility_initial_only'));
+        let config = fs.readFileSync(manifest, 'utf8').replaceAll('function: extent', 'function: extent_keep_running');
+        if (admit) config = config.replaceAll('candidate_count: 1', 'candidate_count: 2');
+        fs.writeFileSync(manifest, withAdmissionCheck(config, admit ? 'feasibility_next_explore' : 'feasibility_initial_only'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     assert.ok(authorityAdvanced);
@@ -700,7 +700,7 @@ test('Authority can finish a tool round while the original candidate is still in
 def first_round_only(data, *, policy_config, capabilities):
     return data['state']['steps_completed'] == 0
 `);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('function: feasibility_pass', 'function: first_round_only'));
+        fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'first_round_only'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     const events = rows();
@@ -758,8 +758,7 @@ for (const conflict of [false, true]) test(`draining Yield discards candidate ed
 def first_two_rounds(data, *, policy_config, capabilities):
     return data['state']['steps_completed'] < 2
 `);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: feasibility_pass', 'function: first_two_rounds'));
+        fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'first_two_rounds'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
     await parked;
@@ -827,9 +826,9 @@ def dispose_with_promotion(data, *, policy_config, capabilities):
     # Exercise model restoration under a policy that explicitly allows this promotion.
     return {'actions': [{'intent': 'Promote'}]} if data['resolution'] == 'accepted' else dispose(data, policy_config=policy_config, capabilities=capabilities)
 `);
-        const config = fs.readFileSync(manifest, 'utf8').replace(/function: predict\b/, 'function: predict_with_settings')
-            .replace('function: dispose', 'function: dispose_with_promotion')
-            .replace('max_steps: 12', 'max_steps: 1');
+        const config = fs.readFileSync(manifest, 'utf8').replaceAll(/function: predict\b/g, 'function: predict_with_settings')
+            .replaceAll('function: dispose', 'function: dispose_with_promotion')
+            .replaceAll('max_steps: 12', 'max_steps: 1');
         fs.writeFileSync(manifest, config);
         return manifest;
     }, {modelIds: ['agent', 'candidate'], reasoning: true, responses: true});
@@ -871,8 +870,8 @@ def dispose_partial(data, *, policy_config, capabilities):
     return {'actions': [action${!accepted ? ", {'intent': 'Discard'}" : ''}]}
 `);
         const config = fs.readFileSync(join(dir, 'policy.yaml'), 'utf8')
-            .replace('function: extent', 'function: extent_partial')
-            .replace('function: match_proposal', 'function: match_partial').replace('function: dispose', 'function: dispose_partial');
+            .replaceAll('function: extent', 'function: extent_partial')
+            .replaceAll('function: match_proposal', 'function: match_partial').replaceAll('function: dispose', 'function: dispose_partial');
         fs.writeFileSync(join(dir, 'policy.yaml'), config);
         return join(dir, 'policy.yaml');
     });
@@ -913,8 +912,7 @@ test('a single fast prediction admits remaining edits without a known check', {t
 def after_first_edit(data, *, policy_config, capabilities):
     return data['state']['steps_completed'] == 1
 `);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8')
-            .replace('function: feasibility_pass', 'function: after_first_edit')
+        fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'after_first_edit')
             .replace('speculate_early_modify: false', 'speculate_early_modify: true'));
         return manifest;
     }, {modelIds: ['agent', 'candidate', 'precheck']});
@@ -956,7 +954,7 @@ for (const scenario of ['matching write', 'different arguments', 'unsupported fi
         if (scenario === 'unsupported file transfer') fs.symlinkSync('value.txt', join(root, 'workspace', args.path));
         const source = join(root, 'policy', 'decisions.py');
         fs.appendFileSync(source, `\ndef predict_batch_fixture(data, *, policy_config, capabilities):\n    chance = data['chance_context']\n    if chance.get('kind') not in ('model_inference', 'modelinference') or any(entry.get('role') in ('toolResult', 'tool') for entry in data.get('history', [])):\n        return {'abstain': True}\n    return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'write', 'arguments': ${JSON.stringify(args)}}]}}]}\n`);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/function: predict(?:_from_history)?\b/, 'function: predict_batch_fixture'));
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll(/function: predict(?:_from_history)?\b/g, 'function: predict_batch_fixture'));
         return manifest;
     });
     assert.ok(continuation);
@@ -1012,7 +1010,7 @@ for (const scenario of ['success', 'test failure', 'multiple scopes']) test(`par
         write('test_a.py', `from pathlib import Path\n\ndef test_write_report():\n    report = Path('reports/result.txt')\n    report.parent.mkdir()\n    report.write_text('report')\n    Path('old.txt').unlink()\n    print('REPORT_WRITTEN')\n${failed ? '    assert False, "expected failure"\n' : ''}${!multipleScopes ? '' : `    Path(${JSON.stringify(join(root, 'scratch/proof'))}).write_text('second mount')\n`}`);
         write('test_b.py', `from pathlib import Path\nfrom time import sleep\n\ndef test_read_report():\n    report = Path('reports/result.txt')\n${!multipleScopes ? '' : `    second = Path(${JSON.stringify(join(root, 'scratch/proof'))})\n    for _ in range(200):\n        if second.exists():\n            break\n        sleep(.01)\n    assert second.read_text() == 'second mount'\n`}    assert report.read_text() == 'report'\n    assert not Path('old.txt').exists()\n    print('REPORT_READ')\n`);
         fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef predict_pytest_batch(data, *, policy_config, capabilities):\n    if data['chance_context'].get('kind') not in ('model_inference', 'modelinference') or any(entry.get('role') in ('toolResult', 'tool') for entry in data.get('history', [])):\n        return {'abstain': True}\n    return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': [{'name': 'bash', 'arguments': ${JSON.stringify(a)}}]}}]}\n`);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/function: predict(?:_from_history)?\b/, 'function: predict_pytest_batch'));
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll(/function: predict(?:_from_history)?\b/g, 'function: predict_pytest_batch'));
         return manifest;
     }, {allowPassthrough: false, extraIsolatedPaths: multipleScopes ? ['scratch'] : []});
     assert.equal(done.branch_id, 'authority');
@@ -1061,7 +1059,7 @@ def predict_literal_fixture(data, *, policy_config, capabilities):
         return {'abstain': True}
     return {'generation': 'batch', 'proposals': [{'payload': {'kind': 'predicted_tool_calls', 'tool_calls': ${JSON.stringify(calls)}}}]}
 `);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace(/function: predict(?:_from_history)?\b/, 'function: predict_literal_fixture'));
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll(/function: predict(?:_from_history)?\b/g, 'function: predict_literal_fixture'));
         return manifest;
     });
     const reused = rows().filter(event => event.branch_id === 'authority' && event.message === 'action_finished'
@@ -1253,8 +1251,8 @@ def after_source_edit_only(data, *, policy_config, capabilities):
     state = data['state']
     return state['steps_completed'] == 2
 `);
-            const config = fs.readFileSync(policy, 'utf8').replace('function: feasibility_pass', 'function: after_source_edit_only');
-            fs.writeFileSync(policy, staticHistory ? config.replace('function: predict\n', 'function: predict_from_history\n') : config);
+            const config = withAdmissionCheck(fs.readFileSync(policy, 'utf8'), 'after_source_edit_only');
+            fs.writeFileSync(policy, staticHistory ? config.replaceAll('function: predict\n', 'function: predict_from_history\n') : config);
             write('pytest', `#!/bin/sh\ncat value.txt >> '${join(root, 'test-executions')}'; echo >> '${join(root, 'test-executions')}'\n`
                 + 'case "$(cat value.txt)" in edited) ;; "edited again") echo UPDATED_RESULT; exit ;; *) echo BASELINE; exit ;; esac\n'
                 + (running ? `while [ ! -f '${join(root, 'release-test')}' ]; do sleep 0.05; done\n` : '')

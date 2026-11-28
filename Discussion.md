@@ -38,7 +38,6 @@
 | 28 | Policy 原型差距 | 草案字段、输出声明、能力授权、领域 schema、Contract／Fidelity、增量预测、score、执行隔离和取消等剩余能力的范围及落实；服务效果插件的实现范围见 Runtime 开发说明。rebalance 已按 epoch 调度并接通暂停／恢复／抢占，剩余扩展须明确具体缺口。 | 部分实现、剩余待审；以[Policy 实现](docs/development/policy-engine.md)为当前接口依据；[Runtime 接入](docs/development/runtime-adapter.md) |
 | 30 | 退出、异常清理与接受竞态 | 启动握手阶段信号、Runtime 故障注入、独立环境端到端退出；异常退出后受管 Agent／工具进程的停止、残留资源归属确认与清理，不能误清理无关资源；Promote 在途时 Parent 开始下一操作、Agent 确认前候选取消。不要求异常退出后重新启动并继续原任务。 | 实现／验证缺口；已有 Shutdown／SIGINT／SIGTERM 验证不重复列为未实现；[参考负载](docs/development/reference-workload.md)、[Runtime 生命周期](docs/development/runtime-lifecycle.md) |
 | 33 | 嵌套端到端覆盖 | 活跃祖先 Candidate 被 Discard 后的嵌套 Chance 端到端执行、自然重复键与消费顺序；嵌套失效已有单元回归，不能替代端到端验证。 | 剩余端到端验证；[回放](docs/development/replay.md) |
-| 34 | `has_predictor` 的来源 | 不应由已编译 Policy 是否含 `predict` 决定。先记下，暂不展开。 | 用户要求只记录 |
 | 35 | 观察与统计 | 未命中造成的权威额外延迟、校验耗时与模型投机生产路径；长运行折叠／内存成本、像普通 chatbot 一样通过列表回看以前聊天。树图已复用未变化的节点与几何，剩余长运行性能验证见 WebUI。 | 数据／实现缺口；[观察](docs/development/observation.md)、[WebUI](docs/development/web-ui.md#性能目标与实现差距2026-11-14) |
 | 36 | 原生插件接入与当前实现缺陷 | 留待 Instrumentation 讨论。普通插件不能承接并行候选、待决工具交付和 session 继续，因此当前保留 SDK 宿主；命令发现已改用原生 `getCommands()`。模型完成通知顺序已修，仍依赖新增的模型执行 Hook。`before_provider_request` 上的取消不能保证请求尚未发出。插件直接使用宿主文件或进程接口不自动获得 Branch 视图，此项已作为当前设计妥协接受。`executeTool()` 不单独进入会话记录只说明工具内部调用没有独立边界；嵌套投机是 Branch 之间的嵌套，不把该现象重新列为嵌套投机缺陷。 | 用户要求先记录、暂不展开 |
 
@@ -51,6 +50,8 @@
 - 本清单汇总原 Discussion 未决事项及其直接引用文档中的相关缺口，不把所有远期设想自动提升为当前交付要求。文档中的历史验收结果不是本轮重新运行的结果。
 
 ## 已收敛内容入口
+
+第 34 项已随 Policy 规则组与 `requires` 收敛。目标见 [Policy Decisions](docs/design/policy-decisions.md#21-admit---是否进入待选集合)，实现见 [Policy Engine 原型](docs/development/policy-engine.md)。
 
 2026-11-16 UI 交互完整性收敛（原第 29 项）：新增术语「交互接口」，指 Agent 侧声明并提供、AScout 只发现并转发的一组输入能力与提示；命令清单、编辑器能力和特殊输入模式归 Agent 侧，确认、选择、输入与编辑器提示也由 Agent 侧发起，AScout 只排版和转发，不硬编码命令表、不嵌入原生界面、不解释语义。工具执行前批准／拒绝由 Agent 判断，拒绝后的处理归 Agent，AScout 不新增 Policy Decision；候选 Branch 上的提示挂起，晋升为权威后才转给用户，丢弃、清理或退出时取消，不能让等待残留；控制面停止即关闭 Agent，无人回答按 Agent 自身等待或超时，AScout 不设超时或默认答案。展示不做 Markdown 渲染和图片，远程隔离环境只呈现文字事实与树状态；阶段目标为先完整展示已接收内容，再接近 Agent 产品本身的交互体验，首版只承诺批准／拒绝与整轮中断。Runtime 已开始执行的工具仍无取消通道，属实现缺口。语义见 [Agent 接入设计](docs/design/agent-integration.md) §3.1，术语见 [术语表](docs/design/glossary.md)，实现缺口见 [接入实现](docs/development/agent-access.md) §3.1，展示范围见 [WebUI](docs/development/web-ui.md)。原第 29 项编号已关闭，剩余为实现缺口而不是设计问题。
 

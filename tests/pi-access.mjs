@@ -181,7 +181,7 @@ export async function createAgentSession(options) {
     });
     {
         const script = 'import json,sys\nfor line in sys.stdin.buffer:\n request=json.loads(line)\n if request.get("type")=="cancel": continue\n result=True\n payload=json.dumps({"type":"result","request_id":request["request_id"],"result":result}).encode()\n sys.stdout.buffer.write(len(payload).to_bytes(4,"big")+payload)\n sys.stdout.buffer.flush()\n';
-        send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',has_predictor:true,opportunity_rules:[{kind:'runtime_tool'}],script});
+        send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',rules:[{name:'runtime_tool',admit:{include:[{kind:'runtime_tool'}],exclude:[],check:false},decision_inputs:{}}],script});
     }
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',environment_id:authorityAccess.environment_id,execution_access:authorityAccess});
     await expectMessage(m => m.message === 'branch_started');
@@ -202,6 +202,7 @@ export async function createAgentSession(options) {
     if (shutdownAt === 'admission') {
         const admission = await expectMessage(m => m.message === 'speculative_admission_request');
         assert.equal(admission.policy_digest, 'test-policy');
+        assert.equal(admission.rule_name, 'runtime_tool');
         assert.equal(typeof admission.timestamp_ms, 'number');
         return finish(['authority']);
     }
@@ -392,16 +393,17 @@ for (const injected of [false, true]) test(`round counting groups model and tool
     const options = {
         taskId: 'rounds', report: async () => {},
         evaluate: async (_, decision, {process_state}) => {
-            assert.equal(decision, 'extent');
+            assert.equal(decision, 'round_counting/extent');
             inputs.push(process_state);
             return process_state.semantic_facts.yield_only && process_state.phase === 'model_inference' ? 'stop' : 'continue';
         },
     };
     const access = createInterposer(options);
-    access.setPolicy('authority', {digest: 'test', script: 'unused', decision_inputs: {
-        extent: ['process_state.semantic_facts', 'process_state.resource_counters'],
-    }});
-    await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority',
+    access.setPolicy('authority', {digest: 'test', script: 'unused', rules: [{name: 'round_counting',
+        admit: {include: [], exclude: [], check: false},
+        decision_inputs: {extent: ['process_state.semantic_facts', 'process_state.resource_counters']},
+    }]});
+    await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority', rule_name: 'round_counting',
         speculation_kind: 'model_inference', prediction: injected ? {kind: 'predicted_tool_calls'} : null});
     const point = (id, kind, signal) => ({branch: 'child', actionId: id, actionKind: kind, name: 'read',
         op: {}, admit: false, signal});

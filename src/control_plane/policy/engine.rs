@@ -10,10 +10,10 @@ use std::{
 
 use serde_json::{Value, json};
 
-use super::compile::{Binding, CompiledPolicy, Definition};
+use super::compile::{Binding, CompiledPolicy, Definition, Rule};
 use super::decision::Decision;
 use super::validation::{
-    check_yaml, invalid, open_source, read_limited, require, source_path, validate_binding,
+    check_yaml, invalid, nonnegative_usize, open_source, read_limited, require, source_path,
     validate_data, validate_evaluation,
 };
 use super::worker::Worker;
@@ -55,6 +55,22 @@ impl PolicyEngine {
             timeout,
             worker: Mutex::default(),
         })
+    }
+
+    pub fn confirm_contract(
+        &self,
+        policy: &CompiledPolicy,
+        capabilities: &crate::protocol::contract::RuntimeCapabilities,
+        models: &[String],
+    ) -> io::Result<()> {
+        for model in &policy.requires.models {
+            require(models.contains(model), &format!("Policy requires unavailable model: {model}"))?;
+        }
+        for feature in &policy.requires.runtime_features {
+            require(capabilities.features.contains(feature) || (feature == "branch_environment" && capabilities.branch_environment),
+                &format!("Policy requires unavailable Runtime feature: {feature}"))?;
+        }
+        self.confirm_backends(policy, capabilities)
     }
 
     pub fn confirm_backends(
@@ -148,50 +164,24 @@ impl PolicyEngine {
             let source = String::from_utf8(source).map_err(invalid)?;
             require(files.insert(name, source).is_none(), "duplicate file")?;
         }
-        let mut decisions = BTreeMap::new();
-        let mut raw = definition.decisions;
-        for decision in Decision::ALL {
-            let value = match decision {
-                Decision::OpportunityPass | Decision::FeasibilityPass => {
-                    let admit = raw
-                        .get_mut("admit")
-                        .and_then(Value::as_object_mut)
-                        .ok_or_else(|| invalid("missing admit"))?;
-                    admit
-                        .remove(decision.as_str().split('.').nth(1).unwrap())
-                        .ok_or_else(|| invalid(format!("missing {}", decision.as_str())))?
-                }
-                _ => raw
-                    .remove(decision.as_str())
-                    .ok_or_else(|| invalid(format!("missing {}", decision.as_str())))?,
-            };
-            let mut binding: Binding = serde_json::from_value(value).map_err(invalid)?;
-            if let Some(history) = &binding.history {
-                require(
-                    decision == Decision::Predict
-                        && history.mode == "transcript_tail"
-                        && (1..=64).contains(&history.max_entries),
-                    "invalid history projection",
-                )?;
-                binding.inputs.push("history".into());
+        let decisions = BTreeMap::from([
+            (Decision::Select, definition.select),
+            (Decision::Rebalance, definition.rebalance),
+        ]);
+        let rules = definition.rules.into_iter().map(|rule| {
+            let mut decisions = BTreeMap::from([
+                (Decision::Launch, rule.launch), (Decision::Predict, rule.predict),
+                (Decision::Extent, rule.extent), (Decision::Effect, rule.effect),
+                (Decision::Match, rule.r#match), (Decision::Dispose, rule.dispose),
+            ]);
+            if let Some(check) = rule.admit.check {
+                decisions.insert(Decision::AdmitCheck, check);
             }
-            if let Some(outcome) = &binding.outcome {
-                require(
-                    decision == Decision::Match && outcome == "tool_output",
-                    "invalid outcome projection",
-                )?;
-                binding.inputs.push("outcome".into());
+            for binding in decisions.values_mut() {
+                project_inputs(binding);
             }
-            validate_binding(decision, &binding, &files)?;
-            decisions.insert(decision, binding);
-        }
-        require(
-            raw.remove("admit")
-                .and_then(|v| v.as_object().map(|v| v.is_empty()))
-                == Some(true)
-                && raw.is_empty(),
-            "unknown Decision or admit entry",
-        )?;
+            Rule { name: rule.name, include: rule.admit.include, exclude: rule.admit.exclude, decisions }
+        }).collect();
         let mut policy = CompiledPolicy {
             source: source_path_absolute,
             definition: text.to_owned(),
@@ -209,12 +199,13 @@ impl PolicyEngine {
             builtin_files: super::compile::builtin_sources(),
             runtime: definition.runtime,
             decisions,
+            rules,
+            requires: definition.requires,
             digest: String::new(),
             policy_model_grant: definition.policy_model_grant,
         };
-        if let Some(grant) = policy.policy_model_grant() {
-            super::validation::validate_model_grant(grant)?;
-        }
+        policy.digest = policy.content_digest()?;
+        policy.validate()?;
         let mut slot = self.worker.lock().unwrap();
         Self::clear_worker(&mut slot)?;
         let worker = Worker::start(&policy.manifest(false), &self.python)?;
@@ -237,30 +228,29 @@ impl PolicyEngine {
         &self,
         policy: &CompiledPolicy,
         decision: Decision,
+        rule_name: Option<&str>,
         data: &Value,
     ) -> io::Result<Value> {
-        let binding = &policy.decisions[&decision];
+        let binding = policy.binding(decision, rule_name)
+            .ok_or_else(|| invalid(format!("missing Policy Decision {}", decision.route(rule_name))))?;
         validate_data(decision, binding, data)?;
-        if decision == Decision::OpportunityPass {
-            return Ok(json!(policy.opportunity().iter().any(|rule| {
-                rule.iter()
-                    .all(|(key, expected)| data["op"].get(key) == Some(expected))
-            })));
+        if let Some(result) = declarative_select(decision, binding, data) {
+            return Ok(result);
         }
         let result = self.worker(policy)?.evaluate(
-            json!({"decision": decision.as_str(), "data": data}),
+            json!({"decision": decision.route(rule_name), "data": data}),
             Instant::now() + self.timeout,
             &mut denied,
             None,
         )?;
-        validate_evaluation(decision, data, &result)?;
-        Ok(result)
+        finish_evaluation(decision, binding, data, result)
     }
 
     pub fn evaluate_with_provider(
         &self,
         policy: &CompiledPolicy,
         decision: Decision,
+        rule_name: Option<&str>,
         data: &Value,
         models: &[String],
         requests: usize,
@@ -269,6 +259,7 @@ impl PolicyEngine {
         self.evaluate_with_capabilities(
             policy,
             decision,
+            rule_name,
             data,
             models,
             requests,
@@ -281,6 +272,7 @@ impl PolicyEngine {
         &self,
         policy: &CompiledPolicy,
         decision: Decision,
+        rule_name: Option<&str>,
         data: &Value,
         models: &[String],
         requests: usize,
@@ -289,6 +281,7 @@ impl PolicyEngine {
         self.evaluate_capability_request(
             policy,
             decision,
+            rule_name,
             data,
             models,
             requests,
@@ -303,6 +296,7 @@ impl PolicyEngine {
         &self,
         policy: &CompiledPolicy,
         decision: Decision,
+        rule_name: Option<&str>,
         data: &Value,
         models: &[String],
         requests: usize,
@@ -313,6 +307,7 @@ impl PolicyEngine {
         self.evaluate_capability_request(
             policy,
             decision,
+            rule_name,
             data,
             models,
             requests,
@@ -328,6 +323,7 @@ impl PolicyEngine {
         &self,
         policy: &CompiledPolicy,
         decision: Decision,
+        rule_name: Option<&str>,
         data: &Value,
         models: &[String],
         requests: usize,
@@ -335,14 +331,16 @@ impl PolicyEngine {
         cancelled: Option<&std::sync::atomic::AtomicBool>,
         timeout: Duration,
     ) -> io::Result<Value> {
-        validate_data(decision, &policy.decisions[&decision], data)?;
+        let binding = policy.binding(decision, rule_name)
+            .ok_or_else(|| invalid(format!("missing Policy Decision {}", decision.route(rule_name))))?;
+        validate_data(decision, binding, data)?;
+        if let Some(result) = declarative_select(decision, binding, data) {
+            return Ok(result);
+        }
         let deadline = Instant::now() + timeout;
         let mut remaining = requests;
-        if decision == Decision::OpportunityPass {
-            return self.evaluate(policy, decision, data);
-        }
         let result = self.worker(policy)?.evaluate(
-            json!({"decision": decision.as_str(), "data":data,"capabilities":true}),
+            json!({"decision": decision.route(rule_name), "data":data,"capabilities":true}),
             deadline,
             &mut |request| {
                 let provider = request["provider"]
@@ -375,8 +373,7 @@ impl PolicyEngine {
             },
             cancelled,
         )?;
-        validate_evaluation(decision, data, &result)?;
-        Ok(result)
+        finish_evaluation(decision, binding, data, result)
     }
 
     fn clear_worker(slot: &mut Option<(String, Arc<Worker>)>) -> io::Result<()> {
@@ -405,6 +402,36 @@ impl PolicyEngine {
         let worker = Arc::new(Worker::start(&policy.manifest(false), &self.python)?);
         *slot = Some((policy.digest.clone(), Arc::clone(&worker)));
         Ok(worker)
+    }
+}
+
+fn declarative_select(decision: Decision, binding: &Binding, data: &Value) -> Option<Value> {
+    if decision != Decision::Select || !binding.declarative_select() {
+        return None;
+    }
+    let active = nonnegative_usize(&data["scheduling_context"]["active_candidate_count"]).unwrap();
+    let frontier = data["frontier_view"].as_array().unwrap().iter().map(|chance| (
+        nonnegative_usize(&chance["assumption_depth"]).unwrap(), chance["chance_id"].clone(),
+    )).collect();
+    Some(Value::Array(binding.order.unwrap_or_default().select(frontier, binding.select_slots(active)).collect()))
+}
+
+fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, mut output: Value) -> io::Result<Value> {
+    validate_evaluation(decision, data, &output)?;
+    if decision == Decision::Select && binding.max_active_candidates.is_some() {
+        let active = nonnegative_usize(&data["scheduling_context"]["active_candidate_count"]).unwrap();
+        let result = if output.is_object() { &mut output["result"] } else { &mut output };
+        result.as_array_mut().unwrap().truncate(binding.select_slots(active));
+    }
+    Ok(output)
+}
+
+fn project_inputs(binding: &mut Binding) {
+    if binding.history.is_some() {
+        binding.inputs.push("history".into());
+    }
+    if binding.outcome.is_some() {
+        binding.inputs.push("outcome".into());
     }
 }
 

@@ -6,7 +6,7 @@ Policy Decision 是 Policy 针对投机执行作出的可替换选择。Edge 是
 S = (admit, select, rebalance, extent, predict, launch, effect, match, dispose)
 ```
 
-这九类 decision 属于同一个决策面，但不要求按固定顺序调用。其中 `select` 面向多个已经准入但尚未启动的 Chance，`rebalance` 面向已经运行或暂停的投机工作，其他 decision 主要作用于单条 Chance。一次执行仍可按“机会发现、待选准入、启动选择、预测生成、过程执行、验证、处置与提交”理解；决策面表达的是 Policy 在这些阶段中可以选择什么，而不是另一条固定流程。
+`select` 面向整棵树的待选 Chance，`rebalance` 面向正在运行或暂停的投机工作，两者位于 Policy 顶层。其余七类 Decision 位于按顺序声明的 `rules` 中。每组有一个非空、Policy 内唯一的 `name`。一个操作至多创建一个 Chance，由第一个通过 `admit` 的规则组决定。Chance 保存该组的 `rule_name`，后续局部决策使用该组对应的函数、参数与输入投影。同一分支上的规则组可共享 `history`、`policy_state`，也可引用同一个 Python 函数。
 
 Decision 作用的状态对象区分 Chance 与 Branch。Chance 使用 `ChanceStage`（Pending、Running、Resolving、Accepted(proposal_id)、Discarded(reason)，抛弃原因取 MatchRejected、NotSelected、AncestorInvalidated、BudgetExhausted、Failed），其真实结果的取得状态由并行的 `AuthorityState`（NotRequested、Fetching、Arrived、Unavailable）表达。Branch 使用 `BranchStatus`（Running、Blocked(reason)、Finished、Promoting、Promoted、Discarded），清理进度独立记录在 `CleanupState` 中，`Discarded` 立即退出策略选择，`Promoting` 保护晋级期间的调用与写入边界。Blocked 原因取 ExtentReached、Rebalanced 或 EffectGate。`extent`、`effect` 与 `rebalance` 可以暂时把 Branch 置为 Blocked，并在放行后回到 Running；`launch=false` 只推迟真实结果取得，不取消 Chance 上已经产生的 Proposal 和 Branch。
 
@@ -32,33 +32,19 @@ Policy 可以选择顺序执行；启用 AScout 不表示每步都创建 Branch�
 
 ### 2.1 `admit` - 是否进入待选集合
 
-```
-opportunity_pass(op) -> true | false              # 粗筛：该操作是否可能成为投机入口
-feasibility_pass(state, profile) -> true | false  # 精判：是否值得登记并保留
-admit(op, state, contract_context) = opportunity_pass AND feasibility_pass
-```
+Instrumentation 在存在待决结果的执行边界按声明顺序检查局部规则组。通过准入的机会进入待选集合，由 `select` 判断何时启动。
 
-`admit` 决定一个机会是否进入 AScout 维护的待选集合，不决定它是否立即启动。其内部按判断成本拆成两级，先廉价后昂贵：先用操作的机会事实（`step`）判断该操作有没有可能成为投机入口，再结合实例事实（`state`）以及 Contract 校验产生的能力与限制事实（`contract_context`），判断这个已识别出的机会是否值得登记和暂存。
+每组的本地初筛是 `include.some(match) && !exclude.some(match)`。`include` 为空时本组拒绝全部。省略 `exclude` 等价于空列表，命中任意排除项优先否决本组。条目内部各字段须同时满足，空条目 `{}` 匹配任意待决边界。
 
-一个 `step` 是一个可被 control plane 观察到、具有明确前后状态的 Agent 继续单元。它可以是一次推理转移、一次用户输入请求、一次工具调用或远程请求，也可以是一次根据已有结果更新计划或生成输出的过程阶段。等待用户输入或工具结果本身不算持续推进；通常由一个 step 产生 pending-result boundary，过程随后暂停。
-
-粗筛判断机会是否可能存在，只读操作的可观察事实，不涉及任何预测：
-
-| 事实 | 含义 |
+| 字段 | 匹配方式 |
 |---|---|
-| 正在执行的是哪个操作 | 操作的结果被后续步骤阻塞，投机才有可隐藏的等待 |
-| 操作是否产生一个结果 | 该操作会产出需要稍后才能确定的结果，投机才有预测对象 |
-| 是否已有对该结果可用的预测手段 | 没有预测手段则投机无从谈起 |
+| `kind` | 匹配 `op.kind`，如 `model_inference` 或具体工具类别。`tool` 匹配任意工具执行。 |
+| `name` 或 `names` | 匹配 `op.name`。两种写法均接受一个字符串或字符串列表。 |
+| `max_depth` | 匹配 `state.assumption_depth < max_depth`。省略时不限制深度。`0` 禁止投机，`1` 仅匹配权威主线，`2` 允许在一层候选上再投机。 |
 
-粗筛通常近静态，可以按操作类别在声明期确定，不必到运行时逐次估算。粗筛不过的操作按普通执行继续，不进入投机决策面，也不投入任何投机机制。
+初筛通过且未配置 `admit.check` 时，本组直接准入。配置 `check` 时，Python 函数读入 `op`、`state`、`contract_context` 和 `policy_config`。返回 `true` 时本组准入，返回 `false` 时继续尝试下一组。各组均未通过时按普通执行继续。参数内容和已完成步数等运行事实可由 `check` 判断。等待期间由 AScout 维护已准入机会的有效性，跨机会的排序和调度由 `select` 决定。
 
-精判判断机会是否值得占用待选集合的管理成本，输入分为两类：
-
-- AScout 提供的约束与实例事实：Contract 能力与限制、当前实例携带的 `AssumptionSet` 及其成本、机会的保留期限与管理成本；
-- Policy 自行建模的局部评估：该类机会是否具有基本投机价值。AScout 只提供评估依据，不代 Policy 下主观结论。
-
-瞬时资源压力、不同机会之间的相对价值以及“现在启动谁”不属于精判，而由 `select` 统一决定。机会通过精判后不必再次精判；等待期间由 AScout 维护其有效性，启动前只复核客观有效性和硬约束。
-
+Policy 可通过顶层 `requires` 声明依赖的模型及 Runtime 能力。加载时由宿主按 Speculation Contract 确认所需能力，缺失时拒绝启动或按 Policy 已明确声明的方式降级。
 
 ### 2.2 `extent` - 单个过程推进幅度
 
@@ -279,7 +265,9 @@ Authority 与候选的 Bash 结果使用同一观察粒度。以实际执行的 
 select(frontier_view, scheduling_context) -> ordered subset[ChanceId]
 ```
 
-`frontier_view` 是 AScout 当前维护的、同一 Session 中已经通过 `admit` 且仍然有效的全部待选 Chance 快照，而不是单个机会或固定容量窗口。`scheduling_context` 提供可观察的预算、资源压力、机会等待时间、依赖与成本事实。Policy 直接返回现在希望启动的有序 Chance 子集；可以选择一个、多个或暂时一个都不选。排序公式、best-first、浅层优先、深层优先以及 breadth/depth 分配都属于具体 Policy，不是 AScout 的固定规则。
+顶层 `select` 必须显式声明。控制面可直接执行声明式配置：`max_active_candidates` 是非负整数，`0` 不启动任何机会；`order` 默认 `shallowest_first`，按 `assumption_depth` 递增且同层先到先选；`fifo` 只按进入待选集合的先后顺序。每轮最多选取 `max_active_candidates` 减去当前活跃候选数所得的非负数量，不调用 Python。
+
+也可用配对的 `file`、`function` 及可选 `policy_config` 替换内建选择逻辑。此时 `frontier_view` 是 AScout 当前维护的、同一 Session 中已通过 `admit` 且仍有效的全部待选 Chance 快照；每项包含 `chance_id`、`assumption_depth` 和命中的 `rule_name` 等事实。`scheduling_context` 提供可观察的预算、资源压力、机会等待时间、依赖与成本事实。函数返回现在希望启动的有序、无重复的 Chance 子集。若同时声明 `max_active_candidates`，机制校验整个结果后，只保留不超出当前可用名额的前缀；未声明则不施加这项配置上限。自定义逻辑自行排序，不配置声明式 `order`。
 
 未被选择的机会继续留在待选集合，之后可以随新的资源和执行事实再次参与选择。AScout 拥有并维护该集合，而 Policy 不拥有可变队列状态。等待期间，如果 pending result 已到达、所属任务结束、祖先依赖被否定或其他必要前提失效，AScout 将机会移出集合；启动前 Speculation Coordinator 还必须复核机会有效性、Contract 与资源硬约束。
 
@@ -307,7 +295,7 @@ rebalance(active_view, paused_view, scheduling_context)
 | 阶段 | 代表性 Decision | 说明 |
 |---|---|---|
 | 机会发现 | `admit` | admit 判断该操作是否可能成为投机入口（粗筛），Mechanism 识别并规范化 operation 及其结果未到达的等待边界。 |
-| 待选准入 | `admit` | admit 精判机会是否值得登记并保留；通过后进入 AScout 维护的待选集合 |
+| 待选准入 | `admit` | 首个通过初筛与可选 `check` 的规则组生成 Chance，进入 AScout 维护的待选集合 |
 | 启动选择 | `select`、`launch` | select 在全部待选机会间决定现在启动哪些；launch 决定相应 Chance 的真实结果是否取得、何时取得 |
 | 预测生成 | `predict` | 生成一个或多个 Proposal |
 | 过程执行 | `extent`、`effect`、`rebalance` | 限制单个过程推进、管理每个 step 的外部效果，并在多个已启动工作之间暂停、恢复或抢占 |

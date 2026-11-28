@@ -41,15 +41,15 @@ def provider_test_effect(data, *, policy_config, capabilities):
     for _ in 0..2 {
         assert_eq!(
             engine
-                .evaluate_with_provider(&policy, Decision::Effect, &data, &models, 1, &provider)
+                .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 1, &provider)
                 .unwrap(),
             json!({"mode":"allow"})
         );
     }
-    assert!(engine.evaluate(&policy, Decision::Effect, &data).is_err());
+    assert!(engine.evaluate(&policy, Decision::Effect, Some("model_explore"), &data).is_err());
     assert!(
         engine
-            .evaluate_with_provider(&policy, Decision::Effect, &data, &models, 0, &provider)
+            .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 0, &provider)
             .is_err()
     );
     assert!(
@@ -57,6 +57,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
             .evaluate_with_capabilities(
                 &policy,
                 Decision::Effect,
+                Some("model_explore"),
                 &data,
                 &models,
                 1,
@@ -79,6 +80,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
             .evaluate_with_provider_cancellable(
                 &policy,
                 Decision::Effect,
+                Some("model_explore"),
                 &data,
                 &models,
                 1,
@@ -91,14 +93,14 @@ def provider_test_effect(data, *, policy_config, capabilities):
     });
     assert_eq!(
         engine
-            .evaluate_with_provider(&policy, Decision::Effect, &data, &models, 1, &blocked)
+            .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 1, &blocked)
             .unwrap_err()
             .kind(),
         std::io::ErrorKind::TimedOut
     );
     assert_eq!(
         engine
-            .evaluate_with_provider(&policy, Decision::Effect, &data, &models, 1, &provider)
+            .evaluate_with_provider(&policy, Decision::Effect, Some("model_explore"), &data, &models, 1, &provider)
             .unwrap(),
         json!({"mode":"allow"})
     );
@@ -118,7 +120,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
         ]
     });
     let result = engine.evaluate_with_provider_cancellable(
-        &policy, Decision::Predict, &predict, &["deepseek/deepseek-flash".into()], 1,
+        &policy, Decision::Predict, Some("model_explore"), &predict, &["deepseek/deepseek-flash".into()], 1,
         &unavailable, &AtomicBool::new(false), Some(Duration::from_secs(10)),
     ).unwrap();
     assert_eq!(result["proposals"][0]["payload"]["tool_calls"][0]["arguments"]["command"], "pytest tests");
@@ -161,6 +163,7 @@ def blocked_predict(data, *, policy_config, capabilities):
             engine.evaluate_with_capabilities(
                 policy,
                 Decision::Predict,
+                Some("model_explore"),
                 &predict,
                 &["fake/small".into()],
                 1,
@@ -175,13 +178,13 @@ def blocked_predict(data, *, policy_config, capabilities):
         let start = Instant::now();
         assert_eq!(
             engine
-                .evaluate(policy, Decision::Match, &match_data)
+                .evaluate(policy, Decision::Match, Some("model_explore"), &match_data)
                 .unwrap()["verdict"],
             "incompatible"
         );
         assert_eq!(
             engine
-                .evaluate(policy, Decision::Dispose, &dispose)
+                .evaluate(policy, Decision::Dispose, Some("model_explore"), &dispose)
                 .unwrap()["actions"],
             json!([{"intent": "Promote"}])
         );

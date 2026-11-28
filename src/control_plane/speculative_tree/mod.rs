@@ -243,6 +243,8 @@ pub struct ChanceRecord {
     #[serde(default)]
     pub(crate) version: u64,
     pub chance_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
     pub parent_branch_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_chance_id: Option<String>,
@@ -339,6 +341,8 @@ pub struct SpeculativeTree {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_policy_digest: Option<String>,
     #[serde(default)]
+    local_policy_rules: BTreeMap<String, bool>,
+    #[serde(default)]
     pending_commands: BTreeMap<String, PendingCommand>,
     #[serde(default)]
     queued_prompts: VecDeque<String>,
@@ -430,6 +434,7 @@ impl SpeculativeTree {
             task_branches: Vec::new(),
             capability_view: None,
             local_policy_digest: None,
+            local_policy_rules: BTreeMap::new(),
             pending_commands: BTreeMap::new(),
             queued_prompts: VecDeque::new(),
             workspace_root: PathBuf::new(),
@@ -479,8 +484,9 @@ impl SpeculativeTree {
         self.capability_view = Some(capabilities);
     }
 
-    pub fn bind_local_policy(&mut self, digest: impl Into<String>) {
+    pub fn bind_local_policy(&mut self, digest: impl Into<String>, rules: BTreeMap<String, bool>) {
         self.local_policy_digest = Some(digest.into());
+        self.local_policy_rules = rules;
     }
 
     pub fn active_branch_ids(&self) -> BTreeSet<String> {

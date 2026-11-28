@@ -24,7 +24,7 @@ print(json.dumps(getattr(m, sys.argv[2])(json.loads(sys.argv[3]), policy_config=
 }
 
 const model = {kind: 'model_inference', authority: true};
-const bash = command => ({kind: 'bash', produces_result: true, result_pending: true, arguments: {command}});
+const bash = command => ({kind: 'bash', arguments: {command}});
 const entry = (tool_name, arguments_, extra = {}) => ({tool_name, arguments: arguments_, status: 'succeeded', ...extra});
 const read = (path, extra) => entry('read', {path}, extra);
 const edit = entry('edit', {path: 'src/sample.py'}, {timestamp_ms: 50});
@@ -365,9 +365,8 @@ test('rebalance retires stale explorers, failed branches, and oldest yield-only 
     assert.deepEqual(rebalance([recent], {authority_recent_actions: [edit]}, [old]), [preempt('old')]);
 });
 
-test('feasibility enforces assumption depth and restricts verification commands', () => {
-    assert.equal(call('feasibility_pass', {op: model, state: {assumption_depth: 1}}), false);
-    const feasible = command => call('feasibility_pass', {op: bash(command), state: {assumption_depth: 0}});
+test('admission check restricts verification commands', () => {
+    const feasible = command => call('verify_command', {op: bash(command)});
     for (const command of ['cargo test', 'python3 -m pytest', './runtests.py', 'npm run build',
         'cd /tmp/work && mkdir -p "$PWD/.tmp" && TMPDIR="$PWD/.tmp" python -m pytest tests',
         'pytest | head', 'rm -rf .tmp && pytest', 'pytest\npytest', 'cd /tmp/work/tests && python runtests.py testsuite 2>&1 | tail -15']) {

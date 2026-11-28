@@ -100,6 +100,7 @@ impl Backend for FilesystemBackend {
             backends: vec![self.backend_id().to_string()],
             branch_environment: self.usable,
             tools: Vec::new(),
+            features: Vec::new(),
             filesystem_fast_delete: Some(self.fast_delete),
             filesystem_fork_cost: Some(self.fork_cost.as_str().to_string()),
             filesystem_btrfs_incremental_diff: Some(self.btrfs_incremental_diff),

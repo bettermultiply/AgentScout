@@ -27,6 +27,7 @@ impl SpeculativeTree {
         parent: &str,
         operation_id: &str,
         tool_name: &str,
+        rule_name: Option<String>,
         arguments: Value,
         checkpoint: Option<Value>,
         speculation_started_at_ms: Option<u64>,
@@ -52,6 +53,7 @@ impl SpeculativeTree {
             ChanceRecord {
                 version: 0,
                 chance_id: chance_id.clone(),
+                rule_name: rule_name.clone(),
                 parent_branch_id: parent.to_string(),
                 parent_chance_id: parent_chance_id.clone(),
                 operation_id: operation_id.to_string(),
@@ -81,6 +83,7 @@ impl SpeculativeTree {
         self.pending_observations
             .push(ObservationContent::ChanceCreated {
                 chance_id: chance_id.clone(),
+                rule_name,
                 parent_branch_id: parent.to_string(),
                 parent_chance_id,
                 operation_id: operation_id.to_string(),

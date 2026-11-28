@@ -1,0 +1,8 @@
+version: 1
+language: python
+files: [decisions.py]
+fidelity: Best-effort
+select:
+  max_active_candidates: 0
+rebalance: {file: decisions.py, function: rebalance}
+rules: []

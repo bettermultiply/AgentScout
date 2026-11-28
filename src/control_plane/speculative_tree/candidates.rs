@@ -93,6 +93,7 @@ impl SpeculativeTree {
             environment_id: branch.environment_id.clone(),
             execution_access: None,
             branch_id: branch_id.into(),
+            rule_name: chance.rule_name.clone(),
             parent_branch_id: parent.clone(),
             operation_id: chance.operation_id.clone(),
             tool_name: chance.tool_name.clone(),

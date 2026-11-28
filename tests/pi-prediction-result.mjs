@@ -32,7 +32,8 @@ test('Policy predictions reach the next native Pi request without replaying the 
     for (const dir of ['workspace', 'pi', 'policy']) fs.mkdirSync(`${root}/${dir}`);
     const policy = fs.readFileSync('assets/policy/pi-tool/policy.yaml', 'utf8')
         .replace('example_tools_only: true', 'example_tools_only: false')
-        .replace('max_chances: 4', 'max_chances: 1');
+        .replace('include: [{kind: tool, names: [read, ls, find, grep, bash]}]', 'include: [{kind: nle_action}]')
+        .replace('max_active_candidates: 4', 'max_active_candidates: 1');
     fs.writeFileSync(`${root}/policy/policy.yaml`, policy);
     const decisions = fs.readFileSync('assets/policy/pi-tool/decisions.py', 'utf8')
         .replace('def predict(', 'def example_predict(')

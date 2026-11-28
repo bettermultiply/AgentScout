@@ -36,12 +36,13 @@ async function until(check, description, timeout = 12000) {
     assert.fail(`Timed out waiting for ${description}`);
 }
 function writePolicy(root, speculation) {
-    const bindings = Object.fromEntries(['select','rebalance','extent','predict','launch','effect','match','dispose']
+    const entry = name => ({file: 'decisions.py', function: name});
+    const bindings = Object.fromEntries(['extent','predict','launch','effect','match','dispose']
         .map(name => [name, {file:'decisions.py', function:name, ...(name === 'match' ? {inputs:['outcome']} : {})}]));
-    bindings.admit = {opportunity_pass: {rules: speculation ? [{name:'edit',authority:true}] : []}, feasibility_pass: {file:'decisions.py',function:'feasibility_pass'}};
+    bindings.admit = {include: speculation ? [{kind:'tool', name:'edit', max_depth:1}] : []};
     bindings.launch.independent = true;
     const expressions = {
-        feasibility_pass: 'True', select: "[chance['chance_id'] for chance in data['frontier_view']]", launch:'True',
+        select: "[chance['chance_id'] for chance in data['frontier_view']]", launch:'True',
         predict:`{'generation':'batch','proposals':[{'payload':${encode(toolResult)}}]}`,
         extent:"'continue'", effect:"{'mode':'allow'}", rebalance:'[]',
         match:`{'verdict':'compatible' if data['outcome']['payload'] == ${encode(toolResult)} else 'incompatible'}`,
@@ -49,7 +50,7 @@ function writePolicy(root, speculation) {
     };
     fs.writeFileSync(join(root,'policy/decisions.py'), Object.entries(expressions).map(([name,expr]) => `def ${name}(data, *, policy_config, capabilities):\n    return ${expr}\n`).join(''));
     const policy = join(root,'policy/policy.yaml');
-    fs.writeFileSync(policy, encode({version:1, language:'python', files:['decisions.py'], fidelity:'Best-effort', decisions:bindings}));
+    fs.writeFileSync(policy, encode({version:1, language:'python', files:['decisions.py'], fidelity:'Best-effort', select:entry('select'), rebalance:entry('rebalance'), rules:[{name:'edit', ...bindings}]}));
     return policy;
 }
 async function readSse(url, count, lastId) {

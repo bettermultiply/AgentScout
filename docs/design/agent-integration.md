@@ -28,7 +28,7 @@ Product Integration 是面向具体 Agent product 的产品适配组件，负责
 
 Product Integration 从被拦截步骤的原调用返回路径自动取得成功、失败或取消结果，并将其交给 Instrumentation 形成 outcome。它不修改 Agent 的业务逻辑，也不要求 Agent 主动调用 AScout API；具体产品适配可以了解其内部执行结构，但应将改造限制在观察和控制所需的接入范围内。只有产品确实提供真实的执行前接缝时才能声明支持该类 action；SDK 的输出观察事件（例如 `message_start`）本身不是推理前 Hook，不能冒称为此能力。
 
-`admit` 的 `opportunity_pass`、`feasibility_pass`、`extent` 与 `effect` 属于 Instrumentation 求值的本地 Decision，由与具体产品无关的 Interposer 统一完成；会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的其余 Decision（包括 `predict`）由 control plane 求值并落实，所缺的本地事实由 Instrumentation 计算后提交；Product Integration 连接产品执行点，落实继续、阻止、挂起、取消及 session 接替，不自行求值 `extent` 或 `effect`。产品专有的消息、checkpoint、session 和 SDK 细节留在 Product Integration，不进入通用求值逻辑。
+`admit`（包括本地初筛及可选 `check`）、`extent` 与 `effect` 属于 Instrumentation 求值的本地 Decision，由与具体产品无关的 Interposer 统一完成。Interposer 按规则顺序准入，并按 Chance 对应的规则组求值 `extent` 与 `effect`；会改写全局控制状态或必须在多个 Chance、Branch、Proposal 之间协调的其余 Decision（包括 `predict`）由 control plane 求值并落实，所缺的本地事实由 Instrumentation 计算后提交；Product Integration 连接产品执行点，落实继续、阻止、挂起、取消及 session 接替，不自行求值 `extent` 或 `effect`。产品专有的消息、checkpoint、session 和 SDK 细节留在 Product Integration，不进入通用求值逻辑。
 
 Product Integration 负责完整持久化运行分支的 session 记录，并在 Instrumentation 汇总为单一最终权威 session，再报告可定位的记录引用；通用层只传递文件位置、Branch 与记录引用等契约数据，不解释产品格式。完整记录包括 compaction 和 custom 记录，不限于消息正文。文件写入或读取位置提示不等于 Agent session 释放、Branch 执行释放或 Runtime 清理。
 

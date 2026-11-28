@@ -15,17 +15,19 @@ test('extent stops a candidate and clears on promotion', async () => {
         taskId: 'extent-fixture',
         report: async event => { if (event.reason === 'extent_reached') suspended.resolve(); },
         evaluate: async (_artifact, decision, data) => {
-            assert.equal(decision, 'extent');
+            assert.equal(decision, 'fixture/extent');
             inputs.push(data.process_state);
             return inputs.length === 1 ? 'continue' : 'stop';
         },
         now: () => 1000,
     };
     const access = createInterposer(options);
-    access.setPolicy('authority', { digest: 'fixture', script: 'unused', decision_inputs: { extent: [
-        'process_state.hook_count', 'process_state.resource_counters', 'process_state.result_facts',
-    ] } });
-    await access.control({ command: 'start_candidate', branch_id: 'candidate', parent_branch_id: 'authority' });
+    access.setPolicy('authority', { digest: 'fixture', script: 'unused', rules: [{name: 'fixture',
+        admit: {include: [], exclude: [], check: false}, decision_inputs: {extent: [
+            'process_state.hook_count', 'process_state.resource_counters', 'process_state.result_facts',
+        ]},
+    }] });
+    await access.control({ command: 'start_candidate', branch_id: 'candidate', parent_branch_id: 'authority', rule_name: 'fixture' });
     const point = { branch: 'candidate', actionKind: 'model_inference', name: 'model', op: {}, admit: false };
     await access.beforeAction({ ...point, actionId: 'one' });
     access.afterAction({ ...point, actionId: 'one', status: 'succeeded', isError: false });
@@ -44,21 +46,20 @@ test('extent stops a candidate and clears on promotion', async () => {
 });
 
 const bindings = {
-    admit: { opportunity_pass: { rules: [{name:'bash',produces_result:true,result_pending:true,has_predictor:true,authority:true}] }, feasibility_pass: { function: 'feasibility' } },
-    select: {}, rebalance: {}, extent: { inputs: ['process_state.semantic_facts'] },
+    admit: { include: [{kind: 'tool', name: 'bash', max_depth: 1}], check: {file: 'decisions.py', function: 'check_admission'} },
+    extent: { inputs: ['process_state.semantic_facts'] },
     predict: { inputs: ['history'] }, launch: {}, effect: {},
     match: { function: 'match_result', inputs: ['outcome'] }, dispose: {},
 };
+const entry = name => ({file: 'decisions.py', function: name});
 for (const [name, binding] of Object.entries(bindings)) {
-    if (name === 'admit') {
-        binding.feasibility_pass.file = 'decisions.py';
-    } else Object.assign(binding, { file: 'decisions.py', function: binding.function ?? name });
+    if (name !== 'admit') Object.assign(binding, entry(binding.function ?? name));
 }
 const policy = `
 def complete(capabilities, prompt):
     return capabilities.model_complete({'provider': 'fixture', 'model': 'policy', 'prompt': prompt, 'max_tokens': 16})['text']
 
-def feasibility(data, *, policy_config, capabilities):
+def check_admission(data, *, policy_config, capabilities):
     state = data['state']
     return (not state['is_candidate'] and state['assumption_depth'] == 0
             and state['tool_counts'].get('read', {}).get('succeeded') == 1
@@ -147,7 +148,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     fs.writeFileSync(join(root, 'workspace/input.txt'), 'fixture input');
     const provider = nativeModels ? 'openai' : 'fixture';
     const config = {
-        version: 1, language: 'python', files: ['decisions.py'], fidelity: 'Best-effort', decisions: bindings,
+        version: 1, language: 'python', files: ['decisions.py'], fidelity: 'Best-effort', select: entry('select'), rebalance: entry('rebalance'), rules: [{name: 'bash', ...bindings}],
         policy_model_grant: { decisions: ['predict', 'match', 'extent'], models: [`${provider}/policy`], max_requests: 1, timeout_ms: 10000 },
     };
     const policyPath = join(root, 'policy/policy.yaml');
