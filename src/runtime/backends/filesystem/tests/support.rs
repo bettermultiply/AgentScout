@@ -503,40 +503,75 @@ pub(super) fn read_upper_layer_at(
     read_layer(&target).unwrap_or_default()
 }
 
+pub(super) struct RunningCommand {
+    process: process::Processes,
+    command: thread::JoinHandle<bool>,
+}
+
+impl std::ops::Deref for RunningCommand {
+    type Target = process::Processes;
+
+    fn deref(&self) -> &Self::Target {
+        &self.process
+    }
+}
+
+impl RunningCommand {
+    pub(super) fn is_finished(&self) -> bool {
+        self.command.is_finished()
+    }
+
+    pub(super) fn wait(self) -> bool {
+        self.command.join().unwrap()
+    }
+}
+
 pub(super) fn spawn_in_environment(
     backend: &FilesystemBackend,
     environment_id: &str,
     cwd: &Path,
     script: &str,
-) -> (crate::runtime::process::Processes, u32, u64) {
-    spawn_in_environment_with_env(backend, environment_id, cwd, script, BTreeMap::new())
+) -> (RunningCommand, u32, u64) {
+    spawn_holder_command(backend, environment_id, cwd, script, BTreeMap::new(), process::Processes::new())
 }
 
-pub(super) fn spawn_in_environment_with_env(
+pub(super) fn spawn_holder_command(
     backend: &FilesystemBackend,
     environment_id: &str,
     cwd: &Path,
     script: &str,
     env: BTreeMap<String, String>,
-) -> (crate::runtime::process::Processes, u32, u64) {
+    process: process::Processes,
+) -> (RunningCommand, u32, u64) {
+    use std::os::fd::AsRawFd;
     let launch = AgentLaunch {
-        command: "/bin/sh".into(),
-        args: vec!["-c".into(), script.into()],
+        command: "/bin/bash".into(),
+        args: Vec::new(),
         cwd: cwd.to_path_buf(),
         log: cwd.join("agent.log"),
         instance_id: None,
-        env,
+        env: BTreeMap::new(),
     };
-    let context = BackendContext {
-        environment_id: environment_id.to_string(),
-        ..BackendContext::default()
-    };
-    let process =
-        crate::runtime::process::Processes::new("process", backend.bubblewrap_path());
-    let fragment = backend.launch_fragment(&context, &launch).unwrap();
-    process.launch(&context, &launch, &fragment).unwrap();
+    let context = BackendContext::new(environment_id);
+    let fragment = backend.holder_fragment(&context, &launch).unwrap();
+    process.launch_holder(&context, &fragment).unwrap();
     let handle = process.process_handle(environment_id).unwrap();
-    (process, handle.inner_pid, handle.mount_namespace)
+    let (directory, _) = fragment.holder_bind.unwrap();
+    let directory = fs::File::open(directory).unwrap();
+    let mut socket = std::os::unix::net::UnixStream::connect(format!("/proc/self/fd/{}/cmd.sock", directory.as_raw_fd())).unwrap();
+    let request: crate::runtime::execution_wire::Message = serde_json::json!({
+        "op": "exec", "command": script, "cwd": fragment.chdir, "env": env,
+    }).into();
+    request.write(&mut socket).unwrap();
+    let command = thread::spawn(move || {
+        let result = crate::runtime::execution_wire::operation_result(&socket, &socket, &CancelHandle::default());
+        match result {
+            Ok(result) if result.meta["exit_code"] == 0 => true,
+            Ok(result) => { eprintln!("sandbox command failed: {}", result.meta); false }
+            Err(failure) => { eprintln!("sandbox command failed: {failure}"); false }
+        }
+    });
+    (RunningCommand { process, command }, handle.inner_pid, handle.mount_namespace)
 }
 
 pub(super) fn run_in_environment(
@@ -555,16 +590,7 @@ pub(super) fn run_in_environment_with_env(
     script: &str,
     env: BTreeMap<String, String>,
 ) -> bool {
-    let (process, _, _) = spawn_in_environment_with_env(backend, environment_id, cwd, script, env);
-    let status = process.wait(environment_id).unwrap();
-    if !status.success() {
-        eprintln!(
-            "sandbox command failed: env={environment_id} status={status} log={}",
-            fs::read_to_string(cwd.join("agent.log")).unwrap_or_default()
-        );
-    }
-    let _ = process.cleanup(environment_id);
-    status.success()
+    spawn_holder_command(backend, environment_id, cwd, script, env, process::Processes::new()).0.wait()
 }
 
 pub(super) fn priv_enabled() -> bool {

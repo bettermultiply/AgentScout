@@ -54,19 +54,6 @@ pub(crate) fn finalize_staging(staging: &Path, target: &Path) -> Result<(), Back
     fs::rename(staging, target).map_err(error)
 }
 
-pub(crate) fn cleanup_staging(root: &Path) -> Result<(), BackendError> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().starts_with(".tmp-") {
-            remove_directory_force(&entry.path())?;
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn reflink_file(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let source_file = File::open(source)?;

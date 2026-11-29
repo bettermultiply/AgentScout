@@ -201,39 +201,7 @@ impl FilesystemBackend {
             && fs::create_dir_all(&upper).is_ok()
             && fs::create_dir_all(&work).is_ok()
             && fs::create_dir_all(&target).is_ok();
-        let mounted = if ok {
-            let command = if Path::new("/usr/bin/true").exists() {
-                "/usr/bin/true"
-            } else {
-                "/bin/true"
-            };
-            let mut entries = crate::runtime::launch_plan::base_mount_entries();
-            entries.push(MountEntry::Overlay {
-                lowers: vec![snap.clone()],
-                upper: upper.clone(),
-                work: work.clone(),
-                target: target.clone(),
-            });
-            let spec = MountSpec {
-                entries,
-                chdir: Some(PathBuf::from("/")),
-                json_status_fd: None,
-            };
-            let mut probe = Command::new(&self.config.bubblewrap_path);
-            spec.apply(&mut probe);
-            matches!(
-                probe
-                    .arg("--")
-                    .arg(command)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .status(),
-                Ok(status) if status.success()
-            )
-        } else {
-            false
-        };
+        let mounted = ok && overlay_mount::probe(&snap, &upper, &work, &target);
         let deleted = if mounted {
             // The slow fallback must still delete a read-only snapshot.
             let _ = self.btrfs_delete_strict(&snap);

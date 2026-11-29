@@ -14,7 +14,6 @@ pub mod execution_wire;
 mod identity;
 pub mod launch_plan;
 mod lifecycle;
-pub(crate) mod process;
 pub mod proxy;
 pub mod selection;
 

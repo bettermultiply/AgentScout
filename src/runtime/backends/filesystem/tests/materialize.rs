@@ -111,66 +111,6 @@ fn materialize_resets_unpublished_overlay_with_nested_workspace() {
     run("authority", r#"test "$(cat "$1/cache")" = host; test ! -e "$1/fifo""#.into());
 }
 
-fn run_helper(operation: &str, root: &Path, package: &Path) -> Result<(), BackendError> {
-    let mut command = Command::new("python3");
-    command
-        .args(["-c", include_str!("../materialize.py"), operation])
-        .arg(root)
-        .arg(package);
-    let output = command.output().map_err(error)?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(BackendError::new(String::from_utf8_lossy(&output.stderr)))
-    }
-}
-
-#[test]
-fn materialize_plan_failure_retains_receipts_and_reload_uses_new_root() {
-    let root = ScratchDir::new("/var/tmp", "materialize-").unwrap();
-    let workspace = root.path().join("workspace");
-    fs::create_dir(&workspace).unwrap();
-    let mut config = FilesystemConfig::new(root.path().join("state"));
-    config.force_overlay = true;
-    config.isolated_paths = Some(vec![workspace.clone()]);
-    let backend = FilesystemBackend::new(config.clone()).unwrap();
-    backend.establish(&BackendContext::new("authority")).unwrap();
-    backend
-        .run_test_command(
-            &BackendContext::new("authority"),
-            &[
-                "sh".into(),
-                "-c".into(),
-                format!("echo first > {}/a", workspace.display()),
-            ],
-            &CancelHandle::default(),
-        )
-        .unwrap();
-    let plans = config.state_directory.join("tool-plans");
-    let retained = config.state_directory.join("retained-plans");
-    fs::rename(&plans, &retained).unwrap();
-    fs::write(&plans, "injected plan failure").unwrap();
-    assert!(backend.materialize_authority("authority").is_err());
-    fs::write(workspace.join("a"), "host after publication").unwrap();
-    fs::remove_file(&plans).unwrap();
-    fs::rename(&retained, &plans).unwrap();
-    backend.materialize_authority("authority").unwrap();
-    assert_eq!(
-        fs::read_to_string(workspace.join("a")).unwrap(),
-        "host after publication"
-    );
-    let expected = backend.lock().unwrap().environments["authority"]
-        .root
-        .clone();
-    drop(backend);
-    let restored = FilesystemBackend::new(config).unwrap();
-    assert_eq!(
-        restored.lock().unwrap().environments["authority"].root,
-        expected
-    );
-    assert!(expected.is_dir());
-}
-
 #[test]
 fn materialize_partial_retry_skips_completed_opaque_directory() {
     use std::os::unix::fs::symlink;
@@ -189,14 +129,9 @@ fn materialize_partial_retry_skips_completed_opaque_directory() {
     // The last node fails after the 4,000 small files have been published.
     symlink("new", view.join("a/z")).unwrap();
     symlink("old", host.join("a/z")).unwrap();
-    fs::write(
-        package.join("selection.json"),
-        r#"[{"path":"a","subtree":true}]"#,
-    )
-    .unwrap();
     let start = std::time::Instant::now();
-    run_helper("export", &view, &package).unwrap();
-    assert!(run_helper("publish", &host, &package).is_err());
+    super::super::materialize::export(&view, &package, BTreeMap::from([("a".into(), true)])).unwrap();
+    assert!(super::super::materialize::publish(&host, &package).is_err());
     assert!(!host.join("a/old").exists());
     fs::write(host.join("a/after-success"), "keep").unwrap();
     fs::write(host.join("a/0000"), "host edit").unwrap();
@@ -208,9 +143,9 @@ fn materialize_partial_retry_skips_completed_opaque_directory() {
         .write_all(br#"["path", "a/z""#)
         .unwrap();
     fs::remove_file(host.join("a/z")).unwrap();
-    run_helper("publish", &host, &package).unwrap();
+    super::super::materialize::publish(&host, &package).unwrap();
     eprintln!("4,000-file export, publication and retry: {:?}", start.elapsed());
-    run_helper("publish", &host, &package).unwrap();
+    super::super::materialize::publish(&host, &package).unwrap();
     assert_eq!(fs::read_to_string(host.join("a/0000")).unwrap(), "host edit");
     assert_eq!(fs::read_to_string(host.join("a/3999")).unwrap(), "small");
     assert_eq!(fs::read_to_string(host.join("a/file")).unwrap(), "new");
@@ -247,16 +182,8 @@ fn materialize_changes_unreadable_directory_mode_and_retries_without_following_s
         r#"{"paths":["zlink"],"modes":[],"published":false}"#,
     )
     .unwrap();
-    let output = Command::new("python3")
-        .args(["-c", include_str!("../materialize.py"), "publish"])
-        .arg(&host)
-        .arg(&package)
-        .output()
-        .unwrap();
-    assert!(
-        !output.status.success(),
-        "symlink must remain a rejected directory boundary"
-    );
+    assert!(super::super::materialize::publish(&host, &package).is_err(),
+        "symlink must remain a rejected directory boundary");
     assert_eq!(
         fs::metadata(host.join("restricted"))
             .unwrap()
@@ -281,17 +208,7 @@ fn materialize_changes_unreadable_directory_mode_and_retries_without_following_s
         r#"{"restricted":{"kind":"directory","mode":493,"subtree":false}}"#,
     )
     .unwrap();
-    let retry = Command::new("python3")
-        .args(["-c", include_str!("../materialize.py"), "publish"])
-        .arg(&host)
-        .arg(&package)
-        .output()
-        .unwrap();
-    assert!(
-        retry.status.success(),
-        "{}",
-        String::from_utf8_lossy(&retry.stderr)
-    );
+    super::super::materialize::publish(&host, &package).unwrap();
     assert_eq!(
         fs::metadata(host.join("restricted"))
             .unwrap()
@@ -323,7 +240,7 @@ fn materialize_writes_through_unreadable_parent_without_changing_its_mode_on_fai
     fs::set_permissions(host.join("restricted"), fs::Permissions::from_mode(0o300)).unwrap();
     fs::write(package.join("nodes.json"), r#"{"restricted":{"kind":"directory","mode":192,"subtree":false},"restricted/file":{"kind":"file","mode":384,"data":"0"},"restricted/z":{"kind":"file","mode":384,"data":"missing"}}"#).unwrap();
     fs::write(package.join("root.json"), r#"{"mode":192}"#).unwrap();
-    assert!(run_helper("publish", &host, &package).is_err());
+    assert!(super::super::materialize::publish(&host, &package).is_err());
     assert_eq!(
         fs::read_to_string(host.join("restricted/file")).unwrap(),
         "branch data"
@@ -336,7 +253,7 @@ fn materialize_writes_through_unreadable_parent_without_changing_its_mode_on_fai
     }
     fs::write(host.join("restricted/file"), "host after receipt").unwrap();
     fs::write(package.join("data/missing"), "retry").unwrap();
-    run_helper("publish", &host, &package).unwrap();
+    super::super::materialize::publish(&host, &package).unwrap();
     assert_eq!(
         fs::read_to_string(host.join("restricted/file")).unwrap(),
         "host after receipt"
@@ -352,35 +269,6 @@ fn materialize_writes_through_unreadable_parent_without_changing_its_mode_on_fai
     // Restore only the test fixture so TempDir can remove it.
     fs::set_permissions(&host, fs::Permissions::from_mode(0o700)).unwrap();
     fs::set_permissions(host.join("restricted"), fs::Permissions::from_mode(0o700)).unwrap();
-}
-
-#[test]
-fn materialize_retired_root_failure_keeps_execution_plan_on_old_generation() {
-    let root = ScratchDir::new("/var/tmp", "materialize-retain-").unwrap();
-    let workspace = root.path().join("workspace");
-    fs::create_dir(&workspace).unwrap();
-    let mut config = FilesystemConfig::new(root.path().join("state"));
-    config.force_overlay = true;
-    config.isolated_paths = Some(vec![workspace]);
-    let backend = FilesystemBackend::new(config.clone()).unwrap();
-    backend.establish(&BackendContext::new("authority")).unwrap();
-    let old = backend.lock().unwrap().environments["authority"]
-        .root
-        .clone();
-    let snapshots = config.state_directory.join("metadata/snapshots");
-    fs::create_dir_all(&snapshots).unwrap();
-    fs::rename(&snapshots, snapshots.with_extension("retained")).unwrap();
-    fs::write(&snapshots, "injected snapshot failure").unwrap();
-    assert!(backend.materialize_authority("authority").is_err());
-    let metadata: EnvironmentMetadata =
-        serde_json::from_slice(&fs::read(backend.environment_metadata_path("authority")).unwrap())
-            .unwrap();
-    assert_eq!(metadata.root.as_ref(), Some(&old));
-    let plan: serde_json::Value = serde_json::from_slice(
-        &fs::read(config.state_directory.join("tool-plans/authority.json")).unwrap(),
-    )
-    .unwrap();
-    assert!(plan.to_string().contains(&old.display().to_string()));
 }
 
 #[test]

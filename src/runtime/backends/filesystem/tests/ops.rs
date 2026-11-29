@@ -50,11 +50,6 @@ fn mark_replays_same_generation_and_rejects_stale_generation() {
         ..BackendContext::default()
     };
     assert!(backend.mark_environment(&context, "baseline").unwrap());
-    drop(backend);
-
-    let backend =
-        FilesystemBackend::new(overlapping_state_config(root.path().join("state"))).unwrap();
-    assert!(backend.state("root").is_some());
     assert!(backend.mark_environment(&context, "baseline").unwrap());
 
     let stale = BackendContext {
@@ -811,28 +806,6 @@ fn btrfs_mount_copy_up_rename_stays_within_subvolume() {
             fs::rename(mount.work.join("copy-up"), mount.upper.join("keep")).map_err(error)?;
         }
         backend.mark("flatten", "rename-domain", &[])?;
-        backend.load_metadata()?;
-        let legacy = backend.paths("legacy").join("mount");
-        fs::create_dir_all(&legacy).map_err(error)?;
-        backend.btrfs_create(&legacy.join("upper"))?;
-        fs::create_dir(legacy.join("work")).map_err(error)?;
-        fs::write(legacy.join("upper/keep"), b"preserved").map_err(error)?;
-        fs::write(legacy.join("work/untouched"), b"preserved-work").map_err(error)?;
-        let mut environment = backend.lock()?.environments["root"].clone();
-        environment.id = "legacy".into();
-        environment.root = backend.paths("legacy");
-        let mut mount = environment.mounts.values().next().unwrap().clone();
-        mount.upper = legacy.join("upper");
-        mount.work = legacy.join("work");
-        environment.mounts = BTreeMap::from([(mount.target.display().to_string(), mount)]);
-        backend.persist_environment(&environment)?;
-        let rejected = backend.load_metadata().unwrap_err();
-        assert!(rejected.message.contains("EXDEV"), "{rejected}");
-        assert_eq!(fs::read(legacy.join("upper/keep")).unwrap(), b"preserved");
-        assert_eq!(
-            fs::read(legacy.join("work/untouched")).unwrap(),
-            b"preserved-work"
-        );
         Ok(())
     })();
     let cleanup = remove_path(
@@ -868,7 +841,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let ready = upper_at(&backend, "root", &base.join(".accept-ready"));
     while !ready.exists() {
-        if target.try_wait("root").unwrap().is_some() || std::time::Instant::now() >= deadline {
+        if target.is_finished() || std::time::Instant::now() >= deadline {
             let _ = target.stop("root");
             panic!(
                 "target did not confirm its initial view: spawn={spawned:?} elapsed={:?} pid={target_pid} log={}",
@@ -881,7 +854,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
     let observing = started.elapsed();
     backend.suspend(&BackendContext::new("root")).unwrap();
 
-    // The outer bwrap pid is in the host mount namespace and must be rejected.
+    // The adapter PID in the host mount namespace must be rejected.
     let outer = std::process::id();
     let error = backend
         .accept(
@@ -924,8 +897,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
 
     let mut exited = false;
     while std::time::Instant::now() < deadline {
-        if let Some(status) = target.try_wait("root").unwrap() {
-            assert!(status.success());
+        if target.is_finished() {
             exited = true;
             break;
         }
@@ -944,7 +916,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
         "live-target timing: spawn={spawned:?} observing={observing:?} published={published:?} exited={:?}",
         started.elapsed()
     );
-    target.cleanup("root").unwrap();
+    assert!(target.wait());
     assert_eq!(fs::read(base.join("x")).unwrap(), b"base");
     backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[PathScope::Workspace]).unwrap();
@@ -1417,8 +1389,8 @@ fn fork_refuses_chain_deeper_than_max_lower_depth_before_creating_anything() {
         "failed fork left a child environment root"
     );
     assert!(
-        !backend.environment_metadata_path("chain-overflow").exists(),
-        "failed fork left child environment metadata"
+        !backend.lock().unwrap().environments.contains_key("chain-overflow"),
+        "failed fork registered a child environment"
     );
     assert!(
         !backend

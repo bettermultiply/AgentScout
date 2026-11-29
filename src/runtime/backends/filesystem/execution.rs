@@ -1,6 +1,6 @@
 use super::*;
 use crate::protocol::contract::AgentLaunch;
-use crate::runtime::process::FreezeMechanism;
+use crate::runtime::backends::filesystem::process::FreezeMechanism;
 use serde_json::Value;
 use std::io::{BufRead, Write};
 use std::os::fd::AsRawFd;
@@ -76,7 +76,7 @@ impl FilesystemBackend {
     }
 
     fn launch_holder(
-        process: &crate::runtime::process::Processes,
+        process: &crate::runtime::backends::filesystem::process::Processes,
         context: &BackendContext,
         fragment: &LaunchFragment,
     ) -> HolderResult {
@@ -143,11 +143,6 @@ impl FilesystemBackend {
     ) -> Result<FilesystemResult, BackendError> {
         let id = &context.environment_id;
         self.wait_for_holder(id)?;
-        if self.process.writer_active(id)? {
-            return Err(BackendError::new(
-                "cannot materialize while Runtime-managed execution is active; task writers have not been confirmed drained",
-            ));
-        }
         let launch = self.launches.lock().map_err(error)?.get(id).cloned();
         if launch.is_some() {
             if self.state(id) != Some(EnvironmentState::Available) {
@@ -214,28 +209,19 @@ impl FilesystemBackend {
         arguments: &crate::runtime::execution_wire::Message,
         cancel: &CancelHandle,
     ) -> Result<crate::runtime::execution_wire::Message, BackendError> {
-        use std::os::fd::AsRawFd;
-        // Regenerating the plan would touch workdirs still mounted by the holder.
-        let plan: Value = serde_json::from_slice(
-            &fs::read(
-                self.config
-                    .state_directory
-                    .join("tool-plans")
-                    .join(format!("{}.json", context.environment_id)),
-            )
-            .map_err(error)?,
-        )
-        .map_err(error)?;
-        let holder = std::path::Path::new(
-            plan["holder_socket"]
-                .as_str()
-                .ok_or_else(|| BackendError::new("namespace holder missing"))?,
-        );
-        let directory = holder
-            .parent()
-            .ok_or_else(|| BackendError::new("holder directory missing"))?;
-        let directory =
-            std::fs::File::open(directory).map_err(|e| BackendError::new(e.to_string()))?;
+        let id = &context.environment_id;
+        let (workspace, host) = {
+            let state = self.lock()?;
+            let environment = state.environments.get(id).ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
+            let workspace = environment.workspace_root.clone();
+            let host = workspace.as_deref().and_then(|workspace| {
+                let mount = environment.mount_for_path(workspace)?;
+                let relative = workspace.strip_prefix(&mount.target).ok()?;
+                mount.base.as_ref().map(|base| base.join(relative))
+            });
+            (workspace, host)
+        };
+        let directory = fs::File::open(self.config.state_directory.join("holder-sockets").join(id)).map_err(error)?;
         let mut socket = std::os::unix::net::UnixStream::connect(format!(
             "/proc/self/fd/{}/cmd.sock",
             directory.as_raw_fd()
@@ -244,8 +230,8 @@ impl FilesystemBackend {
         let mut request = arguments.meta.clone();
         {
             if let (Some(host), Some(target)) = (
-                plan["workspace"]["host"].as_str(),
-                plan["workspace"]["target"].as_str(),
+                host.as_deref(),
+                workspace.as_deref(),
             ) {
                 for field in ["path", "cwd"] {
                     if let Some(path) = request[field].as_str() {
@@ -262,7 +248,7 @@ impl FilesystemBackend {
             }
         }
         request["op"] = Value::String(operation.into());
-        request["bound_cwd"] = plan["workspace"]["target"].clone();
+        request["bound_cwd"] = serde_json::json!(workspace);
         if operation == "exec" && request["cwd"].is_null() {
             request["cwd"] = request["bound_cwd"].clone();
         }

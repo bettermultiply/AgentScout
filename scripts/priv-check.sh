@@ -25,8 +25,7 @@ PRIV_TESTS=(
     priv_btrfs_mixed_generations
 )
 PROCESS_TESTS=(
-    runtime::process::tests::failed_launch_cleans_process_pending_status_and_cgroup
-    runtime::process::tests::stop_reports_cgroup_kill_write_failure
+    runtime::backends::filesystem::process::tests::stop_reports_cgroup_kill_write_failure
     runtime::backends::filesystem::tests::process::process_freeze_thaw_stops_and_resumes_writer
     runtime::backends::filesystem::tests::process::process_group_fallback_freezes_and_reports_mechanism
 )
@@ -509,7 +508,7 @@ if [ -z "$TEST_BIN" ] || [ ! -x "$TEST_BIN" ]; then
 else
     PROCESS_COMBINED="$LOG_DIR/process-combined.log"
     : >"$PROCESS_COMBINED"
-    for filter in 'runtime::process::tests::' 'runtime::backends::filesystem::tests::process::'; do
+    for filter in 'runtime::backends::filesystem::process::tests::' 'runtime::backends::filesystem::tests::process::'; do
         EXPECTED_TESTS=()
         for test_name in "${PROCESS_TESTS[@]}"; do
             if [[ "$test_name" == "$filter"* ]]; then

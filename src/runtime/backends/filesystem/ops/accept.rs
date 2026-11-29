@@ -327,7 +327,7 @@ impl FilesystemBackend {
                         mount.target.display()
                     ))
                 })?;
-            let base_layers = Self::snapshot_mount_layers(&base_record, &source_environment, mount);
+            let base_layers = Self::snapshot_mount_layers(&base_record, mount);
             if let Some(paths) = selected_paths.get(&mount.target) {
                 let (delta, file_conflicts) = selected_file_delta(paths, &base_layers, mount, target_mount)?;
                 conflicts.extend(file_conflicts.into_iter().map(|conflict| prefix_conflict(&mount.target, conflict)));

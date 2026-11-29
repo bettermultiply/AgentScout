@@ -15,8 +15,7 @@ PRIV_TESTS = [
     "priv_btrfs_mixed_generations",
 ]
 PROCESS_TESTS = [
-    "runtime::process::tests::failed_launch_cleans_process_pending_status_and_cgroup",
-    "runtime::process::tests::stop_reports_cgroup_kill_write_failure",
+    "runtime::backends::filesystem::process::tests::stop_reports_cgroup_kill_write_failure",
     "runtime::backends::filesystem::tests::process::process_freeze_thaw_stops_and_resumes_writer",
     "runtime::backends::filesystem::tests::process::process_group_fallback_freezes_and_reports_mechanism",
 ]
@@ -329,7 +328,7 @@ def main(log_dir):
             assert f"mechanism={expected_mechanism}" in output, (mode, log)
             assert calls.count("--list") >= 1, (mode, calls)
             assert calls.count("runtime::backends::filesystem::tests::privileged::priv_") >= 2, (mode, calls)
-            assert calls.count("runtime::process::tests::") >= 1, (mode, calls)
+            assert calls.count("runtime::backends::filesystem::process::tests::") >= 1, (mode, calls)
             assert calls.count("runtime::backends::filesystem::tests::process::") >= 1, (mode, calls)
         else:
             assert result.returncode != 0, (mode, log)

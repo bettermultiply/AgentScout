@@ -16,34 +16,10 @@ impl FilesystemBackend {
             let _ = remove_directory_force(&root);
             return false;
         }
-        let command = if Path::new("/usr/bin/true").exists() {
-            "/usr/bin/true"
-        } else {
-            "/bin/true"
-        };
-        let mut entries = crate::runtime::launch_plan::base_mount_entries();
-        entries.push(MountEntry::Overlay {
-            lowers: vec![base.clone()],
-            upper: upper.clone(),
-            work: work.clone(),
-            target: base.clone(),
-        });
-        let spec = MountSpec {
-            entries,
-            chdir: Some(PathBuf::from("/")),
-            json_status_fd: None,
-        };
-        let mut probe = Command::new(&self.config.bubblewrap_path);
-        spec.apply(&mut probe);
-        let status = probe
-            .arg("--")
-            .arg(command)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let target = root.join("view");
+        let mounted = fs::create_dir(&target).is_ok() && overlay_mount::probe(&base, &upper, &work, &target);
         let _ = remove_directory_force(&root);
-        matches!(status, Ok(status) if status.success())
+        mounted
     }
 
     pub(super) fn probe_reflink(&self) -> bool {

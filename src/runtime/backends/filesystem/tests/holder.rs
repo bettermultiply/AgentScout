@@ -2,7 +2,7 @@ use super::super::*;
 use super::support::ScratchDir;
 use crate::protocol::contract::AgentLaunch;
 use crate::runtime::execution_wire::{self as wire, Body, Message};
-use crate::runtime::process::Processes;
+use crate::runtime::backends::filesystem::process::Processes;
 use serde_json::json;
 use std::io::BufReader;
 use std::os::unix::net::UnixStream;
@@ -43,7 +43,7 @@ fn launch(backend: &FilesystemBackend, environment: &str, workspace: &Path) -> P
         environment_id: environment.to_string(),
         ..BackendContext::default()
     };
-    let process = Processes::new("process", backend.bubblewrap_path());
+    let process = Processes::new();
     let fragment = backend.launch_fragment(&context, &launch).unwrap();
     process.launch_holder(&context, &fragment).unwrap();
     process
@@ -137,7 +137,7 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     assert_eq!(drained["exit_code"], 0, "{drained}");
     let alive = request(
         &socket("candidate"),
-        json!({"op":"exec","command":format!("test -r /proc/{pid}/stat && test \"$(awk '{{print $3}}' /proc/{pid}/stat)\" != Z"),"cwd":"/app"}),
+        json!({"op":"exec","command":format!("awk '{{ exit ($3 == \"Z\") }}' /proc/{pid}/stat"),"cwd":"/app"}),
     );
     assert_ne!(
         alive["exit_code"], 0,

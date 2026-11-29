@@ -1,4 +1,3 @@
-
 use std::fs;
 use std::path::PathBuf;
 
@@ -47,7 +46,7 @@ impl Processes {
                 if unsafe { libc::kill(-process.process_group, libc::SIGSTOP) } != 0 {
                     return Err(error(std::io::Error::last_os_error()));
                 }
-                Ok(())
+                super::signal_namespace_processes(process.mount_namespace, libc::SIGSTOP)
             }
             FreezeMechanism::None => Err(BackendError::new("no freeze mechanism is available")),
         }
@@ -67,7 +66,7 @@ impl Processes {
                 if unsafe { libc::kill(-process.process_group, libc::SIGCONT) } != 0 {
                     return Err(error(std::io::Error::last_os_error()));
                 }
-                Ok(())
+                super::signal_namespace_processes(process.mount_namespace, libc::SIGCONT)
             }
             FreezeMechanism::None => Err(BackendError::new("no freeze mechanism is available")),
         }
@@ -100,7 +99,7 @@ impl Processes {
         // environment. The duplicated namespace fd keeps this inode from being
         // reused while the sweep scans /proc.
         if process.namespace_fd.is_some() {
-            super::kill_namespace_processes(process.mount_namespace)?;
+            super::signal_namespace_processes(process.mount_namespace, libc::SIGKILL)?;
         }
         Ok(())
     }
@@ -128,6 +127,14 @@ impl Processes {
                 }
             }
         }
+        // Kill the namespace init first. The wrapper reaps it, so its overlay
+        // mounts are gone before a subsequent holder tries to mount the same upper.
+        if !killed && let Some(init) = &process.init {
+            match rustix::process::pidfd_send_signal(init, rustix::process::Signal::KILL) {
+                Ok(()) | Err(rustix::io::Errno::SRCH) => killed = true,
+                Err(failure) => failures.push(format!("failed to stop namespace init: {failure}")),
+            }
+        }
         if !killed && unsafe { libc::kill(-process.process_group, libc::SIGKILL) } != 0 {
             let failure = std::io::Error::last_os_error();
             if failure.raw_os_error() != Some(libc::ESRCH) {
@@ -139,7 +146,7 @@ impl Processes {
         let swept = process
             .namespace_fd
             .as_ref()
-            .map(|_| super::kill_namespace_processes(process.mount_namespace));
+            .map(|_| super::signal_namespace_processes(process.mount_namespace, libc::SIGKILL));
         if let Err(failure) = process.child.wait() {
             failures.push(format!("failed to reap child process: {failure}"));
         }
@@ -194,7 +201,7 @@ impl Processes {
         let mut swept = std::collections::BTreeSet::new();
         for process in &owned {
             if process.namespace_fd.is_some() && swept.insert(process.mount_namespace) {
-                let _ = super::kill_namespace_processes(process.mount_namespace);
+                let _ = super::signal_namespace_processes(process.mount_namespace, libc::SIGKILL);
             }
         }
         for mut process in owned {
@@ -213,7 +220,6 @@ impl Processes {
         Ok(AgentProcessRef {
             process_group: process.process_group,
             cgroup_path: process.cgroup_path.clone(),
-            #[cfg(test)]
             mount_namespace: process.mount_namespace,
             #[cfg(test)]
             namespace_fd: process
@@ -228,7 +234,6 @@ impl Processes {
 struct AgentProcessRef {
     process_group: libc::pid_t,
     cgroup_path: Option<PathBuf>,
-    #[cfg(test)]
     mount_namespace: u64,
     #[cfg(test)]
     namespace_fd: Option<OwnedFd>,

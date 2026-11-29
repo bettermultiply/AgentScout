@@ -55,7 +55,9 @@ impl FilesystemBackend {
             self.token(),
             now_nanos()
         ));
-        self.write_json(&path, &document)?;
+        let mut artifact = tempfile::NamedTempFile::new_in(self.diffs_root()).map_err(error)?;
+        serde_json::to_writer_pretty(artifact.as_file_mut(), &document).map_err(error)?;
+        artifact.persist(&path).map_err(error)?;
         let mut result = FilesystemResult::default();
         result.snapshot_id = Some(source_environment.snapshot_id);
         result.diff_ref = Some(path.display().to_string());

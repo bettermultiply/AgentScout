@@ -179,7 +179,6 @@ impl FilesystemBackend {
             lower: BTreeMap::new(),
             refs: BTreeSet::new(),
         };
-        self.persist_snapshot(&record)?;
         state.snapshots.insert(id, record);
         Ok(())
     }
@@ -268,21 +267,8 @@ impl FilesystemBackend {
             .collect();
         for (id, _) in &garbage {
             state.snapshots.remove(id);
-            self.remove_snapshot_metadata(id);
         }
         Ok(garbage)
-    }
-
-    /// Call after `refresh_references` and after releasing the global state lock.
-    pub(super) fn persist_all_snapshots(&self) -> Result<(), BackendError> {
-        let snapshots: Vec<SnapshotRecord> = {
-            let state = self.lock()?;
-            state.snapshots.values().cloned().collect()
-        };
-        for snapshot in snapshots {
-            self.persist_snapshot(&snapshot)?;
-        }
-        Ok(())
     }
 
     pub(super) fn schedule_gc(&self, paths: Vec<(String, PathBuf)>) -> Result<(), BackendError> {

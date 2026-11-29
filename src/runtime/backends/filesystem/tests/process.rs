@@ -1,11 +1,9 @@
 
 use super::super::*;
 use super::support::*;
-use crate::protocol::contract::AgentLaunch;
 
-/// Fixed marker consumed by scripts/priv-check.sh (same format as the
-/// runtime::process tests).
-fn report_freeze(process: &crate::runtime::process::Processes, test: &str) {
+/// Fixed marker consumed by scripts/priv-check.sh.
+fn report_freeze(process: &crate::runtime::backends::filesystem::process::Processes, test: &str) {
     eprintln!(
         "ASCOUT_FREEZE_MECHANISM={} test={test}",
         process.freeze_mechanism().as_str()
@@ -51,35 +49,14 @@ fn process_group_fallback_freezes_and_reports_mechanism() {
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
     backend.establish(&BackendContext::new("root")).unwrap();
-    let launch = AgentLaunch {
-        command: "/bin/sh".into(),
-        args: vec![
-            "-c".into(),
-            "i=0; while :; do i=$((i+1)); echo $i > counter; sleep 0.02; done".into(),
-        ],
-        cwd: base.clone(),
-        log: base.join("agent.log"),
-        instance_id: None,
-        env: BTreeMap::new(),
-    };
-    let context = BackendContext {
-        environment_id: "root".into(),
-        ..BackendContext::default()
-    };
-    let process = crate::runtime::process::Processes::new_process_group(
-        "process",
-        backend.bubblewrap_path(),
+    let process = process::Processes::new_process_group();
+    assert_eq!(process.freeze_mechanism(), process::FreezeMechanism::ProcessGroup);
+    report_freeze(&process, "process_group_fallback_freezes_and_reports_mechanism");
+    let (process, _, _) = spawn_holder_command(
+        &backend, "root", &base,
+        "i=0; while :; do i=$((i+1)); echo $i > counter; sleep 0.02; done",
+        BTreeMap::new(), process,
     );
-    assert_eq!(
-        process.freeze_mechanism(),
-        crate::runtime::process::FreezeMechanism::ProcessGroup
-    );
-    report_freeze(
-        &process,
-        "process_group_fallback_freezes_and_reports_mechanism",
-    );
-    let fragment = backend.launch_fragment(&context, &launch).unwrap();
-    process.launch(&context, &launch, &fragment).unwrap();
     let counter = upper_at(&backend, "root", &base.join("counter"));
     wait_until_for(|| counter.exists(), 3000);
     process.freeze("root").unwrap();

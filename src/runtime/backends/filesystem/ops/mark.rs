@@ -23,11 +23,10 @@ impl FilesystemBackend {
         if let Some(snapshot_id) = existing {
             let verified = existing_snapshot
                 .as_ref()
-                .is_some_and(|record| path_exists(&record.path))
-                && path_exists(&self.snapshot_metadata_path(&snapshot_id));
+                .is_some_and(|record| path_exists(&record.path));
             if !verified {
                 return Err(BackendError::new(format!(
-                    "replayed mark {mark_id} could not verify the snapshot and durable metadata"
+                    "replayed mark {mark_id} could not verify the snapshot"
                 )));
             }
             let mut result = Self::snapshot_result(snapshot_id);
@@ -153,32 +152,6 @@ impl FilesystemBackend {
                 .insert(updated.id.clone(), updated.clone());
             self.refresh_references(&mut state)
         })?;
-        let durable = profile.run("persist", || {
-            self.persist_snapshot(&record)?;
-            self.persist_environment(&updated)?;
-            Ok::<_, BackendError>(())
-        });
-        if let Err(error) = durable {
-            {
-                let mut state = self.lock()?;
-                state.snapshots.remove(&snapshot_id);
-                state
-                    .environments
-                    .insert(environment.id.clone(), environment.clone());
-                let garbage = self.refresh_references(&mut state)?;
-                let _ = self.schedule_gc(garbage);
-            }
-            self.remove_snapshot_metadata(&snapshot_id);
-            let _ = remove_path(
-                &self.config.btrfs_path,
-                &record.path,
-                self.uses_btrfs_storage(),
-            );
-            let _ = self.persist_environment(&environment);
-            return Err(BackendError::new(format!(
-                "filesystem mark metadata was not durable: {error}"
-            )));
-        }
         profile.run("gc", || self.schedule_gc(garbage))?;
         profile.finish();
         let mut result = Self::snapshot_result(snapshot_id);

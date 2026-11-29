@@ -1,7 +1,5 @@
-
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
-use std::io::Write;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -9,31 +7,36 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::protocol::contract::{
     EnvironmentState, FilesystemResult, PathScope, RuntimeCapabilities,
 };
-use crate::runtime::backend::{Backend, BackendAction, BackendActionResult, BackendContext, BackendError, CancelHandle};
-use crate::runtime::launch_plan::{LaunchFragment, MountEntry, MountSpec};
+use crate::runtime::backend::{
+    Backend, BackendAction, BackendActionResult, BackendContext, BackendError, CancelHandle,
+};
+#[cfg(test)]
+use crate::runtime::launch_plan::MountSpec;
+use crate::runtime::launch_plan::{LaunchFragment, MountEntry};
 
 mod backend_impl;
-mod execution;
 mod btrfs;
 mod config;
 mod copy;
+mod execution;
 mod layer;
 mod materialize;
 mod merge;
 mod mounts;
 mod ops;
+#[doc(hidden)]
+pub mod overlay_mount;
 mod probe;
+mod process;
 mod profile;
 mod refs;
 mod replay;
 mod state;
-mod tool_execution;
 mod util;
 
 pub use config::{FilesystemConfig, FilesystemMechanism, ForkCost};
@@ -52,14 +55,12 @@ pub(crate) const DEFAULT_FORK_FLATTEN_ENTRY_LIMIT: usize = 256;
 /// Leave headroom below the measured bwrap limit of 231 lower sources.
 /// Reject excess depth before creating directories.
 pub(crate) const MAX_LOWER_DEPTH: usize = 96;
-use state::{
-    BackendState, Environment, EnvironmentMetadata, MountUnit, OperationRecord, SnapshotMetadata,
-    SnapshotRecord,
-};
+use state::{BackendState, Environment, MountUnit, OperationRecord, SnapshotRecord};
 
 pub struct FilesystemBackend {
     config: FilesystemConfig,
-    process: Arc<crate::runtime::process::Processes>,
+    _state_directory_lock: Arc<fs::File>,
+    process: Arc<crate::runtime::backends::filesystem::process::Processes>,
     holder_starts: Mutex<HashMap<String, Arc<execution::HolderStart>>>,
     launches: Mutex<HashMap<String, crate::protocol::contract::AgentLaunch>>,
     mechanism: FilesystemMechanism,
@@ -77,12 +78,6 @@ pub struct FilesystemBackend {
     pub(super) replay_fail_after: Mutex<Option<usize>>,
     #[cfg(test)]
     pub(super) replay_fail_rollback: Mutex<bool>,
-    #[cfg(test)]
-    persist_fail_operations: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    persist_fail_environment: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    persist_delay_ms: AtomicU64,
 }
 
 impl FilesystemBackend {
@@ -93,9 +88,46 @@ impl FilesystemBackend {
             state_directory,
             ..config
         };
+        let directory_lock = Arc::new(fs::File::open(&config.state_directory).map_err(error)?);
+        use std::os::fd::AsRawFd;
+        if unsafe { libc::flock(directory_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(BackendError::new(format!(
+                "cannot lock filesystem state directory {}: {}",
+                config.state_directory.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let trash = config.state_directory.join("trash");
+        fs::create_dir_all(&trash).map_err(error)?;
+        if !fs::symlink_metadata(&trash).map_err(error)?.is_dir() {
+            return Err(BackendError::new(
+                "filesystem trash must be a directory, not a symlink",
+            ));
+        }
+        for entry in fs::read_dir(&config.state_directory).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if matches!(
+                name.as_ref(),
+                "environments"
+                    | "layers"
+                    | "snapshots"
+                    | "metadata"
+                    | "tool-plans"
+                    | "holder-sockets"
+                    | "diffs"
+            ) || name.starts_with(".probe-")
+                || name.starts_with(".tmp-")
+            {
+                fs::rename(entry.path(), trash.join(format!("startup-{}", now_nanos())))
+                    .map_err(error)?;
+            }
+        }
         let probe = Self {
+            _state_directory_lock: Arc::clone(&directory_lock),
             config: config.clone(),
-            process: Arc::new(crate::runtime::process::Processes::new("filesystem", &config.bubblewrap_path)),
+            process: Arc::new(crate::runtime::backends::filesystem::process::Processes::new()),
             holder_starts: Mutex::default(),
             launches: Mutex::default(),
             mechanism: FilesystemMechanism::Overlay,
@@ -117,12 +149,6 @@ impl FilesystemBackend {
             replay_fail_after: Mutex::new(None),
             #[cfg(test)]
             replay_fail_rollback: Mutex::new(false),
-            #[cfg(test)]
-            persist_fail_operations: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            persist_fail_environment: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            persist_delay_ms: AtomicU64::new(0),
         };
         let overlay_ok = probe.probe_overlay();
         let (btrfs_ok, fast_delete) = if overlay_ok && !config.force_overlay {
@@ -166,9 +192,16 @@ impl FilesystemBackend {
         );
         let use_btrfs =
             mechanism == FilesystemMechanism::Btrfs || fork_cost == ForkCost::BtrfsSnapshot;
-        let delete_worker = Arc::new(DeleteWorker::new(&config, use_btrfs, fast_delete));
+        let delete_worker = Arc::new(DeleteWorker::new(
+            &config,
+            use_btrfs
+                || rustix::fs::fstatfs(&*directory_lock)
+                    .is_ok_and(|stat| stat.f_type as u64 == libc::BTRFS_SUPER_MAGIC as u64),
+            fast_delete,
+        ));
         let backend = Self {
-            process: Arc::new(crate::runtime::process::Processes::new("filesystem", &config.bubblewrap_path)),
+            _state_directory_lock: directory_lock,
+            process: Arc::new(crate::runtime::backends::filesystem::process::Processes::new()),
             holder_starts: Mutex::default(),
             launches: Mutex::default(),
             config,
@@ -191,21 +224,11 @@ impl FilesystemBackend {
             replay_fail_after: Mutex::new(None),
             #[cfg(test)]
             replay_fail_rollback: Mutex::new(false),
-            #[cfg(test)]
-            persist_fail_operations: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            persist_fail_environment: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            persist_delay_ms: AtomicU64::new(0),
         };
         fs::create_dir_all(backend.environments_root()).map_err(error)?;
         fs::create_dir_all(backend.snapshots_root()).map_err(error)?;
         fs::create_dir_all(backend.layers_root()).map_err(error)?;
-        fs::create_dir_all(backend.trash_root()).map_err(error)?;
-        fs::create_dir_all(backend.metadata_root()).map_err(error)?;
         fs::create_dir_all(backend.diffs_root()).map_err(error)?;
-        cleanup_staging(&backend.layers_root())?;
-        backend.load_metadata()?;
         spawn_delete_worker(Arc::clone(&backend.delete_worker));
         let trash_has_entries = fs::read_dir(backend.trash_root())
             .map(|mut entries| entries.next().is_some())
@@ -255,26 +278,6 @@ impl FilesystemBackend {
         self.config.state_directory.join("trash")
     }
 
-    pub(super) fn metadata_root(&self) -> PathBuf {
-        self.config.state_directory.join("metadata")
-    }
-
-    pub(super) fn environment_metadata_path(&self, id: &str) -> PathBuf {
-        self.metadata_root()
-            .join("environments")
-            .join(format!("{id}.json"))
-    }
-
-    pub(super) fn snapshot_metadata_path(&self, id: &str) -> PathBuf {
-        self.metadata_root()
-            .join("snapshots")
-            .join(format!("{id}.json"))
-    }
-
-    pub(super) fn operations_path(&self) -> PathBuf {
-        self.metadata_root().join("operations.json")
-    }
-
     pub(super) fn diffs_root(&self) -> PathBuf {
         self.config.state_directory.join("diffs")
     }
@@ -288,186 +291,6 @@ impl FilesystemBackend {
     pub(super) fn token(&self) -> String {
         let value = self.next_token.fetch_add(1, Ordering::SeqCst);
         format!("{}-{value}", std::process::id())
-    }
-
-    pub(super) fn load_metadata(&self) -> Result<(), BackendError> {
-        let mut state = self.lock()?;
-        let environment_dir = self.metadata_root().join("environments");
-        if let Ok(entries) = fs::read_dir(&environment_dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(entry.path()) else {
-                    continue;
-                };
-                match serde_json::from_slice::<EnvironmentMetadata>(&bytes) {
-                    Ok(metadata) => {
-                        let root = self.environments_root().join(&metadata.id);
-                        let environment = metadata.into_environment(root).map_err(|error| {
-                            BackendError::new(format!(
-                                "cannot load environment metadata {}: {error}",
-                                entry.path().display()
-                            ))
-                        })?;
-                        for mount in environment.mounts.values() {
-                            if path_exists(&mount.upper) && path_exists(&mount.work) {
-                                ensure_overlay_work(&mount.upper, &mount.work)?;
-                            }
-                            if self.mechanism == FilesystemMechanism::Btrfs
-                                && path_exists(&mount.upper)
-                                && (fs::metadata(&mount.upper).map_err(error)?.ino() == 256
-                                    || fs::metadata(mount.volume()?).map_err(error)?.ino() != 256)
-                            {
-                                return Err(BackendError::new(format!(
-                                    "cannot restore btrfs environment {}: upper {} must be a directory \
-                                     inside its volume subvolume; preserve the state directory and recreate \
-                                     the environment (automatic layout migration is not supported)",
-                                    environment.id,
-                                    mount.upper.display()
-                                )));
-                            }
-                        }
-                        state
-                            .environments
-                            .insert(environment.id.clone(), environment);
-                    }
-                    Err(error) => eprintln!(
-                        "filesystem: ignoring unreadable environment metadata {}: {error}",
-                        entry.path().display()
-                    ),
-                }
-            }
-        }
-        let snapshot_dir = self.metadata_root().join("snapshots");
-        if let Ok(entries) = fs::read_dir(&snapshot_dir) {
-            for entry in entries.flatten() {
-                if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
-                    continue;
-                }
-                let Ok(bytes) = fs::read(entry.path()) else {
-                    continue;
-                };
-                match serde_json::from_slice::<SnapshotMetadata>(&bytes) {
-                    Ok(metadata) => {
-                        let record = metadata.into_record();
-                        state.snapshots.insert(record.snapshot_id.clone(), record);
-                    }
-                    Err(error) => eprintln!(
-                        "filesystem: ignoring unreadable snapshot metadata {}: {error}",
-                        entry.path().display()
-                    ),
-                }
-            }
-        }
-        let operations_path = self.operations_path();
-        match fs::read(&operations_path) {
-            Ok(bytes) => {
-                match serde_json::from_slice::<BTreeMap<String, OperationRecord>>(&bytes) {
-                    Ok(operations) => state.operations = operations,
-                    Err(error) => {
-                        let corrupt = self
-                            .metadata_root()
-                            .join(format!("operations.json.corrupt-{}", std::process::id()));
-                        match fs::rename(&operations_path, &corrupt) {
-                            Ok(()) => eprintln!(
-                                "filesystem: operations metadata is corrupt ({error}); isolated at {}",
-                                corrupt.display()
-                            ),
-                            Err(rename_error) => {
-                                return Err(BackendError::new(format!(
-                                    "operations metadata {} is corrupt ({error}) and could not be isolated at {}: {rename_error}",
-                                    operations_path.display(),
-                                    corrupt.display()
-                                )));
-                            }
-                        }
-                    }
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(BackendError::new(format!(
-                    "cannot read operations metadata {}: {error}",
-                    operations_path.display()
-                )));
-            }
-        }
-        drop(state);
-        Ok(())
-    }
-
-    pub(super) fn write_json<T: Serialize>(
-        &self,
-        path: &Path,
-        value: &T,
-    ) -> Result<(), BackendError> {
-        #[cfg(test)]
-        {
-            let delay = self.persist_delay_ms.load(Ordering::SeqCst);
-            if delay > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
-            }
-            let text = path.to_string_lossy();
-            if self.persist_fail_operations.load(Ordering::SeqCst)
-                && text.ends_with("operations.json")
-            {
-                return Err(BackendError::new("injected operations persistence failure"));
-            }
-            if self.persist_fail_environment.load(Ordering::SeqCst)
-                && text.contains("/environments/")
-            {
-                return Err(BackendError::new(
-                    "injected environment persistence failure",
-                ));
-            }
-        }
-        let parent = path
-            .parent()
-            .ok_or_else(|| BackendError::new("metadata path has no parent"))?;
-        fs::create_dir_all(parent).map_err(error)?;
-        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-        temporary.write_all(&serde_json::to_vec_pretty(value).map_err(error)?).map_err(error)?;
-        temporary.persist(path).map_err(|failure| error(failure.error))?;
-        Ok(())
-    }
-
-    pub(super) fn persist_environment(
-        &self,
-        environment: &Environment,
-    ) -> Result<(), BackendError> {
-        self.write_json(
-            &self.environment_metadata_path(&environment.id),
-            &EnvironmentMetadata::from_environment(environment),
-        )?;
-        self.persist_tool_plan(environment)
-    }
-
-    pub(super) fn persist_snapshot(&self, snapshot: &SnapshotRecord) -> Result<(), BackendError> {
-        self.write_json(
-            &self.snapshot_metadata_path(&snapshot.snapshot_id),
-            &SnapshotMetadata::from_record(snapshot),
-        )
-    }
-
-    pub(super) fn persist_operations(
-        &self,
-        operations: &BTreeMap<String, OperationRecord>,
-    ) -> Result<(), BackendError> {
-        self.write_json(&self.operations_path(), operations)
-    }
-
-    pub(super) fn remove_environment_metadata(&self, id: &str) -> Result<(), BackendError> {
-        let path = self.environment_metadata_path(id);
-        match fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(value) if value.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(value) => Err(error(value)),
-        }
-    }
-
-    pub(super) fn remove_snapshot_metadata(&self, id: &str) {
-        let _ = fs::remove_file(self.snapshot_metadata_path(id));
     }
 
     pub(super) fn resolve_environment(
@@ -501,9 +324,7 @@ impl FilesystemBackend {
             let existed = mount.upper.exists();
             fs::create_dir_all(&mount.upper).map_err(error)?;
             if !existed {
-                let base = mount
-                    .base.as_deref()
-                    .unwrap_or(&mount.target);
+                let base = mount.base.as_deref().unwrap_or(&mount.target);
                 fs::set_permissions(
                     &mount.upper,
                     fs::metadata(base).map_err(error)?.permissions(),
@@ -518,21 +339,11 @@ impl FilesystemBackend {
 
     pub(super) fn snapshot_mount_layers(
         snapshot: &SnapshotRecord,
-        environment: &Environment,
         mount: &MountUnit,
     ) -> Vec<PathBuf> {
-        if let Some(layers) = snapshot.lower.get(&mount.target.display().to_string()) {
-            return layers.clone();
-        }
-        let legacy = if mount.target == Path::new("/tmp") {
-            Some("tmp")
-        } else if environment.workspace_root.as_deref() == Some(mount.target.as_path()) {
-            Some("workspace")
-        } else {
-            None
-        };
-        legacy
-            .and_then(|key| snapshot.lower.get(key))
+        snapshot
+            .lower
+            .get(&mount.target.display().to_string())
             .cloned()
             .unwrap_or_default()
     }
@@ -558,7 +369,6 @@ impl FilesystemBackend {
         result.snapshot_id = Some(snapshot_id);
         result
     }
-
 
     pub(super) fn replay(
         &self,
@@ -593,13 +403,12 @@ impl FilesystemBackend {
 
     pub(super) fn remember(
         &self,
-        operation_id: &str,
+        context: &BackendContext,
         operation: &str,
-        generation: u64,
         result: &FilesystemResult,
         reason: Option<String>,
     ) -> Result<(), BackendError> {
-        if operation_id.is_empty() {
+        if context.operation_id.is_empty() {
             return Ok(());
         }
         let status = if reason.is_some() {
@@ -609,24 +418,39 @@ impl FilesystemBackend {
         } else {
             "conflict"
         };
-        let operations = {
-            let mut state = self.lock()?;
-            state.operations.insert(
-                operation_id.to_string(),
-                OperationRecord {
-                    operation: operation.to_string(),
-                    generation,
-                    status: status.to_string(),
-                    result: result.clone(),
-                    reason: reason.clone(),
-                },
-            );
-            state.operations.clone()
-        };
-        if let Err(error) = self.persist_operations(&operations) {
-            let mut state = self.lock()?;
-            state.operations.remove(operation_id);
-            return Err(error);
+        const MAX_OPERATIONS: usize = 1024;
+        let mut state = self.lock()?;
+        if !state.environments.contains_key(&context.environment_id) {
+            return Ok(());
+        }
+        if state
+            .operations
+            .get(&context.operation_id)
+            .is_some_and(|record| record.generation > context.generation)
+        {
+            return Ok(());
+        }
+        state.operations.insert(
+            context.operation_id.clone(),
+            OperationRecord {
+                environment_id: context.environment_id.clone(),
+                sequence: self.next_token.fetch_add(1, Ordering::Relaxed),
+                operation: operation.to_string(),
+                generation: context.generation,
+                status: status.to_string(),
+                result: result.clone(),
+                reason,
+            },
+        );
+        if state.operations.len() > MAX_OPERATIONS {
+            let oldest = state
+                .operations
+                .iter()
+                .min_by_key(|(_, record)| record.sequence)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                state.operations.remove(&id);
+            }
         }
         Ok(())
     }
@@ -642,21 +466,6 @@ impl FilesystemBackend {
             .replay_fail_rollback
             .lock()
             .expect("rollback failure lock") = value;
-    }
-
-    #[cfg(test)]
-    pub(super) fn inject_operation_persist_failure(&self, value: bool) {
-        self.persist_fail_operations.store(value, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(super) fn inject_environment_persist_failure(&self, value: bool) {
-        self.persist_fail_environment.store(value, Ordering::SeqCst);
-    }
-
-    #[cfg(test)]
-    pub(super) fn inject_persist_delay(&self, millis: u64) {
-        self.persist_delay_ms.store(millis, Ordering::SeqCst);
     }
 
     pub(super) fn uses_btrfs_storage(&self) -> bool {
@@ -683,7 +492,10 @@ impl FilesystemBackend {
 
 impl Drop for FilesystemBackend {
     fn drop(&mut self) {
-        let starts = self.holder_starts.get_mut().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let starts = self
+            .holder_starts
+            .get_mut()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         for start in starts.values() {
             let _ = start.wait();
         }

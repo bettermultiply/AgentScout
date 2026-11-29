@@ -7,37 +7,15 @@ impl FilesystemBackend {
         from: &[EnvironmentState],
         to: EnvironmentState,
     ) -> Result<(), BackendError> {
-        let (candidate, previous) = {
-            let state = self.environment()?;
-            let environment = state
-                .environments
-                .get(id)
-                .ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
-            if !from.contains(&environment.state) {
-                return Err(BackendError::new(format!(
-                    "filesystem environment cannot transition from {:?} to {:?}",
-                    environment.state, to
-                )));
-            }
-            let previous = environment.state;
-            let mut candidate = environment.clone();
-            candidate.state = to;
-            (candidate, previous)
-        };
-        // Persist first. If a direct caller races, restore the old metadata.
-        self.persist_environment(&candidate)?;
         let mut state = self.environment()?;
         let current = state
             .environments
             .get_mut(id)
             .ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
-        if current.state != previous {
-            let rollback = current.clone();
-            drop(state);
-            let _ = self.persist_environment(&rollback);
-            return Err(BackendError::new(
-                "filesystem environment state changed during transition",
-            ));
+        if !from.contains(&current.state) {
+            return Err(BackendError::new(format!(
+                "filesystem environment cannot transition from {:?} to {:?}", current.state, to
+            )));
         }
         current.state = to;
         Ok(())
@@ -193,23 +171,7 @@ impl Backend for FilesystemBackend {
             marks: BTreeMap::new(),
             workspace_root: None,
         };
-        {
-            let mut state = self.environment()?;
-            state
-                .environments
-                .insert(id.to_string(), environment.clone());
-        }
-        if let Err(error) = self.persist_environment(&environment) {
-            let mut state = self.environment()?;
-            state.environments.remove(id);
-            drop(state);
-            let _ = remove_path(
-                &self.config.btrfs_path,
-                &environment.root,
-                self.uses_btrfs_storage(),
-            );
-            return Err(error);
-        }
+        self.environment()?.environments.insert(id.to_string(), environment);
         Ok(())
     }
 
@@ -239,14 +201,7 @@ impl Backend for FilesystemBackend {
     }
 
     fn drain_acceptance(&self, context: &BackendContext) -> Result<(), BackendError> {
-        let source = &context.environment_id;
-        self.drain_holder(source, false)?;
-        if self.process.writer_active(source)? {
-            return Err(BackendError::new(
-                "source still has Runtime-managed writers",
-            ));
-        }
-        Ok(())
+        self.drain_holder(&context.environment_id, false)
     }
 
     fn supports_state_transfer(&self) -> bool {
@@ -333,12 +288,10 @@ impl Backend for FilesystemBackend {
                 ));
             }
             self.retain_retired_root(&mut state, &environment.root)?;
-            state.environments.remove(id);
+            state.remove_environment(id);
             let garbage = self.refresh_references(&mut state)?;
             (environment, garbage)
         };
-        self.persist_all_snapshots()?;
-        self.remove_environment_metadata(&environment.id)?;
         self.holder_starts.lock().map_err(error)?.remove(id);
         let _ = fs::remove_dir_all(
             self.config
@@ -388,9 +341,8 @@ impl Backend for FilesystemBackend {
         match result {
             Ok(result) => {
                 if let Err(error) = self.remember(
-                    &context.operation_id,
+                    context,
                     name,
-                    context.generation,
                     &result,
                     None,
                 ) {
@@ -404,9 +356,8 @@ impl Backend for FilesystemBackend {
             }
             Err(mut error) => {
                 if let Err(remember) = self.remember(
-                    &context.operation_id,
+                    context,
                     name,
-                    context.generation,
                     &FilesystemResult::default(),
                     Some(error.to_string()),
                 ) {

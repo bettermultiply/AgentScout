@@ -43,29 +43,8 @@ impl FilesystemBackend {
             let _ = remove_directory_force(&root);
             return false;
         }
-        let true_path = if Path::new("/usr/bin/true").exists() {
-            "/usr/bin/true"
-        } else {
-            "/bin/true"
-        };
-        let mut command = Command::new(&self.config.bubblewrap_path);
-        command
-            .args(["--die-with-parent", "--unshare-user"])
-            .arg("--ro-bind")
-            .arg("/")
-            .arg("/")
-            .arg("--overlay-src")
-            .arg(target)
-            .arg("--overlay")
-            .arg(&upper)
-            .arg(&work)
-            .arg(target)
-            .arg("--")
-            .arg(true_path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let ok = matches!(command.status(), Ok(status) if status.success());
+        let view = root.join("view");
+        let ok = fs::create_dir(&view).is_ok() && overlay_mount::probe(target, &upper, &work, &view);
         let _ = remove_directory_force(&root);
         ok
     }
@@ -170,9 +149,6 @@ impl FilesystemBackend {
             .unwrap_or_else(|| launch.cwd.clone());
         if environment.workspace_root.as_deref() != Some(workspace.as_path()) {
             environment.workspace_root = Some(workspace.clone());
-            self.persist_environment(&environment).map_err(|error| {
-                BackendError::new(format!("failed to persist workspace root: {error}"))
-            })?;
             let mut state = self.environment()?;
             state
                 .environments
@@ -249,11 +225,6 @@ impl FilesystemBackend {
             }
         }
         Self::prepare_mount_dirs(&units)?;
-        self.persist_environment(environment).map_err(|error| {
-            BackendError::new(format!(
-                "failed to persist newly discovered mounts: {error}"
-            ))
-        })?;
         let mut state = self.environment()?;
         state
             .environments

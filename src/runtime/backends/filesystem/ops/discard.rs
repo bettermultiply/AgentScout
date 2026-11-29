@@ -7,7 +7,7 @@ impl FilesystemBackend {
         snapshot: &str,
         _scope: &[PathScope],
     ) -> Result<FilesystemResult, BackendError> {
-        let (environment, mark, garbage) = {
+        let (mark, garbage) = {
             let mut state = self.lock()?;
             if let Some(environment) = state.environments.get(snapshot).cloned() {
                 if environment.state != EnvironmentState::Terminated {
@@ -16,19 +16,15 @@ impl FilesystemBackend {
                     ));
                 }
                 self.retain_retired_root(&mut state, &environment.root)?;
-                state.environments.remove(&environment.id);
+                state.remove_environment(&environment.id);
                 let garbage = self.refresh_references(&mut state)?;
-                (Some(environment), None, garbage)
+                (None, garbage)
             } else if state.snapshots.contains_key(snapshot) {
                 for environment in state.environments.values_mut() {
-                    let before = environment.marks.len();
                     environment.marks.retain(|_, value| value != snapshot);
-                    if before != environment.marks.len() {
-                        self.persist_environment(environment)?;
-                    }
                 }
                 let garbage = self.refresh_references(&mut state)?;
-                (None, Some(snapshot.to_string()), garbage)
+                (Some(snapshot.to_string()), garbage)
             } else {
                 let environment = Self::resolve_environment(&state, snapshot)?;
                 if environment.state != EnvironmentState::Terminated {
@@ -37,15 +33,11 @@ impl FilesystemBackend {
                     ));
                 }
                 self.retain_retired_root(&mut state, &environment.root)?;
-                state.environments.remove(&environment.id);
+                state.remove_environment(&environment.id);
                 let garbage = self.refresh_references(&mut state)?;
-                (Some(environment), None, garbage)
+                (None, garbage)
             }
         };
-        self.persist_all_snapshots()?;
-        if let Some(environment) = &environment {
-            self.remove_environment_metadata(&environment.id)?;
-        }
         self.schedule_gc(garbage)?;
         let mut result = FilesystemResult::default();
         result.snapshot_id = Some(mark.unwrap_or_else(|| snapshot.to_string()));

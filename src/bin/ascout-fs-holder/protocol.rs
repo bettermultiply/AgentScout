@@ -667,6 +667,13 @@ fn processes() -> HashMap<i32, (i32, u8)> {
 fn owned_writers() -> Vec<i32> {
     let me = std::process::id() as i32;
     let processes = processes();
+    // In the holder's PID namespace every other live process belongs to it. Do not
+    // infer ancestry from a /proc scan that can race a child's reparenting to PID 1.
+    if me == 1 {
+        return processes.into_iter()
+            .filter_map(|(pid, (_, state))| (pid != me && state != b'Z').then_some(pid))
+            .collect();
+    }
     let mut owned = HashSet::from([me]);
     loop {
         let found: Vec<_> = processes

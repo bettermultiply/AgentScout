@@ -111,7 +111,7 @@ impl FilesystemBackend {
             self.rollback_fork(&child_root, &layer_path);
             return Err(failure);
         }
-        self.commit_fork(child, &child_root, &layer_path, &plan, &mut profile)?;
+        self.commit_fork(child, &layer_path, &plan, &mut profile)?;
 
         profile.finish();
         let mut result = Self::snapshot_result(plan.child_environment.snapshot_id);
@@ -140,7 +140,7 @@ impl FilesystemBackend {
         let root = self.environments_root().join(child);
         let mut mounts = parent.mounts.clone();
         for mount in mounts.values_mut() {
-            mount.lower = mark.map_or_else(Vec::new, |mark| Self::snapshot_mount_layers(mark, &parent, mount));
+            mount.lower = mark.map_or_else(Vec::new, |mark| Self::snapshot_mount_layers(mark, mount));
             mount.upper = root.join(&mount.layer_key).join("upper");
             mount.work = root.join(&mount.layer_key).join("work");
             mount.volume_is_subvolume = self.mechanism == FilesystemMechanism::Btrfs;
@@ -162,8 +162,7 @@ impl FilesystemBackend {
                 fs::create_dir_all(volume.parent().unwrap()).map_err(error)?;
                 self.btrfs_create(volume)?;
             }
-            Self::prepare_mount_dirs(&units)?;
-            self.persist_environment(&environment)
+            Self::prepare_mount_dirs(&units)
         })();
         if let Err(failure) = created {
             let _ = remove_path(&self.config.btrfs_path, &root, self.uses_btrfs_storage());
@@ -208,15 +207,10 @@ impl FilesystemBackend {
         let verified = matches_parent
             && existing_snapshot
                 .as_ref()
-                .is_some_and(|snapshot| path_exists(&snapshot.path))
-            && path_exists(&self.environment_metadata_path(&existing.id))
-            && existing
-                .base_snapshot_id
-                .as_ref()
-                .is_some_and(|id| path_exists(&self.snapshot_metadata_path(id)));
+                .is_some_and(|snapshot| path_exists(&snapshot.path));
         if !verified {
             return Err(BackendError::new(format!(
-                "replayed fork for {child} could not verify the snapshot and durable metadata"
+                "replayed fork for {child} could not verify the snapshot"
             )));
         }
         let mut result = Self::snapshot_result(existing.snapshot_id);
@@ -257,7 +251,7 @@ impl FilesystemBackend {
             );
             if path_exists(child_root) || path_exists(layer_path) {
                 return Err(BackendError::new(format!(
-                    "filesystem data for {child} already exists without durable metadata"
+                    "filesystem data for {child} already exists without an environment record"
                 )));
             }
         }
@@ -570,7 +564,6 @@ impl FilesystemBackend {
     fn commit_fork(
         &self,
         child: &str,
-        child_root: &Path,
         layer_path: &Path,
         plan: &ForkPlan,
         profile: &mut Profile,
@@ -587,7 +580,7 @@ impl FilesystemBackend {
             let mut state = self.lock()?;
             if state.environments.contains_key(child) {
                 drop(state);
-                self.rollback_fork(child_root, layer_path);
+                self.rollback_fork(&plan.child_environment.root, layer_path);
                 return Err(BackendError::new(format!(
                     "child filesystem environment {child} already exists"
                 )));
@@ -602,25 +595,6 @@ impl FilesystemBackend {
         })?;
         profile.run("gc", || self.schedule_gc(garbage))?;
 
-        let durable = profile.run("persist", || {
-            // Persist only the changed snapshot to keep fork cost independent of history.
-            self.persist_snapshot(&snapshot)?;
-            self.persist_environment(&plan.child_environment)?;
-            Ok::<_, BackendError>(())
-        });
-        if let Err(failure) = durable {
-            {
-                let mut state = self.lock()?;
-                state.environments.remove(child);
-                let _ = self.refresh_references(&mut state);
-            }
-            let _ = self.remove_environment_metadata(child);
-            self.remove_snapshot_metadata(&snapshot.snapshot_id);
-            self.rollback_fork(child_root, layer_path);
-            return Err(BackendError::new(format!(
-                "filesystem fork metadata was not durable: {failure}"
-            )));
-        }
         Ok(())
     }
 

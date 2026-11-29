@@ -86,23 +86,10 @@ print("ok" if data else "fail")
     // Remove the host run's copy so only a sandbox leak can recreate it.
     let host_cache = home.join(".cache").join(&token);
     let _ = fs::remove_file(&host_cache);
-    let launch = AgentLaunch {
-        command: "/bin/sh".into(),
-        args: vec!["-c".into(), script],
-        cwd: sandbox_base.clone(),
-        log: sandbox_base.join("agent.log"),
-        instance_id: None,
-        env: BTreeMap::from([("HOME".to_string(), home.display().to_string())]),
-    };
-    let context = BackendContext {
-        environment_id: "root".into(),
-        ..BackendContext::default()
-    };
-    let process =
-        crate::runtime::process::Processes::new("process", backend.bubblewrap_path());
-    let fragment = backend.launch_fragment(&context, &launch).unwrap();
-    process.launch(&context, &launch, &fragment).unwrap();
-    process.wait("root").unwrap();
+    assert!(run_in_environment_with_env(
+        &backend, "root", &sandbox_base, &script,
+        BTreeMap::from([("HOME".to_string(), home.display().to_string())]),
+    ));
     let sandbox_report =
         fs::read_to_string(upper_at(&backend, "root", &sandbox_base.join(report_name)))
             .unwrap_or_default();
@@ -152,7 +139,6 @@ print("ok" if data else "fail")
         !host_cache.exists(),
         "sandbox write to ~/.cache reached the host"
     );
-    process.cleanup("root").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
 }
@@ -181,158 +167,6 @@ fn state_directory_is_hidden_inside_sandbox() {
     );
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
-}
-
-#[test]
-fn persistence_failures_are_reported_and_locks_are_released() {
-    use std::sync::Arc;
-    use std::time::{Duration, Instant};
-
-    let root = temp();
-    let backend = Arc::new(new_overlay_backend(root.path()));
-    backend.establish(&BackendContext::new("root")).unwrap();
-
-    let base = root.path().join("base");
-    fs::create_dir_all(&base).unwrap();
-    let launch = AgentLaunch {
-        command: "/bin/true".into(),
-        args: Vec::new(),
-        cwd: base,
-        log: root.path().join("agent.log"),
-        instance_id: None,
-        env: BTreeMap::new(),
-    };
-    backend.inject_environment_persist_failure(true);
-    let launch_error = backend
-        .launch_fragment(&BackendContext::new("root"), &launch)
-        .unwrap_err();
-    assert!(
-        launch_error
-            .message
-            .contains("failed to persist workspace root")
-    );
-    backend.inject_environment_persist_failure(false);
-
-    backend.inject_environment_persist_failure(true);
-    let error = backend.suspend(&BackendContext::new("root")).unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("injected environment persistence failure")
-    );
-    assert_eq!(backend.state("root"), Some(EnvironmentState::Available));
-    backend.inject_environment_persist_failure(false);
-
-    backend.inject_operation_persist_failure(true);
-    let context = BackendContext {
-        operation_id: "persist-failure-mark".into(),
-        generation: 1,
-        environment_id: "root".into(),
-        ..BackendContext::default()
-    };
-    let error = backend
-        .mark_environment(&context, "baseline")
-        .unwrap_err();
-    assert!(
-        error
-            .message
-            .contains("was applied but its operation record")
-    );
-    assert!(
-        error
-            .cleanup_failures
-            .iter()
-            .any(|value| value.contains("operation record"))
-    );
-    backend.inject_operation_persist_failure(false);
-    backend.release_mark(&context, "baseline").unwrap();
-
-    backend.inject_persist_delay(500);
-    let worker = backend.clone();
-    let thread = std::thread::spawn(move || worker.suspend(&BackendContext::new("root")));
-    std::thread::sleep(Duration::from_millis(100));
-    let start = Instant::now();
-    assert_eq!(backend.state("root"), Some(EnvironmentState::Available));
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed < Duration::from_millis(250),
-        "state() blocked on persistence lock for {elapsed:?}"
-    );
-    thread.join().unwrap().unwrap();
-    backend.inject_persist_delay(0);
-    backend.resume(&BackendContext::new("root")).unwrap();
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-}
-
-#[test]
-fn corrupt_operations_metadata_is_isolated() {
-    let root = temp();
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-    drop(backend);
-    let operations = root.path().join("state/metadata/operations.json");
-    fs::write(&operations, b"{not-json").unwrap();
-    let backend =
-        FilesystemBackend::new(overlapping_state_config(root.path().join("state"))).unwrap();
-    assert!(
-        !operations.exists(),
-        "corrupt operations file was not moved"
-    );
-    let corrupt: Vec<_> = fs::read_dir(root.path().join("state/metadata"))
-        .unwrap()
-        .flatten()
-        .filter(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("operations.json.corrupt-")
-        })
-        .collect();
-    assert_eq!(corrupt.len(), 1, "corrupt operations file was not isolated");
-    drop(backend);
-}
-
-#[test]
-fn corrupt_operations_metadata_fails_closed_when_isolation_fails() {
-    let root = temp();
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-    drop(backend);
-
-    let operations = root.path().join("state/metadata/operations.json");
-    fs::write(&operations, b"{not-json").unwrap();
-    let corrupt = root
-        .path()
-        .join("state/metadata")
-        .join(format!("operations.json.corrupt-{}", std::process::id()));
-    fs::create_dir_all(&corrupt).unwrap();
-    fs::write(corrupt.join("keep"), b"keep").unwrap();
-
-    let error = match FilesystemBackend::new(overlapping_state_config(root.path().join("state"))) {
-        Ok(_) => panic!("corrupt operations metadata must fail closed when it cannot be isolated"),
-        Err(error) => error,
-    };
-    assert!(
-        error.message.contains("operations.json"),
-        "error did not name the corrupt file: {}",
-        error.message
-    );
-    assert!(
-        error.message.contains("could not be isolated"),
-        "error did not report the isolation failure: {}",
-        error.message
-    );
-    assert!(
-        operations.exists(),
-        "bad operations file must not be removed when isolation fails"
-    );
-    assert_eq!(fs::read(&operations).unwrap(), b"{not-json");
-    assert_eq!(fs::read(corrupt.join("keep")).unwrap(), b"keep");
 }
 
 #[test]
@@ -376,8 +210,8 @@ fn overlapping_state_directory_is_rejected_by_default() {
         "rejected establish must not create the environment root"
     );
     assert!(
-        !backend.environment_metadata_path("root").exists(),
-        "rejected establish must not create environment metadata"
+        !backend.lock().unwrap().environments.contains_key("root"),
+        "rejected establish must not register an environment"
     );
     assert!(
         !state.join("environments/root").exists(),
