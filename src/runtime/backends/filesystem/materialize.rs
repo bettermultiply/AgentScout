@@ -17,7 +17,11 @@ impl FilesystemBackend {
         } else {
             "python3"
         };
-        for mount in environment.mounts.values() {
+        let mounts = environment
+            .mounts
+            .values()
+            .filter(|mount| !self.config.unpublished_targets.contains(&mount.target));
+        for mount in mounts.clone() {
             let package = environment.root.join(format!(
                 "publication-{}",
                 short_hash(&mount.target.display().to_string())
@@ -88,7 +92,7 @@ impl FilesystemBackend {
         }
         // Export all affected mounts before changing any host lower.
         // Keep receipts so a partial publication can retry.
-        for mount in environment.mounts.values() {
+        for mount in mounts {
             let package = environment.root.join(format!(
                 "publication-{}",
                 short_hash(&mount.target.display().to_string())

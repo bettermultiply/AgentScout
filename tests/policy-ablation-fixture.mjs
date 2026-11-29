@@ -106,7 +106,7 @@ test('an active explorer only suppresses exploration predictions', () => {
     assert.equal(defaultPrediction.proposals[0].candidate_guidance, undefined);
     const previous = verified('pytest tests', {status: 'failed'});
     assert.equal(predict([previous, edit], model, {}, context, '"pytest tests"').proposals[0].provenance.label, 'active_post_edit_test');
-    assert.equal(predict([edit], bash('pytest'), {}, context).proposals[0].provenance.extra.phase, 'post_source_edit');
+    assert.equal(predict([edit], bash('pytest'), {}, context).proposals[0].provenance.extra.phase, 'post_edit');
 });
 
 test('shell history only exempts recognized read-only commands and verification', () => {
@@ -160,7 +160,7 @@ test('verification bets use native output and independent model settings', () =>
         proposals(history, command).map(p => [p.provenance.extra.phase, p.payload.isError]), [['pre_edit', false]], command);
     const bets = (...args) => proposals(...args).map(p => p.payload.isError);
     baseline([]);
-    assert.deepEqual(bets([testEdit]), [true]);
+    assert.deepEqual(bets([testEdit]), [false, true]);
     assert.deepEqual(bets([edit]), [false, true]);
     baseline([edit, verified('pytest tests', {status: 'failed', is_error: true})]);
     baseline([edit, verified('python3 -m pytest tests')]);
@@ -193,7 +193,7 @@ test('verification bets use native output and independent model settings', () =>
     assert.equal(fail.thinking, 'off');
     assert.equal(fail.candidate_guidance, 'Inspect code.');
     assert.equal(fail.provenance.extra.uses_candidate_model, true);
-    const [mainFail] = proposals([testEdit], 'pytest tests', {fail_candidate_model: ''});
+    const [, mainFail] = proposals([testEdit], 'pytest tests', {fail_candidate_model: ''});
     assert.deepEqual(mainFail.payload, failurePayload);
     assert.equal(mainFail.provenance.extra.uses_candidate_model, false);
     assert.equal(mainFail.model, null);

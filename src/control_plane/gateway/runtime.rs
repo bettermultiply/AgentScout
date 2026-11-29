@@ -16,9 +16,27 @@ use crate::protocol::transport;
 
 const RESULT_WINDOW: usize = 256;
 const EVENT_WINDOW: usize = 4096;
+const RESULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+fn no_result(request_id: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, format!("no result for request {request_id}"))
+}
 
 pub trait Runtime: Sync {
     fn call(&self, environment_id: &str, operation: Operation) -> io::Result<OperationResult>;
+    fn accept_suspended(
+        &self,
+        target: &str,
+        source_environment_id: String,
+        full: bool,
+        part: Option<crate::protocol::contract::PartSelection>,
+    ) -> io::Result<OperationResult> {
+        let accepted = self.call(target, Operation::AcceptEnvironment {
+            source_environment_id, full, part, target_suspended: true,
+        });
+        resume_acceptance_target(self, target)?;
+        accepted
+    }
     fn establish(&self) -> io::Result<OperationResult> {
         self.call("", Operation::EstablishEnvironment)
     }
@@ -38,7 +56,27 @@ pub trait Runtime: Sync {
     }
 }
 
+pub(crate) fn resume_acceptance_target(runtime: &(impl Runtime + ?Sized), target: &str) -> io::Result<()> {
+    let result = runtime.call(target, Operation::ResumeEnvironment)
+        .map_err(|error| io::Error::other(format!("Could not resume acceptance target: {error}")))?;
+    if result.status != crate::protocol::contract::ResultStatus::Completed {
+        return Err(io::Error::other(format!("Could not resume acceptance target: {:?}", result.reason)));
+    }
+    Ok(())
+}
+
 impl Runtime for ControlSession {
+    fn accept_suspended(
+        &self,
+        target: &str,
+        source_environment_id: String,
+        full: bool,
+        part: Option<crate::protocol::contract::PartSelection>,
+    ) -> io::Result<OperationResult> {
+        self.accept_then_resume(target, Operation::AcceptEnvironment {
+            source_environment_id, full, part, target_suspended: true,
+        }, RESULT_TIMEOUT)
+    }
     fn drain_delivery_errors(&self) -> Vec<String> {
         self.results
             .0
@@ -385,18 +423,32 @@ impl ControlSession {
         operation: Operation,
     ) -> io::Result<OperationResult> {
         self.send(request_id, environment_id, operation)?;
-        self.wait_result(request_id, Duration::from_secs(30))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("no result for request {request_id}"),
-                )
-            })
+        self.wait_result(request_id, RESULT_TIMEOUT)
+            .ok_or_else(|| no_result(request_id))
+    }
+
+    fn next_request_id(&self) -> String {
+        format!("req-{}", self.next_request.fetch_add(1, Ordering::SeqCst))
+    }
+
+    fn accept_then_resume(
+        &self,
+        target: &str,
+        operation: Operation,
+        timeout: Duration,
+    ) -> io::Result<OperationResult> {
+        let id = self.next_request_id();
+        let sent = self.send(&id, target, operation);
+        let accepted = self.wait_result(&id, if sent.is_ok() { timeout } else { Duration::ZERO });
+        resume_acceptance_target(self, target)?;
+        // Resume is queued on the same target. Its receipt follows the original
+        // terminal result even if Accept outlasted the first wait.
+        accepted.or_else(|| self.wait_result(&id, Duration::ZERO))
+            .ok_or_else(|| sent.err().unwrap_or_else(|| no_result(&id)))
     }
 
     pub fn call(&self, environment_id: &str, operation: Operation) -> io::Result<OperationResult> {
-        let request_id = format!("req-{}", self.next_request.fetch_add(1, Ordering::SeqCst));
-        self.call_with_id(&request_id, environment_id, operation)
+        self.call_with_id(&self.next_request_id(), environment_id, operation)
     }
 
     pub fn wait_result(&self, request_id: &str, timeout: Duration) -> Option<OperationResult> {
@@ -444,5 +496,53 @@ impl ControlSession {
             let (guard, _) = self.events.1.wait_timeout(events, deadline - now).unwrap();
             events = guard;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::contract::ResultStatus;
+
+    #[test]
+    fn late_acceptance_result_is_recovered_after_resume() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let session = ControlSession::start(stream).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                let request = |peer: &mut TcpStream| {
+                    let Some(ControlMessage::Request(request)) = transport::read_message(peer).unwrap() else {
+                        panic!("expected a Runtime request");
+                    };
+                    transport::write_message(peer, &AdapterMessage::Received {
+                        request_id: request.request_id.clone(),
+                    }).unwrap();
+                    request
+                };
+                let accept = request(&mut peer);
+                assert!(matches!(accept.operation, Operation::AcceptEnvironment { .. }));
+                // The original request is still running when Resume is queued.
+                let resume = request(&mut peer);
+                assert_eq!(resume.operation, Operation::ResumeEnvironment);
+                assert_eq!(accept.environment_id, resume.environment_id);
+                for request in [accept, resume] {
+                    let result = serde_json::from_value(serde_json::json!({
+                        "request_id": request.request_id, "environment_id": request.environment_id,
+                        "status":"completed", "can_accept_operations":true,
+                        "follow_up":[], "resources":[], "remaining":[]
+                    })).unwrap();
+                    transport::write_message(&mut peer, &AdapterMessage::Result(result)).unwrap();
+                }
+            });
+            let accepted = session.accept_then_resume("target", Operation::AcceptEnvironment {
+                source_environment_id: "source".into(), full: true, part: None,
+                target_suspended: true,
+            }, Duration::ZERO).unwrap();
+            assert_eq!(accepted.request_id, "req-1");
+            assert_eq!(accepted.status, ResultStatus::Completed);
+        });
     }
 }

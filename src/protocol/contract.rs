@@ -180,6 +180,10 @@ pub struct PartResult {
 }
 
 impl PartSelection {
+    pub(crate) fn is_notification_only(&self) -> bool {
+        matches!(self, Self::Results { .. }) && self.results_only()
+    }
+
     pub fn results_only(&self) -> bool {
         match self {
             Self::Scopes(scopes) => scopes.is_empty(),

@@ -1,5 +1,5 @@
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 #[derive(Debug, Clone)]
 pub struct FilesystemConfig {
@@ -10,6 +10,8 @@ pub struct FilesystemConfig {
     pub isolated_paths: Option<Vec<PathBuf>>,
     /// Changes the sandbox path only. The isolated host directory stays the lower and publication target.
     pub isolated_targets: Vec<(PathBuf, PathBuf)>,
+    /// Sandbox mount targets whose layers are reset without host publication.
+    pub unpublished_targets: BTreeSet<PathBuf>,
     pub passthrough_rw: Vec<PathBuf>,
     pub isolate_unmanaged_mounts: bool,
     /// Tests and diagnostics only. Allow overlap by falling back to Flatten.
@@ -26,6 +28,7 @@ impl FilesystemConfig {
             force_overlay: false,
             isolated_paths: None,
             isolated_targets: Vec::new(),
+            unpublished_targets: BTreeSet::new(),
             passthrough_rw: Vec::new(),
             isolate_unmanaged_mounts: true,
             allow_overlapping_state_directory: false,

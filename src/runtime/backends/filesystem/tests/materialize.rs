@@ -69,6 +69,48 @@ fn materialize_final_view_permissions_types_and_retry() {
     );
 }
 
+#[test]
+fn materialize_resets_unpublished_overlay_with_nested_workspace() {
+    let root = ScratchDir::new("/var/tmp", "materialize-unpublished-").unwrap();
+    let home = root.path().join("home");
+    let workspace = home.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(home.join("cache"), "host").unwrap();
+    let mut config = FilesystemConfig::new(root.path().join("state"));
+    config.force_overlay = true;
+    config.isolated_paths = Some(vec![home.clone(), workspace.clone()]);
+    config.unpublished_targets.insert(home.clone());
+    let backend = FilesystemBackend::new(config).unwrap();
+    backend.establish("authority").unwrap();
+    backend.establish("other").unwrap();
+    let run = |id, script| {
+        let output = backend
+            .operate(
+                id,
+                &[
+                    "/bin/sh".into(),
+                    "-ec".into(),
+                    script,
+                    "_".into(),
+                    home.display().to_string(),
+                ],
+                &CancelHandle::default(),
+            )
+            .unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+    };
+    // Export rejects FIFOs. An unpublished mount must skip export altogether.
+    run("authority", r#"test "$(cat "$1/cache")" = host; echo branch > "$1/cache"; mkfifo "$1/fifo"; echo published > "$1/workspace/result""#.into());
+    run("authority", r#"test "$(cat "$1/cache")" = branch; test -p "$1/fifo""#.into());
+    run("other", r#"test "$(cat "$1/cache")" = host; test ! -e "$1/fifo"; test ! -e "$1/workspace/result""#.into());
+
+    backend.materialize_authority("authority").unwrap();
+    assert_eq!(fs::read_to_string(workspace.join("result")).unwrap(), "published\n");
+    assert_eq!(fs::read_to_string(home.join("cache")).unwrap(), "host");
+    assert!(!home.join("fifo").exists());
+    run("authority", r#"test "$(cat "$1/cache")" = host; test ! -e "$1/fifo""#.into());
+}
+
 fn run_helper(operation: &str, root: &Path, package: &Path) -> Result<(), BackendError> {
     let mut command = Command::new("python3");
     command
@@ -139,27 +181,44 @@ fn materialize_partial_retry_skips_completed_opaque_directory() {
     fs::create_dir_all(view.join("a")).unwrap();
     fs::create_dir_all(host.join("a")).unwrap();
     fs::create_dir(&package).unwrap();
+    for index in 0..4_000 {
+        fs::write(view.join(format!("a/{index:04}")), "small").unwrap();
+    }
     fs::write(view.join("a/file"), "new").unwrap();
     fs::write(host.join("a/old"), "old").unwrap();
-    symlink("new", view.join("z")).unwrap();
-    symlink("old", host.join("z")).unwrap();
+    // The last node fails after the 4,000 small files have been published.
+    symlink("new", view.join("a/z")).unwrap();
+    symlink("old", host.join("a/z")).unwrap();
     fs::write(
         package.join("selection.json"),
-        r#"[{"path":"a","subtree":true},{"path":"z","subtree":false}]"#,
+        r#"[{"path":"a","subtree":true}]"#,
     )
     .unwrap();
+    let start = std::time::Instant::now();
     run_helper("export", &view, &package).unwrap();
     assert!(run_helper("publish", &host, &package).is_err());
     assert!(!host.join("a/old").exists());
     fs::write(host.join("a/after-success"), "keep").unwrap();
-    fs::remove_file(host.join("z")).unwrap();
+    fs::write(host.join("a/0000"), "host edit").unwrap();
+    use std::io::Write;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(package.join("receipts.jsonl"))
+        .unwrap()
+        .write_all(br#"["path", "a/z""#)
+        .unwrap();
+    fs::remove_file(host.join("a/z")).unwrap();
     run_helper("publish", &host, &package).unwrap();
+    eprintln!("4,000-file export, publication and retry: {:?}", start.elapsed());
+    run_helper("publish", &host, &package).unwrap();
+    assert_eq!(fs::read_to_string(host.join("a/0000")).unwrap(), "host edit");
+    assert_eq!(fs::read_to_string(host.join("a/3999")).unwrap(), "small");
     assert_eq!(fs::read_to_string(host.join("a/file")).unwrap(), "new");
     assert_eq!(
         fs::read_to_string(host.join("a/after-success")).unwrap(),
         "keep"
     );
-    assert_eq!(fs::read_link(host.join("z")).unwrap(), PathBuf::from("new"));
+    assert_eq!(fs::read_link(host.join("a/z")).unwrap(), PathBuf::from("new"));
 }
 
 #[test]
@@ -207,14 +266,12 @@ fn materialize_changes_unreadable_directory_mode_and_retries_without_following_s
         0o755,
         "failure occurs after restricted mode receipt"
     );
-    let receipts: serde_json::Value =
-        serde_json::from_slice(&fs::read(package.join("receipts.json")).unwrap()).unwrap();
+    let receipts = fs::read_to_string(package.join("receipts.jsonl")).unwrap();
     assert!(
-        receipts["modes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|path| path == "restricted"),
+        receipts.lines().any(|line| {
+            serde_json::from_str::<serde_json::Value>(line).unwrap()
+                == serde_json::json!(["mode", "restricted"])
+        }),
         "completed directory mode is receipted"
     );
     fs::remove_file(host.join("zlink")).unwrap();

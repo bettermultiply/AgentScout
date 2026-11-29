@@ -60,8 +60,12 @@ mod tests {
         {
             unreachable!()
         }
-        fn state(&self, _: &str) -> Option<EnvironmentState> {
-            Some(EnvironmentState::Available)
+        fn state(&self, environment: &str) -> Option<EnvironmentState> {
+            Some(if environment == "target" {
+                EnvironmentState::Suspended
+            } else {
+                EnvironmentState::Available
+            })
         }
         fn suspend(&self, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
             Ok(())
@@ -85,11 +89,17 @@ mod tests {
             &self,
             _: &str,
             _: &str,
-            _: &Value,
+            arguments: &Value,
             cancel: &CancelHandle,
         ) -> Result<crate::protocol::contract::CommandOutput, crate::runtime::backend::BackendError>
         {
             cancel.output(json!({"content":[{"type":"text","text":"partial"}]}));
+            if arguments["block"] == true {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                return Err(BackendError::interrupted());
+            }
             Ok(crate::protocol::contract::CommandOutput {
                 exit_code: 0,
                 stdout: "{\"result\":\"done\"}".into(),
@@ -140,6 +150,108 @@ mod tests {
         assert_eq!(call(&commands, request(1))[0]["event"], "rejected");
         assert!(commands.entries.lock().unwrap().entries.len() < 300);
     }
+    #[test]
+    fn notification_only_part_accepts_while_source_command_is_running() {
+        use crate::protocol::contract::{
+            Acceptance, Operation, OperationRequest, PartResult, PartSelection, ResultStatus,
+        };
+        use std::{sync::mpsc, time::Duration};
+
+        let runtime = Arc::new(BaseRuntime::new("test", Arc::new(Fake)));
+        runtime.establish("environment").unwrap();
+        runtime.establish("target").unwrap();
+        let (out, _) = mpsc::channel();
+        let shared = Arc::new(Shared {
+            commands: Some(Commands::start(runtime.clone()).unwrap()),
+            runtime,
+            out,
+            queues: Mutex::default(),
+            seen: Mutex::default(),
+            known: Mutex::default(),
+        });
+        let commands = shared.commands.as_ref().unwrap();
+        let mut socket = UnixStream::connect(commands.access("environment").address).unwrap();
+        let timeout = Duration::from_secs(5);
+        socket.set_read_timeout(Some(timeout)).unwrap();
+        send(&mut socket, &json!({
+            "command": "execute", "request_id": "tool-request", "operation_id": "tool-op",
+            "environment_id": "environment", "tool": "fake", "arguments": {"block": true}
+        })).unwrap();
+        let mut reader = BufReader::new(socket);
+        assert_eq!(wire::read(&mut reader, false).unwrap().meta["event"], "accepted");
+        assert_eq!(wire::read(&mut reader, false).unwrap().meta["event"], "output");
+        let entry = commands.entries.lock().unwrap().entries
+            [&("environment".into(), "tool-op".into())]
+            .clone();
+        let request = OperationRequest {
+            trace_context: None,
+            request_id: "accept".into(),
+            generation: 0,
+            environment_id: "target".into(),
+            operation: Operation::AcceptEnvironment {
+                source_environment_id: "environment".into(),
+                full: false,
+                part: Some(PartSelection::Results { results: vec![PartResult {
+                    id: "notification".into(),
+                    files: Vec::new(),
+                }] }),
+                target_suspended: true,
+            },
+            task_id: None,
+        };
+        let (send_result, receive_result) = mpsc::channel();
+        let execution = std::thread::spawn({
+            let shared = shared.clone();
+            let request = request.clone();
+            move || {
+                let result = shared.execute("target", &request, &CancelHandle::default());
+                let _ = send_result.send(result);
+            }
+        });
+        let result = receive_result.recv_timeout(timeout);
+        let source_finished = entry.terminal.lock().unwrap().is_some();
+        entry.cancel.cancel();
+        execution.join().unwrap();
+        let assert_accepted = |result: crate::protocol::contract::OperationResult| {
+            assert_eq!(result.status, ResultStatus::Completed, "{:?}", result.reason);
+            let receipt = result.filesystem.unwrap();
+            assert_eq!(receipt.acceptance, Some(Acceptance::PartResults {
+                results: vec!["notification".into()],
+            }));
+            assert!(!receipt.confirmation.published);
+        };
+        assert_accepted(result.expect("acceptance waited for the source command"));
+        assert!(!source_finished);
+        assert_eq!(wire::read(&mut reader, false).unwrap().meta["status"], "cancelled");
+
+        {
+            let _control = shared.runtime.admit_control(["environment".into()]).unwrap();
+            assert_accepted(shared.execute("target", &request, &CancelHandle::default()));
+        }
+        let _command = commands.pause_admission(&["environment"]).unwrap();
+        assert_accepted(shared.execute("target", &request, &CancelHandle::default()));
+        for (full, part) in [
+            (true, None),
+            (false, Some(PartSelection::Scopes(vec![]))),
+            (false, Some(PartSelection::Results {
+                results: vec![PartResult { id: "file".into(), files: vec!["/file".into()] }],
+            })),
+        ] {
+            let request = OperationRequest {
+                operation: Operation::AcceptEnvironment {
+                    source_environment_id: "environment".into(),
+                    full,
+                    part,
+                    target_suspended: true,
+                },
+                ..request.clone()
+            };
+            let result = shared.execute("target", &request, &CancelHandle::default());
+            assert_eq!(result.status, ResultStatus::Failed);
+            assert_eq!(result.reason.as_deref(), Some("environment execution is already gated"));
+        }
+    }
+
     #[test]
     fn cancellation_fences_admission_until_writers_stop_and_old_generation_stays_dead() {
         struct Draining {

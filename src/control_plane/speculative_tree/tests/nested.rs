@@ -280,14 +280,13 @@ fn applied(tree: &mut SpeculativeTree, command: &AgentCommand) -> Vec<AgentComma
     .unwrap()
 }
 
-fn accept_transfer(
+fn prepare_transfer(
     tree: &mut SpeculativeTree,
     candidate: &str,
     parent: &str,
     chance: &str,
     full: bool,
-) -> Vec<AgentCommand> {
-    use crate::protocol::contract::{Acceptance, ExecutionAccess};
+) -> u64 {
     let cutoff = tree.chances[chance].wait.unwrap().requested_at;
     tree.chance_mut(chance).unwrap().launch_epoch = Some(tree.epoch);
     assert!(tree.acceptance_progress_compatible(&tree.branches[candidate]));
@@ -332,10 +331,18 @@ fn accept_transfer(
         matches!(actions.commands.as_slice(), [AgentCommand::PrepareAcceptance { authority_branch_id, target_suspended: true, part, .. }] if authority_branch_id == parent && *part != full)
     );
     applied(tree, &actions.commands[0]);
-    let transfer = work_matching(
-        tree,
-        |op| matches!(op, ControlOperation::Promote(id, _) if id == candidate),
-    );
+    work_matching(tree, |op| matches!(op, ControlOperation::Promote(id, _) if id == candidate))
+}
+
+fn accept_transfer(
+    tree: &mut SpeculativeTree,
+    candidate: &str,
+    parent: &str,
+    chance: &str,
+    full: bool,
+) -> Vec<AgentCommand> {
+    use crate::protocol::contract::{Acceptance, ExecutionAccess};
+    let transfer = prepare_transfer(tree, candidate, parent, chance, full);
     let outcome = if full {
         Acceptance::Full
     } else {
@@ -363,6 +370,106 @@ fn accept_transfer(
         matches!(actions.commands.as_slice(), [AgentCommand::Promote { parent_branch_id, part, notification, .. }] if parent_branch_id.as_deref() == expected_parent && *part != full && (full || notification.as_deref() == Some("Accepted result: local report")))
     );
     applied(tree, &actions.commands[0])
+}
+
+#[test]
+fn acceptance_receipt_error_drains_promoting_candidate_before_materialization() {
+    for full in [false, true] {
+        let (mut tree, parent, child) = nested_tree();
+        for (branch, environment) in [("authority", "A"), (&parent, "B"), (&child, "C")] {
+            tree.branch_mut(branch).unwrap().environment_id = Some(environment.into());
+        }
+        tree.branch_mut("authority").unwrap().execution_state.turn_active = true;
+        let transfer = prepare_transfer(&mut tree, &child, &parent, "chance-2", full);
+        for (branch, action_id) in [("authority", "op-1"), (parent.as_str(), "op-2")] {
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id: "task-1".into(),
+                branch_id: branch.into(),
+                action_id: action_id.into(),
+                action_kind: ActionKind::ToolExecution,
+                status: ActionStatus::Succeeded,
+                timestamp_ms: 2,
+                result: json!({}),
+                evidence: None,
+            }).unwrap();
+        }
+        let checkpoint = tree.dispatch_checkpoint();
+        let failure = tree.complete_work(transfer, Err("no result for request req-18".into()));
+        assert_eq!(failure.err().unwrap().to_string(), "no result for request req-18");
+        let mut commands = tree.discard_undispatched(checkpoint);
+        commands.extend(tree.fail_task_and_exit().unwrap());
+        let background: Vec<_> = tree.pending_work.iter().map(|(&id, work)| {
+            (id, match work.operation {
+                ControlOperation::Select(_) => ControlResult::Selected(Vec::new()),
+                ControlOperation::Rebalance => ControlResult::Rebalance(Vec::new()),
+                ref operation => panic!("unexpected background work {operation:?}"),
+            })
+        }).collect();
+        for (id, result) in background {
+            commands.extend(tree.complete_work(id, Ok(result)).unwrap().commands);
+        }
+
+        for branch in [child.as_str(), "authority", "authority"] {
+            tree.handle_message(AgentMessage::TurnCompleted { branch_id: branch.into() }).unwrap();
+        }
+        for _ in 0..12 {
+            for command in std::mem::take(&mut commands) {
+                let receipt = serde_json::to_value(&command).unwrap();
+                let branch_id = receipt["branch_id"].as_str().unwrap();
+                let operation = match command {
+                    AgentCommand::Abort { .. } => CommandOperation::Abort,
+                    AgentCommand::Discard { .. } => CommandOperation::Discard,
+                    AgentCommand::CancelAcceptance { .. } => CommandOperation::CancelAcceptance,
+                    AgentCommand::Cleanup { .. } => {
+                        for release in [
+                            AgentMessage::AgentSessionReleased { branch_id: branch_id.into() },
+                            AgentMessage::BranchReleased { branch_id: branch_id.into() },
+                        ] {
+                            commands.extend(tree.handle_message(release).unwrap());
+                        }
+                        CommandOperation::Cleanup
+                    }
+                    AgentCommand::ResolvePending { .. } => CommandOperation::ResolvePending,
+                    _ => panic!("unexpected command {command:?}"),
+                };
+                commands.extend(tree.handle_message(AgentMessage::CommandResult {
+                    branch_id: branch_id.into(),
+                    command_id: receipt["command_id"].as_str().unwrap().into(),
+                    generation: receipt["generation"].as_u64().unwrap(),
+                    operation_id: receipt["operation_id"].as_str().map(str::to_owned),
+                    operation,
+                    status: CommandStatus::Applied,
+                    reason: None,
+                }).unwrap());
+            }
+            let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+            commands.extend(actions.commands);
+            for (id, work) in actions.operations {
+                let result = match work {
+                    ControlOperation::Cleanup(_) | ControlOperation::ReleaseMark(..) => ControlResult::Completed,
+                    ControlOperation::Rebalance => ControlResult::Rebalance(Vec::new()),
+                    _ => panic!("unexpected work {work:?}"),
+                };
+                commands.extend(tree.complete_work(id, Ok(result)).unwrap().commands);
+            }
+        }
+        assert!(tree.task_finishing());
+        assert!(!tree.authority_running());
+        assert!(tree.active_actions().is_empty(), "{:?}", tree.active_actions());
+        assert!(!tree.pending_commands(), "{:?}", tree.pending_commands);
+        assert!(!tree.pending_work(), "{:?}", tree.work_operations().collect::<Vec<_>>());
+        assert_eq!(tree.branches[&child].cleanup_state(), CleanupState::Done, "candidate status: {:?}", tree.branches[&child].status());
+        assert!(tree.task_writers_drained());
+        assert_eq!(tree.start_materialization().as_deref(), Some("A"));
+        tree.materialized(Ok(serde_json::from_value(json!({
+            "request_id":"materialize", "status":"completed", "can_accept_operations":true,
+            "follow_up":[], "resources":[], "remaining":[]
+        })).unwrap()));
+        assert!(tree.finish_materialization(false).unwrap().is_some());
+        let records = tree.drain_records();
+        assert!(records.iter().any(|record| record["message"] == "materialization_started"));
+        assert!(records.iter().any(|record| record["message"] == "task_completed" && record["status"] == "failed"));
+    }
 }
 
 #[test]

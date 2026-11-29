@@ -182,7 +182,7 @@ def extent(data, *, policy_config, capabilities):
 
 `extent` 仅在候选分支执行模型或工具前求值。`steps_completed` 从候选创建时的 0 开始，按完成的轮次递增。一轮包含一次模型推理及其所有工具调用，纯文本推理和注入的 `predicted_tool_calls` 批次各自单独计一轮。下一次模型推理求值前结清上一轮，同一轮内的工具之间计数保持不变。`phase` 表示下一动作类型。只有声明了相应 `inputs` 才提供进入边界的次数 `hook_count`、自创建以来的秒数 `active_time`、分类完成计数 `resource_counters`、最近完成动作摘要 `result_facts` 和 `semantic_facts` 中的下一动作类型、名称、参数及布尔值 `allow_promote`。全局晋升释放 `extent` 等待，权威分支跳过 `extent`。停止时分支报告 `extent_reached`，`resolve_pending` 或取消也可结束等待。
 
-`admit` 的 `op` 提供动作标识、参数以及预测和权威状态。`admit.check` 还接收 `is_candidate`、`assumption_depth`、`steps_completed`、按工具名统计的成功与失败次数 `tool_counts`、最近最多 16 条已完成动作 `recent_actions`。候选继承父分支的工具统计与最近动作，自己的步数从 0 开始。
+`admit` 的 `op` 提供动作标识、参数以及预测和权威状态。`admit.check` 还接收 `is_candidate`、`assumption_depth`、`steps_completed`、按工具名统计的成功与失败次数 `tool_counts`、最近最多 16 条已完成动作 `recent_actions`。工具执行摘要包含原调用 `arguments`，并用 `name` 和 `tool_name` 提供同一工具名。候选继承父分支的工具统计与最近动作，自己的步数从 0 开始。
 
 `predict` 只在声明 `history` 时接收有界历史摘要，条数由声明中的 `max_entries` 限制。Python `match` 只在声明 `outcome` 时接收顶层实际结果。`dispose` 的 `candidate_results` 保留已经报告的工具标识、参数和详情。`effect` 仅在候选工具边界求值，隔离能力与 Policy 同时允许时才执行工具。`block` 挂起至放行、丢弃或清理。`rebalance` 按 Policy 返回的分支标识执行 pause、resume、preempt。
 
@@ -242,4 +242,8 @@ Policy 逐步解析验证命令的 `cd`，识别工作区绝对根路径及其�
 
 候选参考信息交付前，Policy 用 Authority 的历史建立只读索引。结构化 `read` 以文件路径和行号去重，可裁剪重叠区间。如果同一行原文冲突，候选批次中该文件的所有结构化读取都不交付。判断冲突时只用 Authority 自己在当前文件版本取得的读取。Authority 的历史保持原样。
 
-Pi 原样执行 Bash 命令。Policy 用整条命令和完整输出去重。含未请求验证且无法安全分离的候选输出留在候选历史。候选修改后的实验仍走 `Reference` 交付。Policy 的文本过滤会跳过可识别的环境变量倾倒和凭证变量查询。
+Pi 单次执行普通 Bash 调用。对于单工具批次中的权威 Bash 调用，启用 `bash_verification` 时，Pi 可在顶层 `&&`、`;` 或换行处分段。`ascout_policy.verification_split` 只接受可静态确认的简单命令和引用了结束标记的 heredoc。含 shell 状态变更、控制结构、后台任务或其他无法确认语义的调用仍整条执行。
+
+Pi 先经过 effect 检查并执行前段，随后以已更新的工作区为基础，为验证段申请准入。`&&` 前段失败时直接返回。两段共用原调用的超时预算，对模型保留同一个工具调用 ID。候选收到前段真实输出和后段预测结果，权威实际结果含两段输出及 Runtime 提供的子命令记录。准入、裁决和策略历史使用后段参数及其实际结果。
+
+Policy 用整条候选命令和完整输出去重。含未请求验证且无法安全分离的候选输出留在候选历史。候选修改后的实验仍走 `Reference` 交付。Policy 的文本过滤会跳过可识别的环境变量倾倒和凭证变量查询。

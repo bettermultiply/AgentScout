@@ -88,13 +88,46 @@ if operation == 'export':
     save('ready', True)
     sys.exit(0)
 
-try:
-    with open(os.path.join(package, 'receipts.json')) as source:
-        receipts = json.load(source)
-except FileNotFoundError:
-    receipts = {'paths': [], 'modes': [], 'published': False}
-if receipts['published']:
+def load_receipts():
+    # Old generations can still have receipts from before the append-only log.
+    paths, modes, published = set(), set(), False
+    try:
+        with open(os.path.join(package, 'receipts.json')) as source:
+            legacy = json.load(source)
+        paths.update(legacy['paths'])
+        modes.update(legacy['modes'])
+        published = legacy['published']
+    except FileNotFoundError:
+        pass
+
+    with open(receipt_log, 'a+b') as log:
+        log.seek(0)
+        for line in log:
+            if not line.endswith(b'\n'):
+                # Drop an interrupted append before writing any more records.
+                log.truncate(log.tell() - len(line))
+                break
+            kind, path = json.loads(line)
+            if kind == 'path':
+                paths.add(path)
+            elif kind == 'mode':
+                modes.add(path)
+            elif kind == 'published':
+                published = True
+            else:
+                raise ValueError('unknown publication receipt: ' + kind)
+    return paths, modes, published
+
+
+receipt_log = os.path.join(package, 'receipts.jsonl')
+paths, modes, published = load_receipts()
+if published:
     sys.exit(0)
+
+# Close each append so completed operations are visible after process failure.
+def record(kind, path=None):
+    with open(receipt_log, 'ab') as log:
+        log.write((json.dumps([kind, path]) + '\n').encode('ascii'))
 with open(os.path.join(package, 'nodes.json')) as source:
     nodes = json.load(source)
 with open(os.path.join(package, 'root.json')) as source:
@@ -168,7 +201,7 @@ def equal_file(fd, name, source):
 
 try:
     for path, node in sorted(nodes.items(), key=lambda item: (item[0].count('/'), item[0])):
-        if path in receipts['paths']:
+        if path in paths:
             continue
         if not path:
             continue
@@ -252,8 +285,7 @@ try:
                             os.unlink(temporary, dir_fd=fd)
                         except FileNotFoundError:
                             pass
-            receipts['paths'].append(path)
-            save('receipts.json', receipts)
+            record('path', path)
         finally:
             os.close(fd)
 finally:
@@ -265,7 +297,7 @@ finally:
 
 # Write directory receipts only after chmod so permission failures remain retryable.
 for path, node in sorted(nodes.items(), key=lambda item: (-item[0].count('/'), item[0])):
-    if node['kind'] == 'directory' and path not in receipts['modes']:
+    if node['kind'] == 'directory' and path not in modes:
         if path:
             fd, name = parent(path)
             target = os.open(name, os.O_PATH | NOFOLLOW, dir_fd=fd)
@@ -278,12 +310,9 @@ for path, node in sorted(nodes.items(), key=lambda item: (-item[0].count('/'), i
             os.close(target)
             if fd >= 0:
                 os.close(fd)
-        receipts['modes'].append(path)
-        save('receipts.json', receipts)
-if '' not in receipts['modes']:
+        record('mode', path)
+if '' not in modes:
     os.chmod('/proc/self/fd/' + str(root_fd), root_mode)
-    receipts['modes'].append('')
-    save('receipts.json', receipts)
-receipts['published'] = True
-save('receipts.json', receipts)
+    record('mode', '')
+record('published')
 os.close(root_fd)

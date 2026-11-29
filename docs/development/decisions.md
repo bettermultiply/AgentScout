@@ -352,6 +352,12 @@ SIGINT 与 SIGTERM 分离：SIGINT、TUI Ctrl-C、Web Interrupt 共用 task 终�
 
 本地脚本验收可以用临时 HOME（`tests/benchmark-task.mjs` 即如此）来隔离测试环境，但它是测试夹具，不是正式方案，也不代表需要复制 credentials。真实模型验证必须使用宿主默认配置。
 
+## Filesystem 隔离目录的发布配置
+
+`isolated_paths` 仍接受路径字符串和 `{path, target}` 对象，默认在物化时发布。对象可以设置 `publish: false`。这种挂载使用同样的分支 overlay，读取宿主 lower、写入分支 upper。物化跳过其导出、发布及目标文件系统同步，随环境轮换重置 overlay。回执使用逐条追加的日志，保留对旧 JSON 回执及中断重试的支持。
+
+生成的 Runtime 配置把 `/tmp` 作为不发布的隔离目录，但当 run 目录位于 `/tmp` 内时保留原有的挂载布局。当 run 目录在 `$HOME` 外时，分支工具可使用整个 `$HOME` 的不发布 overlay，嵌套的 workspace 随后单独挂载。当 run 目录位于 `$HOME` 内时，仅隔离现有且与 run 目录不重叠的 `~/.cache`、`~/.config` 和 `~/.local/state`。其余文件仍通过只读宿主视图访问。宿主 Pi 的认证、文件和 socket 路径沿用现有行为。此项更新了前文关于分支工具 HOME 文件视图的决定。
+
 ## 2026-11-14：恢复使用当前宿主 bottom lower
 
 用户明确取消普通宿主文件的历史版本承诺：恢复允许读到后来修改的普通宿主文件，

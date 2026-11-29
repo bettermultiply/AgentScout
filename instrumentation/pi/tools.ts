@@ -1,6 +1,36 @@
 import {StringDecoder} from 'node:string_decoder';
 import type {AscProxy} from './asc-proxy.ts';
 
+export type BashArguments = {command: string; timeout?: number};
+
+type BashDetails = {exitCode: number; subcommands?: unknown[]; subcommandsTruncated?: boolean};
+
+export function bashResult(output: string, details?: BashDetails, error = !details || details.exitCode !== 0) {
+    if (details && error) output += `\n\nCommand exited with code ${details.exitCode}`;
+    return {content: [{type: 'text', text: output}], details, structuredContent: output, isError: error};
+}
+
+export async function executeBash(proxy: Pick<AscProxy, 'operation'>, branch: string, id: string,
+    args: BashArguments, taskId: string, signal?: AbortSignal, onOutput?: (output: string) => void) {
+    let output = '';
+    const decoders = {stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8')};
+    const result = await proxy.operation(branch, id, 'exec', {command: args.command, timeout: args.timeout}, {task_id: taskId}, signal, event => {
+        if (!event.bytes) return;
+        const stream = event.stream === 'stderr' ? 'stderr' : 'stdout';
+        const chunk = decoders[stream].write(Buffer.from(event.bytes));
+        if (!chunk) return;
+        output += chunk;
+        onOutput?.(output);
+    });
+    for (const decoder of Object.values(decoders)) output += decoder.end();
+    const details: BashDetails = {
+        exitCode: result.exit_code,
+        ...(result.subcommands !== undefined ? {subcommands: result.subcommands} : {}),
+        ...(result.subcommands_truncated ? {subcommandsTruncated: true} : {}),
+    };
+    return {output, details};
+}
+
 export function environmentTools(proxy:AscProxy,branch:string,detect:(bytes:Uint8Array)=>string|null,taskId:string){
     const string={type:'string'};
     const object=(properties:Record<string,unknown>,required:string[])=>({type:'object',properties,required});
@@ -37,30 +67,10 @@ export function environmentTools(proxy:AscProxy,branch:string,detect:(bytes:Uint
                 return text(`Successfully replaced ${args.edits.length} block(s) in ${args.path}.`,result.value);
             }},
         {name:'bash',label:'bash',description:'Execute bash in the bound environment; stream stdout/stderr. A nonzero exit code is command output, not a transport failure.',parameters:object({command:string,timeout:{type:'number',exclusiveMinimum:0}},['command']),
-            async execute(id:string,args:{command:string;timeout?:number},signal?:AbortSignal,onUpdate?:(value:unknown)=>void){
-                let output='';
-                const decoders={stdout:new StringDecoder('utf8'),stderr:new StringDecoder('utf8')};
-                const result=await operation(id,'exec',{command:args.command,timeout:args.timeout},signal,event=>{
-                    if(!event.bytes)return;
-                    const stream=event.stream==='stderr'?'stderr':'stdout';
-                    const chunk=decoders[stream].write(Buffer.from(event.bytes));
-                    const visible=chunk;
-                    if(!visible)return;
-                    output+=visible;
-                    onUpdate?.(text(output));
-                });
-                for(const stream of ['stdout','stderr'] as const){
-                    const chunk=decoders[stream].end();
-                    output+=chunk;
-                }
-                const exitCode=result.exit_code;
-                const isError=exitCode!==0;
-                if(isError)output+=`\n\nCommand exited with code ${exitCode}`;
-                return {...text(output,{
-                    exitCode,
-                    ...(result.subcommands !== undefined ? {subcommands:result.subcommands} : {}),
-                    ...(result.subcommands_truncated ? {subcommandsTruncated:true} : {}),
-                }),isError};
+            async execute(id:string,args:BashArguments,signal?:AbortSignal,onUpdate?:(value:unknown)=>void){
+                const {output, details} = await executeBash(proxy, branch, id, args, taskId, signal,
+                    onUpdate && (part => onUpdate(text(part))));
+                return bashResult(output, details);
             }},
     ];
 }

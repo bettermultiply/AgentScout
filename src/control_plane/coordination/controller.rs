@@ -452,85 +452,77 @@ impl SpeculationCoordinator {
         target: &str,
         transfer: Result<AcceptanceTransfer, String>,
     ) -> Result<ControlResult, String> {
-        let accept = || {
-            let AcceptanceTransfer::Eligible { source, full, part } = transfer? else {
+        let (source, full, part) = match transfer {
+            Ok(AcceptanceTransfer::Eligible { source, full, part }) => (source, full, part),
+            other => {
+                crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target)
+                    .map_err(|error| error.to_string())?;
+                other?;
                 return Ok(ControlResult::Acceptance(
                     None,
                     None,
                     Some("acceptance target is no longer eligible".into()),
                 ));
-            };
-            let result = runtime
-                .call(
-                    target,
-                    Operation::AcceptEnvironment {
-                        source_environment_id: source.clone(),
-                        full,
-                        part: part.clone(),
-                        target_suspended: true,
-                    },
-                )
-                .map_err(|error| error.to_string())?;
-            match result.status {
-                ResultStatus::Completed => {
-                    let filesystem = result.filesystem.ok_or("Runtime acceptance data missing")?;
-                    let kept_source = full && filesystem.acceptance == Some(Acceptance::Full)
-                        && result.environment_id == source;
-                    if result.environment_id != target && !kept_source {
-                        return Err("Runtime accepted an unexpected Environment identity".into());
-                    }
-                    match &filesystem.acceptance {
-                        Some(Acceptance::Full) if !full => {
-                            return Err("Runtime returned unapproved full acceptance".into());
-                        }
-                        Some(Acceptance::Part { scopes })
-                            if !matches!(&part, Some(PartSelection::Scopes(approved))
-                                if scopes.iter().collect::<std::collections::HashSet<_>>() == approved.iter().collect()
-                                    && scopes.len() == approved.len()) =>
-                        {
-                            return Err("Runtime returned unapproved part acceptance".into());
-                        }
-                        Some(Acceptance::PartResults { results })
-                            if !matches!(&part, Some(PartSelection::Results { results: approved })
-                                if !results.is_empty()
-                                    && results.iter().collect::<std::collections::BTreeSet<_>>().len() == results.len()
-                                    && results.iter().all(|id| approved.iter().any(|result| &result.id == id))) =>
-                        {
-                            return Err("Runtime returned unapproved part results".into());
-                        }
-                        _ => {}
-                    }
-                    if result
-                        .execution_access
-                        .as_ref()
-                        .is_some_and(|access| access.environment_id != result.environment_id)
-                    {
-                        return Err("Runtime acceptance execution access has the wrong Environment identity".into());
-                    }
-                    let reason = (!filesystem.conflicts.is_empty())
-                        .then(|| format!("Filesystem conflicts: {:?}", filesystem.conflicts));
-                    Ok(ControlResult::Acceptance(
-                        filesystem.acceptance,
-                        result.execution_access,
-                        reason,
-                    ))
-                }
-                ResultStatus::Failed | ResultStatus::Unsupported | ResultStatus::NotApplicable => {
-                    if result.filesystem.as_ref().is_some_and(|filesystem| filesystem.confirmation.published || filesystem.acceptance.is_some()) {
-                        return Err("Runtime reported a failed acceptance with published state".into());
-                    }
-                    Ok(ControlResult::Acceptance(None, None, result.reason))
-                }
-                _ => Err(format!(
-                    "Runtime acceptance outcome is uncertain: {:?}",
-                    result.reason
-                )),
             }
         };
-        let result = accept();
-        super::execution::runtime_call(runtime, target, Operation::ResumeEnvironment)
-            .map_err(|error| format!("Could not resume acceptance target: {error}"))?;
-        result
+        let result = runtime
+            .accept_suspended(target, source.clone(), full, part.clone())
+            .map_err(|error| error.to_string())?;
+        match result.status {
+            ResultStatus::Completed => {
+                let filesystem = result.filesystem.ok_or("Runtime acceptance data missing")?;
+                let kept_source = full && filesystem.acceptance == Some(Acceptance::Full)
+                    && result.environment_id == source;
+                if result.environment_id != target && !kept_source {
+                    return Err("Runtime accepted an unexpected Environment identity".into());
+                }
+                match &filesystem.acceptance {
+                    Some(Acceptance::Full) if !full => {
+                        return Err("Runtime returned unapproved full acceptance".into());
+                    }
+                    Some(Acceptance::Part { scopes })
+                        if !matches!(&part, Some(PartSelection::Scopes(approved))
+                            if scopes.iter().collect::<std::collections::HashSet<_>>() == approved.iter().collect()
+                                && scopes.len() == approved.len()) =>
+                    {
+                        return Err("Runtime returned unapproved part acceptance".into());
+                    }
+                    Some(Acceptance::PartResults { results })
+                        if !matches!(&part, Some(PartSelection::Results { results: approved })
+                            if !results.is_empty()
+                                && results.iter().collect::<std::collections::BTreeSet<_>>().len() == results.len()
+                                && results.iter().all(|id| approved.iter().any(|result| &result.id == id))) =>
+                    {
+                        return Err("Runtime returned unapproved part results".into());
+                    }
+                    _ => {}
+                }
+                if result
+                    .execution_access
+                    .as_ref()
+                    .is_some_and(|access| access.environment_id != result.environment_id)
+                {
+                    return Err("Runtime acceptance execution access has the wrong Environment identity".into());
+                }
+                let reason = (!filesystem.conflicts.is_empty())
+                    .then(|| format!("Filesystem conflicts: {:?}", filesystem.conflicts));
+                Ok(ControlResult::Acceptance(
+                    filesystem.acceptance,
+                    result.execution_access,
+                    reason,
+                ))
+            }
+            ResultStatus::Failed | ResultStatus::Unsupported | ResultStatus::NotApplicable => {
+                if result.filesystem.as_ref().is_some_and(|filesystem| filesystem.confirmation.published || filesystem.acceptance.is_some()) {
+                    return Err("Runtime reported a failed acceptance with published state".into());
+                }
+                Ok(ControlResult::Acceptance(None, None, result.reason))
+            }
+            _ => Err(format!(
+                "Runtime acceptance outcome is uncertain: {:?}",
+                result.reason
+            )),
+        }
     }
 
 }

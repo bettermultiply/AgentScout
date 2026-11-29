@@ -99,13 +99,22 @@ impl Shared {
             Ok(operation) => operation,
             Err(reason) => return self.reasoned_failure(request, None, reason),
         };
-        let mut environments = vec![environment_id.to_owned()];
-        if let Operation::AcceptEnvironment { source_environment_id, .. } = &request.operation
+        let mut environments = vec![environment_id];
+        if let Operation::AcceptEnvironment {
+            source_environment_id,
+            full,
+            part,
+            ..
+        } = &request.operation
             && source_environment_id != environment_id
+            && (*full || !part.as_ref().is_some_and(PartSelection::is_notification_only))
         {
-            environments.push(source_environment_id.clone());
+            environments.push(source_environment_id);
         }
-        let _admission = match self.runtime.admit_control(environments) {
+        let _admission = match self
+            .runtime
+            .admit_control(environments.iter().map(|id| (*id).to_owned()))
+        {
             Ok(admission) => admission,
             Err(reason) => return self.reasoned_failure(request, None, reason),
         };
@@ -153,15 +162,10 @@ impl Shared {
                         "Runtime execution admission is unavailable",
                     );
                 };
-                let mut environments = vec![environment_id];
-                if source_environment_id != environment_id {
-                    environments.push(source_environment_id);
-                }
-                let admission =
-                    match commands.pause_admission(&environments) {
-                        Ok(admission) => admission,
-                        Err(reason) => return self.reasoned_failure(request, state, reason),
-                    };
+                let admission = match commands.pause_admission(&environments) {
+                    Ok(admission) => admission,
+                    Err(reason) => return self.reasoned_failure(request, state, reason),
+                };
                 match self.runtime.accept_environment(
                     &context,
                     source_environment_id,

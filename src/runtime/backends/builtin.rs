@@ -80,9 +80,10 @@ fn filesystem_config(config: &Value) -> Result<FilesystemConfig, Box<dyn Error>>
             .ok_or("filesystem isolated_paths must be an array")?;
         let mut isolated = Vec::new();
         let mut targets = Vec::new();
+        let mut unpublished = Vec::new();
         for entry in entries {
-            let (path, target) = match entry {
-                serde_json::Value::String(path) => (PathBuf::from(path), None),
+            let (path, target, publish) = match entry {
+                serde_json::Value::String(path) => (PathBuf::from(path), None, true),
                 serde_json::Value::Object(object) => {
                     let path = object
                         .get("path")
@@ -92,7 +93,14 @@ fn filesystem_config(config: &Value) -> Result<FilesystemConfig, Box<dyn Error>>
                         .get("target")
                         .and_then(|value| value.as_str())
                         .map(PathBuf::from);
-                    (PathBuf::from(path), target)
+                    let publish = object
+                        .get("publish")
+                        .map(|value| {
+                            value.as_bool().ok_or("filesystem isolated_paths publish must be a boolean")
+                        })
+                        .transpose()?
+                        .unwrap_or(true);
+                    (PathBuf::from(path), target, publish)
                 }
                 _ => {
                     return Err(
@@ -105,6 +113,9 @@ fn filesystem_config(config: &Value) -> Result<FilesystemConfig, Box<dyn Error>>
                     "filesystem isolated_paths must contain existing absolute non-root directories"
                         .into(),
                 );
+            }
+            if !publish {
+                unpublished.push(path.clone());
             }
             if let Some(target) = target {
                 if !target.is_absolute() || target == std::path::Path::new("/") {
@@ -124,6 +135,10 @@ fn filesystem_config(config: &Value) -> Result<FilesystemConfig, Box<dyn Error>>
         }
         filesystem_config.isolated_paths = Some(isolated);
         filesystem_config.isolated_targets = targets;
+        filesystem_config.unpublished_targets = unpublished
+            .into_iter()
+            .map(|path| filesystem_config.sandbox_target(&path).unwrap_or(path))
+            .collect();
     }
     if let Some(path) = config.get("bubblewrap_path").and_then(|v| v.as_str()) {
         filesystem_config.bubblewrap_path = PathBuf::from(path);

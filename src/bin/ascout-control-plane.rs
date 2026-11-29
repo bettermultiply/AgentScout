@@ -121,12 +121,32 @@ fn make_runtime_config(
     workspace: &Path,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = run_dir.join("runtime-config.json");
+    let run_dir = run_dir.canonicalize()?;
     let mut isolated_paths = vec![serde_json::json!(workspace)];
     let tmp = Path::new("/tmp");
-    if !run_dir.starts_with(tmp) && !workspace.starts_with(tmp) && tmp.is_dir() {
-        let backing = run_dir.join("isolated-tmp");
-        fs::create_dir_all(&backing)?;
-        isolated_paths.push(serde_json::json!({"path": backing, "target": tmp}));
+    if tmp.is_dir() && !run_dir.starts_with(tmp) && tmp != workspace {
+        isolated_paths.push(serde_json::json!({"path": tmp, "publish": false}));
+    }
+    if let Some(home) = env::var_os("HOME")
+        .and_then(|path| fs::canonicalize(path).ok())
+        .filter(|path| path.is_dir() && path.parent().is_some())
+    {
+        // Keep the overlay's upper and snapshot lowers outside its host lower.
+        // With the default run directory, isolate existing writable subdirectories instead.
+        if run_dir.starts_with(&home) {
+            for relative in [".cache", ".config", ".local/state"] {
+                let target = home.join(relative);
+                if target != workspace
+                    && !run_dir.starts_with(&target)
+                    && target.canonicalize().is_ok_and(|path| path == target)
+                    && target.is_dir()
+                {
+                    isolated_paths.push(serde_json::json!({"path": target, "publish": false}));
+                }
+            }
+        } else if home != workspace && home != tmp {
+            isolated_paths.push(serde_json::json!({"path": home, "publish": false}));
+        }
     }
     let value = serde_json::json!({"backend":"filesystem", "control_address":"127.0.0.1:0", "adapter_instance":"ascout-auto", "filesystem":{"state_directory":run_dir.join("fs-state"), "isolated_paths":isolated_paths}});
     fs::write(&path, serde_json::to_vec_pretty(&value)?).map_err(|e| {

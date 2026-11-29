@@ -10,7 +10,7 @@ import { Notifications, cleanLegacyNotification, cleanLegacyNotifications } from
 import { symlinkSync, renameSync, realpathSync, statSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {AscProxy} from './asc-proxy.ts';
-import {environmentTools} from './tools.ts';
+import {bashResult, environmentTools, executeBash} from './tools.ts';
 import { Interaction } from './interaction.ts';
 
 const root = process.env.ASCOUT_PI_ROOT;
@@ -393,6 +393,30 @@ function tools(branch) {
         await gate.waitUntilClear(branch, signal, 'tool', ['effect_gate', 'rebalanced', 'extent_reached']);
         if (cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
         const actionKey = key(branch, operation);
+        const bash = checkpoints.get(actionKey)?.bash;
+        if (bash) {
+            if (bash.terminal) return bash.terminal;
+            const {prefix, verification, deadline} = bash;
+            const timeout = deadline === undefined ? undefined : (deadline - performance.now()) / 1000;
+            if (timeout !== undefined && timeout <= 0) return bashResult(prefix.output + 'Tool timed out');
+            let output = prefix.output;
+            try {
+                const result = await telemetry.toolContext(branch, operation, () => executeBash(ascProxy, branch, operation,
+                    {...verification, timeout}, taskId, signal, part => {
+                        output = prefix.output + part;
+                        onUpdate?.(bashResult(output, undefined, false));
+                    }));
+                bash.verificationDetails = result.details;
+                const records = prefix.details.subcommands ?? result.details.subcommands;
+                const details = {...result.details,
+                    ...(records ? {subcommands: [...(prefix.details.subcommands ?? []), ...(result.details.subcommands ?? [])]} : {}),
+                    ...(prefix.details.subcommandsTruncated ? {subcommandsTruncated: true} : {}),
+                };
+                return bashResult(prefix.output + result.output, details);
+            } catch (error) {
+                return bashResult(output + (error instanceof Error ? error.message : String(error)));
+            }
+        }
         const reuse = reusedToolResults.get(actionKey);
         if (!reuse) return tool.execute(operation, args, signal, onUpdate);
         const {source, remainder} = reuse;
@@ -567,27 +591,66 @@ function install(session,branch) {
             checkpoints.set(hookKey,{saved,checkpoint,treeTail,manager:tree.branches.get(branch).manager});
             return checkpoint;
         };
-        await access.beforeAction({
+        const point = (args, admit) => ({
             branch,
             workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
             actionId:context.toolCall.id,
             actionKind:'tool_execution',
             name:context.toolCall.name,
-            arguments:context.args,
-            op:{kind:context.toolCall.name,name:context.toolCall.name,arguments:context.args??{},authority:branch===authority},
-            contractContext:{arguments:context.args,runtime_capabilities:runtimeTools,isolated:!runtimeTools.some(t=>t.name===context.toolCall.name)},
-            admit:()=>(!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null) && (branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name)),
+            arguments:args,
+            op:{kind:context.toolCall.name,name:context.toolCall.name,arguments:args??{},authority:branch===authority},
+            contractContext:{arguments:args,runtime_capabilities:runtimeTools,isolated:!runtimeTools.some(t=>t.name===context.toolCall.name)},
+            admit, signal,
+        });
+        let args = context.args, bash;
+        // Pi prepares an entire parallel batch before executing it. Running a
+        // prefix here would reorder it relative to the other tools in that batch.
+        if (branch === authority && context.toolCall.name === 'bash' && !reusedToolResults.has(hookKey)
+            && context.assistantMessage.content.filter(part => part.type === 'toolCall').length === 1
+            && typeof args?.command === 'string' && /[;\n]|&&/.test(args.command)) {
+            const split = await access.inspectAdmission(point(args, false), 'bash_verification', 'verification_suffix');
+            if (branch === authority && typeof split?.prefix === 'string' && typeof split?.verification === 'string'
+                && ['&&', ';', '\n'].includes(split.separator)
+                && args.command === split.prefix + split.separator + split.verification) {
+                const prefixArgs = {...args, command:split.prefix};
+                await access.beforeAction(point(prefixArgs, false));
+                await executionBoundary(branch, signal, 'tool');
+                if (branch !== authority || signal?.aborted) throw Error('Tool cancelled');
+                const started = performance.now();
+                let output = '';
+                try {
+                    const prefix = await telemetry.toolContext(branch, context.toolCall.id, () =>
+                        executeBash(ascProxy, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; }));
+                    if (split.separator === '&&' && prefix.details.exitCode !== 0) {
+                        bash = {terminal: bashResult(prefix.output, prefix.details)};
+                    } else {
+                        const deadline = args.timeout === undefined ? undefined : started + args.timeout * 1000;
+                        if (deadline !== undefined && performance.now() >= deadline) {
+                            bash = {terminal: bashResult(prefix.output + 'Tool timed out')};
+                        } else {
+                            args = {...args, command:split.verification};
+                            bash = {prefix, verification:args, deadline};
+                        }
+                    }
+                } catch (error) {
+                    bash = {terminal: bashResult(output + (error instanceof Error ? error.message : String(error)))};
+                }
+            }
+        }
+        await access.beforeAction({
+            ...point(args, ()=>(!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null) && (branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name))),
+            ...(bash?.terminal ? {admit:false} : {}),
             admissionFacts:()=>{
                 const checkpoint = prepareCheckpoint();
-                checkpoints.get(hookKey).toolAdmitted = true;
+                Object.assign(checkpoints.get(hookKey), {toolAdmitted:true, bash});
                 return {checkpoint};
             },
-            signal,
         });
         await executionBoundary(branch, signal, 'tool');
         const toolCheckpoint=prepareCheckpoint();
+        checkpoints.get(hookKey).bash = bash;
         actions.remove(branch, context.toolCall.id);
-        await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:context.args,checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
+        await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:args,checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
         return previous;
         } catch(error) {
             actions.remove(branch, context.toolCall.id);
@@ -608,9 +671,10 @@ function install(session,branch) {
             const execution=executionResults.get(resultKey);executionResults.delete(resultKey);
             const runtimeResult = execution?.result;
             const resultFields = runtimeResult && typeof runtimeResult === 'object' && !Array.isArray(runtimeResult) ? runtimeResult : {};
+            const bash = checkpoint.bash;
             const actionResult={payload:runtimeResult ?? null,
-                ...resultFields,content,is_error:isError,tool_name:context.toolCall.name,arguments:context.args??{},
-                details:details??null};
+                ...resultFields,content,is_error:isError,tool_name:context.toolCall.name,arguments:bash?.verification ?? context.args ?? {},
+                details:bash?.verification ? bash.verificationDetails ?? null : details ?? null};
             if (reportedActions.delete(resultKey)) {
                 const status = signal?.aborted ? 'cancelled' : isError ? 'failed' : 'succeeded';
                 if (status !== 'cancelled' && checkpoint.toolAdmitted && !checkpoint.speculationSkipped) {
@@ -831,7 +895,17 @@ async function handle(command) {
             const paired: ToolResultMessage[]=[];
             for(const part of checkpointMessage.content){
                 if(part.type!=='toolCall')continue;
-                if(part.id===command.operation_id)paired.push(predictionResult(part,command.prediction));
+                if(part.id===command.operation_id){
+                    const result = predictionResult(part, command.prediction);
+                    const output = checkpoint.bash?.prefix?.output;
+                    if (output) {
+                        const first = result.content[0];
+                        result.content = first?.type === 'text'
+                            ? [{type:'text', text:output + first.text}, ...result.content.slice(1)]
+                            : [{type:'text', text:output}, ...result.content];
+                    }
+                    paired.push(result);
+                }
                 else {
                     const sibling=checkpoints.get(key(command.parent_branch_id,part.id))?.result;
                     if(sibling) paired.push(structuredClone(sibling));

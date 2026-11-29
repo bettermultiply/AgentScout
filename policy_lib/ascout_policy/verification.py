@@ -6,6 +6,7 @@ import re
 import shlex
 from collections import Counter
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 
 from . import info_match as shell
 
@@ -274,10 +275,21 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
             break
         if operator == '|':
             try:
-                [(limiter, separator)] = shell._shell_commands(command[match.end():].strip())
-                if separator or limiter[0] not in ('head', 'tail'):
+                filters = shell._shell_commands(command[match.end():].strip())
+                for index, ((name, *args), separator) in enumerate(filters):
+                    if separator != ('|' if index < len(filters) - 1 else None):
+                        return []
+                    if name in ('head', 'tail') and separator is None:
+                        shell._line_ranges(name, args, '.', stream=True)
+                    elif name in ('grep', 'egrep', 'fgrep'):
+                        options, operands = shell._search_options(name, args)
+                        if (len(operands) != int(not any(flag in ('-e', '--regexp') for flag, _ in options))
+                                or any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options)):
+                            return []
+                    else:
+                        return []
+                if not filters:
                     return []
-                shell._line_ranges(limiter[0], limiter[1:], '.', stream=True)
             except (ValueError, IndexError):
                 return []
             redirect = match.start() if redirect is None else redirect
@@ -355,17 +367,23 @@ def _is_verification_runner(words):
         'mvn': {'test', 'verify'}, 'gradle': {'test', 'check', 'build'},
         'gradlew': {'test', 'check', 'build'}, 'node': {'--test'},
     }
-    name, *args = words
-    name = name.rsplit('/', 1)[-1]
-    if re.fullmatch(r'python(?:[23](?:\.\d+)?)?', name):
+    def sympy_runner(path):
+        return path.split('/')[-2:] == ['bin', 'test']
+
+    runner, *args = words
+    name = runner.rsplit('/', 1)[-1]
+    if re.fullmatch(_PYTHON, name):
+        if args[:1] == ['-B']:
+            args = args[1:]
         if args[:1] == ['-m']:
             args = args[1:]
             if len(args) > 1 and args[0] in ('py_compile', 'compileall'):
                 return True
-        return bool(args and args[0].rsplit('/', 1)[-1] in runners)
+            return bool(args and args[0] in runners)
+        return bool(args and (args[0].rsplit('/', 1)[-1] in runners or sympy_runner(args[0])))
     if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
         args = args[1:]
-    return name in runners or bool(args and args[0] in targets.get(name, ()))
+    return name in runners or sympy_runner(runner) or bool(args and args[0] in targets.get(name, ()))
 
 
 
@@ -475,6 +493,12 @@ def _inline_argv(source):
     return None
 
 
+def _pytest_target(target):
+    path, separator, node = target.partition('::')
+    # Do not erase traversal before deciding whether a glob covers this path.
+    return target if '..' in path.split('/') else shell._path(path) + separator + node
+
+
 def _normalize(words, environment=()):
     if not _is_verification_runner(words):
         return None
@@ -486,8 +510,9 @@ def _normalize(words, environment=()):
             name = 'python'
     if name == 'py.test':
         name = 'pytest'
+    pytest = name == 'pytest' or name.startswith('/') and posixpath.basename(name) in ('pytest', 'py.test')
     django = name == 'python' and args and posixpath.basename(args[0]) == 'runtests.py' or name in ('runtests.py', 'runtests')
-    if name != 'pytest' and not django:
+    if not pytest and not django:
         return name, tuple(args), None, frozenset(environment)
 
     options, targets = [], []
@@ -496,9 +521,9 @@ def _normalize(words, environment=()):
         arg = values.pop()
         flag, equal, value = arg.partition('=')
         if flag == '--':
-            targets.extend(shell._path(word) if name == 'pytest' else word for word in reversed(values))
+            targets.extend(_pytest_target(word) if pytest else word for word in reversed(values))
             break
-        if name == 'pytest':
+        if pytest:
             if re.fullmatch(r'-[qv]+', flag) or flag in VERIFICATION_SPEC.pytest_ignored_flags:
                 continue
             if flag in VERIFICATION_SPEC.pytest_value_flags:
@@ -528,7 +553,7 @@ def _normalize(words, environment=()):
         if arg.startswith('-'):
             # An unrecognized option may take a value. Keep the argument order.
             return name, tuple(args), None, frozenset(environment)
-        targets.append(shell._path(arg) if name == 'pytest' else arg)
+        targets.append(_pytest_target(arg) if pytest else arg)
     if django:
         return name, tuple(targets), None, frozenset(environment)
     return name, tuple(item for pair in sorted(options) for item in pair), frozenset(targets), frozenset(environment)
@@ -817,6 +842,21 @@ def is_verification_command(command):
     return bool(batch and batch.checks) or is_inline_python_verification(command)
 
 
+def is_literal_verification(command, *, allow_pytest_glob=False):
+    """Recognize a standalone check, optionally with globs in pytest operands only."""
+    if not isinstance(command, str) or not re.fullmatch(
+            r'[A-Za-z0-9_./:=,+ \t' + ('*?' if allow_pytest_glob else '') + r'-]+', command):
+        return False
+    words = command.split()
+    signature = _normalize(words)
+    if not signature:
+        return False
+    globs = [word for word in words if '*' in word or '?' in word]
+    name, _, targets, _ = signature
+    return not globs or posixpath.basename(name) in ('pytest', 'py.test') and targets is not None and all(
+        '::' not in word and '..' not in word.split('/') and _pytest_target(word) in targets for word in globs)
+
+
 def verification_ran_all_commands(command, succeeded):
     """Check whether a shell result can cover every request in its batch."""
     batch = _command(command)
@@ -869,10 +909,18 @@ def _target_covers(candidate_target, required_target):
     """Return whether one normalized pytest target includes another."""
     if not candidate_target:
         return True
+    required_path, _, required_node = required_target.partition('::')
+    if '::' not in candidate_target and any(char in candidate_target for char in '*?['):
+        pattern, path = candidate_target.split('/'), required_path.split('/')
+        if '..' in pattern or '..' in path:
+            return False
+        return candidate_target == required_target or (
+            not any(char in required_path for char in '*?[') and len(pattern) == len(path)
+            and all((not part.startswith('.') or glob.startswith('.')) and fnmatchcase(part, glob)
+                    for glob, part in zip(pattern, path)))
     if candidate_target == required_target:
         return True
     if '::' in required_target:
-        required_path, required_node = required_target.split('::', 1)
         if '::' in candidate_target:
             candidate_path, candidate_node = candidate_target.split('::', 1)
             return candidate_path == required_path and required_node.startswith(candidate_node + '::')

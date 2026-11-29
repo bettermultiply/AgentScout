@@ -1504,7 +1504,18 @@ impl SpeculativeTree {
             Promotion::Legacy(record) => record,
             Promotion::Suspended(request) => {
                 self.pending_acceptance = None;
-                return self.complete_acceptance(candidate, *request, result, actions);
+                if let Err(error) = self.complete_acceptance(candidate.clone(), *request, result, actions) {
+                    // An uncertain transfer cannot select a winner. The failed-event
+                    // path preserves Discard commands and aborts the current Authority.
+                    actions.commands.extend(self.discard_candidate_subtree(
+                        &candidate,
+                        DiscardedReason::Failed,
+                        &error.to_string(),
+                        true,
+                    )?);
+                    return Err(error);
+                }
+                return Ok(());
             }
         };
         let succeeded = result.is_ok();

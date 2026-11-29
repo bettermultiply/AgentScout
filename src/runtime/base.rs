@@ -241,13 +241,16 @@ impl BaseRuntime {
             wait(&target.environment_id);
             self.suspend_with_context(target)?;
         }
-        wait(source);
         let results_only = part.filter(|selection| selection.results_only());
         let receipt = |selection: &PartSelection| FilesystemResult {
             acceptance: Some(selection.results_only_receipt()),
             ..Default::default()
         };
         let mut result = (|| {
+            if !full && let Some(selection) = part.filter(|part| part.is_notification_only()) {
+                return Ok(receipt(selection));
+            }
+            wait(source);
             for connection in &isolated {
                 if connection.backend.supports_state_transfer() {
                     connection.backend.drain_acceptance(source)?;

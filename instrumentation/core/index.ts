@@ -81,9 +81,8 @@ type ActionCompletion = {
 };
 
 type ActionSummary = { kind: string; name: string; status: string; is_error: boolean };
-type CompletedTool = ActionSummary & {
-    tool_name: string;
-    arguments?: unknown;
+type ToolSummary = ActionSummary & { tool_name: string; arguments?: unknown };
+type CompletedTool = ToolSummary & {
     result?: unknown;
     started_at_ms?: number;
     timestamp_ms?: number;
@@ -93,7 +92,7 @@ type BranchState = {
     assumption_depth: number;
     steps_completed: number;
     tool_counts: Record<string, { succeeded: number; failed: number }>;
-    recent_actions: ActionSummary[];
+    recent_actions: (ActionSummary | ToolSummary)[];
 };
 
 type BranchProgress = {
@@ -124,6 +123,7 @@ export type Interposer = {
     setPolicy(branch: string, artifact: PolicyArtifact): void;
     control(command: ControlCommand): Promise<void>;
     beforeAction(point: ExecutionPoint): Promise<Disposition>;
+    inspectAdmission(point: ExecutionPoint, ruleName: string, inspection: string): Promise<unknown>;
     afterAction(action: ActionCompletion): void;
     completeTurn(branch: string): void;
     gate: BranchGate;
@@ -174,7 +174,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                 assumption_depth: candidate ? (parent?.assumption_depth ?? 0) + 1 : 0,
                 steps_completed: 0,
                 tool_counts: Object.assign(Object.create(null), structuredClone(parent?.tool_counts ?? {})),
-                recent_actions: structuredClone(parent?.recent_actions ?? []),
+                recent_actions: [...(parent?.recent_actions ?? [])],
             },
             startedAt: now(), hookCount: 0, modelInferences: 0, toolExecutions: 0,
             parentStepsCompleted: parent?.steps_completed ?? 0,
@@ -278,24 +278,27 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
         return true;
     }
 
-    async function localAdmission(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState) {
+    function matchingRules(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState) {
         const matches = ({kind, names, max_depth}: AdmitFilter) =>
             (kind === undefined || kind === point.op.kind || (kind === 'tool' && point.actionKind === 'tool_execution'))
             && (names === undefined || (typeof names === 'string' ? names === point.op.name : names.some(name => name === point.op.name)))
             && (max_depth === undefined || state.assumption_depth < max_depth);
-        let index = 0;
-        const nextEligible = () => timedSync(point.branch, 'admit', point.actionId, () =>
-            traceEvaluation('admit', 'rules', () => {
-                while (index < artifact.rules.length) {
-                    const rule = artifact.rules[index++];
-                    if (rule.admit.include.some(matches) && !rule.admit.exclude.some(matches)) return rule;
-                }
-            }));
-        for (let rule = nextEligible(); rule; rule = nextEligible()) {
-            if (!rule.admit.check || await timed(point.branch, 'admit.check', point.actionId, () => evaluate(
-                artifact, `${rule.name}/admit.check`, {
-                    op: point.op, state, contract_context: point.contractContext ?? {},
-                }, point.signal), rule.name) === true) return rule.name;
+        return artifact.rules.filter(rule => rule.admit.include.some(matches) && !rule.admit.exclude.some(matches));
+    }
+
+    function checkAdmission(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState, rule: PolicyRule, inspection?: string) {
+        return timed(point.branch, 'admit.check', point.actionId, () => evaluate(
+            artifact, `${rule.name}/admit.check`, {
+                op: point.op, state, contract_context: point.contractContext ?? {},
+                ...(inspection === undefined ? {} : {inspection}),
+            }, point.signal), rule.name);
+    }
+
+    async function localAdmission(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState) {
+        const rules = timedSync(point.branch, 'admit', point.actionId, () =>
+            traceEvaluation('admit', 'rules', () => matchingRules(point, artifact, state)));
+        for (const rule of rules) {
+            if (!rule.admit.check || await checkAdmission(point, artifact, state, rule) === true) return rule.name;
         }
     }
 
@@ -402,13 +405,15 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
             const {state} = value;
             const summary = {kind: actionKind, name, status, is_error: isError};
             value.lastAction = summary;
-            state.recent_actions.push(summary);
+            const toolSummary = actionKind === 'tool_execution'
+                ? {...summary, tool_name: name, arguments: args} : undefined;
+            state.recent_actions.push(toolSummary ?? summary);
             if (state.recent_actions.length > 16) state.recent_actions.shift();
             if (actionKind === 'model_inference') value.modelInferences++;
-            if (actionKind === 'tool_execution') {
+            if (toolSummary) {
                 value.toolExecutions++;
                 if (state.is_candidate) {
-                    (value.completedTools ??= []).push({...summary, tool_name: name, arguments: args, result,
+                    (value.completedTools ??= []).push({...toolSummary, result,
                         started_at_ms: startedAt, timestamp_ms: finishedAt});
                 }
                 const counts = state.tool_counts[name] ??= {succeeded: 0, failed: 0};
@@ -423,6 +428,14 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                 if (hasToolCalls === false) closeRound(value);
             }
             if (actionKind === 'tool_execution' && status !== 'cancelled') value.roundOpen = true;
+        },
+
+        async inspectAdmission(point, ruleName, inspection) {
+            const artifact = policies.get(point.branch);
+            const branch = branchProgress(point.branch);
+            if (!artifact || branch.allowPromote === false) return;
+            const rule = matchingRules(point, artifact, branch.state).find(rule => rule.name === ruleName);
+            if (rule?.admit.check) return checkAdmission(point, artifact, branch.state, rule, inspection);
         },
 
         async beforeAction(point) {

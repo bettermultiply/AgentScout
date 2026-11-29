@@ -101,7 +101,9 @@ impl FilesystemBackend {
             .as_deref()
             .ok_or_else(|| BackendError::new("source has no fork base"))?;
         self.wait_for_holder(&target.environment_id)?;
-        self.wait_for_holder(source)?;
+        if full || !part.is_some_and(PartSelection::is_notification_only) {
+            self.wait_for_holder(source)?;
+        }
         let handle = self.process.process_handle(&target.environment_id);
         if self.process.is_running(&target.environment_id)? && handle.is_none() {
             return Err(BackendError::new("target mount namespace is unavailable"));
