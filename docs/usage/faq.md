@@ -1,63 +1,50 @@
 # AScout FAQ
 
-本文解释已经确认的 AScout 语义和当前仓库状态，不描述某个具体 Runtime backend。
+本文回答关于 AScout 核心机制与当前仓库状态的常见问题，具体设计细节请查阅对应设计文档。
 
 ## Branch 是 Snapshot 吗？
 
-不是。Branch 是活的计算延续。Backend 内部可以使用 checkpoint 或 VM snapshot，但 Snapshot 不是 AScout semantic entity。
+不是。**Branch** 是投机树中的活计算延续节点；底层 Backend 可以使用文件快照或 VM snapshot，但 Snapshot 只是内部实现手段，不是 AScout 的语义概念。
 
-## 创建 candidates 后 parent 还能运行吗？
+## 创建候选 Branch 后，Parent 还能继续运行吗？
 
-Speculative Tree 中的关系与 Agent execution activity 相互独立。Speculation window 内，parent 可以按 Agent/control plane Policy 执行真实 operation、等待、suspend 或 resume；AScout 不强制 parent 长期阻塞。
+可以。树结构关系与执行活跃状态相互正交。在 `eager` 模式下，Parent 可立即继续执行真实操作并取得结果；仅当尚存待裁决候选时，Parent 会在进入下一轮模型推理前短暂停等裁决收敛。
 
-## Parent 的内存修改会自动进入 child 吗？
+## Parent 的内存修改会自动进入 Child 吗？
 
-不会。Child 先从 Branch barrier 登记为逻辑 Branch；只有在需要独立执行状态时，才从相应 execution base 建立独立环境。独立环境建立后的 parent 受保护进程内存、Agent context 和环境修改不会隐式传播；Outcome、Workspace、Input 和 Effect 各自遵循明确的可见性规则。
+不会。独立环境建立后，Parent 的进程内存与 Agent 上下文与 Child 严格隔离；文件系统状态（如工作区）、输入广播、Outcome 与外部副作用分别遵循各自的可见性与传播规则。
 
-## Parent 和 child 的后续写入如何排序？
+## Parent 和 Child 的后续文件写入如何排序？
 
-具有覆盖语义的状态在当前 Branch 与 ancestors 之间使用 latest-visible-write。Input 与全局服务 Effect 使用不同语义，不能强行套入该模型。
+对于工作区等覆盖型本地状态，当前 Branch 与祖先之间采用 **latest-visible-write**：祖先的更新与后代的更新按可见顺序互相覆盖，而同级（sibling）之间保持绝对隔离，互不可见。
 
-## AScout 必须理解每个 syscall 吗？
+## AScout 需要理解每个系统调用（syscall）吗？
 
-不需要。文件操作进入 Branch Workspace View；shell/tool invocation 是 operation、outcome 和受控 reuse 的主要语义粒度。Opaque command 可以在隔离 Branch 中运行，但不能盲目去重。
+不需要。文件操作纳入 Branch 工作区视图管理，tool/shell 调用作为操作、Outcome 与复用的语义粒度；未适配的普通命令仍可在隔离环境中安全执行，但不盲目对其结果去重复用。
 
-## 可以复用 sibling 的 command 结果吗？
+## 可以复用同级（sibling）分支的命令结果吗？
 
-只有显式 command contract 和输入 context 等价时才可以。Query 可以复用 result；transform 还需要兼容的 Workspace delta 或 artifact；shared operation 必须通过 broker/effect boundary 只执行一次。Persistent session 与 opaque command 不能只用缓存 stdout 表示。
+只有当命令契约与输入上下文经验证等效时才通过受控通道复用（如 Coding Policy 中只读结果的 `Yield` 去重或 `Salvage` 移交）。不兼容或有副作用的命令不会直接共享结果。
 
-## Commit 会 merge Branch state 吗？
+## Commit 或 Accept 会把多个分支的状态“合并（merge）”吗？
 
-不会。Commit 提交 candidate subtree proposal；Accept 选择一个 winner 并重定向 Speculative Tree，同时丢弃不兼容 siblings。AScout 不定义通用 sibling merge。
+不会。AScout 采用 **Single winner** 模型，不支持通用多路状态 merge：
+- **Full（`Promote`）**：保留胜者会话与增量状态接替父延续，淘汰同级其余分支；
+- **Part（`Salvage`）**：只把选中的已验证成果（含通过冲突检查的文件增量）移交给父分支，随后丢弃候选。
 
-## Child 可以自行成为 winner 吗？
+## Child 可以自行决定成为赢家吗？
 
-不能。默认由 direct parent Agent 持有 resolver capability，并可以显式委托给 control plane。Runtime 的 validation 和 Accept gate 始终是机制强制边界。
+不能。裁决权（`resolver capability`）由控制面（或未来显式授权的直接父分支）掌握；Runtime 能力边界与控制面状态机校验构成不可绕过的强制门禁。
 
-## 计划提供哪些 Agent-facing operations？
+## 未被接受（Discard）的分支进程、文件和外部副作用怎么处理？
 
-Context、direct children、candidate 创建、commit、accept、discard 和 event wait 目前只是 placeholders，没有最终命令语法或 payload。Outcome 发布和 resolver delegation 不是独立 routine commands。
+- **本地进程与文件**：Runtime 负责按环境停止受管进程树并回收隔离挂载与临时目录；
+- **外部副作用**：在外部效果边界被 `block` 或暂存（`stage`）的外部 API 请求，在分支淘汰时直接取消，不会发往真实外部世界（仅服务声明的可观察范围之内提供此保证）。
 
-## Candidate 可以带着 live descendants commit 吗？
+## 默认 Runtime 会防备恶意代码（对抗性沙箱）吗？
 
-可以。Commit 可以提交完整 live subtree；Accept 保留 winner identity 和 descendants，并让 winner 替换旧 parent 的树位置。
+不会。默认 Runtime 面向可信 Agent，优先追求轻量与高效同级隔离（如 mount namespace + OverlayFS）；如运行不可信负载，需要部署方另行配置强化沙箱（hardened Runtime，如独立 VM）。
 
-## Input 必须全部读取后才能 commit 吗？
+## 当前仓库有可运行的真实实现吗？
 
-不需要。每个 Branch 有独立 delivered/read 位置，但未读 Input 不阻塞 subtree commit，commit 也不表示输入已经被语义处理。
-
-## Loser 的进程和资源会怎样？
-
-AScout 只接受能够通过 Adapter 证明其 Runtime 能提供隔离执行环境、环境级资源边界、停止和 cleanup 的接入；Instrumentation 负责管理完整 Agent process tree 及其 Branch context。Accept 或 discard 的整体结果仍必须表明相关 Agent 执行活动、环境资源和受管 effect obligations 已按各自责任边界收敛，不能只依赖 Agent 自愿合作。
-
-## External effects 会自动回滚吗？
-
-只有落入 adapter 声明的 observation surface 和 guarantee horizon 的 effects 才获得 sibling non-interference 与 winner 状态延续保证。Contract 外的 operational footprint 可能只能归属和计量。
-
-## 默认 Runtime 会 sandbox 恶意 Child 吗？
-
-不会。默认 Runtime 面向可信 Child Agent 和高效环境隔离。环境边界、资源归属、停止和 cleanup 仍是强制环境要求；Branch identity、capability validation 和投机 lifecycle 由 Instrumentation 与 control plane 负责。对抗恶意 workload 的宿主 containment 需要另行选择 sandbox/hardened Runtime。
-
-## 当前有可运行实现吗？
-
-已有可运行的原型：Rust control plane、Pi 接入、runtime proxy，以及文件系统/进程 Backend 已实现，并完成过 Pi/NLE 投机执行验证。它仍不是完整通用实现：backend 环境保证的独立验证、稳定对外 API、通用 Agent-facing 命令语法和对抗性 sandbox 仍未提供。当前实现状态见 [README](../../README.md)、[当前实现与验证边界](../development/reference-workload.md) 与 [文件系统 Backend 当前实现状态](../fs-backend/current-state.md)。
+有。仓库已实现 Rust control plane（含 WebUI/TUI）、Pi 接入原型、`runtime proxy` 以及 OverlayFS / Btrfs / Firecracker / NLE Backend 原型，可运行真实模型与伪模型测试；完整通用 ABI、多产品接入及 Registry 主动隔离验证仍在推进中（详见 [README](../../README.md) 与 [首要验证 Workload](../development/reference-workload.md)）。

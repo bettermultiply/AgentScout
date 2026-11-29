@@ -24,22 +24,21 @@
 
 ## 程序接口
 
-握手、生命周期和 `operate` 使用 UTF-8 JSON 行格式。每条请求从 stdin 读取，在 stdout 写一条带换行的响应并刷新。每行上限 1 MiB，日志输出到 stderr。每实例串行执行普通请求，执行工具时仍须读取取消消息。成功响应为 `{"ok":true,"result":...}`，业务拒绝为 `{"ok":false,"error":"原因"}`。
+握手和生命周期 使用 UTF-8 JSON 行格式。每条请求从 stdin 读取，在 stdout 写一条带换行的响应并刷新。每行上限 1 MiB，日志输出到 stderr。每实例串行执行普通请求，执行工具时仍须读取取消消息。成功响应为 `{"ok":true,"result":...}`，业务拒绝为 `{"ok":false,"error":"原因"}`。
 
 首次请求为 `{"op":"hello","version":1,"config":{}}`。成功结果必须提供 `version`、`methods` 和 `capabilities`。
 
 ```json
-{"ok":true,"result":{"version":1,"methods":["establish","operate","branch","promote","suspend","resume","terminate","cleanup","shutdown"],"capabilities":{"branch_environment":false}}}
+{"ok":true,"result":{"version":1,"methods":["establish","branch","promote","suspend","resume","terminate","cleanup","shutdown"],"capabilities":{"branch_environment":false}}}
 ```
 
 base runtime 创建实例时核对版本、方法与配置中的能力。握手只核对接口声明。环境隔离等行为保证仍需单独验证。
 
-除握手及 shutdown 外，程序请求包含 `environment`、`parent`、`operation_id`、`tool_call_id`、`task_id` 和 `generation`。可选身份字段可以为 `null`，Environment ID 由 Runtime 分配。`branch` 的 `environment` 是子环境，`parent` 是父环境。`operate` 额外提供字符串数组 `command`。普通生命周期成功返回 `result: null`，`operate` 返回 `{"exit_code":0,"stdout":"...","stderr":"..."}`。命令执行完成后的非零退出码仍使用成功信封和实际退出码。
+除握手及 shutdown 外，程序请求包含 `environment`、`parent`、`operation_id`、`tool_call_id`、`task_id` 和 `generation`。可选身份字段可以为 `null`，Environment ID 由 Runtime 分配。`branch` 的 `environment` 是子环境，`parent` 是父环境。普通生命周期成功返回 `result: null`。命令通过 `environment_operation` 的 `exec` 执行，成功传输的结果保留实际退出码。
 
 | 方法 | 成功条件 |
 | --- | --- |
 | `establish` | 指定环境已经可用 |
-| `operate` | 在可用环境执行命令并返回结果 |
 | `branch` | 独立子环境已可用，父环境保持原状。配置为 `false` 时 Runtime 拒绝派生，程序也应返回不支持 |
 | `promote` | 完成后端自身的提升动作，需要时可以直接确认 |
 | `suspend` / `resume` | 停止该环境接受执行或恢复原环境的执行能力 |

@@ -1,6 +1,6 @@
 # 设计决策记录
 
-本文件以简短结论定位设计选择，重点记录『为什么』，不重复展开规则。目标语义以对应正式主题文档为准；本文不作为语义权威，也不表示相关能力已经实现。编号只在本文内唯一，跨文件引用必须写文件名加编号；编号不连续，缺号表示该条已落实进正式文档或已废弃。新增条目接续现有最大编号，不重排历史编号。
+本文件以简短结论定位设计选择，重点记录『为什么』，不重复展开规则。目标语义以对应正式主题文档为准；编号只在本文内唯一，跨文件引用须写文件名加编号。缺号表示已完全并入正式文档或已废弃，新增条目接续历史最大编号（D-050），不重排历史编号。
 
 ## D-004：Branch 覆盖完整 Agent 进程树
 
@@ -14,7 +14,8 @@
 
 ## D-007：Single winner
 
-结论：单次裁决只接受一个直接子树。获准状态从该子树合入 AuB，并保留 AuB 已有进展。
+结论：单次裁决只接受一个直接子树，获准状态合入 `AuB` 并保留其已有进展。
+为什么：避免引入不可控的通用多路状态 merge 语义，将竞争裁决边界收敛在单一赢家与明确的冲突检查上。
 
 ## D-008：允许提交包含活跃 descendants 的 subtree
 
@@ -23,12 +24,8 @@
 
 ## D-009：Accept 将树位置重定向到 winner
 
-结论：Full 保留胜者 Branch 与 session，后续调用转入 AuB 合并后的环境。Part 保留 AuB Branch 与 session，提交选中的结果及所需状态，丢弃 SpB 和全部后代。Policy 可以从 SpB 受控可见执行记录主动发现结果，也可以只从 SpB 或工具明确给出的结果中选择。两种选择范围可以并存，由 Policy 决定。两者都须判断结果依据和依赖状态与 AuB 相容，并在移交前接受。
-
-## D-015：Branch 与 Branch Root 如何区分？
-
-结论：Branch 表示子树，根节点另行区分。
-为什么：Branch 操作以整个子树为范围，而控制面和 Runtime 仍需要指称其根节点及其对应执行单元。显式区分 Branch 与 Branch Root 可以避免把子树范围和单节点状态混为一谈。
+结论：Full 保留胜者 Branch 与 session 并接替延续；Part 保留 `AuB` 仅提交选中结果后丢弃 `SpB`。
+为什么：两种模式分别对应“整体接替后续推理”与“仅复用局部已验证成果”，避免强行把所有策略锁死在单一接替形态。
 
 ## D-016：Ancestor 输入直接 fan-out 到 descendants
 
@@ -148,7 +145,7 @@
 ## D-048：Branch 身份直接传递
 
 结论：调用方直接带上 Branch 身份，不设无身份请求。
-为什么：现在的控制消息已经直接带 Branch。让 CLI 或库不带身份、再由代理补上的计划没有对应入口，也不再保留。
+为什么：控制消息已直接带 Branch，若允许无身份请求再由代理补写会引入歧义入口。
 
 ## D-049：暂停只能用 `/continue` 解除
 
@@ -157,8 +154,8 @@
 
 ## D-050：执行端点地址下发，命令由 Instrumentation 发送
 
-结论：执行端点的访问方式由 Runtime 交给 control plane，再交给 Instrumentation。命令由 Instrumentation 发给该端点，control plane 不代为执行。
-为什么：Instrumentation 不该自己去读 Runtime 留下的地址文件，也不该让 control plane 替它跑命令。control plane 需要的结果，由 Instrumentation 执行后上报。
+结论：执行端点的访问方式由 Runtime 交给 control plane，再交给 Instrumentation；命令由 Instrumentation 发给该端点，control plane 不代为执行。
+为什么：Instrumentation 不应直接读取 Runtime 留下的地址文件，也不应由 control plane 充当工具执行代理；需要的结果由 Instrumentation 执行后上报。
 
 ## 相关文档
 
@@ -167,5 +164,5 @@
 - [效果管理设计](effect-management.md)：效果与状态
 - [Policy Decisions 设计](policy-decisions.md)：Policy 决策面
 - [Speculation Contract 设计](speculation-contract.md)：契约语义
-- [Agent 接入侧设计](agent-integration.md)：Agent 接入组件与受控路径
-- [控制面设计](control-plane.md)：控制面组件与实现
+- [Agent 接入设计](agent-integration.md)：Agent 接入组件与受控路径
+- [control plane 设计](control-plane.md)：控制面组件与实现

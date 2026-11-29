@@ -1,59 +1,62 @@
 # AScout 文档导航
 
-AScout 文档组织成树：[心智模型](mental-model.md) 是提供全局视角的唯一根文档，其余文档从心智模型中的节点向下展开，承载相应的目标语义、设计与实现细节。尚未收敛的议题先进入仓库根目录的 [Discussion.md](../Discussion.md)，接受后再同步到正式文档。
+AScout 文档以 [心智模型](mental-model.md) 为唯一概念根文档，按概念架构、设计契约、使用指南、开发实现与文献调研组织。待决设计问题集中记录在 [Discussion.md](../Discussion.md)。
 
-## 根文档
+## 顶层概念与架构
 
-- [心智模型](mental-model.md)：**概念层**。先给出 AScout 的定位（定义、问题、目标、边界），再介绍工作模型（可组合的投机执行过程、投机边与 Chance、Policy/Mechanism、Speculation Contract）、支撑模型（Policy Decisions、状态与效果、Speculation Contract）和系统结构（Instrumentation、control plane、Runtime 与核心对象所有权）。
+- [心智模型](mental-model.md)：定位与动机、工作模型与支撑模型鸟瞰、系统结构所有权
+- [设计模型](design-model.md)：Policy / Mechanism / Runtime 抽象分层、7 阶段过程与跨领域约束
+- [架构](architecture.md)：三侧系统边界、控制闭环、`src/` 模块结构与依赖方向
 
-心智模型当前直接展开为：
+## 设计文档（目标语义与契约）
 
-- [问题与目标](problems-and-goals.md)：投机动机、三个缺口（策略孤岛、隔离碎片化、上下层脱节）与 AScout 目标。
-- [设计模型](design-model.md)：抽象概念层。工作模型（可组合的投机执行过程、投机边与 Chance、Policy/Mechanism/Runtime 抽象分层）与支撑模型（Policy Decisions、状态与效果、Speculation Contract），以及跨领域设计约束。
-- [架构](architecture.md)：系统层的 Instrumentation、control plane 和 Runtime 责任与状态边界；runtime proxy 是 Runtime 的接入边界。
-
-心智模型内部先区分工作模型和支撑模型：投机执行过程、Policy/Mechanism、Speculation Contract 与投机边构成工作模型；Policy Decisions、状态与效果、Speculation Contract 构成支撑模型。三者分别对应策略孤岛、隔离碎片化和上下层脱节三个问题。抽象概念模型见 [设计模型](design-model.md)，跨领域设计约束亦在其中。Fidelity 是跨层契约的导出不变量，shadow/replay 是验证和校准基础设施，不另列为独立模型。Policy 的语义对象与决策细节见专门的 [Policy Decisions 设计](design/policy-decisions.md)。Chance 承载多投机之间的组合语义（嵌套、级联失效与信息流约束）。
-
-## 设计文档
-
-1. [Branch 语义设计](design/branch-semantics.md)：Branch 与 Speculative Tree、隔离与通信、Agent 最小感知模型、Workspace/Command 粒度、可见执行环境与输入传播的目标语义。
-2. [设计决策](design/decisions.md)：AScout 核心 Speculative Tree 语义选择的速查手册与原始讨论记录。
-3. [投机执行底座：设计决策](design/speculation-decisions.md)：投机执行底座的已接受语义与理由速查；其中的历史研究分类与当前 Policy Decisions 的整理关系见 [Policy Decisions 设计](design/policy-decisions.md)。
-4. [术语表](design/glossary.md)：每个术语的一句话定义、权威出处，以及两套设计视角之间的术语映射。
-5. [Policy Decisions 设计](design/policy-decisions.md)：Policy 可作出的决策集合、阶段映射、扩展边界与 Mechanism 约束。
-6. [效果管理设计](design/effect-management.md)：世界状态分类、EffectClass、StateDomain、提交屏障与外部效果可见性。
-7. [Speculation Contract 设计](design/speculation-contract.md)：Policy、control plane 与 Runtime 之间的总体语义对齐契约。
-8. [Runtime 设计](design/runtime.md)：Runtime 的动作承载、状态边界和可插拔能力。
-9. [runtime proxy 契约设计](design/runtime-adapter-contract.md)：Runtime 通过 Adapter 面向 control plane 的具体接入契约与校验要求。
-10. [Instrumentation 设计](design/agent-integration.md)：Product Integration、Interposer 与进程内 ASC-Proxy 的责任边界；session 管理由 Product Integration 承担，工具经独立连接进入 Runtime。
-11. [control plane 设计](design/control-plane.md)：control plane 作为 Mechanism 的实现主体，如何把 Contract 落到投机执行的控制路径。
-    - [Policy Engine 设计](design/control-plane/policy-engine.md)：Policy DSL、编译、查询、执行与跨侧交付边界。
+1. [Branch 语义设计](design/branch-semantics.md)：Speculative Tree、Branch/Chance 状态机、隔离、传播与裁决语义
+2. [Policy Decisions 设计](design/policy-decisions.md)：9 类 Decision、阶段依赖、嵌套与 Mechanism 边界
+3. [效果管理设计](design/effect-management.md)：状态域分类、`EffectClass × StateDomain` 交叉纪律与外部效果协调
+4. [Speculation Contract 设计](design/speculation-contract.md)：Policy、control plane 与 Runtime 的语义对齐契约
+5. [Runtime 设计](design/runtime.md)：动作承载、Environment 身份、物化条件与可插拔能力
+6. [runtime proxy 契约设计](design/runtime-adapter-contract.md)：control plane 与 Runtime 之间的线上契约与校验
+7. [Instrumentation 设计](design/agent-integration.md)：Product Integration、Interposer、ASC-Proxy、交互接口与历史整理
+8. [control plane 设计](design/control-plane.md)：Gateway、Coordinator、Ledger、UI Projection 与只读观察
+   - [Policy Engine 设计](design/control-plane/policy-engine.md)：Policy DSL、编译、求值与跨侧边界
+9. [术语表](design/glossary.md)：标准术语定义与出处
+10. [设计决策](design/decisions.md) · [投机执行底座设计决策](design/speculation-decisions.md)：关键设计取舍与理由速查
 
 ## 使用文档
 
-1. [Agent 接入状态](usage/agent-guide.md)：当前可用性和计划中的接入边界。
-2. [试一次 AScout 投机执行（NLE）](usage/try-speculation.md)：从准备 Pi 配置到观察 Promote／Discard 的完整操作说明。
-3. [FAQ](usage/faq.md)：不依赖具体 backend 的目标级问答。
-4. [OpenTelemetry 追踪](usage/tracing.md)：部署接收端、用 Trace ID 查看执行、运行本地端到端验证。
+1. [Agent 接入状态](usage/agent-guide.md)：当前可用范围、恢复运行与计划边界
+2. [试一次 AScout 投机执行（NLE）](usage/try-speculation.md)：环境准备、启动与交互说明
+3. [FAQ](usage/faq.md)：核心概念与语义常见问答
+4. [OpenTelemetry 追踪](usage/tracing.md)：接收端部署、Trace 查看与本地模拟验证
 
-## 开发文档
+## 开发与实现文档
 
-- [版本规划](development/roadmap.md)：各阶段统一名称、目标与验收重点，覆盖 v0.1.0 至 v1.0.0。
+### 规范与规划
+- [版本规划](development/roadmap.md)：v0.1.0 至 v1.0.0 阶段目标与验收重点
+- [编码哲学](development/coding-philosophy.md)：新增与修改代码的准绳与审查清单
+- [开发决策](development/decisions.md)：已确认的工程架构选择与取舍理由
 
-1. [开发决策](development/decisions.md)：已经接受的实现架构选择与当前实现差距。
-2. [首要验证 Workload](development/reference-workload.md)：delayed-choice coding 场景与指标。
-3. [投机执行底座：抽象设计札记](development/spec-exec-abstraction.md)：投机执行底座的论文调研与研究札记。已确定的设计以正式设计文档为准。
-4. [runtime proxy 接入指南](development/runtime-adapter.md)：Runtime 文件系统/进程 Backend 现状、接入责任、实现建议与尚待定义的接口事项。
-5. [Policy Engine 原型](development/policy-engine.md)：实际 YAML 编译、Python 求值接口、示例与当前限制。
-6. [Runtime 生命周期协议](development/runtime-lifecycle.md)：Runtime 生命周期操作、请求/环境身份、多 Backend 组合下的顺序、部分失败、状态聚合与清理责任。
-7. [control plane WebUI](development/web-ui.md)：React + React Flow 界面的行为、开发代理、构建产物嵌入与当前缺口。
-8. [Instrumentation 通用层](development/agent-access.md)：通用接入层的接口、覆盖范围与限制。
-9. [模型输出记录与回放](development/replay.md)：control plane 观察与记录的下层开发说明，涵盖外部回放边界、消息引用和匹配限制。
-10. [编码哲学](development/coding-philosophy.md)：新增与修改代码的通用准绳和审查清单。
+### 控制面、Policy 与接入实现
+- [Policy Engine 原型](development/policy-engine.md)：YAML DSL、Python 求值接口与当前限制
+- [Policy ablation runs](development/policy-ablation.md)：Coding 策略消融实验与配置开关
+- [Instrumentation 通用层](development/agent-access.md)：`instrumentation/core`、Pi 接入、交互与续聊实现
+- [Gateway 实现核查](development/gateway.md)：Gateway 通信边界、接收确认窗口与启停核查
+- [control plane 观察接口](development/observation.md)：观察事件、`events.jsonl`、UI Projection 与结算口径
+- [control plane WebUI](development/web-ui.md)：React + React Flow 界面、开发构建与缺口
+- [投机树绘制参数](development/tree-parameters.md)：树形几何参数、直接连接构造与退化边界
 
-## 状态术语
+### Runtime 与文件系统 Backend
+- [runtime proxy 接入指南](development/runtime-adapter.md)：Backend 接入边界、能力声明与当前实现限制
+- [Runtime 生命周期协议](development/runtime-lifecycle.md)：Environment 身份、多 Backend 组合与 accept 协议
+- [接入独立可执行的 backend](development/executable-backend.md)：独立可执行程序接口规范
+- [文件系统 Backend 当前实现状态](fs-backend/current-state.md)：Overlay/Btrfs 数据面、性能实测与复跑命令
+- [文件系统 Backend 部署建议](fs-backend/deployment.md)：状态目录挂载要求、布局选择与验证
+- [Authority 物化](fs-backend/materialize-proposal.md)：增量写回、路径安全与权限位支持边界
+- [高权限验证](fs-backend/priv-check.md)：`scripts/priv-check.sh` 特权检查说明
 
-- **目标语义**：不依赖具体实现、系统必须满足的行为。
-- **开发决策**：已经接受的实现架构或验证选择。
-- **原型状态**：当前树包含 Pi/NLE 原型闭环，但尚不是经过完整能力验证的通用实现。
-- **已实现**：当前树中同时存在代码和验证证据。文件系统 Backend（overlay/btrfs 数据面）、进程 Backend 与 live accept 已有实现和测试。覆盖范围、已知偏差与需高权限验证的项目见 [文件系统 Backend 当前实现状态](fs-backend/current-state.md)。普通测试与性能基准的命令见 [测试与基准复跑](fs-backend/current-state.md#测试与基准复跑)。
+### 验证与文献调研
+- [首要验证 Workload](development/reference-workload.md)：Coding / NLE 场景、运行范围与基线摘要
+- [测试筛选与复跑](development/test-discussion.md)：故障驱动回归与复跑命令表
+- [模型输出记录与回放](development/replay.md)：外部回放工具边界、匹配规则与验证现状
+- [NLE Runtime 地图可视化](development/nle-map.md)：NLE 地图投影原型
+- [Agent 投机执行调研](survey/Speculative-sur.md) · [投机执行论文证据札记](development/spec-exec-abstraction.md) · [树形绘制参考](survey/tree-rendering-references.md)
