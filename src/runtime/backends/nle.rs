@@ -1,4 +1,3 @@
-
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
@@ -11,7 +10,10 @@ use serde_json::{Value, json};
 use crate::protocol::contract::{
     CommandOutput, EnvironmentState, RuntimeCapabilities, RuntimeTool,
 };
-use crate::runtime::backend::{Backend, BackendError, CancelHandle};
+use crate::runtime::backend::{
+    Backend, BackendAction, BackendActionResult, BackendContext, BackendError, BackendExecution,
+    CancelHandle,
+};
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct NleConfig {
@@ -70,12 +72,21 @@ for line in sys.stdin:
             })
             .unwrap(),
         );
-        backend.establish("world").unwrap();
+        backend.establish(&BackendContext::new("world")).unwrap();
         let cancel = Arc::new(CancelHandle::default());
         let task = std::thread::spawn({
             let backend = backend.clone();
             let cancel = cancel.clone();
-            move || backend.invoke_tool("world", "nle_action", &json!({"action":1}), &cancel)
+            move || {
+                backend.execute(
+                    &BackendContext::new("world"),
+                    BackendAction::InvokeTool {
+                        name: "nle_action",
+                        arguments: &json!({"action":1}),
+                    },
+                    &cancel,
+                )
+            }
         });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !bridge.with_extension("py.started").exists() {
@@ -88,7 +99,7 @@ for line in sys.stdin:
             !task.is_finished(),
             "cancel receipt must not settle the operation"
         );
-        assert!(task.join().unwrap().unwrap_err().cancelled);
+        assert!(task.join().unwrap().err().unwrap().cancelled);
     }
 
     #[test]
@@ -131,27 +142,41 @@ for line in sys.stdin:
             .unwrap()
         };
         let runtime = make();
-        runtime.establish("parent").unwrap();
-        runtime.branch("parent", "child").unwrap();
-        runtime.suspend("child").unwrap();
-        runtime
-            .operate("parent", &["observe".into()], &CancelHandle::default())
-            .unwrap();
-        assert_eq!(runtime.state("parent"), Some(EnvironmentState::Available));
-        assert_eq!(runtime.state("child"), Some(EnvironmentState::Suspended));
-        runtime.resume("child").unwrap();
-        runtime.terminate("parent").unwrap();
-        runtime.cleanup("parent").unwrap();
-        runtime
-            .operate("child", &["observe".into()], &CancelHandle::default())
-            .unwrap();
+        let parent = BackendContext::new(
+            runtime
+                .create_environment(&BackendContext::default())
+                .unwrap(),
+        );
+        let child = BackendContext::new(runtime.branch_environment(&parent, None).unwrap());
+        let observe = |context| {
+            runtime
+                .execute(
+                    context,
+                    BackendAction::ToolContext { name: "nle_action" },
+                    &CancelHandle::default(),
+                )
+                .unwrap()
+                .into_tool()
+                .unwrap();
+        };
+        runtime.suspend(&child).unwrap();
+        observe(&parent);
         assert_eq!(
-            runtime.state("parent"),
+            runtime.state(&parent.environment_id),
+            Some(EnvironmentState::Available)
+        );
+        assert_eq!(
+            runtime.state(&child.environment_id),
+            Some(EnvironmentState::Suspended)
+        );
+        runtime.resume(&child).unwrap();
+        runtime.cleanup_environment(&parent).unwrap();
+        observe(&child);
+        assert_eq!(
+            runtime.state(&parent.environment_id),
             Some(EnvironmentState::Cleaned)
         );
-        runtime
-            .operate("child", &["observe".into()], &CancelHandle::default())
-            .unwrap();
+        observe(&child);
     }
 }
 
@@ -346,17 +371,6 @@ impl NleBackend {
         let response = self.request(json!({"op":"observe", "environment":environment_id}))?;
         Ok(response.get("observation").cloned().unwrap_or(Value::Null))
     }
-
-    fn step(&self, environment_id: &str, action: u64) -> Result<Value, BackendError> {
-        let response =
-            self.request(json!({"op":"operate", "environment":environment_id, "action":action}))?;
-        if response.get("terminated") == Some(&Value::Bool(true))
-            || response.get("truncated") == Some(&Value::Bool(true))
-        {
-            self.set_state(environment_id, EnvironmentState::Terminated);
-        }
-        Ok(response.get("observation").cloned().unwrap_or(Value::Null))
-    }
 }
 
 fn error(error: impl std::fmt::Display) -> BackendError {
@@ -371,7 +385,8 @@ impl Backend for NleBackend {
         Self::capability_declaration()
     }
 
-    fn establish(&self, environment_id: &str) -> Result<(), BackendError> {
+    fn establish(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
         let mut request = json!({"op":"establish", "environment":environment_id});
         if let Some(seed) = self.config.seed {
             request["seed"] = json!(seed);
@@ -381,39 +396,93 @@ impl Backend for NleBackend {
         Ok(())
     }
 
-    fn operate(
+    fn execute(
         &self,
-        environment_id: &str,
-        command: &[String],
+        context: &BackendContext,
+        action: BackendAction<'_>,
         cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        if cancel.is_cancelled() {
-            return Err(BackendError::interrupted());
-        }
-        if command.len() == 1 && command[0] == "observe" {
-            let observation = self.observe(environment_id)?;
-            return Ok(CommandOutput {
-                exit_code: 0,
-                stdout: serde_json::to_string(&observation).map_err(error)?,
-                stderr: String::new(),
-            });
-        }
-        if command.len() != 2 || command[0] != "action" {
-            return Err(BackendError::new(
-                "NLE operate requires ['action', '<integer>']",
-            ));
-        }
-        let action: u64 = command[1]
-            .parse()
-            .map_err(|_| BackendError::new("NLE action must be an integer"))?;
-        let observation = self.step(environment_id, action)?;
-        Ok(CommandOutput {
-            exit_code: 0,
-            stdout: serde_json::to_string(&observation).map_err(error)?,
-            stderr: String::new(),
-        })
+    ) -> Result<BackendActionResult, BackendError> {
+        let id = &context.environment_id;
+        let output = match action {
+            BackendAction::ToolContext { name } => self.tool_context(id, name, cancel),
+            BackendAction::InvokeTool { name, arguments } => {
+                self.invoke_tool(id, name, arguments, cancel)
+            }
+            _ => return Err(action.unsupported()),
+        }?;
+        Ok(BackendActionResult::Tool(BackendExecution::single(
+            self.backend_id(),
+            output,
+        )))
     }
 
+    fn branch(
+        &self,
+        _context: &BackendContext,
+        parent: &str,
+        child: &str,
+    ) -> Result<(), BackendError> {
+        self.request(json!({"op":"branch", "environment":parent, "child":child}))?;
+        self.set_state(child, EnvironmentState::Available);
+        Ok(())
+    }
+
+    fn promote(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
+        self.request(json!({"op":"promote", "environment":environment_id}))?;
+        Ok(())
+    }
+
+    fn suspend(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
+        if self.state(environment_id) != Some(EnvironmentState::Available) {
+            return Err(BackendError::new("NLE environment is not available"));
+        }
+        self.request(json!({"op":"suspend", "environment":environment_id}))?;
+        self.set_state(environment_id, EnvironmentState::Suspended);
+        Ok(())
+    }
+
+    fn resume(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
+        if self.state(environment_id) != Some(EnvironmentState::Suspended) {
+            return Err(BackendError::new("NLE environment is not suspended"));
+        }
+        self.request(json!({"op":"resume", "environment":environment_id}))?;
+        self.set_state(environment_id, EnvironmentState::Available);
+        Ok(())
+    }
+
+    fn terminate(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
+        if matches!(
+            self.state(environment_id),
+            Some(EnvironmentState::Terminated | EnvironmentState::Cleaned)
+        ) {
+            return Ok(());
+        }
+        self.request(json!({"op":"terminate", "environment":environment_id}))?;
+        self.set_state(environment_id, EnvironmentState::Terminated);
+        Ok(())
+    }
+
+    fn cleanup(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
+        self.request(json!({"op":"cleanup", "environment":environment_id}))?;
+        self.set_state(environment_id, EnvironmentState::Cleaned);
+        Ok(())
+    }
+
+    fn state(&self, environment_id: &str) -> Option<EnvironmentState> {
+        self.states.lock().unwrap().get(environment_id).copied()
+    }
+
+    fn environments(&self) -> Vec<String> {
+        self.states.lock().unwrap().keys().cloned().collect()
+    }
+}
+
+impl NleBackend {
     fn tool_context(
         &self,
         environment_id: &str,
@@ -508,60 +577,5 @@ impl Backend for NleBackend {
             stdout: serde_json::to_string(&payload).map_err(error)?,
             stderr: String::new(),
         })
-    }
-
-    fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError> {
-        self.request(json!({"op":"branch", "environment":parent, "child":child}))?;
-        self.set_state(child, EnvironmentState::Available);
-        Ok(())
-    }
-
-    fn promote(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.request(json!({"op":"promote", "environment":environment_id}))?;
-        Ok(())
-    }
-
-    fn suspend(&self, environment_id: &str) -> Result<(), BackendError> {
-        if self.state(environment_id) != Some(EnvironmentState::Available) {
-            return Err(BackendError::new("NLE environment is not available"));
-        }
-        self.request(json!({"op":"suspend", "environment":environment_id}))?;
-        self.set_state(environment_id, EnvironmentState::Suspended);
-        Ok(())
-    }
-
-    fn resume(&self, environment_id: &str) -> Result<(), BackendError> {
-        if self.state(environment_id) != Some(EnvironmentState::Suspended) {
-            return Err(BackendError::new("NLE environment is not suspended"));
-        }
-        self.request(json!({"op":"resume", "environment":environment_id}))?;
-        self.set_state(environment_id, EnvironmentState::Available);
-        Ok(())
-    }
-
-    fn terminate(&self, environment_id: &str) -> Result<(), BackendError> {
-        if matches!(
-            self.state(environment_id),
-            Some(EnvironmentState::Terminated | EnvironmentState::Cleaned)
-        ) {
-            return Ok(());
-        }
-        self.request(json!({"op":"terminate", "environment":environment_id}))?;
-        self.set_state(environment_id, EnvironmentState::Terminated);
-        Ok(())
-    }
-
-    fn cleanup(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.request(json!({"op":"cleanup", "environment":environment_id}))?;
-        self.set_state(environment_id, EnvironmentState::Cleaned);
-        Ok(())
-    }
-
-    fn state(&self, environment_id: &str) -> Option<EnvironmentState> {
-        self.states.lock().unwrap().get(environment_id).copied()
-    }
-
-    fn environments(&self) -> Vec<String> {
-        self.states.lock().unwrap().keys().cloned().collect()
     }
 }

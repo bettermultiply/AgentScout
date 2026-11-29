@@ -45,7 +45,7 @@ print("ok" if data else "fail")
         fs::write(base.join("watch.txt"), b"watch").unwrap();
     }
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let candidates = backend.overlayable_mounts();
     for target in ["/tmp", "/var/tmp"] {
         if !candidates
@@ -153,8 +153,8 @@ print("ok" if data else "fail")
         "sandbox write to ~/.cache reached the host"
     );
     process.cleanup("root").unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn state_directory_is_hidden_inside_sandbox() {
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let state = root.path().join("state");
     let script = format!(
         "test -z \"$(ls -A '{}' 2>/dev/null)\" &&              ! test -e '{}/environments' &&              ! test -e '{}/metadata' &&              ! test -e '{}/snapshots' &&              ! (cd '{}' && touch escape) &&              test -z \"$(ls -A '{}/../state' 2>/dev/null)\" &&              test -z \"$(ls -A /proc/self/root{} 2>/dev/null)\"",
@@ -179,8 +179,8 @@ fn state_directory_is_hidden_inside_sandbox() {
         run_in_environment(&backend, "root", &base, &script),
         "state directory was visible or writable inside the sandbox"
     );
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -190,7 +190,7 @@ fn persistence_failures_are_reported_and_locks_are_released() {
 
     let root = temp();
     let backend = Arc::new(new_overlay_backend(root.path()));
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
 
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
@@ -214,7 +214,7 @@ fn persistence_failures_are_reported_and_locks_are_released() {
     backend.inject_environment_persist_failure(false);
 
     backend.inject_environment_persist_failure(true);
-    let error = backend.suspend("root").unwrap_err();
+    let error = backend.suspend(&BackendContext::new("root")).unwrap_err();
     assert!(
         error
             .message
@@ -249,7 +249,7 @@ fn persistence_failures_are_reported_and_locks_are_released() {
 
     backend.inject_persist_delay(500);
     let worker = backend.clone();
-    let thread = std::thread::spawn(move || worker.suspend("root"));
+    let thread = std::thread::spawn(move || worker.suspend(&BackendContext::new("root")));
     std::thread::sleep(Duration::from_millis(100));
     let start = Instant::now();
     assert_eq!(backend.state("root"), Some(EnvironmentState::Available));
@@ -260,18 +260,18 @@ fn persistence_failures_are_reported_and_locks_are_released() {
     );
     thread.join().unwrap().unwrap();
     backend.inject_persist_delay(0);
-    backend.resume("root").unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
 fn corrupt_operations_metadata_is_isolated() {
     let root = temp();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
     drop(backend);
     let operations = root.path().join("state/metadata/operations.json");
     fs::write(&operations, b"{not-json").unwrap();
@@ -299,9 +299,9 @@ fn corrupt_operations_metadata_is_isolated() {
 fn corrupt_operations_metadata_fails_closed_when_isolation_fails() {
     let root = temp();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
     drop(backend);
 
     let operations = root.path().join("state/metadata/operations.json");
@@ -348,7 +348,7 @@ fn overlapping_state_directory_is_rejected_by_default() {
         return;
     }
     let error = backend
-        .establish("root")
+        .establish(&BackendContext::new("root"))
         .expect_err("overlapping state directory must be rejected by default");
     let state_path = backend.config.state_directory.display().to_string();
     assert!(
@@ -412,7 +412,7 @@ fn default_config_starts_when_state_directory_is_outside_isolated_mounts() {
         "chosen state layout must not overlap: {:?}",
         backend.state_overlap_mounts()
     );
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let workspace_mount = mount_for(&backend, "root", &base);
     let launch = AgentLaunch {
         command: "/bin/true".into(),
@@ -436,8 +436,8 @@ fn default_config_starts_when_state_directory_is_outside_isolated_mounts() {
         )),
         "launch fragment must overlay the workspace mount"
     );
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -446,7 +446,7 @@ fn home_cache_and_config_writes_stay_in_home_upper() {
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let home = root.path().join("home");
     fs::create_dir_all(&home).unwrap();
     {
@@ -493,8 +493,8 @@ fn home_cache_and_config_writes_stay_in_home_upper() {
         upper_at(&backend, "root", &config).exists(),
         "~/.config write did not reach the /home branch upper"
     );
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -503,7 +503,7 @@ fn writes_outside_cwd_reach_branch_uppers_not_host() {
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let candidates = backend.overlayable_mounts();
     for target in ["/tmp", "/var/tmp", "/srv"] {
         if !candidates
@@ -538,6 +538,6 @@ fn writes_outside_cwd_reach_branch_uppers_not_host() {
     assert!(upper_for("/var/tmp").join(&token).exists());
     assert!(upper_for("/srv").join(&token).exists());
     drop(state);
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }

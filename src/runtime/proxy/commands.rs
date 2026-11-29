@@ -1,12 +1,14 @@
 use super::*;
-use std::sync::Condvar;
-use crate::protocol::contract::{EnvironmentState, ExecutionAccess};
-use crate::runtime::backend::{BackendContext, BackendError, CancelHandle};
+use crate::protocol::contract::ExecutionAccess;
+use crate::runtime::backend::{
+    BackendAction, BackendActionResult, BackendContext, BackendError, CancelHandle,
+};
 use crate::runtime::execution_wire::{self as wire, Body, Message};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{BufReader, Seek, SeekFrom, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Deserialize)]
@@ -43,56 +45,58 @@ enum Request {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Fake;
+    use crate::runtime::backend::{Backend, BackendExecution};
+    use crate::runtime::coordination::Control;
+
+    #[derive(Default)]
+    struct Fake(Mutex<HashMap<String, EnvironmentState>>);
+    impl Fake {
+        fn set(
+            &self,
+            context: &BackendContext,
+            state: EnvironmentState,
+        ) -> Result<(), BackendError> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(context.environment_id.clone(), state);
+            Ok(())
+        }
+    }
     impl Backend for Fake {
         fn environments(&self) -> Vec<String> {
-            vec!["environment".into()]
+            self.0.lock().unwrap().keys().cloned().collect()
         }
-        fn establish(&self, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
-            Ok(())
-        }
-        fn operate(
-            &self,
-            _: &str,
-            _: &[String],
-            _: &CancelHandle,
-        ) -> Result<crate::protocol::contract::CommandOutput, crate::runtime::backend::BackendError>
-        {
-            unreachable!()
+        fn establish(&self, context: &BackendContext) -> Result<(), BackendError> {
+            self.set(context, EnvironmentState::Available)
         }
         fn state(&self, environment: &str) -> Option<EnvironmentState> {
-            Some(if environment == "target" {
-                EnvironmentState::Suspended
-            } else {
-                EnvironmentState::Available
-            })
+            self.0.lock().unwrap().get(environment).copied()
         }
-        fn suspend(&self, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
-            Ok(())
+        fn suspend(&self, context: &BackendContext) -> Result<(), BackendError> {
+            self.set(context, EnvironmentState::Suspended)
         }
-        fn resume(&self, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
-            Ok(())
+        fn resume(&self, context: &BackendContext) -> Result<(), BackendError> {
+            self.set(context, EnvironmentState::Available)
         }
-        fn terminate(&self, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
-            Ok(())
+        fn terminate(&self, context: &BackendContext) -> Result<(), BackendError> {
+            self.set(context, EnvironmentState::Terminated)
         }
-        fn cleanup(&self, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
-            Ok(())
+        fn cleanup(&self, context: &BackendContext) -> Result<(), BackendError> {
+            self.set(context, EnvironmentState::Cleaned)
         }
-        fn branch(&self, _: &str, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
-            Ok(())
+        fn branch(&self, context: &BackendContext, _: &str, _: &str) -> Result<(), BackendError> {
+            self.establish(context)
         }
-        fn promote(&self, _: &str) -> Result<(), crate::runtime::backend::BackendError> {
-            Ok(())
-        }
-        fn invoke_tool(
+        fn execute(
             &self,
-            _: &str,
-            _: &str,
-            arguments: &Value,
+            _: &BackendContext,
+            action: BackendAction<'_>,
             cancel: &CancelHandle,
-        ) -> Result<crate::protocol::contract::CommandOutput, crate::runtime::backend::BackendError>
-        {
+        ) -> Result<BackendActionResult, BackendError> {
+            let BackendAction::InvokeTool { arguments, .. } = action else {
+                return Err(action.unsupported());
+            };
             cancel.output(json!({"content":[{"type":"text","text":"partial"}]}));
             if arguments["block"] == true {
                 while !cancel.is_cancelled() {
@@ -100,15 +104,18 @@ mod tests {
                 }
                 return Err(BackendError::interrupted());
             }
-            Ok(crate::protocol::contract::CommandOutput {
-                exit_code: 0,
-                stdout: "{\"result\":\"done\"}".into(),
-                stderr: String::new(),
-            })
+            Ok(BackendActionResult::Tool(BackendExecution::single(
+                self.backend_id(),
+                crate::protocol::contract::CommandOutput {
+                    exit_code: 0,
+                    stdout: "{\"result\":\"done\"}".into(),
+                    stderr: String::new(),
+                },
+            )))
         }
     }
-    fn call(commands: &Commands, request: Value) -> Vec<Value> {
-        let mut socket = UnixStream::connect(commands.access("environment").address).unwrap();
+    fn call(commands: &Commands, environment: &str, request: Value) -> Vec<Value> {
+        let mut socket = UnixStream::connect(commands.access(environment).address).unwrap();
         send(&mut socket, &request).unwrap();
         let mut events = Vec::new();
         let mut reader = BufReader::new(socket);
@@ -126,28 +133,34 @@ mod tests {
     }
     #[test]
     fn operation_identity_output_and_retirement_are_enforced() {
-        let runtime = Arc::new(BaseRuntime::new("test", Arc::new(Fake)));
-        runtime.establish("environment").unwrap();
+        let runtime = Arc::new(BaseRuntime::new("test", Arc::new(Fake::default())));
+        let environment = runtime
+            .create_environment(&BackendContext::default())
+            .unwrap();
         let commands = Commands::start(runtime).unwrap();
-        let request = |n| json!({"command":"execute","request_id":format!("req-{n}"),"operation_id":format!("op-{n}"),"environment_id":"environment","tool":"fake","arguments":{}});
+        let request = |n| json!({"command":"execute","request_id":format!("req-{n}"),"operation_id":format!("op-{n}"),"environment_id":environment,"tool":"fake","arguments":{}});
         let mut wrong = request(1);
         wrong["operation_id"] = json!("other");
         wrong["command"] = json!("cancel");
-        assert_eq!(call(&commands, wrong)[0]["event"], "rejected");
+        assert_eq!(call(&commands, &environment, wrong)[0]["event"], "rejected");
         for n in 1..1300 {
-            let events = call(&commands, request(n));
+            let events = call(&commands, &environment, request(n));
             assert_eq!(events[0]["event"], "accepted");
             assert_eq!(events[1]["event"], "output");
             assert_eq!(events[2]["event"], "terminal");
             assert_eq!(
                 call(
                     &commands,
-                    json!({"command":"confirm","operation_id":format!("op-{n}"),"environment_id":"environment"})
+                    &environment,
+                    json!({"command":"confirm","operation_id":format!("op-{n}"),"environment_id":environment})
                 )[0]["event"],
                 "confirmed"
             );
         }
-        assert_eq!(call(&commands, request(1))[0]["event"], "rejected");
+        assert_eq!(
+            call(&commands, &environment, request(1))[0]["event"],
+            "rejected"
+        );
         assert!(commands.entries.lock().unwrap().entries.len() < 300);
     }
     #[test]
@@ -157,9 +170,14 @@ mod tests {
         };
         use std::{sync::mpsc, time::Duration};
 
-        let runtime = Arc::new(BaseRuntime::new("test", Arc::new(Fake)));
-        runtime.establish("environment").unwrap();
-        runtime.establish("target").unwrap();
+        let runtime = Arc::new(BaseRuntime::new("test", Arc::new(Fake::default())));
+        let environment = runtime
+            .create_environment(&BackendContext::default())
+            .unwrap();
+        let target = runtime
+            .create_environment(&BackendContext::default())
+            .unwrap();
+        runtime.suspend(&BackendContext::new(&target)).unwrap();
         let (out, _) = mpsc::channel();
         let shared = Arc::new(Shared {
             commands: Some(Commands::start(runtime.clone()).unwrap()),
@@ -170,31 +188,43 @@ mod tests {
             known: Mutex::default(),
         });
         let commands = shared.commands.as_ref().unwrap();
-        let mut socket = UnixStream::connect(commands.access("environment").address).unwrap();
+        let mut socket = UnixStream::connect(commands.access(&environment).address).unwrap();
         let timeout = Duration::from_secs(5);
         socket.set_read_timeout(Some(timeout)).unwrap();
-        send(&mut socket, &json!({
-            "command": "execute", "request_id": "tool-request", "operation_id": "tool-op",
-            "environment_id": "environment", "tool": "fake", "arguments": {"block": true}
-        })).unwrap();
+        send(
+            &mut socket,
+            &json!({
+                "command": "execute", "request_id": "tool-request", "operation_id": "tool-op",
+                "environment_id": environment, "tool": "fake", "arguments": {"block": true}
+            }),
+        )
+        .unwrap();
         let mut reader = BufReader::new(socket);
-        assert_eq!(wire::read(&mut reader, false).unwrap().meta["event"], "accepted");
-        assert_eq!(wire::read(&mut reader, false).unwrap().meta["event"], "output");
+        assert_eq!(
+            wire::read(&mut reader, false).unwrap().meta["event"],
+            "accepted"
+        );
+        assert_eq!(
+            wire::read(&mut reader, false).unwrap().meta["event"],
+            "output"
+        );
         let entry = commands.entries.lock().unwrap().entries
-            [&("environment".into(), "tool-op".into())]
+            [&(environment.clone(), "tool-op".into())]
             .clone();
         let request = OperationRequest {
             trace_context: None,
             request_id: "accept".into(),
             generation: 0,
-            environment_id: "target".into(),
+            environment_id: target.clone(),
             operation: Operation::AcceptEnvironment {
-                source_environment_id: "environment".into(),
+                source_environment_id: environment.clone(),
                 full: false,
-                part: Some(PartSelection::Results { results: vec![PartResult {
-                    id: "notification".into(),
-                    files: Vec::new(),
-                }] }),
+                part: Some(PartSelection::Results {
+                    results: vec![PartResult {
+                        id: "notification".into(),
+                        files: Vec::new(),
+                    }],
+                }),
                 target_suspended: true,
             },
             task_id: None,
@@ -203,8 +233,9 @@ mod tests {
         let execution = std::thread::spawn({
             let shared = shared.clone();
             let request = request.clone();
+            let target = target.clone();
             move || {
-                let result = shared.execute("target", &request, &CancelHandle::default());
+                let result = shared.execute(&target, &request, &CancelHandle::default());
                 let _ = send_result.send(result);
             }
         });
@@ -213,48 +244,75 @@ mod tests {
         entry.cancel.cancel();
         execution.join().unwrap();
         let assert_accepted = |result: crate::protocol::contract::OperationResult| {
-            assert_eq!(result.status, ResultStatus::Completed, "{:?}", result.reason);
+            assert_eq!(
+                result.status,
+                ResultStatus::Completed,
+                "{:?}",
+                result.reason
+            );
             let receipt = result.filesystem.unwrap();
-            assert_eq!(receipt.acceptance, Some(Acceptance::PartResults {
-                results: vec!["notification".into()],
-            }));
+            assert_eq!(
+                receipt.acceptance,
+                Some(Acceptance::PartResults {
+                    results: vec!["notification".into()],
+                })
+            );
             assert!(!receipt.confirmation.published);
         };
         assert_accepted(result.expect("acceptance waited for the source command"));
         assert!(!source_finished);
-        assert_eq!(wire::read(&mut reader, false).unwrap().meta["status"], "cancelled");
+        assert_eq!(
+            wire::read(&mut reader, false).unwrap().meta["status"],
+            "cancelled"
+        );
 
         {
-            let _control = shared.runtime.admit_control(["environment".into()]).unwrap();
-            assert_accepted(shared.execute("target", &request, &CancelHandle::default()));
+            let _control = shared
+                .runtime
+                .control([environment.as_str()], Control::Exclusive)
+                .unwrap();
+            assert_accepted(shared.execute(&target, &request, &CancelHandle::default()));
         }
-        let _command = commands.pause_admission(&["environment"]).unwrap();
-        assert_accepted(shared.execute("target", &request, &CancelHandle::default()));
+        let _command = shared
+            .runtime
+            .control([environment.as_str()], Control::Drain)
+            .unwrap();
+        assert_accepted(shared.execute(&target, &request, &CancelHandle::default()));
         for (full, part) in [
             (true, None),
             (false, Some(PartSelection::Scopes(vec![]))),
-            (false, Some(PartSelection::Results {
-                results: vec![PartResult { id: "file".into(), files: vec!["/file".into()] }],
-            })),
+            (
+                false,
+                Some(PartSelection::Results {
+                    results: vec![PartResult {
+                        id: "file".into(),
+                        files: vec!["/file".into()],
+                    }],
+                }),
+            ),
         ] {
             let request = OperationRequest {
                 operation: Operation::AcceptEnvironment {
-                    source_environment_id: "environment".into(),
+                    source_environment_id: environment.clone(),
                     full,
                     part,
                     target_suspended: true,
                 },
                 ..request.clone()
             };
-            let result = shared.execute("target", &request, &CancelHandle::default());
+            let result = shared.execute(&target, &request, &CancelHandle::default());
             assert_eq!(result.status, ResultStatus::Failed);
-            assert_eq!(result.reason.as_deref(), Some("environment execution is already gated"));
+            assert_eq!(
+                result.reason.as_deref(),
+                Some("environment execution is already gated")
+            );
         }
     }
 
     #[test]
     fn cancellation_fences_admission_until_writers_stop_and_old_generation_stays_dead() {
         struct Draining {
+            backend: Fake,
             entered: std::sync::Barrier,
             release: std::sync::Barrier,
             executing: std::sync::Barrier,
@@ -262,65 +320,65 @@ mod tests {
         }
         impl Backend for Draining {
             fn environments(&self) -> Vec<String> {
-                Fake.environments()
+                self.backend.environments()
             }
-            fn establish(&self, e: &str) -> Result<(), crate::runtime::backend::BackendError> {
-                Fake.establish(e)
-            }
-            fn operate(
+            fn establish(
                 &self,
-                e: &str,
-                a: &[String],
-                c: &CancelHandle,
-            ) -> Result<
-                crate::protocol::contract::CommandOutput,
-                crate::runtime::backend::BackendError,
-            > {
-                Fake.operate(e, a, c)
+                e: &BackendContext,
+            ) -> Result<(), crate::runtime::backend::BackendError> {
+                self.backend.establish(e)
             }
             fn state(&self, e: &str) -> Option<EnvironmentState> {
-                Fake.state(e)
+                self.backend.state(e)
             }
-            fn suspend(&self, e: &str) -> Result<(), crate::runtime::backend::BackendError> {
-                Fake.suspend(e)
+            fn suspend(
+                &self,
+                e: &BackendContext,
+            ) -> Result<(), crate::runtime::backend::BackendError> {
+                self.backend.suspend(e)
             }
-            fn resume(&self, e: &str) -> Result<(), crate::runtime::backend::BackendError> {
-                Fake.resume(e)
+            fn resume(
+                &self,
+                e: &BackendContext,
+            ) -> Result<(), crate::runtime::backend::BackendError> {
+                self.backend.resume(e)
             }
-            fn terminate(&self, e: &str) -> Result<(), crate::runtime::backend::BackendError> {
-                Fake.terminate(e)
+            fn terminate(
+                &self,
+                e: &BackendContext,
+            ) -> Result<(), crate::runtime::backend::BackendError> {
+                self.backend.terminate(e)
             }
-            fn cleanup(&self, e: &str) -> Result<(), crate::runtime::backend::BackendError> {
-                Fake.cleanup(e)
+            fn cleanup(
+                &self,
+                e: &BackendContext,
+            ) -> Result<(), crate::runtime::backend::BackendError> {
+                self.backend.cleanup(e)
             }
             fn branch(
                 &self,
-                e: &str,
-                c: &str,
-            ) -> Result<(), crate::runtime::backend::BackendError> {
-                Fake.branch(e, c)
+                context: &BackendContext,
+                parent: &str,
+                child: &str,
+            ) -> Result<(), BackendError> {
+                self.backend.branch(context, parent, child)
             }
-            fn promote(&self, e: &str) -> Result<(), crate::runtime::backend::BackendError> {
-                Fake.promote(e)
-            }
-            fn invoke_tool(
+            fn execute(
                 &self,
-                e: &str,
-                t: &str,
-                a: &Value,
-                c: &CancelHandle,
-            ) -> Result<
-                crate::protocol::contract::CommandOutput,
-                crate::runtime::backend::BackendError,
-            > {
-                if a["wait"] == true {
+                context: &BackendContext,
+                action: BackendAction<'_>,
+                cancel: &CancelHandle,
+            ) -> Result<BackendActionResult, BackendError> {
+                if let BackendAction::InvokeTool { arguments, .. } = action
+                    && arguments["wait"] == true
+                {
                     self.executing.wait();
-                    while !c.is_cancelled() {
+                    while !cancel.is_cancelled() {
                         std::thread::yield_now();
                     }
-                    return Err(crate::runtime::backend::BackendError::interrupted());
+                    return Err(BackendError::interrupted());
                 }
-                Fake.invoke_tool(e, t, a, c)
+                self.backend.execute(context, action, cancel)
             }
             fn cancel_tool_writers(
                 &self,
@@ -337,36 +395,43 @@ mod tests {
             }
         }
         let backend = Arc::new(Draining {
+            backend: Fake::default(),
             entered: std::sync::Barrier::new(2),
             release: std::sync::Barrier::new(2),
             executing: std::sync::Barrier::new(2),
             drains: std::sync::atomic::AtomicUsize::new(0),
         });
         let runtime = Arc::new(BaseRuntime::new("test", backend.clone()));
-        runtime.establish("environment").unwrap();
+        let environment = runtime
+            .create_environment(&BackendContext::default())
+            .unwrap();
         let commands = Arc::new(Commands::start(runtime).unwrap());
         let active = std::thread::spawn({
             let commands = commands.clone();
+            let environment = environment.clone();
             move || {
                 call(
                     &commands,
-                    json!({"command":"execute","request_id":"req-4","operation_id":"active","environment_id":"environment","tool":"fake","arguments":{"wait":true}}),
+                    &environment,
+                    json!({"command":"execute","request_id":"req-4","operation_id":"active","environment_id":environment,"tool":"fake","arguments":{"wait":true}}),
                 )
             }
         });
         backend.executing.wait();
         let cancel = std::thread::spawn({
             let commands = commands.clone();
+            let environment = environment.clone();
             move || {
                 call(
                     &commands,
-                    json!({"command":"cancel_environment","operation_id":"cancel","environment_id":"environment"}),
+                    &environment,
+                    json!({"command":"cancel_environment","operation_id":"cancel","environment_id":environment}),
                 )
             }
         });
         backend.entered.wait();
-        let execute = |n, generation| json!({"command":"execute","request_id":format!("req-{n}"),"operation_id":format!("op-{n}"),"environment_id":"environment","generation":generation,"tool":"fake","arguments":{}});
-        let during = call(&commands, execute(1, 0));
+        let execute = |n, generation| json!({"command":"execute","request_id":format!("req-{n}"),"operation_id":format!("op-{n}"),"environment_id":environment,"generation":generation,"tool":"fake","arguments":{}});
+        let during = call(&commands, &environment, execute(1, 0));
         backend.release.wait();
         assert_eq!(
             active.join().unwrap().last().unwrap()["status"],
@@ -378,25 +443,26 @@ mod tests {
             "execution escaped Environment cancellation during writer drain"
         );
         assert_eq!(
-            call(&commands, execute(1, 1))[0]["event"],
+            call(&commands, &environment, execute(1, 1))[0]["event"],
             "rejected",
             "failed writer cleanup must keep admission closed"
         );
         let retried = call(
             &commands,
-            json!({"command":"cancel_environment","operation_id":"cancel-retry","environment_id":"environment"}),
+            &environment,
+            json!({"command":"cancel_environment","operation_id":"cancel-retry","environment_id":environment}),
         );
         assert_eq!(
             retried[0]["generation"], 1,
             "cleanup retry must retain the same generation"
         );
         assert_eq!(
-            call(&commands, execute(2, 0))[0]["event"],
+            call(&commands, &environment, execute(2, 0))[0]["event"],
             "rejected",
             "delayed old work must not revive"
         );
         assert_eq!(
-            call(&commands, execute(3, 1))[0]["event"],
+            call(&commands, &environment, execute(3, 1))[0]["event"],
             "accepted",
             "surviving authority can start a new task"
         );
@@ -407,7 +473,7 @@ struct Entry {
     output: Mutex<Option<Replay>>,
     id: String,
     request: [u8; 32],
-    cancel: Arc<CancelHandle>,
+    cancel: CancelHandle,
     terminal: Mutex<Option<Message>>,
     ready: Condvar,
 }
@@ -428,10 +494,6 @@ impl Replay {
 
 #[derive(Default)]
 struct Table {
-    generations: HashMap<String, u64>,
-    paused: std::collections::HashSet<String>,
-    cancelling: std::collections::HashSet<String>,
-    draining: std::collections::HashSet<String>,
     entries: HashMap<(String, String), Arc<Entry>>,
     seen: HashMap<String, super::seen_requests::SeenRequests>,
 }
@@ -475,44 +537,6 @@ impl Commands {
             listener: Some(listener_thread),
         })
     }
-    pub(super) fn pause_admission<'a>(
-        &'a self,
-        environments: &[&str],
-    ) -> Result<PausedAdmission<'a>, &'static str> {
-        let mut table = self.entries.lock().unwrap();
-        let unique: std::collections::HashSet<_> = environments.iter().copied().collect();
-        if unique.len() != environments.len()
-            || unique.iter().any(|id| table.paused.contains(*id) || table.cancelling.contains(*id))
-        {
-            return Err("environment execution is already gated");
-        }
-        let environments: Vec<_> = environments.iter().map(|id| (*id).to_owned()).collect();
-        table.paused.extend(environments.iter().cloned());
-        Ok(PausedAdmission {
-            commands: self,
-            environments,
-        })
-    }
-
-    pub(super) fn pause_for_cleanup(
-        &self,
-        environment: &str,
-    ) -> Result<PausedAdmission<'_>, &'static str> {
-        let mut table = self.entries.lock().unwrap();
-        if table.draining.contains(environment) || !table.paused.insert(environment.to_owned()) {
-            return Err("environment execution is already gated");
-        }
-        for ((owner, _), entry) in &table.entries {
-            if owner == environment {
-                entry.cancel.cancel();
-            }
-        }
-        Ok(PausedAdmission {
-            commands: self,
-            environments: vec![environment.to_owned()],
-        })
-    }
-
     pub(super) fn access(&self, environment: &str) -> ExecutionAccess {
         ExecutionAccess {
             transport: "unix-json-lines".into(),
@@ -535,43 +559,6 @@ impl Commands {
         }
     }
 }
-pub(super) struct PausedAdmission<'a> {
-    commands: &'a Commands,
-    environments: Vec<String>,
-}
-
-impl PausedAdmission<'_> {
-    pub(super) fn wait(&self, environment: &str) {
-        let active: Vec<_> = self
-            .commands
-            .entries
-            .lock()
-            .unwrap()
-            .entries
-            .iter()
-            .filter(|((owner, _), _)| owner == environment)
-            .map(|(_, entry)| entry.clone())
-            .collect();
-        for entry in active {
-            drop(
-                entry
-                    .ready
-                    .wait_while(entry.terminal.lock().unwrap(), |value| value.is_none())
-                    .unwrap(),
-            );
-        }
-    }
-}
-
-impl Drop for PausedAdmission<'_> {
-    fn drop(&mut self) {
-        let mut table = self.commands.entries.lock().unwrap();
-        for environment in &self.environments {
-            table.paused.remove(environment);
-        }
-    }
-}
-
 impl Drop for Commands {
     fn drop(&mut self) {
         self.stop();
@@ -605,10 +592,14 @@ fn serve(
         Ok(header) => header,
         Err(error) => return reject(&mut stream, &error),
     };
-    let carrier = meta.as_object_mut().and_then(|fields| fields.remove("trace_context"))
+    let carrier = meta
+        .as_object_mut()
+        .and_then(|fields| fields.remove("trace_context"))
         .and_then(|value| serde_json::from_value::<crate::telemetry::Carrier>(value).ok());
     let span = tracing::info_span!(target: "ascout_otel", "ascout.runtime.tool_rpc");
-    if let Some(carrier) = carrier { crate::telemetry::parent(&span, carrier.context()); }
+    if let Some(carrier) = carrier {
+        crate::telemetry::parent(&span, carrier.context());
+    }
     let _entered = span.enter();
     let request: Request = match serde_json::from_value(meta.clone()) {
         Ok(request) => request,
@@ -665,60 +656,21 @@ fn serve(
     if stopped.load(Ordering::Acquire) {
         return reject(&mut stream, &"Runtime is shutting down");
     }
-    let guard = match runtime.enter_operation() {
-        Ok(guard) => guard,
-        Err(reason) => return reject(&mut stream, &reason),
-    };
     match request {
         Request::CancelEnvironment { .. } => {
-            let owner = environment.clone();
-            let active: Vec<_> = {
-                let mut table = entries.lock().unwrap();
-                if table.paused.contains(&owner) || !table.draining.insert(owner.clone()) {
-                    return send(
-                        &mut stream,
-                        &json!({"event":"rejected","reason":"Environment cancellation in progress"}),
-                    );
-                }
-                if table.cancelling.insert(owner.clone()) {
-                    *table.generations.entry(owner.clone()).or_default() += 1;
-                }
-                table
-                    .entries
-                    .iter()
-                    .filter(|((env, _), _)| env == environment)
-                    .map(|(_, entry)| entry.clone())
-                    .collect()
+            let context = BackendContext {
+                operation_id: key.1,
+                ..BackendContext::new(&key.0)
             };
-            for entry in &active {
-                entry.cancel.cancel();
-            }
-            for entry in &active {
-                drop(
-                    entry
-                        .ready
-                        .wait_while(entry.terminal.lock().unwrap(), |value| value.is_none())
-                        .unwrap(),
-                );
-            }
-            match runtime.cancel_tool_writers(&BackendContext::new(environment)) {
-                Ok(()) => {
-                    let mut table = entries.lock().unwrap();
-                    table.draining.remove(&owner);
-                    table.cancelling.remove(&owner);
-                    let generation = table.generations[&owner];
-                    send(
-                        &mut stream,
-                        &json!({"event":"terminal","status":"cancelled","generation":generation}),
-                    )
-                }
-                Err(error) => {
-                    entries.lock().unwrap().draining.remove(&owner);
-                    send(
-                        &mut stream,
-                        &json!({"event":"rejected","reason":error.to_string()}),
-                    )
-                }
+            match runtime.cancel_environment(&context) {
+                Ok(generation) => send(
+                    &mut stream,
+                    &json!({"event":"terminal","status":"cancelled","generation":generation}),
+                ),
+                Err(error) => send(
+                    &mut stream,
+                    &json!({"event":"rejected","reason":error.to_string()}),
+                ),
             }
         }
         Request::Execute {
@@ -743,20 +695,24 @@ fn serve(
                     &json!({"event":"rejected","reason":"exactly one supported operation or declared tool is required"}),
                 );
             }
-            let (entry, fresh) = {
+            let context = BackendContext {
+                environment_id: key.0.clone(),
+                operation_id: key.1.clone(),
+                tool_call_id: context
+                    .get("tool_call_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                generation,
+                task_id: context
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                ..Default::default()
+            };
+            let (entry, admission) = {
                 let mut table = entries.lock().unwrap();
                 if stopped.load(Ordering::Acquire) {
                     return reject(&mut stream, &"Runtime is shutting down");
-                }
-                let owner = key.0.clone();
-                if table.paused.contains(&owner)
-                    || table.cancelling.contains(&owner)
-                    || generation != *table.generations.get(&owner).unwrap_or(&0)
-                {
-                    return send(
-                        &mut stream,
-                        &json!({"event":"rejected","reason":"Environment execution generation is cancelled or cancellation is in progress"}),
-                    );
                 }
                 if let Some(entry) = table.entries.get(&key) {
                     if entry.request != fingerprint {
@@ -765,7 +721,7 @@ fn serve(
                             &json!({"event":"rejected","reason":"operation identity reused with different content"}),
                         );
                     }
-                    (entry.clone(), false)
+                    (entry.clone(), None)
                 } else {
                     let Table { entries, seen, .. } = &mut *table;
                     let seen = seen.entry(key.0.clone()).or_default();
@@ -778,6 +734,17 @@ fn serve(
                     if let Some(reason) = seen.admission_error(&request_id) {
                         return send(&mut stream, &json!({"event":"rejected","reason":reason}));
                     }
+                    let cancel = CancelHandle::default();
+                    let admission =
+                        match runtime.admit_execution(context, Some(generation), &cancel) {
+                            Ok(admission) => admission,
+                            Err(error) => {
+                                return send(
+                                    &mut stream,
+                                    &json!({"event":"rejected","reason":error.to_string()}),
+                                );
+                            }
+                        };
                     entries.retain(|(environment, _), entry| {
                         environment != &key.0 || seen.get(&entry.id).is_some()
                     });
@@ -786,7 +753,7 @@ fn serve(
                         output: Mutex::new(None),
                         id: request_id,
                         request: fingerprint,
-                        cancel: Arc::new(CancelHandle::default()),
+                        cancel,
                         terminal: Mutex::new(None),
                         ready: Condvar::new(),
                     });
@@ -811,56 +778,29 @@ fn serve(
                         Ok(())
                     });
                     table.entries.insert(key.clone(), entry.clone());
-                    (entry, true)
+                    (entry, Some(admission))
                 }
             };
-            if !fresh {
-                drop(body);
-            } else {
+            if let Some(admission) = admission {
                 let entry = entry.clone();
-                let environment = key.0.clone();
-                let operation = key.1.clone();
                 let trace_context = crate::telemetry::current();
                 std::thread::spawn(move || {
                     let span = tracing::info_span!(target: "ascout_otel", "ascout.runtime.tool_execute", result = tracing::field::Empty);
                     crate::telemetry::parent(&span, trace_context);
                     let _entered = span.enter();
-                    let _guard = guard;
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        if entry.cancel.is_cancelled() {
-                            Err(crate::runtime::backend::BackendError::interrupted())
-                        } else if runtime.state(&environment) != Some(EnvironmentState::Available) {
-                            Err(crate::runtime::backend::BackendError::new(
-                                "Environment is not available",
-                            ))
-                        } else {
-                            let context = BackendContext {
-                                environment_id: environment,
-                                operation_id: operation,
-                                tool_call_id: context
-                                    .get("tool_call_id")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                generation,
-                                task_id: context
-                                    .get("task_id")
-                                    .and_then(Value::as_str)
-                                    .map(str::to_owned),
-                                ..Default::default()
-                            };
                             if let Some(operation) = environment_operation {
-                                runtime.environment_operation(
-                                    &context,
-                                    &operation,
-                                    &Message { meta: arguments, body },
-                                    &entry.cancel,
-                                ).map(|mut message| {
+                                runtime.execute_admitted(
+                                    admission,
+                                    BackendAction::EnvironmentOperation { operation: &operation, arguments: &Message { meta: arguments, body } },
+                                ).and_then(BackendActionResult::into_environment).map(|mut message| {
                                     message.meta["event"] = "terminal".into();
                                     message.meta["status"] = "succeeded".into();
                                     message
                                 })
                             } else {
-                                runtime.invoke_tool_with_context(&context, &tool, &arguments, &entry.cancel)
+                                runtime.execute_admitted(admission, BackendAction::InvokeTool { name: &tool, arguments: &arguments })
+                                    .and_then(BackendActionResult::into_tool)
                                     .and_then(|execution| {
                                         let output = execution.single_output().ok_or_else(|| BackendError::new("ambiguous backend output"))?;
                                         let encode = || -> std::io::Result<Message> {
@@ -876,15 +816,18 @@ fn serve(
                                         encode().map_err(|error| BackendError::new(error.to_string()))
                                     })
                             }
-                        }
                     }))
                     .unwrap_or_else(|_| Err(BackendError::new("backend panicked during execution")));
                     let terminal = result.unwrap_or_else(|error| {
                         json!({"event":"terminal","status":if error.cancelled { "cancelled" } else if error.error_category == "timed_out" { "timed_out" } else { "failed" },"error_category":error.error_category,"reason":error.to_string()}).into()
                     });
-                    if let Some(status @ ("succeeded" | "cancelled" | "timed_out" | "failed")) = terminal.meta["status"].as_str() {
+                    if let Some(status @ ("succeeded" | "cancelled" | "timed_out" | "failed")) =
+                        terminal.meta["status"].as_str()
+                    {
                         span.record("result", status);
-                        if matches!(status, "timed_out" | "failed") { crate::telemetry::finish(&span, &Err::<(), _>(())); }
+                        if matches!(status, "timed_out" | "failed") {
+                            crate::telemetry::finish(&span, &Err::<(), _>(()));
+                        }
                     }
                     *entry.terminal.lock().unwrap() = Some(terminal);
                     entry.ready.notify_all();

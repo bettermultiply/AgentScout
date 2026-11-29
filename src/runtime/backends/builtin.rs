@@ -16,13 +16,13 @@ use crate::{
 pub fn resolve(kind: &str, config: &Value) -> Result<BackendImplementation, Box<dyn Error>> {
     use BackendInterface::{Environment, Filesystem};
     let mut interfaces = vec![Environment];
-    let (capabilities, create): (_, Box<dyn FnOnce() -> _>) =
+    let (capabilities, create): (_, Arc<dyn Fn() -> Result<Arc<dyn crate::runtime::backend::Backend>, crate::runtime::backend::BackendError> + Send + Sync>) =
         match kind {
             "nle" => {
                 let config: NleConfig = serde_json::from_value(config.clone())?;
                 (
                     NleBackend::capability_declaration(),
-                    Box::new(move || Ok(Arc::new(NleBackend::new(config)?) as _)),
+                    Arc::new(move || Ok(Arc::new(NleBackend::new(config.clone())?) as _)),
                 )
             }
             "firecracker" => {
@@ -32,7 +32,7 @@ pub fn resolve(kind: &str, config: &Value) -> Result<BackendImplementation, Box<
                         branch_environment: true,
                         ..Default::default()
                     },
-                    Box::new(move || Ok(Arc::new(FirecrackerBackend::new(config)?) as _)),
+                    Arc::new(move || Ok(Arc::new(FirecrackerBackend::new(config.clone())?) as _)),
                 )
             }
             "filesystem" => {
@@ -50,7 +50,7 @@ pub fn resolve(kind: &str, config: &Value) -> Result<BackendImplementation, Box<
                 };
                 (
                     capabilities,
-                    Box::new(move || Ok(Arc::new(FilesystemBackend::new(config)?) as _)),
+                    Arc::new(move || Ok(Arc::new(FilesystemBackend::new(config.clone())?) as _)),
                 )
             }
             other => return Err(format!(

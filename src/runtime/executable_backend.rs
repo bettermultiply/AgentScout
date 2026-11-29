@@ -1,4 +1,3 @@
-
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, BufRead, BufReader, Read, Write},
@@ -8,7 +7,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Mutex, MutexGuard, TryLockError},
+    sync::{Arc, Mutex, MutexGuard, TryLockError},
     thread,
     time::{Duration, Instant},
 };
@@ -17,11 +16,14 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{
-    backend::{Backend, BackendContext, BackendError, BackendExecution, CancelHandle},
+    backend::{
+        Backend, BackendAction, BackendActionResult, BackendContext, BackendError,
+        BackendExecution, CancelHandle,
+    },
     backend_registry::{BackendImplementation, BackendInterface},
     execution_wire::{self as wire, Message},
 };
-use crate::protocol::contract::{CommandOutput, EnvironmentState, RuntimeCapabilities};
+use crate::protocol::contract::{EnvironmentState, RuntimeCapabilities};
 
 const VERSION: u32 = 1;
 const MAX_LINE: usize = 1024 * 1024;
@@ -30,7 +32,6 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 const METHODS: &[&str] = &[
     "establish",
-    "operate",
     "branch",
     "promote",
     "suspend",
@@ -47,7 +48,7 @@ struct Capabilities {
     branch_environment: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Declaration {
     executable: PathBuf,
     #[serde(default)]
@@ -85,7 +86,11 @@ pub fn resolve_executable(
     Ok(BackendImplementation {
         interfaces: declaration.interfaces.clone(),
         capabilities,
-        create: Box::new(move || Ok(std::sync::Arc::new(ExecutableBackend::start(declaration)?))),
+        create: Arc::new(move || {
+            Ok(std::sync::Arc::new(ExecutableBackend::start(
+                declaration.clone(),
+            )?))
+        }),
     })
 }
 
@@ -559,12 +564,9 @@ fn request(op: &str, context: &BackendContext) -> Value {
 }
 
 macro_rules! transition {
-    ($plain:ident, $context:ident, $state:expr) => {
-        fn $plain(&self, id: &str) -> Result<(), BackendError> {
-            self.$context(&BackendContext::new(id))
-        }
-        fn $context(&self, context: &BackendContext) -> Result<(), BackendError> {
-            self.transition(stringify!($plain), context, $state)
+    ($method:ident, $state:expr) => {
+        fn $method(&self, context: &BackendContext) -> Result<(), BackendError> {
+            self.transition(stringify!($method), context, $state)
         }
     };
 }
@@ -574,33 +576,14 @@ impl Backend for ExecutableBackend {
         self.capabilities.clone()
     }
 
-    transition!(
-        establish,
-        establish_with_context,
-        Some(EnvironmentState::Available)
-    );
-    transition!(promote, promote_with_context, None);
-    transition!(
-        suspend,
-        suspend_with_context,
-        Some(EnvironmentState::Suspended)
-    );
-    transition!(
-        resume,
-        resume_with_context,
-        Some(EnvironmentState::Available)
-    );
-    transition!(
-        terminate,
-        terminate_with_context,
-        Some(EnvironmentState::Terminated)
-    );
-    transition!(cleanup, cleanup_with_context, None);
+    transition!(establish, Some(EnvironmentState::Available));
+    transition!(promote, None);
+    transition!(suspend, Some(EnvironmentState::Suspended));
+    transition!(resume, Some(EnvironmentState::Available));
+    transition!(terminate, Some(EnvironmentState::Terminated));
+    transition!(cleanup, None);
 
-    fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError> {
-        self.branch_with_context(&BackendContext::new(child), parent, child)
-    }
-    fn branch_with_context(
+    fn branch(
         &self,
         context: &BackendContext,
         parent: &str,
@@ -620,98 +603,24 @@ impl Backend for ExecutableBackend {
         )
     }
 
-    fn operate(
-        &self,
-        id: &str,
-        command: &[String],
-        cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        self.operate_with_context(&BackendContext::new(id), command, cancel)?
-            .single_output()
-            .ok_or_else(|| backend_error("missing command output"))
-    }
-    fn operate_with_context(
+    fn execute(
         &self,
         context: &BackendContext,
-        command: &[String],
+        action: BackendAction<'_>,
         cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let mut instance = self.lock(cancel, deadline)?;
-        if instance.environments.get(&context.environment_id) != Some(&EnvironmentState::Available)
-        {
-            return Err(backend_error("environment is not available"));
+    ) -> Result<BackendActionResult, BackendError> {
+        match action {
+            BackendAction::EnvironmentOperation {
+                operation,
+                arguments,
+            } => self
+                .environment_operation(context, operation, arguments, cancel)
+                .map(BackendActionResult::Environment),
+            BackendAction::InvokeTool { name, arguments } => self
+                .invoke_tool(context, name, arguments, cancel)
+                .map(BackendActionResult::Tool),
+            BackendAction::ToolContext { .. } => Err(action.unsupported()),
         }
-        let mut request = request("operate", context);
-        request["command"] = json!(command);
-        let output = instance.call(&request, cancel, deadline)?;
-        Ok(BackendExecution::single(self.backend_id(), output))
-    }
-
-    fn environment_operation(
-        &self,
-        context: &BackendContext,
-        operation: &str,
-        arguments: &Message,
-        cancel: &CancelHandle,
-    ) -> Result<Message, BackendError> {
-        let method = "environment_operation";
-        let mut meta = request(method, context);
-        meta["operation"] = json!(operation);
-        meta["arguments"] = arguments.meta.clone();
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let mut response = self.lock(cancel, deadline)?.tool(
-            method,
-            Message {
-                meta,
-                body: arguments.body.clone(),
-            },
-            cancel,
-            deadline,
-        )?;
-        response.meta.as_object_mut().unwrap().remove("ok");
-        if response.meta.get("value").is_none()
-            && response.meta.get("exit_code").is_none()
-            && response.meta.get("body_kind").is_none()
-        {
-            return Err(backend_error("missing environment operation result"));
-        }
-        Ok(response)
-    }
-
-    fn invoke_tool_with_context(
-        &self,
-        context: &BackendContext,
-        tool_name: &str,
-        arguments: &Value,
-        cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        let method = "invoke_tool";
-        let mut meta = request(method, context);
-        meta["tool"] = json!(tool_name);
-        meta["arguments"] = arguments.clone();
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let response = self
-            .lock(cancel, deadline)?
-            .tool(method, meta.into(), cancel, deadline)?;
-        if response.body.is_some() {
-            return Err(backend_error("unexpected invoke_tool result body"));
-        }
-        let output =
-            serde_json::from_value(response.meta["result"].clone()).map_err(backend_error)?;
-        Ok(BackendExecution::single(self.backend_id(), output))
-    }
-
-    fn invoke_tool(
-        &self,
-        id: &str,
-        tool_name: &str,
-        arguments: &Value,
-        cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        self.invoke_tool_with_context(&BackendContext::new(id), tool_name, arguments, cancel)?
-            .single_output()
-            .ok_or_else(|| backend_error("missing tool output"))
     }
 
     fn cancel_tool_writers(&self, context: &BackendContext) -> Result<(), BackendError> {
@@ -775,5 +684,61 @@ impl Backend for ExecutableBackend {
         } else {
             Err(failure)
         }
+    }
+}
+
+impl ExecutableBackend {
+    fn environment_operation(
+        &self,
+        context: &BackendContext,
+        operation: &str,
+        arguments: &Message,
+        cancel: &CancelHandle,
+    ) -> Result<Message, BackendError> {
+        let method = "environment_operation";
+        let mut meta = request(method, context);
+        meta["operation"] = json!(operation);
+        meta["arguments"] = arguments.meta.clone();
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let mut response = self.lock(cancel, deadline)?.tool(
+            method,
+            Message {
+                meta,
+                body: arguments.body.clone(),
+            },
+            cancel,
+            deadline,
+        )?;
+        response.meta.as_object_mut().unwrap().remove("ok");
+        if response.meta.get("value").is_none()
+            && response.meta.get("exit_code").is_none()
+            && response.meta.get("body_kind").is_none()
+        {
+            return Err(backend_error("missing environment operation result"));
+        }
+        Ok(response)
+    }
+
+    fn invoke_tool(
+        &self,
+        context: &BackendContext,
+        tool_name: &str,
+        arguments: &Value,
+        cancel: &CancelHandle,
+    ) -> Result<BackendExecution, BackendError> {
+        let method = "invoke_tool";
+        let mut meta = request(method, context);
+        meta["tool"] = json!(tool_name);
+        meta["arguments"] = arguments.clone();
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
+        let response = self
+            .lock(cancel, deadline)?
+            .tool(method, meta.into(), cancel, deadline)?;
+        if response.body.is_some() {
+            return Err(backend_error("unexpected invoke_tool result body"));
+        }
+        let output =
+            serde_json::from_value(response.meta["result"].clone()).map_err(backend_error)?;
+        Ok(BackendExecution::single(self.backend_id(), output))
     }
 }

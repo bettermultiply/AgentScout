@@ -17,10 +17,10 @@ use serde_json::{Value, json};
 pub mod guest_agent;
 
 use crate::protocol::contract::{CommandOutput, EnvironmentState, RuntimeCapabilities};
-use crate::runtime::backend::{Backend, BackendContext, BackendError, CancelHandle};
+use crate::runtime::backend::{Backend, BackendAction, BackendActionResult, BackendContext, BackendError, CancelHandle};
 use crate::runtime::backends::firecracker::guest_agent::{GuestRequest, GuestResponse, PORT};
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct FirecrackerConfig {
     #[serde(default)]
     pub control_socket: PathBuf,

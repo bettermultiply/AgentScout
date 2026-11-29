@@ -16,7 +16,6 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
 use crate::protocol::contract::{AdapterMessage, EnvironmentState};
-use crate::runtime::backend::Backend;
 
 use queue::Queue;
 

@@ -1,4 +1,3 @@
-
 use super::guest_ops::*;
 use super::network::*;
 use super::*;
@@ -437,7 +436,8 @@ impl Backend for FirecrackerBackend {
         }
     }
 
-    fn establish(&self, environment_id: &str) -> Result<(), BackendError> {
+    fn establish(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
         let operation = self.operation_lock(environment_id)?;
         let _operation = operation.lock().unwrap();
         validate_environment_id(environment_id)?;
@@ -489,17 +489,30 @@ impl Backend for FirecrackerBackend {
 
     fn cancel_tool_writers(&self, context: &BackendContext) -> Result<(), BackendError> {
         let cancel = CancelHandle::default();
-        self.environment_operation(context, "drain", &json!({}).into(), &cancel)
-            .map(|_| ())
+        self.execute(
+            context,
+            BackendAction::EnvironmentOperation {
+                operation: "drain",
+                arguments: &json!({}).into(),
+            },
+            &cancel,
+        )
+        .map(|_| ())
     }
 
-    fn environment_operation(
+    fn execute(
         &self,
         context: &BackendContext,
-        operation: &str,
-        arguments: &crate::runtime::execution_wire::Message,
+        action: BackendAction<'_>,
         cancel: &CancelHandle,
-    ) -> Result<crate::runtime::execution_wire::Message, BackendError> {
+    ) -> Result<BackendActionResult, BackendError> {
+        let BackendAction::EnvironmentOperation {
+            operation,
+            arguments,
+        } = action
+        else {
+            return Err(action.unsupported());
+        };
         let environment = self.environment(&context.environment_id)?;
         let socket = {
             let environment = environment.lock().unwrap();
@@ -513,27 +526,15 @@ impl Backend for FirecrackerBackend {
             arguments.meta["bound_cwd"] = Value::String("/root".into());
         }
         guest_operation(&socket, operation, &arguments, cancel)
+            .map(BackendActionResult::Environment)
     }
 
-    fn operate(
+    fn branch(
         &self,
-        environment_id: &str,
-        command: &[String],
-        cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        let environment = self.environment(environment_id)?;
-        let socket = {
-            let environment = environment.lock().unwrap();
-            if environment.state != EnvironmentState::Available {
-                return Err(BackendError::new("environment is not available"));
-            }
-            environment.vsock_socket.clone()
-        };
-        // Terminate must be able to kill the VM while guest I/O is blocked.
-        guest_command(&socket, command, cancel)
-    }
-
-    fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError> {
+        _context: &BackendContext,
+        parent: &str,
+        child: &str,
+    ) -> Result<(), BackendError> {
         validate_environment_id(parent)?;
         validate_environment_id(child)?;
         if parent == child {
@@ -652,7 +653,8 @@ impl Backend for FirecrackerBackend {
         }
     }
 
-    fn suspend(&self, environment_id: &str) -> Result<(), BackendError> {
+    fn suspend(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
         let operation = self.operation_lock(environment_id)?;
         let _operation = operation.lock().unwrap();
         let environment = self.environment(environment_id)?;
@@ -676,7 +678,8 @@ impl Backend for FirecrackerBackend {
         Ok(())
     }
 
-    fn resume(&self, environment_id: &str) -> Result<(), BackendError> {
+    fn resume(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
         let operation = self.operation_lock(environment_id)?;
         let _operation = operation.lock().unwrap();
         let environment = self.environment(environment_id)?;
@@ -700,14 +703,16 @@ impl Backend for FirecrackerBackend {
         Ok(())
     }
 
-    fn terminate(&self, environment_id: &str) -> Result<(), BackendError> {
+    fn terminate(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
         let operation = self.operation_lock(environment_id)?;
         let _operation = operation.lock().unwrap();
         let environment = self.environment(environment_id)?;
         Self::stop_environment(&mut environment.lock().unwrap())
     }
 
-    fn cleanup(&self, environment_id: &str) -> Result<(), BackendError> {
+    fn cleanup(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let environment_id = context.environment_id.as_str();
         let operation = self.operation_lock(environment_id)?;
         let _operation = operation.lock().unwrap();
         let environment = self.environment(environment_id)?;

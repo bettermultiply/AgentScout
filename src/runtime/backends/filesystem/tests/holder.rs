@@ -65,7 +65,7 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     config.passthrough_rw = vec![probe.clone()];
     let backend = Arc::new(FilesystemBackend::new(config).unwrap());
     assert!(backend.usable, "bubblewrap overlay probe failed");
-    backend.establish("authority").unwrap();
+    backend.establish(&BackendContext::new("authority")).unwrap();
     let authority = launch(&backend, "authority", &workspace);
     let socket = |environment: &str| {
         root.path()
@@ -155,9 +155,9 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
         unsafe { libc::kill(pid, 0) } != 0,
         "environment cleanup must end background work with the holder"
     );
-    backend.terminate("candidate").unwrap();
-    backend.cleanup("candidate").unwrap();
-    backend.terminate("authority").unwrap();
-    backend.cleanup("authority").unwrap();
+    backend.terminate(&BackendContext::new("candidate")).unwrap();
+    backend.cleanup(&BackendContext::new("candidate")).unwrap();
+    backend.terminate(&BackendContext::new("authority")).unwrap();
+    backend.cleanup(&BackendContext::new("authority")).unwrap();
     assert!(!workspace.join("from-parent").exists());
 }

@@ -229,7 +229,7 @@ mod tests {
         config.force_overlay = true;
         config.isolated_paths = Some(vec![workspace.clone()]);
         let backend = FilesystemBackend::new(config).unwrap();
-        backend.establish("authority").unwrap();
+        backend.establish(&BackendContext::new("authority")).unwrap();
         let env =
             FilesystemBackend::resolve_environment(&*backend.lock().unwrap(), "authority").unwrap();
         let mount = env.mounts.values().next().unwrap();

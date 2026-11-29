@@ -1,3 +1,7 @@
+use ascout::protocol::contract::ExecutionAccess;
+use ascout::runtime::execution_wire::{self as wire, Message};
+use std::io::{BufReader, Read};
+use std::os::unix::net::UnixStream;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -378,8 +382,7 @@ fn real_microvm_completes_the_full_lifecycle_over_vsock() {
         0
     );
     assert_command(
-        &harness.session,
-        environment,
+        created.execution_access.as_ref().unwrap(),
         &["sh", "-c", "printf inherited > /root/ascout-state"],
         0,
         "",
@@ -405,8 +408,7 @@ fn real_microvm_completes_the_full_lifecycle_over_vsock() {
         "Running"
     );
     assert_command(
-        &harness.session,
-        environment,
+        created.execution_access.as_ref().unwrap(),
         &["cat", "/root/ascout-state"],
         0,
         "inherited",
@@ -450,7 +452,7 @@ fn retrying_an_establish_request_does_not_create_a_second_microvm() {
 }
 
 #[test]
-fn suspend_interrupts_a_real_in_flight_guest_operation() {
+fn cancelling_an_in_flight_guest_operation_allows_suspend() {
     let _serial = serial_test();
     let harness = AdapterHarness::start("interrupt");
     let created = harness
@@ -460,42 +462,38 @@ fn suspend_interrupts_a_real_in_flight_guest_operation() {
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
 
-    let interrupted = thread::scope(|scope| {
-        let operation = scope.spawn(|| {
-            harness
-                .session
-                .call(
-                    environment,
-                    Operation::OperateEnvironment {
-                        cwd: None,
-                        command: arguments(&["sh", "-c", "sleep 30 & echo $! > /tmp/ascout-interrupted-pid; wait"]),
-                        agent: None,
-                    },
-                )
-                .unwrap()
-        });
-        thread::sleep(Duration::from_millis(500));
-        let suspended = harness
-            .session
-            .call(environment, Operation::SuspendEnvironment)
-            .unwrap();
-        assert_completed_in_state(&suspended, EnvironmentState::Suspended);
-        assert_eq!(
-            firecracker_vm_state(&harness.firecracker_process(environment)),
-            "Paused"
-        );
-        operation.join().unwrap()
-    });
-
-    assert!(
-        matches!(
-            interrupted.status,
-            ResultStatus::Failed | ResultStatus::PartiallyCompleted
-        ),
-        "interrupted operation was reported as {:?}",
-        interrupted.status
+    let access = created.execution_access.as_ref().unwrap();
+    let (id, mut execution) = start_guest_exec(
+        access,
+        "sleep 30 & echo $! > /tmp/ascout-interrupted-pid; printf ready; wait",
     );
-    assert!(interrupted.reason.is_some());
+    assert_eq!(
+        wire::read(&mut execution, false).unwrap().meta["event"],
+        "accepted"
+    );
+    let ready = wire::read(&mut execution, false).unwrap();
+    assert_eq!(ready.meta["event"], "output");
+    let mut cancel = UnixStream::connect(&access.address).unwrap();
+    cancel
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    wire::write_header(
+        &mut cancel,
+        &json!({
+            "command": "cancel", "operation_id": id, "environment_id": environment,
+        }),
+    )
+    .unwrap();
+    assert_eq!(read_guest_exec(execution).0.meta["status"], "cancelled");
+    let suspended = harness
+        .session
+        .call(environment, Operation::SuspendEnvironment)
+        .unwrap();
+    assert_completed_in_state(&suspended, EnvironmentState::Suspended);
+    assert_eq!(
+        firecracker_vm_state(&harness.firecracker_process(environment)),
+        "Paused"
+    );
 
     assert_completed_in_state(
         &harness
@@ -505,10 +503,10 @@ fn suspend_interrupts_a_real_in_flight_guest_operation() {
         EnvironmentState::Available,
     );
     assert_command(
-        &harness.session,
-        environment,
+        created.execution_access.as_ref().unwrap(),
         &[
-            "sh", "-c",
+            "sh",
+            "-c",
             "pid=$(cat /tmp/ascout-interrupted-pid) || exit 1; \
              for i in 1 2 3 4 5 6 7 8 9 10; do \
                state=$(awk '{print $3}' /proc/$pid/stat 2>/dev/null); \
@@ -574,8 +572,7 @@ fn branch_restores_real_siblings_with_inherited_process_and_disk_state() {
     let parent = created.environment_id.as_str();
     let mut children = Vec::new();
     assert_command(
-        &harness.session,
-        parent,
+        created.execution_access.as_ref().unwrap(),
         &[
             "sh",
             "-c",
@@ -588,47 +585,49 @@ fn branch_restores_real_siblings_with_inherited_process_and_disk_state() {
     for _ in 0..2 {
         let branch = harness
             .session
-            .call(parent, Operation::BranchEnvironment { agent: None, environment_base: Default::default(), base_mark_id: None })
+            .call(
+                parent,
+                Operation::BranchEnvironment {
+                    agent: None,
+                    environment_base: Default::default(),
+                    base_mark_id: None,
+                },
+            )
             .unwrap();
         assert_eq!(branch.status, ResultStatus::Completed, "{branch:?}");
         assert_ne!(branch.environment_id, parent);
-        assert!(!children.contains(&branch.environment_id));
-        children.push(branch.environment_id);
-        let child = children.last().unwrap().as_str();
+        assert!(
+            !children
+                .iter()
+                .any(|previous: &ExecutionAccess| previous.environment_id == branch.environment_id)
+        );
+        children.push(branch.execution_access.unwrap());
+        let child = children.last().unwrap().environment_id.as_str();
         harness.firecracker_process(child);
         assert_command(
-            &harness.session,
-            child,
+            children.last().unwrap(),
             &["cat", "/root/ascout-state"],
             0,
             "inherited",
         );
         assert_command(
-            &harness.session,
-            child,
+            children.last().unwrap(),
             &["sh", "-c", "kill -0 $(cat /root/ascout-marker.pid)"],
             0,
             "",
         );
     }
 
-    let child_a = children[0].as_str();
-    let child_b = children[1].as_str();
+    let child_a = children[0].environment_id.as_str();
+    let child_b = children[1].environment_id.as_str();
     assert_command(
-        &harness.session,
-        child_a,
+        &children[0],
         &["sh", "-c", "printf child-a > /root/child-a-only"],
         0,
         "",
     );
-    for environment in [parent, child_b] {
-        assert_command(
-            &harness.session,
-            environment,
-            &["sh", "-c", "test ! -e /root/child-a-only"],
-            0,
-            "",
-        );
+    for access in [created.execution_access.as_ref().unwrap(), &children[1]] {
+        assert_command(access, &["sh", "-c", "test ! -e /root/child-a-only"], 0, "");
     }
 
     for environment in [parent, child_a, child_b] {
@@ -682,56 +681,81 @@ fn codex_starts_and_reaches_the_model_service() {
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
 
-    let request_id = "codex-hi";
-    harness
-        .session
-        .send(
-            request_id,
-            environment,
-            Operation::OperateEnvironment {
-                cwd: None,
-                command: arguments(&[
-                    "sh",
-                    "-c",
-                    "cd /root && export HOME=/root && export PATH=$(dirname $(readlink /usr/local/bin/codex)):$PATH && timeout 120 codex exec --skip-git-repo-check \"hi\" </dev/null",
-                ]),
-                agent: None,
-            },
-        )
-        .unwrap();
-    let result = harness
-        .session
-        .wait_result(request_id, Duration::from_secs(180))
-        .expect("codex operation did not finish in time");
-    assert_eq!(result.status, ResultStatus::Completed, "{result:?}");
-    let output = result.output.expect("codex result has no output");
-    assert_eq!(output.exit_code, 0, "stderr: {}", output.stderr);
-    assert!(!output.stdout.trim().is_empty(), "codex produced no output");
+    let (result, stdout, stderr) = guest_exec(
+        created.execution_access.as_ref().unwrap(),
+        "cd /root && export HOME=/root && export PATH=$(dirname $(readlink /usr/local/bin/codex)):$PATH && timeout 120 codex exec --skip-git-repo-check \"hi\" </dev/null",
+    );
+    assert_eq!(result.meta["status"], "succeeded", "{}", result.meta);
+    assert_eq!(result.meta["exit_code"], 0, "stderr: {stderr}");
+    assert!(!stdout.trim().is_empty(), "codex produced no output");
 
     harness.terminate_and_cleanup(environment);
 }
 
-fn assert_command(
-    session: &ControlSession,
-    environment_id: &str,
-    command: &[&str],
-    exit_code: i32,
-    stdout: &str,
-) {
-    let result = session
-        .call(
-            environment_id,
-            Operation::OperateEnvironment {
-                cwd: None,
-                command: arguments(command),
-                agent: None,
-            },
-        )
+fn guest_exec(access: &ExecutionAccess, command: &str) -> (Message, String, String) {
+    read_guest_exec(start_guest_exec(access, command).1)
+}
+
+fn start_guest_exec(access: &ExecutionAccess, command: &str) -> (String, BufReader<UnixStream>) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = format!(
+        "guest-test-{}",
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let mut socket = UnixStream::connect(&access.address).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(180)))
         .unwrap();
-    assert_eq!(result.status, ResultStatus::Completed, "{result:?}");
-    let output = result.output.expect("operate result has no command output");
-    assert_eq!(output.exit_code, exit_code, "stderr: {}", output.stderr);
-    assert_eq!(output.stdout, stdout);
+    wire::write_header(
+        &mut socket,
+        &json!({
+            "command": "execute", "request_id": id, "operation_id": id,
+            "environment_id": access.environment_id, "operation": "exec",
+            "arguments": {"command": command},
+        }),
+    )
+    .unwrap();
+    (id, BufReader::new(socket))
+}
+
+fn read_guest_exec(mut reader: BufReader<UnixStream>) -> (Message, String, String) {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    loop {
+        let event = wire::read(&mut reader, false).unwrap();
+        match event.meta["event"].as_str() {
+            Some("terminal") => {
+                return (
+                    event,
+                    String::from_utf8(stdout).unwrap(),
+                    String::from_utf8(stderr).unwrap(),
+                );
+            }
+            Some("accepted") => {}
+            Some("output") => {
+                let buffer = match event.meta["value"]["stream"].as_str() {
+                    Some("stdout") => &mut stdout,
+                    Some("stderr") => &mut stderr,
+                    _ => continue,
+                };
+                if let Some(body) = event.body {
+                    body.reader().read_to_end(buffer).unwrap();
+                }
+            }
+            _ => panic!("unexpected execution event: {}", event.meta),
+        }
+    }
+}
+
+fn assert_command(access: &ExecutionAccess, command: &[&str], exit_code: i32, stdout: &str) {
+    let command = command
+        .iter()
+        .map(|part| format!("'{}'", part.replace('\'', "'\"'\"'")))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (result, actual, stderr) = guest_exec(access, &command);
+    assert_eq!(result.meta["status"], "succeeded", "{}", result.meta);
+    assert_eq!(result.meta["exit_code"], exit_code, "stderr: {stderr}");
+    assert_eq!(actual, stdout);
 }
 
 fn assert_completed_in_state(result: &OperationResult, state: EnvironmentState) {
@@ -840,10 +864,6 @@ fn wait_until<T>(timeout: Duration, mut check: impl FnMut() -> Option<T>) -> Opt
         }
         thread::sleep(Duration::from_millis(100));
     }
-}
-
-fn arguments(values: &[&str]) -> Vec<String> {
-    values.iter().map(|value| (*value).to_string()).collect()
 }
 
 fn built_binary(name: &str) -> PathBuf {

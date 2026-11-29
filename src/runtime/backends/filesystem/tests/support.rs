@@ -258,7 +258,7 @@ pub(super) fn layout_diff_accept_scenario(
             .all(|change| change.old_path.is_none())
     );
 
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
     let accepted = backend
         .accept(&base_id, "child", "root", &[], None, None)
         .unwrap();
@@ -268,7 +268,7 @@ pub(super) fn layout_diff_accept_scenario(
         accepted.conflicts
     );
     assert!(accepted.confirmation.published);
-    backend.resume("root").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
     assert!(
         run_in_environment(
             backend,
@@ -280,7 +280,7 @@ pub(super) fn layout_diff_accept_scenario(
         "accepted child changes are not visible in the root real view"
     );
 
-    backend.terminate("child").unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[]).unwrap();
     wait_until_for(|| !child_root.exists() && !layer_path.exists(), 1500);
     assert!(
@@ -294,7 +294,7 @@ pub(super) fn layout_diff_accept_scenario(
         layer_path.display()
     );
 
-    backend.terminate("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
     let root_root = backend.paths("root");
     backend.discard("root", &[]).unwrap();
     wait_until_for(
@@ -426,13 +426,13 @@ pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Pat
             .all(|change| change.old_path.is_none())
     );
 
-    backend.suspend("child1").unwrap();
+    backend.suspend(&BackendContext::new("child1")).unwrap();
     let accepted = backend
         .accept(&base_id, "grandchild", "child1", &[], None, None)
         .unwrap();
     assert!(accepted.conflicts.is_empty(), "{:?}", accepted.conflicts);
     assert!(accepted.confirmation.published);
-    backend.resume("child1").unwrap();
+    backend.resume(&BackendContext::new("child1")).unwrap();
     assert!(
         run_in_environment(
             backend,
@@ -453,11 +453,11 @@ pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Pat
         "accept into child1 changed the parent root view"
     );
 
-    backend.terminate("grandchild").unwrap();
+    backend.terminate(&BackendContext::new("grandchild")).unwrap();
     backend.discard("grandchild", &[]).unwrap();
-    backend.terminate("child1").unwrap();
+    backend.terminate(&BackendContext::new("child1")).unwrap();
     backend.discard("child1", &[]).unwrap();
-    backend.terminate("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
     backend.discard("root", &[]).unwrap();
     wait_until_for(
         || !grandchild_root.exists() && trash_is_empty(&backend.trash_root()),

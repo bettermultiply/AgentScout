@@ -98,7 +98,7 @@ fn assert_layout_is_separate(backend: &FilesystemBackend, workspace: &Path) {
         "state directory is inside an isolated mount\n{}",
         layout_diagnostic(backend, workspace)
     );
-    backend.establish("root").unwrap_or_else(|error| {
+    backend.establish(&BackendContext::new("root")).unwrap_or_else(|error| {
         panic!(
             "default config refused to establish the privileged layout: {error}\n{}",
             layout_diagnostic(backend, workspace)

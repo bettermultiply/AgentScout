@@ -17,7 +17,6 @@ pub struct BackendSelection {
 #[serde(rename_all = "snake_case")]
 pub enum BackendOperation {
     Establish,
-    Operate,
     Launch,
     EnvironmentOperation,
     MarkEnvironment,
@@ -111,7 +110,6 @@ impl BackendPolicy {
         operation: BackendOperation,
     ) -> Result<BackendSelection, BackendError> {
         let alternate = match operation {
-            BackendOperation::Launch => Some(BackendOperation::Operate),
             BackendOperation::EnvironmentOperation => Some(BackendOperation::ExecuteTool),
             _ => None,
         };

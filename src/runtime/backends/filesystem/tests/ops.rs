@@ -11,7 +11,7 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
 
     let root = temp();
     let backend = new_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     write(&base, "a.txt", "host");
@@ -42,7 +42,7 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
 fn mark_replays_same_generation_and_rejects_stale_generation() {
     let root = temp();
     let backend = new_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let context = BackendContext {
         operation_id: "mark-1".into(),
         generation: 7,
@@ -80,11 +80,11 @@ fn base_runtime_reaches_the_filesystem_data_plane() {
         BackendPolicy::single("filesystem"),
     )
     .unwrap();
-    runtime.establish("root").unwrap();
+    let environment = runtime.create_environment(&BackendContext::default()).unwrap();
     let context = BackendContext {
         operation_id: "runtime-mark".into(),
         generation: 1,
-        environment_id: "root".into(),
+        environment_id: environment,
         ..BackendContext::default()
     };
     assert!(runtime.mark_environment(&context, "baseline").unwrap());
@@ -106,7 +106,7 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
         );
         return;
     }
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     write(&base, "fork.txt", "at-fork");
@@ -149,7 +149,7 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
     assert!(base.join("fork.txt").exists(), "child deleted host base");
     wait_until(|| parent_upper.join("late.txt").exists());
     let child_root = backend.paths("child");
-    backend.terminate("child").unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[]).unwrap();
     wait_until(|| !child_root.exists());
     assert!(!child_root.exists(), "discard left btrfs child subvolumes");
@@ -159,15 +159,15 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
         trash_is_empty(&trash),
         "background removal left btrfs subvolumes in trash"
     );
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
 fn failed_clone_and_orphan_staging_are_not_valid_layers() {
     let root = temp();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     for index in 0..4 {
@@ -196,8 +196,8 @@ fn failed_clone_and_orphan_staging_are_not_valid_layers() {
         .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp-"))
         .collect();
     assert!(orphans.is_empty(), "failed clone left staging dirs");
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
     drop(backend);
 
     let orphan = layers.join(".tmp-orphan");
@@ -217,7 +217,7 @@ fn accept_replay_rolls_back_every_injected_failure() {
     let delete = PathBuf::from(format!("/tmp/{token}-delete"));
     let create = PathBuf::from(format!("/tmp/{token}-create"));
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     if !backend
         .overlayable_mounts()
         .iter()
@@ -237,7 +237,7 @@ fn accept_replay_rolls_back_every_injected_failure() {
     write_upper(&backend, "child", &create, "new");
     let child_upper = upper_at(&backend, "child", Path::new("/tmp"));
     create_whiteout(&child_upper, delete.file_name().unwrap().to_str().unwrap()).unwrap();
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
 
     for fail_after in 0..3 {
         backend.inject_replay_failure_after(Some(fail_after));
@@ -274,11 +274,11 @@ fn accept_replay_rolls_back_every_injected_failure() {
         !journal.exists() || fs::read_dir(&journal).unwrap().next().is_none(),
         "successful accept must clean the replay journal"
     );
-    backend.resume("root").unwrap();
-    backend.terminate("child").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -292,7 +292,7 @@ fn scope_accept_checks_all_conflicts_before_replay_and_rolls_back() {
     config.force_overlay = true;
     config.isolated_paths = Some(vec![workspace.clone(), PathBuf::from("/tmp")]);
     let backend = FilesystemBackend::new(config).unwrap();
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let old = workspace.join("old.txt");
     let report = workspace.join("reports/result.txt");
     let shared = PathBuf::from("/tmp/ascout-scope-conflict.txt");
@@ -303,7 +303,7 @@ fn scope_accept_checks_all_conflicts_before_replay_and_rolls_back() {
     create_whiteout(&upper_at(&backend, "child", &workspace), "old.txt").unwrap();
     write_upper(&backend, "child", &shared, "child change");
     write_upper(&backend, "root", &shared, "authority change");
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
 
     let target = BackendContext::new("root");
     let selection = PartSelection::Scopes(vec![PathScope::Workspace, PathScope::Tmp]);
@@ -319,9 +319,9 @@ fn scope_accept_checks_all_conflicts_before_replay_and_rolls_back() {
     assert_unpublished();
     let authority_upper = upper_at(&backend, "root", &shared);
     assert_eq!(fs::read_to_string(&authority_upper).unwrap(), "authority change");
-    backend.resume("root").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
     fs::remove_file(authority_upper).unwrap();
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
     backend.inject_replay_failure_after(Some(1));
     let failure = accept().unwrap_err();
     assert!(!failure.is_partial(), "{failure}");
@@ -344,7 +344,7 @@ fn full_accept_overwrites_candidate_delta_and_preserves_target_only_paths() {
     config.force_overlay = true;
     config.isolated_paths = Some(vec![workspace.clone()]);
     let backend = FilesystemBackend::new(config).unwrap();
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &workspace.join("shared"), "base");
     write_upper(&backend, "root", &workspace.join(".pytest-work/base"), "base");
     backend.fork("root", "child", &[]).unwrap();
@@ -354,7 +354,7 @@ fn full_accept_overwrites_candidate_delta_and_preserves_target_only_paths() {
     write_upper(&backend, "child", &workspace.join("shared"), "candidate");
     write_upper(&backend, "child", &workspace.join(".pytest-work/new"), "new");
     set_test_xattr(&upper_at(&backend, "child", &workspace.join(".pytest-work")), "user.overlay.opaque", b"y");
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
     let base = FilesystemBackend::base_snapshot_id_for_child("child");
     let partial = backend.accept(&base, "child", "root", &[PathScope::Workspace], None, None).unwrap();
     assert!(!partial.confirmation.published);
@@ -471,7 +471,7 @@ fn accept_replay_reports_rollback_failure() {
     let modify = PathBuf::from(format!("/tmp/{token}-modify"));
     let added = PathBuf::from(format!("/tmp/{token}-added"));
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     if !backend
         .overlayable_mounts()
         .iter()
@@ -488,7 +488,7 @@ fn accept_replay_reports_rollback_failure() {
     let snapshot = FilesystemBackend::base_snapshot_id_for_child("child");
     write_upper(&backend, "child", &modify, "new");
     write_upper(&backend, "child", &added, "new");
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
     backend.inject_replay_failure_after(Some(1));
     backend.inject_rollback_failure(true);
     let error = backend
@@ -509,11 +509,11 @@ fn accept_replay_reports_rollback_failure() {
     );
     backend.inject_replay_failure_after(None);
     backend.inject_rollback_failure(false);
-    backend.resume("root").unwrap();
-    backend.terminate("child").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -540,7 +540,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
         );
         return;
     }
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let workspace = root.path().join("base");
     fs::create_dir_all(&workspace).unwrap();
     write_upper(&backend, "root", &workspace.join("parent.txt"), "parent");
@@ -618,7 +618,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
             &workspace.join("authority-progress.txt"),
             "keep",
         );
-        backend.suspend("root").unwrap();
+        backend.suspend(&BackendContext::new("root")).unwrap();
         let accept = backend
             .accept_environment_state(&BackendContext::new("root"), "child", true, None)
             .unwrap();
@@ -657,15 +657,15 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
         );
     }
 
-    backend.terminate("child").unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     let discard = backend.discard("child", &[PathScope::Workspace]).unwrap();
     assert!(discard.confirmation.refs_released);
     assert!(discard.confirmation.gc_eligible);
     assert!(backend.state("child").is_none());
     wait_removed(&root.path().join("environments").join("child"));
 
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
     wait_removed(&root.path().join("environments").join("root"));
     wait_until(|| {
         !path_exists(&root.path().join("snapshots").join(&base))
@@ -680,7 +680,7 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
     let base = root.path().join("base");
     write(&base, "x", "base");
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     backend
         .fork("root", "child", &[PathScope::Workspace])
         .unwrap();
@@ -705,7 +705,7 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
             .any(|change| change.path == deleted && change.kind == "delete")
     );
 
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
     let accept = backend
         .accept(
             &base_snapshot,
@@ -720,14 +720,14 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
     assert!(accept.confirmation.published);
     assert!(!accept.confirmation.target_paused);
 
-    backend.resume("root").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
     assert!(!run_in_environment(&backend, "root", &base, "test -e x"));
     assert_eq!(fs::read(base.join("x")).unwrap(), b"base");
 
-    backend.terminate("child").unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[PathScope::Workspace]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
     wait_until(|| trash_is_empty(&root.path().join("trash")));
 }
 
@@ -753,7 +753,7 @@ fn btrfs_mount_copy_up_rename_stays_within_subvolume() {
     assert!(!targets.is_empty(), "test needs a non-overlapping mount");
     *backend.overlay_targets.lock().unwrap() = Some(vec![targets[0].clone()]);
     let result = (|| -> Result<(), BackendError> {
-        backend.establish("root")?;
+        backend.establish(&BackendContext::new("root"))?;
         *backend.overlay_targets.lock().unwrap() = Some(targets.clone());
         let launch = crate::protocol::contract::AgentLaunch {
             command: "/bin/true".into(),
@@ -850,7 +850,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
     let base = root.path().join("base");
     write(&base, "x", "base");
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     backend
         .fork("root", "child", &[PathScope::Workspace])
         .unwrap();
@@ -879,7 +879,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
         thread::sleep(std::time::Duration::from_millis(10));
     }
     let observing = started.elapsed();
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
 
     // The outer bwrap pid is in the host mount namespace and must be rejected.
     let outer = std::process::id();
@@ -946,10 +946,10 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
     );
     target.cleanup("root").unwrap();
     assert_eq!(fs::read(base.join("x")).unwrap(), b"base");
-    backend.terminate("child").unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[PathScope::Workspace]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -995,7 +995,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
     let lower_file = fixture.path().join("lower");
     fs::write(&lower_file, b"lower").unwrap();
 
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let parent_script = format!("echo a > {}", parent_file.display());
     assert!(
         run_in_environment(&backend, "root", &base, &parent_script),
@@ -1045,13 +1045,13 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
         document.changes
     );
 
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
     let accept = backend
         .accept(&base_snapshot, "child", "root", &[], None, None)
         .unwrap();
     assert!(accept.conflicts.is_empty(), "{:?}", accept.conflicts);
     assert!(accept.confirmation.published);
-    backend.resume("root").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
     assert!(
         run_in_environment(
             &backend,
@@ -1113,12 +1113,12 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
         child_upper.exists(),
         "child upper did not contain the write"
     );
-    backend.terminate("child").unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[]).unwrap();
     wait_until(|| !child_upper.exists());
     assert!(!child_upper.exists(), "discard left extra-mount upper data");
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -1127,7 +1127,7 @@ fn overlay_fork_isolates_parent_writes_after_the_copy() {
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let (parent, _, _) = spawn_in_environment(
         &backend,
         "root",
@@ -1148,10 +1148,10 @@ fn overlay_fork_isolates_parent_writes_after_the_copy() {
     );
 
     let _ = parent.stop("root");
-    backend.terminate("child").unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[PathScope::Workspace]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
     wait_until(|| trash_is_empty(&root.path().join("trash")));
 }
 
@@ -1167,7 +1167,7 @@ fn layout_diff_accept_scenario_runs_on_overlay_for_both_limits() {
             );
             return;
         };
-        backend.establish("root").unwrap();
+        backend.establish(&BackendContext::new("root")).unwrap();
         layout_diff_accept_scenario(&backend, &base, limit);
         drop(backend);
     }
@@ -1184,7 +1184,7 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
         );
         return;
     };
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &base.join("keep"), "base-keep");
     write_upper(&backend, "root", &base.join("remove"), "base-remove");
     for index in 0..40 {
@@ -1257,13 +1257,13 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
         "mixed-layout diff must report exactly the three grandchild changes"
     );
 
-    backend.suspend("child1").unwrap();
+    backend.suspend(&BackendContext::new("child1")).unwrap();
     let accepted = backend
         .accept(&grandchild_base, "grandchild", "child1", &[], None, None)
         .unwrap();
     assert!(accepted.conflicts.is_empty(), "{:?}", accepted.conflicts);
     assert!(accepted.confirmation.published);
-    backend.resume("child1").unwrap();
+    backend.resume(&BackendContext::new("child1")).unwrap();
     assert!(
         run_in_environment(
             &backend,
@@ -1284,12 +1284,12 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
         "accept into child1 changed the parent root"
     );
 
-    backend.terminate("grandchild").unwrap();
+    backend.terminate(&BackendContext::new("grandchild")).unwrap();
     backend.discard("grandchild", &[]).unwrap();
-    backend.terminate("child1").unwrap();
+    backend.terminate(&BackendContext::new("child1")).unwrap();
     backend.discard("child1", &[]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -1303,7 +1303,7 @@ fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
         );
         return;
     };
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &base.join("keep"), "base-keep");
     for index in 0..40 {
         write_upper(
@@ -1326,7 +1326,7 @@ fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
     write_upper(&backend, "child1", &base.join("keep"), "target-keep");
 
     let grandchild_base = FilesystemBackend::base_snapshot_id_for_child("grandchild");
-    backend.suspend("child1").unwrap();
+    backend.suspend(&BackendContext::new("child1")).unwrap();
     let accepted = backend
         .accept(&grandchild_base, "grandchild", "child1", &[PathScope::Workspace], None, None)
         .unwrap();
@@ -1351,13 +1351,13 @@ fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
         !upper_at(&backend, "child1", &base.join("newfile")).exists(),
         "conflicting accept applied an unrelated change"
     );
-    backend.resume("child1").unwrap();
-    backend.terminate("grandchild").unwrap();
+    backend.resume(&BackendContext::new("child1")).unwrap();
+    backend.terminate(&BackendContext::new("grandchild")).unwrap();
     backend.discard("grandchild", &[]).unwrap();
-    backend.terminate("child1").unwrap();
+    backend.terminate(&BackendContext::new("child1")).unwrap();
     backend.discard("child1", &[]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -1371,7 +1371,7 @@ fn fork_refuses_chain_deeper_than_max_lower_depth_before_creating_anything() {
         );
         return;
     };
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &base.join("gen-0"), "x");
     // The guard uses recorded depth, so populate metadata without creating forks.
     let target = mount_for(&backend, "root", &base).target;
@@ -1431,8 +1431,8 @@ fn fork_refuses_chain_deeper_than_max_lower_depth_before_creating_anything() {
     for index in 0..MAX_LOWER_DEPTH {
         let _ = remove_directory_force(&backend.layers_root().join(format!("fake-layer-{index}")));
     }
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -1441,7 +1441,7 @@ fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     backend.fork("root", "child", &[]).unwrap();
     let late = base.join("late.txt");
     write_upper(&backend, "child", &late, "late");
@@ -1458,7 +1458,7 @@ fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
         "diff missed a write on a mount whose base upper was empty"
     );
 
-    backend.suspend("root").unwrap();
+    backend.suspend(&BackendContext::new("root")).unwrap();
     backend
         .accept(&base_snapshot, "child", "root", &[], None, None)
         .unwrap();
@@ -1466,9 +1466,9 @@ fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
         fs::read_to_string(upper_at(&backend, "root", &late)).unwrap(),
         "late"
     );
-    backend.resume("root").unwrap();
-    backend.terminate("child").unwrap();
+    backend.resume(&BackendContext::new("root")).unwrap();
+    backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[]).unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }

@@ -270,7 +270,9 @@ fn run_case(
     let mechanism = backend.mechanism().as_str().to_string();
     let cwd = workspace;
     let mut total = BTreeMap::<&'static str, Vec<Duration>>::new();
-    backend.establish("root").map_err(|e| e.to_string())?;
+    backend
+        .establish(&BackendContext::new("root"))
+        .map_err(|e| e.to_string())?;
     let root_upper = workspace_upper(&backend, "root", cwd)?;
     for index in 0..n {
         write_bench_file(&root_upper, index)?;
@@ -299,7 +301,9 @@ fn run_case(
             .diff(&base, &child, &[])
             .map_err(|e| e.to_string())?;
         total.entry("diff").or_default().push(diff_start.elapsed());
-        backend.suspend("root").map_err(|e| e.to_string())?;
+        backend
+            .suspend(&BackendContext::new("root"))
+            .map_err(|e| e.to_string())?;
         let accept_start = Instant::now();
         let accepted = backend
             .accept(&base, &child, "root", &[], None, None)
@@ -311,8 +315,12 @@ fn run_case(
         if !accepted.conflicts.is_empty() {
             return Err(format!("accept conflicts: {:?}", accepted.conflicts).into());
         }
-        backend.resume("root").map_err(|e| e.to_string())?;
-        backend.terminate(&child).map_err(|e| e.to_string())?;
+        backend
+            .resume(&BackendContext::new("root"))
+            .map_err(|e| e.to_string())?;
+        backend
+            .terminate(&BackendContext::new(&child))
+            .map_err(|e| e.to_string())?;
         let discard_start = Instant::now();
         backend.discard(&child, &[]).map_err(|e| e.to_string())?;
         total
@@ -320,8 +328,12 @@ fn run_case(
             .or_default()
             .push(discard_start.elapsed());
     }
-    backend.terminate("root").map_err(|e| e.to_string())?;
-    backend.cleanup("root").map_err(|e| e.to_string())?;
+    backend
+        .terminate(&BackendContext::new("root"))
+        .map_err(|e| e.to_string())?;
+    backend
+        .cleanup(&BackendContext::new("root"))
+        .map_err(|e| e.to_string())?;
     let overlaps_text = if overlaps.is_empty() {
         "-".to_string()
     } else {

@@ -140,7 +140,6 @@ impl FilesystemBackend {
     pub(super) fn materialize_with_execution(
         &self,
         context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<FilesystemResult, BackendError>,
     ) -> Result<FilesystemResult, BackendError> {
         let id = &context.environment_id;
         self.wait_for_holder(id)?;
@@ -159,13 +158,7 @@ impl FilesystemBackend {
             self.drain_holder(id, false)?;
             self.process.stop(id)?;
         }
-        let result = (|| {
-            let mut result = previous()?;
-            let publication = self.materialize_authority(id)?;
-            result.confirmation.published |= publication.confirmation.published;
-            result.conflicts.extend(publication.conflicts);
-            Ok(result)
-        })();
+        let result = self.materialize_authority(id);
         match (
             result,
             launch.map_or(Ok(()), |launch| self.start_holder(context, &launch)),

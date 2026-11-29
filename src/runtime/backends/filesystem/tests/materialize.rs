@@ -18,14 +18,14 @@ fn materialize_final_view_permissions_types_and_retry() {
     config.force_overlay = true;
     config.isolated_paths = Some(vec![workspace.clone()]);
     let backend = FilesystemBackend::new(config).unwrap();
-    backend.establish("authority").unwrap();
+    backend.establish(&BackendContext::new("authority")).unwrap();
     let script = format!(
         "printf after > '{0}/file'; chmod 600 '{0}/file'; chmod 700 '{0}/directory'; rm -r '{0}/deleted'; mkdir '{0}/new'; echo nested > '{0}/new/child'; ln -s file '{0}/link'",
         workspace.display()
     );
     let output = backend
-        .operate(
-            "authority",
+        .run_test_command(
+            &BackendContext::new("authority"),
             &["/bin/sh".into(), "-ec".into(), script],
             &CancelHandle::default(),
         )
@@ -81,12 +81,12 @@ fn materialize_resets_unpublished_overlay_with_nested_workspace() {
     config.isolated_paths = Some(vec![home.clone(), workspace.clone()]);
     config.unpublished_targets.insert(home.clone());
     let backend = FilesystemBackend::new(config).unwrap();
-    backend.establish("authority").unwrap();
-    backend.establish("other").unwrap();
+    backend.establish(&BackendContext::new("authority")).unwrap();
+    backend.establish(&BackendContext::new("other")).unwrap();
     let run = |id, script| {
         let output = backend
-            .operate(
-                id,
+            .run_test_command(
+                &BackendContext::new(id),
                 &[
                     "/bin/sh".into(),
                     "-ec".into(),
@@ -134,10 +134,10 @@ fn materialize_plan_failure_retains_receipts_and_reload_uses_new_root() {
     config.force_overlay = true;
     config.isolated_paths = Some(vec![workspace.clone()]);
     let backend = FilesystemBackend::new(config.clone()).unwrap();
-    backend.establish("authority").unwrap();
+    backend.establish(&BackendContext::new("authority")).unwrap();
     backend
-        .operate(
-            "authority",
+        .run_test_command(
+            &BackendContext::new("authority"),
             &[
                 "sh".into(),
                 "-c".into(),
@@ -363,7 +363,7 @@ fn materialize_retired_root_failure_keeps_execution_plan_on_old_generation() {
     config.force_overlay = true;
     config.isolated_paths = Some(vec![workspace]);
     let backend = FilesystemBackend::new(config.clone()).unwrap();
-    backend.establish("authority").unwrap();
+    backend.establish(&BackendContext::new("authority")).unwrap();
     let old = backend.lock().unwrap().environments["authority"]
         .root
         .clone();
@@ -393,11 +393,11 @@ fn candidate_continues_after_parent_cleanup_and_publishes_without_old_delta_repl
     config.fork_flatten_entry_limit = 0;
     config.isolated_paths = Some(vec![workspace.clone()]);
     let backend = FilesystemBackend::new(config).unwrap();
-    backend.establish("parent").unwrap();
+    backend.establish(&BackendContext::new("parent")).unwrap();
     let run = |id: &str, script: &str| {
         let result = backend
-            .operate(
-                id,
+            .run_test_command(
+                &BackendContext::new(id),
                 &[
                     "sh".into(),
                     "-ec".into(),
@@ -412,8 +412,8 @@ fn candidate_continues_after_parent_cleanup_and_publishes_without_old_delta_repl
     run("parent", "echo inherited > a");
     backend.fork("parent", "candidate", &[]).unwrap();
     run("candidate", "echo candidate > b");
-    backend.terminate("parent").unwrap();
-    backend.cleanup("parent").unwrap();
+    backend.terminate(&BackendContext::new("parent")).unwrap();
+    backend.cleanup(&BackendContext::new("parent")).unwrap();
     assert_eq!(
         run("candidate", "cat a; echo continued >> b"),
         "inherited\n"

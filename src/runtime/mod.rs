@@ -6,6 +6,7 @@ pub mod backends;
 #[doc(hidden)]
 pub mod bash_observation;
 pub mod base;
+mod coordination;
 pub mod capabilities;
 pub mod environment;
 mod executable_backend;

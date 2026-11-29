@@ -123,12 +123,8 @@ pub enum EnvironmentBase {
 pub enum Operation {
     MaterializeAuthority,
     EstablishEnvironment,
-    OperateEnvironment {
-        command: Vec<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        cwd: Option<std::path::PathBuf>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        agent: Option<AgentLaunch>,
+    LaunchAgent {
+        agent: AgentLaunch,
     },
     BranchEnvironment {
         #[serde(default)]

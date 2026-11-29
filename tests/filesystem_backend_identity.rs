@@ -47,6 +47,7 @@ fn filesystem_hello_confirms_policy_runtime_backend_identity() {
     let adapter = std::thread::spawn(move || {
         RuntimeProxy {
             adapter_instance: "filesystem-regression".into(),
+            registry: Arc::default(),
             runtime,
         }
         .run(&address)

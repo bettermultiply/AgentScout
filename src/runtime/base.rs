@@ -1,42 +1,38 @@
-
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
-
 use super::agent_supervisor::AgentSupervisor;
-use super::backend::{Backend, BackendContext, BackendError, BackendExecution, CancelHandle};
+use super::backend::{
+    Backend, BackendAction, BackendActionResult, BackendContext, BackendError, BackendExecution,
+    CancelHandle,
+};
 use super::backend_registry::{BackendInterface, BackendRegistry};
+use super::coordination::{ActionAdmission, Control, ControlAdmission, Coordination};
 use super::launch_plan::LaunchFragment;
 use super::lifecycle::{Lifecycle, OperationGuard};
 use super::selection::{BackendConnection, BackendOperation, BackendPolicy, merge_launch_fragment};
 use crate::protocol::contract::{
-    AgentLaunch, BackendState, CommandOutput, EnvironmentState, FilesystemResult, RuntimeCapabilities,
+    AgentLaunch, BackendState, EnvironmentState, FilesystemResult, RuntimeCapabilities,
 };
 
 pub struct BaseRuntime {
     id: String,
     connections: Vec<BackendConnection>,
     policy: BackendPolicy,
+    registry: Arc<BackendRegistry>,
     lifecycle: Arc<Lifecycle>,
     agent_supervisor: AgentSupervisor,
     /// 部分创建失败时仅保留仍持有资源的参与者。清理后保留记录以解释最终状态。
     participants: Mutex<HashMap<String, Vec<String>>>,
-    control_operations: Mutex<BTreeSet<String>>,
+    coordination: Arc<Coordination>,
 }
 
-pub(super) struct ControlAdmission<'a> {
-    active: &'a Mutex<BTreeSet<String>>,
-    environments: BTreeSet<String>,
-}
-
-impl Drop for ControlAdmission<'_> {
-    fn drop(&mut self) {
-        let mut active = self.active.lock().unwrap();
-        for environment in &self.environments {
-            active.remove(environment);
-        }
-    }
+pub(super) struct ExecutionAdmission {
+    // Unregister the action before releasing the Runtime shutdown reservation.
+    _action: ActionAdmission,
+    _operation: OperationGuard,
+    context: BackendContext,
+    cancel: CancelHandle,
 }
 
 impl BaseRuntime {
@@ -49,7 +45,8 @@ impl BaseRuntime {
                 backend,
             }],
             policy: BackendPolicy::single(backend_id),
-            control_operations: Mutex::default(),
+            registry: Arc::new(BackendRegistry::default()),
+            coordination: Arc::default(),
             lifecycle: Arc::new(Lifecycle::default()),
             agent_supervisor: AgentSupervisor::default(),
             participants: Mutex::new(HashMap::new()),
@@ -61,12 +58,13 @@ impl BaseRuntime {
         connections: Vec<BackendConnection>,
         policy: BackendPolicy,
     ) -> Result<Self, BackendError> {
-        Self::validate_policy(&policy, connections.iter().map(|entry| &entry.id))?;
+        Self::validate_policy(&policy, connections.iter().map(|entry| entry.id.as_str()))?;
         Ok(Self {
             id: id.into(),
             connections,
             policy,
-            control_operations: Mutex::default(),
+            registry: Arc::new(BackendRegistry::default()),
+            coordination: Arc::default(),
             lifecycle: Arc::new(Lifecycle::default()),
             agent_supervisor: AgentSupervisor::default(),
             participants: Mutex::new(HashMap::new()),
@@ -76,25 +74,22 @@ impl BaseRuntime {
     pub fn from_registry(
         id: impl Into<String>,
         policy: BackendPolicy,
-        registry: BackendRegistry,
+        registry: Arc<BackendRegistry>,
     ) -> Result<Self, BackendError> {
-        Self::validate_policy(&policy, registry.entries.iter().map(|entry| &entry.id))?;
-        for entry in &registry.entries {
+        Self::validate_policy(&policy, registry.ids())?;
+        for id in registry.ids() {
             if policy.routes.iter().any(|route| {
                 route.operation.is_some_and(BackendOperation::is_filesystem)
-                    && route.backends.contains(&entry.id)
+                    && route.backends.iter().any(|backend| backend == id)
             }) {
-                BackendRegistry::require_interface(
-                    &entry.id,
-                    &entry.implementation,
-                    BackendInterface::Filesystem,
-                )?;
+                registry.require_interface(id, BackendInterface::Filesystem)?;
             }
         }
         let mut connections: Vec<BackendConnection> = Vec::new();
-        for entry in registry.entries {
-            match (entry.implementation.create)()
-                .and_then(|backend| BackendConnection::new(entry.id, backend))
+        for id in registry.ids() {
+            match registry
+                .instantiate(id)
+                .and_then(|backend| BackendConnection::new(id.to_owned(), backend))
             {
                 Ok(connection) => connections.push(connection),
                 Err(mut error) => {
@@ -107,7 +102,9 @@ impl BaseRuntime {
                 }
             }
         }
-        Self::with_policy(id, connections, policy)
+        let mut runtime = Self::with_policy(id, connections, policy)?;
+        runtime.registry = registry;
+        Ok(runtime)
     }
 
     pub(super) fn is_closing(&self) -> bool {
@@ -118,28 +115,25 @@ impl BaseRuntime {
         self.lifecycle.enter()
     }
 
-    pub(super) fn admit_control(
-        &self,
-        environments: impl IntoIterator<Item = String>,
-    ) -> Result<ControlAdmission<'_>, &'static str> {
-        let environments: BTreeSet<_> = environments.into_iter().collect();
-        let mut active = self.control_operations.lock().unwrap();
-        if !active.is_disjoint(&environments) {
-            return Err("an environment already has an active control operation");
-        }
-        active.extend(environments.iter().cloned());
-        Ok(ControlAdmission {
-            active: &self.control_operations,
-            environments,
-        })
+    pub(super) fn control<'a>(
+        &'a self,
+        environments: impl IntoIterator<Item = &'a str>,
+        control: Control,
+    ) -> Result<(ControlAdmission<'a>, OperationGuard), BackendError> {
+        let operation = self.enter_operation().map_err(BackendError::new)?;
+        let admission = self
+            .coordination
+            .control(environments, control)
+            .map_err(BackendError::new)?;
+        Ok((admission, operation))
     }
 
-    pub(super) fn launch_agent(
+    pub fn launch_agent(
         &self,
         context: &BackendContext,
         launch: &AgentLaunch,
     ) -> Result<(), BackendError> {
-        let _operation = self.enter_operation().map_err(BackendError::new)?;
+        let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
         let fragment = self.launch_fragment(context, launch)?;
         self.agent_supervisor.launch(launch, &fragment.env)?;
         // Reserve startup under the admission lock so cleanup waits for it.
@@ -147,15 +141,20 @@ impl BaseRuntime {
         self.start_environment_execution(context, launch)
     }
 
-    pub(super) fn mark_environment(
+    pub fn mark_environment(
         &self,
         context: &BackendContext,
         mark_id: &str,
     ) -> Result<bool, BackendError> {
-        if !matches!(self.state(&context.environment_id), Some(EnvironmentState::Available | EnvironmentState::Suspended)) {
+        let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
+        if !matches!(
+            self.state(&context.environment_id),
+            Some(EnvironmentState::Available | EnvironmentState::Suspended)
+        ) {
             return Err(BackendError::new("environment cannot be marked"));
         }
-        let (connections, _) = self.selected_existing(context, BackendOperation::MarkEnvironment)?;
+        let (connections, _) =
+            self.selected_existing(context, BackendOperation::MarkEnvironment)?;
         let mut marked = false;
         for connection in connections {
             marked |= connection.backend.mark_environment(context, mark_id)?;
@@ -163,11 +162,12 @@ impl BaseRuntime {
         Ok(marked)
     }
 
-    pub(super) fn release_mark(
+    pub fn release_mark(
         &self,
         context: &BackendContext,
         mark_id: &str,
     ) -> Result<(), BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
         let (connections, _) = self.selected_existing(context, BackendOperation::ReleaseMark)?;
         for connection in connections {
             connection.backend.release_mark(context, mark_id)?;
@@ -175,35 +175,43 @@ impl BaseRuntime {
         Ok(())
     }
 
-    pub(super) fn accept_environment<'a>(
+    pub fn accept_environment<'a>(
         &self,
         target: &'a BackendContext,
         source: &'a str,
         full: bool,
         part: Option<&crate::protocol::contract::PartSelection>,
         target_suspended: bool,
-        wait: impl Fn(&str),
     ) -> Result<(&'a str, FilesystemResult), BackendError> {
         use crate::protocol::contract::{Acceptance, PartSelection};
+        if !full && part.is_none() {
+            return Err(BackendError::new("part acceptance requires a selection"));
+        }
+        if source == target.environment_id && (!full || part.is_some() || target_suspended) {
+            return Err(BackendError::new(
+                "acceptance in place requires full acceptance without a suspended target",
+            ));
+        }
+        if let Some(PartSelection::Results { results }) = part
+            && !PartSelection::valid_results(results)
+        {
+            return Err(BackendError::new("invalid part result dependencies"));
+        }
+        let notification_only = part.filter(|selection| !full && selection.is_notification_only());
+        let environments = std::iter::once(target.environment_id.as_str())
+            .chain(notification_only.is_none().then_some(source));
+        let _control = self.control(environments, Control::Drain)?;
         let source_context = BackendContext {
             environment_id: source.to_owned(),
             ..target.clone()
         };
         self.ensure_available(&source_context)?;
-        if !full && part.is_none() {
-            return Err(BackendError::new("part acceptance requires a selection"));
-        }
         let full_receipt = || FilesystemResult {
             acceptance: Some(Acceptance::Full),
             ..Default::default()
         };
         if source == target.environment_id {
-            if !full || part.is_some() || target_suspended {
-                return Err(BackendError::new(
-                    "acceptance in place requires full acceptance without a suspended target",
-                ));
-            }
-            self.promote_with_context(&source_context)?;
+            self.promote(&source_context)?;
             return Ok((source, full_receipt()));
         }
         if target_suspended {
@@ -212,11 +220,6 @@ impl BaseRuntime {
             }
         } else {
             self.ensure_available(target)?;
-        }
-        if let Some(PartSelection::Results { results }) = part
-            && !PartSelection::valid_results(results)
-        {
-            return Err(BackendError::new("invalid part result dependencies"));
         }
         let participants = self.participants_for(&target.environment_id);
         if participants != self.participants_for(source) {
@@ -233,13 +236,16 @@ impl BaseRuntime {
                     && !connection.backend.acceptance_state_is_shared()
             })
             .collect();
-        if full && isolated.iter().all(|c| !c.backend.supports_state_transfer()) {
-            self.promote_with_context(&source_context)?;
+        if full
+            && isolated
+                .iter()
+                .all(|c| !c.backend.supports_state_transfer())
+        {
+            self.promote(&source_context)?;
             return Ok((source, full_receipt()));
         }
         if !target_suspended {
-            wait(&target.environment_id);
-            self.suspend_with_context(target)?;
+            self.execute_lifecycle_existing(target, BackendOperation::Suspend)?;
         }
         let results_only = part.filter(|selection| selection.results_only());
         let receipt = |selection: &PartSelection| FilesystemResult {
@@ -247,22 +253,26 @@ impl BaseRuntime {
             ..Default::default()
         };
         let mut result = (|| {
-            if !full && let Some(selection) = part.filter(|part| part.is_notification_only()) {
+            if let Some(selection) = notification_only {
                 return Ok(receipt(selection));
             }
-            wait(source);
             for connection in &isolated {
                 if connection.backend.supports_state_transfer() {
-                    connection.backend.drain_acceptance(source)?;
+                    connection.backend.drain_acceptance(&source_context)?;
                 }
             }
             if !full && let Some(selection) = results_only {
                 Ok(receipt(selection))
             } else if isolated.len() > 1 {
-                results_only.map(receipt).ok_or_else(|| BackendError::new(
-                    "state transfer across multiple isolated Backends is unsupported",
-                ))
-            } else if let Some(connection) = isolated.first().filter(|c| c.backend.supports_state_transfer()) {
+                results_only.map(receipt).ok_or_else(|| {
+                    BackendError::new(
+                        "state transfer across multiple isolated Backends is unsupported",
+                    )
+                })
+            } else if let Some(connection) = isolated
+                .first()
+                .filter(|c| c.backend.supports_state_transfer())
+            {
                 match connection.backend.accept_state(target, source, full, part) {
                     Err(error) if full && results_only.is_some() && !error.is_partial() => {
                         Ok(receipt(results_only.unwrap()))
@@ -275,7 +285,9 @@ impl BaseRuntime {
                 ))
             }
         })();
-        if !target_suspended && let Err(resume) = self.resume_with_context(target) {
+        if !target_suspended
+            && let Err(resume) = self.execute_lifecycle_existing(target, BackendOperation::Resume)
+        {
             let mut failure = result
                 .err()
                 .unwrap_or_else(|| BackendError::new("could not resume acceptance target"));
@@ -285,18 +297,23 @@ impl BaseRuntime {
         result.map(|receipt| (target.environment_id.as_str(), receipt))
     }
 
-    pub(super) fn branch_environment(
+    pub fn branch_environment(
         &self,
         context: &BackendContext,
         launch: Option<&AgentLaunch>,
     ) -> Result<String, BackendError> {
-        let child = self.create_child_environment(context)?;
+        let parent = &context.environment_id;
+        let _control = self.control([parent.as_str()], Control::Exclusive)?;
+        let child = super::identity::allocate(|id| self.state(id).is_some());
+        let child_context = BackendContext {
+            environment_id: child.clone(),
+            parent_environment_id: Some(parent.clone()),
+            ..context.clone()
+        };
+        self.create_participants(&child_context, BackendOperation::Branch, |backend| {
+            backend.branch(&child_context, parent, &child)
+        })?;
         if let Some(launch) = launch {
-            let child_context = BackendContext {
-                environment_id: child.clone(),
-                parent_environment_id: Some(context.environment_id.clone()),
-                ..context.clone()
-            };
             self.launch_agent(&child_context, launch)
                 .map_err(|mut error| {
                     error.created_environment_id = Some(child.clone());
@@ -308,11 +325,11 @@ impl BaseRuntime {
 
     fn validate_policy<'a>(
         policy: &BackendPolicy,
-        ids: impl Iterator<Item = &'a String>,
+        ids: impl Iterator<Item = &'a str>,
     ) -> Result<(), BackendError> {
         let mut unique = BTreeSet::new();
         for id in ids {
-            if !unique.insert(id.clone()) {
+            if !unique.insert(id.to_owned()) {
                 return Err(BackendError::new(format!(
                     "duplicate Runtime Backend id {id}"
                 )));
@@ -481,19 +498,74 @@ impl BaseRuntime {
         } else {
             self.selected_existing(context, operation)?
         };
-        let mut completed = Vec::new();
-        lifecycle(&connections, context, operation, &mut completed).map_err(|mut error| {
-            error.remaining = connections
-                .iter()
-                .filter(|c| !completed.contains(&c.id))
-                .map(|c| c.id.clone())
-                .collect();
-            error.completed = completed;
-            error
-        })
+        let mut completed: Vec<&BackendConnection> = Vec::new();
+        let mut failure: Option<BackendError> = None;
+        for connection in &connections {
+            let backend = &connection.backend;
+            let result = match operation {
+                BackendOperation::Suspend => backend.suspend(context),
+                BackendOperation::Resume => backend.resume(context),
+                BackendOperation::Terminate => match backend.state(&context.environment_id) {
+                    None | Some(EnvironmentState::Cleaned | EnvironmentState::Terminated) => Ok(()),
+                    _ => backend.terminate(context),
+                },
+                BackendOperation::Promote => backend.promote(context),
+                _ => unreachable!("not a lifecycle operation"),
+            };
+            match result {
+                Ok(()) => completed.push(connection),
+                Err(mut error) => {
+                    if let Some(previous) = &mut failure {
+                        previous.add_cleanup_failure(&connection.id, error.to_string());
+                    } else {
+                        error.message = format!(
+                            "Backend {} failed during {operation:?}: {}",
+                            connection.id, error.message
+                        );
+                        failure = Some(error);
+                    }
+                    if operation != BackendOperation::Terminate {
+                        break;
+                    }
+                }
+            }
+        }
+        let Some(mut error) = failure else {
+            return Ok(());
+        };
+        if matches!(
+            operation,
+            BackendOperation::Suspend | BackendOperation::Resume
+        ) {
+            completed.reverse();
+            completed.retain(|connection| {
+                let rollback = if operation == BackendOperation::Suspend {
+                    connection.backend.resume(context)
+                } else {
+                    connection.backend.suspend(context)
+                };
+                if let Err(rollback) = rollback {
+                    error.add_cleanup_failure(
+                        &connection.id,
+                        format!("restore lifecycle state: {rollback}"),
+                    );
+                    true
+                } else {
+                    false
+                }
+            });
+            completed.reverse();
+        }
+        error.completed = completed.iter().map(|c| c.id.clone()).collect();
+        error.remaining = connections
+            .iter()
+            .filter(|c| !error.completed.contains(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        Err(error)
     }
 
-    fn create_environment(
+    fn create_participants(
         &self,
         context: &BackendContext,
         operation: BackendOperation,
@@ -526,11 +598,11 @@ impl BaseRuntime {
                                 | EnvironmentState::Suspended
                                 | EnvironmentState::PartiallyAvailable
                         )
-                    ) && let Err(cleanup) = attempted.backend.terminate_with_context(context)
+                    ) && let Err(cleanup) = attempted.backend.terminate(context)
                     {
                         error.add_cleanup_failure(&attempted.id, format!("terminate: {cleanup}"));
                     }
-                    if let Err(cleanup) = attempted.backend.cleanup_with_context(context) {
+                    if let Err(cleanup) = attempted.backend.cleanup(context) {
                         error.add_cleanup_failure(&attempted.id, format!("cleanup: {cleanup}"));
                         retained.push(attempted.id.clone());
                     } else if attempted.backend.state(&context.environment_id).is_some() {
@@ -556,8 +628,9 @@ impl BaseRuntime {
         self.record_participants(&context.environment_id, &ids)
     }
 
-    pub(super) fn cleanup_environment(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.terminate_with_context(context)?;
+    pub fn cleanup_environment(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Cleanup)?;
+        self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
         self.cleanup_all(context)
     }
 
@@ -579,7 +652,7 @@ impl BaseRuntime {
         let mut messages = Vec::new();
         // 清理必须反向执行，以先释放依赖于其他 Backend 的外层资源。
         for connection in connections.iter().rev() {
-            match connection.backend.cleanup_with_context(context) {
+            match connection.backend.cleanup(context) {
                 Ok(()) => completed.push(connection.id.clone()),
                 Err(error) => {
                     failed.push(connection.id.clone());
@@ -674,27 +747,35 @@ impl BaseRuntime {
         None
     }
 
-    fn merged_capabilities(&self) -> RuntimeCapabilities {
+    pub fn capabilities(&self) -> RuntimeCapabilities {
         super::capabilities::merged_capabilities(&self.connections)
     }
 
-    fn materialize_selected(
-        &self,
-        context: &BackendContext,
-    ) -> Result<FilesystemResult, BackendError> {
-        fn publish(
-            connections: &[&BackendConnection],
-            context: &BackendContext,
-        ) -> Result<FilesystemResult, BackendError> {
-            let Some((current, previous)) = connections.split_last() else {
-                return Ok(FilesystemResult::default());
-            };
-            current
-                .backend
-                .materialize_after(context, &mut || publish(previous, context))
-        }
+    pub fn registry(&self) -> &BackendRegistry {
+        &self.registry
+    }
+
+    pub fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
         let (connections, _) = self.selected_existing(context, BackendOperation::Materialize)?;
-        publish(&connections, context)
+        let mut result = FilesystemResult::default();
+        for (index, connection) in connections.iter().enumerate() {
+            let publication = connection
+                .backend
+                .materialize(context)
+                .map_err(|mut error| {
+                    error.message = format!(
+                        "Backend {} failed during Materialize: {}",
+                        connection.id, error.message
+                    );
+                    error.completed = connections[..index].iter().map(|c| c.id.clone()).collect();
+                    error.remaining = connections[index..].iter().map(|c| c.id.clone()).collect();
+                    error
+                })?;
+            result.confirmation.published |= publication.confirmation.published;
+            result.conflicts.extend(publication.conflicts);
+        }
+        Ok(result)
     }
 }
 
@@ -717,21 +798,13 @@ fn normalize_outputs(
         .collect()
 }
 
-impl Backend for BaseRuntime {
-    fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
-        self.materialize_selected(context)
-    }
-
-    fn backend_id(&self) -> &str {
+impl BaseRuntime {
+    pub fn id(&self) -> &str {
         &self.id
     }
 
-    fn backend_ids(&self) -> Vec<String> {
+    pub fn backend_ids(&self) -> Vec<String> {
         self.connections.iter().map(|c| c.id.clone()).collect()
-    }
-
-    fn capabilities(&self) -> RuntimeCapabilities {
-        self.merged_capabilities()
     }
 
     fn launch_fragment(
@@ -764,106 +837,91 @@ impl Backend for BaseRuntime {
         Ok(())
     }
 
-    fn establish(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.establish_with_context(&BackendContext::new(environment_id))
+    pub fn create_environment(&self, context: &BackendContext) -> Result<String, BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
+        let id = super::identity::allocate(|id| self.state(id).is_some());
+        let context = BackendContext {
+            environment_id: id.clone(),
+            ..context.clone()
+        };
+        self.create_participants(&context, BackendOperation::Establish, |backend| {
+            backend.establish(&context)
+        })?;
+        Ok(id)
     }
 
-    fn establish_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.create_environment(context, BackendOperation::Establish, |backend| {
-            backend.establish_with_context(context)
-        })
-    }
-
-    fn operate(
-        &self,
-        environment_id: &str,
-        command: &[String],
-        cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        let execution =
-            self.operate_with_context(&BackendContext::new(environment_id), command, cancel)?;
-        execution.single_output().ok_or_else(|| {
-            BackendError::new(
-                "multiple Backend outputs require an explicit output_backend selection",
-            )
-            .with_outputs(execution.outputs)
-        })
-    }
-
-    fn operate_with_context(
+    pub fn execute(
         &self,
         context: &BackendContext,
-        command: &[String],
+        action: BackendAction<'_>,
         cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        self.execute_outputs(
-            context,
-            BackendOperation::Operate,
-            cancel,
-            |connection, context, cancel| {
-                connection
-                    .backend
-                    .operate_with_context(context, command, cancel)
-            },
-        )
+    ) -> Result<BackendActionResult, BackendError> {
+        // ToolContext is a control-plane metadata query without a tool RPC generation.
+        let generation =
+            (!matches!(action, BackendAction::ToolContext { .. })).then_some(context.generation);
+        let admission = self.admit_execution(context.clone(), generation, cancel)?;
+        self.execute_admitted(admission, action)
     }
 
-    fn tool_context(
+    pub(super) fn admit_execution(
         &self,
-        environment_id: &str,
-        tool_name: &str,
+        context: BackendContext,
+        generation: Option<u64>,
         cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        let execution = self.tool_context_with_context(
-            &BackendContext::new(environment_id),
-            tool_name,
-            cancel,
-        )?;
-        execution.single_output().ok_or_else(|| {
-            BackendError::new(
-                "multiple Backend outputs require an explicit output_backend selection",
-            )
-            .with_outputs(execution.outputs)
+    ) -> Result<ExecutionAdmission, BackendError> {
+        let operation = self.enter_operation().map_err(BackendError::new)?;
+        let action = self
+            .coordination
+            .enter(&context.environment_id, generation, cancel)
+            .map_err(BackendError::new)?;
+        Ok(ExecutionAdmission {
+            _action: action,
+            _operation: operation,
+            context,
+            cancel: cancel.clone(),
         })
     }
 
-    fn tool_context_with_context(
+    pub(super) fn execute_admitted(
         &self,
-        context: &BackendContext,
-        tool_name: &str,
-        cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        self.execute_outputs(
-            context,
-            BackendOperation::ToolContext,
-            cancel,
-            |connection, context, cancel| {
+        admission: ExecutionAdmission,
+        action: BackendAction<'_>,
+    ) -> Result<BackendActionResult, BackendError> {
+        let context = &admission.context;
+        let cancel = &admission.cancel;
+        if cancel.is_cancelled() {
+            return Err(BackendError::interrupted());
+        }
+        let operation = match action {
+            BackendAction::EnvironmentOperation { .. } => BackendOperation::EnvironmentOperation,
+            BackendAction::InvokeTool { .. } => BackendOperation::ExecuteTool,
+            BackendAction::ToolContext { .. } => BackendOperation::ToolContext,
+        };
+        if operation != BackendOperation::ToolContext {
+            self.ensure_available(context)?;
+        }
+        if operation == BackendOperation::EnvironmentOperation {
+            self.execute_environment_action(context, action, cancel)
+                .map(BackendActionResult::Environment)
+        } else {
+            self.execute_outputs(context, operation, cancel, |connection, context, cancel| {
                 connection
                     .backend
-                    .tool_context_with_context(context, tool_name, cancel)
-            },
-        )
+                    .execute(context, action, cancel)?
+                    .into_tool()
+            })
+            .map(BackendActionResult::Tool)
+        }
     }
 
-    fn invoke_tool(
-        &self,
-        environment_id: &str,
-        tool_name: &str,
-        arguments: &Value,
-        cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        let execution = self.invoke_tool_with_context(
-            &BackendContext::new(environment_id),
-            tool_name,
-            arguments,
-            cancel,
-        )?;
-        execution.single_output().ok_or_else(|| {
-            BackendError::new(
-                "multiple Backend outputs require an explicit output_backend selection",
-            )
-            .with_outputs(execution.outputs)
-        })
+    pub fn cancel_environment(&self, context: &BackendContext) -> Result<u64, BackendError> {
+        let id = context.environment_id.as_str();
+        if self.participants_for(id).is_none() {
+            return Err(BackendError::new("unknown Environment"));
+        }
+        let (admission, _operation) = self.control([id], Control::Cancel)?;
+        self.cancel_tool_writers(context)?;
+        Ok(admission.complete_cancellation(id))
     }
 
     fn cancel_tool_writers(&self, context: &BackendContext) -> Result<(), BackendError> {
@@ -888,14 +946,12 @@ impl Backend for BaseRuntime {
         }
     }
 
-    fn environment_operation(
+    fn execute_environment_action(
         &self,
         context: &BackendContext,
-        operation: &str,
-        arguments: &super::execution_wire::Message,
+        action: BackendAction<'_>,
         cancel: &CancelHandle,
     ) -> Result<super::execution_wire::Message, BackendError> {
-        self.ensure_available(context)?;
         let kind = BackendOperation::EnvironmentOperation;
         let (connections, preferred) = self.selected_existing(context, kind)?;
         let single = connections.len() == 1;
@@ -907,7 +963,8 @@ impl Backend for BaseRuntime {
             } else {
                 connection
                     .backend
-                    .environment_operation(context, operation, arguments, cancel)
+                    .execute(context, action, cancel)
+                    .and_then(BackendActionResult::into_environment)
             };
             match execution {
                 Ok(value) => {
@@ -936,96 +993,30 @@ impl Backend for BaseRuntime {
         result.ok_or_else(|| BackendError::new("ambiguous backend output"))
     }
 
-    fn invoke_tool_with_context(
-        &self,
-        context: &BackendContext,
-        tool_name: &str,
-        arguments: &Value,
-        cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        self.ensure_available(context)?;
-        self.execute_outputs(
-            context,
-            BackendOperation::ExecuteTool,
-            cancel,
-            |connection, context, cancel| {
-                connection
-                    .backend
-                    .invoke_tool_with_context(context, tool_name, arguments, cancel)
-            },
-        )
-    }
-
-    fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError> {
-        let context = BackendContext {
-            environment_id: child.to_string(),
-            parent_environment_id: Some(parent.to_string()),
-            ..BackendContext::default()
-        };
-        self.branch_with_context(&context, parent, child)
-    }
-
-    fn branch_with_context(
-        &self,
-        context: &BackendContext,
-        parent: &str,
-        child: &str,
-    ) -> Result<(), BackendError> {
-        let child_context = BackendContext {
-            environment_id: child.to_owned(),
-            parent_environment_id: Some(parent.to_owned()),
-            ..context.clone()
-        };
-        self.create_environment(&child_context, BackendOperation::Branch, |backend| {
-            backend.branch_with_context(&child_context, parent, child)
-        })
-    }
-
-    fn promote(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.promote_with_context(&BackendContext::new(environment_id))
-    }
-
-    fn promote_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
+    fn promote(&self, context: &BackendContext) -> Result<(), BackendError> {
         self.execute_lifecycle_existing(context, BackendOperation::Promote)
     }
 
-    fn suspend(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.suspend_with_context(&BackendContext::new(environment_id))
-    }
-
-    fn suspend_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
+    pub fn suspend(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Drain)?;
         self.execute_lifecycle_existing(context, BackendOperation::Suspend)
     }
 
-    fn resume(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.resume_with_context(&BackendContext::new(environment_id))
-    }
-
-    fn resume_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
+    pub fn resume(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Drain)?;
         self.execute_lifecycle_existing(context, BackendOperation::Resume)
     }
 
-    fn terminate(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.terminate_with_context(&BackendContext::new(environment_id))
-    }
-
-    fn terminate_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
+    pub fn terminate(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Cleanup)?;
         self.execute_lifecycle_existing(context, BackendOperation::Terminate)
     }
 
-    fn cleanup(&self, environment_id: &str) -> Result<(), BackendError> {
-        self.cleanup_with_context(&BackendContext::new(environment_id))
-    }
-
-    fn cleanup_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.cleanup_all(context)
-    }
-
-    fn state(&self, environment_id: &str) -> Option<EnvironmentState> {
+    pub fn state(&self, environment_id: &str) -> Option<EnvironmentState> {
         self.aggregate_state(environment_id)
     }
 
-    fn backend_states(&self, environment_id: &str) -> Vec<BackendState> {
+    pub fn backend_states(&self, environment_id: &str) -> Vec<BackendState> {
         let Some(participants) = self.participants_for(environment_id) else {
             return Vec::new();
         };
@@ -1039,10 +1030,11 @@ impl Backend for BaseRuntime {
             .collect()
     }
 
-    fn shutdown(&self) -> Result<(), BackendError> {
+    pub fn shutdown(&self) -> Result<(), BackendError> {
         if !self.lifecycle.close() {
             return Ok(());
         }
+        self.coordination.close();
         let host = self.agent_supervisor.stop();
         self.lifecycle.drain();
         let environments = self.shutdown_connections();
@@ -1055,52 +1047,11 @@ impl Backend for BaseRuntime {
         }
     }
 
-    fn environments(&self) -> Vec<String> {
+    pub fn environments(&self) -> Vec<String> {
         let mut environments = BTreeSet::new();
         for connection in &self.connections {
             environments.extend(connection.backend.environments());
         }
         environments.into_iter().collect()
     }
-}
-
-fn lifecycle(
-    connections: &[&BackendConnection],
-    context: &BackendContext,
-    operation: BackendOperation,
-    completed: &mut Vec<String>,
-) -> Result<(), BackendError> {
-    let Some((current, preceding)) = connections.split_last() else {
-        return Ok(());
-    };
-    let count = completed.len();
-    let mut called = false;
-    let mut previous = || {
-        called = true;
-        lifecycle(preceding, context, operation, completed)
-    };
-    let result = match operation {
-        BackendOperation::Suspend => current.backend.suspend_after(context, &mut previous),
-        BackendOperation::Resume => current.backend.resume_after(context, &mut previous),
-        BackendOperation::Terminate => match current.backend.state(&context.environment_id) {
-            None | Some(EnvironmentState::Cleaned | EnvironmentState::Terminated) => previous(),
-            _ => current.backend.terminate_after(context, &mut previous),
-        },
-        BackendOperation::Promote => {
-            previous().and_then(|()| current.backend.promote_with_context(context))
-        }
-        _ => unreachable!("not a lifecycle operation"),
-    };
-    if result.is_ok() {
-        completed.push(current.id.clone());
-    }
-    result.map_err(|mut error| {
-        if !called || completed.len() - count == preceding.len() {
-            error.message = format!(
-                "Backend {} failed during {operation:?}: {}",
-                current.id, error.message
-            );
-        }
-        error
-    })
 }

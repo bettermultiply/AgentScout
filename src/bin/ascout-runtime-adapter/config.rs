@@ -93,10 +93,12 @@ pub(super) fn assemble(path: &Path) -> Result<(RuntimeProxy, String), Box<dyn Er
         )?;
         add_legacy_filesystem_routes(&mut policy);
     }
-    let runtime = Arc::new(BaseRuntime::from_registry(runtime_id, policy, registry)?);
+    let registry = Arc::new(registry);
+    let runtime = Arc::new(BaseRuntime::from_registry(runtime_id, policy, registry.clone())?);
     Ok((
         RuntimeProxy {
             adapter_instance,
+            registry: registry.clone(),
             runtime,
         },
         control_address,
@@ -142,14 +144,9 @@ fn add_legacy_filesystem_routes(policy: &mut BackendPolicy) {
             });
             continue;
         }
-        let source = if operation == Launch {
-            Operate
-        } else {
-            operation
-        };
         let routes = original
             .iter()
-            .filter(|route| route.operation.is_none() || route.operation == Some(source));
+            .filter(|route| route.operation.is_none() || route.operation == Some(operation));
         let fallback = {
             let mut route = BackendRoute::default();
             route.backends.clone_from(&policy.default);
@@ -162,7 +159,7 @@ fn add_legacy_filesystem_routes(policy: &mut BackendPolicy) {
             let mut route = route.clone();
             route.operation = Some(operation);
             let mut route = route.with_specificity(score);
-            if matches!(operation, Establish | Branch) {
+            if matches!(operation, Establish | Branch | Suspend | Resume | Terminate) {
                 route.backends.insert(0, "filesystem".into());
             } else {
                 route.backends.push("filesystem".into());

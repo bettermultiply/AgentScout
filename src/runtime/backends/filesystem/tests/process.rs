@@ -18,7 +18,7 @@ fn process_freeze_thaw_stops_and_resumes_writer() {
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let (process, _, _) = spawn_in_environment(
         &backend,
         "root",
@@ -40,8 +40,8 @@ fn process_freeze_thaw_stops_and_resumes_writer() {
     assert_ne!(still, resumed, "thawed process did not resume");
     process.stop("root").unwrap();
     process.cleanup("root").unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn process_group_fallback_freezes_and_reports_mechanism() {
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
-    backend.establish("root").unwrap();
+    backend.establish(&BackendContext::new("root")).unwrap();
     let launch = AgentLaunch {
         command: "/bin/sh".into(),
         args: vec![
@@ -92,6 +92,6 @@ fn process_group_fallback_freezes_and_reports_mechanism() {
     assert_ne!(still, fs::read_to_string(&counter).unwrap());
     process.stop("root").unwrap();
     process.cleanup("root").unwrap();
-    backend.terminate("root").unwrap();
-    backend.cleanup("root").unwrap();
+    backend.terminate(&BackendContext::new("root")).unwrap();
+    backend.cleanup(&BackendContext::new("root")).unwrap();
 }

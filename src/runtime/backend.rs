@@ -1,11 +1,9 @@
-
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::Value;
 
 use crate::protocol::contract::{
-    BackendOutput, BackendState, CommandOutput, EnvironmentState, FilesystemResult,
-    RuntimeCapabilities,
+    BackendOutput, CommandOutput, EnvironmentState, FilesystemResult, RuntimeCapabilities,
 };
 use crate::runtime::launch_plan::LaunchFragment;
 
@@ -18,7 +16,6 @@ pub struct BackendContext {
     pub task_id: Option<String>,
     pub environment_id: String,
     pub parent_environment_id: Option<String>,
-    pub workspace: Option<std::path::PathBuf>,
     pub environment_base: crate::protocol::contract::EnvironmentBase,
     pub base_mark_id: Option<String>,
     pub target_mount_pid: Option<u32>,
@@ -39,8 +36,11 @@ impl BackendContext {
 
 type OutputObserver = dyn Fn(super::execution_wire::Message) -> std::io::Result<()> + Send + Sync;
 
+#[derive(Clone, Default)]
+pub struct CancelHandle(std::sync::Arc<CancelState>);
+
 #[derive(Default)]
-pub struct CancelHandle {
+struct CancelState {
     cancelled: AtomicBool,
     output: std::sync::Mutex<Option<Box<OutputObserver>>>,
 }
@@ -50,7 +50,7 @@ impl CancelHandle {
         &self,
         observer: impl Fn(super::execution_wire::Message) -> std::io::Result<()> + Send + Sync + 'static,
     ) {
-        *self.output.lock().unwrap() = Some(Box::new(observer));
+        *self.0.output.lock().unwrap() = Some(Box::new(observer));
     }
     pub fn output(&self, value: Value) {
         let _ = self.output_message(value.into());
@@ -59,21 +59,21 @@ impl CancelHandle {
         &self,
         message: super::execution_wire::Message,
     ) -> Result<(), BackendError> {
-        if let Some(observer) = self.output.lock().unwrap().as_ref() {
+        if let Some(observer) = self.0.output.lock().unwrap().as_ref() {
             observer(message).map_err(|error| BackendError::new(error.to_string()))?;
         }
         Ok(())
     }
     pub fn reset(&self) {
-        self.cancelled.store(false, Ordering::SeqCst);
+        self.0.cancelled.store(false, Ordering::SeqCst);
     }
 
     pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::SeqCst);
+        self.0.cancelled.store(true, Ordering::SeqCst);
     }
 
     pub fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::SeqCst)
+        self.0.cancelled.load(Ordering::SeqCst)
     }
 }
 
@@ -195,142 +195,90 @@ impl BackendExecution {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum BackendAction<'a> {
+    EnvironmentOperation {
+        operation: &'a str,
+        arguments: &'a super::execution_wire::Message,
+    },
+    InvokeTool {
+        name: &'a str,
+        arguments: &'a Value,
+    },
+    ToolContext {
+        name: &'a str,
+    },
+}
+
+impl BackendAction<'_> {
+    pub fn unsupported(self) -> BackendError {
+        let action = match self {
+            Self::EnvironmentOperation { operation, .. } => operation,
+            Self::InvokeTool { name, .. } | Self::ToolContext { name } => name,
+        };
+        BackendError::operation_error(
+            format!("backend does not support action {action}"),
+            "unsupported",
+        )
+    }
+}
+
+pub enum BackendActionResult {
+    Environment(super::execution_wire::Message),
+    Tool(BackendExecution),
+}
+
+impl BackendActionResult {
+    pub fn into_environment(self) -> Result<super::execution_wire::Message, BackendError> {
+        match self {
+            Self::Environment(message) => Ok(message),
+            Self::Tool(_) => Err(BackendError::new(
+                "expected an environment operation result",
+            )),
+        }
+    }
+
+    pub fn into_tool(self) -> Result<BackendExecution, BackendError> {
+        match self {
+            Self::Tool(execution) => Ok(execution),
+            Self::Environment(_) => Err(BackendError::new("expected a tool result")),
+        }
+    }
+}
+
 pub trait Backend: Send + Sync {
     fn cancel_tool_writers(&self, _context: &BackendContext) -> Result<(), BackendError> {
         Ok(())
     }
 
-    fn create_environment(&self, context: &BackendContext) -> Result<String, BackendError> {
-        let environment_id = super::identity::allocate(self);
-        let context = BackendContext {
-            environment_id: environment_id.clone(),
-            ..context.clone()
-        };
-        if let Err(mut error) = self.establish_with_context(&context) {
-            if self.state(&environment_id).is_some() {
-                error.created_environment_id = Some(environment_id);
-            }
-            return Err(error);
-        }
-        Ok(environment_id)
-    }
-
-    fn create_child_environment(&self, context: &BackendContext) -> Result<String, BackendError> {
-        let environment_id = super::identity::allocate(self);
-        let parent = &context.environment_id;
-        if let Err(mut error) = self.branch_with_context(context, parent, &environment_id) {
-            if self.state(&environment_id).is_some() {
-                error.created_environment_id = Some(environment_id);
-            }
-            return Err(error);
-        }
-        Ok(environment_id)
-    }
     /// 等所有写者与候选工作结束后调用。非文件系统 Backend 无需复制到宿主。
     fn materialize(&self, _context: &BackendContext) -> Result<FilesystemResult, BackendError> {
         Ok(FilesystemResult::default())
     }
-    fn materialize_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<FilesystemResult, BackendError>,
-    ) -> Result<FilesystemResult, BackendError> {
-        let mut result = previous()?;
-        let publication = self.materialize(context)?;
-        result.confirmation.published |= publication.confirmation.published;
-        result.conflicts.extend(publication.conflicts);
-        Ok(result)
-    }
     fn backend_id(&self) -> &str {
         "backend"
-    }
-
-    fn backend_ids(&self) -> Vec<String> {
-        vec![self.backend_id().to_string()]
     }
 
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities::default()
     }
 
-    fn establish(&self, environment_id: &str) -> Result<(), BackendError>;
+    fn establish(&self, context: &BackendContext) -> Result<(), BackendError>;
 
-    fn establish_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.establish(&context.environment_id)
-    }
-
-    fn operate(
-        &self,
-        environment_id: &str,
-        command: &[String],
-        cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError>;
-
-    fn operate_with_context(
-        &self,
-        context: &BackendContext,
-        command: &[String],
-        cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        self.operate(&context.environment_id, command, cancel)
-            .map(|output| BackendExecution::single(self.backend_id(), output))
-    }
-
-    fn environment_operation(
+    fn execute(
         &self,
         _context: &BackendContext,
-        _operation: &str,
-        _arguments: &super::execution_wire::Message,
+        action: BackendAction<'_>,
         _cancel: &CancelHandle,
-    ) -> Result<super::execution_wire::Message, BackendError> {
-        Err(BackendError::new("environment operations are unavailable"))
+    ) -> Result<BackendActionResult, BackendError> {
+        Err(action.unsupported())
     }
 
-    fn tool_context(
+    fn mark_environment(
         &self,
-        _environment_id: &str,
-        tool_name: &str,
-        _cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        Err(BackendError::new(format!(
-            "runtime tool context is unavailable for {tool_name}"
-        )))
-    }
-
-    fn tool_context_with_context(
-        &self,
-        context: &BackendContext,
-        tool_name: &str,
-        cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        self.tool_context(&context.environment_id, tool_name, cancel)
-            .map(|output| BackendExecution::single(self.backend_id(), output))
-    }
-
-    fn invoke_tool(
-        &self,
-        _environment_id: &str,
-        tool_name: &str,
-        _arguments: &Value,
-        _cancel: &CancelHandle,
-    ) -> Result<CommandOutput, BackendError> {
-        Err(BackendError::new(format!(
-            "runtime tool is unavailable for {tool_name}"
-        )))
-    }
-
-    fn invoke_tool_with_context(
-        &self,
-        context: &BackendContext,
-        tool_name: &str,
-        arguments: &Value,
-        cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        self.invoke_tool(&context.environment_id, tool_name, arguments, cancel)
-            .map(|output| BackendExecution::single(self.backend_id(), output))
-    }
-
-    fn mark_environment(&self, _context: &BackendContext, _mark_id: &str) -> Result<bool, BackendError> {
+        _context: &BackendContext,
+        _mark_id: &str,
+    ) -> Result<bool, BackendError> {
         Ok(false)
     }
 
@@ -338,17 +286,12 @@ pub trait Backend: Send + Sync {
         Ok(())
     }
 
-    fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError>;
-
-    fn branch_with_context(
+    fn branch(
         &self,
         context: &BackendContext,
         parent: &str,
         child: &str,
-    ) -> Result<(), BackendError> {
-        let _ = context;
-        self.branch(parent, child)
-    }
+    ) -> Result<(), BackendError>;
 
     fn acceptance_state_is_shared(&self) -> bool {
         false
@@ -358,7 +301,7 @@ pub trait Backend: Send + Sync {
         false
     }
 
-    fn drain_acceptance(&self, _source: &str) -> Result<(), BackendError> {
+    fn drain_acceptance(&self, _source: &BackendContext) -> Result<(), BackendError> {
         Err(BackendError::new(
             "backend cannot confirm acceptance writer drain",
         ))
@@ -374,56 +317,26 @@ pub trait Backend: Send + Sync {
         Err(BackendError::new("backend does not support state transfer"))
     }
 
-    fn promote(&self, _environment_id: &str) -> Result<(), BackendError> {
+    fn promote(&self, _context: &BackendContext) -> Result<(), BackendError> {
         Ok(())
     }
 
-    fn promote_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.promote(&context.environment_id)
-    }
-
-    fn suspend(&self, environment_id: &str) -> Result<(), BackendError>;
-
-    fn suspend_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.suspend(&context.environment_id)
-    }
-
-    fn resume(&self, environment_id: &str) -> Result<(), BackendError>;
-
-    fn resume_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.resume(&context.environment_id)
-    }
-
-    fn terminate(&self, environment_id: &str) -> Result<(), BackendError>;
-
-    fn terminate_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.terminate(&context.environment_id)
-    }
-
-    fn cleanup(&self, environment_id: &str) -> Result<(), BackendError>;
-
-    fn cleanup_with_context(&self, context: &BackendContext) -> Result<(), BackendError> {
-        self.cleanup(&context.environment_id)
-    }
-
+    fn suspend(&self, context: &BackendContext) -> Result<(), BackendError>;
+    fn resume(&self, context: &BackendContext) -> Result<(), BackendError>;
+    fn terminate(&self, context: &BackendContext) -> Result<(), BackendError>;
+    fn cleanup(&self, context: &BackendContext) -> Result<(), BackendError>;
     fn state(&self, environment_id: &str) -> Option<EnvironmentState>;
-
-    fn backend_states(&self, environment_id: &str) -> Vec<BackendState> {
-        vec![BackendState {
-            backend_id: self.backend_id().to_string(),
-            state: self.state(environment_id),
-        }]
-    }
 
     fn environments(&self) -> Vec<String>;
 
     fn shutdown(&self) -> Result<(), BackendError> {
         let mut failures = Vec::new();
         for environment_id in self.environments() {
-            if let Err(error) = self.terminate(&environment_id) {
+            let context = BackendContext::new(&environment_id);
+            if let Err(error) = self.terminate(&context) {
                 failures.push(format!("{environment_id}: terminate failed: {error}"));
             }
-            if let Err(error) = self.cleanup(&environment_id) {
+            if let Err(error) = self.cleanup(&context) {
                 failures.push(format!("{environment_id}: cleanup failed: {error}"));
             }
         }
@@ -453,32 +366,5 @@ pub trait Backend: Send + Sync {
         _launch: &crate::protocol::contract::AgentLaunch,
     ) -> Result<(), BackendError> {
         Ok(())
-    }
-
-    fn suspend_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
-        previous()?;
-        self.suspend_with_context(context)
-    }
-
-    fn resume_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
-        previous()?;
-        self.resume_with_context(context)
-    }
-
-    fn terminate_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
-        previous()?;
-        self.terminate_with_context(context)
     }
 }

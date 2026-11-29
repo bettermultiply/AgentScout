@@ -1,5 +1,5 @@
 use ascout::protocol::contract::AgentLaunch;
-use ascout::runtime::backend::{Backend, BackendContext, CancelHandle};
+use ascout::runtime::backend::{Backend, BackendAction, BackendContext, CancelHandle};
 use ascout::runtime::backends::filesystem::{FilesystemBackend, FilesystemConfig};
 use ascout::runtime::execution_wire::Message;
 use serde_json::json;
@@ -52,19 +52,23 @@ fn benchmark(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
             let start = Instant::now();
             if operation == "establish" {
-                backend.establish(&id)?;
+                backend.establish(&context)?;
             } else {
-                backend.branch("establish-0", &id)?;
+                backend.branch(&context, "establish-0", &id)?;
             }
             let data = start.elapsed();
             backend.start_environment_execution(&context, &launch)?;
             let returned = start.elapsed();
-            let response = backend.environment_operation(
-                &context,
-                "read_file",
-                &Message::from(json!({"path":"first.txt"})),
-                &CancelHandle::default(),
-            )?;
+            let response = backend
+                .execute(
+                    &context,
+                    BackendAction::EnvironmentOperation {
+                        operation: "read_file",
+                        arguments: &Message::from(json!({"path":"first.txt"})),
+                    },
+                    &CancelHandle::default(),
+                )?
+                .into_environment()?;
             assert_eq!(
                 response.meta["value"]["actual_range"]["limit"], 5,
                 "{}",
@@ -75,8 +79,8 @@ fn benchmark(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
                 samples[phase].push(duration.as_secs_f64() * 1e3);
             }
             if id != "establish-0" {
-                backend.terminate(&id)?;
-                backend.cleanup(&id)?;
+                backend.terminate(&BackendContext::new(&id))?;
+                backend.cleanup(&BackendContext::new(&id))?;
             }
         }
         for (phase, mut values) in ["data", "returned", "first_read_ready"]
@@ -92,7 +96,7 @@ fn benchmark(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
-    backend.terminate("establish-0")?;
-    backend.cleanup("establish-0")?;
+    backend.terminate(&BackendContext::new("establish-0"))?;
+    backend.cleanup(&BackendContext::new("establish-0"))?;
     Ok(())
 }

@@ -9,7 +9,7 @@ from threading import Event, Thread
 import time
 
 source, sink = sys.stdin.buffer, sys.stdout.buffer
-methods = ('establish operate branch promote suspend resume terminate cleanup shutdown '
+methods = ('establish branch promote suspend resume terminate cleanup shutdown '
            'environment_operation invoke_tool cancel').split()
 
 
@@ -138,8 +138,6 @@ for raw in source:
         (root / request['environment']).mkdir()
     elif op == 'cleanup':
         (root / request['environment']).rmdir()
-    elif op == 'operate':
-        result = dict(exit_code=0, stdout='', stderr='')
     send(dict(ok=True, result=result))
     if op == 'shutdown':
         break

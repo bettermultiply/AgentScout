@@ -160,11 +160,7 @@ pub fn start(
     let started = runtime_call(
         runtime,
         &environment,
-        Operation::OperateEnvironment {
-            command: Vec::new(),
-            cwd: None,
-            agent: Some(launch),
-        },
+        Operation::LaunchAgent { agent: launch },
     )?;
     if let AgentCommand::StartBranch { environment_id, execution_access, .. } = &mut command {
         *environment_id = Some(environment);

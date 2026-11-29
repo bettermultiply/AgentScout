@@ -3,10 +3,10 @@ use ascout::{
     protocol::contract::{AgentLaunch, Operation},
     runtime::{
         BaseRuntime,
-        proxy::RuntimeProxy,
-        backend::{Backend, BackendContext},
+        backend::BackendContext,
         backends::filesystem::{FilesystemBackend, FilesystemConfig},
         execution_wire::{self as wire, Message},
+        proxy::RuntimeProxy,
     },
 };
 use serde_json::{Value, json};
@@ -33,8 +33,9 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
     config.isolated_targets = vec![(workspace.clone(), "/app".into())];
     let plane = Arc::new(FilesystemBackend::new(config).unwrap());
     let runtime = Arc::new(BaseRuntime::new("runtime", plane.clone()));
-    let context = BackendContext::new("relative");
-    runtime.establish_with_context(&context).unwrap();
+    let environment = runtime
+        .create_environment(&BackendContext::default())
+        .unwrap();
     let launch = AgentLaunch {
         command: "/bin/sleep".into(),
         args: vec!["30".into()],
@@ -48,6 +49,7 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
     let worker = std::thread::spawn(move || {
         RuntimeProxy {
             adapter_instance: "relative".into(),
+            registry: Arc::default(),
             runtime,
         }
         .run(&address)
@@ -56,14 +58,7 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
     let session = server.accept().unwrap();
     session.wait_for_hello(Duration::from_secs(5)).unwrap();
     let started = session
-        .call(
-            "relative",
-            Operation::OperateEnvironment {
-                cwd: None,
-                command: Vec::new(),
-                agent: Some(launch),
-            },
-        )
+        .call(&environment, Operation::LaunchAgent { agent: launch })
         .unwrap();
     assert_eq!(
         started.status,
@@ -72,7 +67,7 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
         started.reason
     );
     let access = started.execution_access.unwrap();
-    let request = |id: u64, operation: &str, arguments: Value| json!({"command":"execute","request_id":format!("req-{id}"),"operation_id":format!("op-{id}"),"environment_id":"relative","operation":operation,"arguments":arguments});
+    let request = |id: u64, operation: &str, arguments: Value| json!({"command":"execute","request_id":format!("req-{id}"),"operation_id":format!("op-{id}"),"environment_id":environment,"operation":operation,"arguments":arguments});
     let terminal = |socket: UnixStream| {
         let mut reader = BufReader::new(socket);
         loop {
@@ -159,7 +154,8 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
             .contains("different content")
     );
     assert_eq!(bytes(call(&read(6), None)), b"cd");
-    let confirmation = json!({"command":"confirm","operation_id":"op-3","environment_id":"relative"});
+    let confirmation =
+        json!({"command":"confirm","operation_id":"op-3","environment_id":environment});
     assert_eq!(call(&confirmation, None).meta["event"], "confirmed");
     assert_eq!(call(&replay, Some(b"ab")).meta["event"], "rejected");
 
@@ -207,7 +203,7 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
         .read_to_end(&mut chunk)
         .unwrap();
     assert_eq!(chunk, [255, 0]);
-    let cancel = json!({"command":"cancel","operation_id":"op-10","environment_id":"relative"});
+    let cancel = json!({"command":"cancel","operation_id":"op-10","environment_id":environment});
     assert_eq!(call(&cancel, None).meta["status"], "cancelled");
     assert_eq!(
         wire::read(&mut execution, false).unwrap().meta["status"],

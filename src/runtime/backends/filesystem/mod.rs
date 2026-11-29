@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use crate::protocol::contract::{
     EnvironmentState, FilesystemResult, PathScope, RuntimeCapabilities,
 };
-use crate::runtime::backend::{Backend, BackendContext, BackendError, CancelHandle};
+use crate::runtime::backend::{Backend, BackendAction, BackendActionResult, BackendContext, BackendError, CancelHandle};
 use crate::runtime::launch_plan::{LaunchFragment, MountEntry, MountSpec};
 
 mod backend_impl;

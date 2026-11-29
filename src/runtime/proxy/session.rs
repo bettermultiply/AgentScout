@@ -2,7 +2,6 @@
 use super::*;
 use crate::protocol::contract::*;
 use crate::protocol::transport;
-use crate::runtime::backend::*;
 use std::io;
 use std::net::TcpStream;
 use std::sync::mpsc;
@@ -10,6 +9,7 @@ use std::thread;
 
 pub struct RuntimeProxy {
     pub adapter_instance: String,
+    pub registry: Arc<crate::runtime::backend_registry::BackendRegistry>,
     pub runtime: Arc<BaseRuntime>,
 }
 

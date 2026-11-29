@@ -1,6 +1,4 @@
-
 use super::*;
-use crate::runtime::backend::BackendExecution;
 
 impl FilesystemBackend {
     fn transition_state(
@@ -47,13 +45,19 @@ impl FilesystemBackend {
 }
 
 impl Backend for FilesystemBackend {
-    fn environment_operation(
+    fn execute(
         &self,
         context: &BackendContext,
-        operation: &str,
-        arguments: &crate::runtime::execution_wire::Message,
+        action: BackendAction<'_>,
         cancel: &CancelHandle,
-    ) -> Result<crate::runtime::execution_wire::Message, BackendError> {
+    ) -> Result<BackendActionResult, BackendError> {
+        let BackendAction::EnvironmentOperation {
+            operation,
+            arguments,
+        } = action
+        else {
+            return Err(action.unsupported());
+        };
         self.wait_for_holder(&context.environment_id)?;
         if self.state(&context.environment_id) != Some(EnvironmentState::Available)
             || !self.process.is_running(&context.environment_id)?
@@ -61,6 +65,7 @@ impl Backend for FilesystemBackend {
             return Err(BackendError::new("filesystem execution is not available"));
         }
         self.execute_environment_operation(context, operation, arguments, cancel)
+            .map(BackendActionResult::Environment)
     }
 
     fn cancel_tool_writers(&self, context: &BackendContext) -> Result<(), BackendError> {
@@ -68,15 +73,7 @@ impl Backend for FilesystemBackend {
     }
 
     fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
-        self.materialize_with_execution(context, &mut || Ok(FilesystemResult::default()))
-    }
-
-    fn materialize_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<FilesystemResult, BackendError>,
-    ) -> Result<FilesystemResult, BackendError> {
-        self.materialize_with_execution(context, previous)
+        self.materialize_with_execution(context)
     }
 
     fn start_environment_execution(
@@ -121,7 +118,8 @@ impl Backend for FilesystemBackend {
         }
     }
 
-    fn establish(&self, id: &str) -> Result<(), BackendError> {
+    fn establish(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let id = context.environment_id.as_str();
         validate_component(id)?;
         if !self.usable {
             return Err(BackendError::new(
@@ -215,18 +213,7 @@ impl Backend for FilesystemBackend {
         Ok(())
     }
 
-    fn branch(&self, parent: &str, child: &str) -> Result<(), BackendError> {
-        let scopes = {
-            let state = self.environment()?;
-            Self::resolve_environment(&state, parent)?.scopes
-        };
-        self.with_quiesced_writers(parent, || {
-            self.fork(parent, child, &scopes)
-        })
-        .map(|_| ())
-    }
-
-    fn branch_with_context(
+    fn branch(
         &self,
         context: &BackendContext,
         parent: &str,
@@ -235,103 +222,24 @@ impl Backend for FilesystemBackend {
         if context.environment_base == crate::protocol::contract::EnvironmentBase::Parent
             && context.base_mark_id.is_none()
         {
-            return self.branch(parent, child);
+            let scopes = {
+                let state = self.environment()?;
+                Self::resolve_environment(&state, parent)?.scopes
+            };
+            return self
+                .with_quiesced_writers(parent, || self.fork(parent, child, &scopes))
+                .map(|_| ());
         }
-        self.fork_from_base(parent, child, context.environment_base, context.base_mark_id.as_deref())
+        self.fork_from_base(
+            parent,
+            child,
+            context.environment_base,
+            context.base_mark_id.as_deref(),
+        )
     }
 
-    fn operate(
-        &self,
-        id: &str,
-        command: &[String],
-        cancel: &CancelHandle,
-    ) -> Result<crate::protocol::contract::CommandOutput, BackendError> {
-        self.operate_with_context(&BackendContext::new(id), command, cancel)?
-            .single_output().ok_or_else(|| BackendError::new("filesystem command produced no output"))
-    }
-
-    fn operate_with_context(
-        &self,
-        context: &BackendContext,
-        command: &[String],
-        cancel: &CancelHandle,
-    ) -> Result<BackendExecution, BackendError> {
-        let id = &context.environment_id;
-        if cancel.is_cancelled() {
-            return Err(BackendError::interrupted());
-        }
-        if !self.usable {
-            return Err(BackendError::new(
-                "no usable filesystem data plane (bubblewrap overlay probe failed)",
-            ));
-        }
-        let environment = {
-            let state = self.environment()?;
-            state
-                .environments
-                .get(id)
-                .cloned()
-                .ok_or_else(|| BackendError::new("unknown filesystem environment"))?
-        };
-        if environment.state != EnvironmentState::Available {
-            return Err(BackendError::new(format!(
-                "filesystem environment is not available: {:?}",
-                environment.state
-            )));
-        }
-        let mut spec = MountSpec {
-            chdir: Some(context.workspace.as_ref().map_or_else(|| PathBuf::from("/"), |workspace| {
-                self.config.sandbox_target(workspace).unwrap_or_else(|| workspace.clone())
-            })),
-            json_status_fd: None,
-            ..MountSpec::default()
-        };
-        spec.entries.push(MountEntry::RoBind {
-            source: PathBuf::from("/"),
-            target: PathBuf::from("/"),
-        });
-        spec.entries.push(MountEntry::Proc {
-            target: PathBuf::from("/proc"),
-        });
-        spec.entries.push(MountEntry::Dev {
-            target: PathBuf::from("/dev"),
-        });
-        let mut mounts: Vec<MountUnit> = environment.mounts.values().cloned().collect();
-        mounts.sort_by_key(|mount| mount.target.components().count());
-        for mount in &mounts {
-            if !mount.target.is_dir() && mount.base.is_none() {
-                continue;
-            }
-            ensure_overlay_disjoint(&mount.target, &mount.upper)?;
-            fs::create_dir_all(&mount.upper).map_err(error)?;
-            reset_dir(&mount.work)?;
-            ensure_overlay_work(&mount.upper, &mount.work)?;
-            let lowers = self.launch_lowers(mount);
-            spec.entries.push(MountEntry::Overlay {
-                lowers,
-                upper: mount.upper.clone(),
-                work: mount.work.clone(),
-                target: mount.target.clone(),
-            });
-        }
-        spec.entries.push(MountEntry::Tmpfs {
-            target: self.config.state_directory.clone(),
-        });
-        spec.entries.push(MountEntry::RemountRo {
-            target: self.config.state_directory.clone(),
-        });
-        let mut wrapped = Command::new(&self.config.bubblewrap_path);
-        spec.apply(&mut wrapped);
-        wrapped.arg("--").args(command);
-        let output = wrapped.output().map_err(error)?;
-        Ok(BackendExecution::single(self.backend_id(), crate::protocol::contract::CommandOutput {
-            exit_code: output.status.code().unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-        }))
-    }
-
-    fn drain_acceptance(&self, source: &str) -> Result<(), BackendError> {
+    fn drain_acceptance(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let source = &context.environment_id;
         self.drain_holder(source, false)?;
         if self.process.writer_active(source)? {
             return Err(BackendError::new(
@@ -355,7 +263,8 @@ impl Backend for FilesystemBackend {
         self.accept_environment_state(target, source, full, part)
     }
 
-    fn promote(&self, id: &str) -> Result<(), BackendError> {
+    fn promote(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let id = context.environment_id.as_str();
         let state = self.environment()?;
         let environment = state
             .environments
@@ -370,17 +279,8 @@ impl Backend for FilesystemBackend {
         Ok(())
     }
 
-    fn suspend(&self, id: &str) -> Result<(), BackendError> {
-        self.suspend_after(&BackendContext::new(id), &mut || Ok(()))
-    }
-
-    fn suspend_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
+    fn suspend(&self, context: &BackendContext) -> Result<(), BackendError> {
         self.transition_execution(&context.environment_id, true, || {
-            previous()?;
             self.transition_state(
                 &context.environment_id,
                 &[EnvironmentState::Available],
@@ -389,17 +289,8 @@ impl Backend for FilesystemBackend {
         })
     }
 
-    fn resume(&self, id: &str) -> Result<(), BackendError> {
-        self.resume_after(&BackendContext::new(id), &mut || Ok(()))
-    }
-
-    fn resume_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
+    fn resume(&self, context: &BackendContext) -> Result<(), BackendError> {
         self.transition_execution(&context.environment_id, false, || {
-            previous()?;
             self.transition_state(
                 &context.environment_id,
                 &[EnvironmentState::Suspended],
@@ -408,26 +299,11 @@ impl Backend for FilesystemBackend {
         })
     }
 
-    fn terminate(&self, id: &str) -> Result<(), BackendError> {
-        self.terminate_after(&BackendContext::new(id), &mut || Ok(()))
-    }
-
-    fn terminate_after(
-        &self,
-        context: &BackendContext,
-        previous: &mut dyn FnMut() -> Result<(), BackendError>,
-    ) -> Result<(), BackendError> {
+    fn terminate(&self, context: &BackendContext) -> Result<(), BackendError> {
         let id = &context.environment_id;
         let mut launches = self.launches.lock().map_err(error)?;
         let _ = self.wait_for_holder(id);
-        let stopped = self.process.stop(id);
-        let preceding = previous();
-        if let Err(mut error) = stopped {
-            if let Err(other) = preceding {
-                error.add_cleanup_failure("inner", other.to_string());
-            }
-            return Err(error);
-        }
+        self.process.stop(id)?;
         if self.state(id) != Some(EnvironmentState::Terminated) {
             self.transition_state(
                 id,
@@ -436,10 +312,11 @@ impl Backend for FilesystemBackend {
             )?;
         }
         launches.remove(id);
-        preceding
+        Ok(())
     }
 
-    fn cleanup(&self, id: &str) -> Result<(), BackendError> {
+    fn cleanup(&self, context: &BackendContext) -> Result<(), BackendError> {
+        let id = context.environment_id.as_str();
         let _launches = self.launches.lock().map_err(error)?;
         let _ = self.wait_for_holder(id);
         self.process.cleanup(id)?;
@@ -489,7 +366,11 @@ impl Backend for FilesystemBackend {
             .unwrap_or_default()
     }
 
-    fn mark_environment(&self, context: &BackendContext, mark_id: &str) -> Result<bool, BackendError> {
+    fn mark_environment(
+        &self,
+        context: &BackendContext,
+        mark_id: &str,
+    ) -> Result<bool, BackendError> {
         let name = "mark_environment";
         if let Some(record) = self.replay(&context.operation_id, name, context.generation)? {
             if record.status == "failed" {
@@ -539,11 +420,97 @@ impl Backend for FilesystemBackend {
         }
     }
     fn release_mark(&self, context: &BackendContext, mark_id: &str) -> Result<(), BackendError> {
-        let snapshot = self.lock()?.environments.get(&context.environment_id)
-            .and_then(|environment| environment.marks.get(mark_id)).cloned();
+        let snapshot = self
+            .lock()?
+            .environments
+            .get(&context.environment_id)
+            .and_then(|environment| environment.marks.get(mark_id))
+            .cloned();
         if let Some(snapshot) = snapshot {
             self.discard(&snapshot, &[])?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl FilesystemBackend {
+    pub(super) fn run_test_command(
+        &self,
+        context: &BackendContext,
+        command: &[String],
+        cancel: &CancelHandle,
+    ) -> Result<crate::protocol::contract::CommandOutput, BackendError> {
+        let id = &context.environment_id;
+        if cancel.is_cancelled() {
+            return Err(BackendError::interrupted());
+        }
+        if !self.usable {
+            return Err(BackendError::new(
+                "no usable filesystem data plane (bubblewrap overlay probe failed)",
+            ));
+        }
+        let environment = {
+            let state = self.environment()?;
+            state
+                .environments
+                .get(id)
+                .cloned()
+                .ok_or_else(|| BackendError::new("unknown filesystem environment"))?
+        };
+        if environment.state != EnvironmentState::Available {
+            return Err(BackendError::new(format!(
+                "filesystem environment is not available: {:?}",
+                environment.state
+            )));
+        }
+        let mut spec = MountSpec {
+            chdir: Some(PathBuf::from("/")),
+            json_status_fd: None,
+            ..MountSpec::default()
+        };
+        spec.entries.push(MountEntry::RoBind {
+            source: PathBuf::from("/"),
+            target: PathBuf::from("/"),
+        });
+        spec.entries.push(MountEntry::Proc {
+            target: PathBuf::from("/proc"),
+        });
+        spec.entries.push(MountEntry::Dev {
+            target: PathBuf::from("/dev"),
+        });
+        let mut mounts: Vec<MountUnit> = environment.mounts.values().cloned().collect();
+        mounts.sort_by_key(|mount| mount.target.components().count());
+        for mount in &mounts {
+            if !mount.target.is_dir() && mount.base.is_none() {
+                continue;
+            }
+            ensure_overlay_disjoint(&mount.target, &mount.upper)?;
+            fs::create_dir_all(&mount.upper).map_err(error)?;
+            reset_dir(&mount.work)?;
+            ensure_overlay_work(&mount.upper, &mount.work)?;
+            let lowers = self.launch_lowers(mount);
+            spec.entries.push(MountEntry::Overlay {
+                lowers,
+                upper: mount.upper.clone(),
+                work: mount.work.clone(),
+                target: mount.target.clone(),
+            });
+        }
+        spec.entries.push(MountEntry::Tmpfs {
+            target: self.config.state_directory.clone(),
+        });
+        spec.entries.push(MountEntry::RemountRo {
+            target: self.config.state_directory.clone(),
+        });
+        let mut wrapped = Command::new(&self.config.bubblewrap_path);
+        spec.apply(&mut wrapped);
+        wrapped.arg("--").args(command);
+        let output = wrapped.output().map_err(error)?;
+        Ok(crate::protocol::contract::CommandOutput {
+            exit_code: output.status.code().unwrap_or(-1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
     }
 }
