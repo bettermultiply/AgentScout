@@ -19,10 +19,10 @@ webui/node_modules/.install-stamp: webui/package.json webui/package-lock.json
 	cd webui && npm ci
 	touch $@
 
-pi-deps: instrumentation/pi/node_modules/.install-stamp
+pi-deps: instrumentation/core/node_modules/.install-stamp
 
-instrumentation/pi/node_modules/.install-stamp: instrumentation/pi/package.json instrumentation/pi/package-lock.json
-	npm ci --prefix instrumentation/pi
+instrumentation/core/node_modules/.install-stamp: instrumentation/core/package.json instrumentation/core/package-lock.json
+	npm ci --prefix instrumentation/core
 	touch $@
 
 # Fast deterministic checks: no Runtime, filesystem privilege, NLE, or real model.

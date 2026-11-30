@@ -57,6 +57,32 @@ pub enum ActionKind {
     Other,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BeforeActionRequest {
+    pub task_id: String,
+    #[serde(default)]
+    pub policy_digest: Option<String>,
+    pub branch_id: String,
+    pub action_id: String,
+    pub action_kind: ActionKind,
+    pub name: String,
+    #[serde(default)]
+    pub arguments: Value,
+    #[serde(default)]
+    pub checkpoint: Option<Value>,
+    #[serde(default)]
+    pub workspace: Option<PathBuf>,
+    #[serde(default)]
+    pub isolated: Option<bool>,
+    #[serde(default)]
+    pub allow_split_prefix: bool,
+    #[serde(default)]
+    pub collect_yield: bool,
+    #[serde(default = "default_allow_promote")]
+    pub admit: bool,
+    pub timestamp_ms: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionStatus {
@@ -331,6 +357,7 @@ pub enum AgentMessage {
         /// Instrumentation 测量的事件时刻（Unix 毫秒），不是 control plane 收到消息的时刻。
         timestamp_ms: u64,
     },
+    BeforeActionRequest(BeforeActionRequest),
     SpeculativeAdmissionRequest {
         task_id: String,
         /// Omitted for an Authority model boundary that only collects Yield.

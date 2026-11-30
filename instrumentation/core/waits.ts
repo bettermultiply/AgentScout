@@ -78,14 +78,16 @@ export class BranchGate {
     }
 }
 
-type Held = {
+type Held<T> = {
     kind: string;
     released: boolean;
+    result?: T;
+    error?: Error;
     wake?: (error?: unknown) => void;
 };
 
-export class ActionHold {
-    private actions = new Map<string, Map<string, Held>>();
+export class ActionHold<T = never> {
+    private actions = new Map<string, Map<string, Held<T>>>();
 
     find(branch: string, kind: string) {
         for (const [id, held] of this.actions.get(branch) ?? []) if (held.kind === kind) return id;
@@ -94,8 +96,8 @@ export class ActionHold {
     has(branch: string, id: string) { return this.actions.get(branch)?.has(id) ?? false; }
 
     private add(branch: string, id: string, kind: string, released = false) {
-        const actions = this.actions.get(branch) ?? new Map<string, Held>();
-        const held = {kind, released};
+        const actions = this.actions.get(branch) ?? new Map<string, Held<T>>();
+        const held: Held<T> = {kind, released};
         actions.set(id, held);
         this.actions.set(branch, actions);
         return held;
@@ -104,9 +106,10 @@ export class ActionHold {
     async wait(branch: string, id: string, kind: string, signal: AbortSignal | undefined, request?: () => Promise<void>) {
         signal?.throwIfAborted();
         const previous = this.actions.get(branch)?.get(id);
-        const held: Held = previous ?? this.add(branch, id, kind);
+        const held = previous ?? this.add(branch, id, kind);
         if (held.wake) throw Error('Action already waiting for admission');
         try {
+            if (held.error) throw held.error;
             if (!held.released) {
                 await new Promise<void>((resolve, reject) => {
                     const finish = (error?: unknown) => {
@@ -117,9 +120,10 @@ export class ActionHold {
                     const abort = () => finish(signal?.reason);
                     held.wake = finish;
                     signal?.addEventListener('abort', abort, {once:true});
-                    if (!previous && request) void request().catch(finish);
+                    if (!previous && request) void Promise.resolve().then(request).catch(finish);
                 });
             }
+            return held.result;
         } catch (error) {
             this.remove(branch, id);
             throw error;
@@ -131,12 +135,21 @@ export class ActionHold {
         if (actions?.delete(id) && !actions.size) this.actions.delete(branch);
     }
 
-    release(branch: string, id: string) {
+    release(branch: string, id: string, result?: T) {
         const held = this.actions.get(branch)?.get(id);
-        if (!held) return false;
+        if (!held || held.released) return false;
+        held.result = result;
         held.released = true;
         held.wake?.();
         return true;
+    }
+
+    deny(branch: string, id: string, error: Error) {
+        const held = this.actions.get(branch)?.get(id);
+        if (!held || held.released) return;
+        held.error = error;
+        held.released = true;
+        held.wake?.(error);
     }
 
     cancel(branch: string, error = Error('Action admission cancelled')) {

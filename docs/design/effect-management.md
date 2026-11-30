@@ -19,7 +19,7 @@ Effect Management 将策略意图落实为可执行、可清理的处理计划�
 → 形成处理计划 → 执行/暂存/阻塞/模拟 → 记录 obligation 与归属 → 随裁决提交、清理或补偿
 ```
 
-- **按需建环境与边界阻塞**：纯 Branch-local 且无需隔离的可逆操作可使用共享受控视图；在需要独立本地状态或外部效果边界前，由 Instrumentation 申请建环境或本地求值 `effect`。当 Runtime 无法提前安全执行时，优先在效果边界阻塞候选并保留前置进展；只有连阻塞、接受后继续或淘汰清理都无法保证时，才拒绝投机或明确降级。
+- **按需建环境与边界阻塞**：纯 Branch-local 且无需隔离的可逆操作可使用共享受控视图；在需要独立本地状态或外部效果边界前，由 Instrumentation 申请建环境或请求 control plane 裁决 `effect`。当 Runtime 无法提前安全执行时，优先在效果边界阻塞候选并保留前置进展；只有连阻塞、接受后继续或淘汰清理都无法保证时，才拒绝投机或明确降级。
 - **伪装执行（`simulate`）**：建立在 `stage` 暂存之上。Instrumentation 先在本机截留真实外部请求，再交由 Runtime 内的 **External Effect Coordinator** 判定能否模拟：
   - **可模拟**：返回明确标记来源的模拟结果让 Branch 继续本地推理；模拟值属于未验证假设，参与 `AssumptionSet` 验证且确认前不得释放其推导出的共享变化。
   - **不可模拟**：不返回模拟结果，让 Branch 安全阻塞在效果边界并保留已有进展；仅当该 Branch 成为全局权威后才放行真实请求，淘汰或前提失效则取消暂存。
@@ -44,7 +44,7 @@ AScout 将**怎么处理（`EffectClass`）**与**作用于何处（`StateDomain
 ## 4. 责任边界
 
 - **Policy**：选择处理纪律、优先级、预算与 fallback，但不能缩小最低纳管范围或把计划当作已完成。
-- **Instrumentation**：本地求值并落实 `effect`，拦截边界并把网络外部模拟/暂存交给 External Effect Coordinator。
+- **Instrumentation**：拦截执行边界，落实 control plane 下发的效果处置命令，并把网络外部模拟或暂存交给 External Effect Coordinator。
 - **Runtime / External Effect Coordinator**：负责实际效果执行、暂存释放、取消与补偿，并持有 obligation 归属。External Effect Coordinator 仅处理本机隔离覆盖不到的网络外部 API（与 network backend 协同，不负责本地文件与进程隔离），无需掌握整棵树即可依据 control plane 的接受/丢弃/失效通知放行或取消暂存请求（嵌套接受不绕过祖先未决依赖）。
 
 ## 5. 边界与不变量

@@ -160,5 +160,4 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     assert.equal(session.filter(e => e.customType === 'notification' && e.content === 'Verified the candidate file write.').length, 1);
     assert.equal(agentRequests.filter(request => !request.candidate).length, 3, JSON.stringify(agentRequests));
     assert.equal(fs.readFileSync(runPath(root, 'workspace/accepted.txt'), 'utf8'), 'candidate content');
-    fs.rmSync(root, { recursive: true, force: true });
 });

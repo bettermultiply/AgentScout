@@ -2,30 +2,18 @@
 import type { ToolCall, ToolResultMessage } from '../../../pi/packages/ai/src/types.ts';
 import { createRequire } from 'node:module';
 import { resolve, join } from 'node:path';
-import * as telemetry from './telemetry.ts';
 import { loadModelRuntime } from './model-runtime.ts';
-import { createInterposer } from '../core/index.ts';
+import { createHost, type ProductDriver } from '../core/index.ts';
 import { SessionTree } from './session-tree.ts';
 import { Notifications } from './notification.ts';
 import { symlinkSync, renameSync, realpathSync, statSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
-import {AscProxy} from './asc-proxy.ts';
 import {bashResult, environmentTools, executeBash} from './tools.ts';
 import { Interaction } from './interaction.ts';
 
 const root = process.env.ASCOUT_PI_ROOT;
 if (!root) throw Error('ASCOUT_PI_ROOT is required');
 const require = createRequire(resolve(root, 'package.json'));
-const identityWindowPath = resolve(root, 'packages/pi-integration/src/identity-window.ts');
-const localPolicyPath = resolve(root, 'packages/pi-integration/src/local-policy.ts');
-let IdentityWindow, positiveSequence, evaluatePolicyArtifact, piModelComplete;
-try {
-    ({ IdentityWindow, positiveSequence } = require(identityWindowPath));
-    ({ evaluatePolicyArtifact, piModelComplete } = require(localPolicyPath));
-} catch (error) {
-    const reason = error instanceof Error ? `: ${error.message}` : '';
-    throw Error(`Failed to load Pi integration modules at ${identityWindowPath} and ${localPolicyPath}${reason}`, {cause: error});
-}
 const { createAgentSession: createNativeAgentSession, DefaultResourceLoader, SettingsManager, getAgentDir, SessionManager, ModelRuntime, resolveCliModel } = require(resolve(root, 'packages/coding-agent/src/index.ts'));
 const nativeCommandSources = new WeakMap();
 async function createAgentSession(options) {
@@ -84,7 +72,6 @@ const socketPath = args.shift();
 const agentId = args.shift() ?? 'agent';
 const taskId = process.env.ASCOUT_TASK_ID ?? '';
 const environments=new Map<string,string>();
-const ascProxy=new AscProxy();
 const executionResults=new Map();
 type ToolReuse = {
     source_action_id: string;
@@ -116,16 +103,7 @@ if (modelPattern || modelsPath) {
 }
 tree.initialize(model,thinkingLevel);
 const sessions = new Map(), checkpoints = new Map(), resultWaiters = new Map();
-const cancelled = new Set(), generations = new Map(), commands = new Map();
-let commandPrefix=0;
-const commandAhead=new Set<number>();
-const commandSequence=id=>{const match=/^command-([1-9][0-9]*)-/.exec(id);if(!match)return undefined;const n=Number(match[1]);return Number.isSafeInteger(n)?n:undefined};
-function pruneCommands(){
-    const floor=Math.max(0,commandPrefix-256);
-    for(const [id,item] of commands)if(item.settled&&commandSequence(id)!==undefined&&commandSequence(id)<=floor)commands.delete(id);
-}
-const activeActions = new Map(), reportedActions = new Set();
-const candidatePhases = new Map<string, {phase: string; startedAt: number}>();
+const cancelled = new Set();
 const aborting = new Set();
 const modelActions = new Map();
 const modelForks = new Map();
@@ -134,12 +112,11 @@ const transcriptQueues = new Map();
 const reportedEntries = new Set();
 const candidateWaiters = new Map();
 const branchTasks = new Map();
-const setupTasks = new Map();
 const parkedModels=new Set();
 const acceptanceInputs = new Map();
 async function executionBoundary(branch, signal, scope) {
     await gate.waitUntilClear(branch, signal, scope, ['effect_gate']);
-    if (cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
+    if (cancelled.has(branch) || host.closing) throw Error('Branch execution interrupted');
 }
 const notifications = new Notifications();
 const interaction = new Interaction(payload => report(payload));
@@ -270,54 +247,9 @@ const capabilities = {
     cancelCompletion:true,
     toolResultInjection:true,
 };
-let authority = tree.authority, closing = false;
-await ascProxy.open(socketPath);
-let transportError;
-const report = payload => {
-    let phaseTiming: Record<string, unknown> | undefined;
-    if(payload.message==='action_started'){
-        activeActions.set(key(payload.branch_id,payload.action_id),payload);reportedActions.add(key(payload.branch_id,payload.action_id));
-    }
-    if(payload.message==='action_finished'){
-        const receivedAt = Date.now();
-        const id=key(payload.branch_id,payload.action_id);
-        const started=activeActions.get(id);
-        activeActions.delete(id);
-        if(started)access.afterAction({branch:payload.branch_id,actionId:payload.action_id,
-            actionKind:payload.action_kind,name:started.name,status:payload.status,arguments:started.arguments,
-            result:payload.result,startedAt:started.timestamp_ms,finishedAt:payload.timestamp_ms,
-            hasToolCalls:payload.result?.tool_calls?.length > 0,
-            isError:payload.status==='failed'||payload.result?.is_error===true});
-        phaseTiming = {branch_id:payload.branch_id, action_id:payload.action_id,
-            phase:'control_action_finished', started_at_ms:receivedAt, ended_at_ms:Math.max(receivedAt, Date.now())};
-    }
-    const candidate = candidatePhases.get(payload.branch_id);
-    if (candidate) {
-        const next = payload.message === 'branch_created' ? 'candidate_start'
-            : payload.message === 'branch_started' ? 'candidate_ready' : undefined;
-        if (next || payload.message === 'branch_ready') {
-            const timestamp = Math.max(candidate.startedAt, payload.timestamp_ms ?? Date.now());
-            phaseTiming = {branch_id:payload.branch_id, phase:candidate.phase,
-                started_at_ms:candidate.startedAt, ended_at_ms:timestamp};
-            if (next) candidatePhases.set(payload.branch_id, {phase:next, startedAt:timestamp});
-            else candidatePhases.delete(payload.branch_id);
-        } else if (['branch_failed', 'branch_released', 'agent_session_released'].includes(payload.message)) {
-            candidatePhases.delete(payload.branch_id);
-        }
-    }
-    if(payload.message==='turn_completed')access.completeTurn(payload.branch_id);
-    payload={source:'agent_adapter',...payload};
-    const sent = sendWire({kind:'message',payload,trace_context:telemetry.observe(payload)});
-    if (phaseTiming) reportPhase(phaseTiming);
-    return sent;
-};
-const sendWire = wire => ascProxy.send(wire);
-const reportPhase = (payload: Record<string, unknown>) => {
-    void sendWire({kind:'message', payload:{...payload, message:'phase_timing', task_id:taskId}});
-};
-let policyModelRuntime;
-ascProxy.phase = reportPhase;
-const access = createInterposer({taskId,report,reportPhase,awaitAdmission:true,traceEvaluation:telemetry.evaluate,evaluate:(artifact, route, data, signal) => telemetry.evaluate(route.slice(route.lastIndexOf('/') + 1), 'control-plane', async () => evaluatePolicyArtifact(artifact, route, data, signal))});
+let authority = tree.authority;
+const host = createHost({socketPath, agentId, taskId, serviceName: 'ascout-pi'});
+const {ascProxy, access, report, finishActions, toolContext} = host;
 const {gate, actions} = access;
 const key = (branch, operation) => JSON.stringify([branch,operation]);
 const text = value => typeof value==='string'?value:JSON.stringify(value);
@@ -363,26 +295,22 @@ function predictionResult(call: ToolCall, prediction: unknown): ToolResultMessag
     }
     return message;
 }
-async function finishActions(branch,status) {
-    for(const action of [...activeActions.values()])if(action.branch_id===branch)
-        await report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:action.action_kind,status,result:null,timestamp_ms:Date.now()});
-}
 function tools(branch) {
     const detect=bytes=>require(resolve(root,'packages/coding-agent/src/utils/mime.ts')).detectSupportedImageMimeType(bytes);
     const execution = {
         operation: async (...args) => {
-            return telemetry.toolContext(branch,args[1],()=>ascProxy.operation(...args));
+            return toolContext(branch,args[1],()=>ascProxy.operation(...args));
         },
     };
     const builtins=environmentTools(execution,branch,detect,taskId);
     const tools = [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
-        const value=await telemetry.toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
+        const value=await toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
         executionResults.set(key(branch,operation),value);
         return value.result?.content?value.result:{content:[{type:'text',text:text(value.result)}],details:undefined};
     }}))];
     return tools.map(tool => ({...tool, async execute(operation, args, signal, onUpdate) {
         await gate.waitUntilClear(branch, signal, 'tool', ['effect_gate', 'rebalanced', 'extent_reached']);
-        if (cancelled.has(branch) || closing) throw Error('Branch execution interrupted');
+        if (cancelled.has(branch) || host.closing) throw Error('Branch execution interrupted');
         const actionKey = key(branch, operation);
         const bash = checkpoints.get(actionKey)?.bash;
         if (bash) {
@@ -392,7 +320,7 @@ function tools(branch) {
             if (timeout !== undefined && timeout <= 0) return bashResult(prefix.output + 'Tool timed out');
             let output = prefix.output;
             try {
-                const result = await telemetry.toolContext(branch, operation, () => executeBash(ascProxy, branch, operation,
+                const result = await toolContext(branch, operation, () => executeBash(ascProxy, branch, operation,
                     {...verification, timeout}, taskId, signal, part => {
                         output = prefix.output + part;
                         onUpdate?.(bashResult(output, undefined, false));
@@ -475,14 +403,11 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     }
     await gate.waitUntilClear(branch, signal, 'model', ['rebalanced', 'extent_reached']);
     syncTranscript(branch);
-    if(closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
+    if(host.closing||cancelled.has(branch)||signal?.aborted)throw Error('Model inference cancelled before execution');
     const forkOperation = fork?.operation_id;
     const pending = actions.find(branch, 'model_inference');
     actionId = pending ?? forkOperation ?? `model-${nextAction++}`;
     const modelArguments={model:`${modelValue.provider}/${modelValue.id}`,message_count:context.messages.length};
-    const contractContext={...modelArguments,runtime_capabilities:runtimeTools};
-    const predictingModel = fork?.operation_id !== undefined;
-    const op={kind:'model_inference',name:'model',arguments:{model:modelArguments.model},branch_id:branch,predicting:predictingModel,authority:branch===authority};
     await access.beforeAction({
         branch,
         workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
@@ -490,20 +415,15 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         actionKind:'model_inference',
         name:'model',
         arguments:modelArguments,
-        op,
-        contractContext,
         admit:()=>{
-            // Extent can park this hook until the candidate becomes Authority.
-            op.authority=branch===authority;
-            op.predicting=modelForks.get(branch)?.operation_id !== undefined;
-            if (op.authority) {
+            if (branch===authority) {
                 const current=sessions.get(branch).model ?? modelValue;
-                contractContext.model=modelArguments.model=op.arguments.model=`${current.provider}/${current.id}`;
+                modelArguments.model=`${current.provider}/${current.id}`;
             }
-            return !op.predicting;
+            return modelForks.get(branch)?.operation_id === undefined;
         },
         collectYield:()=>branch===authority && [...yieldCandidates.values()].includes(branch),
-        admissionFacts:()=>{
+        checkpoint:()=>{
             const saved=sessions.get(branch).messages.slice(),manager=tree.branches.get(branch).manager;
             // The native branch index keeps its prediction entries for settlement.
             // Bind a checkpoint ending at that batch to the original entry.
@@ -517,9 +437,8 @@ async function beforeModelInference(branch, modelValue, context, signal) {
             }
             const checkpoint={kind:'checkpoint',adapter:'pi',opaqueId:`${branch}:${actionId}`};
             checkpoints.set(key(branch,actionId),{saved:Object.freeze(saved),checkpoint,treeTail:tree.assertCheckpoint(branch,saved),manager,model:true});
-            return {checkpoint};
+            return checkpoint;
         },
-        admitted:Boolean(pending ?? forkOperation),
         signal,
     });
     await executionBoundary(branch, signal, 'model');
@@ -582,61 +501,59 @@ function install(session,branch) {
             checkpoints.set(hookKey,{saved,checkpoint,treeTail,manager:tree.branches.get(branch).manager});
             return checkpoint;
         };
-        const point = (args, admit) => ({
+        const isolated = !runtimeTools.some(tool => tool.name === context.toolCall.name);
+        const point = (args, allowSplitPrefix = false) => ({
             branch,
             workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
             actionId:context.toolCall.id,
             actionKind:'tool_execution',
             name:context.toolCall.name,
             arguments:args,
-            op:{kind:context.toolCall.name,name:context.toolCall.name,arguments:args??{},authority:branch===authority},
-            contractContext:{arguments:args,runtime_capabilities:runtimeTools,isolated:!runtimeTools.some(t=>t.name===context.toolCall.name)},
-            admit, signal,
-        });
-        let args = context.args, bash;
-        // Pi prepares an entire parallel batch before executing it. Running a
-        // prefix here would reorder it relative to the other tools in that batch.
-        if (branch === authority && context.toolCall.name === 'bash' && !reusedToolResults.has(hookKey)
-            && context.assistantMessage.content.filter(part => part.type === 'toolCall').length === 1
-            && typeof args?.command === 'string' && /[;\n]|&&/.test(args.command)) {
-            const split = undefined;
-            if (branch === authority && typeof split?.prefix === 'string' && typeof split?.verification === 'string'
-                && ['&&', ';', '\n'].includes(split.separator)
-                && args.command === split.prefix + split.separator + split.verification) {
-                const prefixArgs = {...args, command:split.prefix};
-                await access.beforeAction(point(prefixArgs, false));
-                await executionBoundary(branch, signal, 'tool');
-                if (branch !== authority || signal?.aborted) throw Error('Tool cancelled');
-                const started = performance.now();
-                let output = '';
-                try {
-                    const prefix = await telemetry.toolContext(branch, context.toolCall.id, () =>
-                        executeBash(ascProxy, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; }));
-                    if (split.separator === '&&' && prefix.details.exitCode !== 0) {
-                        bash = {terminal: bashResult(prefix.output, prefix.details)};
-                    } else {
-                        const deadline = args.timeout === undefined ? undefined : started + args.timeout * 1000;
-                        if (deadline !== undefined && performance.now() >= deadline) {
-                            bash = {terminal: bashResult(prefix.output + 'Tool timed out')};
-                        } else {
-                            args = {...args, command:split.verification};
-                            bash = {prefix, verification:args, deadline};
-                        }
-                    }
-                } catch (error) {
-                    bash = {terminal: bashResult(output + (error instanceof Error ? error.message : String(error)))};
-                }
-            }
-        }
-        await access.beforeAction({
-            ...point(args, ()=>(!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null) && (branch===authority || !runtimeTools.some(tool => tool.name === context.toolCall.name))),
-            ...(bash?.terminal ? {admit:false} : {}),
-            admissionFacts:()=>{
+            isolated,
+            allowSplitPrefix,
+            admit:()=>(!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null)
+                && (branch===authority || isolated),
+            checkpoint:()=>{
                 const checkpoint = prepareCheckpoint();
                 Object.assign(checkpoints.get(hookKey), {toolAdmitted:true, bash});
-                return {checkpoint};
+                return checkpoint;
             },
+            signal,
         });
+        let args = context.args, bash;
+        // A prefix must not run ahead of other tools in a parallel batch.
+        const allowSplitPrefix = branch === authority && context.toolCall.name === 'bash' && !reusedToolResults.has(hookKey)
+            && context.assistantMessage.content.filter(part => part.type === 'toolCall').length === 1
+            && typeof args?.command === 'string' && /[;\n]|&&/.test(args.command);
+        const disposition = await access.beforeAction(point(args, allowSplitPrefix));
+        if (disposition.kind === 'split_execute') {
+            actions.remove(branch, context.toolCall.id);
+            const split = disposition;
+            const prefixArgs = {...args, command:split.prefix};
+            await executionBoundary(branch, signal, 'tool');
+            if (branch !== authority || signal?.aborted) throw Error('Tool cancelled');
+            const started = performance.now();
+            let output = '';
+            try {
+                const prefix = await toolContext(branch, context.toolCall.id, () =>
+                    executeBash(ascProxy, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; }));
+                if (split.separator === '&&' && prefix.details.exitCode !== 0) {
+                    bash = {terminal: bashResult(prefix.output, prefix.details)};
+                } else {
+                    const deadline = args.timeout === undefined ? undefined : started + args.timeout * 1000;
+                    if (deadline !== undefined && performance.now() >= deadline) {
+                        bash = {terminal: bashResult(prefix.output + 'Tool timed out')};
+                    } else {
+                        args = {...args, command:split.verification};
+                        bash = {prefix, verification:args, deadline};
+                    }
+                }
+            } catch (error) {
+                bash = {terminal: bashResult(output + (error instanceof Error ? error.message : String(error)))};
+            }
+            checkpoints.get(hookKey).toolAdmitted = false;
+            if (!bash.terminal) await access.beforeAction(point(args));
+        }
         await executionBoundary(branch, signal, 'tool');
         const toolCheckpoint=prepareCheckpoint();
         checkpoints.get(hookKey).bash = bash;
@@ -663,7 +580,7 @@ function install(session,branch) {
             const actionResult={payload:runtimeResult ?? null,
                 ...resultFields,content,is_error:isError,tool_name:context.toolCall.name,arguments:bash?.verification ?? context.args ?? {},
                 details:bash?.verification ? bash.verificationDetails ?? null : details ?? null};
-            if (reportedActions.delete(resultKey)) {
+            if (host.takeReportedAction(branch, context.toolCall.id)) {
                 const status = signal?.aborted ? 'cancelled' : isError ? 'failed' : 'succeeded';
                 if (status !== 'cancelled' && checkpoint.toolAdmitted && !checkpoint.speculationSkipped) {
                     gate.block(branch, 'result_arbitration', context.toolCall.id, 'model');
@@ -752,23 +669,21 @@ async function run(session,branch,operation) {
 }
 // A turn can await a later command, so the queue only orders its setup.
 function executeTurn(session,branch,operation) {
-    const task=run(session,branch,async()=>{await extensionBindings.get(branch);if(cancelled.has(branch)||closing) return;await operation()})
+    const task=run(session,branch,async()=>{await extensionBindings.get(branch);if(cancelled.has(branch)||host.closing) return;await operation()})
         .catch(error=>report({message:'branch_failed',branch_id:branch,reason:String(error instanceof Error?error.message:error)}));
-    tasks.add(task);
+    host.track(task);
     const running=branchTasks.get(branch)??new Set();running.add(task);branchTasks.set(branch,running);
     void task.finally(()=>{running.delete(task);if(!running.size)branchTasks.delete(branch)}).catch(()=>ascProxy.destroy());
-    void task.finally(()=>tasks.delete(task)).catch(()=>ascProxy.destroy());
 }
 async function handle(command) {
     const branch=command.branch_id;
-    if (command.command === 'start_candidate') telemetry.startBranch(branch, 'candidate', command.parent_branch_id);
     if(!['start_candidate','promote'].includes(command.command))await access.control(command);
     switch(command.command){
         case 'model': {
             try {
                 if(branch!==authority)throw Error('Only the authority accepts model changes');
                 const session=sessions.get(branch);if(!session)throw Error('Session missing');
-                if(branchTasks.has(branch)||setupTasks.size)throw Error('Model change requires an idle authority');
+                if(branchTasks.has(branch)||host.hasPendingSetups)throw Error('Model change requires an idle authority');
                 const resolved=resolveCliModel({cliModel:command.model,cliThinking:session.thinkingLevel,modelRuntime:session.modelRuntime});
                 if(resolved.error||!resolved.model)throw Error(resolved.error??'Unknown model');
                 await session.setModel(resolved.model);model=resolved.model;
@@ -785,7 +700,7 @@ async function handle(command) {
             const manager=tree.createBranch(branch,command.workspace,tree.manager,nativeReference ? nativeTail : tree.tail(branch)??tree.manager.getLeafId());
             const {session}=await createAgentSession({...filesystemToolSelection,cwd:command.workspace,sessionManager:manager,model,modelRuntime,thinkingLevel,customTools:tools(branch),beforeModelInference:(modelValue,context,signal)=>beforeModelInference(branch,modelValue,context,signal)});
             bindInteraction(session,branch);
-            if(closing||cancelled.has(branch)){sessions.set(branch,session);await stopSession(branch);return}
+            if(host.closing||cancelled.has(branch)){sessions.set(branch,session);await stopSession(branch);return}
             await report({message:'branch_created',branch_id:branch});
             if(nativeReference){
                 // branch_started opens input, so restore history and its link first.
@@ -798,7 +713,6 @@ async function handle(command) {
             return;
         }
         case 'prompt': {
-            telemetry.prompt(branch);
             if(branch!==authority)throw Error('Only the authority accepts user input');
             const session=sessions.get(branch);if(!session)throw Error('Session missing');
             tree.readOnlyUntilPrompt=false;
@@ -807,7 +721,6 @@ async function handle(command) {
             return;
         }
         case 'start_candidate': {
-            candidatePhases.set(branch,{phase:'candidate_create',startedAt:Date.now()});
             if (command.environment_id != null) {
                 environments.set(branch,command.environment_id);
                 ascProxy.bind(branch,command.execution_access);
@@ -834,7 +747,7 @@ async function handle(command) {
                     thinkingLevel:candidateThinking,customTools:tools(branch),
                     beforeModelInference:(modelValue,context,signal)=>beforeModelInference(branch,modelValue,context,signal)});
                 bindInteraction(session,branch);
-                if (options && !closing && !cancelled.has(branch)) {
+                if (options && !host.closing && !cancelled.has(branch)) {
                     modelForks.set(branch,{authorityModel:parent.model,authorityThinking:parent.thinkingLevel,
                         candidateModel,candidateThinking,candidateGuidance:options.candidate_guidance,
                         operation_id:modelPrediction && checkpoint.model ? command.operation_id : undefined,session});
@@ -845,7 +758,7 @@ async function handle(command) {
                 const tail = checkpoint.model ? checkpoint.treeTail : checkpoint.manager.getEntry(checkpoint.treeTail)?.parentId ?? null;
                 const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,checkpoint.manager,tail,false);
                 const session = await createCandidateSession(manager);
-                if(closing||cancelled.has(branch)){await stopSession(branch);return}
+                if(host.closing||cancelled.has(branch)){await stopSession(branch);return}
                 await report({message:'branch_created',branch_id:branch});await report({message:'branch_started',branch_id:branch});await report({message:'branch_ready',branch_id:branch});
                 executeTurn(session,branch,()=>session.continue());return;
             }
@@ -859,7 +772,7 @@ async function handle(command) {
                 const manager = tree.branches.get(branch)?.manager ??
                     tree.createBranch(branch, command.workspace, checkpoint.manager, checkpoint.treeTail, false);
                 const session = await createCandidateSession(manager);
-                if (closing || cancelled.has(branch)) { await stopSession(branch); return; }
+                if (host.closing || cancelled.has(branch)) { await stopSession(branch); return; }
                 const assistant = {role: 'assistant', api: parent.model.api, provider: parent.model.provider,
                     model: parent.model.id, stopReason: 'toolUse', timestamp: Date.now(),
                     usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
@@ -915,7 +828,7 @@ async function handle(command) {
                             if (!pending.size) resultWaiters.delete(resultKey);
                             reject(Error('Candidate cancelled while waiting for sibling result'));
                         };
-                        if (closing || cancelled.has(branch)) {
+                        if (host.closing || cancelled.has(branch)) {
                             cancel();
                             return;
                         }
@@ -929,7 +842,7 @@ async function handle(command) {
             const pairedEntryIds=paired.map(entry=>tree.append(branch,entry));
             tree.inputs.set(branch,{parent:command.parent_branch_id,source:checkpoint.manager,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:pairedEntryIds[paired.findIndex(e=>e.toolCallId===command.operation_id)],pairedTail:pairedEntryIds.at(-1),operations:paired.map(e=>e.toolCallId)});
             const session = await createCandidateSession(manager);
-            if(closing||cancelled.has(branch)){await stopSession(branch);return}
+            if(host.closing||cancelled.has(branch)){await stopSession(branch);return}
             await report({message:'branch_created',branch_id:branch});
             for(let i=0;i<paired.length;i++)await report({message:'transcript',branch_id:branch,entry:paired[i],session_entry_id:pairedEntryIds[i]});
             await report({message:'branch_started',branch_id:branch});
@@ -940,6 +853,7 @@ async function handle(command) {
         case 'resume':
             return;
         case 'resolve_pending': {
+            if (['suspend', 'deny', 'split_execute'].includes(command.outcome?.phase)) return;
             if(command.outcome===undefined)return;
             if(command.outcome?.phase==='bind_environment'){
                 environments.set(branch,command.outcome.environment_id);
@@ -1024,14 +938,14 @@ async function handle(command) {
             // A partial acceptance settles immediately. Abort only this candidate's
             // in-flight model inference so later promote/discard commands remain usable.
             if (command.part) {
-                if ([...activeActions.values()].some(action => action.branch_id === branch && action.action_kind === 'model_inference')) {
+                if (host.hasActiveAction(branch, 'model_inference')) {
                     void sessions.get(branch)?.abort().catch(() => {});
                 }
                 return;
             }
             // A parked turn can have independent descendants. Drain only this session's inference.
-            while ([...activeActions.values()].some(action => action.branch_id === branch && action.action_kind === 'model_inference')) {
-                if (cancelled.has(branch) || cancelled.has(parent) || closing || !gate.has(parent, 'acceptance')) throw Error('Acceptance interrupted');
+            while (host.hasActiveAction(branch, 'model_inference')) {
+                if (cancelled.has(branch) || cancelled.has(parent) || host.closing || !gate.has(parent, 'acceptance')) throw Error('Acceptance interrupted');
                 await new Promise(resolve => setTimeout(resolve, 5));
             }
             return;
@@ -1106,7 +1020,7 @@ async function handle(command) {
                 }
             }
             await access.control({...command, parent_branch_id:parent});
-            telemetry.promote(branch, parent, replacesAuthority);
+            host.promote(branch, parent, replacesAuthority);
             tree.settle();
             if(command.notification!==undefined){
                 try {
@@ -1143,7 +1057,7 @@ async function handle(command) {
             modelForks.delete(branch);
             interaction.cancel(branch);
             cancelled.add(branch);releaseCandidateWaiters(branch);
-            await setupTasks.get(branch)?.catch(()=>{});
+            await host.waitForSetup(branch);
             await stopSession(branch);
             await finishActions(branch,'cancelled');
             for(const records of [checkpoints, reusedToolResults])for(const id of records.keys())if(JSON.parse(id)[0]===branch)records.delete(id);
@@ -1152,88 +1066,23 @@ async function handle(command) {
         default:throw Error(`Unknown command ${command.command}`);
     }
 }
-async function dispatch(command, incoming?: unknown){
-    return telemetry.command(command.command, incoming, () => applyCommand(command));
-}
-async function applyCommand(command){
-    const operation=['abort','prepare_acceptance','cancel_acceptance','promote','resolve_pending','discard','cleanup'].includes(command.command)?command.command:undefined;
-    let reason;
-    const acknowledgement=status=>({message:'command_result',command_id:command.command_id,branch_id:command.branch_id,operation,status,generation:command.generation??0,...(command.operation_id?{operation_id:command.operation_id}:{})});
-    try{
-        const generation=generations.get(command.branch_id);
-        if(generation!==undefined&&command.generation!==undefined&&generation!==command.generation)throw Error('Stale command generation');
-        if(command.generation!==undefined)generations.set(command.branch_id,command.generation);
-        if(operation&&command.command_id){await report(acknowledgement('accepted'));await report(acknowledgement('started'))}
-        await handle(command);
-    }catch(error){reason=String(error instanceof Error?error.message:error)}
-    if(operation&&command.command_id)return {message:'command_result',command_id:command.command_id,branch_id:command.branch_id,operation,status:reason?'failed':'applied',generation:command.generation??0,...(command.operation_id?{operation_id:command.operation_id}:{}),...(reason?{reason}:{})};
-    if(reason&&command.command!=='get_commands')return {message:'branch_failed',branch_id:command.branch_id,reason};
-}
-await report({message:'agent_connected',agent_id:agentId,capabilities});
-await report({message:'agent_ready',agent_id:agentId,session:{file:tree.manager.getSessionFile(),id:tree.manager.getHeader().id,cwd:tree.manager.getHeader().cwd}});
-const tasks=new Set();
-const deliveries=new IdentityWindow(positiveSequence);
-let commandQueue: Promise<unknown>=Promise.resolve();
-try{
-    // An iterator AbortError on clean EOF would interrupt the socket's pending writes.
-    for await(const wire of ascProxy.messages()){
-            if(!['command','delivery'].includes(wire.kind))throw Error('Unexpected message direction');
-            const command=wire.kind==='delivery'?wire.payload.command:wire.payload;
-            if(wire.kind==='delivery'){
-                const id=String(wire.payload.id),encoded=JSON.stringify(command),previous=deliveries.get(id);
-                if(previous!==undefined&&previous!==encoded)throw Error('delivery id reused with different command');
-                if(previous===undefined)deliveries.accept(id,encoded);
-                await sendWire({kind:'received',payload:{id:wire.payload.id}});
-                if(previous!==undefined)continue;
-            }
-            // Release extension prompts before queuing cleanup that may await binding.
-            const id=command.command_id;
-            const old=id?commands.get(id):undefined;
-            if(old&&old.serialized!==JSON.stringify(command)){await report({message:'branch_failed',branch_id:command.branch_id,reason:'Command id reused with different payload'});continue}
-            pruneCommands();
-            const sequence=id?commandSequence(id):undefined;
-            if(!old&&id&&(sequence!==undefined&&(sequence<=commandPrefix||commandAhead.has(sequence))||commands.size>=1024)){
-                await report({message:'branch_failed',branch_id:command.branch_id,reason:'Command identity expired or window full; command was not executed'});continue;
-            }
-            if(!old&&['abort','discard','cleanup'].includes(command.command))interaction.cancel(command.branch_id);
-            // Candidate setup can await a tool result that only a later command delivers.
-            const dispatchDelivery = () => dispatch(command, wire.payload.trace_context);
-            const result=old?.result??(['ui_prompt_answer','prepare_acceptance'].includes(command.command)
-                ?dispatchDelivery():command.command==='start_candidate'
-                ?commandQueue.then(dispatchDelivery)
-                :(commandQueue=commandQueue.then(dispatchDelivery)));
-            if(command.command==='start_candidate'){
-                setupTasks.set(command.branch_id,result);
-                void result.finally(()=>{if(setupTasks.get(command.branch_id)===result)setupTasks.delete(command.branch_id)}).catch(()=>{});
-            }
-            if(id&&!old){
-                const item={serialized:JSON.stringify(command),result,settled:false};commands.set(id,item);
-                if(sequence!==undefined){commandAhead.add(sequence);while(commandAhead.delete(commandPrefix+1))commandPrefix++}
-                void result.finally(()=>{item.settled=true;pruneCommands()}).catch(()=>{});
-            }
-            const task=result.then(reply=>reply?report(reply):undefined);tasks.add(task);void task.finally(()=>tasks.delete(task)).catch(()=>ascProxy.destroy());
-    }
-}catch(error){
-    transportError??=error;
-}finally{
-    closing=true;interaction.cancel();access.releaseAll();
-    for(const branch of candidateWaiters.keys())releaseCandidateWaiters(branch);
-    await commandQueue.catch(()=>{});
-    await Promise.allSettled([...sessions.values()].map(s=>s.abort()));
-    await Promise.allSettled(tasks);
-    for(const branch of [...tree.branches.keys()]){
-        try{await stopSession(branch);await finishActions(branch,'cancelled')}
-        catch(error){
-            transportError??=error;
-            console.error(`Session shutdown failed for ${branch}:`,error);
-            await report({message:'agent_failed',agent_id:agentId,reason:`Session shutdown failed for ${branch}: ${error}`});
+const driver: ProductDriver = {
+    capabilities,
+    handle,
+    sessionReference() {
+        const {id, cwd} = tree.manager.getHeader();
+        return {file: tree.manager.getSessionFile(), id, cwd};
+    },
+    cancelPending(branch) {
+        interaction.cancel(branch);
+        if (branch === undefined) {
+            for (const candidate of candidateWaiters.keys()) releaseCandidateWaiters(candidate);
         }
-    }
-    tree.settle();
-    if(!transportError)await report({message:'agent_released',agent_id:agentId,session:{file:tree.manager.getSessionFile(),id:tree.manager.getHeader().id,cwd:tree.manager.getHeader().cwd}});
-    await ascProxy.close();
-    // A cancelled local-policy evaluator can leave child stdio open after the socket closes.
-    if(transportError)console.error('Agent control connection failed:',transportError);
-    await telemetry.shutdown();
-    process.exit(transportError||ascProxy.error?1:0);
-}
+    },
+    abortSessions: () => Promise.allSettled([...sessions.values()].map(session => session.abort())),
+    branches: () => tree.branches.keys(),
+    closeBranch: stopSession,
+    close: () => tree.settle(),
+};
+
+process.exit(await host.run(driver));

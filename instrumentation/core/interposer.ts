@@ -1,0 +1,162 @@
+import { ActionHold, BranchGate } from './waits.ts';
+
+const allowed = {kind: 'allow'} as const;
+type Split = {kind: 'split_execute'; prefix: string; separator: string; verification: string};
+type Reply = Split | {kind: 'suspended'};
+type Filter = {kind?: string; names?: string | readonly string[]};
+type Rule = {
+    name: string;
+    admit: {include: readonly Filter[]; exclude: readonly Filter[]};
+    extent: {stop_at: string | null; check_before_action: boolean};
+    effect: {tools: readonly string[]; default_allow: boolean};
+};
+type FilterTable = {digest: string; rules: readonly Rule[]};
+type ControlCommand = {command: string; branch_id: string; [field: string]: unknown};
+type ExecutionPoint = {
+    branch: string;
+    workspace?: string;
+    actionId: string;
+    actionKind: string;
+    name: string;
+    arguments?: unknown;
+    isolated?: boolean;
+    allowSplitPrefix?: boolean;
+    admit: boolean | (() => boolean);
+    collectYield?: () => boolean;
+    checkpoint?: () => unknown;
+    signal?: AbortSignal;
+};
+
+type Options = {
+    taskId: string;
+    report: (message: Record<string, unknown>) => Promise<void>;
+    now?: () => number;
+};
+
+export function createInterposer({taskId, report, now = Date.now}: Options) {
+    const tables = new Map<string, FilterTable>();
+    // The control plane selects this binding in StartCandidate. It is not execution progress.
+    const candidateRules = new Map<string, Rule | undefined>();
+    const gate = new BranchGate();
+    const actions = new ActionHold<Reply>();
+
+    return {
+        gate,
+        actions,
+        async control(command: ControlCommand) {
+            const branch = command.branch_id;
+            switch (command.command) {
+                case 'local_policy':
+                    if (typeof command.policy_digest !== 'string' || !Array.isArray(command.rules)) {
+                        throw Error('Invalid Policy filter table');
+                    }
+                    tables.set(branch, {digest: command.policy_digest, rules: command.rules});
+                    return;
+                case 'start_candidate': {
+                    const table = tables.get(command.parent_branch_id as string);
+                    if (table) tables.set(branch, table);
+                    candidateRules.set(branch, table?.rules.find(rule => rule.name === command.rule_name));
+                    return;
+                }
+                case 'pause':
+                    gate.block(branch, 'rebalanced');
+                    return;
+                case 'resume':
+                    gate.release(branch, 'rebalanced');
+                    return;
+                case 'resolve_pending': {
+                    const outcome = command.outcome as (Omit<Split, 'kind'> & {phase: string; reason: string}) | undefined;
+                    const id = command.operation_id as string;
+                    switch (outcome?.phase) {
+                        case 'deny':
+                            actions.deny(branch, id, Error(outcome.reason));
+                            return;
+                        case 'suspend':
+                            if (outcome.reason === 'extent_reached' || outcome.reason === 'effect_gate') {
+                                gate.block(branch, outcome.reason, undefined, outcome.reason === 'effect_gate' ? 'tool' : undefined);
+                                actions.release(branch, id, {kind: 'suspended'});
+                            }
+                            return;
+                        case 'split_execute':
+                            actions.release(branch, id, {kind: 'split_execute', prefix: outcome.prefix,
+                                separator: outcome.separator, verification: outcome.verification});
+                            return;
+                        default:
+                            if (gate.release(branch, 'extent_reached') && outcome === undefined) {
+                                await report({message: 'branch_resumed', branch_id: branch});
+                            }
+                            return;
+                    }
+                }
+                case 'promote': {
+                    const parent = command.parent_branch_id as string;
+                    if (candidateRules.has(parent)) candidateRules.set(branch, candidateRules.get(parent));
+                    else {
+                        candidateRules.delete(branch);
+                        gate.release(branch, 'effect_gate');
+                    }
+                    gate.release(branch, 'extent_reached');
+                    return;
+                }
+                case 'discard':
+                case 'cleanup':
+                    actions.cancel(branch);
+                    candidateRules.delete(branch);
+                    gate.clear(branch);
+                    if (command.command === 'cleanup') tables.delete(branch);
+            }
+        },
+
+        async beforeAction(point: ExecutionPoint): Promise<typeof allowed | Split> {
+            return beforeAction(point);
+        },
+
+        releaseAll() {
+            actions.cancelAll();
+            gate.releaseAll();
+        },
+    };
+
+    async function beforeAction(point: ExecutionPoint): Promise<typeof allowed | Split> {
+            const {branch, actionId, actionKind, signal, name} = point;
+            const tool = actionKind === 'tool_execution';
+            const scope = tool ? 'tool' : 'model';
+            const paused = gate.has(branch, 'rebalanced');
+            if (paused) await report({message: 'branch_suspended', branch_id: branch, reason: 'rebalanced'});
+            await gate.waitUntilClear(branch, signal, scope);
+            if (paused) await report({message: 'branch_resumed', branch_id: branch});
+            if (actions.has(branch, actionId)) {
+                const outcome = await actions.wait(branch, actionId, actionKind, signal);
+                return outcome?.kind === 'split_execute' ? outcome : allowed;
+            }
+            const wasCandidate = candidateRules.has(branch);
+            const candidate = candidateRules.get(branch);
+            const table = tables.get(branch);
+            const collectYield = point.collectYield?.() ?? false;
+            const kind = tool ? name : actionKind;
+            const matches = (filter: Filter) => (filter.kind === undefined || filter.kind === kind || tool && filter.kind === 'tool')
+                && (filter.names === undefined || (typeof filter.names === 'string' ? filter.names === name : filter.names.includes(name)));
+            const admit = (typeof point.admit === 'function' ? point.admit() : point.admit)
+                && Boolean(table?.rules.some(rule => rule.admit.include.some(matches) && !rule.admit.exclude.some(matches)));
+            const extent = candidate?.extent.check_before_action === true;
+            const effect = tool && candidateRules.has(branch) && !(point.isolated === true
+                && (candidate?.effect.default_allow || candidate?.effect.tools.includes(name)));
+            const allowSplitPrefix = point.allowSplitPrefix === true && admit;
+            if (!admit && !collectYield && !extent && !effect && !allowSplitPrefix) return allowed;
+            const outcome = await actions.wait(branch, actionId, actionKind, signal, () => report({
+                message: 'before_action_request', task_id: taskId, policy_digest: table?.digest,
+                branch_id: branch, action_id: actionId, action_kind: actionKind, name,
+                arguments: point.arguments, checkpoint: admit ? point.checkpoint?.() : undefined,
+                workspace: point.workspace, isolated: point.isolated,
+                allow_split_prefix: allowSplitPrefix, collect_yield: collectYield, admit,
+                timestamp_ms: now(),
+            }));
+            await gate.waitUntilClear(branch, signal, scope);
+            if (outcome?.kind === 'suspended') {
+                actions.remove(branch, actionId);
+                if (wasCandidate && !candidateRules.has(branch)) return beforeAction(point);
+                return allowed;
+            }
+            return outcome ?? allowed;
+    }
+}

@@ -7,7 +7,7 @@ import {createServer} from 'node:net';
 import {setTimeout as delay} from 'node:timers/promises';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
-import {AscProxy} from '../instrumentation/pi/asc-proxy.ts';
+import {AscProxy} from '../instrumentation/core/asc-proxy.ts';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
 
 const fixture = fileURLToPath(new URL('./fixtures/executable-backend.py', import.meta.url));

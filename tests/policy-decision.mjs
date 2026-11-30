@@ -2,74 +2,25 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {createInterposer} from '../instrumentation/core/index.ts';
 
-test('extent stops a candidate and clears on promotion', async () => {
-    const inputs = [];
-    let suspended = Promise.withResolvers();
-    const options = {
-        taskId: 'extent-fixture',
-        report: async event => { if (event.reason === 'extent_reached') suspended.resolve(); },
-        evaluate: async (_artifact, decision, data) => {
-            assert.equal(decision, 'fixture/extent');
-            inputs.push(data.process_state);
-            return inputs.length === 1 ? 'continue' : 'stop';
-        },
-        now: () => 1000,
-    };
-    const access = createInterposer(options);
-    access.setPolicy('authority', { digest: 'fixture', rules: [{name: 'fixture',
-        admit: {include: [], exclude: [], check: false}, decision_inputs: {extent: [
-            'process_state.hook_count', 'process_state.resource_counters', 'process_state.result_facts',
-        ]},
-    }] });
-    await access.control({ command: 'start_candidate', branch_id: 'candidate', parent_branch_id: 'authority', rule_name: 'fixture' });
-    const point = { branch: 'candidate', actionKind: 'model_inference', name: 'model', op: {}, admit: false };
-    await access.beforeAction({ ...point, actionId: 'one' });
-    access.afterAction({ ...point, actionId: 'one', status: 'succeeded', isError: false });
-    const stopped = access.beforeAction({ ...point, actionId: 'two' });
-    await suspended.promise;
-    assert.deepEqual(inputs.map(state => [state.steps_completed, state.hook_count, state.resource_counters]), [
-        [0, 1, { model_inferences: 0, tool_executions: 0, failed_tools: 0 }],
-        [1, 2, { model_inferences: 1, tool_executions: 0, failed_tools: 0 }],
-    ]);
-    assert.equal(inputs[1].result_facts.last_action.name, 'model');
-    await access.control({ command: 'promote', branch_id: 'candidate' });
-    assert.deepEqual(await stopped, { kind: 'allow' });
-    await access.beforeAction({ ...point, actionId: 'three' });
-    assert.equal(inputs.length, 2);
-
-});
-
-for (const [label, tool, custom, isolated, mode, calls] of [
-    ['tool override', 'read', true, true, 'allow', 0],
-    ['custom fallback', 'other', true, true, 'deny', 1],
-    ['default fallback', 'constructor', false, true, 'deny', 0],
-    ['isolation contract', 'read', true, false, 'block', 0],
-]) test(`effect: ${label}`, {timeout: 2000}, async () => {
-    const suspended = Promise.withResolvers();
-    const decisions = [];
-    const access = createInterposer({taskId: 'effect-fixture', report: async event => {
-        if (event.reason === 'effect_gate') suspended.resolve();
-    }, evaluate: async (_, decision, data) => {
-        decisions.push([decision, data.effect_descriptor.tool]);
-        return {mode: 'deny'};
-    }});
-    access.setPolicy('authority', {digest: 'effect', rules: [{name: 'fixture',
-        admit: {include: [], exclude: [], check: false}, decision_inputs: {},
-        extent: {max_steps: 10, stop_at: null, custom: false},
-        effect: {tools: {read: 'allow'}, custom, default: custom ? 'block' : 'deny'},
+for (const phase of ['execute', 'deny', 'suspend', 'split_execute']) test(`before-action ${phase} reply`, async () => {
+    const requested = Promise.withResolvers();
+    const access = createInterposer({taskId: 'fixture', report: async event => requested.resolve(event)});
+    await access.control({command:'local_policy', branch_id:'parent', policy_digest:'fixture', rules:[{
+        name:'rule', admit:{include:[{}], exclude:[]}, extent:{check_before_action:true, stop_at:null},
+        effect:{tools:['read'], default_allow:false},
     }]});
-    await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority', rule_name: 'fixture'});
-    const abort = new AbortController();
-    const result = access.beforeAction({branch: 'child', actionId: 'op', actionKind: 'tool_execution', name: tool,
-        op: {}, admit: false, contractContext: {isolated}, signal: abort.signal});
-    if (mode === 'deny') await assert.rejects(result, /Effect denied by Policy/);
-    else if (mode === 'allow') assert.deepEqual(await result, {kind: 'allow'});
-    else {
-        const aborted = assert.rejects(result, {name: 'AbortError'});
-        await suspended.promise;
-        abort.abort();
-        await aborted;
+    await access.control({command:'start_candidate', branch_id:'child', parent_branch_id:'parent', rule_name:'rule'});
+    const result = access.beforeAction({branch:'child', actionId:'op', actionKind:'tool_execution', name:'read', isolated:true, admit:false});
+    const rejected = phase === 'deny' ? assert.rejects(result, /Effect denied by Policy/) : undefined;
+    assert.equal((await requested.promise).message, 'before_action_request');
+    const split = {prefix:'echo x', separator:';', verification:'echo y'};
+    const outcome = {phase, ...split, reason: phase === 'deny' ? 'Effect denied by Policy' : 'extent_reached'};
+    if (phase === 'execute') access.actions.release('child', 'op');
+    else await access.control({command:'resolve_pending', branch_id:'child', operation_id:'op', outcome});
+    if (phase === 'suspend') {
+        assert.equal(access.gate.has('child', 'extent_reached'), true);
+        await access.control({command:'promote', branch_id:'child', parent_branch_id:'parent'});
     }
-    assert.deepEqual(decisions, calls ? [['fixture/effect', tool]] : []);
+    if (rejected) await rejected;
+    else assert.deepEqual(await result, phase === 'split_execute' ? {kind:'split_execute', ...split} : {kind:'allow'});
 });
-

@@ -49,7 +49,7 @@ AScout 不把投机执行固化为单一线性流程，而是组织为一组可�
 
 ### 三侧责任边界
 
-- **Instrumentation（Agent 接入层）**：在可信宿主内接入 Agent 执行点，维护 Agent 会话，上报执行事实，求值本地决策并落实控制命令。
+- **Instrumentation（Agent 接入层）**：在可信宿主内接入 Agent 执行点，维护 Agent 会话，按控制面下发的无状态静态过滤表拦截执行并按需请求裁决，同时上报执行事实、落实控制命令。
 - **control plane（控制面）**：拥有每个 Session 对应的 Speculative Tree，顺序处理树事件，编排 Policy 决策与裁决，维护全局控制状态与记录。
 - **Runtime（运行时）**：承载动作执行，按需创建与管理独占环境、隔离边界、资源与外部效果，并在任务结束时将 Authority 成果物化到现实。
 

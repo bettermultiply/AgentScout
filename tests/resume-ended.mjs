@@ -75,7 +75,7 @@ def never_match(data, *, policy_config, capabilities):
     fs.writeFileSync(gatedEntry, `
         import { existsSync } from 'node:fs';
         import { setTimeout as delay } from 'node:timers/promises';
-        import { AscProxy } from ${JSON.stringify(pathToFileURL(resolve('instrumentation/pi/asc-proxy.ts')).href)};
+        import { AscProxy } from ${JSON.stringify(pathToFileURL(resolve('instrumentation/core/asc-proxy.ts')).href)};
         const send = AscProxy.prototype.send;
         let held = false;
         AscProxy.prototype.send = async function(wire) {

@@ -1,9 +1,9 @@
 
 use super::*;
-use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
-use crate::control_plane::policy::{ExactMatch, ModelCapability, ModelProviderProcess};
+use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest, BlockedReason, BranchRole};
+use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ModelProviderProcess};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, DispositionIntent, NotifiedResult, PartialDisposition, PartialSelection,
+    AcceptanceKind, BeforeActionOutcome, DispositionIntent, NotifiedResult, PartialDisposition, PartialSelection,
     Promotion, ToolReuse, ValidationOutcome, ValidationVerdict,
 };
 use crate::protocol::contract::{
@@ -21,6 +21,7 @@ use std::{
 };
 
 pub(super) enum DispatchedOperation {
+    BeforeAction(Box<BeforeActionInput>),
     Ready(ControlResult),
     Runtime {
         environment: String,
@@ -91,6 +92,17 @@ impl PolicyInput {
     }
 }
 
+pub(super) struct BeforeActionInput {
+    request: BeforeActionRequest,
+    extent: Option<PolicyInput>,
+    extent_stop: bool,
+    candidate_rule: Option<String>,
+    admit: Option<PolicyInput>,
+    effect: PolicyInput,
+    depth: usize,
+    candidate: bool,
+}
+
 pub(super) struct DispositionInput {
     matching: Option<MatchInput>,
     dispose: PolicyInput,
@@ -127,6 +139,7 @@ impl SpeculationCoordinator {
             })
         };
         match work {
+            ControlOperation::EvaluateBeforeAction(request) => Self::prepare_before_action(tree, policy, capabilities, request),
             ControlOperation::Select(ids) => Ok(Self::prepare_select(tree, policy, ids)),
             ControlOperation::Predict(tool) => {
                 let tool_context = capabilities
@@ -236,6 +249,8 @@ impl SpeculationCoordinator {
     ) -> Result<ControlResult, String> {
         use DispatchedOperation::*;
         match work {
+            BeforeAction(input) => self.perform_before_action(policy, engine, *input)
+                .map(ControlResult::BeforeAction).map_err(|error| error.to_string()),
             Ready(result) => Ok(result),
             Runtime {
                 environment,
@@ -303,6 +318,137 @@ impl SpeculationCoordinator {
                 .map(ControlResult::Validation)
                 .map_err(|error| error.to_string()),
         }
+    }
+
+    fn prepare_before_action(
+        tree: &SpeculativeTree, policy: &CompiledPolicy, capabilities: &RuntimeCapabilities, request: &BeforeActionRequest,
+    ) -> Result<DispatchedOperation, String> {
+        let id = request.branch_id.as_str();
+        let branch = tree.branch(id).map_err(|error| error.to_string())?;
+        let candidate = branch.role == BranchRole::Candidate;
+        let progress = &branch.progress;
+        let chance = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id));
+        let rule = chance.filter(|_| candidate).and_then(|chance| chance.rule_name.as_deref());
+        let (extent_stop, custom) = rule.and_then(|rule| policy.before_action_extent(rule, progress.steps_completed, request.action_kind)).unwrap_or_default();
+        let extent = if let Some(rule) = rule.filter(|_| custom && !extent_stop) {
+            let mut state = json!({"steps_completed":progress.steps_completed, "phase":request.action_kind});
+            for input in policy.extent_inputs(rule) {
+                match input.as_str() {
+                    "process_state.hook_count" => state["hook_count"] = json!(progress.hook_count),
+                    "process_state.active_time" => state["active_time"] = json!(request.timestamp_ms.saturating_sub(progress.started_at_ms) as f64 / 1000.0),
+                    "process_state.resource_counters" => state["resource_counters"] = json!({
+                        "model_inferences":progress.model_inferences, "tool_executions":progress.tool_executions, "failed_tools":progress.failed_tools,
+                    }),
+                    "process_state.result_facts" => state["result_facts"] = json!({
+                        "last_action":progress.last_action.clone().unwrap_or_else(|| json!({})), "completed_tools":progress.completed_tools,
+                    }),
+                    "process_state.semantic_facts" => {
+                        let proposal = tree.branch_proposal(id);
+                        state["semantic_facts"] = json!({
+                            "workspace":request.workspace, "speculation_kind":chance.and_then(|chance| chance.speculation_kind),
+                            "allow_promote":branch.allow_promote,
+                            "prediction_kind":proposal.and_then(|p| p.payload.as_ref()).map(|value| if value["kind"] == "predicted_tool_calls" { "predicted_tool_calls" } else { "tool_result" }),
+                            "proposal_provenance":proposal.and_then(|p| p.provenance.as_ref()), "environment_base":proposal.map(|p| p.environment_base),
+                            "parent_steps_completed":progress.parent_steps_completed,
+                            "next_action":{"kind":request.action_kind, "name":request.name, "arguments":request.arguments},
+                            "next_action_kind":request.action_kind, "next_action_name":request.name, "arguments":request.arguments,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+            Some(PolicyInput::new(tree, Decision::Extent, Some(id), Some(rule), json!({"process_state":state})))
+        } else { None };
+        let tool = request.action_kind == ActionKind::ToolExecution;
+        let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
+        let depth = branch.assumption_set.len();
+        let mut context = if tool { json!({"arguments":request.arguments, "isolated":request.isolated}) } else { request.arguments.clone() };
+        if !context.is_object() { context = json!({}); }
+        context["runtime_capabilities"] = json!(capabilities.tools);
+        let admit = (request.policy_digest.is_some() && ((request.admit && branch.allow_promote) || (!candidate && request.allow_split_prefix))).then(|| {
+            let counts = progress.tool_counts.iter().map(|(name, (succeeded, failed))| (name, json!({"succeeded":succeeded,"failed":failed}))).collect::<BTreeMap<_,_>>();
+            PolicyInput::new(tree, Decision::AdmitCheck, Some(id), None, json!({
+                "op":{"kind":kind,"name":request.name,"arguments":request.arguments,"branch_id":id,"authority":!candidate,"predicting":!tool && !request.admit},
+                "state":{"is_candidate":candidate,"assumption_depth":depth,"steps_completed":progress.steps_completed,
+                    "tool_counts":counts,"recent_actions":progress.recent_actions},
+                "contract_context":context,
+            }))
+        });
+        let effect = PolicyInput::new(tree, Decision::Effect, Some(id), rule, json!({
+            "effect_descriptor":{"kind":request.action_kind,"tool":request.name,"arguments":request.arguments},
+            "context":{"branch_id":id,"capabilities":context},
+        }));
+        Ok(DispatchedOperation::BeforeAction(Box::new(BeforeActionInput {
+            request:request.clone(), extent, extent_stop, candidate_rule:rule.map(str::to_owned), admit, effect, depth, candidate,
+        })))
+    }
+
+    fn perform_before_action(&self, policy: &CompiledPolicy, engine: &PolicyEngine, input: BeforeActionInput) -> io::Result<BeforeActionOutcome> {
+        use BeforeActionOutcome::*;
+        let BeforeActionInput { request, extent, extent_stop, candidate_rule, admit, mut effect, depth, candidate } = input;
+        if extent_stop || match extent {
+            Some(mut extent) => self.evaluate(engine, policy, &mut extent)? == "stop",
+            None => false,
+        } {
+            return Ok(Suspend { reason: BlockedReason::ExtentReached, detail: None });
+        }
+        if candidate && request.action_kind == ActionKind::ToolExecution {
+            let (declared, custom, default) = candidate_rule.as_deref().map(|rule| policy.before_action_effect(rule, &request.name)).unwrap_or_default();
+            let mut detail = None;
+            let mode = if let Some(mode) = declared { mode } else if custom {
+                let result = self.evaluate(engine, policy, &mut effect)?;
+                detail = result["reason"].as_str().map(str::to_owned);
+                match result["mode"].as_str() {
+                    Some("allow") => EffectMode::Allow,
+                    Some("deny") => EffectMode::Deny,
+                    Some("block") => EffectMode::Block,
+                    Some("stage") => EffectMode::Stage,
+                    Some("simulate") => EffectMode::Simulate,
+                    _ => default,
+                }
+            } else { default };
+            match mode {
+                EffectMode::Deny => return Ok(Deny { reason: "Effect denied by Policy".into() }),
+                EffectMode::Allow if request.isolated == Some(true) => {},
+                _ => {
+                    if matches!(mode, EffectMode::Stage | EffectMode::Simulate) {
+                        let mode = if mode == EffectMode::Stage { "stage" } else { "simulate" };
+                        detail = Some(match detail {
+                            Some(detail) => format!("{mode}: external effect coordinator unavailable ({detail})"),
+                            None => format!("{mode}: external effect coordinator unavailable"),
+                        });
+                    }
+                    return Ok(Suspend { reason: BlockedReason::EffectGate, detail });
+                }
+            }
+        }
+        let Some(mut admit) = admit else { return Ok(Allow) };
+        let matching = || policy.matching_admit_rules(request.action_kind, &request.name, depth);
+        if !candidate && request.allow_split_prefix && request.action_kind == ActionKind::ToolExecution && request.name == "bash"
+            && let Some(command) = request.arguments["command"].as_str()
+        {
+            admit.data["inspection"] = json!("verification_suffix");
+            for (rule, checked) in matching() {
+                if !checked { continue; }
+                admit.rule_name = Some(rule.into());
+                let result = self.evaluate(engine, policy, &mut admit)?;
+                if let (Some(prefix), Some(separator @ ("&&" | ";" | "\n")), Some(verification)) = (
+                    result["prefix"].as_str(), result["separator"].as_str(), result["verification"].as_str(),
+                ) && command.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(separator)) == Some(verification) {
+                    return Ok(SplitExecute { prefix:prefix.into(), separator:separator.into(), verification:verification.into() });
+                }
+            }
+            admit.data.as_object_mut().unwrap().remove("inspection");
+        }
+        if request.admit {
+            for (rule, checked) in matching() {
+                admit.rule_name = Some(rule.into());
+                if !checked || self.evaluate(engine, policy, &mut admit)? == true {
+                    return Ok(Admit { rule_name:rule.into() });
+                }
+            }
+        }
+        Ok(Allow)
     }
 
     fn environment_for<'a>(tree: &'a SpeculativeTree, branch: &str) -> Result<&'a str, String> {

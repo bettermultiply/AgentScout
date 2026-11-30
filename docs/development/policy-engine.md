@@ -6,10 +6,13 @@
 
 ## 1. 已实现架构与执行边界
 
-### 常驻 Python 求值与内存捷径
-- **控制面与端侧进程池**：控制面按 Policy digest 复用常驻多线程 Python worker（普通求值 4 线程、模型授权 16 线程，各上限 32 并发请求，IPC 单帧上限 8 MiB，源码上限 1 MiB，默认 `/usr/bin/python3` 与 5 秒期限）；Pi 端侧在 `packages/pi-integration/src/policy-worker.ts` 按需启动并复用同构 worker。仅允许调用模块顶层普通同步函数（禁止生成器、异步函数及模块全局跨请求状态）。
-- **高频内存路径**：`admit` 初筛（`include`/`exclude`）、`select`（`max_active_candidates` 与 `order`）、`rebalance: false`、`launch` 内建模式（`eager`/`lazy`/`absent`）、`predict.draft`、`match.exact`（`tool_calls`/`tool_output`）、`dispose: promote_or_discard` 与 `extent`（`max_steps`/`stop_at`）直接在 Rust 或 Node 内存中执行，不经过 Python。
-- **外部模型授权（`policy_model_grant`）**：YAML 顶层声明 `decisions`、`models`（`provider/model`）、`max_requests`（`1..=16`）与 `timeout_ms`（`100..=300_000`）。宿主加载时核对摘要并在求值期代理 `capabilities.model_complete(request)`（桥接 `instrumentation/pi/policy-provider.ts`，禁止自动重试），求值结束、超时或取消立即撤销授权。
+### 控制面统一求值与执行前过滤
+
+- **常驻 Python worker**：控制面按 Policy digest 复用 worker（普通求值 4 线程、模型授权 16 线程，各上限 32 并发请求，IPC 单帧上限 8 MiB，源码上限 1 MiB，默认优先 `/usr/bin/python3`，求值期限默认 5 秒）。策略函数为模块顶层普通同步函数，跨请求状态由树托管。
+- **控制面内存路径**：`admit` 完整过滤、`select` 容量及顺序、`rebalance: false`、`launch` 内建模式、`predict.draft`、`match.exact`、默认 `dispose`、`extent` 声明上限和 `effect` 工具表均在 Rust 中处理。配置自定义函数时按需进入 Python。九类 Decision 均由控制面求值。
+- **静态过滤表**：`src/control_plane/policy/compile.rs` 生成 `local_policy` 使用的过滤条目，Gateway 下发策略摘要、操作种类及名称条件、`extent` 检查标记和静态允许的 `effect` 工具。完整 `admit` 条件中的 `max_depth` 由控制面判定，依赖深度的排除项不会用于端侧过滤。Agent 仅在需要控制面裁决或结算时发出 `before_action_request`。
+- **异步合并求值**：`speculative_tree/` 根据 `action_started`、`action_finished` 和执行前边界维护唯一的分支进度。`coordination/controller.rs` 从树构造只读输入，由 Speculation Coordinator 异步求值并将结果交回树，按 `extent` → `effect` → 可选命令前缀拆分 → `admit` 处理适用项。
+- **外部模型授权（`policy_model_grant`）**：YAML 顶层声明 `decisions`、`models`（`provider/model`）、`max_requests`（`1..=16`）与 `timeout_ms`（`100..=300_000`）。控制面在当次求值中代理 `capabilities.model_complete(request)`，通过独立的模型提供方进程（Pi 实现入口为 `instrumentation/pi/policy-provider.ts`）访问模型。求值结束、超时或取消即撤销授权。策略源码和授权均由控制面保管。
 
 ### 运行策略记录与独立 CLI
 - **运行记录（`policy.json`）**：原子发布于运行目录，保存策略 `name`、`parameters`（全局名或 `<rule_name>/<decision>`）、`source` 与声明式模式（`launch_modes`、`rebalance_disabled`、`effects`、`exact_matches`、`dispose_modes`、`predict_defaults`），供 `--resume` 沿用（显式 `--policy` 覆盖）。
@@ -29,8 +32,8 @@
 - **规则组与快捷配置**：
   - `select`：支持 `{max_active_candidates, order: shallowest_first | fifo}` 或绑定 Python（可选附容量上限截断）。
   - `predict.draft` / `predict.defaults`：配置候选 `model`、`thinking`、`candidate_guidance`、`allow_promote`、`environment_base`（显式 `null` 清除默认并继承父设置）。
-  - `extent`：端侧校验 `max_steps` 与 `stop_at`（`model_inference` / `tool_execution`）优先于自定义 Python 函数。
-  - `effect`：支持单值简写或 `{tools, file, function, default}`，端侧只落实 `block` / `deny`（其余挂起或需外部协调）。
+  - `extent`：控制面先检查 `max_steps` 与 `stop_at`（`model_inference` / `tool_execution`），再按需调用自定义函数。
+  - `effect`：支持单值简写或 `{tools, file, function, default}`。候选工具可在环境已隔离且求值为 `allow` 时继续，`deny` 拒绝执行，其他模式在效果边界挂起。
   - `inputs`：显式声明可选输入（如 `process_state.active_time`、`history: {mode: transcript_tail, max_entries}`、`match.outcome: tool_output`）。
 
 ## 3. 输入输出与分支策略便签
@@ -50,6 +53,8 @@
 - **分支策略便签（`policy_state`）**：树托管可继承 JSON 对象，决策可附带 `policy_state_patch` 写回；控制面在异步结果返回时复核依赖版本号（便签版本、Authority 身份、Chance/Branch 状态版本），过期条目一并丢弃。
 - **观察与去重支撑**：`dispose` 可读取权威 `authority_observations` 与每分支最近 32 条 `delivered_results`（`Yield` 与已应用 `Part` 的 Bash 结果）；`ascout_policy.verification` 与 `verification_split` 负责识别测试/构建子命令（`PIPESTATUS` / 退出码）、分段执行（仅支持静态简单命令与显式 heredoc）与逐行原文去重。
 
+- **Bash 前缀拆分**：权威 Bash 执行边界允许拆分时，控制面以 `inspection: verification_suffix` 调用匹配规则的 `admit.check`。Coding 策略用 `ascout_policy.verification_split` 识别静态简单命令和显式 heredoc，控制面核对返回片段能还原原命令后下发 `split_execute`，由 Instrumentation 执行前缀并处理验证后缀。
+
 ## 4. Coding 三阶段循环与已知差距
 
 - **Coding 策略流程**：`model_explore` 以快模型读取探索（支持 `Yield` 去重参考交付）→ 修改源码后由 `modify_early` / `modify_ready` 或初始基线预跑验证命令 → `bash_verification` 精准匹配或按 `Salvage` 复用测试结果（支持 `reuse_tool_result` 与 `Scopes` 发布）。
@@ -57,3 +62,8 @@
   - 缺乏自动化领域 JSON Schema 注册校验、`Compensate` 执行器、增量预测与完整 Fidelity 运行期审计。
   - 外部效果协调器未接入时，`stage` / `simulate` 统一阻塞在 `EffectGate`。
   - 启动入口仍内嵌 Pi 启动参数，异步取消运行中的同步 Python 代码不可强制打断（仅撤销能力授权并等待或回收进程）。
+
+## 5. 回归入口
+
+- `make test-fast` 包含 `tests/policy-decision.mjs`、`tests/policy-capability.mjs`、`tests/predictor-fact.mjs` 与 `tests/policy-info-match.py`。
+- `make test` 另覆盖 `tests/policy-decision-e2e.mjs`、`tests/coding-policy-e2e.mjs`、`tests/policy-requirements-e2e.mjs` 及 Rust 测试。Policy 模型提供方另可用 `cargo test --test policy_provider` 单独验证。

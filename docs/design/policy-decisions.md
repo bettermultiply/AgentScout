@@ -12,9 +12,11 @@ S = (admit, select, rebalance, extent, predict, launch, effect, match, dispose)
 - **局部规则组**：其余七类 Decision 组织在按顺序声明的命名 `rules` 中。一个待决操作至多创建一个 Chance，由首个通过 `admit` 的规则组决定并绑定其 `rule_name` 供后续局部决策使用。
 - **作用状态**：Chance 由 `ChanceStage`（`Pending`、`Running`、`Resolving`、`Accepted(proposal_id)`、`Discarded(reason)`）与并行 `AuthorityState`（`NotRequested`、`Fetching`、`Arrived`、`Unavailable`）刻画；Branch 由 `BranchStatus`（`Running`、`Blocked(reason)`、`Finished`、`Promoting`、`Promoted`、`Discarded`）与 `CleanupState` 刻画。`extent`、`effect` 与 `rebalance` 可将 Branch 暂置为 `Blocked`，`launch` 不取消已创建的 Proposal 或 Branch。
 
+九类 Decision 统一由 control plane 求值。Instrumentation 使用控制面编译并下发的无状态静态过滤表。无需裁决或结算的动作可直接通过执行前拦截，省去这一次控制通信；真实执行事实仍照常上报。
+
 | Decision | 决定内容 | 主要阶段 |
 |---|---|---|
-| `admit` | 该边界是否准入待选集合（本地初筛 + 可选 `check`） | 待选准入 |
+| `admit` | 该边界是否准入待选集合（静态条件与可选 `check`） | 待选准入 |
 | `select` | 在当前有效待选 Chance 间选择现在启动哪些 | 启动选择 |
 | `rebalance` | 对运行或暂停中的候选执行暂停、恢复或抢占 | 过程执行 |
 | `extent` | 单个候选过程推进幅度及停等裁决的时机 | 过程执行 |
@@ -30,7 +32,7 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
 
 ### 2.1 `admit` - 是否进入待选集合
 
-Instrumentation 在待决边界按规则组声明顺序执行本地初筛：`include.some(match) && !exclude.some(match)`（`include` 为空拒绝全部；省略 `exclude` 视为空；`exclude` 优先；空条目 `{}` 匹配任意边界）：
+control plane 在待决边界按规则组声明顺序检查完整过滤条件：`include.some(match) && !exclude.some(match)`（`include` 为空拒绝全部；省略 `exclude` 视为空；`exclude` 优先；空条目 `{}` 匹配任意边界）：
 
 | 字段 | 匹配规则 |
 |---|---|
@@ -38,7 +40,9 @@ Instrumentation 在待决边界按规则组声明顺序执行本地初筛：`inc
 | `name` / `names` | 匹配 `op.name`（字符串或列表） |
 | `max_depth` | 匹配 `state.assumption_depth < max_depth`（`0` 禁止投机，`1` 仅限权威主线，`2` 允许嵌套一层） |
 
-初筛通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`state`、`contract_context` 与 `policy_config` 返回布尔值（`false` 时继续尝试下一规则组）。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
+完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`state`、`contract_context` 与 `policy_config` 返回布尔值（`false` 时继续尝试下一规则组）。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
+
+Instrumentation 使用 `kind` 和 `name` / `names` 保守筛选上报；`max_depth` 与首个通过的规则组由控制面根据树中事实判定。
 
 ### 2.2 `extent` - 单个过程推进幅度
 
@@ -46,7 +50,7 @@ Instrumentation 在待决边界按规则组声明顺序执行本地初筛：`inc
 extent(process_state) -> stop | continue
 ```
 
-规则组可声明正整数 `max_steps`（已完成轮次硬上限）或 `stop_at`（指定动作前停止）。端侧先校验声明边界，未命中且绑定自定义函数时再求值函数（无函数则 `continue`）。当运行已被 effect / rebalance 等阻塞时不再检查 `extent`。
+规则组可声明正整数 `max_steps`（已完成轮次硬上限）或 `stop_at`（指定动作前停止）。控制面以 Speculative Tree 维护的分支进度先校验声明边界，未命中且绑定自定义函数时再求值函数（无函数则 `continue`）。当运行已被 effect / rebalance 等阻塞时不再检查 `extent`。
 
 `process_state` 规范事实字段包括：
 - **必需**：`steps_completed`（从 0 起算轮次：一次模型推理及其工具批次为一轮，纯文本推理或 `predicted_tool_calls` 批次各计一轮）、`phase`（`reasoning` / `input-wait` / `tool-call` / `result-processing`）。
@@ -93,7 +97,7 @@ Proposal = {
 
 ### 2.5 `effect` - 管理投机效果
 
-`effect` 可省略（默认 `block`）、简写单值（`allow` / `deny` / `block` / `stage` / `simulate`）或结构化声明（`tools` 工具映射、`file`+`function`、`default`）。端侧按“工具表 → 自定义函数 → `default`”求值并返回 `EffectPlan`：
+`effect` 可省略（默认 `block`）、简写单值（`allow` / `deny` / `block` / `stage` / `simulate`）或结构化声明（`tools` 工具映射、`file`+`function`、`default`）。控制面按“工具表 → 自定义函数 → `default`”求值并返回 `EffectPlan`，Instrumentation 落实相应控制命令：
 
 | 模式 | 含义 |
 |---|---|

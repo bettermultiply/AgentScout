@@ -70,9 +70,10 @@
 
 ## 4. Policy Engine、编码规范与 WebUI
 
-### 常驻多线程 Python 求值与内存声明式捷径
-- **结论**：`select`、`launch`、`predict.draft`、`match.exact`、`dispose: promote_or_discard` 与 `admit` 初筛等高频路径直接在 Rust / Node 内存中求值；自定义函数复用按 Policy digest 共享的常驻多线程 Python worker 与宿主授权的模型通道（`policy_model_grant`），并由 Tree 托管可继承的 `policy_state` 分支便签。
-- **为什么**：消灭逐次冷启动 `bwrap + python3` 的 IPC 延迟，同时将凭证保留在宿外并防止策略持有隐藏全局可变状态。
+### 控制面统一求值与端侧静态过滤
+
+- **结论**：控制面统一求值九类 Decision，声明式路径在 Rust 内存中处理，自定义函数复用按 Policy digest 共享的常驻多线程 Python worker。Speculative Tree 托管分支进度与可继承的 `policy_state`，控制面按次授予策略模型调用权限。Instrumentation 的通用宿主引擎按无状态静态表筛选执行边界上报，Pi 驱动负责产品接缝与原生会话。
+- **为什么**：统一分支进度和动态决策输入，保留执行前无需控制通信的路径，并复用控制连接、执行等待和遥测逻辑。接口与回归入口见 [Policy Engine 原型](policy-engine.md) 和 [Instrumentation 通用层](agent-access.md)。
 
 ### 确立 AScout 编码哲学
 - **结论**：制定 [AScout 编码哲学](coding-philosophy.md)（性能优先但避免过早优化、深模块、消特例、同构对称、控制面核心纯内存推进、不铺高密度断言），取代照搬完整 TigerStyle / Plan 9。

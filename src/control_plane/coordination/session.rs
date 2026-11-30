@@ -290,6 +290,7 @@ impl Session {
             _ => {}
         }
         match message {
+            AgentMessage::BeforeActionRequest(request) => tree.before_action(request.clone()),
             AgentMessage::SpeculativeAdmissionRequest { .. } => tree.speculative_admission(message.clone()),
             _ => Ok(ControlActions { commands: tree.handle_message(message.clone())?, ..Default::default() }),
         }

@@ -1,12 +1,16 @@
-import { context, ROOT_CONTEXT, trace, SpanStatusCode, type Context, type Span } from '@opentelemetry/api';
+import { context, ROOT_CONTEXT, trace, SpanStatusCode, type Context, type Span, type Tracer } from '@opentelemetry/api';
 import type { W3CTraceContextPropagator } from '@opentelemetry/core';
 import type { NodeTracerProvider, ReadableSpan } from '@opentelemetry/sdk-trace-node';
 
 let propagator: W3CTraceContextPropagator | undefined;
 let provider: NodeTracerProvider | undefined;
+let tracer: Tracer | undefined;
 let ended = 0, exported = 0, failed = 0;
-if (process.env.OTEL_SDK_DISABLED?.toLowerCase() !== 'true'
-    && (process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT?.trim() || process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim())) {
+let name: string;
+export async function initialize(serviceName = 'ascout-agent') {
+    if (provider || process.env.OTEL_SDK_DISABLED?.toLowerCase() === 'true'
+        || !(process.env.OTEL_EXPORTER_OTLP_TRACES_ENDPOINT?.trim() || process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim())) return;
+    name = serviceName;
     try {
         const [core, contextHooks, sdk, otlp, resources] = await Promise.all([
             import('@opentelemetry/core'),
@@ -28,7 +32,7 @@ if (process.env.OTEL_SDK_DISABLED?.toLowerCase() !== 'true'
             shutdown: () => exporter.shutdown(),
         }, { maxQueueSize: 1024, maxExportBatchSize: 128, scheduledDelayMillis: 300, exportTimeoutMillis: 800 });
         provider = new sdk.NodeTracerProvider({
-            resource: resources.resourceFromAttributes({ 'service.name': 'ascout-pi' }),
+            resource: resources.resourceFromAttributes({ 'service.name': serviceName }),
             spanLimits: { attributeCountLimit: 32, eventCountLimit: 16, attributeValueLengthLimit: 128 },
             spanProcessors: [{
                 onStart: (span, parent) => batch.onStart(span, parent),
@@ -41,12 +45,12 @@ if (process.env.OTEL_SDK_DISABLED?.toLowerCase() !== 'true'
             }],
         });
         provider.register({ contextManager: new contextHooks.AsyncLocalStorageContextManager(), propagator });
+        tracer = provider.getTracer('ascout');
     } catch {
         provider = undefined;
-        process.stderr.write('ascout-pi: OTLP exporter configuration failed\n');
+        process.stderr.write(`${serviceName}: OTLP exporter configuration failed\n`);
     }
 }
-const tracer = provider?.getTracer('ascout');
 
 export function carrier(cx?: Context) {
     if (!tracer || !propagator) return undefined;
@@ -248,5 +252,5 @@ export async function shutdown() {
     } catch { shutdownFailed = true; }
     finally { clearTimeout(timer); }
     const pending = Math.max(0, ended - exported - failed);
-    if (shutdownFailed || failed || pending) process.stderr.write(`ascout-pi: OTLP ended=${ended} exported=${exported} failed=${failed} dropped_or_pending=${pending} shutdown_failed=${shutdownFailed}\n`);
+    if (shutdownFailed || failed || pending) process.stderr.write(`${name}: OTLP ended=${ended} exported=${exported} failed=${failed} dropped_or_pending=${pending} shutdown_failed=${shutdownFailed}\n`);
 }

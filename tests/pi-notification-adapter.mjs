@@ -1,5 +1,5 @@
 import {piAdapter, runtimeTool} from './pi-adapter-fixture.mjs';
-import {writeExecution} from '../instrumentation/pi/execution-wire.ts';
+import {writeExecution} from '../instrumentation/core/execution-wire.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {writeFile, readFile} from 'node:fs/promises';

@@ -3,10 +3,10 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import {rm} from 'node:fs/promises';
-import {AscProxy} from '../instrumentation/pi/asc-proxy.ts';
+import {AscProxy} from '../instrumentation/core/asc-proxy.ts';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
 
-import {executionMessages, writeExecution} from '../instrumentation/pi/execution-wire.ts';
+import {executionMessages, writeExecution} from '../instrumentation/core/execution-wire.ts';
 
 async function receive(socket, callback){
     for await(const {metadata,body} of executionMessages(socket)) {

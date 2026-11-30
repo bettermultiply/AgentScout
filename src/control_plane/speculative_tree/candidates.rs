@@ -24,6 +24,14 @@ impl SpeculativeTree {
             format!("candidate-{sequence}")
         };
         let transcript_index = self.branch(parent)?.execution_position.transcript_index;
+        let parent_progress = &self.branch(parent)?.progress;
+        let progress = BranchProgress {
+            started_at_ms: now_ms(),
+            parent_steps_completed: parent_progress.steps_completed,
+            tool_counts: parent_progress.tool_counts.clone(),
+            recent_actions: parent_progress.recent_actions.clone(),
+            ..Default::default()
+        };
         let parent_assumptions = self.branch(parent)?.assumption_set.clone();
         let parent_status = self.branch(parent)?.status;
         if !parent_status.is_live_authority() && !parent_status.is_live_candidate() {
@@ -68,6 +76,7 @@ impl SpeculativeTree {
         );
         let branch = self.prediction_mut(&branch_id)?;
         branch.allow_promote = allow_promote;
+        branch.progress = progress;
         branch.execution_position = ExecutionPosition {
             sequence,
             operation_id: Some(chance.operation_id.clone()),

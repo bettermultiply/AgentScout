@@ -355,6 +355,7 @@ impl SpeculativeTree {
         self.branches.insert(
             branch_id.to_string(),
             BranchRecord {
+                progress: BranchProgress { started_at_ms: now_ms(), ..Default::default() },
                 active_actions: Default::default(),
                 action_facts: Default::default(),
                 speculation: speculation_started_at_ms.map(|started_at_ms| SpeculationRecord {

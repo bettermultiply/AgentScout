@@ -7,22 +7,24 @@
 Instrumentation 运行在 Branch 隔离环境外的可信宿主（由 Runtime 负责启动、监视与回收），围绕 Agent 主进程及其 sub-agent 提供本地管理，维护 Agent 上下文与 Branch 映射。
 
 其核心职责分为两类：
-- **拦截、求值与事实采集**：识别真实 operation 的开始、`pending-result boundary`、完成和 outcome，在端侧求值并落实本地 Decision（`admit`、`extent`、`effect`），并把需要全局裁决的请求与事实提交给 control plane。
+- **拦截与事实采集**：识别真实 operation 的开始、`pending-result boundary`、完成和 outcome。根据 control plane 下发的无状态静态过滤表判断是否需要请求裁决，并持续上报执行事实。
 - **执行与会话管理**：执行 control plane 下发的挂起、放行、取消与候选会话启动/接替命令；对需要独立环境的 Branch，通过 control plane 授权的执行连接直连 Runtime 发起文件与工具操作。
 
 ## 2. 接入组件
+
+通用宿主引擎组合 Interposer 与 ASC-Proxy，管理控制命令分发、执行等待点、通用事件上报与遥测，并通过产品驱动调用原生会话生命周期和交互接口。
 
 ### 2.1 Product Integration
 
 Product Integration 面向具体 Agent product，以最小产品改造接入其内部执行接缝，向 Interposer 报告步骤并在真实调用前落实继续、挂起、取消与候选 session 接替：
 - **真实前拦截原则**：只有产品确实提供执行前接缝时，才能声明支持对应 action 投机；输出观察事件（如 `message_start`）不能冒充执行前 Hook。
-- **不入侵业务逻辑**：从原调用返回路径自动采集 outcome，不要求 Agent 主动调用 AScout API；产品专有的消息、checkpoint 与 SDK 细节留在 Product Integration，不进入通用求值逻辑。
+- **不入侵业务逻辑**：从原调用返回路径自动采集 outcome，不要求 Agent 主动调用 AScout API；产品专有的消息、checkpoint 与 SDK 细节留在 Product Integration，不进入通用宿主引擎。
 - **工具参数适配**：负责将产品工具参数、schema 与结果格式适配为通用 Runtime 操作，一次完整工具调用对应一次完整 Runtime 操作；Runtime 与 Backend 不加载产品 SDK。
 
 ### 2.2 ASC-Proxy
 
 ASC-Proxy 是 Instrumentation 进程内的受管 Unix socket 客户端（不是独立代理进程，不需用户手动管理），同时持有两条通道：
-1. **控制会话（经 Gateway 连 control plane）**：关联 Agent、Branch 与 action，提交执行事实、控制请求、本地 Decision 结果与 outcome，接收控制命令与已编译本地规则。
+1. **控制会话（经 Gateway 连 control plane）**：关联 Agent、Branch 与 action，提交执行事实、控制请求与 outcome，接收控制命令与编译后的无状态静态过滤表。
 2. **独立 Runtime 执行连接**：使用 control plane 交付的执行访问信息，按 `environment_id` 与 `operation_id` 向目标环境端点直连发起 `read_file`、`write_file`、`replace_text`（目标内存全量检查匹配后原子落盘）、`list_directory`、`exec` 及 backend 声明工具。
 
 **执行连接边界**：
@@ -32,10 +34,12 @@ ASC-Proxy 是 Instrumentation 进程内的受管 Unix socket 客户端（不是�
 
 ### 2.3 Interposer
 
-Interposer 是产品无关的端侧拦截与本地决策引擎：
-- **本地求值**：按规则组声明顺序执行 `admit` 初筛与可选 `check`，并在边界处求值 `extent` 与 `effect`，记录输入事实、规则名与结果。
+Interposer 负责产品无关的执行前拦截和等待点管理。
+
+- **无状态静态过滤**：用操作种类、名称和控制面已绑定的规则判断是否需要上报。静态条件可排除准入检查，可标记候选需要检查 `extent`，也可识别已隔离且静态允许的工具。没有裁决或 `Yield` 结算需求时，执行前无需往返控制面，action 生命周期事实仍照常上报。
+- **合并请求**：需要准入、候选推进或效果检查，或权威模型边界需要结算 `Yield` 时，发送一次 `before_action_request` 并挂起。控制面根据树中的分支进度和规则依次检查适用的 `extent`、`effect`、命令前缀拆分及 `admit`，并下发命令。Interposer 落实放行、挂起、拒绝或拆分执行。
 - **通用 action 协议**：围绕 action（模型推理、工具执行、启动 sub-agent 等）而非角色组织事件，关联 `task_id`、`branch_id`、`action_id`、`action_kind` 与可选 `parent_action_id`：
-  - `SpeculativeAdmissionRequest`：在执行前登记等待点与 action 身份，不代表真实动作已执行；`ActionStarted` 记录动作真实开始时刻。
+  - `before_action_request` 在执行前登记等待点和 action 身份；`ActionStarted` 记录动作实际开始时刻。
   - `ActionFinished`：报告终态（成功/失败/取消/超时）与 `evidence`，配对原 `action_id`。
   - **源侧时间戳与用量**：事件自带 Instrumentation 测量的 Unix 毫秒 `timestamp_ms`，`Usage` 关联 `action_id` 并报告真实起止时间；确实无法配对的模型后台调用以 `action_id: null` 如实上报，不伪造或丢弃。
   - **元事件与命令回执**：Agent/Branch 生命周期元事件与 `CommandResult` 只确认 Instrumentation 侧落实状态，不代替 Runtime 环境建立或清理回执。
@@ -63,7 +67,7 @@ Interposer 是产品无关的端侧拦截与本地决策引擎：
 
 ## 4. 部署与生命周期
 
-Instrumentation 与 Agent 宿主位于隔离环境之外，模型、内存与控制通信直接走宿主路径；Branch 建立独占环境后，受管文件与进程操作经执行访问地址路由至目标环境，宿主本身不随挂载切换或物化而重启。control plane 通过 Gateway 下发编译后的本地 Decision 产物，端侧直接按既有 runner 求值。
+Instrumentation 与 Agent 宿主位于隔离环境之外，模型、内存与控制通信直接走宿主路径；Branch 建立独占环境后，受管文件与进程操作经执行访问地址路由至目标环境，宿主本身不随挂载切换或物化而重启。
 
 ## 5. 任务终止与续聊
 

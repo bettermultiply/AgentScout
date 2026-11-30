@@ -212,7 +212,7 @@ def dispose(data, *, policy_config, capabilities):
         assert.match(tool.result.payload,/position=\(25,5\).*\nmap:/s,'tool received the real west-step public observation, not its predicted label');
         assert.equal(tool.evidence.is_error,false);
     }
-    assert.ok(rows.some(e=>e.message==='speculative_admission_request'&&e.action_kind==='tool_execution'&&e.rule_name==='movement'));
+    assert.ok(rows.some(e=>e.message==='before_action_request'&&e.action_kind==='tool_execution'&&e.admit));
     assert.equal(rows.find(e=>e.message==='task_completed').status,'succeeded');
     let acceptanceBinding;
     if(speculativeFirst) {

@@ -239,7 +239,7 @@ impl Default for Launch {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum EffectMode {
+pub(crate) enum EffectMode {
     #[default]
     Block,
     Allow,
@@ -506,6 +506,22 @@ pub(super) struct AdmitFilter {
 }
 
 impl AdmitFilter {
+    fn static_filter(&self) -> Value {
+        let mut filter = json!(self);
+        filter.as_object_mut().unwrap().remove("max_depth");
+        filter
+    }
+
+    fn matches(&self, kind: ActionKind, name: &str, depth: usize) -> bool {
+        let operation = if kind == ActionKind::ToolExecution { json!(name) } else { json!(kind) };
+        self.kind.as_deref().is_none_or(|filter| operation == filter || kind == ActionKind::ToolExecution && filter == "tool")
+            && self.names.as_ref().is_none_or(|names| match names {
+                ToolNames::One(item) => item == name,
+                ToolNames::Many(items) => items.iter().any(|item| item == name),
+            })
+            && self.max_depth.is_none_or(|limit| (depth as u64) < limit)
+    }
+
     fn valid(&self) -> bool {
         let nonblank = |value: &String| !value.trim().is_empty();
         self.kind.as_ref().is_none_or(nonblank)
@@ -629,7 +645,7 @@ fn policy_name(source: &std::path::Path) -> io::Result<String> {
 
 /// A compiled Policy published only after its bindings have been validated.
 #[derive(Debug, Clone, Serialize)]
-#[cfg_attr(test, derive(Deserialize))]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompiledPolicy {
     // Provenance comes from the same compile-time reads and stays outside the Decision digest.
@@ -876,23 +892,53 @@ impl CompiledPolicy {
         }
     }
 
+    pub(crate) fn matching_admit_rules(&self, kind: ActionKind, name: &str, depth: usize) -> impl Iterator<Item = (&str, bool)> {
+        self.rules.iter().filter(move |rule| {
+            rule.include.iter().any(|filter| filter.matches(kind, name, depth))
+                && !rule.exclude.iter().any(|filter| filter.matches(kind, name, depth))
+        }).map(|rule| (rule.name.as_str(), rule.decisions.contains_key(&Decision::AdmitCheck)))
+    }
+
+    pub(crate) fn before_action_extent(&self, rule_name: &str, steps: usize, kind: ActionKind) -> Option<(bool, bool)> {
+        let Binding::Extent(extent) = self.binding(Decision::Extent, Some(rule_name))? else { unreachable!() };
+        let limits = extent.limits();
+        let stop = limits.max_steps.is_some_and(|max| steps as u64 >= max as u64)
+            || limits.stop_at == Some(kind);
+        Some((stop, matches!(extent, ExtentBinding::Python(_))))
+    }
+
+    pub(crate) fn extent_inputs(&self, rule: &str) -> &[String] {
+        self.binding(Decision::Extent, Some(rule)).map_or(&[], Binding::inputs)
+    }
+
+    pub(crate) fn before_action_effect(&self, rule_name: &str, tool: &str) -> (Option<EffectMode>, bool, EffectMode) {
+        let Some(rule) = self.rules.iter().find(|rule| rule.name == rule_name) else { return (None, false, EffectMode::Block) };
+        let (effect, custom) = rule.effect();
+        (effect.tools.get(tool).copied(), custom, effect.default.unwrap_or_default())
+    }
+
     pub(crate) fn instrumentation_rules(&self) -> Vec<Value> {
         self.rules.iter().map(|rule| {
             let Binding::Extent(extent) = &rule.decisions[&Decision::Extent] else { unreachable!("extent binding") };
             let (effect, custom_effect) = rule.effect();
             json!({
                 "name": rule.name,
-                "admit": {"include": rule.include, "exclude": rule.exclude,
-                    "check": rule.decisions.contains_key(&Decision::AdmitCheck)},
-                "extent": {
-                    "max_steps": extent.limits().max_steps,
-                    "stop_at": extent.limits().stop_at,
-                    "custom": matches!(extent, ExtentBinding::Python(_)),
+                "admit": {
+                    "include": rule.include.iter().map(AdmitFilter::static_filter).collect::<Vec<_>>(),
+                    // A depth-dependent exclude cannot safely reject an action at the edge.
+                    "exclude": rule.exclude.iter().filter(|filter| filter.max_depth.is_none())
+                        .map(AdmitFilter::static_filter).collect::<Vec<_>>(),
                 },
-                "effect": {"tools": effect.tools, "default": effect.default.unwrap_or_default(), "custom": custom_effect},
-                "decision_inputs": Decision::INSTRUMENTATION.iter().filter_map(|&decision|
-                    rule.decisions.get(&decision).map(|binding| (decision.as_str(), binding.inputs())))
-                    .collect::<BTreeMap<_, _>>(),
+                "extent": {
+                    "stop_at": extent.limits().stop_at,
+                    "check_before_action": extent.limits().max_steps.is_some() || extent.limits().stop_at.is_some()
+                        || matches!(extent, ExtentBinding::Python(_)),
+                },
+                "effect": {
+                    "tools": effect.tools.iter().filter_map(|(tool, mode)| (*mode == EffectMode::Allow).then_some(tool)).collect::<Vec<_>>(),
+                    "default_allow": !custom_effect && effect.default == Some(EffectMode::Allow)
+                        && effect.tools.values().all(|mode| *mode == EffectMode::Allow),
+                },
             })
         }).collect()
     }

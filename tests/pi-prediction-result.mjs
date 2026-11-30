@@ -33,12 +33,13 @@ export async function createAgentSession(options) {
     await wait(message => message.message === 'agent_connected');
     const execution_access = {transport:'unix-json-lines', address:executionPath, environment_id:'fixture'};
     send({command:'local_policy',branch_id:'authority',policy_digest:'fixture',rules:[{
-        name:'fixture',admit:{include:[{kind:'runtime_tool'}],exclude:[],check:false},decision_inputs:{},
+        name:'fixture',admit:{include:[{kind:'runtime_tool'}],exclude:[]},
+        extent:{check_before_action:false,stop_at:null},effect:{tools:[],default_allow:false},
     }]});
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',execution_access});
     await wait(message => message.message === 'branch_started');
     send({command:'prompt',branch_id:'authority',prompt:'one tool call'});
-    const {checkpoint} = await wait(message => message.message === 'speculative_admission_request');
+    const {checkpoint} = await wait(message => message.message === 'before_action_request');
     send({command:'start_candidate',branch_id:'candidate',parent_branch_id:'authority',rule_name:'fixture',
         workspace:root,operation_id:'op',tool_name:'runtime_tool',prediction,checkpoint,execution_access});
     const {entry} = await wait(message => message.message === 'transcript' && message.branch_id === 'candidate' && message.entry?.role === 'toolResult');

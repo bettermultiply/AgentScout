@@ -22,7 +22,7 @@
 - **run id**：AScout 管理的运行标识及 `runs_dir` 子目录名（新建前缀 `run-`，续聊保留原 id），与 Agent 原生 session id、task id 独立。（`../mental-model.md`）
 - **Speculative Tree**：一个 Session 在控制面对应的投机树，以初始 Authority 为根记录所有 Branch 的派生关系。（`../mental-model.md` §4）
 - **Task**：Agent 在 Session 中的一轮工作，从接收输入开始至完成本轮并等待用户输入时结束。（`../mental-model.md` §4；`branch-semantics.md`）
-- **Instrumentation**：接入具体 Agent 的一侧，负责拦截执行点、求值不改写全局状态的本地 Decision 并落实控制命令。（`../architecture.md` §1；`agent-integration.md`）
+- **Instrumentation**：接入具体 Agent 的一侧，负责拦截执行点、按无状态静态过滤表筛选执行边界上报并落实控制命令。（`../architecture.md` §1；`agent-integration.md`）
 - **Product Integration**：面向具体 Agent product 的接入适配层（如 Pi integration），连接产品内部执行点与通用 Interposer。（`agent-integration.md` §2.1）
 - **control plane**：拥有 Session 的 Speculative Tree、Policy 绑定、状态校验与编排的控制主体。（`../architecture.md` §1；`control-plane.md`）
 - **Runtime**：承载 Agent 一步动作并提供隔离环境、资源边界、外部效果协调与物化的完整执行系统。（`../architecture.md` §1；`runtime.md`）
@@ -57,7 +57,7 @@
 
 - **Prompt / Abort**：control plane 分别要求 Instrumentation 向指定 Branch 发送输入，或中断当前执行。（`agent-integration.md`）
 - **Output / TurnCompleted**：Instrumentation 报告指定 Branch 的实际输出，或本轮执行结束（不等于可 Promote）。（`agent-integration.md`）
-- **ActionStarted / ActionFinished**：动作真实开始及终态（成功/失败/取消/超时）事实；执行前准入登记使用 `SpeculativeAdmissionRequest`。（`agent-integration.md` §2.3）
+- **ActionStarted / ActionFinished**：动作真实开始及终态（成功/失败/取消/超时）事实；执行前需要控制面裁决或结算时发送 `before_action_request`。（`agent-integration.md` §2.3）
 - **AgentSessionReleased / BranchReleased**：Instrumentation 分别确认会话已释放、分支执行已释放（独立于 Runtime 清理）。（`agent-integration.md` §2.3）
 - **StartCandidate / ResolvePending**：control plane 分别要求启动候选续跑，或下发等待点裁决。（`agent-integration.md`）
 - **branch / commit / accept / discard**：分别指创建直接子分支、标记子树达提交条件、选出唯一赢家（Promote/Salvage）与淘汰子树。（`branch-semantics.md` §4）
@@ -75,7 +75,7 @@
 - **UI Projection**：位于 Gateway 与 Ledger 之间，按序号读取记录并维护界面缓存及读取位置的服务。（`control-plane.md` §2.6）
 - **系统运行日志**：control plane 进程直接持有的固定格式逐行告警日志（仅可配 `log_path`）。（`control-plane.md` §2.6）
 - **ASC-Proxy**：Instrumentation 进程内受管 Unix socket 客户端，同时管理控制连接与独立 Runtime 执行连接。（`agent-integration.md` §2.2）
-- **Interposer**：Instrumentation 中承担拦截、边界识别、本地 Decision 求值与 outcome 路由的实体。（`agent-integration.md` §2.3）
+- **Interposer**：Instrumentation 中承担拦截、静态过滤、执行前请求与等待点管理的实体。（`agent-integration.md` §2.3）
 - **External Effect Coordinator**：Runtime 内负责跨网络外部 API 请求暂存、受控模拟、释放与取消的组件。（`effect-management.md` §4）
 
 ## 状态、机制与范围边界

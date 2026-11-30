@@ -33,7 +33,7 @@ pub use acceptance::{
     ValidationOutcome, ValidationVerdict,
 };
 
-pub use actions::{ControlActions, ControlOperation, ControlResult, ToolPending};
+pub use actions::{BeforeActionOutcome, ControlActions, ControlOperation, ControlResult, ToolPending};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -170,8 +170,34 @@ pub enum RuntimeExecutionState {
     Failed,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct BranchProgress {
+    pub steps_completed: usize,
+    pub round_open: bool,
+    pub hook_count: usize,
+    pub model_inferences: usize,
+    pub tool_executions: usize,
+    pub failed_tools: usize,
+    pub started_at_ms: u64,
+    pub parent_steps_completed: usize,
+    pub tool_counts: BTreeMap<String, (usize, usize)>,
+    pub recent_actions: Vec<Value>,
+    pub last_action: Option<Value>,
+    pub completed_tools: Vec<Value>,
+    #[serde(skip)]
+    pub pending_hooks: BTreeSet<String>,
+}
+
+impl BranchProgress {
+    fn close_round(&mut self) {
+        self.steps_completed += usize::from(std::mem::take(&mut self.round_open));
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BranchRecord {
+    #[serde(default)]
+    pub(crate) progress: BranchProgress,
     #[serde(default)]
     pub(crate) version: u64,
     #[serde(default)]

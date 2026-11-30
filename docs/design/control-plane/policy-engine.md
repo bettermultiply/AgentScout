@@ -4,15 +4,7 @@
 
 ## 1. 总体设计
 
-Policy 作者使用 Policy DSL 编写 `PolicyDefinition`；Policy Engine 将其编译为可序列化、跨侧语义一致的执行逻辑，供 control plane 与 Instrumentation 在各自位置求值：
-
-```text
-PolicyDefinition
-    -> Policy Engine 编译与能力检查
-    -> 可执行的 9 类 Policy Decision
-        ├── 全局 / 协调类（select / rebalance / predict / launch / match / dispose）→ control plane 求值
-        └── 本地拦截类（admit / extent / effect）→ Gateway 下发 Instrumentation 求值
-```
+Policy Engine 将 `PolicyDefinition` 编译为 control plane 使用的九类 Decision 绑定，以及 Instrumentation 用于筛选上报的无状态静态过滤表。所有 Decision 在 control plane 求值。
 
 Policy Engine 不拥有 Speculative Tree、Branch、效果或 Runtime 状态，不负责决策下发传输，也不把返回的 Decision 结果直接应用到系统对象上。
 
@@ -35,7 +27,7 @@ Policy DSL 是 `PolicyDefinition` 的唯一入口，规定九类 Decision 的输
 
 ### 2.3 编译产物与运行记录
 
-编译结果包含九类 Decision 逻辑（按全局绑定或 `rule_name` 查询），支持序列化跨进程交付且不绑定编译期进程内存状态，确保在 control plane 与 Instrumentation 端求值语义一致。
+九类 Decision 按全局绑定或 `rule_name` 查询。控制面保管 Decision 绑定、源码和模型授权。Gateway 只向 Instrumentation 交付包含策略摘要的无状态静态过滤表。
 
 长期设计允许动态修改 Policy（修改后须重新编译与校验）；当前首版一次运行（run）固定加载一份 Policy，run 目录中记录所用策略名、参数、声明式模式与源码路径，供续聊沿用。
 
@@ -43,24 +35,23 @@ Policy DSL 是 `PolicyDefinition` 的唯一入口，规定九类 Decision 的输
 
 ### 3.1 受控求值与授权边界
 
-control plane 或 Instrumentation 按各 Decision 约定构造只读输入快照交由 Policy Engine 求值，不向策略源码暴露控制面内部对象或可变引用：
+Speculative Tree 统一维护分支进度。Speculation Coordinator 按各 Decision 约定从树中构造只读输入快照，异步交由 Policy Engine 求值。策略源码只访问规范输入和当次授权能力。
 
-- **外部模型授权（`policy_model_grant`）**：Policy 声明所需的模型使用范围，宿主在加载时采纳，并在每次求值中按 Decision、模型白名单、请求额度与超时校验每个 `capabilities.model_complete(request)` 调用。求值结束、取消或超时后授权立即撤销，凭证始终由宿主持有。
-- **执行隔离约定**：同一宿主的 Python 求值共享常驻多线程进程，模型能力等待与本地求值独立分配线程，禁止用模块全局变量承载跨请求策略状态。
+- **外部模型授权（`policy_model_grant`）**：Policy 声明所需的模型使用范围，控制面在每次求值中按 Decision、模型白名单、请求额度与超时校验每个 `capabilities.model_complete(request)` 调用。求值结束、取消或超时后授权立即撤销，凭证由模型提供方进程持有。
+- **执行隔离约定**：控制面的 Python 求值共享常驻多线程进程，模型能力等待与普通求值独立分配线程，禁止用模块全局变量承载跨请求策略状态。
 - **分支策略便签（`policy_state`）**：Speculative Tree 为每条分支托管可继承的 JSON 便签；control plane 以快照形式传入 `policy_state`，并在求值依赖的状态版本仍有效时校验并写回返回的 `policy_state_patch`。
 
 ### 3.2 决策落实
 
-Policy Engine 仅返回策略意图；状态拥有组件（如 Speculation Coordinator 或 Interposer）负责在当前事实、硬约束与权限复核通过后再更新实际状态。
+Policy Engine 返回策略意图。Speculation Coordinator 将求值结果交回 Speculative Tree，由树根据当前事实与硬约束更新状态并生成控制命令，Interposer 在实际执行边界落实命令。
 
 ## 4. 跨侧运行与目录边界
 
 ### 4.1 声明式捷径与跨侧分工
 
-为减少跨进程调用开销，常见固定模式在编译后由 control plane 或 Instrumentation 直接在内存中执行，仅在配置自定义函数时调用 Python 求值器：
+声明式条件和内建模式由控制面在内存中处理，包括 `admit` 的完整匹配条件、`extent` 的推进上限与停止边界、`effect` 工具表以及调度、预测、放行、匹配和处置的内建模式。配置自定义函数时按需调用 Python 求值器。
 
-- **control plane 侧**：声明式 `select`（`max_active_candidates` 与 `order`）、`rebalance: false`、`launch` 内建模式（`eager` / `lazy` / `absent`）、`predict.draft`（以及 `predict.defaults` 自动补齐）、`match.exact`（`tool_calls` / `tool_output`）与默认 `dispose: promote_or_discard`。
-- **Instrumentation 侧**：经 Gateway 接收规则组名、初筛规则（`include` / `exclude`）、可选 `admit.check`、`extent`（`max_steps` / `stop_at` 边界优先）与 `effect`（工具表 → 函数 → 默认模式）。若整份 Policy 无端侧 Python 函数，Instrumentation 无需启动 Python 进程。
+Instrumentation 的静态表只用于判断一次执行前往返是否必要。表中包含准入的操作种类和名称条件、候选推进检查标记及静态允许的隔离工具。需要控制面处理时，`before_action_request` 合并适用的 `extent`、`effect` 和 `admit` 检查。
 
 ### 4.2 Policy 目录组织
 
@@ -77,5 +68,5 @@ Policy Engine 仅返回策略意图；状态拥有组件（如 Speculation Coord
 - [control plane 设计](../control-plane.md)：control plane 组件与状态边界
 - [Policy Decisions](../policy-decisions.md)：九类 Decision 的完整语义与输入输出
 - [Speculation Contract](../speculation-contract.md)：Policy 与 Runtime 能力的语义对齐
-- [Instrumentation 设计](../agent-integration.md)：本地 Decision 的求值与记录
+- [Instrumentation 设计](../agent-integration.md)：静态过滤、执行前请求与命令落实
 - [Policy Engine 原型](../../development/policy-engine.md)：当前 YAML/Python 原型接口与限制

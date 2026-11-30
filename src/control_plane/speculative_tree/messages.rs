@@ -80,6 +80,7 @@ impl SpeculativeTree {
                 let branch = self.branch_mut(&branch_id)?;
                 let active = branch.execution_state.turn_active;
                 branch.execution_state.turn_active = false;
+                branch.progress.close_round();
                 if branch.role == BranchRole::Candidate
                     && branch.status == BranchStatus::Running
                 {
@@ -153,7 +154,7 @@ impl SpeculativeTree {
                 arguments,
                 timestamp_ms,
             ),
-            AgentMessage::SpeculativeAdmissionRequest { .. } => Err(invalid_input(
+            AgentMessage::BeforeActionRequest(_) | AgentMessage::SpeculativeAdmissionRequest { .. } => Err(invalid_input(
                 "speculative admission must be handled by the coordinator",
             )),
             AgentMessage::BranchReleased { branch_id } => self.handle_branch_released(&branch_id),
@@ -190,7 +191,7 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    fn handle_branch_suspended(
+    pub(super) fn handle_branch_suspended(
         &mut self,
         branch_id: &str,
         reason: BlockedReason,
@@ -285,6 +286,39 @@ impl SpeculativeTree {
             .get(&action_id)
             .and_then(|action| action.started_at_ms);
         let branch = self.branch_mut(&branch_id)?;
+        branch.progress.pending_hooks.remove(&action_id);
+        if let Some(action) = branch.active_actions.get(&action_id) {
+            use serde_json::json;
+            let progress = &mut branch.progress;
+            let is_error = result["is_error"].as_bool().unwrap_or(status == ActionStatus::Failed);
+            let summary = json!({"kind":action_kind, "name":action.name, "status":status, "is_error":is_error});
+            progress.last_action = Some(summary.clone());
+            let mut recent = summary;
+            if action_kind == ActionKind::ToolExecution {
+                recent["tool_name"] = json!(action.name);
+                recent["arguments"] = json!(action.arguments);
+                progress.tool_executions += 1;
+                let counts = progress.tool_counts.entry(action.name.clone()).or_default();
+                if status == ActionStatus::Succeeded && !is_error { counts.0 += 1; }
+                else if status == ActionStatus::Failed || is_error { counts.1 += 1; progress.failed_tools += 1; }
+                if branch.role == BranchRole::Candidate {
+                    let mut completed = recent.clone();
+                    completed["result"] = result.clone();
+                    completed["started_at_ms"] = json!(started_at_ms);
+                    completed["timestamp_ms"] = json!(timestamp_ms);
+                    progress.completed_tools.push(completed);
+                }
+            }
+            if progress.recent_actions.len() == 16 { progress.recent_actions.remove(0); }
+            progress.recent_actions.push(recent);
+            if action_kind == ActionKind::ModelInference { progress.model_inferences += 1; }
+            if status != ActionStatus::Cancelled && matches!(action_kind, ActionKind::ModelInference | ActionKind::ToolExecution) {
+                progress.round_open = true;
+                if action_kind == ActionKind::ModelInference && tool_calls.as_ref().and_then(Value::as_array).is_none_or(Vec::is_empty) {
+                    progress.close_round();
+                }
+            }
+        }
         branch.action_facts.insert(
             action_id.clone(),
             ActionFinishedFact {
@@ -523,6 +557,14 @@ impl SpeculativeTree {
     ) -> io::Result<Vec<AgentCommand>> {
         if task_id != self.execution_id {
             return Err(invalid_input("action task does not match tree"));
+        }
+        if action_kind == ActionKind::ModelInference {
+            let branch = self.branch_mut(branch_id)?;
+            if !branch.action_facts.contains_key(&action_id)
+                && branch.active_actions.get(&action_id).is_none_or(|action| action.started_at_ms.is_none())
+            {
+                branch.progress.close_round();
+            }
         }
         self.register_action(branch_id, action_id, ActionRecord {
             action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms),
@@ -941,7 +983,11 @@ impl SpeculativeTree {
         }
         self.change_authority(branch_id)?;
         self.change_status(branch_id, BranchStatus::Promoted, "Agent promotion applied")?;
-        if !self.branch(branch_id)?.execution_state.turn_active {
+        let branch = self.branch_mut(branch_id)?;
+        if branch.execution_state.agent == AgentExecutionState::Stopped {
+            branch.execution_state.agent = AgentExecutionState::Running;
+        }
+        if !branch.execution_state.turn_active {
             self.finish_task();
         }
         self.record_accepted_chance(branch_id, "Promotion applied")?;

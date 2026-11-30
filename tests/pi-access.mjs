@@ -1,5 +1,4 @@
-import {createInterposer} from '../instrumentation/core/index.ts';
-import {writeExecution} from '../instrumentation/pi/execution-wire.ts';
+import {writeExecution} from '../instrumentation/core/execution-wire.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { join, resolve } from 'node:path';
@@ -111,8 +110,8 @@ export async function createAgentSession(options) {
         toolResultInjection: true,
     });
     send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',rules:[{
-        name:'runtime_tool',admit:{include:[{kind:'runtime_tool'}],exclude:[],check:false},decision_inputs:{},
-        extent:{max_steps:10,stop_at:null,custom:false},effect:{tools:{},default:'block',custom:false},
+        name:'runtime_tool',admit:{include:[{kind:'runtime_tool'}],exclude:[]},
+        extent:{check_before_action:false,stop_at:null},effect:{tools:[],default_allow:false},
     }]});
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',environment_id:authorityAccess.environment_id,execution_access:authorityAccess});
     await expectMessage(m => m.message === 'branch_started');
@@ -131,13 +130,13 @@ export async function createAgentSession(options) {
     const inferred = await expectMessage(m => m.message === 'action_finished' && m.action_id === inference.action_id);
     assert.equal(inferred.status, 'succeeded');
     if (shutdownAt === 'admission') {
-        const admission = await expectMessage(m => m.message === 'speculative_admission_request');
+        const admission = await expectMessage(m => m.message === 'before_action_request');
         assert.equal(admission.policy_digest, 'test-policy');
-        assert.equal(admission.rule_name, 'runtime_tool');
+        assert.equal(admission.rule_name, undefined);
         assert.equal(typeof admission.timestamp_ms, 'number');
         return finish(['authority']);
     }
-    const admission = await expectMessage(m => m.message === 'speculative_admission_request');
+    const admission = await expectMessage(m => m.message === 'before_action_request');
     const pending={...admission,action_id:'operation-1'};
     assert.equal(executions.length,0,'backend must wait for launch authorization');
     if (shutdownAt === 'eof_tool_wait') return finish([],1);
@@ -151,8 +150,11 @@ export async function createAgentSession(options) {
     await expectMessage(m => m.message === 'branch_started' && m.branch_id === 'candidate');
     const candidateStartup=await expectMessage(m=>m.message==='ui_prompt_requested'&&m.branch_id==='candidate');
     send({command:'ui_prompt_answer',branch_id:'candidate',prompt_id:candidateStartup.prompt_id,answer:true,cancelled:false});
+    const effect = await expectMessage(m => m.message === 'before_action_request' && m.branch_id === 'candidate');
+    send({command:'resolve_pending',branch_id:'candidate',operation_id:effect.action_id,
+        command_id:'resolve-effect',generation:2,outcome:{phase:'suspend',reason:'effect_gate'}});
+    await expectMessage(m => m.message === 'command_result' && m.command_id === 'resolve-effect' && m.status === 'applied');
     if (shutdownAt === 'candidate_gate') {
-        await expectMessage(m => m.message === 'branch_suspended' && m.branch_id === 'candidate' && m.reason === 'effect_gate');
         assert.equal(executions.length, 0);
         return finish(['candidate','authority']);
     }
@@ -166,7 +168,7 @@ export async function createAgentSession(options) {
     await expectMessage(m => m.message === 'turn_completed');
     await expectMessage(m => m.message === 'command_result' && m.status === 'applied');
     send({command:'promote',branch_id:'candidate',command_id:'promote-1',generation:2});
-    await expectMessage(m => m.message === 'speculative_admission_request' && m.branch_id === 'candidate');
+    await expectMessage(m => m.message === 'before_action_request' && m.branch_id === 'candidate' && m.admit);
     send({command:'resolve_pending',branch_id:'candidate',operation_id:'operation-2',
         command_id:'resolve-2',generation:2,outcome:{phase:'execute'}});
     await expectMessage(m => m.message === 'action_finished' && m.action_kind === 'tool_execution' && m.branch_id === 'candidate');
@@ -266,78 +268,4 @@ export async function createAgentSession(options) {
     })]);
     assert.deepEqual(exit,{code:0,signal:null},adapter.stderr());
     assert.equal(adapter.stderr(),'');
-});
-
-for (const injected of [false, true]) test(`round counting groups model and tool work (${injected ? 'injected tools' : 'model and tools'})`, async () => {
-    const inputs = [];
-    const options = {
-        taskId: 'rounds', report: async () => {},
-        evaluate: async (_, decision, {process_state}) => {
-            assert.equal(decision, 'round_counting/extent');
-            inputs.push(process_state);
-            return !process_state.semantic_facts.allow_promote && process_state.phase === 'model_inference' ? 'stop' : 'continue';
-        },
-    };
-    const access = createInterposer(options);
-    access.setPolicy('authority', {digest: 'test', rules: [{name: 'round_counting',
-        admit: {include: [], exclude: [], check: false},
-        decision_inputs: {extent: ['process_state.semantic_facts', 'process_state.resource_counters']},
-    }]});
-    await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority', rule_name: 'round_counting',
-        speculation_kind: 'model_inference', prediction: injected ? {kind: 'predicted_tool_calls'} : null});
-    const point = (id, kind, signal) => ({branch: 'child', actionId: id, actionKind: kind, name: 'read',
-        op: {}, admit: false, signal});
-    const completed = (id, kind, hasToolCalls) => access.afterAction({branch: 'child', actionId: id,
-        actionKind: kind, name: 'read', status: 'succeeded', isError: false, hasToolCalls});
-    if (!injected) {
-        await access.beforeAction(point('model-1', 'model_inference'));
-        completed('model-1', 'model_inference', true);
-    }
-    // Release the effect hold for the two simulated tool hooks while retaining candidate progress.
-    access.gate.release('child', 'effect_gate');
-    await access.beforeAction(point('tool-1', 'tool_execution'));
-    completed('tool-1', 'tool_execution');
-    await access.control({command: 'resolve_pending', branch_id: 'authority', outcome: {yield_candidate: 'child'}});
-    await access.beforeAction(point('tool-2', 'tool_execution'));
-    completed('tool-2', 'tool_execution');
-    const abort = new AbortController();
-    const stopped = access.beforeAction(point('model-2', 'model_inference', abort.signal));
-    const rejected = assert.rejects(stopped, {name:'AbortError'});
-    await new Promise(resolve => setImmediate(resolve));
-    abort.abort();
-    await rejected;
-    assert.deepEqual(inputs.slice(-3).map(state => [state.steps_completed, state.semantic_facts.allow_promote]),
-        [[0, true], [0, false], [1, false]]);
-    assert.deepEqual(inputs.at(-1).resource_counters, {model_inferences: Number(!injected), tool_executions: 2, failed_tools: 0});
-});
-
-for (const [name, extent, allowed, calls] of [
-    ['max_steps', {max_steps: 1, stop_at: null, custom: false}, 1, 0],
-    ['stop_at', {max_steps: 3, stop_at: 'model_inference', custom: false}, 0, 0],
-    ['custom with hard cap', {max_steps: 1, stop_at: null, custom: true}, 1, 1],
-]) test(`extent: ${name}`, async () => {
-    const decisions = [];
-    const reports = [];
-    const access = createInterposer({taskId: 'extent', report: async message => reports.push(message),
-        evaluate: async (_, decision, {process_state}) => {
-            decisions.push([decision, process_state.steps_completed]);
-            return 'continue';
-        },
-    });
-    access.setPolicy('authority', {digest: 'test', rules: [{name: 'test', extent,
-        admit: {include: [], exclude: [], check: false}, decision_inputs: {},
-    }]});
-    await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority', rule_name: 'test'});
-    const point = (id, signal) => ({branch: 'child', actionId: id, actionKind: 'model_inference', name: 'model', op: {}, admit: false, signal});
-    for (let i = 0; i < allowed; i++) {
-        await access.beforeAction(point(`allowed-${i}`));
-        access.afterAction({...point(`allowed-${i}`), status: 'succeeded', isError: false, hasToolCalls: false});
-    }
-    const abort = new AbortController();
-    const rejected = assert.rejects(access.beforeAction(point('blocked', abort.signal)), {name: 'AbortError'});
-    await new Promise(resolve => setImmediate(resolve));
-    abort.abort();
-    await rejected;
-    assert.deepEqual(reports.map(report => report.reason), ['extent_reached']);
-    assert.deepEqual(decisions, calls ? [['test/extent', 0]] : []);
 });

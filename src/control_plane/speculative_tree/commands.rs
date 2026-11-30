@@ -310,7 +310,7 @@ impl SpeculativeTree {
             | RuntimeExecutionState::EnvironmentRequested
             | RuntimeExecutionState::Failed => None,
             RuntimeExecutionState::Cleaned => Some(false),
-            _ => Some(true),
+            _ => Some(self.branch(branch_id)?.environment_id.is_some()),
         };
         let configuration = BTreeMap::new();
         self.observe(ObservationContent::EnvironmentChanged {

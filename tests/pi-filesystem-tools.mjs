@@ -7,7 +7,7 @@ import {environmentTools} from '../instrumentation/pi/tools.ts';
 const {wrapToolDefinition} = await import(`${piRoot}/packages/coding-agent/src/core/tools/tool-definition-wrapper.ts`);
 import {spawn,execFileSync} from 'node:child_process';
 import {connect} from 'node:net';
-import {executionMessages, operationBody, writeExecution} from '../instrumentation/pi/execution-wire.ts';
+import {executionMessages, operationBody, writeExecution} from '../instrumentation/core/execution-wire.ts';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const {detectSupportedImageMimeType}=require(`${piRoot}/packages/coding-agent/src/utils/mime.ts`);

@@ -386,7 +386,7 @@ def dispose(data, *, policy_config, capabilities):
         assert_eq!(result, json!({"generation":"batch", "proposals":[{"thinking":"low", "provenance":{
             "source":"draft_model", "label":"fixed", "confidence":0.5, "extra":{"key":"value"}
         }}]}));
-        assert_eq!(resumed.instrumentation_rules()[0]["extent"], json!({"max_steps":20, "stop_at":null, "custom":false}));
+        assert_eq!(resumed.instrumentation_rules()[0]["extent"], json!({"stop_at":null, "check_before_action":true}));
         assert!(resumed.manifest(false)["decisions"].get(&Decision::Predict.route(Some(rule))).is_none());
         assert!(resumed.manifest(true)["decisions"].get(&Decision::Extent.route(Some(rule))).is_none());
     }

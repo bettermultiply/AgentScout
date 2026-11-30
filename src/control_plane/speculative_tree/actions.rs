@@ -1,5 +1,15 @@
 
 use super::*;
+use crate::control_plane::gateway::agent::protocol::BeforeActionRequest;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BeforeActionOutcome {
+    Allow,
+    Admit { rule_name: String },
+    Suspend { reason: BlockedReason, detail: Option<String> },
+    Deny { reason: String },
+    SplitExecute { prefix: String, separator: String, verification: String },
+}
 use super::acceptance::ValidationRecord;
 use crate::protocol::contract::Acceptance;
 
@@ -39,6 +49,7 @@ pub struct ToolPending {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlOperation {
+    EvaluateBeforeAction(BeforeActionRequest),
     Select(Vec<String>),
     Predict(ToolPending),
     Launch(ToolPending),
@@ -62,6 +73,7 @@ impl ControlOperation {
 
     pub fn branch(&self) -> Option<&str> {
         match self {
+            Self::EvaluateBeforeAction(request) => Some(&request.branch_id),
             Self::Select(_) | Self::Rebalance => None,
             Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.branch_id),
             Self::ReleaseMark(branch, _) => Some(branch),
@@ -83,6 +95,7 @@ impl ControlOperation {
 
 #[derive(Serialize)]
 pub enum ControlResult {
+    BeforeAction(BeforeActionOutcome),
     WithPolicyState {
         result: Box<ControlResult>,
         updates: BTreeMap<String, serde_json::Map<String, Value>>,
@@ -291,7 +304,91 @@ impl SpeculativeTree {
         if self.has_pending_yield(parent) { return Ok(()) }
         let (_, _, request) = self.pending_model_admission.take().unwrap();
         self.clear_yield_boundaries();
-        self.admit_action(request, actions)
+        match request {
+            AgentMessage::BeforeActionRequest(request) => self.schedule_before_action(request, actions),
+            legacy => self.admit_action(legacy, actions),
+        }
+    }
+
+    pub fn before_action(&mut self, request: BeforeActionRequest) -> io::Result<ControlActions> {
+        let branch = self.branch(&request.branch_id)?;
+        let authority_model = branch.role == BranchRole::Authority && request.action_kind == ActionKind::ModelInference;
+        if request.task_id != self.execution_id {
+            return Err(invalid_input("action task does not match tree"));
+        }
+        if request.policy_digest.as_ref().is_some_and(|digest| Some(digest) != self.local_policy_digest.as_ref()) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "execution request does not use the delivered Policy"));
+        }
+        let mut actions = ControlActions::default();
+        if self.is_stopping() || branch.status.is_discarded() {
+            return Ok(actions);
+        }
+        if authority_model && request.collect_yield {
+            if let Some((owner, pending, _)) = &self.pending_model_admission && owner == &request.branch_id {
+                if pending == &request.action_id { return Ok(actions); }
+                return Err(invalid_input("Authority already has a pending model admission"));
+            }
+            self.collect_completed_yield(&request.branch_id);
+            self.pending_model_admission = Some((request.branch_id.clone(), request.action_id.clone(), AgentMessage::BeforeActionRequest(request)));
+            self.flush_model_admission(&mut actions)?;
+        } else {
+            self.schedule_before_action(request, &mut actions)?;
+        }
+        Ok(actions)
+    }
+
+    fn schedule_before_action(&mut self, request: BeforeActionRequest, actions: &mut ControlActions) -> io::Result<()> {
+        let branch = self.branch_mut(&request.branch_id)?;
+        if branch.progress.pending_hooks.insert(request.action_id.clone()) {
+            branch.progress.hook_count += 1;
+        }
+        if request.action_kind == ActionKind::ModelInference {
+            branch.progress.close_round();
+        }
+        self.schedule(ControlOperation::EvaluateBeforeAction(request), actions);
+        Ok(())
+    }
+
+    fn complete_before_action(&mut self, request: BeforeActionRequest, result: Result<ControlResult, String>, actions: &mut ControlActions) -> io::Result<()> {
+        let branch = self.branch(&request.branch_id)?;
+        if self.is_stopping() || branch.status.is_discarded() { return Ok(()); }
+        let BeforeActionRequest { branch_id, action_id, action_kind, name, arguments, checkpoint, timestamp_ms, .. } = request;
+        let outcome = match result {
+            Ok(ControlResult::BeforeAction(outcome)) => outcome,
+            Err(error) => {
+                actions.records.push(json!({"message":"policy_error", "decision":"before_action", "reason":error}));
+                BeforeActionOutcome::Deny { reason: error }
+            }
+            _ => unreachable!(),
+        };
+        let reply = match outcome {
+            BeforeActionOutcome::Allow => return self.release_authority(&branch_id, &action_id, None, actions),
+            BeforeActionOutcome::Admit { rule_name } => {
+                if !branch.allow_promote || branch.status == BranchStatus::Promoting {
+                    return self.release_authority(&branch_id, &action_id, None, actions);
+                }
+                if self.chances.values().any(|chance| chance.parent_branch_id == branch_id && chance.operation_id == action_id) {
+                    return Ok(());
+                }
+                self.register_action(&branch_id, action_id.clone(), ActionRecord {
+                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, started_at_ms: None,
+                })?;
+                self.admit_chance(&branch_id, &action_id, &name, Some(rule_name), arguments, checkpoint, Some(timestamp_ms))?;
+                return Ok(());
+            }
+            BeforeActionOutcome::Suspend { reason, detail } => {
+                self.handle_branch_suspended(&branch_id, reason, detail.as_deref())?;
+                json!({"phase":"suspend", "reason":reason, "detail":detail})
+            }
+            BeforeActionOutcome::Deny { reason } => {
+                self.branch_mut(&branch_id)?.progress.pending_hooks.remove(&action_id);
+                json!({"phase":"deny", "reason":reason})
+            }
+            BeforeActionOutcome::SplitExecute { prefix, separator, verification } =>
+                json!({"phase":"split_execute", "prefix":prefix, "separator":separator, "verification":verification}),
+        };
+        actions.commands.push(self.resolve_pending(&branch_id, &action_id, reply)?);
+        Ok(())
     }
 
     /// Discard a candidate and release a parked Authority boundary that it was the
@@ -480,6 +577,7 @@ impl SpeculativeTree {
             other => other,
         };
         match work {
+            ControlOperation::EvaluateBeforeAction(request) => self.complete_before_action(request, result, &mut actions)?,
             ControlOperation::Select(ids) => {
                 self.complete_select(ids, result, &mut actions)?;
             }

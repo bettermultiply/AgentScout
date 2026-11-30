@@ -6,8 +6,8 @@
 
 AScout 由 **Instrumentation**、**control plane** 与 **Runtime** 三侧协同构成：
 
-- **Instrumentation**：位于 Branch 隔离环境外的可信宿主，由 Runtime 负责启动、监视与回收。它接入具体 Agent 产品，维护本地执行上下文与 Branch 映射，上报通用 action 生命周期与元事件，求值本地 Decision（`admit`、`extent`、`effect`），并经独立执行连接向 Runtime 发起工具执行。
-- **control plane**：拥有每个 Session 对应的 Speculative Tree，是投机控制状态、全局 Policy 求值（`select`、`rebalance`、`predict`、`launch`、`match`、`dispose`）、合法状态转换与观察记录的唯一权威。Gateway、UI Projection、Policy Engine、Speculation Coordinator 与 Ledger 均属于 control plane；Gateway 与 UI 由 control plane 统一启停，但不强制同进程。
+- **Instrumentation**：位于 Branch 隔离环境外的可信宿主，由 Runtime 负责启动、监视与回收。它接入具体 Agent 产品，维护本地执行上下文与 Branch 映射，按无状态静态过滤表拦截并按需上报执行边界，报告 action 生命周期与元事件，落实控制命令并经独立连接向 Runtime 发起工具执行。
+- **control plane**：拥有每个 Session 的 Speculative Tree，统一维护分支进度、求值全部九类 Policy Decision、执行合法状态转换并记录运行事实。Gateway、UI Projection、Policy Engine、Speculation Coordinator 与 Ledger 均属于 control plane；Gateway 与 UI 由 control plane 统一启停，但不强制同进程。
 - **Runtime**：完整的动作承载与效果管理系统，包含 **runtime proxy** 接入边界、**backend registry**、**base runtime**、**agent supervisor** 与 **External Effect Coordinator**。它为 Branch 提供独占的 `Environment`、状态派生、进程/文件系统隔离、外部效果暂存模拟以及任务结束时的 Authority 物化。
 
 ### 跨侧架构边界
@@ -26,8 +26,12 @@ sequenceDiagram
     participant C as control plane
     participant R as Runtime
 
-    A->>C: 执行事实 / 投机准入请求
-    C->>C: 校验 Tree 状态、求值全局 Policy
+    C-->>A: 编译后的无状态静态过滤表
+    opt 执行边界需要控制面裁决或结算
+        A->>C: before_action_request
+        C->>C: 校验 Tree 状态并异步求值适用 Decision
+        C-->>A: 控制命令
+    end
     C->>R: 经 runtime proxy 创建或管理 Environment
     R-->>C: 环境结果 / 执行访问信息
     C-->>A: 控制命令 / 授权后的执行访问信息
@@ -46,8 +50,8 @@ sequenceDiagram
 
 | 侧面 | 核心组件 | 拥有状态与职责 |
 |---|---|---|
-| **Instrumentation** | Interposer、ASC-Proxy、Product Integration | 当前 Agent 与各 Branch 本地执行上下文、挂起 hold、原生 session 持久化与权威历史汇总 |
-| **control plane** | Gateway、UI Projection、Policy Engine、Speculation Coordinator、Ledger | Session 的 Speculative Tree 控制状态、Policy 编译绑定、全局调度裁决、只读观察缓存与旁路运行记录 |
+| **Instrumentation** | 通用宿主引擎（Interposer、ASC-Proxy）、Product Integration | 执行上下文与等待点、静态过滤、执行事实采集、控制命令落实、原生 session 持久化与权威历史汇总 |
+| **control plane** | Gateway、UI Projection、Policy Engine、Speculation Coordinator、Ledger | Session 的 Speculative Tree 和分支进度、Policy 编译及九类 Decision 求值、调度与裁决、只读观察缓存和旁路运行记录 |
 | **Runtime** | runtime proxy、backend registry、base runtime、agent supervisor、External Effect Coordinator | Environment 与 Backend 实例关联、隔离承载、能力验证、外部效果暂存释放与物化落实 |
 
 ### 3.1 代码模块结构

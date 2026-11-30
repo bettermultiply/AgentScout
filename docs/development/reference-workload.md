@@ -4,7 +4,7 @@
 
 ## 1. 当前可运行范围与核心机制
 
-- **通用执行前接入**：Pi 作为首个 Product Integration 在可信宿主单进程运行，提供工具执行前 Hook、模型推理前 Hook（`sdk.ts`，不包括 `before_provider_request` 后台预热与 sub-agent 前 Hook）、本地 `admit`/`extent`/`effect` 求值、原生 checkpoint 续跑与 `toolResult` 注入。
+- **通用执行前接入**：Pi 作为首个 Product Integration 在可信宿主单进程运行，提供工具执行前 Hook、模型推理前 Hook（`sdk.ts`，不包括 `before_provider_request` 后台预热与 sub-agent 前 Hook）、无状态静态过滤与 `before_action_request`（`admit`、`extent`、`effect` 由控制面求值）、原生 checkpoint 续跑与 `toolResult` 注入。
 - **单工作目录与前缀缓存**：整个 run 共用同一个工作目录路径，文件隔离通过 `FilesystemBackend` 的 `isolated_paths`（如 `/app`）和每 Branch 独占 `ascout-fs-holder` 在独立 mount namespace 中完成，保证 LLM 系统提示恒定命中前缀缓存（早期分 Branch 建目录实测导致 87% 花费花在上下文重读）。
 - **四条放行路径与列表匹配**：工具与模型边界均支持 `eager`、`lazy`、`absent`；`match.exact` 在模型投机路径按完整工具调用列表（数量、顺序、名称、参数）比对，工具投机按预测结果比对。`allow_promote: false` 候选可通过 `Yield` / `Salvage` 交付只读观察与验证成果。
 

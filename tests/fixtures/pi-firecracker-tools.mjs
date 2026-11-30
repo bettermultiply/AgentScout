@@ -3,7 +3,7 @@ import {mkdtempSync,symlinkSync,rmSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createRequire} from 'node:module';
-import {AscProxy} from '../../instrumentation/pi/asc-proxy.ts';
+import {AscProxy} from '../../instrumentation/core/asc-proxy.ts';
 import {environmentTools} from '../../instrumentation/pi/tools.ts';
 const require=createRequire(import.meta.url);
 const piRoot=resolve(process.env.PI_ROOT ?? process.env.ASCOUT_TEST_PI_ROOT ?? join(import.meta.dirname,'../../../pi'));

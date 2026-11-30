@@ -303,6 +303,7 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
     require(
         map.keys()
             .all(|k| required.contains(&k.as_str()) || inputs.contains(k)
+                || (decision == Decision::AdmitCheck && k == "inspection" && map[k] == "verification_suffix")
                 || (k == "policy_state" && map[k].is_object())),
         "input is outside this Decision's declared data",
     )?;
@@ -444,9 +445,12 @@ pub(super) fn evaluation_result<'a>(data: &Value, output: &'a mut Value) -> io::
 
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
     let valid = match decision {
-        Decision::AdmitCheck | Decision::Launch => {
-            result.is_boolean()
+        Decision::AdmitCheck if data["inspection"] == "verification_suffix" => {
+            result.is_null() || result.is_boolean() || result.as_object().is_some_and(|fields| {
+                fields.len() == 3 && ["prefix", "separator", "verification"].iter().all(|key| result[*key].is_string())
+            })
         }
+        Decision::AdmitCheck | Decision::Launch => result.is_boolean(),
         Decision::Extent => result
             .as_str()
             .is_some_and(|v| ["stop", "continue"].contains(&v)),

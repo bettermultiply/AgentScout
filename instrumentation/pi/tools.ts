@@ -1,5 +1,5 @@
 import {StringDecoder} from 'node:string_decoder';
-import type {AscProxy} from './asc-proxy.ts';
+import type {AscProxy} from '../core/asc-proxy.ts';
 
 export type BashArguments = {command: string; timeout?: number};
 
