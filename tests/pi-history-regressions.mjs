@@ -95,6 +95,39 @@ test('nested accepted paths rewire each exact checkpoint, retaining source manag
     assert.equal(tree.manager.getEntry(next).parentId,nestedReal);
 `));
 
+test('stopping sources before the first settlement preserves nested results and discarded history',()=>check(`
+    const candidate=tree.createBranch('candidate',directory,parent,call,false);
+    const predicted=tree.append('candidate',result('guess'));
+    const nestedCall=tree.append('candidate',{role:'assistant',content:[{type:'toolCall',id:'nested',name:'read',arguments:{}}],stopReason:'toolUse'});
+    const child=tree.createBranch('child',directory,candidate,nestedCall,false);
+    const nestedPredicted=tree.append('child',result('nested guess','nested'));
+    const next=child.appendCustomEntry('nested-continuation',{});
+    const discarded=tree.createBranch('discarded',directory,parent,call,false);
+    const off=discarded.appendCustomEntry('rollback-snapshot',{targetId:call});
+    tree.inputs.set('candidate',{parent:'authority',source:parent,checkpoint:call,pairedTail:predicted,operations:['op']});
+    tree.inputs.set('child',{parent:'candidate',checkpoint:nestedCall,pairedTail:nestedPredicted,operations:['nested']});
+    tree.accept('candidate','authority',true);
+    assert.ok(candidate.isPersisted());
+    const real=parent.appendMessage(result('real'));
+    tree.stop('authority');
+    tree.stop('discarded');
+    assert.equal(tree.inputs.get('candidate').source,undefined);
+    assert.equal(tree.inputs.get('candidate').realTail,real);
+    tree.accept('child','candidate',true);
+    const nestedReal=candidate.appendMessage(result('nested real','nested'));
+    tree.stop('candidate');
+    assert.equal(tree.inputs.get('child').realTail,nestedReal);
+    assert.equal(tree.resultPath(tree.inputs.get('child')).at(-1).id,nestedReal);
+    tree.stop('child');
+    assert.equal(tree.branches.size,0);
+    tree.settle();
+    assert.equal(tree.manager.getEntry(nestedCall).parentId,real);
+    assert.equal(tree.manager.getEntry(next).parentId,nestedReal);
+    assert.ok(tree.manager.getEntry(off));
+    assert.ok(tree.manager.getEntry(predicted));
+    assert.ok(tree.manager.getEntry(nestedPredicted));
+`));
+
 test('native Pi history preserves compaction/custom/IDs, rewires only final history, retains live sources', () => {
     const script=`
         import assert from 'node:assert/strict';

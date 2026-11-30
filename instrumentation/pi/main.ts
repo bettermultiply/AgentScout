@@ -109,6 +109,7 @@ const modelActions = new Map();
 const modelForks = new Map();
 const yieldCandidates = new Map();
 const transcriptQueues = new Map();
+const transcriptScans = new Map();
 const reportedEntries = new Set();
 const candidateWaiters = new Map();
 const branchTasks = new Map();
@@ -144,7 +145,7 @@ function replacePredictedResults(branch, messages) {
     for (const id of tree.accepted) {
         const input = tree.inputs.get(id);
         if (!input?.prediction || !path.has(input.pairedTail) || !authorityPath.has(input.pairedTail)) continue;
-        const native = input.realTail ? input.source?.getBranch(input.realTail) ?? [] : [];
+        const native = tree.resultPath(input);
         const results = new Map();
         let paired = path.get(input.pairedTail);
         for (const operation of [...input.operations].reverse()) {
@@ -167,6 +168,7 @@ function bindInteraction(session,branch) {
     replacePredictedResults(branch, session.messages);
     interaction.resume(branch);
     sessions.set(branch,session);
+    transcriptScans.set(branch, {entryIndex: tree.branches.get(branch).manager.getEntryCount(), entries: []});
     install(session,branch);
     // session_start can await a UI answer delivered through the command queue.
     const binding=session.bindExtensions({uiContext:interaction.context(branch)});
@@ -191,9 +193,15 @@ async function stopSession(branch) {
     if(session)await notifications.drain(session);
     syncTranscript(branch);
     session?.dispose();sessions.delete(branch);modelActions.delete(branch);
+    transcriptScans.delete(branch);
+    transcriptQueues.delete(branch);
+    modelForks.delete(branch);
     acceptanceInputs.delete(branch);
     ascProxy.unbind(branch);
-    tree.stop(branch);tree.settle();
+    tree.stop(branch);
+    for (const records of [checkpoints, reusedToolResults]) {
+        for (const id of records.keys()) if (JSON.parse(id)[0] === branch) records.delete(id);
+    }
 }
 function publishToolResult(resultKey: string, result: ToolResultMessage) {
     const checkpoint = checkpoints.get(resultKey);
@@ -210,22 +218,33 @@ function syncTranscript(branch) {
     const manager=tree.branches.get(branch)?.manager;
     if(!manager)return;
     notifications.confirm(manager);
+    const scan = transcriptScans.get(branch);
+    if (!scan) return;
+    const entryCount = manager.getEntryCount();
+    if (entryCount !== scan.entryIndex) {
+        const entries = manager.getEntries();
+        for (let index = scan.entryIndex; index < entries.length; index++) {
+            const entry = entries[index];
+            if ((entry.type === 'message' || entry.type === 'custom_message') && !reportedEntries.has(entry.id)) {
+                scan.entries.push(entry);
+            }
+        }
+        scan.entryIndex = entries.length;
+    }
     const queue=transcriptQueues.get(branch)??[];
-    const pending=[];
     for(const item of [...queue]){
-        const entry=manager.getEntries().find(e=>{
+        const index=scan.entries.findIndex(e=>{
             if(reportedEntries.has(e.id))return false;
             if(e.type==='custom_message'&&item.message.role==='custom')return e.customType===item.message.customType&&JSON.stringify(e.content)===JSON.stringify(item.message.content)&&JSON.stringify(e.details)===JSON.stringify(item.message.details);
             return e.type==='message'&&(e.message===item.message||JSON.stringify(e.message)===JSON.stringify(item.message));
         });
-        if(!entry)continue;
+        if(index<0)continue;
+        const [entry] = scan.entries.splice(index, 1);
         queue.splice(queue.indexOf(item),1);
         reportedEntries.add(entry.id);
         tree.tails.set(branch,manager.getLeafId());
-        pending.push({message:'transcript',branch_id:branch,entry:item.message,session_entry_id:entry.id});
+        void report({message:'transcript',branch_id:branch,entry:item.message,session_entry_id:entry.id});
     }
-    if(branch===authority&&pending.length)tree.settle();
-    for(const payload of pending)void report(payload);
 }
 async function reportSessionHistory(branch, manager) {
     const entries = manager.getBranch().filter(entry => entry.type === 'message');
@@ -436,7 +455,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 }
             }
             const checkpoint={kind:'checkpoint',adapter:'pi',opaqueId:`${branch}:${actionId}`};
-            checkpoints.set(key(branch,actionId),{saved:Object.freeze(saved),checkpoint,treeTail:tree.assertCheckpoint(branch,saved),manager,model:true});
+            checkpoints.set(key(branch,actionId),{saved:Object.freeze(saved),checkpoint,treeTail:tree.assertCheckpoint(branch,saved),model:true});
             return checkpoint;
         },
         signal,
@@ -498,7 +517,7 @@ function install(session,branch) {
             saved=Object.freeze(session.messages.slice());
             checkpoint={kind:'checkpoint',adapter:'pi',opaqueId:`${branch}:${context.toolCall.id}:${saved.length}`};
             const treeTail=tree.assertCheckpoint(branch,saved);
-            checkpoints.set(hookKey,{saved,checkpoint,treeTail,manager:tree.branches.get(branch).manager});
+            checkpoints.set(hookKey,{saved,checkpoint,treeTail});
             return checkpoint;
         };
         const isolated = !runtimeTools.some(tool => tool.name === context.toolCall.name);
@@ -641,6 +660,7 @@ async function runCheckpointTools(session, branch, assistant) {
             const message = {role: 'toolResult', toolCallId: toolCall.id, toolName: toolCall.name,
                 content: outcome.result.content, isError: outcome.isError, timestamp: Date.now()};
             const entry = tree.append(branch, message);
+            reportedEntries.add(entry);
             session.agent.state.messages = tree.context(branch).messages;
             await report({message: 'transcript', branch_id: branch, entry: message, session_entry_id: entry});
         }));
@@ -659,13 +679,17 @@ function reusedToolResult(branch, parent, mapping: ToolReuse): ToolResultMessage
     return source;
 }
 
+function completeTurn(branch) {
+    if (branch === authority && !host.closing) tree.settle();
+    return report({message:'turn_completed',branch_id:branch});
+}
+
 async function run(session,branch,operation) {
     try { await operation(); }
     finally { parkedModels.delete(branch);syncTranscript(branch);await finishActions(branch,cancelled.has(branch)||aborting.has(branch)?'cancelled':'failed'); }
     const last=[...session.messages].reverse().find(m=>m.role==='assistant');
     if(last?.stopReason==='error')await report({message:branch===authority?'turn_failed':'branch_failed',branch_id:branch,reason:last.errorMessage??'Model failed'});
-    await report({message:'turn_completed',branch_id:branch});
-    if(branch===authority)tree.settle();
+    await completeTurn(branch);
 }
 // A turn can await a later command, so the queue only orders its setup.
 function executeTurn(session,branch,operation) {
@@ -730,6 +754,7 @@ async function handle(command) {
             if (command.allow_promote === false) yieldCandidates.set(branch,command.parent_branch_id);
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
             if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its parent and registered checkpoint');
+            const source = tree.branches.get(command.parent_branch_id).manager;
             const modelPrediction = command.prediction == null;
             const options = command.model_options;
             const createCandidateSession = async manager => {
@@ -755,8 +780,8 @@ async function handle(command) {
                 return session;
             };
             if(modelPrediction){
-                const tail = checkpoint.model ? checkpoint.treeTail : checkpoint.manager.getEntry(checkpoint.treeTail)?.parentId ?? null;
-                const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,checkpoint.manager,tail,false);
+                const tail = checkpoint.model ? checkpoint.treeTail : source.getEntry(checkpoint.treeTail)?.parentId ?? null;
+                const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,source,tail,false);
                 const session = await createCandidateSession(manager);
                 if(host.closing||cancelled.has(branch)){await stopSession(branch);return}
                 await report({message:'branch_created',branch_id:branch});await report({message:'branch_started',branch_id:branch});await report({message:'branch_ready',branch_id:branch});
@@ -770,7 +795,7 @@ async function handle(command) {
                     throw Error('Invalid predicted tool calls');
                 }
                 const manager = tree.branches.get(branch)?.manager ??
-                    tree.createBranch(branch, command.workspace, checkpoint.manager, checkpoint.treeTail, false);
+                    tree.createBranch(branch, command.workspace, source, checkpoint.treeTail, false);
                 const session = await createCandidateSession(manager);
                 if (host.closing || cancelled.has(branch)) { await stopSession(branch); return; }
                 const assistant = {role: 'assistant', api: parent.model.api, provider: parent.model.provider,
@@ -782,6 +807,7 @@ async function handle(command) {
                 // This path starts at the model checkpoint. Its synthetic assistant and
                 // real tool results stay together when the candidate is adopted.
                 const entry = tree.append(branch, assistant);
+                reportedEntries.add(entry);
                 session.agent.state.messages = tree.context(branch).messages;
                 await report({message: 'branch_created', branch_id: branch});
                 await report({message: 'transcript', branch_id: branch, entry: assistant, session_entry_id: entry});
@@ -792,7 +818,7 @@ async function handle(command) {
             }
             const checkpointMessage=checkpoint.saved.findLast(message=>message.role==='assistant'&&message.content?.some(p=>p.type==='toolCall'&&p.id===command.operation_id&&p.name===command.tool_name));
             if(!checkpointMessage)throw Error('Invalid pending checkpoint');
-            const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,checkpoint.manager,checkpoint.treeTail,false);
+            const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,source,checkpoint.treeTail,false);
             const paired: ToolResultMessage[]=[];
             for(const part of checkpointMessage.content){
                 if(part.type!=='toolCall')continue;
@@ -840,7 +866,7 @@ async function handle(command) {
                 }
             }
             const pairedEntryIds=paired.map(entry=>tree.append(branch,entry));
-            tree.inputs.set(branch,{parent:command.parent_branch_id,source:checkpoint.manager,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:pairedEntryIds[paired.findIndex(e=>e.toolCallId===command.operation_id)],pairedTail:pairedEntryIds.at(-1),operations:paired.map(e=>e.toolCallId)});
+            tree.inputs.set(branch,{parent:command.parent_branch_id,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:pairedEntryIds[paired.findIndex(e=>e.toolCallId===command.operation_id)],pairedTail:pairedEntryIds.at(-1),operations:paired.map(e=>e.toolCallId)});
             const session = await createCandidateSession(manager);
             if(host.closing||cancelled.has(branch)){await stopSession(branch);return}
             await report({message:'branch_created',branch_id:branch});
@@ -1021,7 +1047,6 @@ async function handle(command) {
             }
             await access.control({...command, parent_branch_id:parent});
             host.promote(branch, parent, replacesAuthority);
-            tree.settle();
             if(command.notification!==undefined){
                 try {
                     await notifications.accept(sessions.get(branch),command);
@@ -1043,14 +1068,14 @@ async function handle(command) {
         case 'abort':
             interaction.cancel(branch);
             aborting.add(branch);
-            try { const stopped=sessions.get(branch)?.abort();actions.cancel(branch);gate.clear(branch, 'result_arbitration');await ascProxy.cancel(branch);await stopped;await finishActions(branch,'cancelled');await report({message:'turn_completed',branch_id:branch}); }
+            try { const stopped=sessions.get(branch)?.abort();actions.cancel(branch);gate.clear(branch, 'result_arbitration');await ascProxy.cancel(branch);await stopped;await finishActions(branch,'cancelled');syncTranscript(branch);await completeTurn(branch); }
             finally { aborting.delete(branch); }
             return;
         case 'discard': {
             yieldCandidates.delete(branch);
             modelForks.delete(branch);
             interaction.cancel(branch);cancelled.add(branch);releaseCandidateWaiters(branch);
-            await sessions.get(branch)?.abort();await ascProxy.cancel(branch);await finishActions(branch,'cancelled');tree.settle();return;
+            await sessions.get(branch)?.abort();await ascProxy.cancel(branch);await finishActions(branch,'cancelled');return;
         }
         case 'cleanup':
             yieldCandidates.delete(branch);
@@ -1060,9 +1085,8 @@ async function handle(command) {
             await host.waitForSetup(branch);
             await stopSession(branch);
             await finishActions(branch,'cancelled');
-            for(const records of [checkpoints, reusedToolResults])for(const id of records.keys())if(JSON.parse(id)[0]===branch)records.delete(id);
             await report({message:'agent_session_released',branch_id:branch});
-            await report({message:'branch_released',branch_id:branch});tree.settle();return;
+            await report({message:'branch_released',branch_id:branch});return;
         default:throw Error(`Unknown command ${command.command}`);
     }
 }

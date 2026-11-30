@@ -95,7 +95,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     : 'compiled Decision grants and facts reach real control plane, Pi and Filesystem Runtime', { timeout: 45000 }, async t => {
     const provider = nativeModels ? 'openai' : 'fixture';
     const prompts = [], agentRequests = [], firstPrediction = new Set();
-    const {root, api} = await controlFixture(t, (root, write) => {
+    const {root, api, shutdown, logs} = await controlFixture(t, (root, write) => {
         fs.mkdirSync(join(root, 'policy'));
         write('input.txt', 'fixture input');
         const config = {
@@ -156,6 +156,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     const winner = events.find(e => e.event === 'settlement' && e.disposition === 'Promote' && e.hit);
     assert.ok(winner, JSON.stringify(prompts));
     assert.equal(events.findLast(e => e.event === 'authority_changed').branch_id, winner.branch_id);
+    assert.deepEqual(await shutdown(), [0, null], logs());
     const session = fs.readFileSync(runPath(root, 'session.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(session.filter(e => e.customType === 'notification' && e.content === 'Verified the candidate file write.').length, 1);
     assert.equal(agentRequests.filter(request => !request.candidate).length, 3, JSON.stringify(agentRequests));
