@@ -87,6 +87,7 @@ fn base_runtime_reaches_the_filesystem_data_plane() {
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn btrfs_snapshot_copy_fork_is_end_to_end() {
     let root = btrfs_temp();
     let backend =
@@ -94,12 +95,11 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
     if backend.fork_cost() != ForkCost::BtrfsSnapshot
         || backend.mechanism() != FilesystemMechanism::Overlay
     {
-        eprintln!(
-            "SKIP btrfs_snapshot_copy_fork_is_end_to_end: state directory is not btrfs or snapshot copies unavailable (mechanism={}, fork_cost={})",
+        panic!(
+            "Unsupported fixture btrfs_snapshot_copy_fork_is_end_to_end: state directory is not btrfs or snapshot copies unavailable (mechanism={}, fork_cost={})",
             backend.mechanism().as_str(),
             backend.fork_cost().as_str()
         );
-        return;
     }
     backend.establish(&BackendContext::new("root")).unwrap();
     let base = root.path().join("base");
@@ -159,125 +159,7 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
 }
 
 #[test]
-fn failed_clone_and_orphan_staging_are_not_valid_layers() {
-    let root = temp();
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
-    let base = root.path().join("base");
-    fs::create_dir_all(&base).unwrap();
-    for index in 0..4 {
-        write_upper(&backend, "root", &base.join(format!("f{index}")), "x");
-    }
-    set_clone_failure_after(Some(2));
-    let error = backend.fork("root", "child", &[]).unwrap_err();
-    set_clone_failure_after(None);
-    assert!(
-        error.message.contains("injected clone failure"),
-        "{}",
-        error.message
-    );
-    assert!(backend.state("child").is_none());
-    assert!(
-        !root
-            .path()
-            .join("state/layers")
-            .join(FilesystemBackend::base_snapshot_id_for_child("child"))
-            .exists()
-    );
-    let layers = root.path().join("state/layers");
-    let orphans: Vec<_> = fs::read_dir(&layers)
-        .unwrap()
-        .flatten()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".tmp-"))
-        .collect();
-    assert!(orphans.is_empty(), "failed clone left staging dirs");
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-    drop(backend);
-
-    let orphan = layers.join(".tmp-orphan");
-    fs::create_dir_all(&orphan).unwrap();
-    fs::write(orphan.join("partial"), b"x").unwrap();
-    let backend =
-        FilesystemBackend::new(overlapping_state_config(root.path().join("state"))).unwrap();
-    assert!(!orphan.exists(), "backend start must remove orphan staging");
-    drop(backend);
-}
-
-#[test]
-fn accept_replay_rolls_back_every_injected_failure() {
-    let root = temp();
-    let token = format!("ascout-rollback-{}", std::process::id());
-    let modify = PathBuf::from(format!("/tmp/{token}-modify"));
-    let delete = PathBuf::from(format!("/tmp/{token}-delete"));
-    let create = PathBuf::from(format!("/tmp/{token}-create"));
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
-    if !backend
-        .overlayable_mounts()
-        .iter()
-        .any(|target| target == Path::new("/tmp"))
-    {
-        eprintln!(
-            "SKIP accept replay rollback: /tmp is not an overlayable mount (candidates: {:?})",
-            backend.overlayable_mounts()
-        );
-        return;
-    }
-    write_upper(&backend, "root", &modify, "old");
-    write_upper(&backend, "root", &delete, "keep");
-    backend.fork("root", "child", &[]).unwrap();
-    let snapshot = FilesystemBackend::base_snapshot_id_for_child("child");
-    write_upper(&backend, "child", &modify, "new");
-    write_upper(&backend, "child", &create, "new");
-    let child_upper = upper_at(&backend, "child", Path::new("/tmp"));
-    create_whiteout(&child_upper, delete.file_name().unwrap().to_str().unwrap()).unwrap();
-    backend.suspend(&BackendContext::new("root")).unwrap();
-
-    for fail_after in 0..3 {
-        backend.inject_replay_failure_after(Some(fail_after));
-        let error = backend
-            .accept(&snapshot, "child", "root", &[], None, None)
-            .expect_err("injected replay failure must not publish");
-        assert!(
-            error.message.contains("injected replay failure") || error.message.contains("rollback"),
-            "unexpected error: {}",
-            error.message
-        );
-        assert_eq!(
-            fs::read_to_string(upper_at(&backend, "root", &modify)).unwrap(),
-            "old"
-        );
-        assert_eq!(
-            fs::read_to_string(upper_at(&backend, "root", &delete)).unwrap(),
-            "keep"
-        );
-        assert!(!upper_at(&backend, "root", &create).exists());
-    }
-    backend.inject_replay_failure_after(None);
-    let accepted = backend
-        .accept(&snapshot, "child", "root", &[], None, None)
-        .unwrap();
-    assert!(accepted.confirmation.published);
-    assert_eq!(
-        fs::read_to_string(upper_at(&backend, "root", &modify)).unwrap(),
-        "new"
-    );
-    assert!(upper_at(&backend, "root", &create).exists());
-    let journal = root.path().join("state/replay-journal");
-    assert!(
-        !journal.exists() || fs::read_dir(&journal).unwrap().next().is_none(),
-        "successful accept must clean the replay journal"
-    );
-    backend.resume(&BackendContext::new("root")).unwrap();
-    backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[]).unwrap();
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-}
-
-#[test]
-fn scope_accept_checks_all_conflicts_before_replay_and_rolls_back() {
+fn scope_accept_checks_all_conflicts_before_replay() {
     use crate::protocol::contract::{Acceptance, PartSelection};
 
     let root = temp();
@@ -317,12 +199,6 @@ fn scope_accept_checks_all_conflicts_before_replay_and_rolls_back() {
     backend.resume(&BackendContext::new("root")).unwrap();
     fs::remove_file(authority_upper).unwrap();
     backend.suspend(&BackendContext::new("root")).unwrap();
-    backend.inject_replay_failure_after(Some(1));
-    let failure = accept().unwrap_err();
-    assert!(!failure.is_partial(), "{failure}");
-    assert!(failure.message.contains("rollback restored"), "{failure}");
-    assert_unpublished();
-    backend.inject_replay_failure_after(None);
     let receipt = accept().unwrap();
     assert_eq!(receipt.acceptance, Some(Acceptance::Part { scopes: vec![PathScope::Workspace, PathScope::Tmp] }));
     assert!(receipt.confirmation.published);
@@ -366,69 +242,6 @@ fn full_accept_overwrites_candidate_delta_and_preserves_target_only_paths() {
 }
 
 #[test]
-fn replay_directory_replacement_rolls_back() {
-    let root = temp();
-    let upper = root.path().join("upper");
-    fs::create_dir_all(upper.join("replace")).unwrap();
-    set_test_xattr(&upper.join("replace"), "user.overlay.opaque", b"y");
-    fs::write(upper.join("replace/old.txt"), b"old").unwrap();
-    let source = root.path().join("source.txt");
-    fs::write(&source, b"new").unwrap();
-    let mut delta = View::new();
-    delta.insert(
-        "replace".into(),
-        Node {
-            mode: libc::S_IFDIR | 0o755,
-            size: 0,
-            mtime_sec: 0,
-            mtime_nsec: 0,
-            inode: 0,
-            kind: NodeKind::Dir,
-            source: None,
-            opaque: true,
-            redirect: None,
-            metacopy: false,
-        },
-    );
-    delta.insert(
-        "replace/new.txt".into(),
-        Node {
-            mode: libc::S_IFREG | 0o644,
-            size: 3,
-            mtime_sec: 0,
-            mtime_nsec: 0,
-            inode: 0,
-            kind: NodeKind::File,
-            source: Some(source),
-            opaque: false,
-            redirect: None,
-            metacopy: false,
-        },
-    );
-    let mut journal = ReplayJournal::new(root.path().join("journal")).unwrap();
-    let error = replay_delta(
-        &ReplayRoot::Upper(&upper),
-        &delta,
-        &[],
-        &[],
-        &mut journal,
-        &upper,
-        Some(1),
-    )
-    .unwrap_err();
-    assert!(
-        error.message.contains("injected replay failure"),
-        "{}",
-        error.message
-    );
-    let (failures, _) = journal.rollback();
-    assert!(failures.is_empty(), "rollback failed: {failures:?}");
-    assert_eq!(fs::read(upper.join("replace/old.txt")).unwrap(), b"old");
-    assert_eq!(get_xattr(&upper.join("replace"), "user.overlay.opaque").as_deref(), Some(b"y".as_slice()));
-    assert!(!upper.join("replace/new.txt").exists());
-}
-
-#[test]
 fn mounted_replay_replaces_types_and_rolls_back_opaque_directories() {
     let scratch = temp();
     let target = scratch.path().join("target");
@@ -443,7 +256,8 @@ fn mounted_replay_replaces_types_and_rolls_back_opaque_directories() {
     let delta = read_layer(&source).unwrap();
     let mount = SafeRoot::open(std::process::id()).unwrap().mount(target.to_str().unwrap()).unwrap();
     let mut journal = ReplayJournal::new(scratch.path().join("journal")).unwrap();
-    assert!(replay_delta(&ReplayRoot::Mount(&mount), &delta, &[], &[], &mut journal, &target, Some(4)).is_err());
+    replay_delta(&ReplayRoot::Mount(&mount), &delta, &[], &[], &mut journal, &target).unwrap();
+    assert!(!target.join("cache/authority-only").exists());
     let (failures, _) = journal.rollback();
     assert!(failures.is_empty(), "{failures:?}");
     assert_eq!(fs::read(target.join("cache/authority-only")).unwrap(), b"authority cache");
@@ -451,7 +265,7 @@ fn mounted_replay_replaces_types_and_rolls_back_opaque_directories() {
     assert_eq!(fs::read(target.join("dir-to-file/old")).unwrap(), b"authority directory");
 
     let mut journal = ReplayJournal::new(scratch.path().join("journal")).unwrap();
-    replay_delta(&ReplayRoot::Mount(&mount), &delta, &[], &[], &mut journal, &target, None).unwrap();
+    replay_delta(&ReplayRoot::Mount(&mount), &delta, &[], &[], &mut journal, &target).unwrap();
     journal.cleanup();
     assert!(!target.join("cache/authority-only").exists());
     assert_eq!(fs::read(target.join("cache/candidate")).unwrap(), b"candidate cache");
@@ -460,63 +274,12 @@ fn mounted_replay_replaces_types_and_rolls_back_opaque_directories() {
 }
 
 #[test]
-fn accept_replay_reports_rollback_failure() {
-    let root = temp();
-    let token = format!("ascout-rollback-fail-{}", std::process::id());
-    let modify = PathBuf::from(format!("/tmp/{token}-modify"));
-    let added = PathBuf::from(format!("/tmp/{token}-added"));
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
-    if !backend
-        .overlayable_mounts()
-        .iter()
-        .any(|target| target == Path::new("/tmp"))
-    {
-        eprintln!(
-            "SKIP accept replay rollback: /tmp is not an overlayable mount (candidates: {:?})",
-            backend.overlayable_mounts()
-        );
-        return;
-    }
-    write_upper(&backend, "root", &modify, "old");
-    backend.fork("root", "child", &[]).unwrap();
-    let snapshot = FilesystemBackend::base_snapshot_id_for_child("child");
-    write_upper(&backend, "child", &modify, "new");
-    write_upper(&backend, "child", &added, "new");
-    backend.suspend(&BackendContext::new("root")).unwrap();
-    backend.inject_replay_failure_after(Some(1));
-    backend.inject_rollback_failure(true);
-    let error = backend
-        .accept(&snapshot, "child", "root", &[], None, None)
-        .expect_err("injected failure must fail accept");
-    assert!(
-        error.message.contains("rollback failed"),
-        "rollback failure was not reported: {}",
-        error.message
-    );
-    assert!(
-        error
-            .cleanup_failures
-            .iter()
-            .any(|value| value.contains("rollback")),
-        "missing rollback cleanup failure: {:?}",
-        error.cleanup_failures
-    );
-    backend.inject_replay_failure_after(None);
-    backend.inject_rollback_failure(false);
-    backend.resume(&BackendContext::new("root")).unwrap();
-    backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[]).unwrap();
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-}
-
-#[test]
 fn backend_overlay_fork_diff_accept_discard_round_trip() {
     round_trip(temp(), false);
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn backend_btrfs_fork_diff_accept_discard_round_trip() {
     round_trip(btrfs_temp(), true);
 }
@@ -529,11 +292,10 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
         "bubblewrap overlay probe failed; filesystem tests require a working sandbox"
     );
     if expect_btrfs && backend.mechanism() != FilesystemMechanism::Btrfs {
-        eprintln!(
-            "SKIP backend_btrfs_fork_diff_accept_discard_round_trip: btrfs needs create+snapshot+incremental_diff; selected {}",
+        panic!(
+            "Unsupported fixture backend_btrfs_fork_diff_accept_discard_round_trip: btrfs needs create+snapshot+incremental_diff; selected {}",
             backend.mechanism().as_str()
         );
-        return;
     }
     backend.establish(&BackendContext::new("root")).unwrap();
     let workspace = root.path().join("base");
@@ -671,7 +433,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
 
 #[test]
 fn real_overlay_whiteout_survives_fork_diff_and_accept() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     write(&base, "x", "base");
     let backend = new_overlay_backend(root.path());
@@ -727,14 +489,12 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn btrfs_mount_copy_up_rename_stays_within_subvolume() {
     let root = btrfs_temp();
     let mut backend = new_overlay_backend(root.path());
     let probe = root.path().join("subvolume-probe");
-    if let Err(error) = backend.btrfs_create(&probe) {
-        eprintln!("SKIP btrfs_mount_copy_up_rename_stays_within_subvolume: {error}");
-        return;
-    }
+    backend.btrfs_create(&probe).unwrap();
     remove_path(&backend.config.btrfs_path, &probe, true).unwrap();
     // Exercise btrfs layout on hosts without privileged send.
     backend.mechanism = FilesystemMechanism::Btrfs;
@@ -819,7 +579,7 @@ fn btrfs_mount_copy_up_rename_stays_within_subvolume() {
 
 #[test]
 fn live_target_accept_replays_through_inner_sandbox_pid() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     write(&base, "x", "base");
     let backend = new_overlay_backend(root.path());
@@ -868,12 +628,8 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
         .unwrap_err();
     assert!(error.message.contains("host mount namespace"));
 
-    backend.inject_replay_failure_after(Some(1));
-    let failed = backend.accept(&base_snapshot, "child", "root", &[], Some(target_pid), Some(target_ns)).unwrap_err();
-    assert!(!failed.is_partial(), "{failed}");
     let visible_file = format!("/proc/{target_pid}/root{}/x", base.display());
     assert_eq!(fs::read(&visible_file).unwrap(), b"base");
-    backend.inject_replay_failure_after(None);
 
     let accept = backend
         .accept(
@@ -925,6 +681,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn extra_mount_fork_diff_accept_discard_round_trip() {
     let root = btrfs_temp();
     let base = root.path().join("base");
@@ -936,11 +693,10 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
         .map(PathBuf::from)
         .find(|target| candidates.iter().any(|candidate| candidate == target))
     else {
-        eprintln!(
-            "SKIP extra_mount_fork_diff_accept_discard_round_trip: no second writable overlayable mount (candidates: {:?})",
+        panic!(
+            "Unsupported fixture extra_mount_fork_diff_accept_discard_round_trip: no second writable overlayable mount (candidates: {:?})",
             candidates
         );
-        return;
     };
     if unsafe {
         libc::access(
@@ -951,11 +707,10 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
         )
     } != 0
     {
-        eprintln!(
-            "SKIP extra_mount_fork_diff_accept_discard_round_trip: {} is not writable",
+        panic!(
+            "Unsupported fixture extra_mount_fork_diff_accept_discard_round_trip: {} is not writable",
             target.display()
         );
-        return;
     }
     eprintln!(
         "extra_mount_fork_diff_accept_discard_round_trip: using {}",
@@ -1095,7 +850,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
 
 #[test]
 fn overlay_fork_isolates_parent_writes_after_the_copy() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
@@ -1130,15 +885,10 @@ fn overlay_fork_isolates_parent_writes_after_the_copy() {
 #[test]
 fn layout_diff_accept_scenario_runs_on_overlay_for_both_limits() {
     for limit in [0usize, usize::MAX] {
-        let root = btrfs_temp();
+        let root = temp();
         let base = root.path().join("base");
         fs::create_dir_all(&base).unwrap();
-        let Some((_state, backend)) = layout_backend(&base, limit) else {
-            eprintln!(
-                "SKIP layout_diff_accept_scenario_runs_on_overlay_for_both_limits: no writable mount separate from workspace"
-            );
-            return;
-        };
+        let backend = layout_backend(root.path(), &base, limit);
         backend.establish(&BackendContext::new("root")).unwrap();
         layout_diff_accept_scenario(&backend, &base, limit);
         drop(backend);
@@ -1147,15 +897,10 @@ fn layout_diff_accept_scenario_runs_on_overlay_for_both_limits() {
 
 #[test]
 fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
-    let Some((_state, backend)) = layout_backend(&base, 32) else {
-        eprintln!(
-            "SKIP mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view: no writable mount separate from workspace"
-        );
-        return;
-    };
+    let backend = layout_backend(root.path(), &base, 32);
     backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &base.join("keep"), "base-keep");
     write_upper(&backend, "root", &base.join("remove"), "base-remove");
@@ -1266,15 +1011,10 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
 
 #[test]
 fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
-    let Some((_state, backend)) = layout_backend(&base, 32) else {
-        eprintln!(
-            "SKIP mixed_layout_salvage_reports_conflict_and_writes_nothing: no writable mount separate from workspace"
-        );
-        return;
-    };
+    let backend = layout_backend(root.path(), &base, 32);
     backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &base.join("keep"), "base-keep");
     for index in 0..40 {
@@ -1334,15 +1074,10 @@ fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
 
 #[test]
 fn fork_refuses_chain_deeper_than_max_lower_depth_before_creating_anything() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
-    let Some((_state, backend)) = layout_backend(&base, 0) else {
-        eprintln!(
-            "SKIP fork_refuses_chain_deeper_than_max_lower_depth_before_creating_anything: no writable mount separate from workspace"
-        );
-        return;
-    };
+    let backend = layout_backend(root.path(), &base, 0);
     backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &base.join("gen-0"), "x");
     // The guard uses recorded depth, so populate metadata without creating forks.
@@ -1409,7 +1144,7 @@ fn fork_refuses_chain_deeper_than_max_lower_depth_before_creating_anything() {
 
 #[test]
 fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());

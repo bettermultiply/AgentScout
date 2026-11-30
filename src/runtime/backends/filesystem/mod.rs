@@ -15,8 +15,6 @@ use crate::protocol::contract::{
 use crate::runtime::backend::{
     Backend, BackendAction, BackendActionResult, BackendContext, BackendError, CancelHandle,
 };
-#[cfg(test)]
-use crate::runtime::launch_plan::MountSpec;
 use crate::runtime::launch_plan::{LaunchFragment, MountEntry};
 
 mod backend_impl;
@@ -74,10 +72,6 @@ pub struct FilesystemBackend {
     overlay_targets: Mutex<Option<Vec<PathBuf>>>,
     next_token: AtomicU64,
     delete_worker: Arc<DeleteWorker>,
-    #[cfg(test)]
-    pub(super) replay_fail_after: Mutex<Option<usize>>,
-    #[cfg(test)]
-    pub(super) replay_fail_rollback: Mutex<bool>,
 }
 
 impl FilesystemBackend {
@@ -145,10 +139,6 @@ impl FilesystemBackend {
             overlay_targets: Mutex::new(None),
             next_token: AtomicU64::new(1),
             delete_worker: Arc::new(DeleteWorker::new(&config, false, false)),
-            #[cfg(test)]
-            replay_fail_after: Mutex::new(None),
-            #[cfg(test)]
-            replay_fail_rollback: Mutex::new(false),
         };
         let overlay_ok = probe.probe_overlay();
         let (btrfs_ok, fast_delete) = if overlay_ok && !config.force_overlay {
@@ -220,10 +210,6 @@ impl FilesystemBackend {
             overlay_targets: Mutex::new(None),
             next_token: AtomicU64::new(1),
             delete_worker,
-            #[cfg(test)]
-            replay_fail_after: Mutex::new(None),
-            #[cfg(test)]
-            replay_fail_rollback: Mutex::new(false),
         };
         fs::create_dir_all(backend.environments_root()).map_err(error)?;
         fs::create_dir_all(backend.snapshots_root()).map_err(error)?;
@@ -453,19 +439,6 @@ impl FilesystemBackend {
             }
         }
         Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn inject_replay_failure_after(&self, value: Option<usize>) {
-        *self.replay_fail_after.lock().expect("replay failure lock") = value;
-    }
-
-    #[cfg(test)]
-    pub(super) fn inject_rollback_failure(&self, value: bool) {
-        *self
-            .replay_fail_rollback
-            .lock()
-            .expect("rollback failure lock") = value;
     }
 
     pub(super) fn uses_btrfs_storage(&self) -> bool {

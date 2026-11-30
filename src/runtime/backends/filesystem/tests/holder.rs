@@ -1,10 +1,11 @@
 use super::super::*;
-use super::support::ScratchDir;
+use super::support::temp;
 use crate::protocol::contract::AgentLaunch;
 use crate::runtime::execution_wire::{self as wire, Body, Message};
 use crate::runtime::backends::filesystem::process::Processes;
 use serde_json::json;
 use std::io::BufReader;
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,7 +15,12 @@ fn request(socket: &Path, value: serde_json::Value) -> serde_json::Value {
 }
 
 fn request_message(socket: &Path, message: Message) -> serde_json::Value {
-    let mut stream = UnixStream::connect(socket).unwrap();
+    let directory = fs::File::open(socket.parent().unwrap()).unwrap();
+    let mut stream = UnixStream::connect(format!(
+        "/proc/self/fd/{}/cmd.sock",
+        directory.as_raw_fd()
+    ))
+    .unwrap();
     message.write(&mut stream).unwrap();
     let mut reader = BufReader::new(stream);
     loop {
@@ -51,7 +57,7 @@ fn launch(backend: &FilesystemBackend, environment: &str, workspace: &Path) -> P
 
 #[test]
 fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
-    let root = ScratchDir::new("/var/tmp", "namespace-holder-").unwrap();
+    let root = temp();
     let workspace = root.path().join("workspace");
     let probe = root.path().join("probe");
     fs::create_dir(&workspace).unwrap();
@@ -145,10 +151,8 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     );
     success(&socket("candidate"), "echo holder remains available");
 
-    candidate.terminate("candidate").unwrap();
     candidate.stop("candidate").unwrap();
     candidate.cleanup("candidate").unwrap();
-    authority.terminate("authority").unwrap();
     authority.stop("authority").unwrap();
     authority.cleanup("authority").unwrap();
     assert!(

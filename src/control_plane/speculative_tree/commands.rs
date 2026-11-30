@@ -99,7 +99,7 @@ impl SpeculativeTree {
         })
     }
 
-    pub fn check_command_deadlines(&mut self) -> io::Result<()> {
+    pub(crate) fn check_command_deadlines(&mut self) -> io::Result<Vec<AgentCommand>> {
         if self
             .shutdown_deadline()
             .is_some_and(|deadline| deadline <= now_ms())
@@ -111,7 +111,7 @@ impl SpeculativeTree {
         }
         if self.is_stopping() {
             // Keep accepting late receipts while the shutdown deadline governs draining.
-            return Ok(());
+            return Ok(Vec::new());
         }
         let now = now_ms();
         if let Some(chance) = self.chances.values().find(|chance| {
@@ -122,7 +122,9 @@ impl SpeculativeTree {
                 format!("Tool {} timed out for {}", chance.operation_id, chance.parent_branch_id),
             ));
         }
-        if let Some((branch, _)) = self.startup_deadlines().find(|(_, deadline)| *deadline <= now) {
+        if let Some(branch) = &self.authority_branch_id
+            && self.startup_deadlines().any(|(id, deadline)| id == branch && deadline <= now)
+        {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("Agent startup timed out for {branch}"),
@@ -135,7 +137,18 @@ impl SpeculativeTree {
                 format!("{} confirmation timed out for {}", operation_name(pending.operation), pending.branch_id),
             ));
         }
-        Ok(())
+        let expired: Vec<_> = self.startup_deadlines()
+            .filter(|(_, deadline)| *deadline <= now)
+            .map(|(id, _)| id.to_owned())
+            .collect();
+        let mut commands = Vec::new();
+        for id in expired {
+            // Discarding a parent also retires its descendants' startup deadlines.
+            if self.branch(&id)?.startup_deadline.is_some() {
+                commands.extend(self.handle_branch_failed(&id, "Agent startup timed out".into())?);
+            }
+        }
+        Ok(commands)
     }
 
     pub fn interrupt(&mut self) -> io::Result<Vec<AgentCommand>> {

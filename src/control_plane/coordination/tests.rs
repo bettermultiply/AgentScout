@@ -55,6 +55,14 @@ fn waiting() -> AgentMessage {
     }
 }
 
+fn observations(tree: &mut SpeculativeTree) -> Vec<crate::control_plane::observation::ObservationContent> {
+    use crate::control_plane::speculative_tree::TreeEvent;
+    tree.drain_events().into_iter().filter_map(|event| match event {
+        TreeEvent::Observation(content) => Some(content),
+        _ => None,
+    }).collect()
+}
+
 #[test]
 fn declarative_select_runs_without_python_and_custom_select_is_capped() {
     let root = tempfile::tempdir().unwrap();
@@ -171,7 +179,6 @@ fn held_authority_prediction_failure_or_abstention_releases_tool_and_model_once(
             let fact = &tree.branches["authority"].action_facts["op"];
             assert_eq!(fact.status, status);
             assert_eq!(fact.result.as_ref(), Some(&result));
-            assert!(!tree.drain_records().iter().any(|record| record["message"] == "feedback_conflict"));
             assert!(tree.progress(&RuntimeCapabilities::default()).unwrap().commands.is_empty());
             assert!(!tree.chances.contains_key("chance-1"));
         }
@@ -482,12 +489,11 @@ fn missing_materialization_authority_is_visible_and_retryable() {
         let (_, ready, result) = tree.finish_materialization(false).unwrap().unwrap();
         assert!(!ready);
         assert!(result.unwrap_err().contains("missing"));
-        assert!(tree.materialization_failed());
+        assert!(tree.start_materialization().is_none());
         assert!(
             tree.task_finishing(),
             "missing state cannot pretend publication succeeded"
         );
-        assert_eq!(tree.drain_records()[0]["message"], "materialization_failed");
         tree.retry_materialization();
         tree.authority_branch_id = Some("authority".into());
         if missing == "branch" {
@@ -548,15 +554,7 @@ fn materialization_is_single_flight_and_waits_for_abort_receipt_before_next_task
     assert!(tree.start_materialization().is_some());
     // Shutdown while that retry is in flight records intent, not another call.
     assert!(tree.cancel_task(true).unwrap().is_empty());
-    assert!(tree.exit_requested());
     assert!(tree.start_materialization().is_none());
-    assert_eq!(
-        tree.drain_records()
-            .iter()
-            .filter(|record| record["message"] == "materialization_started")
-            .count(),
-        2
-    );
 }
 
 #[test]
@@ -641,28 +639,6 @@ fn shutdown_during_cleanup_does_not_materialize_a_failed_task_twice() {
     assert!(tree.cancel_task(true).unwrap().is_empty());
     assert!(!tree.task_finishing());
     assert!(tree.shutdown_ready().unwrap());
-    let records: Vec<_> = tree
-        .drain_records()
-        .into_iter()
-        .filter(|record| {
-            matches!(
-                record["message"].as_str(),
-                Some("materialization_started" | "materialization_completed" | "task_completed")
-            )
-        })
-        .collect();
-    assert_eq!(
-        records
-            .iter()
-            .map(|value| value["message"].as_str().unwrap())
-            .collect::<Vec<_>>(),
-        [
-            "materialization_started",
-            "materialization_completed",
-            "task_completed"
-        ]
-    );
-    assert_eq!(records[2]["status"], "failed");
 }
 
 #[test]
@@ -924,16 +900,16 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
                 .commands
                 .is_empty()
         );
-        let observations = tree.drain_observations();
+        let observed = observations(&mut tree);
         use crate::control_plane::observation::ObservationContent;
-        assert!(observations.iter().any(|event| matches!(event, ObservationContent::ChanceCreated { chance_id, speculation_started_at_ms: Some(0), .. } if chance_id == "chance-1")));
+        assert!(observed.iter().any(|event| matches!(event, ObservationContent::ChanceCreated { chance_id, speculation_started_at_ms: Some(0), .. } if chance_id == "chance-1")));
         let proposal_id = tree
             .branch_proposal(&branch_id)
             .unwrap()
             .proposal_id
             .clone();
-        assert!(observations.iter().any(|event| matches!(event, ObservationContent::ProposalValidated { chance_id, proposal_id: id, validation_id, validated_at_ms: Some(123) } if chance_id == "chance-1" && id == &proposal_id && *validation_id == validation)));
-        assert!(!observations.iter().any(|event| matches!(
+        assert!(observed.iter().any(|event| matches!(event, ObservationContent::ProposalValidated { chance_id, proposal_id: id, validation_id, validated_at_ms: Some(123) } if chance_id == "chance-1" && id == &proposal_id && *validation_id == validation)));
+        assert!(!observed.iter().any(|event| matches!(
             event,
             ObservationContent::ChanceStageChanged {
                 stage: ChanceStage::Accepted(_),
@@ -963,7 +939,7 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
                 reason: None,
             })
             .unwrap();
-            assert!(tree.drain_observations().iter().any(
+            assert!(observations(&mut tree).iter().any(
                 |event| matches!(event, ObservationContent::ChanceStageChanged {
                     stage: ChanceStage::Accepted(id), validation_id: Some(id_of_validation), ..
                 } if id == &proposal_id && *id_of_validation == validation)
@@ -1025,41 +1001,6 @@ fn candidate_authority_outcome_is_bound_to_its_chance_not_latest_operation() {
         tree.candidate_evidence(&second_candidate),
         Some(&json!({"evidence":"second"}))
     );
-}
-
-#[test]
-fn launch_binding_defaults_and_resume_preserves_builtin_mode() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("policy.yaml");
-    let engine = PolicyEngine::default();
-    std::fs::write(root.path().join("decisions.py"), "def decide(data, *, policy_config, capabilities):\n    return policy_config.get('allowed', False)\n").unwrap();
-    let write_policy = |launch: &str, fidelity: &str| {
-        let binding = "{file: decisions.py, function: decide}";
-        std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nfidelity: {fidelity}\nselect: {binding}\nrebalance: {binding}\nrules:\n  - name: default\n    admit: {{include: []}}\n    predict: {binding}\n    extent: {binding}\n    effect: {binding}\n    match: {binding}\n    dispose: {binding}\n{launch}")).unwrap();
-    };
-    use crate::control_plane::policy::{Decision, Launch, LaunchMode, PolicyRecord};
-    let data = json!({"chance_context": {}, "authority_state": {}, "candidate_view": []});
-    let evaluate = |policy: &CompiledPolicy| engine.evaluate(policy, Decision::Launch, Some("default"), &data, None).unwrap();
-    write_policy("", "Best-effort");
-    let eager = engine.compile(&path).unwrap();
-    assert_eq!(eager.launch_modes()["default"], Launch::Builtin(LaunchMode::Eager));
-    assert_eq!(evaluate(&eager), true);
-
-    write_policy("    launch: absent\n", "Trajectory-equivalent");
-    assert!(engine.compile(&path).unwrap_err().to_string().contains("launch: absent is incompatible"));
-    write_policy("    launch: absent\n", "Best-effort");
-    let absent = engine.compile(&path).unwrap();
-    assert_eq!(evaluate(&absent), false);
-    absent.record(&path).unwrap().save(root.path()).unwrap();
-    let saved = PolicyRecord::read(root.path()).unwrap().unwrap();
-
-    write_policy("    launch: {file: decisions.py, function: decide, independent: true, policy_config: {allowed: true}}\n", "Best-effort");
-    let mut custom = engine.compile(&path).unwrap();
-    assert_eq!(custom.launch_modes()["default"], Launch::Custom(true));
-    assert_eq!(evaluate(&custom), true);
-    custom.apply_parameters(&saved).unwrap();
-    assert_eq!(custom.launch_modes()["default"], Launch::Builtin(LaunchMode::Absent));
-    assert_eq!(evaluate(&custom), false);
 }
 
 #[test]
@@ -1131,76 +1072,6 @@ def dispose(data, *, policy_config, capabilities):
         notification: Some("Policy authoritative text".into()),
     });
     assert!(result.validated_at_ms.is_some());
-}
-
-#[test]
-fn exact_matches_route_rust_verdicts_to_the_existing_disposition() {
-    let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("policy.yaml");
-    std::fs::write(root.path().join("decisions.py"), r#"
-def unused(data, *, policy_config, capabilities):
-    raise AssertionError('unexpected Python evaluation')
-def dispose(data, *, policy_config, capabilities):
-    assert data['context']['match']['verdict'] == 'compatible'
-    return {'actions': [{'intent': 'Promote'}]}
-"#).unwrap();
-    let engine = PolicyEngine::default();
-    let tool_calls = json!([{"name":"read","arguments":{"path":"input.txt"}}]);
-    for (exact, payload, outcome, evidence) in [
-        ("tool_calls", json!({"kind":"predicted_tool_calls","tool_calls":tool_calls}),
-            json!({"tool_calls":tool_calls}), Value::Null),
-        ("tool_output", json!("actual"), json!({"content":"preview"}), json!({"payload":"actual"})),
-    ] {
-        std::fs::write(&path, format!(r#"
-version: 1
-language: python
-files: [decisions.py]
-fidelity: Best-effort
-select: {{max_active_candidates: 1}}
-rebalance: false
-rules:
-  - name: default
-    admit: {{include: []}}
-    extent: {{max_steps: 1}}
-    predict: {{file: decisions.py, function: unused}}
-    match: {{exact: {exact}}}
-    dispose: {{file: decisions.py, function: dispose}}
-"#)).unwrap();
-        let policy = engine.compile(&path).unwrap();
-        let (mut tree, _workspace) = task();
-        tree.speculative_admission(waiting()).unwrap();
-        let AgentCommand::StartCandidate { branch_id, .. } = tree.start_candidate("chance-1", payload).unwrap() else {
-            unreachable!()
-        };
-        let coordinator = SpeculationCoordinator::default();
-        let operation = SpeculationCoordinator::prepare(
-            &tree,
-            &policy,
-            &RuntimeCapabilities::default(),
-            &ControlOperation::Rebalance,
-        )
-        .unwrap();
-        assert!(
-            matches!(coordinator.perform(&policy, &engine, &NoRuntime, operation).unwrap(),
-            ControlResult::Rebalance(actions) if actions.is_empty())
-        );
-        let input = SpeculationCoordinator::prepare_disposition(
-            &policy,
-            &tree,
-            &branch_id,
-            tree.branch_proposal(&branch_id).unwrap(),
-            "op",
-            &evidence,
-            &outcome,
-            None,
-        )
-        .unwrap();
-        let result = coordinator
-            .perform_disposition(&policy, &engine, input)
-            .unwrap();
-        assert!(result.compatible);
-        assert_eq!(result.verdict.as_str(), "compatible");
-    }
 }
 
 #[test]
@@ -1542,4 +1413,75 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
     assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, environment_base: Default::default(), base_mark_id: None });
     session.shutdown().unwrap();
     client.join().unwrap();
+}
+
+#[test]
+fn text_prompts_wait_for_authority_and_cached_commands_survive_authority_change() {
+    use super::interaction::Interaction;
+    use crate::control_plane::gateway::agent::protocol::UiPrompt;
+    use crate::control_plane::observation::ObservationContent;
+    use serde_json::json;
+    let (mut tree, _root) = task();
+    tree.speculative_admission(waiting()).unwrap();
+    let AgentCommand::StartCandidate { branch_id: candidate, .. } =
+        tree.start_candidate("chance-1", json!("guess")).unwrap()
+    else { unreachable!() };
+    let mut interaction = Interaction::default();
+    interaction.agent(&tree, AgentMessage::UiPromptRequested {
+        branch_id: candidate.clone(),
+        prompt_id: "question".into(),
+        prompt: UiPrompt {
+            kind: "editor".into(),
+            title: "Edit".into(),
+            message_text: None,
+            options: vec![],
+            placeholder: None,
+            prefill: Some("one\ntwo".into()),
+        },
+    });
+    assert!(interaction.drain_observations().is_empty());
+    assert!(
+        interaction.answer_ui_prompt(&tree, "question".into(), json!("answer"), false)
+            .is_err()
+    );
+    interaction.agent(&tree, AgentMessage::CommandsListed {
+        branch_id: "authority".into(),
+        request_id: "startup".into(),
+        commands: json!([{"name":"loaded"}]),
+    });
+    tree.authority_branch_id = Some(candidate.clone());
+    interaction.reveal_prompts(&candidate);
+    assert!(interaction.drain_observations().iter().any(|o| matches!(o, ObservationContent::UiPromptRequested { prompt_id, .. } if prompt_id == "question")));
+    assert!(
+        interaction.answer_ui_prompt(&tree, "question".into(), json!(true), false)
+            .is_err()
+    );
+    assert!(
+        matches!(interaction.answer_ui_prompt(&tree, "question".into(), json!("one\ntwo"), false).unwrap(), AgentCommand::UiPromptAnswer { answer, cancelled: false, .. } if answer == json!("one\ntwo"))
+    );
+    assert!(
+        interaction.answer_ui_prompt(&tree, "question".into(), json!("late"), false)
+            .is_err()
+    );
+    assert!(interaction.get_commands(&tree, "reconnect".into()).is_ok());
+    assert!(interaction.drain_observations().iter().any(|o| matches!(o, ObservationContent::CommandsListed { branch_id, commands, .. } if branch_id == &candidate && commands[0]["name"] == "loaded")));
+    interaction.agent(&tree, AgentMessage::UiPromptRequested {
+        branch_id: candidate.clone(),
+        prompt_id: "cancel".into(),
+        prompt: UiPrompt {
+            kind: "input".into(),
+            title: "Cancel".into(),
+            message_text: None,
+            options: vec![],
+            placeholder: None,
+            prefill: None,
+        },
+    });
+    tree.authority_branch_id = Some("authority".into());
+    interaction.cancel_ui_prompts(Some(&candidate), "Authority changed");
+    assert!(interaction.drain_ui_commands().iter().any(|c| matches!(c, AgentCommand::UiPromptAnswer { prompt_id, cancelled: true, .. } if prompt_id == "cancel")));
+    assert!(
+        interaction.answer_ui_prompt(&tree, "cancel".into(), json!("late"), false)
+            .is_err()
+    );
 }

@@ -1,26 +1,15 @@
+import {piAdapter, runtimeTool} from './pi-adapter-fixture.mjs';
 import {writeExecution} from '../instrumentation/pi/execution-wire.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, readFile, symlink } from 'node:fs/promises';
-import { resolve, join } from 'node:path';
-import { createServer } from 'node:net';
-import { spawn } from 'node:child_process';
-
-const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
+import {writeFile, readFile} from 'node:fs/promises';
+import { join } from 'node:path';
 for(const mode of ['cleanup','eof','abort','turn_end','default','write_cleanup','write_eof','idle_write_cleanup','idle_write_eof']) {
 test(`notification through main.ts: ${mode}`,{timeout:15000},async t=>{
     const failed=mode.includes('write'),idle=mode==='default'||mode.startsWith('idle_');
-    const root=await mkdtemp('/tmp/opencode/notification-adapter-');
-    await mkdir(join(root,'packages/coding-agent/src'),{recursive:true});
-    await symlink(join(pi,'packages/pi-integration'),join(root,'packages/pi-integration'),'dir');
-    await mkdir(join(root,'node_modules/typebox'),{recursive:true});
-    await writeFile(join(root,'package.json'),' {"type":"module"}');
-    await writeFile(join(root,'node_modules/typebox/index.js'),'exports.Type={Unsafe:x=>x};');
-    await writeFile(join(root,'packages/coding-agent/src/index.ts'),`
+    let toolSocket;
+    const adapter = await piAdapter(t, root => `
 import {appendFileSync,existsSync} from 'node:fs';
-import {SessionManager} from '${pi}/packages/coding-agent/src/core/session-manager.ts';
-export {SessionManager};
-export const ModelRuntime={},resolveCliModel=()=>({});
 export async function createAgentSession(options){
  const manager=options.sessionManager,controller=new AbortController();let subscriber=()=>{},running,queued=[];
  const audit=value=>appendFileSync(${JSON.stringify(join(root,'audit.jsonl'))},JSON.stringify(value)+'\\n');
@@ -45,30 +34,14 @@ export async function createAgentSession(options){
  })();try{await running}finally{running=undefined}},
  };return {session};
 }
-`);
-    const messages=[];let client,buffer=Buffer.alloc(0),stderr='',toolSocket;
-    const executionServer=createServer(socket=>{let input='';socket.on('data',chunk=>{input+=chunk;if(!input.includes('\n'))return;const request=JSON.parse(input.split('\n')[0]);
-        if(request.command==='execute'){toolSocket=socket;socket.write(JSON.stringify({event:'accepted'})+'\n')}
-        else {if(request.command==='cancel'&&toolSocket){toolSocket.end(JSON.stringify({event:'terminal',status:'cancelled'})+'\n');toolSocket=undefined}socket.end(JSON.stringify({event:request.command==='confirm'?'confirmed':'terminal',status:'cancelled',generation:1})+'\n')}
-    })});
-    await new Promise(r=>executionServer.listen(join(root,'execution.sock'),r));
-    const server=createServer(socket=>{client=socket;socket.on('data',chunk=>{
-        buffer=Buffer.concat([buffer,chunk]);
-        while(buffer.length>=4&&buffer.length>=4+buffer.readUInt32BE(0)){
-            const length=buffer.readUInt32BE(0);messages.push(JSON.parse(buffer.subarray(4,4+length)).payload);buffer=buffer.subarray(4+length);
+`, {tools: [runtimeTool], execution(request, socket) {
+        if (request.command === 'execute') { toolSocket = socket; socket.write(JSON.stringify({event:'accepted'})+'\n'); }
+        else {
+            if (request.command === 'cancel' && toolSocket) { toolSocket.end(JSON.stringify({event:'terminal',status:'cancelled'})+'\n'); toolSocket = undefined; }
+            socket.end(JSON.stringify({event:request.command==='confirm'?'confirmed':'terminal',status:'cancelled',generation:1})+'\n');
         }
-    })});
-    await new Promise(r=>server.listen(join(root,'agent.sock'),r));
-    const child=spawn(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,resolve('instrumentation/pi/main.ts'),join(root,'agent.sock'),'agent'],{env:{...process.env,ASCOUT_PI_ROOT:root,ASCOUT_SESSION_FILE:join(root,'session.jsonl'),ASCOUT_RUNTIME_TOOLS:JSON.stringify([{name:'runtime_tool',description:'fixture',parameters:{type:'object'}}])},stdio:['ignore','pipe','pipe']});
-    child.stderr.on('data',chunk=>stderr+=chunk);
-    const exited=new Promise(r=>child.once('exit',(code,signal)=>r({code,signal})));
-    t.after(async()=>{client?.destroy();toolSocket?.destroy();if(child.exitCode===null){child.kill();await exited}await new Promise(r=>server.close(r));await new Promise(r=>executionServer.close(r))});
-    async function wait(predicate){
-        const deadline=Date.now()+5000;
-        while(Date.now()<deadline){const found=messages.find(predicate);if(found)return found;if(child.exitCode!==null)break;await new Promise(r=>setTimeout(r,5))}
-        assert.fail('missing protocol event: '+JSON.stringify(messages)+' '+stderr);
-    }
-    function send(payload){const body=Buffer.from(JSON.stringify({kind:'command',payload})),header=Buffer.alloc(4);header.writeUInt32BE(body.length);client.write(Buffer.concat([header,body]))}
+    }});
+    const {root, messages, exited, end, wait, send} = adapter;
     const result=(id,status)=>wait(m=>m.message==='command_result'&&m.command_id===id&&m.status===status);
     await wait(m=>m.message==='agent_ready');
     send({command:'start_branch',branch_id:'authority',role:'authority',workspace:root,prompt:idle?'':'run',execution_access:{transport:'unix-json-lines',address:join(root,'execution.sock'),environment_id:'environment'}});
@@ -105,8 +78,8 @@ export async function createAgentSession(options){
         send({command:'cleanup',branch_id:'authority',command_id:'cleanup',generation:1});await result('cleanup',failed?'failed':'applied');
         if(failed)assert.ok(!messages.some(m=>['branch_released','agent_session_released'].includes(m.message)));
     }
-    client.end();const exit=await exited;
-    assert.deepEqual(exit,{code:failed?1:0,signal:null},stderr);
+    end();const exit=await exited;
+    assert.deepEqual(exit,{code:failed?1:0,signal:null},adapter.stderr());
     const records=(await readFile(join(root,'session.jsonl'),'utf8')).trim().split('\n').map(JSON.parse);
     const notices=records.filter(e=>e.customType==='notification');
     assert.equal(notices.length,mode==='default'||failed?0:1);
@@ -116,7 +89,7 @@ export async function createAgentSession(options){
     if(notices.length)assert.equal(transcripts[0].session_entry_id,notices[0].id);
     assert.ok(messages.find(message=>message.message==='agent_ready')?.session?.file,'native session reference is reported');
     if(failed){
-        assert.match(stderr,/injected notification write failure/);
+        assert.match(adapter.stderr(),/injected notification write failure/);
         assert.ok(messages.some(m=>m.message==='agent_failed'));
         assert.ok(!messages.some(m=>m.message==='agent_released'));
         if(mode.startsWith('idle_'))assert.ok(messages.some(m=>m.message==='adapter_capability_gap'&&m.capability==='notification'&&m.status==='failed'));

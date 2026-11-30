@@ -12,7 +12,7 @@ fn report_freeze(process: &crate::runtime::backends::filesystem::process::Proces
 
 #[test]
 fn process_freeze_thaw_stops_and_resumes_writer() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
@@ -44,7 +44,7 @@ fn process_freeze_thaw_stops_and_resumes_writer() {
 
 #[test]
 fn process_group_fallback_freezes_and_reports_mechanism() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());

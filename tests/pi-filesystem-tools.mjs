@@ -1,17 +1,18 @@
+import {tempRoot, piRoot} from './control-plane-fixture.mjs';
 import fs from 'node:fs';
 import {join} from 'node:path';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
-import {wrapToolDefinition} from '../../pi/packages/coding-agent/src/core/tools/tool-definition-wrapper.ts';
+const {wrapToolDefinition} = await import(`${piRoot}/packages/coding-agent/src/core/tools/tool-definition-wrapper.ts`);
 import {spawn,execFileSync} from 'node:child_process';
 import {connect} from 'node:net';
 import {executionMessages, operationBody, writeExecution} from '../instrumentation/pi/execution-wire.ts';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
-const {detectSupportedImageMimeType}=require('../../pi/packages/coding-agent/src/utils/mime.ts');
+const {detectSupportedImageMimeType}=require(`${piRoot}/packages/coding-agent/src/utils/mime.ts`);
 async function fixture(t,workspace){
- const root=fs.mkdtempSync('/tmp/ascout-tools-');
+ const root=tempRoot('ascout-tools-');
  for(const name of ['plans','workspace','view'])fs.mkdirSync(join(root,name));
  const cwd=workspace??join(root,'workspace'),socket=join(root,'plans','cmd.sock');
  const stage=join(root,'mount-root');

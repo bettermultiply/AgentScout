@@ -107,14 +107,10 @@ fn assert_layout_is_separate(backend: &FilesystemBackend, workspace: &Path) {
 }
 
 fn run_btrfs_layout_test(test_name: &str, flatten_entry_limit: usize) {
-    if !priv_enabled() {
-        eprintln!("SKIP {test_name}: ASCOUT_PRIV_TESTS != 1");
-        return;
-    }
     assert_eq!(
         unsafe { libc::geteuid() },
         0,
-        "{test_name}: ASCOUT_PRIV_TESTS=1 requires root for the btrfs data plane"
+        "{test_name}: requires root for the btrfs data plane"
     );
     let state_base = priv_state_root();
     let fs_type = path_fs_type(&state_base);
@@ -143,25 +139,24 @@ fn run_btrfs_layout_test(test_name: &str, flatten_entry_limit: usize) {
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn priv_btrfs_chain_layout() {
     run_btrfs_layout_test("priv_btrfs_chain_layout", 0);
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn priv_btrfs_flatten_layout() {
     run_btrfs_layout_test("priv_btrfs_flatten_layout", usize::MAX);
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn priv_btrfs_mixed_generations() {
-    if !priv_enabled() {
-        eprintln!("SKIP priv_btrfs_mixed_generations: ASCOUT_PRIV_TESTS != 1");
-        return;
-    }
     assert_eq!(
         unsafe { libc::geteuid() },
         0,
-        "priv_btrfs_mixed_generations: ASCOUT_PRIV_TESTS=1 requires root for the btrfs data plane"
+        "priv_btrfs_mixed_generations: requires root for the btrfs data plane"
     );
     let state_base = priv_state_root();
     let fs_type = path_fs_type(&state_base);

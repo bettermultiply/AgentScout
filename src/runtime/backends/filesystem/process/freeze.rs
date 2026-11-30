@@ -72,38 +72,6 @@ impl Processes {
         }
     }
 
-    #[cfg(test)]
-    pub fn terminate(&self, environment_id: &str) -> Result<(), BackendError> {
-        let process = match self.process(environment_id) {
-            Ok(process) => process,
-            Err(_) => return Ok(()),
-        };
-        if let Some(path) = &process.cgroup_path {
-            let kill = path.join("cgroup.kill");
-            if kill.exists() {
-                fs::write(&kill, "1").map_err(error)?;
-            } else if unsafe { libc::kill(-process.process_group, libc::SIGKILL) } != 0 {
-                let value = std::io::Error::last_os_error();
-                if value.raw_os_error() != Some(libc::ESRCH) {
-                    return Err(error(value));
-                }
-            }
-        } else if unsafe { libc::kill(-process.process_group, libc::SIGKILL) } != 0 {
-            let value = std::io::Error::last_os_error();
-            if value.raw_os_error() != Some(libc::ESRCH) {
-                return Err(error(value));
-            }
-        }
-        // A descendant that created its own session can escape the group; its
-        // mount namespace is still the branch one and must not outlive the
-        // environment. The duplicated namespace fd keeps this inode from being
-        // reused while the sweep scans /proc.
-        if process.namespace_fd.is_some() {
-            super::signal_namespace_processes(process.mount_namespace, libc::SIGKILL)?;
-        }
-        Ok(())
-    }
-
     pub fn stop(&self, environment_id: &str) -> Result<(), BackendError> {
         let process = self
             .processes
@@ -221,12 +189,6 @@ impl Processes {
             process_group: process.process_group,
             cgroup_path: process.cgroup_path.clone(),
             mount_namespace: process.mount_namespace,
-            #[cfg(test)]
-            namespace_fd: process
-                .namespace_fd
-                .as_ref()
-                .map(|fd| fd.try_clone().map_err(error))
-                .transpose()?,
         })
     }
 }
@@ -235,6 +197,4 @@ struct AgentProcessRef {
     process_group: libc::pid_t,
     cgroup_path: Option<PathBuf>,
     mount_namespace: u64,
-    #[cfg(test)]
-    namespace_fd: Option<OwnedFd>,
 }

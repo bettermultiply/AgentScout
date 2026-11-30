@@ -27,19 +27,10 @@ pub(crate) struct ReplayJournal {
     entries: Vec<JournalEntry>,
     seen: BTreeSet<(PathBuf, String)>,
     copy_warnings: usize,
-    fail_rollback: bool,
 }
 
 impl ReplayJournal {
-    #[cfg(test)]
     pub(crate) fn new(root: PathBuf) -> Result<Self, BackendError> {
-        Self::new_with_rollback_failure(root, false)
-    }
-
-    pub(crate) fn new_with_rollback_failure(
-        root: PathBuf,
-        fail_rollback: bool,
-    ) -> Result<Self, BackendError> {
         reset_dir(&root)?;
         fs::create_dir_all(root.join("backups")).map_err(error)?;
         Ok(Self {
@@ -47,7 +38,6 @@ impl ReplayJournal {
             entries: Vec::new(),
             seen: BTreeSet::new(),
             copy_warnings: 0,
-            fail_rollback,
         })
     }
 
@@ -78,12 +68,6 @@ impl ReplayJournal {
 
     pub(crate) fn rollback(mut self) -> (Vec<String>, usize) {
         let mut failures = Vec::new();
-        if self.fail_rollback {
-            for entry in self.entries.drain(..).rev() {
-                failures.push(format!("{}: injected rollback failure", entry.relative));
-            }
-            return (failures, self.copy_warnings);
-        }
         for entry in self.entries.drain(..).rev() {
             let target = match replay_path(&entry.upper, &entry.relative) {
                 Ok(target) => target,
@@ -211,15 +195,8 @@ pub(crate) fn replay_delta(
     source_maps: &[View],
     journal: &mut ReplayJournal,
     target_upper: &Path,
-    fail_after: Option<usize>,
 ) -> Result<(), BackendError> {
-    let mut applied = 0usize;
     let mut apply = |path: &str, node: &Node| -> Result<(), BackendError> {
-        if fail_after == Some(applied) {
-            return Err(BackendError::new(format!(
-                "injected replay failure before operation {applied} at {path}"
-            )));
-        }
         for parent in ancestors(path).into_iter().rev() {
             if !path_exists(&target_upper.join(&parent)) {
                 journal.record(target_upper, &parent)?;
@@ -232,9 +209,7 @@ pub(crate) fn replay_delta(
         if !unchanged_directory {
             journal.record(target_upper, path)?;
         }
-        let result = replay_node(root, path, node, source_maps);
-        applied += 1;
-        match result {
+        match replay_node(root, path, node, source_maps) {
             Ok(_) => Ok(()),
             Err(value) => Err(BackendError::new(format!(
                 "replay failed at {path}: {value}"

@@ -1752,8 +1752,10 @@ impl SpeculativeTree {
     }
 
     pub fn progress(&mut self, _capabilities: &RuntimeCapabilities) -> io::Result<ControlActions> {
-        let mut actions = ControlActions::default();
-        self.check_command_deadlines()?;
+        let mut actions = ControlActions {
+            commands: self.check_command_deadlines()?,
+            ..Default::default()
+        };
         if self.is_stopping() {
             actions.commands.extend(self.shutdown_cleanup()?);
         } else {

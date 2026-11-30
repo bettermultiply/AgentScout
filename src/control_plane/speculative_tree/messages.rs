@@ -562,10 +562,11 @@ impl SpeculativeTree {
         self.record_session_interruption(Some(branch_id), "Branch released");
         let branch = self.branch_mut(branch_id)?;
         branch.active_actions.clear();
+        branch.startup_deadline = None;
         if branch.execution_state.agent != AgentExecutionState::Released {
             branch.execution_state.agent = AgentExecutionState::Stopped;
         }
-        self.branch_mut(branch_id)?.execution_state.turn_active = false;
+        branch.execution_state.turn_active = false;
         Ok(vec![])
     }
 
@@ -573,8 +574,9 @@ impl SpeculativeTree {
         self.record_session_interruption(Some(branch_id), "Agent session released");
         let branch = self.branch_mut(branch_id)?;
         branch.active_actions.clear();
+        branch.startup_deadline = None;
         branch.execution_state.agent = AgentExecutionState::Released;
-        self.branch_mut(branch_id)?.execution_state.turn_active = false;
+        branch.execution_state.turn_active = false;
         Ok(vec![])
     }
 
@@ -611,7 +613,7 @@ impl SpeculativeTree {
         self.handle_branch_failed(branch, reason)
     }
 
-    fn handle_branch_failed(
+    pub(super) fn handle_branch_failed(
         &mut self,
         branch_id: &str,
         reason: String,

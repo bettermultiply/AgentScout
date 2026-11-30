@@ -11,7 +11,7 @@
 - `partial_accept_unverified_workspace`：配合 `require_authority_review` 与 `partial_accept_salvage`，允许已改动工作区但缺少有效验证证据的候选仅移交工作区 `Salvage + Discard` 通知（不开放直接 `Promote`）。
 - `skip_authority_after_independent_verification`：对已识别且成功完成的非外部工作区验证命令，令 `launch` 返回 `false` 跳过冗余权威调用。
 
-**成对实验规范**：每个对比组复制至独立临时目录修改参数并通过 `--policy "$root/policy.yaml"` 启动，固定任务、seed、fake-model/模型与顺序交替运行多轮；本地离线验证入口为 `python3 -m py_compile assets/policy/coding/decisions.py`、`cargo check`、`node --test tests/coding-policy-e2e.mjs` 与 `tests/policy-ablation-fixture.mjs`。
+**成对实验规范**：每个对比组复制至独立临时目录修改参数并通过 `--policy "$root/policy.yaml"` 启动，固定任务、seed、fake-model/模型与顺序交替运行多轮；本地离线验证入口为 `python3 -m py_compile assets/policy/coding/decisions.py`、`cargo check` 与 `node --test tests/coding-policy-e2e.mjs`。
 
 ## 2. 遥测统计与当前实验边界
 

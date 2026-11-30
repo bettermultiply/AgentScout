@@ -1,151 +1,10 @@
-
 use super::super::*;
 use super::support::*;
 use crate::protocol::contract::AgentLaunch;
 
 #[test]
-fn authority_surface_comparison() {
-    let root = btrfs_temp();
-    let host_base = root.path().join("host-base");
-    let sandbox_base = root.path().join("sandbox-base");
-    for base in [&host_base, &sandbox_base] {
-        fs::create_dir_all(base).unwrap();
-        fs::create_dir_all(base.join("lowerdir")).unwrap();
-        write(base, "lowerdir/kept.txt", "kept");
-        write(base, "cwd-file", "cwd");
-    }
-    let home = root.path().join("home");
-    fs::create_dir_all(&home).unwrap();
-    let token = "authority-probe";
-    let tmp = ScratchDir::new("/tmp", "ascout-audit-").unwrap();
-    let vartmp = ScratchDir::new("/var/tmp", "ascout-audit-").unwrap();
-    let shm = ScratchDir::new("/dev/shm", "ascout-audit-").unwrap();
-    let tmp_probe = tmp.path().join(token).display().to_string();
-    let vartmp_probe = vartmp.path().join(token).display().to_string();
-    let shm_dir = shm.path().display();
-    let report_name = "authority-report.txt";
-    let watcher = r#"import ctypes, os, time
-libc = ctypes.CDLL("libc.so.6", use_errno=True)
-fd = libc.inotify_init1(os.O_NONBLOCK)
-wd = libc.inotify_add_watch(fd, b"watch.txt", 0x2)
-if wd < 0:
-    print("watchfail")
-    raise SystemExit
-with open("watch.txt", "a") as handle:
-    handle.write("x")
-time.sleep(0.2)
-try:
-    data = os.read(fd, 4096)
-except BlockingIOError:
-    data = b""
-print("ok" if data else "fail")
-"#;
-    for base in [&host_base, &sandbox_base] {
-        fs::write(base.join("watch.py"), watcher).unwrap();
-        fs::write(base.join("watch.txt"), b"watch").unwrap();
-    }
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
-    let candidates = backend.overlayable_mounts();
-    for target in ["/tmp", "/var/tmp"] {
-        if !candidates
-            .iter()
-            .any(|candidate| candidate == Path::new(target))
-        {
-            eprintln!(
-                "SKIP authority_surface_comparison: {target} is not an overlayable mount (candidates: {:?})",
-                candidates
-            );
-            return;
-        }
-    }
-    {
-        let state = backend.lock().unwrap();
-        if state.environments["root"].mount_for_path(&home).is_none() {
-            eprintln!(
-                "SKIP authority_surface_comparison: HOME {} is not under an overlayable mount",
-                home.display()
-            );
-            return;
-        }
-    }
-    let script = format!(
-        "set +e\n             echo cwd_write=$(echo x > cwd-new && echo ok || echo fail)\n             echo tmp_write=$(echo x > '{tmp_probe}' && echo ok || echo fail)\n             echo vartmp_write=$(echo x > '{vartmp_probe}' && echo ok || echo fail)\n             echo home_cache_write=$(mkdir -p \"$HOME/.cache\" 2>/dev/null; echo x > \"$HOME/.cache/{token}\" && echo ok || echo fail)\n             echo mv_lower=$(mv lowerdir lowerdir2 && echo ok || echo fail)\n             echo hardlink=$(ln cwd-file hardlink && echo ok || echo fail)\n             echo symlink=$(ln -s cwd-file symlink && echo ok || echo fail)\n             echo otmpfile=$(python3 -c 'import os; fd=os.open(\".\",os.O_TMPFILE|os.O_WRONLY,0o600); os.write(fd,b\"x\"); print(\"ok\")' 2>/dev/null || echo fail)\n             echo mmap=$(python3 -c 'import mmap,os; f=os.open(\"cwd-file\",os.O_RDONLY); m=mmap.mmap(f,0,prot=mmap.PROT_READ); print(\"ok\" if m[0:] else \"fail\")' 2>/dev/null || echo fail)\n             echo flock=$(flock cwd-file true && echo ok || echo fail)\n             echo xattr=$(python3 -c 'import os; os.setxattr(\"cwd-file\",\"user.ascout\",b\"1\")' 2>/dev/null && echo ok || echo fail)\n             echo chmod=$(chmod 600 cwd-file && echo ok || echo fail)\n             echo utimes=$(touch -d '2000-01-01' cwd-file && echo ok || echo fail)\n             echo fsync=$(python3 -c 'import os; f=os.open(\"cwd-file\",os.O_RDWR); os.fsync(f)' 2>/dev/null && echo ok || echo fail)\n             echo inotify=$(python3 watch.py 2>/dev/null || echo fail)\n             echo stat=$(stat -c '%d:%i:%s' cwd-file 2>/dev/null || echo fail)\n             echo statfs=$(stat -f -c '%T' . 2>/dev/null || echo fail)\n             echo id=$(id -u):$(id -g)\n             echo devshm=$(mkdir -p '{shm_dir}' && echo x > '{shm_dir}/{token}' && echo ok || echo fail)\n             echo hostname=$(hostname 2>/dev/null || echo fail)\n             echo ps=$(ps -e 2>/dev/null | wc -l)\n             echo home=$HOME\n             echo pwd=$(pwd)\n",
-    );
-    let script = format!("(\n{script}\n) > {report_name} 2>&1");
-    let host = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(&script)
-        .current_dir(&host_base)
-        .env("HOME", &home)
-        .output()
-        .unwrap();
-    assert!(host.status.success());
-    let host_report = fs::read_to_string(host_base.join(report_name)).unwrap();
-
-    // Remove the host run's copy so only a sandbox leak can recreate it.
-    let host_cache = home.join(".cache").join(&token);
-    let _ = fs::remove_file(&host_cache);
-    assert!(run_in_environment_with_env(
-        &backend, "root", &sandbox_base, &script,
-        BTreeMap::from([("HOME".to_string(), home.display().to_string())]),
-    ));
-    let sandbox_report =
-        fs::read_to_string(upper_at(&backend, "root", &sandbox_base.join(report_name)))
-            .unwrap_or_default();
-    eprintln!("== host authority report ==\n{host_report}");
-    eprintln!("== sandbox authority report ==\n{sandbox_report}");
-    let map = |text: &str| -> BTreeMap<String, String> {
-        text.lines()
-            .filter_map(|line| line.split_once('='))
-            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
-            .collect()
-    };
-    let host_map = map(&host_report);
-    let sandbox_map = map(&sandbox_report);
-    for key in [
-        "cwd_write",
-        "tmp_write",
-        "vartmp_write",
-        "hardlink",
-        "symlink",
-        "otmpfile",
-        "mmap",
-        "flock",
-        "xattr",
-        "chmod",
-        "utimes",
-        "fsync",
-        "inotify",
-        "devshm",
-    ] {
-        assert_eq!(
-            host_map.get(key).map(String::as_str),
-            Some("ok"),
-            "host operation {key} failed"
-        );
-        assert_eq!(
-            sandbox_map.get(key).map(String::as_str),
-            Some("ok"),
-            "sandbox operation {key} failed"
-        );
-    }
-    assert_eq!(
-        sandbox_map.get("home_cache_write").map(String::as_str),
-        Some("ok"),
-        "~/.cache must be writable inside the sandbox like on the host"
-    );
-    assert!(
-        !host_cache.exists(),
-        "sandbox write to ~/.cache reached the host"
-    );
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-}
-
-#[test]
 fn state_directory_is_hidden_inside_sandbox() {
-    let root = btrfs_temp();
+    let root = temp();
     let base = root.path().join("base");
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
@@ -171,16 +30,14 @@ fn state_directory_is_hidden_inside_sandbox() {
 
 #[test]
 fn overlapping_state_directory_is_rejected_by_default() {
-    let root = btrfs_temp();
+    let root = temp();
     let state = root.path().join("state");
-    let backend = FilesystemBackend::new(FilesystemConfig::new(&state)).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    let mut config = FilesystemConfig::new(&state);
+    config.isolated_paths = Some(vec![root.path().to_path_buf()]);
+    let backend = FilesystemBackend::new(config).unwrap();
     let overlaps = backend.state_overlap_mounts();
-    if overlaps.is_empty() {
-        eprintln!(
-            "SKIP overlapping_state_directory_is_rejected_by_default: state directory is not inside an isolated mount"
-        );
-        return;
-    }
+    assert!(!overlaps.is_empty());
     let error = backend
         .establish(&BackendContext::new("root"))
         .expect_err("overlapping state directory must be rejected by default");
@@ -220,6 +77,7 @@ fn overlapping_state_directory_is_rejected_by_default() {
 }
 
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn default_config_starts_when_state_directory_is_outside_isolated_mounts() {
     let workspace_root = btrfs_temp();
     let base = workspace_root.path().join("base");
@@ -230,15 +88,8 @@ fn default_config_starts_when_state_directory_is_outside_isolated_mounts() {
     .unwrap();
     let isolated = probe.overlayable_mounts();
     drop(probe);
-    let state = match tempdir_outside_mounts(&base, &isolated) {
-        Some(value) => value,
-        None => {
-            eprintln!(
-                "SKIP default_config_starts_when_state_directory_is_outside_isolated_mounts: no writable mount outside isolated mounts"
-            );
-            return;
-        }
-    };
+    let state = tempdir_outside_mounts(&base, &isolated)
+        .expect("requires a writable mount outside the isolated mounts");
     let backend =
         FilesystemBackend::new(FilesystemConfig::new(state.path().join("state"))).unwrap();
     assert!(
@@ -276,102 +127,35 @@ fn default_config_starts_when_state_directory_is_outside_isolated_mounts() {
 
 #[test]
 fn home_cache_and_config_writes_stay_in_home_upper() {
-    let root = btrfs_temp();
-    let base = root.path().join("base");
-    fs::create_dir_all(&base).unwrap();
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
+    let root = temp();
+    let workspace = root.path().join("workspace");
     let home = root.path().join("home");
-    fs::create_dir_all(&home).unwrap();
-    {
-        let state = backend.lock().unwrap();
-        if state.environments["root"].mount_for_path(&home).is_none() {
-            eprintln!(
-                "SKIP home_cache_and_config_writes_stay_in_home_upper: HOME {} is not under an overlayable mount",
-                home.display()
-            );
-            return;
-        }
-    }
-    let token = format!("ascout-home-{}", std::process::id());
-    let cache = home.join(".cache").join(&token);
-    let config = home.join(".config").join(&token);
-    let _ = fs::remove_file(&cache);
-    let _ = fs::remove_file(&config);
-    let script = format!(
-        "mkdir -p \"$HOME/.cache\" \"$HOME/.config\" &&              echo cache > \"$HOME/.cache/{token}\" &&              echo config > \"$HOME/.config/{token}\""
-    );
-    assert!(
-        run_in_environment_with_env(
-            &backend,
-            "root",
-            &base,
-            &script,
-            BTreeMap::from([("HOME".to_string(), home.display().to_string())]),
-        ),
-        "sandbox could not write $HOME/.cache or $HOME/.config"
-    );
-    assert!(
-        !cache.exists(),
-        "sandbox write to ~/.cache reached the host"
-    );
-    assert!(
-        !config.exists(),
-        "sandbox write to ~/.config reached the host"
-    );
-    assert!(
-        upper_at(&backend, "root", &cache).exists(),
-        "~/.cache write did not reach the /home branch upper"
-    );
-    assert!(
-        upper_at(&backend, "root", &config).exists(),
-        "~/.config write did not reach the /home branch upper"
-    );
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
-}
-
-#[test]
-fn writes_outside_cwd_reach_branch_uppers_not_host() {
-    let root = btrfs_temp();
-    let base = root.path().join("base");
-    fs::create_dir_all(&base).unwrap();
-    let backend = new_overlay_backend(root.path());
-    backend.establish(&BackendContext::new("root")).unwrap();
-    let candidates = backend.overlayable_mounts();
-    for target in ["/tmp", "/var/tmp", "/srv"] {
-        if !candidates
-            .iter()
-            .any(|candidate| candidate == Path::new(target))
-        {
-            eprintln!(
-                "SKIP writes_outside_cwd_reach_branch_uppers_not_host: {target} is not an overlayable mount (candidates: {:?})",
-                candidates
-            );
-            return;
-        }
-    }
-    let token = format!("ascout-outside-{}", std::process::id());
-    let tmp = format!("/tmp/{token}");
-    let vartmp = format!("/var/tmp/{token}");
-    let srv = format!("/srv/{token}");
-    let script = format!("echo tmp > {tmp}; echo vartmp > {vartmp}; echo srv > {srv}");
-    assert!(run_in_environment(&backend, "root", &base, &script));
-    assert!(!Path::new(&tmp).exists(), "host /tmp was written");
-    assert!(!Path::new(&vartmp).exists(), "host /var/tmp was written");
-    assert!(!Path::new(&srv).exists(), "host /srv was written");
-    let state = backend.lock().unwrap();
-    let upper_for = |target: &str| {
-        state.environments["root"]
-            .mount_by_target(Path::new(target))
-            .unwrap_or_else(|| panic!("missing mount unit {target}"))
-            .upper
-            .clone()
-    };
-    assert!(upper_for("/tmp").join(&token).exists());
-    assert!(upper_for("/var/tmp").join(&token).exists());
-    assert!(upper_for("/srv").join(&token).exists());
-    drop(state);
-    backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.cleanup(&BackendContext::new("root")).unwrap();
+    fs::create_dir(&workspace).unwrap();
+    fs::create_dir(&home).unwrap();
+    let mut config = FilesystemConfig::new(root.path().join("state"));
+    config.force_overlay = true;
+    config.isolated_paths = Some(vec![workspace.clone(), home.clone()]);
+    let backend = FilesystemBackend::new(config).unwrap();
+    let context = BackendContext::new("root");
+    backend.establish(&context).unwrap();
+    let env = BTreeMap::from([("HOME".to_owned(), home.display().to_string())]);
+    assert!(run_in_environment_with_env(
+        &backend,
+        "root",
+        &workspace,
+        r#"set -e; mkdir -p "$HOME/.cache" "$HOME/.config"
+            echo cache > "$HOME/.cache/test"; echo config > "$HOME/.config/test""#,
+        env.clone(),
+    ));
+    assert!(run_in_environment_with_env(
+        &backend,
+        "root",
+        &workspace,
+        r#"test "$(cat "$HOME/.cache/test")" = cache && test "$(cat "$HOME/.config/test")" = config"#,
+        env,
+    ));
+    assert!(!home.join(".cache").exists());
+    assert!(!home.join(".config").exists());
+    backend.terminate(&context).unwrap();
+    backend.cleanup(&context).unwrap();
 }

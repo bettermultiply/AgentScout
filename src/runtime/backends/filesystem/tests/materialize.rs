@@ -1,10 +1,10 @@
 use super::super::*;
-use super::support::ScratchDir;
+use super::support::{run_in_environment, temp};
 
 #[test]
 fn materialize_final_view_permissions_types_and_retry() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = ScratchDir::new("/var/tmp", "materialize-").unwrap();
+    let root = temp();
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fs::write(workspace.join("file"), "before").unwrap();
@@ -13,24 +13,14 @@ fn materialize_final_view_permissions_types_and_retry() {
     fs::write(workspace.join("deleted/child"), "delete").unwrap();
     fs::create_dir(workspace.join("directory")).unwrap();
     fs::write(workspace.join("directory/kept"), "keep").unwrap();
-    let original = fs::metadata(workspace.join("file")).unwrap();
     let mut config = FilesystemConfig::new(root.path().join("state"));
     config.force_overlay = true;
     config.isolated_paths = Some(vec![workspace.clone()]);
     let backend = FilesystemBackend::new(config).unwrap();
     backend.establish(&BackendContext::new("authority")).unwrap();
-    let script = format!(
-        "printf after > '{0}/file'; chmod 600 '{0}/file'; chmod 700 '{0}/directory'; rm -r '{0}/deleted'; mkdir '{0}/new'; echo nested > '{0}/new/child'; ln -s file '{0}/link'",
-        workspace.display()
-    );
-    let output = backend
-        .run_test_command(
-            &BackendContext::new("authority"),
-            &["/bin/sh".into(), "-ec".into(), script],
-            &CancelHandle::default(),
-        )
-        .unwrap();
-    assert_eq!(output.exit_code, 0, "{}", output.stderr);
+    let script = "set -e; printf after > file; chmod 600 file; chmod 700 directory;
+                  rm -r deleted; mkdir new; echo nested > new/child; ln -s file link";
+    assert!(run_in_environment(&backend, "authority", &workspace, script));
     let outside = root.path().join("outside");
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("child"), "safe").unwrap();
@@ -46,8 +36,12 @@ fn materialize_final_view_permissions_types_and_retry() {
         0o600
     );
     assert_eq!(
-        fs::metadata(workspace.join("file")).unwrap().mtime_nsec(),
-        original.mtime_nsec()
+        fs::metadata(workspace.join("directory"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
     );
     assert_eq!(fs::read_to_string(outside.join("child")).unwrap(), "safe");
     assert_eq!(
@@ -71,7 +65,7 @@ fn materialize_final_view_permissions_types_and_retry() {
 
 #[test]
 fn materialize_resets_unpublished_overlay_with_nested_workspace() {
-    let root = ScratchDir::new("/var/tmp", "materialize-unpublished-").unwrap();
+    let root = temp();
     let home = root.path().join("home");
     let workspace = home.join("workspace");
     fs::create_dir_all(&workspace).unwrap();
@@ -84,37 +78,25 @@ fn materialize_resets_unpublished_overlay_with_nested_workspace() {
     backend.establish(&BackendContext::new("authority")).unwrap();
     backend.establish(&BackendContext::new("other")).unwrap();
     let run = |id, script| {
-        let output = backend
-            .run_test_command(
-                &BackendContext::new(id),
-                &[
-                    "/bin/sh".into(),
-                    "-ec".into(),
-                    script,
-                    "_".into(),
-                    home.display().to_string(),
-                ],
-                &CancelHandle::default(),
-            )
-            .unwrap();
-        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        let script = format!("set -e; set -- \"$PWD/..\"; {script}");
+        assert!(run_in_environment(&backend, id, &workspace, &script));
     };
     // Export rejects FIFOs. An unpublished mount must skip export altogether.
-    run("authority", r#"test "$(cat "$1/cache")" = host; echo branch > "$1/cache"; mkfifo "$1/fifo"; echo published > "$1/workspace/result""#.into());
-    run("authority", r#"test "$(cat "$1/cache")" = branch; test -p "$1/fifo""#.into());
-    run("other", r#"test "$(cat "$1/cache")" = host; test ! -e "$1/fifo"; test ! -e "$1/workspace/result""#.into());
+    run("authority", r#"test "$(cat "$1/cache")" = host; echo branch > "$1/cache"; mkfifo "$1/fifo"; echo published > "$1/workspace/result""#);
+    run("authority", r#"test "$(cat "$1/cache")" = branch; test -p "$1/fifo""#);
+    run("other", r#"test "$(cat "$1/cache")" = host; test ! -e "$1/fifo"; test ! -e "$1/workspace/result""#);
 
     backend.materialize_authority("authority").unwrap();
     assert_eq!(fs::read_to_string(workspace.join("result")).unwrap(), "published\n");
     assert_eq!(fs::read_to_string(home.join("cache")).unwrap(), "host");
     assert!(!home.join("fifo").exists());
-    run("authority", r#"test "$(cat "$1/cache")" = host; test ! -e "$1/fifo""#.into());
+    run("authority", r#"test "$(cat "$1/cache")" = host; test ! -e "$1/fifo""#);
 }
 
 #[test]
 fn materialize_partial_retry_skips_completed_opaque_directory() {
     use std::os::unix::fs::symlink;
-    let root = ScratchDir::new("/var/tmp", "materialize-").unwrap();
+    let root = temp();
     let view = root.path().join("view");
     let host = root.path().join("host");
     let package = root.path().join("package");
@@ -159,7 +141,7 @@ fn materialize_partial_retry_skips_completed_opaque_directory() {
 #[test]
 fn materialize_changes_unreadable_directory_mode_and_retries_without_following_symlink() {
     use std::os::unix::fs::{PermissionsExt, symlink};
-    let root = ScratchDir::new("/var/tmp", "materialize-permission-").unwrap();
+    let root = temp();
     let host = root.path().join("host");
     let package = root.path().join("package");
     let outside = root.path().join("outside");
@@ -230,7 +212,7 @@ fn materialize_changes_unreadable_directory_mode_and_retries_without_following_s
 #[test]
 fn materialize_writes_through_unreadable_parent_without_changing_its_mode_on_failure() {
     use std::os::unix::fs::PermissionsExt;
-    let root = ScratchDir::new("/var/tmp", "materialize-permission-").unwrap();
+    let root = temp();
     let host = root.path().join("host");
     let package = root.path().join("package");
     fs::create_dir_all(host.join("restricted")).unwrap();
@@ -273,7 +255,7 @@ fn materialize_writes_through_unreadable_parent_without_changing_its_mode_on_fai
 
 #[test]
 fn candidate_continues_after_parent_cleanup_and_publishes_without_old_delta_replay() {
-    let root = ScratchDir::new("/var/tmp", "materialize-candidate-").unwrap();
+    let root = temp();
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     let mut config = FilesystemConfig::new(root.path().join("state"));
@@ -282,37 +264,20 @@ fn candidate_continues_after_parent_cleanup_and_publishes_without_old_delta_repl
     config.isolated_paths = Some(vec![workspace.clone()]);
     let backend = FilesystemBackend::new(config).unwrap();
     backend.establish(&BackendContext::new("parent")).unwrap();
-    let run = |id: &str, script: &str| {
-        let result = backend
-            .run_test_command(
-                &BackendContext::new(id),
-                &[
-                    "sh".into(),
-                    "-ec".into(),
-                    format!("cd '{}'; {script}", workspace.display()),
-                ],
-                &CancelHandle::default(),
-            )
-            .unwrap();
-        assert_eq!(result.exit_code, 0, "{}", result.stderr);
-        result.stdout
-    };
+    let run = |id, script| assert!(run_in_environment(&backend, id, &workspace, script));
     run("parent", "echo inherited > a");
     backend.fork("parent", "candidate", &[]).unwrap();
     run("candidate", "echo candidate > b");
     backend.terminate(&BackendContext::new("parent")).unwrap();
     backend.cleanup(&BackendContext::new("parent")).unwrap();
-    assert_eq!(
-        run("candidate", "cat a; echo continued >> b"),
-        "inherited\n"
-    );
+    run("candidate", r#"test "$(cat a)" = inherited && echo continued >> b"#);
     backend.materialize_authority("candidate").unwrap();
     assert_eq!(
         fs::read_to_string(workspace.join("b")).unwrap(),
         "candidate\ncontinued\n"
     );
     fs::write(workspace.join("a"), "host next task").unwrap();
-    assert_eq!(run("candidate", "cat a; echo next > c"), "host next task");
+    run("candidate", r#"test "$(cat a)" = "host next task" && echo next > c"#);
     backend.materialize_authority("candidate").unwrap();
     assert_eq!(
         fs::read_to_string(workspace.join("a")).unwrap(),

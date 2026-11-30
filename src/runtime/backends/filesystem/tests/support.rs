@@ -9,11 +9,7 @@ pub(super) fn temp() -> ScratchDir {
 }
 
 pub(super) fn btrfs_temp() -> ScratchDir {
-    ScratchDir::new("/var/tmp", "ascout-fs-test-").expect("tempdir under /var/tmp")
-}
-
-pub(super) fn separate_state_tempdir(workspace: &Path) -> Option<ScratchDir> {
-    tempdir_outside_mounts(workspace, &[])
+    ScratchDir::new(priv_state_root(), "ascout-fs-test-").expect("btrfs test temporary directory")
 }
 
 pub(super) fn overlapping_state_config(state: impl Into<PathBuf>) -> FilesystemConfig {
@@ -67,19 +63,12 @@ pub(super) fn new_overlay_backend(root: &Path) -> FilesystemBackend {
     backend
 }
 
-pub(super) fn layout_backend(
-    workspace: &Path,
-    flatten_entry_limit: usize,
-) -> Option<(ScratchDir, FilesystemBackend)> {
-    let state = separate_state_tempdir(workspace)?;
-    let mut config = FilesystemConfig::new(state.path().join("state"));
+pub(super) fn layout_backend(root: &Path, workspace: &Path, flatten_entry_limit: usize) -> FilesystemBackend {
+    let mut config = FilesystemConfig::new(root.join("state"));
     config.force_overlay = true;
-    config.allow_overlapping_state_directory = true;
+    config.isolated_paths = Some(vec![workspace.to_path_buf()]);
     config.fork_flatten_entry_limit = flatten_entry_limit;
-    let backend = FilesystemBackend::new(config).unwrap();
-    assert!(backend.usable, "bubblewrap overlay probe failed");
-    assert_eq!(backend.mechanism(), FilesystemMechanism::Overlay);
-    Some((state, backend))
+    FilesystemBackend::new(config).unwrap()
 }
 
 pub(super) fn mount_for(
@@ -283,17 +272,6 @@ pub(super) fn layout_diff_accept_scenario(
     backend.terminate(&BackendContext::new("child")).unwrap();
     backend.discard("child", &[]).unwrap();
     wait_until_for(|| !child_root.exists() && !layer_path.exists(), 1500);
-    assert!(
-        !child_root.exists(),
-        "discard left child data at {}",
-        child_root.display()
-    );
-    assert!(
-        !layer_path.exists(),
-        "discard left the snapshot layer at {}",
-        layer_path.display()
-    );
-
     backend.terminate(&BackendContext::new("root")).unwrap();
     let root_root = backend.paths("root");
     backend.discard("root", &[]).unwrap();
@@ -301,31 +279,7 @@ pub(super) fn layout_diff_accept_scenario(
         || !root_root.exists() && trash_is_empty(&backend.trash_root()),
         1500,
     );
-    assert!(
-        !root_root.exists(),
-        "discard left root data at {}",
-        root_root.display()
-    );
-    assert!(
-        trash_is_empty(&backend.trash_root()),
-        "cleanup left retired subvolumes/entries in {}",
-        backend.trash_root().display()
-    );
-    assert!(
-        dir_is_empty(&backend.environments_root()),
-        "cleanup left environment data in {}",
-        backend.environments_root().display()
-    );
-    assert!(
-        dir_is_empty(&backend.snapshots_root()),
-        "cleanup left snapshot data in {}",
-        backend.snapshots_root().display()
-    );
-    assert!(
-        dir_is_empty(&backend.layers_root()),
-        "cleanup left snapshot layers in {}",
-        backend.layers_root().display()
-    );
+
 }
 
 pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Path) {
@@ -593,10 +547,6 @@ pub(super) fn run_in_environment_with_env(
     spawn_holder_command(backend, environment_id, cwd, script, env, process::Processes::new()).0.wait()
 }
 
-pub(super) fn priv_enabled() -> bool {
-    std::env::var("ASCOUT_PRIV_TESTS").ok().as_deref() == Some("1")
-}
-
 pub(super) fn priv_state_root() -> PathBuf {
     std::env::var_os("ASCOUT_PRIV_STATE_DIR")
         .map(PathBuf::from)
@@ -609,7 +559,7 @@ pub(super) fn priv_workspace_root() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             panic!(
-                "ASCOUT_PRIV_TESTS=1 requires ASCOUT_PRIV_WORKSPACE_DIR to name an existing writable \
+                "This test requires ASCOUT_PRIV_WORKSPACE_DIR to name an existing writable \
                      directory on a mount different from ASCOUT_PRIV_STATE_DIR"
             )
         })

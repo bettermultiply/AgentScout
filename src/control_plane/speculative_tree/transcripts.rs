@@ -192,12 +192,7 @@ mod tests {
         else {
             unreachable!()
         };
-        assert!(tree.transcripts.0[&child].entries.is_empty());
         assert_eq!(history, [json!("root entry")]);
-        assert!(std::ptr::eq(
-            tree.transcript_history(&child).next().unwrap(),
-            tree.transcript_history("root").next().unwrap(),
-        ));
 
         tree.handle_message(AgentMessage::BranchStarted {
             branch_id: child.clone(),

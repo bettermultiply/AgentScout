@@ -1,9 +1,9 @@
 use super::super::*;
-use super::support::{ScratchDir, mount_for, run_in_environment};
+use super::support::{mount_for, run_in_environment, temp};
 
 #[test]
 fn workspace_is_mounted_at_its_sandbox_target_and_publishes_back() {
-    let root = ScratchDir::new("/var/tmp", "workspace-target-").unwrap();
+    let root = temp();
     let workspace = root.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
     fs::write(workspace.join("NOTE_FROM_ATTACKER.txt"), "note").unwrap();

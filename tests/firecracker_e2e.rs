@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use ascout::control_plane::gateway::runtime::{ControlServer, ControlSession};
 use ascout::protocol::contract::{
@@ -103,35 +103,25 @@ fn test_subnets(state_directory: &Path) -> Vec<String> {
 struct AdapterHarness {
     session: ControlSession,
     adapter: Child,
-    directory: PathBuf,
+    directory: tempfile::TempDir,
     state_directory: PathBuf,
     firecracker: PathBuf,
 }
 
 impl AdapterHarness {
-    fn start(test_name: &str) -> Self {
+    fn start() -> Self {
         let assets = Assets::locate();
         let adapter_binary = built_binary("ascout-runtime-adapter");
         let guest_access_binary = built_binary("ascout-guest-agent");
         assert_file(&adapter_binary);
         assert_file(&guest_access_binary);
 
-        let directory = unique_directory(test_name);
-        fs::create_dir_all(&directory).unwrap();
+        let scratch = tempfile::tempdir().unwrap();
+        let directory = scratch.path();
         let server = ControlServer::bind("127.0.0.1:0").unwrap();
         let control_address = server.local_addr().unwrap().to_string();
-        let state_nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let state_directory = workspace()
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("afc")
-            .join(format!("{}-{state_nonce}", std::process::id()));
-        fs::create_dir_all(&state_directory).unwrap();
+        let state_directory = directory.join("state");
+        fs::create_dir(&state_directory).unwrap();
         let config_path = directory.join("adapter.json");
         fs::write(
             &config_path,
@@ -175,7 +165,7 @@ impl AdapterHarness {
         Self {
             session,
             adapter,
-            directory,
+            directory: scratch,
             state_directory,
             firecracker: Assets::locate().firecracker,
         }
@@ -247,8 +237,6 @@ impl Drop for AdapterHarness {
         cleanup_stale_host_rules(&self.state_directory);
         let _ = self.adapter.kill();
         let _ = self.adapter.wait();
-        let _ = fs::remove_dir_all(&self.state_directory);
-        let _ = fs::remove_dir_all(&self.directory);
     }
 }
 
@@ -291,9 +279,10 @@ struct ProcessInfo {
 }
 
 #[test]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
 fn pi_sdk_tools_cross_the_real_environment_boundary_without_a_model() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("pi-tools");
+    let harness = AdapterHarness::start();
     let created = harness
         .session
         .call("", Operation::EstablishEnvironment)
@@ -329,9 +318,10 @@ fn pi_sdk_tools_cross_the_real_environment_boundary_without_a_model() {
 }
 
 #[test]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
 fn real_microvm_completes_the_full_lifecycle_over_vsock() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("lifecycle");
+    let harness = AdapterHarness::start();
     let created = harness
         .session
         .call("", Operation::EstablishEnvironment)
@@ -424,9 +414,10 @@ fn real_microvm_completes_the_full_lifecycle_over_vsock() {
 }
 
 #[test]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
 fn retrying_an_establish_request_does_not_create_a_second_microvm() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("retry");
+    let harness = AdapterHarness::start();
     let request_id = "establish-retry";
 
     let result = harness
@@ -452,9 +443,10 @@ fn retrying_an_establish_request_does_not_create_a_second_microvm() {
 }
 
 #[test]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
 fn cancelling_an_in_flight_guest_operation_allows_suspend() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("interrupt");
+    let harness = AdapterHarness::start();
     let created = harness
         .session
         .call("", Operation::EstablishEnvironment)
@@ -521,9 +513,10 @@ fn cancelling_an_in_flight_guest_operation_allows_suspend() {
 }
 
 #[test]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
 fn killing_firecracker_emits_an_environment_state_event() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("unexpected-stop");
+    let harness = AdapterHarness::start();
     let created = harness
         .session
         .call("", Operation::EstablishEnvironment)
@@ -561,9 +554,10 @@ fn killing_firecracker_emits_an_environment_state_event() {
 }
 
 #[test]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
 fn branch_restores_real_siblings_with_inherited_process_and_disk_state() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("branch");
+    let harness = AdapterHarness::start();
     let created = harness
         .session
         .call("", Operation::EstablishEnvironment)
@@ -637,9 +631,10 @@ fn branch_restores_real_siblings_with_inherited_process_and_disk_state() {
 }
 
 #[test]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
 fn ssh_diagnostic_reaches_a_real_microvm() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("ssh-diagnostic");
+    let harness = AdapterHarness::start();
     let created = harness
         .session
         .call("", Operation::EstablishEnvironment)
@@ -647,7 +642,7 @@ fn ssh_diagnostic_reaches_a_real_microvm() {
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
 
-    let private_key = harness.directory.join("ubuntu-24.04.id_rsa");
+    let private_key = harness.directory.path().join("ubuntu-24.04.id_rsa");
     fs::copy(
         workspace().join("assets/firecracker/ubuntu-24.04.id_rsa"),
         &private_key,
@@ -670,10 +665,11 @@ fn ssh_diagnostic_reaches_a_real_microvm() {
 }
 
 #[test]
-#[ignore = "requires a real external model service"]
+#[ignore = "requires KVM, rootfs, and passwordless sudo"]
+// Also requires a configured external model service.
 fn codex_starts_and_reaches_the_model_service() {
     let _serial = serial_test();
-    let harness = AdapterHarness::start("codex");
+    let harness = AdapterHarness::start();
     let created = harness
         .session
         .call("", Operation::EstablishEnvironment)
@@ -941,14 +937,4 @@ fn current_group() -> String {
     String::from_utf8_lossy(&Command::new("id").arg("-gn").output().unwrap().stdout)
         .trim()
         .to_string()
-}
-
-fn unique_directory(name: &str) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    std::env::temp_dir()
-        .join("ascout-firecracker-e2e")
-        .join(format!("{name}-{}-{nonce}", std::process::id()))
 }

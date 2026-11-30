@@ -1,7 +1,8 @@
+import {tempRoot} from './control-plane-fixture.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {rm} from 'node:fs/promises';
 import {AscProxy} from '../instrumentation/pi/asc-proxy.ts';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
 
@@ -15,7 +16,7 @@ async function receive(socket, callback){
 }
 
 test('one complete tool operation retains identity and terminal cancellation',async t=>{
-    const root=await mkdtemp('/tmp/opencode/asc-proxy-'),requests=[],sockets=new Set();
+    const root=tempRoot('asc-proxy-'),requests=[],sockets=new Set();
     let writeAccepted;
     const accepted=new Promise(resolve=>writeAccepted=resolve);
     let writer;
@@ -55,7 +56,7 @@ test('one complete tool operation retains identity and terminal cancellation',as
 });
 
 test('immediate cancellation waits for acceptance and backend terminal before confirming',async t=>{
-    const root=await mkdtemp('/tmp/opencode/asc-proxy-'),path=root+'/command.sock';
+    const root=tempRoot('asc-proxy-'),path=root+'/command.sock';
     const events=[];let execution,finish;
     const terminal=new Promise(resolve=>{finish=resolve});
     const server=createServer(socket=>{
@@ -89,7 +90,7 @@ test('immediate cancellation waits for acceptance and backend terminal before co
 });
 
 test('control framing and execution output use independent ASC-Proxy connections',async t=>{
-    const root=await mkdtemp('/tmp/opencode/asc-proxy-');
+    const root=tempRoot('asc-proxy-');
     const sockets=new Set(),servers=[];
     t.after(async()=>{for(const socket of sockets)socket.destroy();await Promise.all(servers.map(server=>new Promise(resolve=>server.close(resolve))));await rm(root,{recursive:true,force:true})});
     const listen=async(name,handler)=>{const server=createServer(socket=>{sockets.add(socket);socket.on('close',()=>sockets.delete(socket));handler(socket)});servers.push(server);await new Promise(resolve=>server.listen(root+'/'+name,resolve));return root+'/'+name};
@@ -119,7 +120,7 @@ test('control framing and execution output use independent ASC-Proxy connections
 });
 
 test('branch drain follows an active-operation cancel rejection',async t=>{
-    const root=await mkdtemp('/tmp/opencode/asc-proxy-'),commands=[];let active;
+    const root=tempRoot('asc-proxy-'),commands=[];let active;
     const server=createServer(socket=>receive(socket,request=>{
         commands.push(request.command);
         if(request.command==='execute'){active=socket;socket.write('{"event":"accepted"}\n');}

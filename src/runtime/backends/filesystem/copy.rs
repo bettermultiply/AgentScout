@@ -11,30 +11,6 @@ use crate::runtime::backend::BackendError;
 
 const FICLONE: libc::c_ulong = 0x4004_9409;
 
-#[cfg(test)]
-thread_local! {
-    static CLONE_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
-    static CLONE_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_clone_failure_after(entries: Option<usize>) {
-    CLONE_FAIL_AFTER.with(|value| value.set(entries));
-    CLONE_ENTRIES.with(|value| value.set(0));
-}
-
-/// Clone on the caller's thread while thread-local failure injection is armed.
-pub(crate) fn clone_failure_requires_serial_execution() -> bool {
-    #[cfg(test)]
-    {
-        CLONE_FAIL_AFTER.with(|value| value.get().is_some())
-    }
-    #[cfg(not(test))]
-    {
-        false
-    }
-}
-
 pub(crate) fn staging_path(target: &Path) -> PathBuf {
     let name = target
         .file_name()
@@ -133,19 +109,6 @@ pub(crate) fn clone_upper_excluding(
         .collect();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
-        #[cfg(test)]
-        {
-            let count = CLONE_ENTRIES.with(|value| {
-                let next = value.get() + 1;
-                value.set(next);
-                next
-            });
-            if let Some(limit) = CLONE_FAIL_AFTER.with(|value| value.get())
-                && count >= limit
-            {
-                return Err(BackendError::new("injected clone failure"));
-            }
-        }
         let from = entry.path();
         let to = target.join(entry.file_name());
         if excluded.contains(&from) {

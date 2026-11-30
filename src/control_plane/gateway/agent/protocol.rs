@@ -140,11 +140,8 @@ pub enum AgentCommand {
     LocalPolicy {
         branch_id: String,
         policy_digest: String,
-        /// Shared Python runner, empty when all local decisions are declarative.
-        script: String,
+        /// Stateless filtering metadata compiled by the control plane.
         rules: Vec<Value>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy_model_grant: Option<crate::control_plane::policy::PolicyModelGrant>,
     },
     Prompt {
         branch_id: String,

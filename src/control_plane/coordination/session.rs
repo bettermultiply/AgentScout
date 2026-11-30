@@ -179,18 +179,11 @@ pub fn connected(
         .clone()
         .ok_or("authority missing")?;
     tree.record_runtime_state(&authority, RuntimeExecutionState::Ready)?;
-    let policy_model_grant = policy.policy_model_grant().cloned().and_then(|mut grant| {
-        grant.decisions.retain(|decision| Decision::INSTRUMENTATION.contains(decision));
-        (!grant.decisions.is_empty()).then_some(grant)
-    });
-    let script = policy.shared_script()?;
     Ok(vec![
         AgentCommand::LocalPolicy {
             branch_id: authority,
             policy_digest: policy.digest().into(),
-            script,
             rules: policy.instrumentation_rules(),
-            policy_model_grant,
         },
         command,
     ])
@@ -302,10 +295,6 @@ impl Session {
         }
     }
 
-    pub fn timer(&mut self, tree: &mut SpeculativeTree) -> io::Result<()> {
-        tree.check_command_deadlines()
-    }
-
     pub fn progress(
         &mut self,
         tree: &mut SpeculativeTree,
@@ -321,7 +310,7 @@ impl Session {
         }
         let progress =
             if self.model_changing || self.pending_model.is_some() {
-                ControlActions::default()
+                ControlActions { commands: tree.check_command_deadlines()?, ..Default::default() }
             } else {
                 tree.progress(capabilities)?
             };

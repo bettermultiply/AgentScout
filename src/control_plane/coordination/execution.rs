@@ -815,10 +815,7 @@ impl<'a> Task<'a, '_> {
                 }
                 _ => ControlActions::default(),
             },
-            Event::Timer => {
-                self.control.timer(self.tree)?;
-                ControlActions::default()
-            }
+            Event::Timer => ControlActions::default(),
             Event::Agent(message, _) => {
                 let message = match message {
                     Ok(Some(message)) => message,

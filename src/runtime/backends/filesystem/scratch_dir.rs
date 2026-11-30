@@ -173,15 +173,14 @@ fn remove_entry(path: &Path, mount: u64, btrfs: bool) -> io::Result<()> {
 
 #[cfg(test)]
 #[test]
+#[ignore = "requires privileged btrfs/mount environment"]
 fn scratch_cleanup_removes_readonly_snapshots_during_unwind() {
     let root = ScratchDir::new("/tmp", "ascout-scratch-regression-").unwrap();
     if !root.btrfs {
-        eprintln!("SKIP: /tmp is not btrfs");
-        return;
+        panic!("Unsupported fixture: /tmp is not btrfs");
     }
     if Command::new("btrfs").arg("version").output().is_err() {
-        eprintln!("SKIP: btrfs is unavailable");
-        return;
+        panic!("Unsupported fixture: btrfs is unavailable");
     }
     let run = ScratchDir::new(root.path(), "run-").unwrap();
     let path = run.path().to_owned();

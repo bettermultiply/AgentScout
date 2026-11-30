@@ -6,7 +6,7 @@ import * as telemetry from './telemetry.ts';
 import { loadModelRuntime } from './model-runtime.ts';
 import { createInterposer } from '../core/index.ts';
 import { SessionTree } from './session-tree.ts';
-import { Notifications, cleanLegacyNotification, cleanLegacyNotifications } from './notification.ts';
+import { Notifications } from './notification.ts';
 import { symlinkSync, renameSync, realpathSync, statSync, rmSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {AscProxy} from './asc-proxy.ts';
@@ -218,8 +218,15 @@ async function stopSession(branch) {
     ascProxy.unbind(branch);
     tree.stop(branch);tree.settle();
 }
+function publishToolResult(resultKey: string, result: ToolResultMessage) {
+    const checkpoint = checkpoints.get(resultKey);
+    if (checkpoint) checkpoint.result = result;
+    for (const resolve of resultWaiters.get(resultKey) ?? []) resolve(result);
+    resultWaiters.delete(resultKey);
+    return checkpoint;
+}
 function releaseCandidateWaiters(branch) {
-    for(const reject of candidateWaiters.get(branch)??[])reject(Error('Candidate cancelled while waiting for sibling result'));
+    for (const cancel of candidateWaiters.get(branch) ?? []) cancel();
     candidateWaiters.delete(branch);
 }
 function syncTranscript(branch) {
@@ -310,23 +317,7 @@ const reportPhase = (payload: Record<string, unknown>) => {
 };
 let policyModelRuntime;
 ascProxy.phase = reportPhase;
-const access = createInterposer({taskId,report,reportPhase,awaitAdmission:true,traceEvaluation:telemetry.evaluate,evaluate:(artifact, route, data, signal) => telemetry.evaluate(route.slice(route.lastIndexOf('/') + 1), 'python', async () => {
-    const decision = route.slice(route.lastIndexOf('/') + 1);
-    const grant = artifact.policy_model_grant;
-    if (!grant?.decisions.includes(decision)) return evaluatePolicyArtifact(artifact, route, data, signal);
-    const runtime = modelRuntime ?? await (policyModelRuntime ??= ModelRuntime.create());
-    return evaluatePolicyArtifact(artifact, route, data, signal, {
-        decision: route, models: grant.models, requests: grant.max_requests, timeoutMs: grant.timeout_ms,
-        complete: ((complete) => (...args) => telemetry.policyModel(() => complete(...args)))(piModelComplete({
-            getModel: runtime.getModel.bind(runtime),
-            complete: async (...args) => {
-                const response = await runtime.complete(...args);
-                telemetry.recordPolicyModelUsage(response.usage);
-                return response;
-            },
-        })),
-    });
-})});
+const access = createInterposer({taskId,report,reportPhase,awaitAdmission:true,traceEvaluation:telemetry.evaluate,evaluate:(artifact, route, data, signal) => telemetry.evaluate(route.slice(route.lastIndexOf('/') + 1), 'control-plane', async () => evaluatePolicyArtifact(artifact, route, data, signal))});
 const {gate, actions} = access;
 const key = (branch, operation) => JSON.stringify([branch,operation]);
 const text = value => typeof value==='string'?value:JSON.stringify(value);
@@ -536,11 +527,11 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     replacePredictedResults(branch, context.messages);
     for (const input of acceptanceInputs.get(branch) ?? []) {
         if (!context.messages.some(message => message.role === 'user' && message.content === input)) {
-            context.messages.push({role:'user', content:cleanLegacyNotification(input), timestamp:Date.now()});
+            context.messages.push({role:'user', content:input, timestamp:Date.now()});
         }
     }
     acceptanceInputs.delete(branch);
-    cleanLegacyNotifications(context.messages, tree.branches.get(branch).manager.getBranch());
+
     if (fork && branch === authority && !modelForks.has(branch)) {
         const session=sessions.get(branch);
         promotedRequests.set(context,{model:session.model,
@@ -608,7 +599,7 @@ function install(session,branch) {
         if (branch === authority && context.toolCall.name === 'bash' && !reusedToolResults.has(hookKey)
             && context.assistantMessage.content.filter(part => part.type === 'toolCall').length === 1
             && typeof args?.command === 'string' && /[;\n]|&&/.test(args.command)) {
-            const split = await access.inspectAdmission(point(args, false), 'bash_verification', 'verification_suffix');
+            const split = undefined;
             if (branch === authority && typeof split?.prefix === 'string' && typeof split?.verification === 'string'
                 && ['&&', ';', '\n'].includes(split.separator)
                 && args.command === split.prefix + split.separator + split.verification) {
@@ -663,11 +654,8 @@ function install(session,branch) {
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
         const details=previous?.details??context.result.details;
         const result={role:'toolResult',toolCallId:context.toolCall.id,toolName:context.toolCall.name,content:structuredClone(content),details:structuredClone(details),isError,timestamp:Date.now()};
-        const checkpoint=checkpoints.get(key(branch,context.toolCall.id));
+        const checkpoint = publishToolResult(resultKey, result);
         if(checkpoint){
-            checkpoint.result=result;
-            for(const resolve of resultWaiters.get(resultKey)??[])resolve(result);
-            resultWaiters.delete(resultKey);
             const execution=executionResults.get(resultKey);executionResults.delete(resultKey);
             const runtimeResult = execution?.result;
             const resultFields = runtimeResult && typeof runtimeResult === 'object' && !Array.isArray(runtimeResult) ? runtimeResult : {};
@@ -694,8 +682,8 @@ function install(session,branch) {
         if(event.type==='message_end'){
             if(event.message.role==='toolResult'){
                 const resultKey = key(branch,event.message.toolCallId);
-                const checkpoint=checkpoints.get(resultKey);
-                if(checkpoint)checkpoint.result=event.message;
+                // Pi also emits tool results for calls that never ran the tool hooks.
+                publishToolResult(resultKey, event.message);
                 reusedToolResults.delete(resultKey);
             }
             const queue=transcriptQueues.get(branch)??[];
@@ -907,18 +895,34 @@ async function handle(command) {
                     paired.push(result);
                 }
                 else {
-                    const sibling=checkpoints.get(key(command.parent_branch_id,part.id))?.result;
-                    if(sibling) paired.push(structuredClone(sibling));
-                     else paired.push(await new Promise((resolve,reject)=>{
-                         const resultKey=key(command.parent_branch_id,part.id);
-                         const pending=resultWaiters.get(resultKey)??[];
-                         const rejects=candidateWaiters.get(branch)??new Set();
-                         const done=value=>{rejects.delete(cancel);resolve(value)};
-                         const cancel=()=>{const index=pending.indexOf(done);if(index>=0)pending.splice(index,1);reject(Error('Candidate cancelled while waiting for sibling result'))};
-                         rejects.add(cancel);candidateWaiters.set(branch,rejects);
-                         pending.push(done);
-                        resultWaiters.set(resultKey,pending);
-                        if(closing||cancelled.has(command.branch_id))reject(Error('Candidate cancelled while waiting for sibling result'));
+                    const resultKey = key(command.parent_branch_id, part.id);
+                    const sibling = checkpoints.get(resultKey)?.result ?? parent.messages.findLast(
+                        message => message.role === 'toolResult' && message.toolCallId === part.id);
+                    if (sibling) {
+                        paired.push(structuredClone(sibling));
+                        continue;
+                    }
+                    paired.push(await new Promise<ToolResultMessage>((resolve, reject) => {
+                        const pending = resultWaiters.get(resultKey) ?? new Set();
+                        const cancels = candidateWaiters.get(branch) ?? new Set();
+                        const done = result => {
+                            cancels.delete(cancel);
+                            if (!cancels.size) candidateWaiters.delete(branch);
+                            resolve(result);
+                        };
+                        const cancel = () => {
+                            pending.delete(done);
+                            if (!pending.size) resultWaiters.delete(resultKey);
+                            reject(Error('Candidate cancelled while waiting for sibling result'));
+                        };
+                        if (closing || cancelled.has(branch)) {
+                            cancel();
+                            return;
+                        }
+                        pending.add(done);
+                        cancels.add(cancel);
+                        resultWaiters.set(resultKey, pending);
+                        candidateWaiters.set(branch, cancels);
                     }));
                 }
             }

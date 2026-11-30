@@ -690,11 +690,7 @@ impl FilesystemBackend {
         if chains.is_empty() {
             return Ok(());
         }
-        let worker_count = if clone_failure_requires_serial_execution() {
-            1
-        } else {
-            chains.len().min(MAX_FORK_WORKERS)
-        };
+        let worker_count = chains.len().min(MAX_FORK_WORKERS);
         if worker_count <= 1 {
             for chain in &chains {
                 let (result, timings) = self.run_fork_chain(chain);

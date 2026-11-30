@@ -94,40 +94,6 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
 }
 
 #[test]
-fn builtin_launch_never_schedules_python_and_falls_back_only_when_allowed() {
-    for mode in [LaunchMode::Eager, LaunchMode::Lazy, LaunchMode::Absent] {
-        let mut tree = selection_tree();
-        tree.local_policy_rules.insert("default".into(), Launch::Builtin(mode));
-        let caps = RuntimeCapabilities::default();
-        admit(&mut tree, "op", ActionKind::ModelInference);
-        let (select, _) = tree.progress(&caps).unwrap().operations.into_iter()
-            .find(|(_, work)| matches!(work, ControlOperation::Select(_))).unwrap();
-        let mut started = tree.complete_work(select, Ok(ControlResult::Selected(vec!["chance-1".into()]))).unwrap();
-        let (predict, _) = started.operations.iter()
-            .find(|(_, work)| matches!(work, ControlOperation::Predict(_))).unwrap();
-        let predict = *predict;
-        let progress = tree.progress(&caps).unwrap();
-        assert!(started.operations.iter().chain(&progress.operations)
-            .all(|(_, work)| !matches!(work, ControlOperation::Launch(_))));
-        started.commands.extend(progress.commands);
-        let executes = |cmd: &&AgentCommand| matches!(cmd,
-            AgentCommand::ResolvePending { outcome: Some(value), .. } if value["phase"] == "execute");
-        assert_eq!(started.commands.iter().filter(executes).count(), usize::from(mode == LaunchMode::Eager));
-        if mode != LaunchMode::Eager {
-            assert_eq!(tree.chances["chance-1"].authority, AuthorityState::NotRequested);
-        }
-        let mut settled = tree.complete_work(predict, Ok(ControlResult::Abstain(None))).unwrap();
-        if mode == LaunchMode::Absent {
-            assert_eq!(tree.chances["chance-1"].authority, AuthorityState::NotRequested);
-        }
-        settled.commands.extend(tree.progress(&caps).unwrap().commands);
-        assert_eq!(settled.commands.iter().filter(executes).count(), usize::from(mode == LaunchMode::Lazy));
-        assert_eq!(settled.commands.iter().filter(|cmd| matches!(cmd, AgentCommand::Abort { .. })).count(),
-            usize::from(mode == LaunchMode::Absent));
-    }
-}
-
-#[test]
 fn held_model_draft_is_validated_only_once_execution_stops() {
     for reason in [Some(BlockedReason::ExtentReached), Some(BlockedReason::EffectGate), None] {
         let mut tree = selection_tree();
@@ -228,6 +194,27 @@ fn late_model_candidate_is_validated_after_authority_continues() {
     assert_eq!(tree.branch_proposal(&candidate), Some(&proposal));
     assert_eq!(tree.candidate_model_fact(&candidate).unwrap().result, Some(json!({"candidate":"late"})));
 }
+#[test]
+fn candidate_startup_timeout_discards_candidate_without_failing_task() {
+    let mut tree = selection_tree();
+    admit(&mut tree, "op", ActionKind::ToolExecution);
+    tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
+    let AgentCommand::StartCandidate { branch_id: candidate, .. } =
+        tree.start_candidate("chance-1", json!("prediction")).unwrap()
+    else { unreachable!() };
+    // No BranchStarted arrives while the adapter waits for a sibling result.
+    tree.branches.get_mut(&candidate).unwrap().startup_deadline = Some(0);
+    assert_eq!(tree.next_deadline(), Some(0));
+
+    let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+    assert!(actions.commands.iter().any(|command| matches!(command,
+        AgentCommand::Discard { branch_id, .. } if branch_id == &candidate)));
+    assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
+    assert_eq!(tree.branches[&candidate].startup_deadline, None);
+    assert!(tree.authority_failure().is_none());
+    assert!(!tree.task_finishing());
+}
+
 #[test]
 fn terminal_model_inference_retires_its_deadline() {
     for status in [ActionStatus::Failed, ActionStatus::Cancelled] {
@@ -643,8 +630,8 @@ fn model_authority_arrival_discards_unselected_chance_and_releases_wait() {
 #[test]
 fn authority_continuation_waits_for_promotion_and_prunes_only_after_confirmation() {
     let mut tree = tree();
-    tree.workspace_root =
-        std::env::temp_dir().join(format!("ascout-continuation-{}", std::process::id()));
+    let workspace = tempfile::tempdir().unwrap();
+    tree.workspace_root = workspace.path().to_path_buf();
     tree.create_authority("authority", "").unwrap();
     tree.handle_message(AgentMessage::BranchStarted {
         branch_id: "authority".into(),
@@ -677,7 +664,10 @@ fn authority_continuation_waits_for_promotion_and_prunes_only_after_confirmation
         branch_id: winner.clone(),
     })
     .unwrap();
-    let commands = tree.accept_candidate(&winner).unwrap();
+    tree.bind_environment(&winner, "environment-winner".into()).unwrap();
+    tree.record_authority_outcome(&chance, json!("first"), None).unwrap();
+    let promote = request_promotion(&mut tree, &winner);
+    assert!(!tree.candidate_due(&sibling));
     assert_eq!(tree.authority_branch_id.as_deref(), Some("authority"));
     assert_eq!(tree.branches[&sibling].status, BranchStatus::Running);
     tree.queue_prompt("next".into());
@@ -686,7 +676,7 @@ fn authority_continuation_waits_for_promotion_and_prunes_only_after_confirmation
         command_id,
         generation,
         ..
-    } = &commands[0]
+    } = &promote
     else {
         unreachable!()
     };
@@ -762,37 +752,8 @@ fn unavailable_tool_result_discards_candidates_and_releases_parent() {
 #[test]
 fn authority_branch_failure_fails_the_run_without_discard() {
     let mut tree = tree();
-    tree.branches.insert(
-        "authority".into(),
-        BranchRecord {
-            active_actions: Default::default(),
-            action_facts: Default::default(),
-            speculation: Default::default(),
-            model_usage: Default::default(),
-            tool_finished_at_ms: Default::default(),
-            policy_state: Default::default(),
-            yielded_results: Default::default(),
-            yield_boundary_results: Default::default(),
-            deferred_validation: Default::default(),
-            extent_disposed: Default::default(),
-            branch_id: "authority".into(),
-            environment_id: Some("environment-authority".into()),
-            parent_branch_id: None,
-            role: BranchRole::Authority,
-            status: BranchStatus::Running,
-            generation: 1,
-            execution_position: Default::default(),
-            chance_id: None,
-            assumption_set: Vec::new(),
-            allow_promote: true,
-            yielded_action_ids: Default::default(),
-            version: 0,
-            prediction_version: 0,
-            startup_deadline: None,
-            cleanup_state: CleanupState::NotNeeded,
-            execution_state: Default::default(),
-        },
-    );
+    tree.insert_branch("authority", None, BranchRole::Authority, BranchStatus::Running, None, (None, None)).unwrap();
+    tree.branch_mut("authority").unwrap().environment_id = Some("environment-authority".into());
     tree.authority_branch_id = Some("authority".into());
 
     let commands = tree
@@ -810,37 +771,8 @@ fn authority_branch_failure_fails_the_run_without_discard() {
 #[test]
 fn archiving_branch_removes_only_its_transcript() {
     let mut tree = tree();
-    tree.branches.insert(
-        "candidate".into(),
-        BranchRecord {
-            active_actions: Default::default(),
-            action_facts: Default::default(),
-            speculation: Default::default(),
-            model_usage: Default::default(),
-            tool_finished_at_ms: Default::default(),
-            policy_state: Default::default(),
-            yielded_results: Default::default(),
-            yield_boundary_results: Default::default(),
-            deferred_validation: Default::default(),
-            extent_disposed: Default::default(),
-            branch_id: "candidate".into(),
-            environment_id: None,
-            parent_branch_id: Some("authority".into()),
-            role: BranchRole::Candidate,
-            status: BranchStatus::Discarded,
-            generation: 1,
-            execution_position: Default::default(),
-            chance_id: None,
-            assumption_set: Vec::new(),
-            allow_promote: true,
-            yielded_action_ids: Default::default(),
-            version: 0,
-            prediction_version: 0,
-            startup_deadline: None,
-            cleanup_state: CleanupState::Done,
-            execution_state: Default::default(),
-        },
-    );
+    tree.insert_branch("candidate", Some("authority".into()), BranchRole::Candidate, BranchStatus::Discarded, None, (None, None)).unwrap();
+    tree.branch_mut("candidate").unwrap().cleanup_state = CleanupState::Done;
     tree.authority_branch_id = Some("authority".into());
     let authority = json!({"role":"user", "content":"task"});
     tree.transcripts.append("authority".into(), authority.clone());
@@ -855,45 +787,16 @@ fn archiving_branch_removes_only_its_transcript() {
 
 #[test]
 fn late_or_duplicate_branch_started_is_ignored() {
-    let mut tree = tree();
     for (status, cleanup_state) in [
         (BranchStatus::Running, CleanupState::NotNeeded),
         (BranchStatus::Discarded, CleanupState::Pending),
         (BranchStatus::Discarded, CleanupState::Done),
         (BranchStatus::Discarded, CleanupState::Failed),
     ] {
-        tree.branches.insert(
-            "candidate".into(),
-            BranchRecord {
-                active_actions: Default::default(),
-                action_facts: Default::default(),
-                speculation: Default::default(),
-                model_usage: Default::default(),
-                tool_finished_at_ms: Default::default(),
-                policy_state: Default::default(),
-                yielded_results: Default::default(),
-                yield_boundary_results: Default::default(),
-                deferred_validation: Default::default(),
-                extent_disposed: Default::default(),
-                branch_id: "candidate".into(),
-                environment_id: Some("environment-candidate".into()),
-                parent_branch_id: None,
-                role: BranchRole::Candidate,
-                status,
-                generation: 1,
-
-                execution_position: Default::default(),
-                chance_id: None,
-                assumption_set: Vec::new(),
-                allow_promote: true,
-                yielded_action_ids: Default::default(),
-                version: 0,
-                prediction_version: 0,
-                startup_deadline: None,
-                cleanup_state,
-                execution_state: Default::default(),
-            },
-        );
+        let mut tree = tree();
+        tree.insert_branch("candidate", None, BranchRole::Candidate, status, None, (None, None)).unwrap();
+        tree.branch_mut("candidate").unwrap().environment_id = Some("environment-candidate".into());
+        tree.branch_mut("candidate").unwrap().cleanup_state = cleanup_state;
         let commands = tree
             .handle_message(AgentMessage::BranchStarted {
                 branch_id: "candidate".into(),

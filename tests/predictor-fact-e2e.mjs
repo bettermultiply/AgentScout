@@ -1,9 +1,8 @@
-import {spawnControl, runPath} from './control-plane-fixture.mjs';
+import {controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import http from 'node:http';
-import {spawn} from 'node:child_process';
+import {setTimeout as delay} from 'node:timers/promises';
 import {once} from 'node:events';
 
 const nestedModes = ['nested-full-accept', 'nested-full-reject', 'nested-part-accept', 'nested-part-reject'];
@@ -14,8 +13,13 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
     const multistep=mode!=='single';
     const selective=mode==='selective';
     const speculativeFirst=mode==='full'||mode==='part'||selective||nested;
-    const project=process.cwd(),root=fs.mkdtempSync('/tmp/opencode/predictor-fact-e2e-');
-    console.log('evidence',root);
+    const project=projectRoot,root=tempRoot('predictor-fact-e2e-');
+    let fake, control, finishCandidateInference;
+    t.after(async()=>{try{
+        if(selective)fs.writeFileSync(root+'/stop-writer','');
+        finishCandidateInference?.();
+        await control?.shutdown();
+    }finally{try{await fake?.close()}finally{fs.rmSync(root,{force:true,recursive:true})}}});
     for(const dir of ['workspace','pi','policy'])fs.mkdirSync(`${root}/${dir}`);
     const policyDir = new URL('../assets/policy/nle/', import.meta.url);
     let definition = fs.readFileSync(new URL('policy.yaml', policyDir), 'utf8');
@@ -92,12 +96,10 @@ def dispose(data, *, policy_config, capabilities):
         fs.mkdirSync(root+'/policy/'+path.split('/').slice(0,-1).join('/'),{recursive:true});
         fs.writeFileSync(root+'/policy/'+path,source);
     }
-    let requests=0, finishCandidateInference;
-    const fake=http.createServer((req,res)=>{
-        assert.equal(req.socket.remoteAddress,'127.0.0.1');
-        let body='';req.on('data',b=>body+=b);req.on('end',()=>{
-            fs.appendFileSync(root+'/requests.jsonl',body+'\n');
-            const request=JSON.parse(body),number=++requests;
+    let requests=0;
+    fake=await fakeOpenAI(async (_messages,request)=>{
+            fs.appendFileSync(root+'/requests.jsonl',JSON.stringify(request)+'\n');
+            const number=++requests;
             const steps=request.messages.filter(m=>m.role==='tool').length;
             const toolCall=(id,name,args)=>({tool_calls:[{index:0,id,type:'function',function:{name,arguments:JSON.stringify(args)}}]});
             const toolMessages=request.messages.filter(m=>m.role==='tool');
@@ -123,32 +125,24 @@ def dispose(data, *, policy_config, capabilities):
                 const first=speculativeFirst?steps<2:multistep?steps<5:number===1;
                 delta=first?toolCall(steps===0?'first-tool':`step-${steps+1}-${number}`,'nle_action',{action:4}):{content:'local fixture completed'};
             }
-            const chunk=(delta,finish_reason=null)=>({id:'fixture',object:'chat.completion.chunk',created:0,model:'fixture',choices:[{index:0,delta,finish_reason}]});
-            const respond=()=>{res.writeHead(200,{'content-type':'text/event-stream'});
-            res.write('data: '+JSON.stringify(chunk(delta))+'\n\n');
-            res.end('data: '+JSON.stringify(chunk({},delta.tool_calls?'tool_calls':'stop'))+'\n\ndata: [DONE]\n\n');};
-            if (nested && steps === 1 && request.model !== 'fast') setTimeout(respond, 1200);
-            else if(selective&&predicted&&steps===3)finishCandidateInference=respond;
-            else if(multistep&&!speculativeFirst)setTimeout(respond,1600);else respond();
-        });
-    });
-    await new Promise(r=>fake.listen(0,'127.0.0.1',r));
-    t.after(()=>{if(selective)fs.writeFileSync(root+'/stop-writer','');fake.closeAllConnections();fake.close()});
-    async function freePort(){const server=http.createServer();await new Promise(r=>server.listen(0,'127.0.0.1',r));const port=server.address().port;await new Promise(r=>server.close(r));return port;}
-    const port=await freePort(),runtimePort=await freePort();
-    fs.writeFileSync(root+'/models.json',JSON.stringify({providers:{fixture:{baseUrl:`http://127.0.0.1:${fake.address().port}/v1`,api:'openai-completions',apiKey:'local-fake',models:[{id:'fixture',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256}]}}}));
+            if (nested && steps === 1) await delay(1200);
+            else if(selective&&predicted&&steps===3) await new Promise(resolve=>{finishCandidateInference=resolve});
+            else if(multistep&&!speculativeFirst) await delay(1600);
+            return delta;
+    },{models:['fixture']});
+    const [port,runtimePort]=await Promise.all([freePort(),freePort()]);
+    writeModels(root+'/models.json',fake.port,{models:['fixture']});
     const filesystem=speculativeFirst
         ?{state_directory:root+'/fs-state',isolated_paths:[runPath(root,'workspace')],passthrough_rw:[root]}
         :undefined;
     fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'predictor-fact',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,action_delay_seconds:1,env_id:'NetHackScore-v0',filesystem}));
-    const argv=[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json','--thinking','off'];
-    fs.writeFileSync(root+'/command.json',JSON.stringify({argv,model_endpoint:`http://127.0.0.1:${fake.address().port}/v1`}));
-    const p=spawnControl(project+'/target/debug/ascout-control-plane',argv,{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});
-    for(const stream of [p.stdout,p.stderr])stream.on('data',b=>fs.appendFileSync(root+'/control.log',b));
-    const post=body=>fetch(`http://127.0.0.1:${port}/api/request`,{method:'POST',headers:{origin:`http://127.0.0.1:${port}`,'content-type':'application/json'},body:JSON.stringify(body)});
-    t.after(async()=>{if(p.exitCode===null){try{await post({action:'shutdown'})}catch{};await Promise.race([once(p,'exit'),new Promise(r=>{const timer=setTimeout(()=>{p.kill('SIGKILL');r()},5000);timer.unref()})])}});
+    const argv=[root,piRoot,root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json','--thinking','off'];
+    const p=spawnControl(testBinary,argv,{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});
+    const api=controlApi(port);
+    const post=({action,...fields})=>api.post(action,fields);
+    control=manageControl(p,api);
     const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];
-    async function wait(predicate,label){const end=Date.now()+30000;while(Date.now()<end){assert.equal(p.exitCode,null,'control plane exited: '+root);if(await predicate())return;await new Promise(r=>setTimeout(r,20))}assert.fail('timeout '+label+' '+root);}
+    const wait=(predicate,label)=>waitFor(()=>{if(fake.errors.length)throw fake.errors[0];assert.equal(p.exitCode,null,control.logs());return predicate()},label,30000);
     await wait(()=>events().some(e=>e.message==='branch_ready'),'Agent ready');
     const policyRecord = JSON.parse(fs.readFileSync(runPath(root, 'policy.json')));
     assert.deepEqual(policyRecord.parameters.select, {max_active_candidates: 4, order: 'fifo'});
@@ -275,6 +269,4 @@ def dispose(data, *, policy_config, capabilities):
             assert.equal(finalTree.branches.authority.environment_id,acceptanceBinding.source);
         }
     }
-    const result={outcome:'local fake-model E2E passed',multistep,requests,tool:tool?.action_id,tool_count:finished.filter(e=>e.action_kind==='tool_execution'&&e.status==='succeeded').length,model_started:started.filter(e=>e.action_kind==='model_inference').length,admissions:rows.filter(e=>e.message==='speculative_admission_request').length,candidates:rows.filter(e=>e.message==='branch_started'&&e.branch_id!=='authority').length,exit_code:p.exitCode,real_model_e2e:'not rerun; original failure retained'};
-    fs.writeFileSync(root+'/acceptance.json',JSON.stringify(result,null,2));console.log(JSON.stringify(result));
 });

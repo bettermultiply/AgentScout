@@ -34,7 +34,7 @@ cd /path/to/AgentScout-suit/AgentScout
 ## 3. 诊断清理与无特权脚本回归
 
 - **自动清理**：脚本在 `/var/tmp/ascout-priv-check.XXXXXXXX` 暂存日志，无论成功、失败或收到 `INT`/`TERM`/`HUP` 均只清理本次创建的临时目录（拒绝清理符号链接或挂载点）。
-- **无特权脚本回归**：`python3 scripts/test-priv-check.py`（加 `--reproduce` 可查看全场景调用记录）使用假命令与真实 `rustc --test` 交错输出验证脚本 24 项故障判别逻辑，无需 root 或 btrfs。
+- **无特权脚本回归**：`scripts/priv-check.sh` 的无特权路径应使用隔离环境验证，无需 root 或 btrfs。
 
 ## 已知边界
 

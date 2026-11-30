@@ -27,7 +27,6 @@
 ### 2.3 本地脚本与伪模型回归场景
 
 - **`examples/random-workload-provider.py` + `pi-tool`**：本地脚本模型搭配真实 `sleep` 命令与随机三选一（`example`/`true`/`false`），用于离线检查双候选竞争、`Promote` 取消旧 Parent 及 `Discard` 回退。
-- **`tests/benchmark-task.mjs`**：以本地 scripted SSE provider 驱动完整 `FS + Pi + control plane`，确定性覆盖 `match`、`mismatch`、`authority_first` 与 `fast_failure` 四类场景，并断言物化前宿主机工作区无泄漏写入。
 
 ### 2.4 TUI 操作与文字提示
 

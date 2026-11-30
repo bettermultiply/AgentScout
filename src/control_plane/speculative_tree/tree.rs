@@ -133,14 +133,6 @@ impl SpeculativeTree {
         });
     }
 
-    #[cfg(test)]
-    pub(crate) fn drain_observations(&mut self) -> Vec<ObservationContent> {
-        self.drain_events().into_iter().filter_map(|event| match event {
-            TreeEvent::Observation(content) => Some(content),
-            _ => None,
-        }).collect()
-    }
-
     pub fn drain_records(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.pending_records)
     }
@@ -177,6 +169,7 @@ impl SpeculativeTree {
             branch.yield_boundary_results = None;
         }
         if status.is_discarded() {
+            branch.startup_deadline = None;
             branch.policy_state.clear();
         }
         self.epoch += 1;
@@ -193,7 +186,6 @@ impl SpeculativeTree {
         if status == BranchStatus::Promoted {
             self.queue_settlement(id, true)?;
         } else if status == BranchStatus::Discarded {
-            self.branch_mut(id)?.startup_deadline = None;
             self.change_cleanup_state(id, CleanupState::Pending, reason)?;
         }
         Ok(())

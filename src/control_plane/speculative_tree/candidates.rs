@@ -490,48 +490,4 @@ impl SpeculativeTree {
         }
         Ok(commands)
     }
-
-    /// Accept a candidate: request the authority switch. The Chance becomes
-    /// `Accepted` only when the Agent confirms the promotion.
-    #[cfg(test)]
-    pub fn accept_candidate(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
-        let candidate = self
-            .branches
-            .get(branch_id)
-            .ok_or_else(|| invalid_input("candidate branch does not exist"))?
-            .clone();
-        if !candidate.allow_promote || candidate.role != BranchRole::Candidate || !candidate.is_decidable() {
-            return Err(invalid_input("branch is not a decidable candidate"));
-        }
-        if self.ancestor_assumptions_unresolved(&candidate) {
-            return Err(invalid_input(
-                "candidate has unconfirmed ancestor proposals",
-            ));
-        }
-        let old_authority = self
-            .authority_branch_id
-            .clone()
-            .ok_or_else(|| invalid_input("tree has no authority branch"))?;
-        if candidate.parent_branch_id.as_deref() != Some(&old_authority) {
-            return Err(invalid_input(
-                "candidate is not a child of current authority",
-            ));
-        }
-        if self
-            .branches
-            .values()
-            .any(|branch| branch.status == BranchStatus::Promoting)
-        {
-            return Err(invalid_input("a promotion is already in progress"));
-        }
-        if !self.branch(&old_authority)?.status.is_live_authority() {
-            return Err(invalid_input("current authority is not live"));
-        }
-        self.change_status(
-            branch_id,
-            BranchStatus::Promoting,
-            "Candidate accepted; promotion requested",
-        )?;
-        Ok(vec![self.make_promote_command(branch_id, None, false)?])
-    }
 }

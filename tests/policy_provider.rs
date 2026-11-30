@@ -1,7 +1,6 @@
 use ascout::control_plane::policy::{Decision, ModelCapability, ModelProviderProcess, PolicyEngine};
 use serde_json::json;
 use std::{
-    path::Path,
     sync::atomic::{AtomicBool, Ordering},
     time::Duration,
 };
@@ -23,11 +22,14 @@ def provider_test_effect(data, *, policy_config, capabilities):
 "#,
     );
     std::fs::write(directory.path().join("decisions.py"), source).unwrap();
+    let python = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|directory| directory.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 on PATH");
     let engine = PolicyEngine::new(
-        Path::new("/usr/bin/python3").into(),
+        std::path::absolute(&python).unwrap(),
         Duration::from_secs(1),
-    )
-    .unwrap();
+    ).unwrap();
     let policy = engine
         .compile(&directory.path().join("policy.yaml"))
         .unwrap();
@@ -68,7 +70,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
             .is_err()
     );
     let blocked = ModelProviderProcess {
-        executable: "/usr/bin/python3".into(),
+        executable: "python3".into(),
         arguments: vec!["-c".into(), "import time;time.sleep(60)".into()],
         environment: Default::default(),
     };
@@ -95,7 +97,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
     );
 
     let unavailable = ModelProviderProcess {
-        executable: "/usr/bin/false".into(),
+        executable: "false".into(),
         arguments: vec![],
         environment: Default::default(),
     };

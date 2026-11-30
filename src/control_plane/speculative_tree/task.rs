@@ -92,20 +92,6 @@ impl SpeculativeTree {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn materialization_failed(&self) -> bool {
-        self.task
-            .finishing()
-            .is_some_and(|task| matches!(task.materialization, Materialization::Failed))
-    }
-
-    #[cfg(test)]
-    pub(crate) fn exit_requested(&self) -> bool {
-        self.task
-            .finishing()
-            .is_some_and(|task| matches!(task.end, TaskEnd::Terminating { exit: true, .. }))
-    }
-
     pub(crate) fn retry_materialization(&mut self) {
         if let Some(FinishingTask {
             materialization: phase @ Materialization::Failed,

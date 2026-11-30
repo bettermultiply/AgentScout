@@ -3,7 +3,6 @@ import { ActionHold, BranchGate, type GateReason } from './waits.ts';
 type AdmitFilter = {
     readonly kind?: string;
     readonly names?: string | readonly string[];
-    readonly max_depth?: number;
 };
 
 type EffectMode = 'allow' | 'deny' | 'block' | 'stage' | 'simulate';
@@ -22,15 +21,7 @@ type PolicyRule = {
 
 export type PolicyArtifact = {
     readonly digest: string;
-    /** Shared Python runner, empty when all local decisions are declarative. */
-    readonly script: string;
     readonly rules: readonly PolicyRule[];
-    readonly policy_model_grant?: {
-        readonly decisions: readonly string[];
-        readonly models: readonly string[];
-        readonly max_requests: number;
-        readonly timeout_ms: number;
-    };
 };
 
 export type EvaluatePolicy = (
@@ -279,31 +270,19 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
     }
 
     function matchingRules(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState) {
-        const matches = ({kind, names, max_depth}: AdmitFilter) =>
+        const matches = ({kind, names}: AdmitFilter) =>
             (kind === undefined || kind === point.op.kind || (kind === 'tool' && point.actionKind === 'tool_execution'))
-            && (names === undefined || (typeof names === 'string' ? names === point.op.name : names.some(name => name === point.op.name)))
-            && (max_depth === undefined || state.assumption_depth < max_depth);
+            && (names === undefined || (typeof names === 'string' ? names === point.op.name : names.some(name => name === point.op.name)));
         return artifact.rules.filter(rule => rule.admit.include.some(matches) && !rule.admit.exclude.some(matches));
     }
 
-    function checkAdmission(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState, rule: PolicyRule, inspection?: string) {
-        return timed(point.branch, 'admit.check', point.actionId, () => evaluate(
-            artifact, `${rule.name}/admit.check`, {
-                op: point.op, state, contract_context: point.contractContext ?? {},
-                ...(inspection === undefined ? {} : {inspection}),
-            }, point.signal), rule.name);
-    }
-
-    async function localAdmission(point: ExecutionPoint, artifact: PolicyArtifact, state: BranchState) {
-        const rules = timedSync(point.branch, 'admit', point.actionId, () =>
-            traceEvaluation('admit', 'rules', () => matchingRules(point, artifact, state)));
-        for (const rule of rules) {
-            if (!rule.admit.check || await checkAdmission(point, artifact, state, rule) === true) return rule.name;
-        }
+    function localAdmission(point: ExecutionPoint, artifact: PolicyArtifact) {
+        return timedSync(point.branch, 'admit', point.actionId, () =>
+            traceEvaluation('admit', 'static-filter', () => matchingRules(point, artifact, {} as BranchState)[0]?.name));
     }
 
     function setPolicy(branch: string, artifact: PolicyArtifact) {
-        if (typeof artifact.digest !== 'string' || typeof artifact.script !== 'string' || !Array.isArray(artifact.rules)) {
+        if (typeof artifact.digest !== 'string' || !Array.isArray(artifact.rules)) {
             throw Error('Invalid local Policy artifact');
         }
         policies.set(branch, artifact);
@@ -319,9 +298,7 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
                 case 'local_policy': {
                     setPolicy(branch, {
                         digest: command.policy_digest as string,
-                        script: command.script as string,
                         rules: command.rules as PolicyArtifact['rules'],
-                        policy_model_grant: command.policy_model_grant as PolicyArtifact['policy_model_grant'],
                     });
                     return;
                 }
@@ -464,8 +441,9 @@ export function createInterposer({ taskId, report, reportPhase, evaluate, awaitA
 
             const admit = typeof point.admit === 'function' ? point.admit() : point.admit;
             const artifact = policies.get(owner);
+            const rule = artifact ? matchingRules(point, artifact, {} as BranchState)[0] : undefined;
             const ruleName = branch.allowPromote !== false && admit && artifact
-                ? await localAdmission(point, artifact, branch.state) : undefined;
+                ? rule?.name : undefined;
             const policyDigest = ruleName === undefined ? undefined : artifact!.digest;
             if (policyDigest === undefined && !point.collectYield?.()) return { kind: 'allow' };
             const facts = policyDigest === undefined ? undefined : typeof point.admissionFacts === 'function'

@@ -1,7 +1,8 @@
+import {tempRoot} from './control-plane-fixture.mjs';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp, readFile, readdir, rm, writeFile} from 'node:fs/promises';
+import {readFile, readdir, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {setTimeout as delay} from 'node:timers/promises';
 import {test} from 'node:test';
@@ -15,7 +16,7 @@ const binary = process.env.ASCOUT_RUNTIME_ADAPTER ?? fileURLToPath(
 );
 
 async function start(t) {
-    const root = await mkdtemp('/tmp/asc-program-cancel-');
+    const root = tempRoot('asc-program-cancel-');
     const server = createServer();
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     await writeFile(`${root}/config.json`, JSON.stringify({

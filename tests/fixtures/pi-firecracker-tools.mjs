@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import {mkdtempSync,symlinkSync,rmSync} from 'node:fs';
+import {join,resolve} from 'node:path';
+import {tmpdir} from 'node:os';
 import {createRequire} from 'node:module';
 import {AscProxy} from '../../instrumentation/pi/asc-proxy.ts';
 import {environmentTools} from '../../instrumentation/pi/tools.ts';
 const require=createRequire(import.meta.url);
-const {detectSupportedImageMimeType}=require('../../../pi/packages/coding-agent/src/utils/mime.ts');
+const piRoot=resolve(process.env.PI_ROOT ?? process.env.ASCOUT_TEST_PI_ROOT ?? join(import.meta.dirname,'../../../pi'));
+const {detectSupportedImageMimeType}=require(join(piRoot,'packages/coding-agent/src/utils/mime.ts'));
 const proxy=new AscProxy();
 const workspace='/root',relative=`ascout-pi-vm-${process.pid}`,cwd=`${workspace}/${relative}`;
 assert.notEqual(process.cwd(),workspace);
@@ -18,7 +21,7 @@ const nested=`${relative}/pi-boundary/nested/file`;
 assert.match(text(await run('write',{path:nested,content:'alpha\nbeta\n'})),/Successfully wrote/);
 assert.equal(Buffer.from((await generic('read_file',{path:`${workspace}/${nested}`})).value.bytes).toString(),'alpha\nbeta\n');
 assert.equal(text(await run('bash',{command:'pwd'})),`${workspace}\n`);
-const host=mkdtempSync('/tmp/opencode/pi-vm-alias-');
+const host=mkdtempSync(join(tmpdir(),'ascout-pi-vm-alias-'));
 try {
     symlinkSync('/root/host-only-target',`${host}/alias`);
     await run('bash',{command:`mkdir -p ${host}; printf 'alpha\nbeta\n' > ${host}/target; ln -s ${host}/target ${host}/alias`});

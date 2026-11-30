@@ -2,13 +2,11 @@ import {createInterposer} from '../instrumentation/core/index.ts';
 import {writeExecution} from '../instrumentation/pi/execution-wire.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { createServer } from 'node:net';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 
-const REAL_PI = '/home/betmul/BETMUL/AgentScout-suit/pi';
+import {piRoot as REAL_PI} from './control-plane-fixture.mjs';
+import {piAdapter, runtimeTool} from './pi-adapter-fixture.mjs';
 
 function readTree(file) {
     const script = `import { SessionManager } from '${REAL_PI}/packages/coding-agent/src/core/session-manager.ts'; const m=SessionManager.open(process.argv[1]); console.log(JSON.stringify({entries:m.getEntries(),messages:m.buildSessionContext().messages}));`;
@@ -19,17 +17,8 @@ function readTree(file) {
 
 for (const shutdownAt of ['completed', 'tool_wait', 'candidate_gate', 'admission', 'eof_tool_wait']) {
 test(`runtime result commands and graceful shutdown at ${shutdownAt}`, async t => {
-    const root = await mkdtemp(join(tmpdir(), 'ascout-pi-'));
-    const socketPath = join(root, 'agent.sock');
-    await mkdir(join(root, 'packages/coding-agent/src'), { recursive: true });
-    await symlink(join(REAL_PI, 'packages/pi-integration'), join(root, 'packages/pi-integration'), 'dir');
-    await mkdir(join(root, 'node_modules/typebox'), { recursive: true });
-    await writeFile(join(root, 'package.json'), '{"type":"module"}');
-    await writeFile(join(root, 'node_modules/typebox/index.js'), 'exports.Type={Unsafe:x=>x};');
-    await writeFile(join(root, 'packages/coding-agent/src/index.ts'), `
- import { SessionManager } from '${REAL_PI}/packages/coding-agent/src/core/session-manager.ts';
- export { SessionManager };
- export const ModelRuntime = {}, resolveCliModel = () => ({});
+    const executions = [];
+    const adapter = await piAdapter(t, () => `
 export async function createAgentSession(options) {
     const tool = options.customTools.find(tool=>tool.name==='runtime_tool');
     const messages = options.sessionManager.buildSessionContext().messages;
@@ -76,31 +65,7 @@ export async function createAgentSession(options) {
     };
     return {session};
 }
-`);
-    const messages = [];
-    let client;
-    const server = createServer(socket => {
-        client = socket;
-        let bytes = Buffer.alloc(0);
-        socket.on('data', chunk => {
-            bytes = Buffer.concat([bytes, chunk]);
-            while (bytes.length >= 4 && bytes.length >= bytes.readUInt32BE(0) + 4) {
-                const length = bytes.readUInt32BE(0);
-                messages.push(JSON.parse(bytes.subarray(4, length + 4)).payload);
-                bytes = bytes.subarray(length + 4);
-            }
-        });
-    });
-    await new Promise(resolve => server.listen(socketPath, resolve));
-    const executionPath=join(root,'execution.sock'),executions=[];
-    const executionServer=createServer(socket=>{
-        let input='';
-        socket.on('data',async chunk=>{
-            input+=chunk;
-            const end=input.indexOf('\n');
-            if(end<0)return;
-            const request=JSON.parse(input.slice(0,end));
-            input=input.slice(end+1);
+`, {tools: [runtimeTool], env: {ASCOUT_POLICY_PYTHON: 'ascout-fixture-unavailable-python'}, async execution(request, socket) {
             executions.push(request);
             if(request.command==='execute'){
                 const stdout = Buffer.from(JSON.stringify({result:{payload:request.environment_id==='authority-environment'?'real-result':'candidate-real-result'},evidence:null}));
@@ -109,44 +74,10 @@ export async function createAgentSession(options) {
                 socket.end();
             }
             else socket.end(JSON.stringify({event:request.command==='confirm'?'confirmed':'terminal',status:'cancelled'})+'\n');
-        });
-    });
-    await new Promise(resolve=>executionServer.listen(executionPath,resolve));
+    }});
+    const {root, executionPath, messages, child, end, send, wait: expectMessage} = adapter;
     const authorityAccess={transport:'unix-json-lines',address:executionPath,environment_id:'authority-environment'};
     const candidateAccess={...authorityAccess,environment_id:'candidate-environment'};
-    const child = spawn(process.execPath, ['--no-warnings', '--experimental-strip-types', '--import', `${REAL_PI}/packages/coding-agent/src/experimental/source-resolver.ts`, resolve('instrumentation/pi/main.ts'), socketPath, 'agent'], {
-         env: { ...process.env, ASCOUT_POLICY_PYTHON: join(root, 'unavailable-python'), ASCOUT_PI_ROOT: root, ASCOUT_SESSION_FILE: join(root, 'session.jsonl'), ASCOUT_RUNTIME_TOOLS: JSON.stringify([
-            {name:'runtime_tool',description:'test',parameters:{type:'object'}}
-        ]) }, stdio: ['ignore', 'pipe', 'pipe']
-    });
-    let stderr = '';
-    child.stderr.on('data', chunk => stderr += chunk);
-    t.after(async () => {
-        client?.destroy();
-        if (child.exitCode === null) {
-            const exited = new Promise(resolve => child.once('exit', resolve));
-            child.kill();
-            await exited;
-        }
-        await new Promise(resolve => server.close(resolve));
-        await new Promise(resolve => executionServer.close(resolve));
-        await rm(root, {recursive:true, force:true});
-    });
-    async function expectMessage(predicate) {
-        const deadline = Date.now() + 2000;
-        while (Date.now() < deadline) {
-            const message = messages.find(predicate);
-            if (message) return message;
-            if (child.exitCode !== null) throw Error(stderr);
-            await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        assert.fail(`Timed out waiting for protocol message; received ${JSON.stringify(messages)}; ${stderr}`);
-    }
-    function send(payload) {
-        const body = Buffer.from(JSON.stringify({kind:'command',payload}));
-        const header = Buffer.alloc(4); header.writeUInt32BE(body.length);
-        client.write(Buffer.concat([header, body]));
-    }
     async function finish(branches, expectedShutdowns=branches.length) {
         for (const branch_id of branches) {
             send({command:'cleanup',branch_id,workspace:root,command_id:`cleanup-${branch_id}`,
@@ -157,13 +88,13 @@ export async function createAgentSession(options) {
             assert.deepEqual(messages.filter(m => m.message === 'command_result' && m.command_id === `cleanup-${branch_id}`).map(m => m.status), ['accepted','started','applied']);
         }
         const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({code,signal})));
-        client.end();
+        end();
         const exit = await Promise.race([exited, new Promise((_,reject) => {
             const timer=setTimeout(()=>reject(Error('integration did not exit after EOF')),2000);
             timer.unref();
         })]);
-        assert.deepEqual(exit,{code:0,signal:null},stderr);
-        assert.equal(stderr,'');
+        assert.deepEqual(exit,{code:0,signal:null},adapter.stderr());
+        assert.equal(adapter.stderr(),'');
         const final=readTree(join(root,'session.jsonl'));
         assert.equal(final.entries.filter(e=>e.customType==='shutdown-final').length,expectedShutdowns);
         assert.ok(final.entries.filter(e=>e.customType==='shutdown-final').every(e=>e.data.reason==='quit'));
@@ -179,7 +110,7 @@ export async function createAgentSession(options) {
         cancelCompletion: true,
         toolResultInjection: true,
     });
-    send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',script:'',rules:[{
+    send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',rules:[{
         name:'runtime_tool',admit:{include:[{kind:'runtime_tool'}],exclude:[],check:false},decision_inputs:{},
         extent:{max_steps:10,stop_at:null,custom:false},effect:{tools:{},default:'block',custom:false},
     }]});
@@ -275,18 +206,7 @@ export async function createAgentSession(options) {
 }
 
 test('model usage survives completion before message_end and reports an unpaired call', async t => {
-    const root = await mkdtemp(join(tmpdir(), 'ascout-pi-'));
-    const socketPath = join(root, 'agent.sock');
-    await mkdir(join(root, 'packages/coding-agent/src'), { recursive: true });
-    await symlink(join(REAL_PI, 'packages/pi-integration'), join(root, 'packages/pi-integration'), 'dir');
-    await mkdir(join(root, 'node_modules/typebox'), { recursive: true });
-    await writeFile(join(root, 'package.json'), '{"type":"module"}');
-    await writeFile(join(root, 'node_modules/typebox/index.js'), 'exports.Type={Unsafe:x=>x};');
-    // Pi completes the hook before message_end. The second prompt bypasses the hook.
-     await writeFile(join(root, 'packages/coding-agent/src/index.ts'), `
- import { SessionManager } from '${REAL_PI}/packages/coding-agent/src/core/session-manager.ts';
- export { SessionManager };
- export const ModelRuntime = {}, resolveCliModel = () => ({});
+    const adapter = await piAdapter(t, () => `
 export async function createAgentSession(options) {
     const controller = new AbortController();
     let subscriber = () => {};
@@ -320,51 +240,7 @@ export async function createAgentSession(options) {
     return {session};
 }
 `);
-    const messages = [];
-    let client;
-    const server = createServer(socket => {
-        client = socket;
-        let bytes = Buffer.alloc(0);
-        socket.on('data', chunk => {
-            bytes = Buffer.concat([bytes, chunk]);
-            while (bytes.length >= 4 && bytes.length >= bytes.readUInt32BE(0) + 4) {
-                const length = bytes.readUInt32BE(0);
-                messages.push(JSON.parse(bytes.subarray(4, length + 4)).payload);
-                bytes = bytes.subarray(length + 4);
-            }
-        });
-    });
-    await new Promise(resolve => server.listen(socketPath, resolve));
-    const child = spawn(process.execPath, ['--no-warnings', '--experimental-strip-types', '--import', `${REAL_PI}/packages/coding-agent/src/experimental/source-resolver.ts`, resolve('instrumentation/pi/main.ts'), socketPath, 'agent'], {
-         env: { ...process.env, ASCOUT_PI_ROOT: root, ASCOUT_SESSION_FILE: join(root, 'session.jsonl'), ASCOUT_RUNTIME_TOOLS: '[]' }, stdio: ['ignore', 'pipe', 'pipe']
-    });
-    let stderr = '';
-    child.stderr.on('data', chunk => stderr += chunk);
-    t.after(async () => {
-        client?.destroy();
-        if (child.exitCode === null) {
-            const exited = new Promise(resolve => child.once('exit', resolve));
-            child.kill();
-            await exited;
-        }
-        await new Promise(resolve => server.close(resolve));
-        await rm(root, {recursive:true, force:true});
-    });
-    async function expectMessage(predicate) {
-        const deadline = Date.now() + 2000;
-        while (Date.now() < deadline) {
-            const message = messages.find(predicate);
-            if (message) return message;
-            if (child.exitCode !== null) throw Error(stderr);
-            await new Promise(resolve => setTimeout(resolve, 10));
-        }
-        assert.fail(`Timed out waiting for protocol message; received ${JSON.stringify(messages)}; ${stderr}`);
-    }
-    function send(payload) {
-        const body = Buffer.from(JSON.stringify({kind:'command',payload}));
-        const header = Buffer.alloc(4); header.writeUInt32BE(body.length);
-        client.write(Buffer.concat([header, body]));
-    }
+    const {root, child, end, send, wait: expectMessage} = adapter;
     await expectMessage(m => m.message === 'agent_connected');
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:''});
     await expectMessage(m => m.message === 'branch_started' && m.branch_id === 'authority');
@@ -383,13 +259,13 @@ export async function createAgentSession(options) {
     send({command:'cleanup',branch_id:'authority',workspace:root,command_id:'cleanup-authority',generation:1});
     await expectMessage(m => m.message === 'branch_released' && m.branch_id === 'authority');
     const exited = new Promise(resolve => child.once('exit', (code, signal) => resolve({code,signal})));
-    client.end();
+    end();
     const exit = await Promise.race([exited, new Promise((_,reject) => {
         const timer=setTimeout(()=>reject(Error('integration did not exit after EOF')),2000);
         timer.unref();
     })]);
-    assert.deepEqual(exit,{code:0,signal:null},stderr);
-    assert.equal(stderr,'');
+    assert.deepEqual(exit,{code:0,signal:null},adapter.stderr());
+    assert.equal(adapter.stderr(),'');
 });
 
 for (const injected of [false, true]) test(`round counting groups model and tool work (${injected ? 'injected tools' : 'model and tools'})`, async () => {
@@ -403,7 +279,7 @@ for (const injected of [false, true]) test(`round counting groups model and tool
         },
     };
     const access = createInterposer(options);
-    access.setPolicy('authority', {digest: 'test', script: 'unused', rules: [{name: 'round_counting',
+    access.setPolicy('authority', {digest: 'test', rules: [{name: 'round_counting',
         admit: {include: [], exclude: [], check: false},
         decision_inputs: {extent: ['process_state.semantic_facts', 'process_state.resource_counters']},
     }]});
@@ -448,7 +324,7 @@ for (const [name, extent, allowed, calls] of [
             return 'continue';
         },
     });
-    access.setPolicy('authority', {digest: 'test', script: 'unused', rules: [{name: 'test', extent,
+    access.setPolicy('authority', {digest: 'test', rules: [{name: 'test', extent,
         admit: {include: [], exclude: [], check: false}, decision_inputs: {},
     }]});
     await access.control({command: 'start_candidate', branch_id: 'child', parent_branch_id: 'authority', rule_name: 'test'});

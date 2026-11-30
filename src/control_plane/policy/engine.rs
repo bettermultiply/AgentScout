@@ -390,4 +390,39 @@ def dispose(data, *, policy_config, capabilities):
         assert!(resumed.manifest(false)["decisions"].get(&Decision::Predict.route(Some(rule))).is_none());
         assert!(resumed.manifest(true)["decisions"].get(&Decision::Extent.route(Some(rule))).is_none());
     }
+
+    #[test]
+    fn launch_binding_defaults_and_resume_preserves_builtin_mode() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("policy.yaml");
+        let engine = PolicyEngine::default();
+        std::fs::write(root.path().join("decisions.py"), "def decide(data, *, policy_config, capabilities):\n    return policy_config.get('allowed', False)\n").unwrap();
+        let write_policy = |launch: &str, fidelity: &str| {
+            let binding = "{file: decisions.py, function: decide}";
+            std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nfidelity: {fidelity}\nselect: {binding}\nrebalance: {binding}\nrules:\n  - name: default\n    admit: {{include: []}}\n    predict: {binding}\n    extent: {binding}\n    effect: {binding}\n    match: {binding}\n    dispose: {binding}\n{launch}")).unwrap();
+        };
+        use crate::control_plane::policy::{Decision, Launch, LaunchMode, PolicyRecord};
+        let data = json!({"chance_context": {}, "authority_state": {}, "candidate_view": []});
+        let evaluate = |policy: &CompiledPolicy| engine.evaluate(policy, Decision::Launch, Some("default"), &data, None).unwrap();
+        write_policy("", "Best-effort");
+        let eager = engine.compile(&path).unwrap();
+        assert_eq!(eager.launch_modes()["default"], Launch::Builtin(LaunchMode::Eager));
+        assert_eq!(evaluate(&eager), true);
+
+        write_policy("    launch: absent\n", "Trajectory-equivalent");
+        assert!(engine.compile(&path).unwrap_err().to_string().contains("launch: absent is incompatible"));
+        write_policy("    launch: absent\n", "Best-effort");
+        let absent = engine.compile(&path).unwrap();
+        assert_eq!(evaluate(&absent), false);
+        absent.record(&path).unwrap().save(root.path()).unwrap();
+        let saved = PolicyRecord::read(root.path()).unwrap().unwrap();
+
+        write_policy("    launch: {file: decisions.py, function: decide, independent: true, policy_config: {allowed: true}}\n", "Best-effort");
+        let mut custom = engine.compile(&path).unwrap();
+        assert_eq!(custom.launch_modes()["default"], Launch::Custom(true));
+        assert_eq!(evaluate(&custom), true);
+        custom.apply_parameters(&saved).unwrap();
+        assert_eq!(custom.launch_modes()["default"], Launch::Builtin(LaunchMode::Absent));
+        assert_eq!(evaluate(&custom), false);
+    }
 }

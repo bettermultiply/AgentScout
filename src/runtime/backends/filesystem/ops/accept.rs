@@ -406,21 +406,7 @@ impl FilesystemBackend {
             .state_directory
             .join("replay-journal")
             .join(self.token());
-        #[cfg(test)]
-        let fail_rollback = *self
-            .replay_fail_rollback
-            .lock()
-            .map_err(|_| BackendError::new("rollback failure lock poisoned"))?;
-        #[cfg(not(test))]
-        let fail_rollback = false;
-        let mut journal = ReplayJournal::new_with_rollback_failure(journal_root, fail_rollback)?;
-        #[cfg(test)]
-        let fail_after = *self
-            .replay_fail_after
-            .lock()
-            .map_err(|_| BackendError::new("replay failure lock poisoned"))?;
-        #[cfg(not(test))]
-        let fail_after = None;
+        let mut journal = ReplayJournal::new(journal_root)?;
         for (mount, target_mount, delta, redirects, source_maps) in prepared {
             // Replay supports rollback, but concurrent readers can see intermediate writes.
             let applied = (|| {
@@ -428,7 +414,7 @@ impl FilesystemBackend {
                     root.mount(&mount.target.to_string_lossy())
                 }).transpose()?;
                 let replay_root = mount_root.as_ref().map_or(ReplayRoot::Upper(&target_mount.upper), ReplayRoot::Mount);
-                replay_delta(&replay_root, &delta, &redirects, &source_maps, &mut journal, &target_mount.upper, fail_after)
+                replay_delta(&replay_root, &delta, &redirects, &source_maps, &mut journal, &target_mount.upper)
             })();
             if let Err(mut error) = applied {
                 let (failures, warnings) = journal.rollback();

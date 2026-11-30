@@ -1,43 +1,31 @@
+import {tempRoot, piRoot as pi, projectRoot} from './control-plane-fixture.mjs';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 test('native notification waits for the full tool batch, persists once, and never starts a turn',()=>{
-    const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'),directory=mkdtempSync('/tmp/pi-notification-');
+    const directory=tempRoot('pi-notification-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',`
         import assert from 'node:assert/strict';
         import {mkdirSync,writeFileSync} from 'node:fs';
-        import http from 'node:http';
+        import {fakeOpenAI, writeModels} from '${join(projectRoot, 'tests/control-plane-fixture.mjs')}';
         import {createAgentSession,SessionManager,ModelRuntime,resolveCliModel} from '${pi}/packages/coding-agent/src/index.ts';
-        import {Notifications, cleanLegacyNotifications} from '${resolve('instrumentation/pi/notification.ts')}';
-        const legacy='Additional message for reference: bash pytest [source: candidate-9, action: call_old]\\nactual output';
-        const historical={type:'custom_message',customType:'notification',content:legacy,timestamp:new Date(1).toISOString()};
-        const messages=[{role:'user',timestamp:1,content:[{type:'text',text:legacy}]},
-            {role:'user',timestamp:2,content:legacy},{role:'toolResult',timestamp:1,toolCallId:'call_old',content:legacy}];
-        cleanLegacyNotifications(messages,[historical]);
-        assert.equal(messages[0].content[0].text,'Additional message for reference: bash pytest\\nactual output');
-        assert.equal(messages[1].content,legacy);
-        assert.equal(messages[2].toolCallId,'call_old');
-        assert.equal(messages[2].content,legacy);
-        assert.equal(historical.content,legacy);
+        import {Notifications} from '${resolve('instrumentation/pi/notification.ts')}';
         import {SessionTree} from '${resolve('instrumentation/pi/session-tree.ts')}';
         import {requestKey,messageBody} from '${resolve('tools/replay/normalize.ts')}';
         const directory=process.argv[1],agentDir=directory+'/agent';mkdirSync(agentDir);
         const requests=[];let received;const first=new Promise(r=>received=r);let release;
-        const server=http.createServer((req,res)=>{let body='';req.on('data',b=>body+=b);req.on('end',async()=>{
-            const request=JSON.parse(body);requests.push(request);
+        const server=await fakeOpenAI(async (_messages,request)=>{
+            requests.push(request);
             if(requests.length===1){received();await new Promise(r=>release=r)}
             const done=requests.length!==1;
             const delta=done?{content:'done'}:{tool_calls:[0,1].map(i=>({index:i,id:'op'+i,type:'function',function:{name:'fixture',arguments:'{}'}}))};
-            res.writeHead(200,{'content-type':'text/event-stream'});
-            for(const [d,finish] of [[delta,null],[{},done?'stop':'tool_calls']])res.write('data: '+JSON.stringify({id:'local',object:'chat.completion.chunk',created:0,model:'fixture',choices:[{index:0,delta:d,finish_reason:finish}]})+'\\n\\n');
-            res.end('data: [DONE]\\n\\n');
-        })});
-        await new Promise(r=>server.listen(0,'127.0.0.1',r));let session;
+            return delta;
+        },{models:['fixture']});let session;
         try {
-            writeFileSync(agentDir+'/models.json',JSON.stringify({providers:{fixture:{baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',api:'openai-completions',apiKey:'dummy',models:[{id:'fixture',reasoning:false,input:['text'],contextWindow:8192,maxTokens:512}]}}}));
+            writeModels(agentDir+'/models.json',server.port,{models:['fixture']});
             const modelRuntime=await ModelRuntime.create({modelsPath:agentDir+'/models.json',authPath:agentDir+'/auth.json'});
             const {model}=resolveCliModel({cliModel:'fixture/fixture',cliThinking:'off',modelRuntime});
             const tree=new SessionTree(SessionManager.open(directory+'/session.jsonl'));
@@ -81,7 +69,7 @@ test('native notification waits for the full tool batch, persists once, and neve
             assert.equal(notifications.pending.size,1);
             manager._persist=persist;await notifications.drain(session);
             assert.equal(notifications.pending.size,0);
-        } finally {await session?.abort();session?.dispose();server.closeAllConnections();await new Promise(r=>server.close(r))}
+        } finally {await session?.abort();session?.dispose();await server.close()}
         `,directory],{encoding:'utf8',timeout:30000,env:{...process.env,PI_CODING_AGENT_DIR:join(directory,'agent'),JITI_FS_CACHE:'false'}});
     } finally {
         rmSync(directory, {recursive:true, force:true});

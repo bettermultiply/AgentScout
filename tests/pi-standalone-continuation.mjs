@@ -1,30 +1,27 @@
+import {tempRoot, piRoot as pi, projectRoot} from './control-plane-fixture.mjs';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { rmSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 test('standalone real Pi resumes assembled history and completes a built-in write tool task using a local fake model',()=>{
-    const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
     const script=`
         import assert from 'node:assert/strict';
-        import http from 'node:http';
+        import {fakeOpenAI, writeModels} from '${join(projectRoot, 'tests/control-plane-fixture.mjs')}';
         import {writeFileSync,readFileSync,mkdirSync} from 'node:fs';
         import {createAgentSession,SessionManager,ModelRuntime,resolveCliModel} from '${pi}/packages/coding-agent/src/index.ts';
         import {SessionTree} from '${resolve('instrumentation/pi/session-tree.ts')}';
         const directory=process.argv[1],agentDir=directory+'/agent';mkdirSync(agentDir);
         const requests=[];
-        const server=http.createServer((req,res)=>{let body='';req.on('data',b=>body+=b);req.on('end',()=>{
-            const request=JSON.parse(body);requests.push(request);
+        const server=await fakeOpenAI(async (_messages,request)=>{
+            requests.push(request);
             const done=request.messages.some(m=>m.role==='tool'&&m.tool_call_id==='finish-task');
             const delta=done?{content:'Original task completed.'}:{tool_calls:[{index:0,id:'finish-task',type:'function',function:{name:'write',arguments:JSON.stringify({path:'answer.txt',content:'verified task complete'})}}]};
-            res.writeHead(200,{'content-type':'text/event-stream'});
-            for(const [d,finish] of [[delta,null],[{},done?'stop':'tool_calls']])res.write('data: '+JSON.stringify({id:'local',object:'chat.completion.chunk',created:0,model:'fixture',choices:[{index:0,delta:d,finish_reason:finish}]})+'\\n\\n');
-            res.end('data: [DONE]\\n\\n');
-        })});
-        await new Promise(r=>server.listen(0,'127.0.0.1',r));
+            return delta;
+        },{models:['fixture']});
         let session;
         try {
-            writeFileSync(agentDir+'/models.json',JSON.stringify({providers:{fixture:{baseUrl:'http://127.0.0.1:'+server.address().port+'/v1',api:'openai-completions',apiKey:'dummy',models:[{id:'fixture',reasoning:false,input:['text'],contextWindow:8192,maxTokens:512}]}}}));
+            writeModels(agentDir+'/models.json',server.port,{models:['fixture']});
             mkdirSync(agentDir+'/extensions');
             writeFileSync(agentDir+'/extensions/lifecycle.ts',"export default pi=>{pi.on('session_shutdown',async()=>{await new Promise(r=>setImmediate(r));pi.appendEntry('async-shutdown-fixture',{complete:true})})}");
             const modelRuntime=await ModelRuntime.create({modelsPath:agentDir+'/models.json',authPath:agentDir+'/auth.json'});
@@ -55,9 +52,9 @@ test('standalone real Pi resumes assembled history and completes a built-in writ
             await session.extensionRunner.emit({type:'session_shutdown',reason:'quit'});
             await session.waitForIdle();
             assert.ok(SessionManager.open(directory+'/session.jsonl').getEntries().some(e=>e.customType==='async-shutdown-fixture'&&e.data.complete));
-        } finally {await session?.abort();session?.dispose();server.closeAllConnections();await new Promise(r=>server.close(r))}
+        } finally {await session?.abort();session?.dispose();await server.close()}
     `;
-    const directory=mkdtempSync('/tmp/pi-standalone-');
+    const directory=tempRoot('pi-standalone-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',script,directory],{encoding:'utf8',timeout:30000,env:{...process.env,PI_CODING_AGENT_DIR:join(directory,'agent'),JITI_FS_CACHE:'false'}});
     } finally {

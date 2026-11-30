@@ -1,11 +1,14 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import {tmpdir} from "node:os";
+import {join, resolve} from "node:path";
 import { spawnSync } from "node:child_process";
 import { requestKey } from "../normalize.ts";
 import type { Message } from '../types.ts';
 
-const root = fs.mkdtempSync("/tmp/opencode/replay-native-");
+const root = fs.mkdtempSync(join(tmpdir(), 'replay-native-'));
+process.once('exit', () => fs.rmSync(root, {recursive: true, force: true}));
 const entry = (type: string, id: string, parentId: string | null, more: object) => ({ type, id, parentId, timestamp: "2026-11-13T00:00:00Z", ...more });
 const message = (id: string, parentId: string | null, message: Message) => entry("message", id, parentId, { message });
 const call = (id: string, name: string) => ({ type: "toolCall", id, name, arguments: { x: 1 } });
@@ -62,4 +65,4 @@ assert.deepEqual(["session.jsonl", "events.jsonl"].map(f => fs.readFileSync(`${r
 events.push(transcript("next", "other", 0)); write();
 exported = spawnSync(process.execPath, ["tools/replay/export.ts", root], { encoding: "utf8" });
 assert.notEqual(exported.status, 0); assert.match(exported.stderr, /Ambiguous transcript owner/);
-console.log(`native export PASS: parallel reverse completion, nested Promote, custom first edge, compaction/edit/notification, reset clocks, immutable sources, ambiguity error; artifacts ${root}`);
+console.log(`native export PASS: parallel reverse completion, nested Promote, custom first edge, compaction/edit/notification, reset clocks, immutable sources, ambiguity error`);

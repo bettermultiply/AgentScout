@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import {tmpdir} from "node:os";
+import {join, resolve} from "node:path";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { requestKey } from "../normalize.ts";
 import type { RecordingItem } from '../types.ts';
 
-const root = fs.mkdtempSync('/tmp/opencode/replay-b1-');
+const root = fs.mkdtempSync(join(tmpdir(), 'replay-b1-'));
+process.once('exit', () => fs.rmSync(root, {recursive: true, force: true}));
 const messages = [
   {role:"user",content:"move"},
   {role:"assistant",content:[{type:"toolCall",id:"old-id",name:"nle_action",arguments:{action:1}}]},

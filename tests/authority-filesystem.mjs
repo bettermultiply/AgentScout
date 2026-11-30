@@ -1,37 +1,34 @@
-import {spawnControl, runPath} from './control-plane-fixture.mjs';
+import {controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
 import fs from 'node:fs';
-import http from 'node:http';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 
 test('Authority reports tool exits, publishes across tasks, retries failures and cancels writers',{timeout:120000},async t=>{
- const project=process.cwd(),root=fs.mkdtempSync('/tmp/opencode/authority-filesystem-');console.log('evidence',root);
+ const project=projectRoot,root=tempRoot('authority-filesystem-');
+ let fake, control;
+ t.after(async()=>{try{await control?.shutdown()}finally{try{await fake?.close()}finally{fs.rmSync(root,{force:true,recursive:true})}}});
  for(const name of ['workspace','pi','policy','tmp'])fs.mkdirSync(root+'/'+name);
  let requests=0;
  const commands=[
    `printf first > a; (echo $BASHPID > '${root}/background-pid'; while :; do printf x >> '${root}/background-heartbeat'; sleep 0.05; done) >/dev/null 2>&1 &`,null,
    {name:'write',args:{path:'b',content:'before'}},{name:'edit',args:{path:'b',oldText:'before',newText:'second'}},{name:'read',args:{path:'b'}},null,
    `printf cancelled > c; printf ready > '${root}/cancel-ready'; sleep 30`,null,`printf partial > partial; ln -sf new z`,null];
- const fake=http.createServer((req,res)=>{let body='';req.on('data',b=>body+=b);req.on('end',()=>{
-  fs.appendFileSync(root+'/requests.jsonl',body+'\n');const index=requests++,command=commands[index];
-  res.writeHead(200,{'content-type':'text/event-stream'});
-   const delta=command?{tool_calls:[{index:0,id:'shell'+index,type:'function',function:{name:typeof command==='string'?'bash':command.name,arguments:JSON.stringify(typeof command==='string'?{command}:command.args)}}]}:{content:'done'};
-  const chunk=(delta,finish_reason=null)=>({id:'fixture',object:'chat.completion.chunk',created:0,model:'fixture',choices:[{index:0,delta,finish_reason}]});
-  res.write('data: '+JSON.stringify(chunk(delta))+'\n\n');res.end('data: '+JSON.stringify(chunk({},command?'tool_calls':'stop'))+'\n\ndata: [DONE]\n\n');
- })});await new Promise(r=>fake.listen(0,'127.0.0.1',r));
- const freePort=()=>new Promise(r=>{const s=http.createServer();s.listen(0,'127.0.0.1',()=>{const p=s.address().port;s.close(()=>r(p))})});
+ fake=await fakeOpenAI((_messages,body)=>{
+  fs.appendFileSync(root+'/requests.jsonl',JSON.stringify(body)+'\n');const index=requests++,command=commands[index];
+  return command?{tool_calls:[{index:0,id:'shell'+index,type:'function',function:{name:typeof command==='string'?'bash':command.name,arguments:JSON.stringify(typeof command==='string'?{command}:command.args)}}]}:{content:'done'};
+ },{models:['fixture']});
  const [port,runtimePort]=await Promise.all([freePort(),freePort()]);
- fs.writeFileSync(root+'/models.json',JSON.stringify({providers:{fixture:{baseUrl:`http://127.0.0.1:${fake.address().port}/v1`,api:'openai-completions',apiKey:'fake',models:[{id:'fixture',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256}]}}}));
+ writeModels(root+'/models.json',fake.port,{models:['fixture']});
  const serialPolicy = new URL('../assets/policy/serial-baseline/', import.meta.url);
  for (const name of ['policy.yaml','decisions.py']) fs.copyFileSync(new URL(name, serialPolicy), root+'/policy/'+name);
  fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'fs',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,filesystem:{state_directory:root+'/fs-state',isolated_paths:[runPath(root, 'workspace')],passthrough_rw:[root]}}));
- const p=spawnControl(project+'/target/debug/ascout-control-plane',[root,process.env.ASCOUT_TEST_PI_ROOT ?? project+'/../pi',root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
- p.stderr.on('data',b=>fs.appendFileSync(root+'/stderr.log',b));
- t.after(()=>{if(p.exitCode===null)p.kill('SIGKILL');fake.closeAllConnections();fake.close()});
+ const p=spawnControl(testBinary,[root,piRoot,root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
+ const api=controlApi(port);
+ control=manageControl(p,api);
  const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').filter(Boolean).map(s=>JSON.parse(s)):[];
- const wait=async(fn,label)=>{const deadline=Date.now()+30000;while(Date.now()<deadline){assert.equal(p.exitCode,null,'process exited: '+root);if(await fn())return;await new Promise(r=>setTimeout(r,20))}throw Error('Timeout '+label+' '+root)};
- const post=body=>fetch(`http://127.0.0.1:${port}/api/request`,{method:'POST',headers:{origin:`http://127.0.0.1:${port}`,'content-type':'application/json'},body:JSON.stringify(body)});
+ const wait=(predicate,label)=>waitFor(()=>{assert.equal(p.exitCode,null,control.logs());return predicate()},label,30000);
+ const post=({action,...fields})=>api.post(action,fields);
  const completed=()=>events().filter(e=>e.message==='task_completed');
  await wait(()=>events().some(e=>e.message==='branch_ready'),'ready');
  await post({action:'prompt',prompt:'first'});

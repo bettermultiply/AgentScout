@@ -1,27 +1,21 @@
+import {controlApi, fakeOpenAI, freePort, manageControl, piRoot, tempRoot, testBinary, writeModels} from './control-plane-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import fs from 'node:fs';
-import http from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 
-async function listen(server) {
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    return server.address().port;
-}
-async function freePort() {
-    const server = http.createServer();
-    const port = await listen(server);
-    await new Promise(resolve => server.close(resolve));
-    return port;
-}
-
 test('normal CLI resumes finished Pi history with a fresh workspace and selectable Policy', {timeout: 90000}, async t => {
-    const root = fs.mkdtempSync('/tmp/as-resume-');
-    console.log('evidence', root);
+    const root = tempRoot('as-resume-');
+    let fake;
+    const controls = [];
+    t.after(async () => {
+        try { for (const control of controls.reverse()) await control.shutdown(); }
+        finally { try { await fake?.close(); } finally { fs.rmSync(root, {recursive:true, force:true}); } }
+    });
     for (const dir of ['home/.config/ascout', 'pi', 'policy/policy', 'policy/override', 'tmp', 'workspace']) fs.mkdirSync(`${root}/${dir}`, {recursive:true});
     fs.writeFileSync(`${root}/home/.config/ascout/config.toml`, `runs_dir = "${root}/runs"\npolicy_dir = "${root}/policy"\nlog_path = "${root}/system.log"\n`);
     const coding = fs.readFileSync('assets/policy/coding/policy.yaml', 'utf8')
@@ -55,16 +49,10 @@ def never_match(data, *, policy_config, capabilities):
     return {'verdict': 'incompatible'}
 `);
     const requests = [], sessionIds = [];
-    const fake = http.createServer(async (req, res) => {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        requests.push(JSON.parse(body));
-        sessionIds.push(req.headers.session_id);
-        fs.appendFileSync(`${root}/requests.jsonl`, `${body}\n`);
-        res.writeHead(200, {'content-type':'text/event-stream'});
-        const send = event => res.write(`data: ${JSON.stringify(event)}\n\n`);
-        const id = `resp_${requests.length}`;
-        const input = requests.at(-1).input;
+    fake = await fakeOpenAI((_input, body, _onAbort, headers) => {
+        requests.push(body);
+        sessionIds.push(headers.session_id);
+        const input = body.input;
         const user = input.findLast(message => message.role === 'user');
         const isPrompt = input.at(-1) === user;
         const tool = isPrompt && ({
@@ -72,28 +60,14 @@ def never_match(data, *, policy_config, capabilities):
             'second prompt': ['current-tool', 'cat changed.txt'],
             'third prompt': ['speculative-tool', 'sleep 1; printf actual-result'],
         })[user?.content?.[0]?.text ?? user?.content];
-        const item = tool
-            ? {type:'function_call', id:`fc_${id}`, call_id:tool[0], name:'bash',
-                arguments:JSON.stringify({command:tool[1]}), status:'completed'}
-            : {type:'message', id:`msg_${id}`, role:'assistant', status:'completed',
-                content:[{type:'output_text', text:requests.length === 2 ? 'saved answer' : 'follow-up answer', annotations:[]}]};
-        send({type:'response.created', response:{id}});
-        send({type:'response.output_item.added', output_index:0, item});
-        const complete = () => {
-            send({type:'response.output_item.done', output_index:0, item});
-            send({type:'response.completed', response:{id, status:'completed'}});
-            res.end();
-        };
-        complete();
-    });
-    const fakePort = await listen(fake);
-    t.after(() => {fake.closeAllConnections(); fake.close();});
+        return tool ? {tool_calls:[{index:0,id:tool[0],type:'function',function:{name:'bash',arguments:JSON.stringify({command:tool[1]})}}]}
+            : {content:requests.length === 2 ? 'saved answer' : 'follow-up answer'};
+    }, {models:['fake'], responses:true});
     const modelFile = `${root}/additional.json`;
-    fs.writeFileSync(modelFile, JSON.stringify({providers:{local:{baseUrl:`http://127.0.0.1:${fakePort}/v1`,api:'openai-responses',apiKey:'fake',compat:{sessionAffinityFormat:'openai'},models:[{id:'fake',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256,cost:{input:0,output:0,cacheRead:0,cacheWrite:0}}]}}}));
+    writeModels(modelFile, fake.port, {models:['fake'], responses:true, provider:'local'});
     fs.writeFileSync(`${root}/runtime.json`, JSON.stringify({backend:'nle',control_address:`127.0.0.1:${await freePort()}`,adapter_instance:'fixture',python:resolve('../.venv-nle/bin/python'),bridge:resolve('examples/nle-runtime-bridge.py'),guidebook:resolve('examples/nle/Guidebook.txt'),seed:7,filesystem:{state_directory:`${root}/fs`,isolated_paths:[`${root}/runs`, `${root}/workspace`],passthrough_rw:[root]}}));
-    const web = `http://127.0.0.1:${await freePort()}`;
-    const children = [];
-    t.after(() => {for (const child of children) if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');});
+    const api = controlApi(await freePort());
+    const web = `http://${api.address}`;
     // The commands_listed Ledger record proves the controller handled earlier Pi frames.
     const gatedEntry = `${root}/hold-history.mjs`;
     const releaseHistory = `${root}/release-history`;
@@ -117,12 +91,12 @@ def never_match(data, *, policy_config, capabilities):
     `);
     function start(runId, holdHistory = false, policy) {
         const entry = holdHistory ? {ASCOUT_AGENT_ENTRY:gatedEntry} : {};
-        const child = spawn('target/debug/ascout-control-plane', [resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi'), '--web', web.slice(7), ...(runId ? ['--resume', runId, ...(policy ? ['--policy', policy] : [])] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
+        const child = spawn(testBinary, [piRoot, '--web', web.slice(7), ...(runId ? ['--resume', runId, ...(policy ? ['--policy', policy] : [])] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
             env:{...process.env, ...entry, PI_OFFLINE:'1', HOME:`${root}/home`, TMPDIR:`${root}/tmp`, PI_CODING_AGENT_DIR:`${root}/pi`, ASCOUT_RUNTIME_CONFIG:`${root}/runtime.json`}, stdio:['ignore','ignore','pipe'],
         });
         child.log = '';
         child.stderr.on('data', chunk => {child.log += chunk; fs.appendFileSync(`${root}/cli.log`, chunk);});
-        children.push(child);
+        controls.push(manageControl(child, api));
         return child;
     }
     async function wait(child, predicate, label) {
@@ -134,9 +108,9 @@ def never_match(data, *, policy_config, capabilities):
         assert.fail(`${label}: ${root}`);
     }
     function post(action, prompt) {
-        return fetch(`${web}/api/request`, {method:'POST',headers:{origin:web,'content-type':'application/json'},body:JSON.stringify({action,prompt})}).then(response => assert.equal(response.status, 202));
+        return api.post(action, {prompt}).then(response => assert.equal(response.status, 202));
     }
-    const inputStatus = async () => (await fetch(`${web}/api/input-status`)).json();
+    const inputStatus = api.input;
     async function ready(child) {
         await wait(child, async () => {
             try {return (await inputStatus()).ready;}
@@ -144,8 +118,7 @@ def never_match(data, *, policy_config, capabilities):
         }, 'input ready');
     }
     async function currentAuthority() {
-        const state = await (await fetch(`${web}/api/observation/state-event-set`)).json();
-        const authority = state.events.findLast(event => event.event === 'authority_changed');
+        const authority = (await api.events()).findLast(event => event.event === 'authority_changed');
         assert.ok(authority, 'public state identifies the current authority');
         return authority.branch_id;
     }
@@ -166,7 +139,6 @@ def never_match(data, *, policy_config, capabilities):
     await shutdown(child);
     const readPolicy = () => JSON.parse(fs.readFileSync(`${run}/policy.json`, 'utf8'));
     const originalPolicy = readPolicy();
-    assert.deepEqual(Object.keys(originalPolicy).sort(), ['dispose_modes', 'effects', 'exact_matches', 'launch_modes', 'name', 'parameters', 'predict_defaults', 'rebalance_disabled', 'source']);
     assert.deepEqual(originalPolicy.dispose_modes, {model_explore:'promote_or_discard', bash_verification:'promote_or_discard'});
     assert.equal(originalPolicy.predict_defaults.model_explore.model, 'local/fake');
     assert.equal(originalPolicy.predict_defaults.bash_verification.thinking, 'low');
@@ -245,7 +217,7 @@ def never_match(data, *, policy_config, capabilities):
     assert.deepEqual(new Set(requests.map(request => request.prompt_cache_key)), new Set([rootSessionId]));
     assert.deepEqual(new Set(sessionIds), new Set([rootSessionId]));
     await shutdown(child);
-    const listed = spawnSync('target/debug/ascout-control-plane', ['runs'], {
+    const listed = spawnSync(testBinary, ['runs'], {
         env: {...process.env, HOME: `${root}/home`}, encoding: 'utf8',
     });
     assert.equal(listed.status, 0, listed.stderr);

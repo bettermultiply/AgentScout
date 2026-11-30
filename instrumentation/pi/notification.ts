@@ -2,36 +2,6 @@
 import { readFileSync } from 'node:fs';
 import { SessionTree } from './session-tree.ts';
 
-const legacyTitle = /^(?<title>(?:Accepted result: )?Additional message for reference:[^\r\n]*?) \[source: candidate-\d+, action: [^\]\r\n]+\](?=\r?$)/gm;
-
-export function cleanLegacyNotification(text) {
-    if (typeof text !== 'string' || (text.match(legacyTitle)?.[0] ?? '') !== text.split('\n', 1)[0].replace(/\r$/, '')) return text;
-    return text.replace(legacyTitle, '$<title>');
-}
-
-/** Old coding-policy references kept their provenance in the title. Preserve the saved entry. */
-export function cleanLegacyNotifications(messages, entries) {
-    const replacements = new Map();
-    for (const entry of entries) {
-        if (entry.type !== 'custom_message' || entry.customType !== 'notification') continue;
-        const clean = cleanLegacyNotification(entry.content);
-        if (clean !== entry.content) replacements.set(Date.parse(entry.timestamp), {original: entry.content, clean});
-    }
-    if (!replacements.size) return;
-    for (const [i, message] of messages.entries()) {
-        if (message.role !== 'user') continue;
-        const replacement = replacements.get(message.timestamp);
-        if (!replacement) continue;
-        const {original, clean} = replacement;
-        const content = message.content;
-        if (content === original) {
-            messages[i] = {...message, content: clean};
-        } else if (Array.isArray(content) && content.length === 1 && content[0].type === 'text' && content[0].text === original) {
-            messages[i] = {...message, content: [{...content[0], text: clean}]};
-        }
-    }
-}
-
 /** Delivery is confirmed from native persisted entries, never queue acceptance. */
 export class Notifications {
     constructor() { this.pending=new Map(); }

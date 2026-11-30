@@ -1,11 +1,12 @@
+import {tempRoot, piRoot as pi} from './control-plane-fixture.mjs';
 import { test } from 'node:test';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import assert from 'node:assert/strict';
+import { rmSync, existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
-const pi=resolve(process.env.ASCOUT_TEST_PI_ROOT ?? '../pi');
 function check(script) {
-    const directory=mkdtempSync('/tmp/pi-history-review-');
+    const directory=tempRoot('pi-history-review-');
     try {
         execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',`
         import assert from 'node:assert/strict';
@@ -93,3 +94,45 @@ test('nested accepted paths rewire each exact checkpoint, retaining source manag
     assert.equal(tree.manager.getEntry(childCall).parentId,real);
     assert.equal(tree.manager.getEntry(next).parentId,nestedReal);
 `));
+
+test('native Pi history preserves compaction/custom/IDs, rewires only final history, retains live sources', () => {
+    const script=`
+        import assert from 'node:assert/strict';
+        import {existsSync} from 'node:fs';
+        import {SessionManager} from '${pi}/packages/coding-agent/src/core/session-manager.ts';
+        import {SessionTree} from '${resolve('instrumentation/pi/session-tree.ts')}';
+        const directory=process.argv[1],file=directory+'/session.jsonl';
+        const main=SessionManager.open(file),user=main.appendMessage({role:'user',content:'task',timestamp:1});
+        const custom=main.appendCustomEntry('fixture',{targetId:user});
+        const compact=main.appendCompaction('Earlier task summary',user,10);
+        const assistant=main.appendMessage({role:'assistant',content:[{type:'toolCall',id:'op',name:'read',arguments:{}}],stopReason:'toolUse',timestamp:2});
+        const tree=new SessionTree(main),parent=tree.createBranch('authority',directory,main,assistant);
+        const candidate=tree.createBranch('candidate',directory,parent,assistant);
+        for(const id of [user,custom,compact,assistant])assert.deepEqual(candidate.getEntry(id),parent.getEntry(id));
+        const prediction=tree.append('candidate',{role:'toolResult',toolCallId:'op',toolName:'read',content:[{type:'text',text:'guess'}],timestamp:3});
+        const next=tree.append('candidate',{role:'assistant',content:[{type:'text',text:'continue'}],stopReason:'stop',timestamp:4});
+        const real=parent.appendMessage({role:'toolResult',toolCallId:'op',toolName:'read',content:[{type:'text',text:'real'}],timestamp:5});
+        tree.inputs.set('candidate',{source:parent,checkpoint:assistant,pairedTail:prediction,operations:['op']});
+        tree.accepted=new Set(['candidate']);tree.promote('candidate');tree.settle();
+        let reopened=SessionManager.open(file);
+        assert.equal(reopened.getEntry(next).parentId,real);
+        assert.equal(candidate.getEntry(next).parentId,prediction);
+        assert.ok(reopened.getEntry(prediction));assert.ok(reopened.getEntry(custom));assert.ok(reopened.getEntry(compact));
+        assert.equal(reopened.buildSessionContext().messages.find(m=>m.role==='toolResult').content[0].text,'real');
+        assert.ok(existsSync(candidate.getSessionFile()));
+        tree.stop('authority');tree.settle();assert.ok(existsSync(parent.getSessionFile()),'Pi retains released history for checkpoint references');assert.ok(existsSync(candidate.getSessionFile()));
+        candidate.appendCustomEntry('fixture-final',{targetId:next});tree.settle();
+        reopened=SessionManager.open(file);assert.equal(reopened.getEntries().at(-1).parentId,candidate.getLeafId());
+        const bad=candidate.getEntry(next);bad.parentId='missing-parent';
+        assert.throws(()=>tree.settle());assert.ok(existsSync(candidate.getSessionFile()));
+    `;
+    const directory=tempRoot('pi-history-');
+    try {
+        execFileSync(process.execPath,['--no-warnings','--experimental-strip-types','--import',`${pi}/packages/coding-agent/src/experimental/source-resolver.ts`,'--input-type=module','-e',script,directory],{encoding:'utf8',env:{...process.env,PI_CODING_AGENT_DIR:join(directory,'agent'),JITI_FS_CACHE:'false'}});
+        const entries=readFileSync(`${directory}/session.jsonl`,'utf8').trim().split('\n').map(JSON.parse);
+        assert.ok(entries.some(e=>e.type==='compaction'));
+        assert.ok(existsSync(`${directory}/session.jsonl`));
+    } finally {
+        rmSync(directory, {recursive:true, force:true});
+    }
+});

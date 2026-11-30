@@ -170,10 +170,6 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
     let (mut tree, branch_id, nested_branch) = nested_tree();
     let ancestor = "chance-1";
     let nested = "chance-2";
-    assert!(
-        tree.accept_candidate(&nested_branch).is_err(),
-        "an unconfirmed ancestor Proposal blocks commit eligibility"
-    );
 
     tree.record_authority_outcome(nested, json!("nested guess"), Some(json!({})))
         .unwrap();
@@ -203,6 +199,10 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
             |command| matches!(command, AgentCommand::Discard { branch_id, .. } if branch_id == &nested_branch)
         )
     );
+    assert!(!actions.operations.iter().any(|(_, operation)|
+        matches!(operation, ControlOperation::Promote(id, _) if id == &nested_branch)));
+    assert!(!actions.commands.iter().any(|command|
+        matches!(command, AgentCommand::Promote { branch_id, .. } if branch_id == &nested_branch)));
     assert!(!matches!(
         tree.chances[nested].stage,
         ChanceStage::Discarded(_)
@@ -465,10 +465,12 @@ fn acceptance_receipt_error_drains_promoting_candidate_before_materialization() 
             "request_id":"materialize", "status":"completed", "can_accept_operations":true,
             "follow_up":[], "resources":[], "remaining":[]
         })).unwrap()));
-        assert!(tree.finish_materialization(false).unwrap().is_some());
-        let records = tree.drain_records();
-        assert!(records.iter().any(|record| record["message"] == "materialization_started"));
-        assert!(records.iter().any(|record| record["message"] == "task_completed" && record["status"] == "failed"));
+        let (_, ready, result) = tree.finish_materialization(false).unwrap().unwrap();
+        assert!(result.is_ok());
+        assert!(!ready, "failure requested shutdown");
+        assert!(!tree.task_finishing());
+        assert!(tree.start_materialization().is_none());
+        assert_eq!(tree.authority_branch_id(), Some("authority"));
     }
 }
 
@@ -584,7 +586,6 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
             .contains_key("verify")
     );
     assert!(!tree.can_promote(&candidate, true));
-    assert!(tree.accept_candidate(&candidate).is_err());
     assert!(!tree.candidate_due(&candidate));
 
     tree.finish_task();

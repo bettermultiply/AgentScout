@@ -20,10 +20,7 @@ use std::{
 
 #[test]
 fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
-    let root = tempfile::Builder::new()
-        .prefix("relative-endpoint-")
-        .tempdir_in("/tmp/opencode")
-        .unwrap();
+    let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
     let mut config = FilesystemConfig::new(root.path().join("state"));

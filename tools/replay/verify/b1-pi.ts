@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import {tmpdir} from "node:os";
+import {join, resolve} from "node:path";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -12,7 +14,7 @@ import type { ChildProcessByStdio, SpawnOptionsWithoutStdio } from 'node:child_p
 import type { Readable } from 'node:stream';
 type Probe = ChildProcessByStdio<null, Readable, Readable> & {output: string; errors: string; done: Promise<number | null>};
 
-const pi = process.env.PI_ROOT || "/home/betmul/BETMUL/AgentScout-suit/pi";
+const pi = resolve(process.env.PI_ROOT ?? join(import.meta.dirname, "../../../../pi"));
 const expectedCalls = [
   { type: "toolCall", id: "call_alpha", name: "alpha", arguments: { x: 1, nested: { z: "甲", a: true } } },
   { type: "toolCall", id: "call_beta", name: "beta", arguments: { values: [2, "乙"], y: false } },
@@ -42,8 +44,8 @@ if (process.argv[2] === "--pi-child") {
   console.log("B1-PI continuation PASS: parsed assistant + both parallel tool results hit next recording");
 } else {
   const here = path.dirname(fileURLToPath(import.meta.url));
-  fs.mkdirSync("/tmp/opencode", { recursive: true });
-  const root = fs.mkdtempSync("/tmp/opencode/ascout-replay-b1-pi-");
+  const root = fs.mkdtempSync(join(tmpdir(), 'ascout-replay-b1-pi-'));
+  process.once('exit', () => fs.rmSync(root, {recursive: true, force: true}));
   const children: Probe[] = [], ports: number[] = [];
   const deadline = async <T>(promise: Promise<T>, ms: number, label: string): Promise<T> => {
     let timer: NodeJS.Timeout | undefined;
@@ -159,6 +161,6 @@ if (process.argv[2] === "--pi-child") {
         socket.once("timeout", () => { socket.destroy(); reject(Error(`port ${port} cleanup check timeout`)); });
       });
     }
-    console.log(`B1-PI cleanup PASS: ${children.length} child processes exited; ports ${ports.join(",")} closed; artifacts ${root}`);
+    console.log(`B1-PI cleanup PASS: ${children.length} child processes exited; ports ${ports.join(",")} closed`);
   }
 }
