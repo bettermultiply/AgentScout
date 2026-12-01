@@ -125,17 +125,12 @@ fn start_adapter(
         .stderr(Stdio::from(log))
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    let accepted = (|| -> io::Result<ControlSession> {
-        loop {
+    let handshake = (|| -> io::Result<_> {
+        let session = loop {
+            check_handshake_shutdown()?;
             match server.accept() {
-                Ok(session) => break Ok(session),
+                Ok(session) => break session,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if execution::shutdown_requested() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Interrupted,
-                            "shutdown requested during Runtime Adapter handshake",
-                        ));
-                    }
                     if let Some(status) = adapter.try_wait()? {
                         let detail = fs::read_to_string(&log_path)
                             .unwrap_or_default()
@@ -147,8 +142,6 @@ fn start_adapter(
                         )));
                     }
                     if Instant::now() >= deadline {
-                        let _ = adapter.kill();
-                        let _ = adapter.wait();
                         let detail = fs::read_to_string(&log_path)
                             .unwrap_or_default()
                             .trim()
@@ -162,26 +155,47 @@ fn start_adapter(
                 }
                 Err(error) => return Err(error),
             }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            check_handshake_shutdown()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(hello) = session.wait_for_hello(remaining.min(Duration::from_millis(30))) {
+                check_handshake_shutdown()?;
+                return Ok((session, hello.capabilities));
+            }
+            if session.is_disconnected() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Runtime Adapter disconnected during the handshake",
+                ));
+            }
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Runtime Adapter handshake timed out",
+                ));
+            }
         }
     })();
-    let session = match accepted {
-        Ok(session) => session,
+    match handshake {
+        Ok((session, capabilities)) => Ok((adapter, session, capabilities)),
         Err(error) => {
             let _ = adapter.kill();
             let _ = adapter.wait();
-            return Err(error.into());
+            Err(error.into())
         }
-    };
-    let hello = match session.wait_for_hello(Duration::from_secs(10)) {
-        Some(hello) => hello,
-        None => {
-            let _ = session.shutdown();
-            let _ = adapter.kill();
-            let _ = adapter.wait();
-            return Err("Runtime Adapter handshake timed out".into());
-        }
-    };
-    Ok((adapter, session, hello.capabilities))
+    }
+}
+
+fn check_handshake_shutdown() -> io::Result<()> {
+    if execution::shutdown_requested() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "shutdown requested during Runtime Adapter handshake",
+        ));
+    }
+    Ok(())
 }
 
 pub fn lock_run(run_id: &str, run_dir: &Path) -> Result<fs::File, Box<dyn std::error::Error>> {

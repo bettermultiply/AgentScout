@@ -61,7 +61,6 @@ impl ModelProviderProcess {
         let (mut pipe, remote) = UnixStream::pair()?;
         pipe.set_nonblocking(true)?;
         let mut command = Command::new(&self.executable);
-        crate::process::configure_parent_death_signal(&mut command);
         if let Some(carrier) = crate::telemetry::Carrier::current() {
             carrier.inject_env(&mut command);
         }

@@ -56,7 +56,6 @@ impl Processes {
         })();
         let (executable, plan, _stage) = prepared.inspect_err(|_| remove_cgroup(&cgroup_path))?;
         let mut command = Command::new(executable);
-        crate::process::configure_parent_death_signal(&mut command);
         command
             .process_group(0)
             .stdin(Stdio::piped())

@@ -1,13 +1,12 @@
-use std::io;
 use std::process::Command;
 
-#[cfg(unix)]
-use std::os::unix::process::CommandExt;
+#[cfg(target_os = "linux")]
+use std::{io, os::unix::process::CommandExt};
 
-/// Make a child exit when its creating process disappears.
+/// Make a child exit when the Linux thread that spawns it exits.
 ///
-/// The parent PID check closes the interval between fork and prctl: a child
-/// reparented before the hook runs must not continue as an orphan.
+/// Use this only from a thread that stays alive for the parent's lifetime.
+/// The parent PID check catches reparenting between fork and prctl.
 #[cfg(target_os = "linux")]
 pub fn configure_parent_death_signal(command: &mut Command) {
     let parent_pid = std::process::id() as libc::pid_t;
@@ -30,18 +29,74 @@ pub fn configure_parent_death_signal(command: &mut Command) {
 #[cfg(not(target_os = "linux"))]
 pub fn configure_parent_death_signal(_command: &mut Command) {}
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
-    use std::{process::Stdio, thread, time::Duration};
+    use std::{
+        io::{BufRead, BufReader, Read},
+        os::fd::{AsRawFd, OwnedFd},
+        os::unix::net::UnixStream,
+        process::Stdio,
+        time::Duration,
+    };
 
     #[test]
     fn configured_child_starts_normally() {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exit 0"]);
-        command.stdout(Stdio::null()).stderr(Stdio::null());
         configure_parent_death_signal(&mut command);
-        assert!(command.spawn().unwrap().wait_with_output().unwrap().status.success());
-        let _ = thread::sleep(Duration::from_millis(1));
+        assert!(command.status().unwrap().success());
+    }
+
+    #[test]
+    fn configured_child_exits_when_parent_is_killed() {
+        let (reader, writer) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "process::tests::parent_process", "--nocapture"])
+            .env("ASCOUT_TEST_PARENT_DEATH", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(OwnedFd::from(writer)))
+            .spawn()
+            .unwrap();
+        let child = (|| -> io::Result<_> {
+            let mut line = String::new();
+            BufReader::new(reader).read_line(&mut line)?;
+            let pid = line.trim().parse().map_err(io::Error::other)?;
+            let pid = rustix::process::Pid::from_raw(pid)
+                .ok_or_else(|| io::Error::other("invalid child PID"))?;
+            Ok(rustix::process::pidfd_open(
+                pid,
+                rustix::process::PidfdFlags::empty(),
+            )?)
+        })();
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        let child = child.unwrap();
+        let mut poll = libc::pollfd {
+            fd: child.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 3_000) }, 1);
+        assert_ne!(poll.revents & libc::POLLIN, 0);
+    }
+
+    #[test]
+    fn parent_process() {
+        if std::env::var_os("ASCOUT_TEST_PARENT_DEATH").is_none() {
+            return;
+        }
+        let mut command = Command::new("/bin/sleep");
+        command.arg("10").stdin(Stdio::null()).stderr(Stdio::null());
+        configure_parent_death_signal(&mut command);
+        let mut child = command.spawn().unwrap();
+        eprintln!("{}", child.id());
+        let _ = io::stdin().read_exact(&mut [0]);
+        let _ = child.kill();
+        child.wait().unwrap();
     }
 }

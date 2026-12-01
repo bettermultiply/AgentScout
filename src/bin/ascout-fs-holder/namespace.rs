@@ -271,7 +271,6 @@ fn setup(plan: &Plan) -> io::Result<()> {
 
 pub fn run() -> io::Result<()> {
     let plan: Plan = serde_json::from_reader(io::stdin().lock())?;
-    check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) })?;
     if unsafe { libc::getppid() } as u32 != plan.parent {
         return Err(io::Error::other("adapter exited"));
     }
