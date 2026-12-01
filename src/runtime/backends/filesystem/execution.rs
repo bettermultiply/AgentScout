@@ -71,8 +71,14 @@ impl FilesystemBackend {
             release: Some(release),
             worker: Some(worker),
         }));
-        launches.insert(id.clone(), launch.clone());
+        launches.insert(id.clone(), Self::holder_launch(launch));
         Ok(())
+    }
+
+    fn holder_launch(launch: &AgentLaunch) -> (AgentLaunch, Option<Arc<Mutex<action_writes::Watch>>>) {
+        let watch = (launch.env.get("ASCOUT_ACTION_WRITES").map(String::as_str) == Some("1"))
+            .then(|| Arc::new(Mutex::new(action_writes::Watch::new())));
+        (launch.clone(), watch)
     }
 
     fn launch_holder(
@@ -102,7 +108,7 @@ impl FilesystemBackend {
             let fragment = self.holder_fragment(context, launch)?;
             Self::launch_holder(&self.process, context, &fragment)?;
         }
-        launches.insert(id.clone(), launch.clone());
+        launches.insert(id.clone(), Self::holder_launch(launch));
         Ok(())
     }
 
@@ -143,7 +149,7 @@ impl FilesystemBackend {
     ) -> Result<FilesystemResult, BackendError> {
         let id = &context.environment_id;
         self.wait_for_holder(id)?;
-        let launch = self.launches.lock().map_err(error)?.get(id).cloned();
+        let launch = self.launches.lock().map_err(error)?.get(id).map(|(launch, _)| launch.clone());
         if launch.is_some() {
             if self.state(id) != Some(EnvironmentState::Available) {
                 return Err(BackendError::new(
@@ -238,7 +244,12 @@ impl FilesystemBackend {
         cancel: &CancelHandle,
     ) -> Result<crate::runtime::execution_wire::Message, BackendError> {
         let id = &context.environment_id;
-        let (workspace, host) = {
+        let watcher = if matches!(operation, "exec" | "write_file" | "replace_text") {
+            self.launches.lock().map_err(error)?.get(id).and_then(|(_, watch)| watch.clone())
+        } else {
+            None
+        };
+        let (workspace, host, watch_scope) = {
             let state = self.lock()?;
             let environment = state.environments.get(id).ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
             let workspace = environment.workspace_root.clone();
@@ -247,7 +258,13 @@ impl FilesystemBackend {
                 let relative = workspace.strip_prefix(&mount.target).ok()?;
                 mount.base.as_ref().map(|base| base.join(relative))
             });
-            (workspace, host)
+            let watch_scope = watcher.as_ref().and_then(|_| {
+                let workspace = workspace.as_deref()?;
+                let mount = environment.mount_for_path(workspace)?;
+                let prefix = workspace.strip_prefix(&mount.target).ok()?;
+                Some((mount.upper.clone(), prefix.to_owned()))
+            });
+            (workspace, host, watch_scope)
         };
         let directory = fs::File::open(self.config.state_directory.join("holder-sockets").join(id)).map_err(error)?;
         let mut socket = std::os::unix::net::UnixStream::connect(format!(
@@ -284,16 +301,28 @@ impl FilesystemBackend {
         socket
             .set_write_timeout(Some(std::time::Duration::from_secs(30)))
             .map_err(io_error)?;
-        crate::runtime::execution_wire::Message {
-            meta: request,
-            body: arguments.body.clone(),
+        if let Some(watcher) = &watcher {
+            watcher.lock().map_err(error)?.begin(watch_scope);
         }
-        .write(&mut socket)
-        .map_err(io_error)?;
-        socket
-            .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+        let mut result = (|| {
+            crate::runtime::execution_wire::Message {
+                meta: request,
+                body: arguments.body.clone(),
+            }
+            .write(&mut socket)
             .map_err(io_error)?;
-        crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                .map_err(io_error)?;
+            crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
+        })();
+        if let Some(watcher) = watcher {
+            let writes = watcher.lock().map_err(error)?.finish();
+            if let Ok(message) = &mut result {
+                message.meta["action_writes"] = serde_json::json!(writes);
+            }
+        }
+        result
     }
     pub(super) fn with_quiesced_writers(
         &self,

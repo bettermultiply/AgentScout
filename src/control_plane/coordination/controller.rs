@@ -77,6 +77,9 @@ impl PolicyInput {
         rule_name: Option<&str>,
         mut data: Value,
     ) -> Self {
+        if let Some(record) = branch.and_then(|id| tree.branches.get(id)) {
+            record.progress.project_metrics(&tree.metrics, &mut data);
+        }
         data["policy_state"] = Value::Object(
             branch
                 .and_then(|id| tree.branches.get(id))

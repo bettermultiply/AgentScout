@@ -50,6 +50,7 @@ impl Prepared {
             policy.apply_parameters(saved_policy)?;
         }
         let policy_record = policy.record(&selected_policy)?;
+        tree.metrics.clone_from(&policy.metrics);
         let models = run_dir.join("models.json");
         if let Some(source) = &settings.models {
             use std::io::Write;
@@ -112,6 +113,10 @@ impl Prepared {
         args: Vec<String>,
         mut env: BTreeMap<String, String>,
     ) -> Result<AgentLaunch, Box<dyn std::error::Error>> {
+        env.remove("ASCOUT_ACTION_WRITES");
+        if self.policy.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionWrites) {
+            env.insert("ASCOUT_ACTION_WRITES".into(), "1".into());
+        }
         env.insert(
             "ASCOUT_RUNTIME_TOOLS".into(),
             serde_json::to_string(&capabilities.tools)?,

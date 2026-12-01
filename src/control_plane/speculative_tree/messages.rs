@@ -285,11 +285,22 @@ impl SpeculativeTree {
             .active_actions
             .get(&action_id)
             .and_then(|action| action.started_at_ms);
+        use crate::control_plane::policy::PolicyMetric;
+        let count = self.metrics.contains(&PolicyMetric::ActionCounts);
+        let writes = self.metrics.contains(&PolicyMetric::ActionWrites);
         let branch = self.branch_mut(&branch_id)?;
         branch.progress.pending_hooks.remove(&action_id);
         if let Some(action) = branch.active_actions.get(&action_id) {
             use serde_json::json;
             let progress = &mut branch.progress;
+            if count {
+                progress.action_counts.get_or_insert_with(Default::default)
+                    .record(action_kind, &action.name, action.arguments.as_ref().unwrap_or(&Value::Null));
+            }
+            if writes && action_kind == ActionKind::ToolExecution {
+                progress.action_writes.get_or_insert_with(Default::default)
+                    .record(&action_id, &action.name, evidence.as_ref());
+            }
             let is_error = result["is_error"].as_bool().unwrap_or(status == ActionStatus::Failed);
             let summary = json!({"kind":action_kind, "name":action.name, "status":status, "is_error":is_error});
             progress.last_action = Some(summary.clone());

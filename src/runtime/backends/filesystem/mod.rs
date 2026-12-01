@@ -17,6 +17,7 @@ use crate::runtime::backend::{
 };
 use crate::runtime::launch_plan::{LaunchFragment, MountEntry};
 
+mod action_writes;
 mod backend_impl;
 mod btrfs;
 mod config;
@@ -60,7 +61,7 @@ pub struct FilesystemBackend {
     _state_directory_lock: Arc<fs::File>,
     process: Arc<crate::runtime::backends::filesystem::process::Processes>,
     holder_starts: Mutex<HashMap<String, Arc<execution::HolderStart>>>,
-    launches: Mutex<HashMap<String, crate::protocol::contract::AgentLaunch>>,
+    launches: Mutex<HashMap<String, (crate::protocol::contract::AgentLaunch, Option<Arc<Mutex<action_writes::Watch>>>)>>,
     mechanism: FilesystemMechanism,
     fast_delete: bool,
     btrfs_incremental_diff: bool,

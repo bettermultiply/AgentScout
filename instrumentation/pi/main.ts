@@ -316,14 +316,30 @@ function predictionResult(call: ToolCall, prediction: unknown): ToolResultMessag
     }
     return message;
 }
+const managedExecution = {
+    operation: async (...args) => {
+        const [branch, operation, name] = args;
+        const run = () => toolContext(branch, operation, () => ascProxy.operation(...args));
+        if (process.env.ASCOUT_ACTION_WRITES !== '1' || !['exec','write_file','replace_text'].includes(name)) return run();
+        const actionKey = key(branch, operation);
+        let writes;
+        try {
+            const result = await run();
+            writes = result.action_writes;
+            return result;
+        } finally {
+            const previous = executionResults.get(actionKey);
+            const prior = previous?.evidence?.action_writes;
+            executionResults.set(actionKey, {...previous, evidence: {...previous?.evidence, action_writes: {
+                paths: [...new Set([...(prior?.paths ?? []), ...(writes?.paths ?? [])])].sort(),
+                truncated: Boolean(prior?.truncated || writes?.truncated !== false),
+            }}});
+        }
+    },
+};
 function tools(branch) {
     const detect=bytes=>require(resolve(root,'packages/coding-agent/src/utils/mime.ts')).detectSupportedImageMimeType(bytes);
-    const execution = {
-        operation: async (...args) => {
-            return toolContext(branch,args[1],()=>ascProxy.operation(...args));
-        },
-    };
-    const builtins=environmentTools(execution,branch,detect,taskId);
+    const builtins=environmentTools(managedExecution,branch,detect,taskId);
     const tools = [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
         const value=await toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
         executionResults.set(key(branch,operation),value);
@@ -341,11 +357,11 @@ function tools(branch) {
             if (timeout !== undefined && timeout <= 0) return bashResult(prefix.output + 'Tool timed out');
             let output = prefix.output;
             try {
-                const result = await toolContext(branch, operation, () => executeBash(ascProxy, branch, operation,
+                const result = await executeBash(managedExecution, branch, operation,
                     {...verification, timeout}, taskId, signal, part => {
                         output = prefix.output + part;
                         onUpdate?.(bashResult(output, undefined, false));
-                    }));
+                    });
                 bash.verificationDetails = result.details;
                 const records = prefix.details.subcommands ?? result.details.subcommands;
                 const details = {...result.details,
@@ -560,8 +576,7 @@ function install(session,branch) {
             const started = performance.now();
             let output = '';
             try {
-                const prefix = await toolContext(branch, context.toolCall.id, () =>
-                    executeBash(ascProxy, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; }));
+                const prefix = await executeBash(managedExecution, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; });
                 if (split.separator === '&&' && prefix.details.exitCode !== 0) {
                     bash = {terminal: bashResult(prefix.output, prefix.details)};
                 } else {
@@ -587,6 +602,7 @@ function install(session,branch) {
         return previous;
         } catch(error) {
             actions.remove(branch, context.toolCall.id);
+            executionResults.delete(hookKey);
             throw error;
         }
     };

@@ -1,0 +1,302 @@
+use serde::Serialize;
+use std::collections::{BTreeSet, HashMap};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::path::{Path, PathBuf};
+
+const WATCH_LIMIT: usize = 1024;
+const SCAN_LIMIT: usize = 16_384;
+const READ_LIMIT: usize = 64;
+const PATH_BYTES_LIMIT: usize = 96 * 1024;
+const CHANGES: u32 = libc::IN_CREATE
+    | libc::IN_CLOSE_WRITE
+    | libc::IN_MODIFY
+    | libc::IN_MOVED_TO
+    | libc::IN_MOVED_FROM
+    | libc::IN_DELETE;
+
+#[derive(Debug, Default, Serialize)]
+pub(super) struct Writes {
+    paths: BTreeSet<String>,
+    truncated: bool,
+    #[serde(skip)]
+    bytes: usize,
+}
+
+impl Writes {
+    pub(super) fn incomplete() -> Self {
+        Self {
+            truncated: true,
+            ..Self::default()
+        }
+    }
+
+    fn insert(&mut self, path: &Path) {
+        let Some(path) = path.to_str() else {
+            self.truncated = true;
+            return;
+        };
+        if !self.paths.contains(path) {
+            if self.bytes + path.len() + 1 > PATH_BYTES_LIMIT {
+                self.truncated = true;
+                return;
+            }
+            self.bytes += path.len() + 1;
+            self.paths.insert(path.to_owned());
+        }
+    }
+}
+
+pub(super) struct Watch {
+    scope: Option<(PathBuf, PathBuf)>,
+    reader: Option<Reader>,
+    active: usize,
+    overlap: bool,
+}
+
+impl Watch {
+    pub(super) fn new() -> Self {
+        Self {
+            scope: None,
+            reader: None,
+            active: 0,
+            overlap: false,
+        }
+    }
+
+    pub(super) fn begin(&mut self, scope: Option<(PathBuf, PathBuf)>) {
+        if self.active == 0 {
+            self.overlap = false;
+            let root_changed = self.reader.as_ref().is_some_and(|reader| {
+                fs::metadata(&reader.path)
+                    .ok()
+                    .zip(reader.root.metadata().ok())
+                    .is_none_or(|(path, fd)| (path.dev(), path.ino()) != (fd.dev(), fd.ino()))
+            });
+            if self.scope != scope || root_changed {
+                self.reader = scope
+                    .as_ref()
+                    .and_then(|(path, prefix)| Reader::new(path, prefix).ok());
+                self.scope = scope;
+            }
+            if let Some(reader) = &mut self.reader {
+                // Idle events are useful for maintaining watches, not for attribution.
+                reader.drain();
+            }
+        } else {
+            self.overlap = true;
+        }
+        self.active += 1;
+    }
+
+    pub(super) fn finish(&mut self) -> Writes {
+        self.active -= 1;
+        if self.overlap {
+            return Writes::incomplete();
+        }
+        self.reader
+            .as_mut()
+            .map_or_else(Writes::incomplete, Reader::drain)
+    }
+}
+
+struct Reader {
+    path: PathBuf,
+    prefix: PathBuf,
+    root: File,
+    queue: File,
+    directories: HashMap<i32, PathBuf>,
+    incomplete: bool,
+}
+
+impl Reader {
+    fn new(path: &Path, prefix: &Path) -> io::Result<Self> {
+        let root = File::open(path)?;
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut reader = Self {
+            path: path.into(),
+            prefix: prefix.into(),
+            root,
+            queue: unsafe { File::from_raw_fd(fd) },
+            directories: HashMap::new(),
+            incomplete: false,
+        };
+        let mut budget = SCAN_LIMIT;
+        let mut baseline = Writes::default();
+        reader.scan(PathBuf::new(), &mut baseline, &mut budget);
+        reader.incomplete |= baseline.truncated;
+        Ok(reader)
+    }
+
+    fn open(&self, path: &Path) -> io::Result<File> {
+        let name = CString::new(if path.as_os_str().is_empty() {
+            b"."
+        } else {
+            path.as_os_str().as_bytes()
+        })?;
+        // Resolve inside the trusted upper even if an observed directory was replaced by a symlink.
+        let how = [
+            (libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_PATH) as u64,
+            0,
+            0x08 | 0x04,
+        ];
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                std::mem::size_of_val(&how),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd as i32) })
+    }
+
+    fn scan(&mut self, relative: PathBuf, output: &mut Writes, budget: &mut usize) {
+        let mut pending = vec![relative];
+        while let Some(path) = pending.pop() {
+            if self.directories.len() >= WATCH_LIMIT || *budget == 0 {
+                self.incomplete = true;
+                return;
+            }
+            let Ok(directory) = self.open(&path) else {
+                output.truncated = true;
+                continue;
+            };
+            let name = CString::new(format!("/proc/self/fd/{}", directory.as_raw_fd())).unwrap();
+            let wd = unsafe {
+                libc::inotify_add_watch(
+                    self.queue.as_raw_fd(),
+                    name.as_ptr(),
+                    CHANGES | libc::IN_ONLYDIR | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF,
+                )
+            };
+            if wd < 0 {
+                self.incomplete = true;
+                continue;
+            }
+            if self.directories.insert(wd, path.clone()).as_ref() == Some(&path) {
+                continue;
+            }
+            let Ok(entries) = fs::read_dir(name.to_str().unwrap()) else {
+                self.incomplete = true;
+                continue;
+            };
+            for entry in entries {
+                if *budget == 0 {
+                    self.incomplete = true;
+                    return;
+                }
+                *budget -= 1;
+                let Ok((entry, kind)) =
+                    entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind)))
+                else {
+                    output.truncated = true;
+                    continue;
+                };
+                let child = path.join(entry.file_name());
+                if kind.is_dir() {
+                    pending.push(child);
+                } else {
+                    self.record(&child, output);
+                }
+            }
+        }
+    }
+
+    fn record(&self, path: &Path, output: &mut Writes) {
+        if let Ok(path) = path.strip_prefix(&self.prefix)
+            && !path.as_os_str().is_empty()
+        {
+            output.insert(path);
+        }
+    }
+
+    fn drain(&mut self) -> Writes {
+        let mut result = Writes::default();
+        let mut created = BTreeSet::new();
+        let mut moved = HashMap::new();
+        let mut budget = SCAN_LIMIT;
+        let mut buffer = [0_u8; 16 * 1024];
+        for _ in 0..READ_LIMIT {
+            let count = match self.queue.read(&mut buffer) {
+                Ok(count) => count,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    result.truncated |= self.incomplete;
+                    return result;
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let mut bytes = &buffer[..count];
+            while let Some(header) = bytes.get(..16) {
+                let word = |start| u32::from_ne_bytes(header[start..start + 4].try_into().unwrap());
+                let (wd, mask, cookie, length) =
+                    (word(0) as i32, word(4), word(8), word(12) as usize);
+                let Some(name) = bytes.get(16..16 + length) else {
+                    break;
+                };
+                bytes = &bytes[16 + length..];
+                if mask & libc::IN_Q_OVERFLOW != 0 {
+                    self.incomplete = true;
+                } else if mask & libc::IN_IGNORED != 0 {
+                    self.directories.remove(&wd);
+                } else if let Some(dir) = self.directories.get(&wd) {
+                    if mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF) != 0
+                        && dir.as_os_str().is_empty()
+                    {
+                        self.incomplete = true;
+                    }
+                    let name = name.split(|byte| *byte == 0).next().unwrap_or_default();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let path = dir.join(OsStr::from_bytes(name));
+                    if mask & libc::IN_ISDIR != 0 {
+                        if mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0 {
+                            // Descendants can have moved outside the workspace or lost their names.
+                            result.truncated = true;
+                            self.directories.retain(|wd, dir| {
+                                if !dir.starts_with(&path) {
+                                    return true;
+                                }
+                                unsafe { libc::inotify_rm_watch(self.queue.as_raw_fd(), *wd) };
+                                false
+                            });
+                        }
+                        if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
+                            self.scan(path, &mut result, &mut budget);
+                        }
+                    } else {
+                        self.record(&path, &mut result);
+                        if mask & libc::IN_CREATE != 0 {
+                            created.insert(path.clone());
+                        }
+                        if mask & libc::IN_MOVED_FROM != 0 && created.remove(&path) {
+                            moved.insert(cookie, path);
+                        }
+                        if mask & libc::IN_MOVED_TO != 0
+                            && let Some(old) = moved.remove(&cookie)
+                            && let Ok(old) = old.strip_prefix(&self.prefix)
+                            && let Some(old) = old.to_str()
+                        {
+                            result.paths.remove(old);
+                        }
+                    }
+                }
+            }
+        }
+        self.incomplete = true;
+        result.truncated = true;
+        result
+    }
+}

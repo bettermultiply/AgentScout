@@ -15,11 +15,19 @@ for (const [name, binding] of Object.entries(bindings)) {
     if (name !== 'admit') Object.assign(binding, entry(binding.function ?? name));
 }
 const policy = `
+METRICS = False
+
 def complete(capabilities, prompt):
     return capabilities.model_complete({'provider': 'fixture', 'model': 'policy', 'prompt': prompt, 'max_tokens': 16})['text']
 
 def check_admission(data, *, policy_config, capabilities):
     state = data['state']
+    if METRICS:
+        counts = state['action_counts']
+        assert counts['read'] == 1 and counts['model_inference'] >= 2
+        assert state['action_writes']['paths'] == []
+    else:
+        assert 'action_counts' not in state and 'action_writes' not in state
     return (not state['is_candidate'] and state['assumption_depth'] == 0
             and state['tool_counts'].get('read', {}).get('succeeded') == 1
             and any(a['kind'] == 'tool_execution' and a['name'] == 'read' for a in state['recent_actions']))
@@ -41,6 +49,15 @@ def extent(data, *, policy_config, capabilities):
     assert set(state) == {'steps_completed', 'phase', 'semantic_facts'}
     facts = state['semantic_facts']
     assert facts['next_action_kind'] == state['phase']
+    if METRICS:
+        metrics = data['state']
+        counts = metrics['action_counts']
+        writes = metrics['action_writes']
+        if state['steps_completed'] == 0:
+            assert counts['read'] == 0 and counts['write'] == 0 and writes['by_action'] == []
+        if counts['write']:
+            assert writes == {'by_action': [{'action_id': 'candidate-write', 'paths': ['accepted.txt'], 'truncated': False}],
+                              'paths': ['accepted.txt'], 'truncated': False}
     assert complete(capabilities, 'extent:' + str(state['steps_completed']) + ':' + facts['next_action_name']) == 'ok'
     return 'continue'
 
@@ -100,6 +117,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
         write('input.txt', 'fixture input');
         const config = {
             version: 1, language: 'python', files: ['decisions.py'], fidelity: 'Best-effort', select: entry('select'), rebalance: entry('rebalance'), rules: [{name: 'bash', ...bindings}],
+            ...(nativeModels ? {metrics: ['action_counts', 'action_writes']} : {}),
             policy_model_grant: { decisions: ['predict', 'match', 'extent'], models: [`${provider}/policy`], max_requests: 1, timeout_ms: 10000 },
         };
         const policyPath = join(root, 'policy/policy.yaml');
@@ -115,7 +133,8 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
             .replace("actual == 'actual-2' and len(data['match_context']['candidate']['usage'] or []) < 3", "len(data['match_context']['candidate']['usage'] or []) < (3 if actual == 'actual-2' else 1)")
             .replace("'compatible' if actual == 'actual-2' else 'incompatible'", "'compatible' if predicted['isError'] == outcome['is_error'] else 'incompatible'")
             : policy;
-        fs.writeFileSync(join(root, 'policy/decisions.py'), source.replace("'provider': 'fixture'", `'provider': '${provider}'`));
+        fs.writeFileSync(join(root, 'policy/decisions.py'), source.replace("'provider': 'fixture'", `'provider': '${provider}'`)
+            .replace('METRICS = False', `METRICS = ${nativeModels ? 'True' : 'False'}`));
         return policyPath;
     }, (messages, model) => {
         let delta;
@@ -146,7 +165,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     if (nativeModels) assert.equal(fs.existsSync(runPath(root, 'models.json')), false);
     const events = await api.events();
     for (const step of [1, 2]) {
-        assert.ok(prompts.includes(`predict:printf actual-${step}${failingTools ? '; exit 1' : ''}`), JSON.stringify(prompts));
+        assert.ok(prompts.includes(`predict:printf actual-${step}${failingTools ? '; exit 1' : ''}`), JSON.stringify(prompts) + logs());
         assert.ok(prompts.includes(`match:actual-${step}`), JSON.stringify(prompts));
     }
     // Tool calls stay in the current round until the next model inference.
