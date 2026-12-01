@@ -639,7 +639,12 @@ impl SpeculativeTree {
                         stage: AcceptanceStage::Preparing { request, acknowledged: false },
                     });
                     if !self.is_stopping() {
-                        if self.transfer_target(self.branch(&candidate)?, part).is_some() {
+                        if interrupted {
+                            actions.commands.extend(self.cancel_acceptance(
+                                &candidate,
+                                "Execution interrupted before acceptance",
+                            )?);
+                        } else if self.transfer_target(self.branch(&candidate)?, part).is_some() {
                             actions
                                 .commands
                                 .push(self.make_prepare_acceptance(&candidate, true, part)?);
@@ -1175,6 +1180,7 @@ impl SpeculativeTree {
                 .push(json!({"message": "policy_audit", "branch_id": candidate, "audit": audit}));
         }
         if self.is_stopping()
+            || self.task_terminating()
             || match resolution {
                 None => !self.candidate_due(&candidate),
                 Some(resolution) => {

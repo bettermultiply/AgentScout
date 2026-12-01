@@ -673,6 +673,52 @@ fn repeated_interrupt_does_not_start_another_turn() {
 }
 
 #[test]
+fn follow_up_abort_preserves_input_queued_while_cancellation_drains() {
+    let (mut tree, _root) = task();
+    tree.continue_authority("work".into()).unwrap();
+    tree.fail_task(false);
+    tree.queue_prompt("next turn".into());
+    assert!(tree.next_prompt().unwrap().is_none());
+    let commands = tree.progress_cancellation().unwrap();
+    assert!(matches!(commands.as_slice(), [AgentCommand::Abort { branch_id, .. }] if branch_id == "authority"));
+    // An abort has been issued, but the submitted input must still be held.
+    assert!(!tree.input_ready());
+    tree.handle_message(AgentMessage::TurnCompleted { branch_id: "authority".into() }).unwrap();
+    let AgentCommand::Abort { branch_id, command_id, generation } = commands.into_iter().next().unwrap() else { unreachable!() };
+    tree.handle_message(AgentMessage::CommandResult {
+        branch_id, command_id, generation, operation_id: None,
+        operation: CommandOperation::Abort, status: CommandStatus::Applied, reason: None,
+    }).unwrap();
+    let environment = tree.start_materialization().unwrap();
+    tree.materialized(Ok(serde_json::from_value(json!({
+        "request_id": "materialize",
+        "environment_id": environment,
+        "status": "completed",
+        "can_accept_operations": true,
+        "follow_up": [],
+        "resources": [],
+        "remaining": [],
+        "filesystem": {"confirmation": {"published": true}}
+    })).unwrap()));
+    tree.finish_materialization(false).unwrap().unwrap().2.unwrap();
+    assert!(matches!(tree.next_prompt().unwrap(), Some(AgentCommand::Prompt { prompt, .. }) if prompt == "next turn"));
+}
+
+#[test]
+fn prompt_during_shutdown_is_rejected() {
+    use crate::control_plane::gateway::ui::Request;
+    let (mut tree, _root) = task();
+    let mut session = session::Session::new();
+    tree.continue_authority("work".into()).unwrap();
+    session.request(&mut tree, Request::Shutdown).unwrap();
+    let actions = session.request(&mut tree, Request::Prompt { prompt: "too late".into() }).unwrap();
+    assert!(actions.commands.is_empty());
+    assert_eq!(session.input_sequence(), 1);
+    assert!(session.input_error().is_some());
+    assert!(!session.input_ready(&tree));
+}
+
+#[test]
 fn promoting_branch_keeps_its_inflight_model_waiting_point_live() {
     use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
     let (mut tree, _root) = task();

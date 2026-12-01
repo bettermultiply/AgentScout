@@ -62,27 +62,20 @@ impl SpeculativeTree {
     }
 
     pub fn input_ready(&self) -> bool {
+        self.queued_prompts.is_empty() && self.authority_accepts_prompt()
+    }
+
+    fn authority_accepts_prompt(&self) -> bool {
         !self.task_finishing()
             && !self.is_stopping()
-            && self.queued_prompts.is_empty()
             && self.authority_ready()
             && !self.authority_running()
-            && !self
-                .branches
-                .values()
-                .any(|branch| branch.status == BranchStatus::Promoting)
+            && self.pending_acceptance.is_none()
+            && !self.branches.values().any(|branch| branch.status == BranchStatus::Promoting)
     }
 
     pub fn continue_authority(&mut self, prompt: String) -> io::Result<Option<AgentCommand>> {
-        if self.task_finishing()
-            || self.is_stopping()
-            || !self.authority_ready()
-            || self.authority_running()
-            || self
-                .branches
-                .values()
-                .any(|branch| branch.status == BranchStatus::Promoting)
-        {
+        if !self.authority_accepts_prompt() {
             return Ok(None);
         }
         let branch_id = self.authority_branch_id.clone().unwrap();
@@ -152,15 +145,15 @@ impl SpeculativeTree {
     }
 
     pub fn interrupt(&mut self) -> io::Result<Vec<AgentCommand>> {
+        self.queued_prompts.clear();
+        self.interrupt_writers()
+    }
+
+    pub(super) fn interrupt_writers(&mut self) -> io::Result<Vec<AgentCommand>> {
         self.pending_model_admission = None;
         self.clear_yield_boundaries();
         self.record_session_interruption(None, "Execution interrupted");
-        self.queued_prompts.clear();
-        if let Some(pending) = self.pending_acceptance.as_mut()
-            && pending.request().is_some()
-        {
-            pending.interrupted = true;
-        }
+        self.interrupt_acceptance();
         let waits: Vec<_> = self.chances.values().filter(|chance| chance.wait.is_some())
             .map(|chance| chance.chance_id.clone()).collect();
         for id in waits {
@@ -190,6 +183,14 @@ impl SpeculativeTree {
             commands.push(self.make_abort_command(&branch_id)?);
         }
         Ok(commands)
+    }
+
+    pub(super) fn interrupt_acceptance(&mut self) {
+        if let Some(pending) = self.pending_acceptance.as_mut()
+            && pending.request().is_some()
+        {
+            pending.interrupted = true;
+        }
     }
 
     pub(super) fn acceptance_in_flight(&self) -> bool {
