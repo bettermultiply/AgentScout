@@ -41,4 +41,4 @@
 | **Control Plane 状态机** | 树事件驱动、Promote 在途模型等待点延续、取消防复活、Ledger 归档重试与断线清理 | 跨进程重启状态恢复、多组件并行取消极端时序组合 |
 | **Coding / 工具复用** | 完整 `tool_calls`/`tool_output` 精确匹配、Bash 子命令 `Salvage`/`Yield` 交付、FS 增量物化 | 任意非标准上下文、Tool 专有元数据通用映射、纯 FS 入口进仓长回归 |
 | **NLE 闭环** | 真实模型多步移动、墙/空地 `moved`/`blocked` 自然命中与 Discard、Promote 后继续及 `SIGINT`/`SIGTERM` 退出 | 共享游戏世界无法物理回滚已生效的 Parent 动作 |
-| **模型投机** | 请求前 Hook 登记 checkpoint、列表中立比较与回退 | 列表语义相似匹配、多模型成本权衡及大规模基准（见 [Discussion 第 40 项](../../Discussion.md)） |
+| **模型投机** | 请求前 Hook 登记 checkpoint、列表中立比较与回退 | 列表语义相似匹配、多模型成本权衡及大规模基准 |

@@ -10,7 +10,6 @@
 
 - [ ] `docs/design/` 已按需同步或本次不涉及
 - [ ] `docs/development/` 已按需同步或本次不涉及
-- [ ] `Discussion.md` 已按需同步或本次不涉及
 
 ## 验证与影响
 

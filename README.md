@@ -84,4 +84,4 @@ node tools/replay/verify/b1-pi.ts
 - [一级架构](docs/architecture.md)：三侧责任边界、控制闭环与代码模块结构
 - [Branch 语义设计](docs/design/branch-semantics.md)：树结构、状态机与裁决语义
 - [术语表](docs/design/glossary.md)：标准术语定义与出处
-- [开发决策](docs/development/decisions.md) · [讨论记录](Discussion.md)
+- [开发决策](docs/development/decisions.md)

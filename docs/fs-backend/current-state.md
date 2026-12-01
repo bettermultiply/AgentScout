@@ -20,7 +20,7 @@
 
 ### 执行宿主、冻结与 Live Mount Accept
 - **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内监听 `cmd.sock` 并发执行命令（启动时以 `--json-status-fd` 与管道回传宿主可见 PID 及 mntns 供校验）。
-- **Freeze / Thaw**：优先使用 cgroup v2 `cgroup.freeze`（支持 `clone3(CLONE_INTO_CGROUP)`），不可用时回退进程组 `SIGSTOP`/`SIGCONT`；fork/mark/accept 操作窗口内冻结活跃写者并报告 `writers_quiesced`。
+- **Freeze / Thaw**：优先使用 cgroup v2 `cgroup.freeze`（支持 `clone3(CLONE_INTO_CGROUP)`），不可用时回退进程组 `SIGSTOP`/`SIGCONT` 并扫描该分支 mount namespace 内进程；fork/mark/accept 操作窗口内冻结活跃写者并报告 `writers_quiesced`。
 - **增量 `diff` 与可回滚 `accept`**：Part 执行路径级三方冲突检查。Full 吸收候选相对分叉基线的增量，保留权威环境独有的改动。回放可直接写未挂载的 upper，或用 `/proc/<holder_pid>/root` 和 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 更新 live mount。`state/replay-journal/` 支持失败后逆序回滚。
 - **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
 - **信号驱动后台清理与幂等持久化**：Discard 热路径通过 `O(1)` rename 至 trash，常驻后台线程信号驱动异步删除（启动时自动回收崩溃残留）；环境/快照元数据与操作记录经同文件系统临时文件原子发布，损坏的 `operations.json` 隔离为 `.corrupt-<pid>` 并失败关闭。
@@ -35,7 +35,7 @@
 ## 2. 已知偏差与未实现边界
 
 - **非原子重放**：live mount `accept` 与宿主物化均支持分步重放或回滚，但在写回窗口期并发读者可能观测到中间态；宿主物化失败保留已写部分供重试，不自动回滚宿主文件。
-- **进程组逃逸限制**：进程组 `SIGSTOP`/`SIGKILL` 回退路径无法覆盖自行脱离进程组（新建 session）的后代进程（cgroup v2 路径不受此限）。
+- **非 cgroup 回退路径非原子**：无 cgroup v2 时，`freeze`/`thaw`/`stop` 回退到进程组信号并扫描该分支 mount namespace 内进程（可覆盖脱离进程组或新建 session 的后代），但 `/proc` 扫描本身非原子，极端竞态下不如 cgroup v2 `cgroup.freeze`/`cgroup.kill` 严格。
 - **嵌套挂载与特权路径**：嵌套子挂载重挂与无特权 `pivot_root` 整根 overlay 尚未接入 bwrap 主路径；`btrfs send` 在无特权下自动降级为 overlay；内核原生 `redirect`/`metacopy` 的复杂属性组合及完整 ACL/特殊文件物化仍待扩展验收。
 - **live-target 偶发超时**：早期 live mount 重放测试曾出现原因未明的偶发超时（status pipe 首行仍为阻塞读取）。
 
