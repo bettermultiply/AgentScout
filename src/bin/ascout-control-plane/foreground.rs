@@ -114,7 +114,9 @@ fn start_adapter(
         )?;
     let log_path = run_dir.join("adapter.log");
     let log = fs::File::create(&log_path)?;
-    let mut adapter = Command::new(binary)
+    let mut adapter = Command::new(binary);
+    ascout::process::configure_parent_death_signal(&mut adapter);
+    let mut adapter = adapter
         // A separate process group lets Ctrl-C use the tree's shutdown protocol.
         .process_group(0)
         .arg("--config")
@@ -128,6 +130,12 @@ fn start_adapter(
             match server.accept() {
                 Ok(session) => break Ok(session),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    if execution::shutdown_requested() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "shutdown requested during Runtime Adapter handshake",
+                        ));
+                    }
                     if let Some(status) = adapter.try_wait()? {
                         let detail = fs::read_to_string(&log_path)
                             .unwrap_or_default()
@@ -207,6 +215,12 @@ pub fn run(
         prepared.run_dir(),
         adapter_override,
     )?;
+    if execution::shutdown_requested() {
+        let _ = session.shutdown();
+        let _ = adapter.kill();
+        let _ = adapter.wait();
+        return Err("shutdown requested during startup handshake".into());
+    }
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let agent_entry = resolve_agent_entry()?;
         let mut agent_args = vec![
@@ -263,6 +277,9 @@ pub fn run(
             arguments: provider_args,
             environment: env.clone(),
         };
+        if execution::shutdown_requested() {
+            return Err("shutdown requested before policy provider initialization".into());
+        }
         let configured_models = policy_provider.configured_models(prepared.required_models())?;
         prepared.bind_runtime(&capabilities, &configured_models)?;
         prepared.bind_policy_provider(policy_provider);
@@ -280,6 +297,9 @@ pub fn run(
         let mut tui_thread = None;
         let mut web_server = None;
         let signals = events.clone();
+        if execution::shutdown_requested() {
+            return Err("shutdown requested before coordinator startup".into());
+        }
         let mut errors = coordinator::execute(
             prepared,
             ledger,

@@ -55,7 +55,9 @@ impl AgentSupervisor {
         environment
             .entry("TMPDIR".into())
             .or_insert_with(|| temporary.display().to_string());
-        let child = std::process::Command::new(&launch.command)
+        let mut command = std::process::Command::new(&launch.command);
+        crate::process::configure_parent_death_signal(&mut command);
+        let child = command
             .args(&launch.args)
             .current_dir(&launch.cwd)
             .stdin(std::process::Stdio::null())

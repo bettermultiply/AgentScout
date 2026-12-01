@@ -2,7 +2,12 @@
 
 本文说明当前 Rust Runtime（`src/runtime/`、`src/bin/ascout-runtime-adapter.rs`）在运行期如何创建与绑定 Environment 身份、编排多 Backend 组合、执行 Full/Part 接受与异常清理。正式接入契约见 [runtime proxy 契约设计](../design/runtime-adapter-contract.md)，Branch 语义见 [Branch 语义设计](../design/branch-semantics.md)。
 
-## 1. 责任边界与环境身份
+## 0. 启动与异常退出
+
+控制面在安装 `SIGINT` / `SIGTERM` 处理器后，启动握手循环会轮询关闭标志；收到信号时立即终止握手，并回收已经启动的 Runtime Adapter。策略提供者初始化和 coordinator 事件循环建立前也会再次检查该标志，因此启动窗口不会等待后续事件循环才响应。
+
+Linux 上所有由控制面或 Runtime 持有生命周期的子进程（Runtime Adapter、Agent host、namespace holder、策略提供者）在 `pre_exec` 中设置 `PR_SET_PDEATHSIG=SIGTERM`，并核对创建者 PID。创建者异常退出（包括 `SIGKILL`）时，内核向子进程发送 `SIGTERM`；子进程随后执行自己的连接 EOF/信号清理路径。正常退出仍由显式 `shutdown`、等待和回收负责。
+
 
 - **组件装配**：`config.rs` 将配置规范化为 `BackendRegistry` 登记项与路由策略；`BaseRuntime` 创建并持有 Backend 实例；`RuntimeProxy` 持有 `Arc<BaseRuntime>` 管理连接、请求去重与异步队列；`AgentSupervisor` 持有 run 唯一的宿外 Agent 与 Instrumentation 进程。
 - **关闭顺序**：EOF 或关闭时，`RuntimeProxy` 先停止受理并取消接入请求；`BaseRuntime` 回收宿主后等待已受理操作结束（包括关闭窗口内刚完成建立的资源），再逆序清理环境。
