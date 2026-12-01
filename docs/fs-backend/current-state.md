@@ -25,6 +25,10 @@
 - **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
 - **信号驱动后台清理与幂等持久化**：Discard 热路径通过 `O(1)` rename 至 trash，常驻后台线程信号驱动异步删除（启动时自动回收崩溃残留）；环境/快照元数据与操作记录经同文件系统临时文件原子发布，损坏的 `operations.json` 隔离为 `.corrupt-<pid>` 并失败关闭。
 
+### 按动作记录工作区写入
+- Policy 启用 `action_writes` 时，Linux 文件系统后端在沙箱外用 `inotify` 监听工作区所在 OverlayFS 挂载的 `upper`，不需要为监听增加 root 权限。关闭时不创建 `inotify` 实例或 watch。`exec`、`write_file` 和 `replace_text` 分别排空自己的事件窗口；新出现的目录补加 watch 并限量补扫。写入路径去重排序，原子写入同一动作中创建再重命名的临时源只报目标。
+- 监听限制为每个环境 1024 个目录，补扫和事件读取也有上限。队列溢出、目录来不及补扫、并行写入无法区分归属、或没有可用的 `upper` 时标为 `truncated`。不扫描 lower 或整个工作区，不包含其它挂载；动作之外的后台写入不是可靠的动作证据，动作内新目录中的瞬时文件也可能在补扫前消失。
+
 ### Authority 增量物化
 - 任务完成、取消或中止时排空受管写者并停止旧 holder，按 Authority 相对基准的增量最终视图（展开 `opaque`/`redirect`）经只读 overlay 内核视图导出受影响子树并逐路径写回宿主（通过 `O_PATH|O_NOFOLLOW` 固定目录 inode，不沿符号链接写越界）；首版属性变更支持权限位（保留普通文件既有 owner、xattr 与时间戳），失败保留已成功路径回执以支持幂等重试，成功后重建新 generation holder。
 

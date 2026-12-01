@@ -198,7 +198,7 @@ impl FilesystemBackend {
                 .lock()
                 .map_err(error)?
                 .get(&target.id)
-                .cloned()
+                .map(|(launch, _)| launch.clone())
             else {
                 return Ok(false);
             };

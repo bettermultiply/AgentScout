@@ -111,7 +111,8 @@ export class AscProxy {
             finally { await this.request(access,operation,'confirm'); }
             if(event.status!=='succeeded')throw Error(event.reason??event.status);
             if (environmentOperation) {
-                const {value, exit_code, subcommands, subcommands_truncated} = event;
+                const {value, exit_code, subcommands, subcommands_truncated, action_writes} = event;
+                const metrics = action_writes === undefined ? {} : {action_writes};
                 if (event.body_kind === 'file_bytes' && body !== undefined) return {value: {...value, bytes: body}};
                 if (event.body_kind === 'json_value' && body !== undefined) return {value: JSON.parse(body.toString('utf8'))};
                 if (event.body_kind !== undefined || body !== undefined) throw Error('Invalid environment result body');
@@ -119,8 +120,9 @@ export class AscProxy {
                     exit_code,
                     ...(subcommands !== undefined ? {subcommands} : {}),
                     ...(subcommands_truncated ? {subcommands_truncated: true} : {}),
+                    ...metrics,
                 };
-                return {value};
+                return {value, ...metrics};
             }
             if (event.body_kind !== 'business_output' || !body || !Number.isSafeInteger(event.stdout_length)
                 || event.stdout_length < 0 || event.stdout_length > body.length) {

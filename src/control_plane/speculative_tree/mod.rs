@@ -5,6 +5,7 @@ mod candidates;
 mod chances;
 mod commands;
 mod messages;
+mod metrics;
 mod task;
 mod settlement;
 mod transcripts;
@@ -172,6 +173,10 @@ pub enum RuntimeExecutionState {
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BranchProgress {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_counts: Option<Box<metrics::ActionCounts>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_writes: Option<Box<metrics::ActionWrites>>,
     pub steps_completed: usize,
     pub round_open: bool,
     pub hook_count: usize,
@@ -382,6 +387,8 @@ pub struct BranchExecutionState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeculativeTree {
     agent_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) metrics: Vec<crate::control_plane::policy::PolicyMetric>,
     #[serde(default)]
     execution_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -457,6 +464,7 @@ impl SpeculativeTree {
     pub fn new(agent_id: String) -> Self {
         Self {
             agent_id,
+            metrics: Vec::new(),
             execution_id: String::new(),
             run_id: None,
             history_root_branch_id: None,

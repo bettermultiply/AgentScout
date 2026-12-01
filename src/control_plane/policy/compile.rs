@@ -447,6 +447,8 @@ pub(super) struct Definition {
     pub(super) fidelity: String,
     #[serde(default)]
     pub(super) runtime: Option<String>,
+    #[serde(default)]
+    pub(super) metrics: Vec<PolicyMetric>,
     pub(super) select: SelectBinding,
     pub(super) rebalance: RebalanceBinding,
     pub(super) rules: Vec<RuleDefinition>,
@@ -454,6 +456,13 @@ pub(super) struct Definition {
     pub(super) requires: Requirements,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_model_grant: Option<PolicyModelGrant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyMetric {
+    ActionCounts,
+    ActionWrites,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -660,6 +669,8 @@ pub struct CompiledPolicy {
     pub(super) builtin_files: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metrics: Vec<PolicyMetric>,
     pub(super) decisions: BTreeMap<Decision, Binding>,
     pub(super) rules: Vec<Rule>,
     pub(super) requires: Requirements,
@@ -980,6 +991,7 @@ impl CompiledPolicy {
             (None, true) => serde_json::to_vec(&content)?,
             (grant, false) => serde_json::to_vec(&(content, grant, &self.builtin_files))?,
         };
+        let bytes = if self.metrics.is_empty() { bytes } else { serde_json::to_vec(&(bytes, &self.metrics))? };
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
 
@@ -1135,6 +1147,7 @@ impl PolicyEngine {
             files,
             builtin_files: builtin_sources(),
             runtime: definition.runtime,
+            metrics: definition.metrics,
             decisions,
             rules,
             requires: definition.requires,

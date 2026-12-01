@@ -890,6 +890,7 @@ fn serve(
                 "stdout_length",
                 "subcommands",
                 "subcommands_truncated",
+                "action_writes",
             ] {
                 receipt.as_object_mut().unwrap().remove(field);
             }

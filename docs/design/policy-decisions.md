@@ -28,6 +28,13 @@ S = (admit, select, rebalance, extent, predict, launch, effect, match, dispose)
 
 Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全局共享参数），且依存关系必须显式声明。Policy 也可退化为纯顺序策略；启用 AScout 不承诺必然加速。
 
+### 可选分支指标
+
+在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes]` 为单次运行开启指标，可只选一项；省略或写 `[]` 时，两项均不收集、不出现在 Decision 的 `state` 中。指标按当前 Decision 对应的分支统计，只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
+
+- `state.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
+- `state.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。路径相对于当前工作区。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
+
 ## 2. 九类 Decision
 
 ### 2.1 `admit` - 是否进入待选集合

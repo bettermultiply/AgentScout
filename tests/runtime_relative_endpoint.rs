@@ -20,6 +20,15 @@ use std::{
 
 #[test]
 fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
+    verify_endpoint(false);
+}
+
+#[test]
+fn filesystem_endpoint_attributes_workspaces_writes_to_individual_operations() {
+    verify_endpoint(true);
+}
+
+fn verify_endpoint(action_writes: bool) {
     let root = tempfile::tempdir().unwrap();
     let workspace = root.path().join("workspace");
     std::fs::create_dir(&workspace).unwrap();
@@ -39,7 +48,11 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
         cwd: workspace.clone(),
         log: workspace.join("agent.log"),
         instance_id: Some("host".into()),
-        env: BTreeMap::new(),
+        env: if action_writes {
+            BTreeMap::from([("ASCOUT_ACTION_WRITES".into(), "1".into())])
+        } else {
+            BTreeMap::new()
+        },
     };
     let server = ControlServer::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap().to_string();
@@ -103,9 +116,18 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
     let write = request(1, "write_file", path.clone());
     let read = |id| request(id, "read_file", path.clone());
     let original = vec![255; 33 * 1024 * 1024 + 17];
+    let written = call(&write, Some(&original));
+    assert_eq!(written.meta["value"]["bytes_written"], original.len());
+    let expected_writes = |paths: &[&str]| {
+        if action_writes {
+            json!({"paths":paths,"truncated":false})
+        } else {
+            Value::Null
+        }
+    };
     assert_eq!(
-        call(&write, Some(&original)).meta["value"]["bytes_written"],
-        original.len()
+        written.meta["action_writes"],
+        expected_writes(&["relative-file"])
     );
     assert_eq!(bytes(call(&read(2), None)), original);
 
@@ -140,6 +162,10 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
         Some(b"abcd"),
     );
     assert_eq!(replaced.meta["value"]["counts"], json!([1]));
+    assert_eq!(
+        replaced.meta["action_writes"],
+        expected_writes(&["relative-file"])
+    );
     let replay = request(3, "write_file", path.clone());
     assert_eq!(call(&replay, Some(b"ab")).meta["value"]["bytes_written"], 2);
     let conflict = call(&replay, Some(b"ef"));
@@ -230,6 +256,26 @@ fn unified_filesystem_endpoint_binds_relative_operations_to_target_workspace() {
     confirmation["command"] = "confirm".into();
     assert_eq!(call(&confirmation, None).meta["event"], "confirmed");
     assert_eq!(call(&exec, None).meta["event"], "rejected");
+
+    let bash = call(
+        &request(
+            20,
+            "exec",
+            json!({"command":"mkdir nested; printf hi > nested/by-bash"}),
+        ),
+        None,
+    );
+    assert_eq!(bash.meta["exit_code"], 0);
+    assert_eq!(
+        bash.meta["action_writes"],
+        expected_writes(&["nested/by-bash"])
+    );
+    let later = call(
+        &request(21, "exec", json!({"command":"printf bye > second"})),
+        None,
+    );
+    assert_eq!(later.meta["exit_code"], 0);
+    assert_eq!(later.meta["action_writes"], expected_writes(&["second"]));
 
     assert!(!workspace.join("relative-file").exists());
     session.shutdown().unwrap();

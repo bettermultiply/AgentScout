@@ -304,7 +304,12 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
         map.keys()
             .all(|k| required.contains(&k.as_str()) || inputs.contains(k)
                 || (decision == Decision::AdmitCheck && k == "inspection" && map[k] == "verification_suffix")
-                || (k == "policy_state" && map[k].is_object())),
+                || (k == "policy_state" && map[k].is_object())
+                || (k == "state" && map[k].as_object().is_some_and(|state| {
+                    !state.is_empty() && state.iter().all(|(name, value)| {
+                        matches!(name.as_str(), "action_counts" | "action_writes") && value.is_object()
+                    })
+                }))),
         "input is outside this Decision's declared data",
     )?;
     if decision == Decision::Extent {
