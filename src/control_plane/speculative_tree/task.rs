@@ -69,6 +69,13 @@ impl SpeculativeTree {
             .is_some_and(|task| matches!(task.end, TaskEnd::Terminating { .. }))
     }
 
+    pub(crate) fn shutdown_requested(&self) -> bool {
+        self.is_stopping()
+            || self.task.finishing().is_some_and(|task| {
+                matches!(task.end, TaskEnd::Terminating { exit: true, .. })
+            })
+    }
+
     pub(crate) fn finish_task(&mut self) {
         let finishing = || FinishingTask {
             end: TaskEnd::Completed,
@@ -105,17 +112,19 @@ impl SpeculativeTree {
     pub(crate) fn progress_cancellation(&mut self) -> io::Result<Vec<AgentCommand>> {
         // A Promote receipt can select a new writer while cancellation is in transit.
         let commands_pending = self.pending_commands();
+        let accepting = self.pending_acceptance.is_some();
         if let Some(FinishingTask {
             end: TaskEnd::Terminating { aborted, .. },
             ..
         }) = self.task.finishing_mut()
             && !commands_pending
+            && !accepting
             && self
                 .authority_branch_id
                 .as_ref()
                 .is_some_and(|id| aborted.insert(id.clone()))
         {
-            return self.interrupt();
+            return self.interrupt_writers();
         }
         Ok(Vec::new())
     }
@@ -132,6 +141,9 @@ impl SpeculativeTree {
         }) = self.task.finishing_mut()
         {
             *requested |= exit;
+            if exit {
+                self.queued_prompts.clear();
+            }
             self.retry_materialization();
             return self.retry_cleanup();
         }
@@ -147,14 +159,21 @@ impl SpeculativeTree {
             };
         }
         self.finish_task();
+        self.queued_prompts.clear();
+        let accepting = self.pending_acceptance.is_some();
         if let Some(FinishingTask { end, .. }) = self.task.finishing_mut() {
             *end = TaskEnd::Terminating {
                 exit,
                 failed: false,
-                aborted: self.authority_branch_id.iter().cloned().collect(),
+                aborted: self.authority_branch_id.iter().filter(|_| !accepting).cloned().collect(),
             };
         }
-        self.interrupt()
+        if accepting {
+            // Keep both sessions until Runtime and Agent agree on the handoff.
+            self.interrupt_acceptance();
+            return Ok(Vec::new());
+        }
+        self.interrupt_writers()
     }
 
     pub(crate) fn fail_task(&mut self, exit: bool) {

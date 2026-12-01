@@ -250,6 +250,11 @@ impl Session {
                 Vec::new()
             }
             Request::Prompt { prompt } => {
+                self.input_sequence += 1;
+                if tree.shutdown_requested() {
+                    self.input_error = Some("Input rejected: shutdown requested".into());
+                    return Ok(ControlActions::default());
+                }
                 let commands = if tree.task_finishing() {
                     tree.retry_materialization();
                     self.notice = "Finishing previous task; input deferred".into();
@@ -259,7 +264,6 @@ impl Session {
                     Vec::new()
                 };
                 tree.queue_prompt(prompt);
-                self.input_sequence += 1;
                 self.input_error = None;
                 commands
             }

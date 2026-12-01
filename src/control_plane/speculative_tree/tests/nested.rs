@@ -280,7 +280,7 @@ fn applied(tree: &mut SpeculativeTree, command: &AgentCommand) -> Vec<AgentComma
     .unwrap()
 }
 
-fn prepare_transfer(
+fn park_transfer(
     tree: &mut SpeculativeTree,
     candidate: &str,
     parent: &str,
@@ -320,10 +320,20 @@ fn prepare_transfer(
         actions.records
     );
     applied(tree, &actions.commands[0]);
-    let suspend = work_matching(
+    work_matching(
         tree,
         |op| matches!(op, ControlOperation::SuspendAcceptance(id) if id == candidate),
-    );
+    )
+}
+
+fn prepare_transfer(
+    tree: &mut SpeculativeTree,
+    candidate: &str,
+    parent: &str,
+    chance: &str,
+    full: bool,
+) -> u64 {
+    let suspend = park_transfer(tree, candidate, parent, chance, full);
     let actions = tree
         .complete_work(suspend, Ok(ControlResult::Completed))
         .unwrap();
@@ -332,6 +342,71 @@ fn prepare_transfer(
     );
     applied(tree, &actions.commands[0]);
     work_matching(tree, |op| matches!(op, ControlOperation::Promote(id, _) if id == candidate))
+}
+
+#[test]
+fn interrupt_during_suspend_preserves_target_until_resume() {
+    let (mut tree, parent, child) = nested_tree();
+    for (branch, environment) in [(&parent, "B"), (&child, "C")] {
+        tree.branch_mut(branch).unwrap().environment_id = Some(environment.into());
+    }
+    tree.continue_authority("work".into()).unwrap();
+    let suspend = park_transfer(&mut tree, &child, &parent, "chance-2", true);
+    assert!(tree.cancel_task(false).unwrap().is_empty());
+    assert!(!tree.branches[&parent].status.is_discarded());
+    let actions = tree.complete_work(suspend, Ok(ControlResult::Completed)).unwrap();
+    assert!(!actions.commands.iter().any(|c| matches!(c, AgentCommand::PrepareAcceptance { .. })));
+    let resume = work_matching(&mut tree, |op| matches!(op,
+        ControlOperation::ResumeAcceptance(branch) if branch == &parent));
+    assert!(tree.progress_cancellation().unwrap().is_empty());
+    let actions = tree.complete_work(resume, Ok(ControlResult::Completed)).unwrap();
+    assert!(actions.commands.iter().any(|c| matches!(c,
+        AgentCommand::CancelAcceptance { branch_id, .. } if branch_id == &parent)));
+    assert!(!tree.branches[&parent].status.is_discarded());
+}
+
+#[test]
+fn shutdown_during_apply_keeps_nested_target_until_promote_receipt() {
+    let (mut tree, parent, child) = nested_tree();
+    for (branch, environment) in [(&parent, "B"), (&child, "C")] {
+        tree.branch_mut(branch).unwrap().environment_id = Some(environment.into());
+    }
+    tree.continue_authority("work".into()).unwrap();
+    let transfer = prepare_transfer(&mut tree, &child, &parent, "chance-2", false);
+    assert!(tree.cancel_task(true).unwrap().is_empty());
+    let actions = tree.complete_work(transfer, Ok(ControlResult::Acceptance(
+        Some(crate::protocol::contract::Acceptance::PartResults { results: vec!["report".into()] }),
+        None,
+        None,
+    ))).unwrap();
+    assert!(!tree.branches[&parent].status.is_discarded());
+    assert!(tree.progress_cancellation().unwrap().is_empty());
+    let promote = actions.commands.iter().find(|c| matches!(c, AgentCommand::Promote { .. })).unwrap();
+    let commands = applied(&mut tree, promote);
+    assert!(commands.iter().any(|c| matches!(c,
+        AgentCommand::CancelAcceptance { branch_id, .. } if branch_id == &parent)));
+    assert!(applied(&mut tree, promote).is_empty(), "duplicate receipt must not apply twice");
+}
+
+#[test]
+fn failed_promote_receipt_retires_candidate_without_selecting_authority() {
+    let (mut tree, parent, child) = nested_tree();
+    for (branch, environment) in [(&parent, "B"), (&child, "C")] {
+        tree.branch_mut(branch).unwrap().environment_id = Some(environment.into());
+    }
+    let transfer = prepare_transfer(&mut tree, &child, &parent, "chance-2", false);
+    let actions = tree.complete_work(transfer, Ok(ControlResult::Acceptance(
+        Some(crate::protocol::contract::Acceptance::PartResults { results: vec!["report".into()] }),
+        None,
+        None,
+    ))).unwrap();
+    let promote = actions.commands.iter().find(|c| matches!(c, AgentCommand::Promote { .. })).unwrap();
+    let checkpoint = tree.dispatch_checkpoint();
+    assert!(tree.delivery_failed(promote, "Agent unavailable".into()).is_err());
+    assert!(tree.pending_acceptance.is_none());
+    assert_eq!(tree.authority_branch_id.as_deref(), Some("authority"));
+    assert!(tree.discard_undispatched(checkpoint).iter().any(|c| matches!(c,
+        AgentCommand::Discard { branch_id, .. } if branch_id == &child)));
 }
 
 fn accept_transfer(

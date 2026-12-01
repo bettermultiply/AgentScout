@@ -824,17 +824,18 @@ impl SpeculativeTree {
                         pending.branch_id == branch_id && matches!(pending.stage, AcceptanceStage::Committing { .. })
                     }) =>
             {
-                if status != CommandStatus::Applied {
-                    return Err(io::Error::other(
-                        "Agent could not apply committed Runtime acceptance",
-                    ));
-                }
                 let Some(PendingAcceptance {
                     stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded },
                     ..
                 }) = self.pending_acceptance.take() else {
                     return Err(io::Error::other("committed Runtime acceptance has no pending state"));
                 };
+                if status != CommandStatus::Applied {
+                    let reason = "Agent could not apply committed Runtime acceptance";
+                    // Keep both environment bindings for cleanup without selecting a winner.
+                    self.discard_candidate_subtree(branch_id, DiscardedReason::Failed, reason, true)?;
+                    return Err(io::Error::other(reason));
+                }
                 let old = self.chance_parent(self.branch(branch_id)?)
                     .ok_or_else(|| invalid_input("missing acceptance parent"))?.to_owned();
                 let part = !matches!(outcome, Acceptance::Full);
