@@ -79,8 +79,8 @@ control plane 可将完整候选子树（允许含活跃 descendants）标记为
 
 Accept 在同一 Chance 至多选出一个胜者，目标为其直接父级（`AuB`），分为两种模式：
 
-- **Full（`Promote`）**：将候选（`SpB`）相对分叉基线的增量覆盖合入 `AuB`，保留未受影响的 `AuB` 改动以及 `SpB` 的 Branch、session 和独立后代。后续调用使用合并后的 `AuB` 环境与 Backend；旧 `AuB` 会话结束，源 `SpB` 资源在最后一个依赖释放后回收。若旧 `AuB` 关键进展无法保留，则拒绝 Full。
-- **Part（`Salvage`）**：保留 `AuB` 原 Branch 与 session，仅按选中结果或声明范围移交并检查文件冲突，随后丢弃 `SpB` 及其全部后代。接受裁决下的 `Salvage` 占用该 Chance 的唯一赢家名额并清理同级；非接受裁决下的残值回收保留同级验证资格。
+- **Full（`Promote`）**：将候选（`SpB`）相对分叉基线的增量覆盖合入 `AuB`，保留未受影响的 `AuB` 改动，由 `SpB` 接管后续执行。Agent 在沙箱外时，Pi 沿用候选的 Branch、session 和独立后代；在飞模型推理不必结束即可接管。Runtime 仍须协调文件写入和环境交接；若旧 `AuB` 关键进展无法保留，则拒绝 Full。
+- **Part（`Yield` / `Salvage`）**：保留 `AuB` 原 Branch 与 session，按候选动作 ID 移交结果、关联文件和可复用的工具结果。文件经过三方冲突检查；Pi 优先追加原生消息，仅在没有可用原生消息时写入通知。`Yield` 不选赢家，保留尚有后续工作的候选并记住已交付的动作 ID。`Salvage` 清理 `SpB` 及其后代；只有接受裁决下的 `Salvage` 才占用该 Chance 的唯一赢家名额并清理同级。
 
 直接父级仍为投机分支时，Full 继承父级外层依赖，Part 让原父级继续承担外层依赖；仅当外层确认后，结果和受管效果才向外层释放。
 
@@ -93,6 +93,8 @@ control plane 可在 candidate 尚未达到提交条件时因 `dispose`、资源
 尚未被接受的投机 Branch 失败或被丢弃后，对有效执行、成功产物与副作用的影响等效于从未创建（不重放、不保留部分成功产物，并收敛副作用）；审计记录与旁支消息保留供观察和导出。受控元数据应区分 `Proposal invalidated`、`evaluated but rejected`、`policy/resource cancelled`、`execution failed` 与 `superseded`。
 
 ### 4.7 后代 Branch 重新挂载
+
+权威分支推进到下一个 Chance 时，仍有未交付后续工作的 `Yield` 候选随其 Proposal 和后代依赖过继，在新 Chance 重新参与 `match` / `dispose`。过继不更换环境基线，也不回滚权威历史；不匹配时正常清理候选子树。
 
 当父 Proposal 被确认而其后代仍携带其他未决 Proposal 时，父分支结束投机身份成为权威路径；后代保持原有 identity、执行承载与进展，仅在 Speculative Tree 中重挂到该权威延续之下继续运行，无需迁移或重放执行状态。父 Proposal 被否定时，后代无法重挂，直接进入取消与清理；后代部分成果仅在父分支进入 `Salvage` 时随父分支移交。
 

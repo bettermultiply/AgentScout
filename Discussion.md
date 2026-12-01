@@ -15,7 +15,7 @@
 | 15 | runtime proxy 部署与配置 | runtime proxy 的部署方式与配置文件组织形式。 | [runtime proxy 契约](docs/design/runtime-adapter-contract.md#1-契约边界)、[Runtime 接入](docs/development/runtime-adapter.md) |
 | 16 | Runtime 按需组合 | 多 Backend 的包含关系与层次顺序是否固定、在何处检查、如何发现并按需组合。 | [Runtime 设计](docs/design/runtime.md)、[Runtime 接入](docs/development/runtime-adapter.md) |
 | 18 | Authority 物化 | 候选环境承接、task 完成信号与 Runtime 物化失败的完整组合核查；文件系统属性扩展范围（首版仅权限位）。 | [物化提案](docs/fs-backend/materialize-proposal.md) |
-| 19 | Runtime 嵌套与压平 | 深度嵌套 Promote 保留后代时，FS 与 Firecracker 底层快照/COW 层的压平时机与事实来源（与第 18 项联动核对）。 | [Policy 实现](docs/development/policy-engine.md)、[FS 现状](docs/fs-backend/current-state.md) |
+| 19 | Runtime 嵌套与压平 | 深度嵌套 Promote 保留后代时，Firecracker 快照/COW 层的压平时机，以及 FS 复杂 overlay 增量的压平范围（与第 18 项联动核对）。 | [Policy 实现](docs/development/policy-engine.md)、[FS 现状](docs/fs-backend/current-state.md) |
 | 20 | FS 执行覆盖 | 嵌套挂载、进程组后备冻结路径对逃逸后代的覆盖，以及 cgroup 冻结的独立环境验证。 | [FS 现状](docs/fs-backend/current-state.md)、[Runtime 接入](docs/development/runtime-adapter.md) |
 | 21 | 原子转换与失败 | Execution、Workspace、Input、Effect、Outcome 的可观察原子性、可见性与失败收敛契约。 | [runtime proxy 契约](docs/design/runtime-adapter-contract.md) |
 | 22 | Control session 与 Workspace 身份 | 跨重启幂等、完整事件顺序，以及 Workspace revision / object identity 与并发写线性化。 | [Runtime 生命周期](docs/development/runtime-lifecycle.md)、[runtime proxy 契约](docs/design/runtime-adapter-contract.md) |

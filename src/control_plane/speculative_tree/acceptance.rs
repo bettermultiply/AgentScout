@@ -1,5 +1,5 @@
 use super::*;
-use crate::protocol::contract::{Acceptance, PartResult, PartSelection, PathScope};
+use crate::protocol::contract::{Acceptance, PartResult, PartSelection};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolReuse {
@@ -22,27 +22,13 @@ pub enum OutputPosition {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartialDisposition {
-    pub selection: PartialSelection,
-    pub notification: Option<String>,
+    pub results: Vec<NotifiedResult>,
     pub reuse: Option<Vec<ToolReuse>>,
 }
 
 impl PartialDisposition {
-    pub fn results(&self) -> Option<&[NotifiedResult]> {
-        match &self.selection {
-            PartialSelection::Results { results } => Some(results),
-            PartialSelection::Scopes { .. } => None,
-        }
-    }
-
     pub fn ledger(&self, intent: &str) -> Value {
-        let mut part = serde_json::json!(self.selection);
-        part["intent"] = serde_json::json!(intent);
-        if let PartialSelection::Scopes { .. } = self.selection
-            && let Some(notification) = &self.notification
-        {
-            part["notification"] = serde_json::json!(notification);
-        }
+        let mut part = serde_json::json!({"intent": intent, "results": self.results});
         if let Some(reuse) = &self.reuse {
             part["reuse_tool_result"] = serde_json::json!(reuse);
         }
@@ -50,27 +36,13 @@ impl PartialDisposition {
     }
 
     pub fn runtime_selection(&self) -> PartSelection {
-        match &self.selection {
-            PartialSelection::Results { results } => PartSelection::Results {
-                results: results
-                    .iter()
-                    .map(|result| PartResult {
-                        id: result.id.clone(),
-                        files: result.files.clone(),
-                    })
-                    .collect(),
-            },
-            PartialSelection::Scopes { scopes } => PartSelection::Scopes(scopes.clone()),
+        PartSelection::Results {
+            results: self.results.iter().map(|result| PartResult {
+                id: result.id.clone(),
+                files: result.files.clone(),
+            }).collect(),
         }
     }
-}
-
-// This is the resolved policy payload, after dependency inference and path normalization.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum PartialSelection {
-    Results { results: Vec<NotifiedResult> },
-    Scopes { scopes: Vec<PathScope> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +122,7 @@ pub struct ValidationRecord {
 pub struct AcceptanceRequest {
     pub kind: AcceptanceKind,
     pub(super) previous_status: BranchStatus,
+    pub(super) keep_candidate: bool,
     pub(super) record: ValidationRecord,
 }
 
@@ -183,6 +156,7 @@ pub(super) enum AcceptanceStage {
         kept_source_environment: bool,
         previous_status: BranchStatus,
         accepted: bool,
+        yielded: Option<PartialDisposition>,
     },
     ResumingTarget {
         parent_branch_id: String,

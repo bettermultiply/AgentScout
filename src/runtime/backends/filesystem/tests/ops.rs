@@ -39,6 +39,77 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
 }
 
 #[test]
+fn full_accept_replays_small_writes_and_compacts_large_write_layers() {
+    use crate::protocol::contract::EnvironmentBase;
+    use ops::accept_layers::{ACCEPT_FILES, ACCEPT_LOWER_DEPTH};
+
+    let root = temp();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut backend = layout_backend(root.path(), &workspace, 0);
+    // Empty files reach the file-count threshold without requiring host reflink support.
+    backend.fork_cost = ForkCost::Reflink;
+    let authority = BackendContext::new("authority");
+    backend.establish(&authority).unwrap();
+    let keep = workspace.join("authority-only");
+    fs::File::create(upper_at(&backend, "authority", &keep)).unwrap();
+    let initial = mount_for(&backend, "authority", &keep).upper;
+    let launch = crate::protocol::contract::AgentLaunch {
+        command: "/bin/true".into(),
+        args: Vec::new(),
+        cwd: workspace.clone(),
+        log: root.path().join("holder.log"),
+        instance_id: None,
+        env: BTreeMap::new(),
+    };
+    backend.start_holder(&authority, &launch).unwrap();
+    let mut before_compaction = Vec::new();
+
+    for round in 0..=ACCEPT_LOWER_DEPTH + 1 {
+        let child = format!("child-{round}");
+        backend.mark("authority", &child, &[]).unwrap();
+        backend.fork_from_base("authority", &child, EnvironmentBase::Parent, Some(&child)).unwrap();
+        backend.release_mark(&authority, &child).unwrap();
+        let file_count = if round == 0 || round > ACCEPT_LOWER_DEPTH { 1 } else { ACCEPT_FILES };
+        for file in 0..file_count {
+            let path = workspace.join(format!("candidate-{round}-{file}"));
+            fs::File::create(upper_at(&backend, &child, &path)).unwrap();
+        }
+        backend.suspend(&authority).unwrap();
+        let receipt = backend.accept_environment_state(&authority, &child, true, None).unwrap();
+        assert!(receipt.confirmation.published);
+        backend.resume(&authority).unwrap();
+        let current = mount_for(&backend, "authority", &keep);
+        if round == 0 {
+            assert_eq!(current.upper, initial);
+        } else {
+            assert_ne!(current.upper, initial);
+        }
+        let expected_depth = if round > ACCEPT_LOWER_DEPTH { 0 } else { round };
+        assert_eq!(current.lower.len(), expected_depth, "round {round}");
+        assert!(resolve_path_in_environment(&current, "authority-only").unwrap().is_some());
+        for prior in 0..=round {
+            assert!(resolve_path_in_environment(&current, &format!("candidate-{prior}-0")).unwrap().is_some());
+        }
+        if round == ACCEPT_LOWER_DEPTH {
+            before_compaction = current.lower;
+            backend.mark("authority", "observer", &[]).unwrap();
+            backend.fork_from_base("authority", "observer", EnvironmentBase::Parent, Some("observer")).unwrap();
+            backend.release_mark(&authority, "observer").unwrap();
+        }
+        backend.terminate(&BackendContext::new(&child)).unwrap();
+        backend.discard(&child, &[]).unwrap();
+    }
+    let observer = mount_for(&backend, "observer", &keep);
+    assert!(observer.lower.starts_with(&before_compaction));
+    assert!(resolve_path_in_environment(&observer, "authority-only").unwrap().is_some());
+    let command = serde_json::json!({"command":"test -f authority-only && test -f candidate-1-255 && test -f candidate-5-0"});
+    let actual = backend.execute_environment_operation(&authority, "exec", &command.into(), &CancelHandle::default()).unwrap();
+    assert_eq!(actual.meta["exit_code"], 0);
+    backend.terminate(&authority).unwrap();
+}
+
+#[test]
 fn mark_replays_same_generation_and_rejects_stale_generation() {
     let root = temp();
     let backend = new_backend(root.path());
@@ -159,8 +230,8 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
 }
 
 #[test]
-fn scope_accept_checks_all_conflicts_before_replay() {
-    use crate::protocol::contract::{Acceptance, PartSelection};
+fn partial_accept_checks_all_files_in_an_action_before_replay() {
+    use crate::protocol::contract::{Acceptance, PartResult, PartSelection};
 
     let root = temp();
     let workspace = root.path().join("workspace");
@@ -171,23 +242,25 @@ fn scope_accept_checks_all_conflicts_before_replay() {
     let backend = FilesystemBackend::new(config).unwrap();
     backend.establish(&BackendContext::new("root")).unwrap();
     let old = workspace.join("old.txt");
-    let report = workspace.join("reports/result.txt");
-    let shared = PathBuf::from("/tmp/ascout-scope-conflict.txt");
+    let report = workspace.join("result.txt");
+    let shared = PathBuf::from("/tmp/ascout-result-conflict.txt");
     backend.lock().unwrap().environments.get_mut("root").unwrap().workspace_root = Some(workspace.clone());
     write_upper(&backend, "root", &old, "old");
     backend.fork("root", "child", &[]).unwrap();
     write_upper(&backend, "child", &report, "report");
-    create_whiteout(&upper_at(&backend, "child", &workspace), "old.txt").unwrap();
     write_upper(&backend, "child", &shared, "child change");
     write_upper(&backend, "root", &shared, "authority change");
     backend.suspend(&BackendContext::new("root")).unwrap();
 
     let target = BackendContext::new("root");
-    let selection = PartSelection::Scopes(vec![PathScope::Workspace, PathScope::Tmp]);
+    let selection = PartSelection::Results { results: vec![PartResult {
+        id: "report".into(),
+        files: vec![report.display().to_string(), shared.display().to_string()],
+    }] };
     let accept = || backend.accept_environment_state(&target, "child", false, Some(&selection));
     let assert_unpublished = || {
         assert_eq!(fs::read_to_string(upper_at(&backend, "root", &old)).unwrap(), "old");
-        assert!(!upper_at(&backend, "root", &workspace.join("reports")).exists());
+        assert!(!upper_at(&backend, "root", &report).exists());
     };
     let rejected = accept().unwrap();
     assert!(rejected.acceptance.is_none());
@@ -200,10 +273,10 @@ fn scope_accept_checks_all_conflicts_before_replay() {
     fs::remove_file(authority_upper).unwrap();
     backend.suspend(&BackendContext::new("root")).unwrap();
     let receipt = accept().unwrap();
-    assert_eq!(receipt.acceptance, Some(Acceptance::Part { scopes: vec![PathScope::Workspace, PathScope::Tmp] }));
+    assert_eq!(receipt.acceptance, Some(Acceptance::PartResults { results: vec!["report".into()] }));
     assert!(receipt.confirmation.published);
     assert_eq!(fs::read_to_string(upper_at(&backend, "root", &report)).unwrap(), "report");
-    assert!(read_upper_layer_at(&backend, "root", &workspace)["old.txt"].is_whiteout());
+    assert_eq!(fs::read_to_string(upper_at(&backend, "root", &old)).unwrap(), "old");
 }
 
 #[test]

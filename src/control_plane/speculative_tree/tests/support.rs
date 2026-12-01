@@ -10,8 +10,7 @@ pub(super) fn tree() -> SpeculativeTree {
 
 pub(super) fn partial_disposition(ledger: Value) -> PartialDisposition {
     PartialDisposition {
-        selection: serde_json::from_value(ledger).unwrap(),
-        notification: None,
+        results: serde_json::from_value(ledger["results"].clone()).unwrap(),
         reuse: None,
     }
 }

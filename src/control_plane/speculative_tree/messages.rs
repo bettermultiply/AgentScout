@@ -819,7 +819,7 @@ impl SpeculativeTree {
                     ));
                 }
                 let Some(PendingAcceptance {
-                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted },
+                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded },
                     ..
                 }) = self.pending_acceptance.take() else {
                     return Err(io::Error::other("committed Runtime acceptance has no pending state"));
@@ -844,6 +844,18 @@ impl SpeculativeTree {
                         "Speculative acceptance target was invalidated",
                         true,
                     );
+                }
+                if let Some(delivered) = yielded {
+                    self.change_status(branch_id, previous_status, "Candidate continues after Yield")?;
+                    let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
+                    let mut actions = ControlActions::default();
+                    self.apply_partial_delivery(branch_id, &chance_id, &delivered, true, false, &mut actions)?;
+                    let snapshot = self.yield_validation_snapshot(branch_id);
+                    self.branches.get_mut(branch_id).unwrap().deferred_validation = Some(snapshot);
+                    if !self.is_stopping() {
+                        actions.commands.extend([self.make_cancel_acceptance(&old)?, self.make_cancel_acceptance(branch_id)?]);
+                    }
+                    return Ok(actions.commands);
                 }
                 if part {
                     if accepted {

@@ -349,7 +349,7 @@ class CodingPolicyTests(unittest.TestCase):
                 self.assertEqual(self.dispose(resolution, candidate=candidate, candidate_proposal=proposal,
                                               candidate_results=entries, authority_outcome=outcome, match=matched), actions)
 
-    def test_batch_reuse_requires_readonly_companions_and_stable_authority(self):
+    def test_batch_reuse_rejects_verification_without_action_file_dependencies(self):
         source = bash('pytest tests/test_*.py')
         target = {**bash('pytest tests/test_a.py::test_one'), 'id': 'requested'}
         diff = {**bash('git diff --check'), 'id': 'diff'}
@@ -360,26 +360,10 @@ class CodingPolicyTests(unittest.TestCase):
         outcome = {'tool_calls': [diff, target]}
         stable = {'completed_tools_since_fork': []}
         running = {**report, 'status': 'running', 'result': {}}
-        pending = self.match(proposal, outcome, candidate={**candidate, 'active_tools': [running]}, authority=stable)
-        self.assertEqual(pending['verdict'], 'indeterminate')
-        self.assertEqual(self.dispose('indeterminate', candidate=candidate, candidate_proposal=proposal,
-                                      authority_outcome=outcome, match=pending), [])
-        for calls, authority, capabilities, entry, reusable in (
-            ([diff, target], stable, {}, report, True),
-            ([{**bash('touch src.py'), 'id': 'write'}, target], stable, {}, report, False),
-            ([diff, target], {'completed_tools_since_fork': [EDIT]}, {}, report, False),
-            ([diff, target], {**stable, 'active_tools': [EDIT]}, {}, report, False),
-            ([diff, target], stable, {'filesystem_passthrough': True}, report, False),
-            ([diff, target], stable, {}, {**report, 'result': {'exit_code': 2, 'is_error': True}}, False),
-        ):
-            with self.subTest(calls=calls, authority=authority, capabilities=capabilities, entry=entry):
-                matched = self.match(proposal, {'tool_calls': calls}, candidate=candidate,
-                                     candidate_results=[entry], authority=authority, capabilities=capabilities)
-                self.assertEqual(matched['verdict'], 'compatible' if reusable else 'incompatible')
-                if reusable:
-                    self.assertEqual(self.dispose('accepted', match=matched), [{'intent': 'Salvage',
-                        'scopes': ['workspace', 'tmp'], 'reuse_tool_result': [
-                            {'source_action_id': 'check', 'target_action_id': 'requested'}]}])
+        for entries, state in (([report], candidate), ([], {**candidate, 'active_tools': [running]})):
+            matched = self.match(proposal, outcome, candidate=state,
+                                 candidate_results=entries, authority=stable)
+            self.assertEqual(matched['verdict'], 'incompatible')
 
     def test_yield_and_salvage_deliver_only_novel_reads_before_mutation(self):
         shared = action('shared', read('a', limit=4), 'one\ntwo\nthree\nfour')

@@ -20,6 +20,7 @@ struct State {
 struct Environment {
     generation: u64,
     cancellation_pending: bool,
+    cancelling: bool,
     control: Option<Control>,
     actions: HashMap<u64, CancelHandle>,
 }
@@ -27,6 +28,7 @@ struct Environment {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Control {
     Exclusive,
+    Materialize,
     Drain,
     Cleanup,
     Cancel,
@@ -96,17 +98,25 @@ impl Coordination {
         }
         if environments.iter().any(|id| {
             state.environments.get(*id).is_some_and(|env| {
-                env.control.is_some() || (env.cancellation_pending && control == Control::Drain)
+                env.cancelling
+                    || env.control.is_some_and(|held| !(held == Control::Materialize && control == Control::Cancel))
+                    || (env.cancellation_pending && control == Control::Drain)
             })
         }) {
             return Err("environment execution is already gated");
         }
         for id in &environments {
             let env = state.environments.entry((*id).to_owned()).or_default();
-            env.control = Some(control);
-            if control == Control::Cancel && !env.cancellation_pending {
-                env.generation += 1;
-                env.cancellation_pending = true;
+            if control == Control::Cancel {
+                // A resident writer can hold materialization in its drain step.
+                // Keep that gate intact while cancellation stops the writer.
+                env.cancelling = true;
+                if !env.cancellation_pending {
+                    env.generation += 1;
+                    env.cancellation_pending = true;
+                }
+            } else {
+                env.control = Some(control);
             }
             if matches!(control, Control::Cleanup | Control::Cancel) {
                 for cancel in env.actions.values() {
@@ -128,6 +138,7 @@ impl Coordination {
         Ok(ControlAdmission {
             coordination: self,
             environments,
+            control,
         })
     }
 
@@ -163,6 +174,7 @@ impl Drop for ActionAdmission {
 pub(super) struct ControlAdmission<'a> {
     coordination: &'a Coordination,
     environments: BTreeSet<&'a str>,
+    control: Control,
 }
 
 impl ControlAdmission<'_> {
@@ -178,7 +190,12 @@ impl Drop for ControlAdmission<'_> {
     fn drop(&mut self) {
         let mut state = self.coordination.state.lock().unwrap();
         for id in &self.environments {
-            state.environments.get_mut(*id).unwrap().control = None;
+            let environment = state.environments.get_mut(*id).unwrap();
+            if self.control == Control::Cancel {
+                environment.cancelling = false;
+            } else {
+                environment.control = None;
+            }
             state.release_idle(id);
         }
     }

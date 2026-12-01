@@ -241,6 +241,8 @@ pub enum AgentCommand {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         target_suspended: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        keep_candidate: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         part: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reuse_tool_result: Option<Value>,
@@ -262,6 +264,8 @@ pub enum AgentCommand {
         execution_access: Option<crate::protocol::contract::ExecutionAccess>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         part: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        results: Vec<crate::control_plane::speculative_tree::NotifiedResult>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reuse_tool_result: Option<Value>,
         #[serde(

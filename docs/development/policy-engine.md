@@ -57,7 +57,7 @@
 
 ## 4. Coding 三阶段循环与已知差距
 
-- **Coding 策略流程**：`model_explore` 以快模型读取探索（支持 `Yield` 去重参考交付）→ 修改源码后由 `modify_early` / `modify_ready` 或初始基线预跑验证命令 → `bash_verification` 精准匹配或按 `Salvage` 复用测试结果（支持 `reuse_tool_result` 与 `Scopes` 发布）。
+- **Coding 策略流程**：`model_explore` 以快模型读取探索（支持 `Yield` 去重参考交付）→ 修改源码后由 `modify_early` / `modify_ready` 或初始基线预跑验证命令 → `bash_verification` 精准匹配，或按 `Salvage` 复用可确认文件依赖的工具结果。
 - **已知差距**：
   - 缺乏自动化领域 JSON Schema 注册校验、`Compensate` 执行器、增量预测与完整 Fidelity 运行期审计。
   - 外部效果协调器未接入时，`stage` / `simulate` 统一阻塞在 `EffectGate`。

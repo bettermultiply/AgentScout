@@ -122,9 +122,9 @@ Proposal = {
 省略或声明 `dispose: promote_or_discard` 时，控制面在内存执行默认处置（`extent_reached` 等待、`accepted` 晋升、其余丢弃）。自定义 `dispose(branch, resolution, context) -> DispositionPlan` 接收进入处置的原因 `resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`），`context.match` 与 `context.authority_outcome` 分别提供比较细节与真实结果。
 
 可组合的处置意图包括：
-- **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接替权威会话。
-- **`Salvage`**：保留父会话并移交选中的结果（`results: [{id, notification, files}]` 或 `scopes: [path]`）与复用映射（`reuse_tool_result: [{source_action_id, target_action_id, arguments?, output_position?}]`）。`accepted` 下占用唯一赢家名额并清理同级；非接受裁决须组合 `Discard`（可带通知且 `files: []`）。不可晋升的候选在祖先假设确认且通过三方文件冲突检查后，亦可移交选中成果。
-- **`Yield`**：整体未接受时单独返回 `{"intent": "Yield", "results": [...]}` 交付已完成工具或成功模型输出（不组合 `Discard`）；父分支离开分叉点后候选仍可继续交付，并在父分支下一轮模型推理前批量结算。
+- **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选的会话和在飞推理；环境交接不要求等模型返回。
+- **`Salvage`**：保留父会话，按候选动作 ID 移交已完成结果（`results: [{id, notification, files}]`）。需短路权威已发出的工具调用时，提供 `reuse_tool_result: [{source_action_id, target_action_id, arguments?, output_position?}]`；可同时为源动作提供 `results` 条目以指定文件，否则必须能从源动作推断。文件与该动作的结果一起通过三方检查。`accepted` 下占用唯一赢家名额并清理同级；非接受裁决须组合 `Discard`。
+- **`Yield`**：单独返回，与 `Salvage` 使用相同的 `results` 和 `reuse_tool_result`。不选出赢家；候选可继续执行，在下一个权威 Chance 重新 `match` / `dispose`，不会再次交付已提交的动作 ID。
   - **去重与冲突边界**：按权威历史与已交付结果对实际请求和输出去重；若候选与权威对同一文件同路径同行号读到不同文本，屏蔽该候选本批次对该文件的全部交付。
   - **Bash 粒度**：以实际执行的 `;`、`&&`、`||` 子命令为单位核对，管道保留为整单元；无法拆分或缺少证据时不推断文件内容。
 - **`Discard` / `Compensate`**：淘汰分支及其未确认产物，或对已生效可补偿效果执行反向处理。

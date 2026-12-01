@@ -92,7 +92,47 @@ impl SpeculativeTree {
                 authority_state: AuthorityState::NotRequested,
                 speculation_started_at_ms,
             });
+        if self.authority_branch_id.as_deref() == Some(parent) {
+            self.reattach_yielded_candidates(parent, &chance_id)?;
+        }
         Ok(chance_id)
+    }
+
+    fn reattach_yielded_candidates(&mut self, parent: &str, next: &str) -> io::Result<()> {
+        let candidates: Vec<_> = self.pending_candidates().into_iter().filter(|id| {
+            let branch = &self.branches[id];
+            branch.yielded && self.chance_parent(branch) == Some(parent)
+                && self.branch_proposal(id).is_some_and(|proposal| proposal.allow_promote)
+                && (!self.yield_candidate_stopped(branch) || branch.action_facts.values().any(|fact| {
+                    matches!(fact.status, crate::control_plane::gateway::agent::protocol::ActionStatus::Succeeded | crate::control_plane::gateway::agent::protocol::ActionStatus::Failed)
+                        && !branch.yielded_action_ids.contains(&fact.action_id)
+                }))
+        }).collect();
+        for id in candidates {
+            let old = self.branches[&id].chance_id.clone().unwrap();
+            let proposal = self.branch_proposal(&id).unwrap().clone();
+            self.chance_mut(&old)?.branch_ids.retain(|branch| branch != &id);
+            let chance = self.chance_mut(next)?;
+            chance.branch_ids.push(id.clone());
+            chance.proposals.push(proposal.clone());
+            for branch in self.branches.values_mut() {
+                for assumption in &mut branch.assumption_set {
+                    if assumption.chance_id == old && assumption.proposal_id == proposal.proposal_id {
+                        assumption.chance_id = next.to_owned();
+                    }
+                }
+            }
+            let branch = self.branch_mut(&id)?;
+            branch.chance_id = Some(next.to_owned());
+            branch.allow_promote = true;
+            branch.yielded = false;
+            branch.reattached = true;
+            branch.deferred_validation = None;
+            branch.extent_disposed = false;
+            self.observe(ObservationContent::ProposalAdded { chance_id: next.into(), proposal });
+            self.settle_discarded_chance(&old, DiscardedReason::NotSelected, "Candidate continued at a new Chance")?;
+        }
+        Ok(())
     }
 
     pub(crate) fn change_chance_stage(

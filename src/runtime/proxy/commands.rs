@@ -280,7 +280,6 @@ mod tests {
         assert_accepted(shared.execute(&target, &request, &CancelHandle::default()));
         for (full, part) in [
             (true, None),
-            (false, Some(PartSelection::Scopes(vec![]))),
             (
                 false,
                 Some(PartSelection::Results {

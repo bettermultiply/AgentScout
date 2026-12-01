@@ -232,7 +232,7 @@ impl FilesystemBackend {
         Ok(())
     }
 
-    fn fragment_for_environment(
+    pub(super) fn fragment_for_environment(
         &self,
         environment: &Environment,
         launch: &crate::protocol::contract::AgentLaunch,
