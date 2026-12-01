@@ -9,7 +9,7 @@ control plane 是 AScout 中 **Mechanism** 与 **Speculation Contract** 的控�
 control plane 围绕三条基本原则运作：
 - **事实分源更新**：Agent action 事实（区分 task、Branch 与 action identity）、Agent 元事件、命令回执与 Runtime 结果分别更新对应状态，不相互冒充完成。
 - **策略校验与翻译**：加载 Policy 时结合 Runtime 能力校验决策合法性；运行时把 Policy 决策意图翻译为受控的 Branch 状态转换与环境操作，并确保 Policy 无法绕过系统硬约束。
-- **外部工具直连执行**：工具执行由 control plane 授权交付执行访问信息，Instrumentation 经独立执行连接直连 Runtime，control plane 不代执行或中转真实工具结果；Candidate 验证必须使用 Parent 真实 `operation` 的 outcome，不以 Candidate 自身结果替代。
+- **外部工具直连执行**：工具执行由 control plane 授权交付执行访问信息，Instrumentation 经独立执行连接直连 Runtime，control plane 不代执行或中转真实工具结果；Candidate 验证必须以 Parent 真实 `operation` 的 outcome 或独立 validator 的裁决为依据（含无真实结果返回的跳过 / L3 路径），不得以 Candidate 自身结果冒充 Parent 真实结果。
 
 Policy 如需使用外部模型，由控制面在当次求值授权范围（`policy_model_grant`）内代理请求，求值结束或取消即撤销。模型提供方进程持有凭证。详见 [Policy Engine 设计](control-plane/policy-engine.md) 与 [Policy Decisions](policy-decisions.md) §6。
 

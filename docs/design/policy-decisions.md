@@ -120,13 +120,13 @@ Proposal = {
 - **内建精确匹配（控制面内存计算）**：
   - `match: { exact: tool_calls }`：按顺序比较权威与候选调用列表的工具名与 JSON 参数（忽略 call ID 与对象键序）。
   - `match: { exact: tool_output }`：比对 `payload` 与真实 `evidence.payload` / `outcome`。有错判 `incompatible`，缺依据判 `indeterminate`。
-- **自定义函数**：`match(proposal, evidence, match_context) -> { verdict: compatible | incompatible | indeterminate | error, score?, details? }`。
+- **自定义函数**：`match(proposal, evidence, match_context) -> { verdict: compatible | incompatible | indeterminate | error, score?, details? }`。既可结合返回的真实结果比对兼容性，也可在无真实结果返回的跳过 / L3 路径（如 `launch: lazy` / `absent`）中作为 validator 直接裁决候选是否可接受。
 
-`score` 仅用于同一 Chance 相同匹配规则内的兼容阈值判定或排序，不得跨 matcher 比较；`indeterminate` 与 `error` 严禁静默当作 `compatible`；放宽匹配规则不能静默应用于声明为 `Trajectory-equivalent` 的策略。
+`score` 仅用于同一 Chance 相同匹配规则内的兼容/可接受阈值判定或排序，不得跨 matcher 比较；`indeterminate` 与 `error` 严禁静默当作 `compatible`；放宽匹配规则或仅由 validator 裁决不能静默应用于声明为 `Trajectory-equivalent` 的策略。
 
 ### 2.7 `dispose` - 处置投机工作
 
-省略或声明 `dispose: promote_or_discard` 时，控制面在内存执行默认处置（`extent_reached` 等待、`accepted` 晋升、其余丢弃）。自定义 `dispose(branch, resolution, context) -> DispositionPlan` 接收进入处置的原因 `resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`），`context.match` 与 `context.authority_outcome` 分别提供比较细节与真实结果。
+省略或声明 `dispose: promote_or_discard` 时，控制面在内存执行默认处置（`extent_reached` 等待、`accepted` 晋升、其余丢弃）。自定义 `dispose(branch, resolution, context) -> DispositionPlan` 接收进入处置的原因 `resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`），`context.match` 与 `context.authority_outcome` 分别提供验证/裁决细节与真实结果（无真实结果返回的跳过 / L3 路径中 `authority_outcome` 可为空）。
 
 可组合的处置意图包括：
 - **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选的会话和在飞推理；环境交接不要求等模型返回。

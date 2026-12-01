@@ -30,7 +30,7 @@ Runtime（动作承载、状态派生、环境与效果边界）
 3. **启动选择（`select` / `rebalance`）**：Policy 在同一 Session 全部有效待选 Chance 间权衡，决定现在启动哪些，并动态暂停、恢复或抢占已启动工作。
 4. **预测生成（`predict`）**：产出一个或多个不可变 **Proposal**，作为候选推进的假定输入或推理配置。
 5. **过程执行（`launch` / `extent` / `effect`）**：在独立 Branch 中基于 Proposal 提前推进计算，按策略决定权威原调用何时发起（`eager` / `lazy` / `absent`），并控制候选步数与副作用边界。
-6. **验证（`match`）**：获取真实结果或 validator 判断，检验 Proposal 是否兼容或达到可接受标准。
+6. **验证（`match`）**：依据返回的真实结果或独立 validator 的直接裁决（含无真实结果返回的跳过 / L3 路径），检验 Proposal 是否兼容或达到可接受标准。
 7. **处置与提交（`dispose`）**：执行 `resolve`，落实胜者（`Promote` / `Salvage`）、中间交付（`Yield`）或淘汰清理（`Discard` / `Preempt` / `Compensate`），并沿依赖树传播结果。
 
 默认情况下 Agent 无需感知后台投机分支；面向协作型 Agent 的受控显式感知入口见 [Branch 语义设计](design/branch-semantics.md) §6。
@@ -39,7 +39,7 @@ Runtime（动作承载、状态派生、环境与效果边界）
 
 ### 3.1 投机边、Chance 与 Policy Decisions
 
-将产生结果的动作 `u`、真实结果 `i` 及依赖该结果的后续动作 `v` 建模为抽象**投机边（Edge）**：`u --i--> v`。用候选输入 `Proposal (î)` 替代 `i` 提前启动 `v^n`，并在验证后将结果收敛为单一有效延续。
+将产生结果的动作 `u`、原本产生的真实结果 `i` 及依赖该结果的后续动作 `v` 建模为抽象**投机边（Edge）**：`u --i--> v`。用候选输入 `Proposal (î)` 替代 `i` 提前启动 `v^n`，并在真实结果返回或独立 validator 直接裁决（含无真实结果返回的跳过 / L3 路径）后将结果收敛为单一有效延续。
 
 - **Edge**：纯设计期抽象模型，无运行时 id。
 - **Chance**：通过 `admit` 接纳的具体运行时触发点，拥有唯一 id，可关联多个 Proposal 与 Candidate Branch。

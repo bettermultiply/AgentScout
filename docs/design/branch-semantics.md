@@ -62,18 +62,18 @@ Barrier 必须登记或排空在飞操作；资源或策略条件只能支持少
 
 ### 4.2 运行、等待与暂停
 
-在 speculation window 内，control plane 协调 parent 真实操作、outcome 发布、candidate 推进与 `resolve`。Parent 可在等待期间挂起或继续；Parent 执行意外丢失时，children 不会自动成为 winner，无法确认生命周期可控时系统 fail closed 并停止相关受管活动。
+在 speculation window 内，control plane 协调 parent 真实操作（若按策略发起）、验证依据（真实 outcome 或 validator 判断）就绪、candidate 推进与 `resolve`。Parent 可在等待期间挂起或继续；Parent 执行意外丢失时，children 不会自动成为 winner，无法确认生命周期可控时系统 fail closed 并停止相关受管活动。
 
 ### 4.3 Commit
 
-control plane 可将完整候选子树（允许含活跃 descendants）标记为达到提交条件；若 outcome 尚未到达，则进入 conditional commit，未验证 Proposal 作为 `obligation` 随子树保留，确认前不得向不携带该假设的上下文提交。
+control plane 可将完整候选子树（允许含活跃 descendants）标记为达到提交条件；若验证依据（真实 outcome 或 validator 判断）尚未就绪，则进入 conditional commit，未验证 Proposal 作为 `obligation` 随子树保留，确认前不得向不携带该假设的上下文提交。
 
 ### 4.4 resolve
 
-`resolve` 依据真实结果或 validator 判断验证 Proposal、落实裁决并传播依赖变化：
+`resolve` 依据真实结果返回或 validator 直接裁决（含无真实结果返回的跳过 / L3 路径）验证 Proposal、落实裁决并传播依赖变化：
 1. 进入 `Promoting` 后关闭相关分支的新调用和写入准入，暂停目标环境，等待候选在飞调用与受管写者收敛；
 2. Runtime 确认移交后，才允许胜者或原父分支继续；
-3. Proposal 须声明 compatibility 条件（exact payload、基于受保证字段的 predicate 或受控映射）；不兼容时导向 discard 或重执行，AScout 不修补基于错误具体值完成的计算。
+3. 依赖真实结果比对时，Proposal 须声明 compatibility 条件（exact payload、基于受保证字段的 predicate 或受控映射）；无真实结果返回、仅由 validator 裁决时，按 validator 的可接受性标准判定。未通过验证（不兼容或不可接受）时导向 discard 或重执行，AScout 不修补基于错误具体值完成的计算。
 
 ### 4.5 Accept 与 winner continuation
 
@@ -84,7 +84,7 @@ Accept 在同一 Chance 至多选出一个胜者，目标为其直接父级（`A
 
 直接父级仍为投机分支时，Full 继承父级外层依赖，Part 让原父级继续承担外层依赖；仅当外层确认后，结果和受管效果才向外层释放。
 
-最终权威历史采用单一整理后的 session 文件表示，保留预测输入节点并将第一条后续记录的 `parentId` 改接真实结果 ID（详见 [Instrumentation 设计](agent-integration.md) §3）。
+最终权威历史采用单一整理后的 session 文件表示：存在真实结果时，保留预测输入节点并将第一条后续记录的 `parentId` 改接真实结果 ID；无真实结果、仅由 validator 接受时保留候选原生历史（详见 [Instrumentation 设计](agent-integration.md) §3）。
 
 ### 4.6 Discard、失败与清理
 
@@ -114,7 +114,7 @@ Ancestor 对 descendant 的单向可见性不赋予 parent 读取或写入 desce
 
 ### 5.3 Outcome 与效果边界
 
-Instrumentation 识别并规范化 operation 与 `pending-result boundary`；真实 operation 完成后由 `PublishOutcome` 自动将结果投递至 `OutcomeSlot`（非独立 Agent-facing 命令）。共享或外部操作效果受 [效果管理设计](effect-management.md) 约束。
+Instrumentation 识别并规范化 operation 与 `pending-result boundary`；当真实 operation 发起并完成后，由 `PublishOutcome` 自动将结果投递至 `OutcomeSlot`（非独立 Agent-facing 命令）；若策略跳过原调用而仅由 validator 裁决，则不产生真实 outcome 投递。共享或外部操作效果受 [效果管理设计](effect-management.md) 约束。
 
 ### 5.4 输入传播
 
