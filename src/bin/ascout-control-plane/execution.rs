@@ -29,6 +29,10 @@ extern "C" fn request_shutdown(signal: libc::c_int) {
     }
 }
 
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire) || INTERRUPT_REQUESTED.load(Ordering::Acquire)
+}
+
 pub fn install_shutdown_handlers() -> io::Result<()> {
     unsafe {
         let mut action: libc::sigaction = std::mem::zeroed();

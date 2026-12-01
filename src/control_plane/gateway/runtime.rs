@@ -345,6 +345,10 @@ impl ControlSession {
         Ok(session)
     }
 
+    pub fn is_disconnected(&self) -> bool {
+        self.disconnected.load(Ordering::SeqCst)
+    }
+
     pub fn wait_for_hello(&self, timeout: Duration) -> Option<HelloInfo> {
         let deadline = Instant::now() + timeout;
         let mut hello = self.hello.0.lock().unwrap();

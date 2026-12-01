@@ -114,7 +114,9 @@ fn start_adapter(
         )?;
     let log_path = run_dir.join("adapter.log");
     let log = fs::File::create(&log_path)?;
-    let mut adapter = Command::new(binary)
+    let mut adapter = Command::new(binary);
+    ascout::process::configure_parent_death_signal(&mut adapter);
+    let mut adapter = adapter
         // A separate process group lets Ctrl-C use the tree's shutdown protocol.
         .process_group(0)
         .arg("--config")
@@ -123,10 +125,11 @@ fn start_adapter(
         .stderr(Stdio::from(log))
         .spawn()?;
     let deadline = Instant::now() + Duration::from_secs(10);
-    let accepted = (|| -> io::Result<ControlSession> {
-        loop {
+    let handshake = (|| -> io::Result<_> {
+        let session = loop {
+            check_handshake_shutdown()?;
             match server.accept() {
-                Ok(session) => break Ok(session),
+                Ok(session) => break session,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     if let Some(status) = adapter.try_wait()? {
                         let detail = fs::read_to_string(&log_path)
@@ -139,8 +142,6 @@ fn start_adapter(
                         )));
                     }
                     if Instant::now() >= deadline {
-                        let _ = adapter.kill();
-                        let _ = adapter.wait();
                         let detail = fs::read_to_string(&log_path)
                             .unwrap_or_default()
                             .trim()
@@ -154,26 +155,47 @@ fn start_adapter(
                 }
                 Err(error) => return Err(error),
             }
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            check_handshake_shutdown()?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if let Some(hello) = session.wait_for_hello(remaining.min(Duration::from_millis(30))) {
+                check_handshake_shutdown()?;
+                return Ok((session, hello.capabilities));
+            }
+            if session.is_disconnected() {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Runtime Adapter disconnected during the handshake",
+                ));
+            }
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Runtime Adapter handshake timed out",
+                ));
+            }
         }
     })();
-    let session = match accepted {
-        Ok(session) => session,
+    match handshake {
+        Ok((session, capabilities)) => Ok((adapter, session, capabilities)),
         Err(error) => {
             let _ = adapter.kill();
             let _ = adapter.wait();
-            return Err(error.into());
+            Err(error.into())
         }
-    };
-    let hello = match session.wait_for_hello(Duration::from_secs(10)) {
-        Some(hello) => hello,
-        None => {
-            let _ = session.shutdown();
-            let _ = adapter.kill();
-            let _ = adapter.wait();
-            return Err("Runtime Adapter handshake timed out".into());
-        }
-    };
-    Ok((adapter, session, hello.capabilities))
+    }
+}
+
+fn check_handshake_shutdown() -> io::Result<()> {
+    if execution::shutdown_requested() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "shutdown requested during Runtime Adapter handshake",
+        ));
+    }
+    Ok(())
 }
 
 pub fn lock_run(run_id: &str, run_dir: &Path) -> Result<fs::File, Box<dyn std::error::Error>> {
@@ -207,6 +229,12 @@ pub fn run(
         prepared.run_dir(),
         adapter_override,
     )?;
+    if execution::shutdown_requested() {
+        let _ = session.shutdown();
+        let _ = adapter.kill();
+        let _ = adapter.wait();
+        return Err("shutdown requested during startup handshake".into());
+    }
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let agent_entry = resolve_agent_entry()?;
         let mut agent_args = vec![
@@ -263,6 +291,9 @@ pub fn run(
             arguments: provider_args,
             environment: env.clone(),
         };
+        if execution::shutdown_requested() {
+            return Err("shutdown requested before policy provider initialization".into());
+        }
         let configured_models = policy_provider.configured_models(prepared.required_models())?;
         prepared.bind_runtime(&capabilities, &configured_models)?;
         prepared.bind_policy_provider(policy_provider);
@@ -280,6 +311,9 @@ pub fn run(
         let mut tui_thread = None;
         let mut web_server = None;
         let signals = events.clone();
+        if execution::shutdown_requested() {
+            return Err("shutdown requested before coordinator startup".into());
+        }
         let mut errors = coordinator::execute(
             prepared,
             ledger,

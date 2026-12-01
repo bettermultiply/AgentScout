@@ -1,4 +1,3 @@
-
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
@@ -99,4 +98,40 @@ impl Drop for AgentSupervisor {
 
 fn error(value: impl std::fmt::Display) -> BackendError {
     BackendError::new(value.to_string())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::{os::fd::AsRawFd, sync::Arc, thread};
+
+    #[test]
+    fn agent_host_survives_launching_thread_exit() {
+        let directory = tempfile::tempdir().unwrap();
+        let launch = AgentLaunch {
+            command: "/bin/sleep".into(),
+            args: vec!["10".into()],
+            cwd: directory.path().into(),
+            log: directory.path().join("agent.log"),
+            instance_id: None,
+            env: BTreeMap::new(),
+        };
+        let supervisor = Arc::new(AgentSupervisor::default());
+        let worker = Arc::clone(&supervisor);
+        thread::spawn(move || worker.launch(&launch, &BTreeMap::new()).unwrap())
+            .join()
+            .unwrap();
+
+        let pid = supervisor.host_agent.lock().unwrap().as_ref().unwrap().id();
+        let pid = rustix::process::Pid::from_raw(pid as i32).unwrap();
+        let host = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+        let mut poll = libc::pollfd {
+            fd: host.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 100) }, 0);
+        supervisor.stop().unwrap();
+        assert_eq!(unsafe { libc::poll(&mut poll, 1, 0) }, 1);
+    }
 }

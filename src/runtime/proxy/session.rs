@@ -1,4 +1,3 @@
-
 use super::*;
 use crate::protocol::contract::*;
 use crate::protocol::transport;
@@ -15,15 +14,21 @@ pub struct RuntimeProxy {
 
 impl RuntimeProxy {
     pub fn run(self, address: &str) -> io::Result<()> {
-        let result = self.serve(address);
+        self.run_with_stream(|| TcpStream::connect(address))
+    }
+
+    pub fn run_with_stream(
+        self,
+        connect: impl FnOnce() -> io::Result<TcpStream>,
+    ) -> io::Result<()> {
+        let result = connect().and_then(|stream| self.serve(stream));
         if let Err(error) = self.runtime.shutdown() {
             eprintln!("runtime proxy: Runtime shutdown incomplete: {error}");
         }
         result
     }
 
-    fn serve(&self, address: &str) -> io::Result<()> {
-        let stream = TcpStream::connect(address)?;
+    fn serve(&self, stream: TcpStream) -> io::Result<()> {
         stream.set_nodelay(true)?;
         let mut reader = stream.try_clone()?;
         let (out, out_rx) = mpsc::channel::<AdapterMessage>();

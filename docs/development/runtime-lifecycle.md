@@ -10,6 +10,12 @@
   - **请求身份**：`request_id`、`task_id`（control plane 用于幂等关联，超时阈值 30 秒，失败须用新 `request_id` 重试）。
   - **环境身份**：`establish()` / `branch()` 由 `BaseRuntime` 分配并返回新 `environment_id`（不接收预定 ID 或逻辑 `branch_id`）；control plane 持久化 `BranchRecord.environment_id`（创建前允许无绑定，失败若产生残留环境仍保存绑定用于清理）。内部以 `backend_id` 区分多对多实例。
 
+### 启动与异常退出
+
+控制面在等待 Runtime Adapter 建立连接和发送 `Hello` 时检查 `SIGINT` / `SIGTERM` 关闭标志。握手失败或取消时，控制面终止并回收已启动的 Adapter。策略提供者初始化及 coordinator 事件循环启动前也会检查关闭标志。
+
+Linux 上，控制面主线程启动 Runtime Adapter 时设置 `PR_SET_PDEATHSIG=SIGTERM`，并在子进程中核对父 PID。控制面进程退出时，Adapter 收到 `SIGTERM` 后关闭控制连接，按上面的关闭顺序清理。控制连接收到 EOF 时也执行同一关闭流程。Agent host 和 namespace holder 由 Runtime 显式回收，策略提供者由策略请求的调用方回收。环境 worker 的退出不直接影响这些进程的生命周期。
+
 ## 2. 生命周期操作
 
 `BaseRuntime` 按配置路由顺序下传 `BackendContext` 推进生命周期（暂停/恢复中途失败按逆序回滚；`cleanup` 尽力覆盖全部参与者并汇总失败）：
