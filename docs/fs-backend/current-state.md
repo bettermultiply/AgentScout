@@ -21,7 +21,8 @@
 ### 执行宿主、冻结与 Live Mount Accept
 - **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内监听 `cmd.sock` 并发执行命令（启动时以 `--json-status-fd` 与管道回传宿主可见 PID 及 mntns 供校验）。
 - **Freeze / Thaw**：优先使用 cgroup v2 `cgroup.freeze`（支持 `clone3(CLONE_INTO_CGROUP)`），不可用时回退进程组 `SIGSTOP`/`SIGCONT`；fork/mark/accept 操作窗口内冻结活跃写者并报告 `writers_quiesced`。
-- **增量 `diff` 与可回滚 `accept`**：Part 执行路径级三方冲突检查，Full 仅重放候选相对分叉基线的增量。支持无 live mount 直接写 upper，或以 `/proc/<holder_pid>/root` 为根通过 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 安全重放使运行中进程立即可见；操作前写入 `state/replay-journal/` 支持失败逆序回滚。
+- **增量 `diff` 与可回滚 `accept`**：Part 执行路径级三方冲突检查。Full 吸收候选相对分叉基线的增量，保留权威环境独有的改动。回放可直接写未挂载的 upper，或用 `/proc/<holder_pid>/root` 和 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 更新 live mount。`state/replay-journal/` 支持失败后逆序回滚。
+- **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
 - **信号驱动后台清理与幂等持久化**：Discard 热路径通过 `O(1)` rename 至 trash，常驻后台线程信号驱动异步删除（启动时自动回收崩溃残留）；环境/快照元数据与操作记录经同文件系统临时文件原子发布，损坏的 `operations.json` 隔离为 `.corrupt-<pid>` 并失败关闭。
 
 ### Authority 增量物化

@@ -66,7 +66,7 @@ for (const scenario of ['pass', 'fail']) test(`Verify ${scenario === 'fail' ? 'F
             if (failure) assert.deepEqual(messages.at(-1), {role: 'user', content: expected});
             return tool('inspect', 'read', {path: 'app.py'});
         }
-        if (id === 'inspect') return tool('candidate-edit', 'write', {path: 'app.py', content: 'value = 1\n'});
+        if (id === 'inspect' && (!failure || model === 'candidate')) return tool('candidate-edit', 'write', {path: 'app.py', content: 'value = 1\n'});
         if (id === 'candidate-edit') {
             fs.writeFileSync(join(root, 'candidate-ready'), '');
             return tool('candidate-retest', 'bash', {command: './pytest second'});
@@ -84,9 +84,9 @@ for (const scenario of ['pass', 'fail']) test(`Verify ${scenario === 'fail' ? 'F
             return {content: 'Candidate verified the fix'};
         }
         if (failure) {
-            assert.equal(id, 'verify');
+            assert.equal(id, 'inspect');
             assert.equal(model, 'agent');
-            assert.match(input, /read app\.py/);
+            assert.match(last.content, /value = 0/);
             assert.match(input, /END_OF_TEST/);
             assert.ok(!input.includes(expected));
             assert.doesNotMatch(input, /Start with high-confidence checks/);
@@ -166,9 +166,9 @@ test('Explore yields novel reads before inference and retires after an Authority
             return tool('authority-read', 'read', {path: 'value.txt'});
         }
         const input = JSON.stringify(messages);
-        assert.match(input, /read other\.txt/);
+        assert.ok(messages.some(message => message.role === 'tool' && message.tool_call_id === 'candidate-read' && message.content.includes('different')));
         assert.doesNotMatch(input, /candidate only|Private reasoning/);
-        if (id === 'authority-read') return tool('authority-edit', 'write', {path: 'value.txt', content: 'authority only'});
+        if (id === 'candidate-read') return tool('authority-edit', 'write', {path: 'value.txt', content: 'authority only'});
         await waitFor(() => aborted, 'Authority edit should preempt the running explorer');
         return {content: 'Done'};
     }, (root, write) => {
@@ -291,7 +291,7 @@ test('compound Bash shares one timeout across both segments', {timeout: 45000}, 
     assert.ok(!fs.existsSync(join(root, 'verify-finished')));
 });
 
-for (const accepted of [true, false]) test(`Salvage (${accepted ? 'accepted' : 'rejected'}) transfers a file and preserves the authority session`, {timeout: 45000}, async t => {
+for (const [intent, accepted] of [['Salvage', true], ['Salvage', false], ['Yield', true]]) test(`${intent} (${accepted ? 'accepted' : 'rejected'}) transfers a file and preserves the authority session`, {timeout: 45000}, async t => {
     const {root, observation} = await fixture(t, (messages, _model, root) => {
         const last = lastTool(messages);
         if (!last) return tool('verify', 'bash', {command: './pytest'});
@@ -319,8 +319,8 @@ def dispose_partial(data, *, policy_config, capabilities):
     assert data['context']['match']['details']['partial'] is True
     assert data['branch']['proposal']['provenance']['extra']['phase'] == 'pre_edit'
     result = next(item for item in data['context']['candidate_results'] if item.get('tool_name') == 'write')
-    action = {'intent': 'Salvage', 'results': [{'id': result['action_id'], 'notification': 'Selected artifact transferred.'}]}
-    return {'actions': [action${!accepted ? ", {'intent': 'Discard'}" : ''}]}
+    action = {'intent': '${intent}', 'results': [{'id': result['action_id'], 'notification': 'Selected artifact transferred.'}]}
+    return {'actions': [action${intent === 'Salvage' && !accepted ? ", {'intent': 'Discard'}" : ''}]}
 `);
         const config = fs.readFileSync(join(dir, 'policy.yaml'), 'utf8')
             .replaceAll('function: extent', 'function: extent_partial')
@@ -329,9 +329,20 @@ def dispose_partial(data, *, policy_config, capabilities):
         return join(dir, 'policy.yaml');
     });
     assert.equal((await observation(event => event.event === 'authority_changed')).branch_id, 'authority');
-    assert.equal((await observation(event => event.event === 'settlement' && event.disposition === 'Salvage'))?.hit, accepted);
+    if (intent === 'Salvage') {
+        assert.equal((await observation(event => event.event === 'settlement' && event.disposition === 'Salvage'))?.hit, accepted);
+    } else {
+        assert.equal(await observation(event => event.event === 'settlement' && event.hit), undefined);
+    }
     assert.equal(fs.readFileSync(runPath(root, 'workspace/selected.txt'), 'utf8'), 'candidate result');
-    assert.equal(session(root).filter(e => e.customType === 'notification' && e.content.includes('Selected artifact transferred.')).length, 1);
+    const history = session(root);
+    const entries = new Map(history.map(entry => [entry.id, entry]));
+    const authorityHistory = [];
+    for (let entry = history.findLast(entry => entry.customType === 'authority'); entry; entry = entries.get(entry.parentId)) {
+        authorityHistory.push(entry);
+    }
+    assert.equal(authorityHistory.filter(e => e.message?.role === 'toolResult' && e.message.toolCallId === 'candidate-write').length, 1);
+    assert.equal(authorityHistory.filter(e => e.customType === 'notification' && e.content.includes('Selected artifact transferred.')).length, 0);
 });
 
 test('concurrent verification requests execute once on the initial baseline', {timeout: 45000}, async t => {

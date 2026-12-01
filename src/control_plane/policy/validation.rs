@@ -536,12 +536,7 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                         Some("Salvage") => valid_partial(first)
                             && (actions[1..] == [discard]
                                 || resolution == "accepted" && actions.len() == 1),
-                        Some("Yield") => resolution != "accepted" && actions.len() == 1
-                            && first.as_object().is_some_and(|fields| fields.len() == 2)
-                            && first["results"].as_array().is_some_and(|results| {
-                                results.iter().all(|result| result["files"] == serde_json::json!([]))
-                                    && (results.is_empty() || valid_partial(first))
-                            }),
+                        Some("Yield") => actions.len() == 1 && valid_partial(first),
                         Some("Discard") => actions == &[discard],
                         _ => false,
                     }
@@ -559,7 +554,7 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
 
 #[cfg(test)]
 #[test]
-fn yield_is_a_notification_only_nonterminal_disposition() {
+fn yield_supports_the_partial_disposition_payload() {
     use serde_json::json;
     let good = json!({"intent":"Yield", "results":[{"id":"tool-1", "files":[], "notification":"test result"}]});
     let validate = |resolution: &str, actions: Value| {
@@ -569,10 +564,10 @@ fn yield_is_a_notification_only_nonterminal_disposition() {
         assert!(validate(resolution, json!([good])).is_ok());
     }
     assert!(validate("rejected", json!([{"intent":"Yield", "results":[]}])).is_ok());
-    assert!(validate("accepted", json!([good])).is_err());
+    assert!(validate("accepted", json!([good])).is_ok());
+    assert!(validate("accepted", json!([{"intent":"Yield", "results":[{"id":"t", "files":["/workspace/file"], "notification":"x"}], "reuse_tool_result":[{"source_action_id":"t", "target_action_id":"target"}]}])).is_ok());
     assert!(validate("rejected", json!([good, {"intent":"Discard"}])).is_err());
-    for result in [json!({"id":"t", "notification":"x"}),
-        json!({"id":"t", "files":["file"], "notification":"x"}),
+    for result in [json!({"id":"t", "files":["file"], "notification":"x"}),
         json!({"id":"t", "files":[], "notification":" "})] {
         assert!(validate("rejected", json!([{"intent":"Yield", "results":[result]}])).is_err());
     }
@@ -619,10 +614,9 @@ fn valid_candidate_fields(value: &Value, nullable: bool) -> bool {
 
 fn valid_partial(action: &Value) -> bool {
     let fields = action.as_object().unwrap();
-    let mut seen = BTreeSet::new();
     if let Some(reuse) = action.get("reuse_tool_result") {
         let mut targets = BTreeSet::new();
-        if action["intent"] != "Salvage" || !reuse.as_array().is_some_and(|mappings| {
+        if !reuse.as_array().is_some_and(|mappings| {
             !mappings.is_empty() && mappings.iter().all(|mapping| {
                 nonblank(&mapping["source_action_id"])
                     && mapping["target_action_id"].as_str().is_some_and(|id| !id.trim().is_empty() && targets.insert(id))
@@ -632,38 +626,26 @@ fn valid_partial(action: &Value) -> bool {
                             && matches!(mapping["output_position"].as_str(), Some("before" | "after")),
                         _ => false,
                     })
-                    && action["results"].as_array().is_none_or(|results| {
-                        results.iter().any(|result| result["id"] == mapping["source_action_id"])
-                    })
             })
         }) {
             return false;
         }
     }
+    if !fields.keys().all(|key| ["intent", "results", "reuse_tool_result"].contains(&key.as_str())) {
+        return false;
+    }
     if let Some(results) = action["results"].as_array() {
-        return fields.keys().all(|key| ["intent", "results", "reuse_tool_result"].contains(&key.as_str()))
-            && crate::protocol::contract::PartSelection::valid_results(&results.iter().map(|result| {
+        return (results.is_empty() && (action["intent"] == "Yield" || action.get("reuse_tool_result").is_some())
+            || results.iter().map(|result| {
                 serde_json::from_value(serde_json::json!({"id":result["id"], "files":result.get("files").cloned().unwrap_or_else(|| serde_json::json!([]))}))
-            }).collect::<Result<Vec<_>, _>>().unwrap_or_default())
+            }).collect::<Result<Vec<_>, _>>().is_ok_and(|results|
+                crate::protocol::contract::PartSelection::valid_results(&results)))
             && results.iter().all(|result| {
                 result.as_object().is_some_and(|fields| fields.keys().all(|key| ["id", "files", "notification"].contains(&key.as_str())))
                     && nonblank(&result["notification"])
             });
     }
-    fields.keys().all(|key| ["intent", "scopes", "notification", "reuse_tool_result"].contains(&key.as_str()))
-        && action["scopes"].as_array().is_some_and(|scopes| {
-            !scopes.is_empty()
-                && (action.get("reuse_tool_result").is_none() && scopes.iter().all(|scope| scope.as_str().is_some_and(|p| p.starts_with('/')))
-                    || scopes.iter().all(|scope| scope == "workspace" || scope == "tmp"))
-                && scopes.iter().all(|scope| {
-                scope.as_str().is_some_and(|path| {
-                    (matches!(path, "workspace" | "tmp") || crate::protocol::contract::PartSelection::valid_results(&[
-                        crate::protocol::contract::PartResult { id: "scope".into(), files: vec![path.into()] }
-                    ])) && seen.insert(path)
-                })
-            })
-        })
-        && action.get("notification").is_none_or(nonblank)
+    action.get("results").is_none() && action.get("reuse_tool_result").is_some()
 }
 
 pub(super) fn ids(value: &Value, key: &str) -> io::Result<BTreeSet<String>> {
@@ -701,7 +683,7 @@ mod tests {
 
     #[test]
     fn salvage_acceptance_and_recovery_use_the_same_intent() {
-        let salvage = json!({"intent":"Salvage", "scopes":["workspace"]});
+        let salvage = json!({"intent":"Salvage", "results":[{"id":"write", "files":["/workspace/file"], "notification":"wrote file"}]});
         let valid = |resolution, actions| validate_result(Decision::Dispose, &json!({"resolution":resolution}), &json!({"actions":actions})).is_ok();
         assert!(valid("accepted", json!([salvage])));
         for resolution in ["rejected", "preempted", "extent_reached"] {
@@ -711,7 +693,7 @@ mod tests {
         let notification_only = json!({"intent":"Salvage", "results":[{"id":"test", "files":[], "notification":"test outcome"}]});
         assert!(valid("accepted", json!([notification_only])));
         assert!(valid("rejected", json!([notification_only, {"intent":"Discard"}])));
-        assert!(!valid("accepted", json!([{"intent":"Reuse", "scopes":["workspace"]}])));
+        assert!(!valid("accepted", json!([{"intent":"Salvage", "scopes":["workspace"]}])));
     }
 
     #[test]

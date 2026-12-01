@@ -29,7 +29,7 @@ use crate::control_plane::policy::{Launch, LaunchMode};
 use acceptance::{AcceptanceStage, PendingAcceptance};
 pub use acceptance::{
     AcceptanceKind, AcceptanceRequest, DispositionIntent, NotifiedResult, PartialDisposition,
-    PartialSelection, Promotion, ToolReuse,
+    Promotion, ToolReuse,
     ValidationOutcome, ValidationVerdict,
 };
 
@@ -223,6 +223,10 @@ pub struct BranchRecord {
     pub(crate) allow_promote: bool,
     #[serde(default)]
     pub(crate) yielded_action_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) yielded: bool,
+    #[serde(default)]
+    pub(crate) reattached: bool,
     #[serde(default)]
     pub(crate) startup_deadline: Option<u64>,
     #[serde(default)]

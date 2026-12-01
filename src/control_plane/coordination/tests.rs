@@ -1,7 +1,7 @@
 
 use super::*;
 
-use crate::control_plane::gateway::agent::protocol::{BranchRole, CommandOperation, CommandStatus};
+use crate::control_plane::gateway::agent::protocol::{BlockedReason, BranchRole, CommandOperation, CommandStatus};
 use crate::control_plane::speculative_tree::{AuthorityState, ChanceStage, DispositionIntent, ValidationOutcome};
 use crate::control_plane::gateway::runtime::ControlServer;
 use crate::control_plane::policy::CompiledPolicy;

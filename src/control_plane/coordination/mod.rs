@@ -17,7 +17,7 @@ use std::io;
 use serde_json::{Value, json};
 
 use crate::control_plane::gateway::agent::protocol::{
-    AgentCommand, AgentMessage, BlockedReason, BranchRole,
+    AgentCommand, AgentMessage,
 };
 use crate::control_plane::gateway::runtime::Runtime;
 use crate::control_plane::policy::{CompiledPolicy, Decision, PolicyEngine};

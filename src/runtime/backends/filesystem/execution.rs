@@ -170,6 +170,34 @@ impl FilesystemBackend {
         }
     }
 
+    pub(super) fn replace_suspended_holder(
+        &self,
+        old: &Environment,
+        next: &Environment,
+        launch: &AgentLaunch,
+    ) -> Result<(), BackendError> {
+        let context = BackendContext::new(&old.id);
+        // Restart only after the replacement upper has been staged. Each
+        // holder launch resets its work directories after the prior mount exits.
+        let restart = |environment: &Environment| {
+            let fragment = self.fragment_for_environment(environment, launch, true)?;
+            Self::launch_holder(&self.process, &context, &fragment)?;
+            self.process.freeze(&old.id)
+        };
+        self.process.cleanup(&old.id).map_err(|mut failure| {
+            failure.add_cleanup_failure("filesystem", "stop suspended namespace holder");
+            failure
+        })?;
+        self.holder_starts.lock().map_err(error)?.remove(&old.id);
+        if let Err(mut failure) = restart(next) {
+            if let Err(restore) = self.process.cleanup(&old.id).and_then(|()| restart(old)) {
+                failure.add_cleanup_failure("filesystem", format!("restore suspended namespace holder: {restore}"));
+            }
+            return Err(failure);
+        }
+        Ok(())
+    }
+
     pub(super) fn transition_execution(
         &self,
         id: &str,

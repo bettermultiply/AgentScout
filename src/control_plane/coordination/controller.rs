@@ -3,11 +3,11 @@ use super::*;
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest, BlockedReason, BranchRole};
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ModelProviderProcess};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, DispositionIntent, NotifiedResult, PartialDisposition, PartialSelection,
+    AcceptanceKind, BeforeActionOutcome, DispositionIntent, NotifiedResult, PartialDisposition,
     Promotion, ToolReuse, ValidationOutcome, ValidationVerdict,
 };
 use crate::protocol::contract::{
-    Acceptance, AgentLaunch, EnvironmentBase, PartSelection, PathScope, ResultStatus,
+    Acceptance, AgentLaunch, EnvironmentBase, PartSelection, ResultStatus,
 };
 use serde::Deserialize;
 use std::{
@@ -626,13 +626,6 @@ impl SpeculationCoordinator {
                     Some(Acceptance::Full) if !full => {
                         return Err("Runtime returned unapproved full acceptance".into());
                     }
-                    Some(Acceptance::Part { scopes })
-                        if !matches!(&part, Some(PartSelection::Scopes(approved))
-                            if scopes.iter().collect::<std::collections::HashSet<_>>() == approved.iter().collect()
-                                && scopes.len() == approved.len()) =>
-                    {
-                        return Err("Runtime returned unapproved part acceptance".into());
-                    }
                     Some(Acceptance::PartResults { results })
                         if !matches!(&part, Some(PartSelection::Results { results: approved })
                             if !results.is_empty()
@@ -1069,7 +1062,8 @@ impl SpeculationCoordinator {
                 }
         });
         data["match_context"]["candidate"]["full_acceptance_eligible"] =
-            json!(tree.transfer_target(branch, false).is_some());
+            json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
+        data["match_context"]["candidate"]["reattached"] = json!(branch.reattached);
         data["match_context"]["candidate"]["tool_reuse_eligible"] =
             json!(tree.tool_reuse_boundary(branch).is_some());
         if let Some(chance) = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id)) {
@@ -1266,7 +1260,7 @@ impl SpeculationCoordinator {
         let intent = match action["intent"].as_str() {
             Some("Promote") => DispositionIntent::Promote { notification },
             Some(intent @ ("Salvage" | "Yield")) => {
-                let part = resolve_partial_acceptance(&results, action, notification, accepted, tool_reuse)?;
+                let part = resolve_partial_acceptance(&results, action, accepted, tool_reuse)?;
                 if intent == "Salvage" {
                     DispositionIntent::Salvage(part)
                 } else {
@@ -1282,7 +1276,7 @@ impl SpeculationCoordinator {
         };
         let full = matches!(intent, DispositionIntent::Promote { .. });
         if initial_workspace && (full || partial.is_some_and(|part| {
-            part.results().is_none_or(|results| results.iter().any(|result| !result.files.is_empty()))
+            part.results.iter().any(|result| !result.files.is_empty())
         })) {
             return Err("initial workspace candidates may only transfer notifications".into());
         }
@@ -1406,11 +1400,11 @@ fn result_metadata(
                 .as_ref()
                 .ok_or("missing tool result")
                 .and_then(|result| match result["tool_name"].as_str() {
-                    Some("edit" | "write" | "read") => result["arguments"]["path"]
+                    Some("edit" | "write") => result["arguments"]["path"]
                         .as_str()
                         .ok_or("missing result file")
                         .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
-                    Some("bash") => Ok(Vec::new()),
+                    Some("read") => Ok(Vec::new()),
                     _ => Err("cannot determine the file dependencies of the selected result"),
                 });
             (
@@ -1427,10 +1421,10 @@ fn result_metadata(
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum PolicyPartialSelection {
-    Results { results: Vec<PolicyPartResult>, reuse_tool_result: Option<Vec<ToolReuse>> },
-    Scopes { scopes: Vec<String>, reuse_tool_result: Option<Vec<ToolReuse>> },
+struct PolicyPartialSelection {
+    #[serde(default)]
+    results: Vec<PolicyPartResult>,
+    reuse_tool_result: Option<Vec<ToolReuse>>,
 }
 
 #[derive(Deserialize)]
@@ -1443,50 +1437,37 @@ struct PolicyPartResult {
 fn resolve_partial_acceptance(
     facts: &BTreeMap<String, ResultMetadata>,
     action: &Value,
-    notification: Option<String>,
     accepted: bool,
     tool_reuse: Option<(String, HashSet<String>)>,
 ) -> Result<PartialDisposition, Box<dyn std::error::Error>> {
-    let (selection, reuse) = match PolicyPartialSelection::deserialize(action)? {
-        PolicyPartialSelection::Results { results, reuse_tool_result } => {
-            let results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
-                let notification_only = files.as_ref().is_some_and(Vec::is_empty);
-                let fact = facts.get(&id).filter(|fact| match fact.kind {
-                    ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
-                    ActionKind::ToolExecution => fact.status == ActionStatus::Succeeded
-                        || (!accepted || reuse_tool_result.is_some())
-                            && fact.status == ActionStatus::Failed && notification_only,
-                    _ => false,
-                }).ok_or("partial disposition references an ineligible action result")?;
-                let files = match files {
-                    Some(files) => files,
-                    None => fact.files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
-                        path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
-                    }).collect::<Result<_, _>>()?,
-                };
-                Ok::<_, &str>(NotifiedResult { id, files, notification })
-            }).collect::<Result<_, _>>()?;
-            (PartialSelection::Results { results }, reuse_tool_result)
-        }
-        PolicyPartialSelection::Scopes { scopes, reuse_tool_result }
-            if scopes.iter().all(|scope| scope.starts_with('/')) =>
-        {
-            (PartialSelection::Results { results: vec![NotifiedResult {
-                id: "selected-paths".into(),
-                files: scopes,
-                notification: notification.clone().unwrap_or_else(|| "Selected files transferred".into()),
-            }] }, reuse_tool_result)
-        }
-        PolicyPartialSelection::Scopes { scopes, reuse_tool_result } => {
-            let scopes = scopes.iter().map(|scope| match scope.as_str() {
-                "workspace" => Ok(PathScope::Workspace),
-                "tmp" => Ok(PathScope::Tmp),
-                _ => Err("invalid part scope"),
-            }).collect::<Result<_, _>>()?;
-            (PartialSelection::Scopes { scopes }, reuse_tool_result)
-        }
-    };
-    let reuse = if let Some(mut mappings) = reuse {
+    let PolicyPartialSelection { results, reuse_tool_result } = PolicyPartialSelection::deserialize(action)?;
+    let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
+        let notification_only = files.as_ref().is_some_and(Vec::is_empty);
+        let fact = facts.get(&id).filter(|fact| match fact.kind {
+            ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
+            ActionKind::ToolExecution => fact.status == ActionStatus::Succeeded
+                || (!accepted || reuse_tool_result.is_some())
+                    && fact.status == ActionStatus::Failed && notification_only,
+            _ => false,
+        }).ok_or("partial disposition references an ineligible action result")?;
+        let files = match files {
+            Some(files) => {
+                if fact.kind == ActionKind::ToolExecution
+                    && let Ok(expected) = &fact.files
+                    && (files.len() != expected.len()
+                        || !expected.iter().all(|path| files.iter().any(|file| path == std::path::Path::new(file))))
+                {
+                    return Err("partial disposition file selection does not match the action");
+                }
+                files
+            }
+            None => fact.files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
+                path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
+            }).collect::<Result<_, _>>()?,
+        };
+        Ok::<_, &str>(NotifiedResult { id, files, notification })
+    }).collect::<Result<Vec<_>, _>>()?;
+    let reuse = if let Some(mut mappings) = reuse_tool_result {
         let Some((model_action_id, targets)) = tool_reuse else {
             return Err("invalid tool reuse at the current Authority boundary".into());
         };
@@ -1500,13 +1481,23 @@ fn resolve_partial_acceptance(
             {
                 return Err("invalid tool reuse at the current Authority boundary".into());
             }
+            if !results.iter().any(|result| result.id == mapping.source_action_id) {
+                let fact = &facts[&mapping.source_action_id];
+                let files = fact.files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
+                    path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
+                }).collect::<Result<_, _>>()?;
+                results.push(NotifiedResult {
+                    id: mapping.source_action_id.clone(), files,
+                    notification: "Matching tool result transferred.".into(),
+                });
+            }
             mapping.model_action_id = Some(model_action_id.clone());
         }
         Some(mappings)
     } else {
         None
     };
-    Ok(PartialDisposition { selection, notification, reuse })
+    Ok(PartialDisposition { results, reuse })
 }
 
 fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {
@@ -1790,7 +1781,6 @@ mod tests {
                 resolve_partial_acceptance(
                     &result_metadata(&tree.branches["child"], &tree.workspace()),
                     &action,
-                    None,
                     false,
                     None,
                 )
@@ -1802,7 +1792,6 @@ mod tests {
                 resolve_partial_acceptance(
                     &result_metadata(&tree.branches["child"], &tree.workspace()),
                     &action,
-                    None,
                     false,
                     None,
                 )
@@ -1821,7 +1810,6 @@ mod tests {
             resolve_partial_acceptance(
                 &result_metadata(&tree.branches["child"], &tree.workspace()),
                 &failed,
-                None,
                 false,
                 None,
             )

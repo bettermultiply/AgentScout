@@ -774,11 +774,9 @@ def _deliverable_results(context, candidate, config, *, outcome=None, references
     return safe
 
 
-def _batch_tool_reuse(calls, actions, candidate, authority, workspace, capabilities):
+def _batch_tool_reuse(calls, actions, candidate, workspace):
     """Pair completed tools in execution order and keep their effect dependencies together."""
-    from ascout_policy.info_match import is_readonly_action
     from ascout_policy.shell_observations import is_literal_readonly, split_literal_and
-    from ascout_policy.verification import is_literal_verification, match_verification_calls
 
     if not calls or not candidate.get('tool_reuse_eligible'):
         return None, False
@@ -790,13 +788,6 @@ def _batch_tool_reuse(calls, actions, candidate, authority, workspace, capabilit
 
     def separate(path, other):
         return relative(other) and path != other and not path.startswith(other + '/') and not other.startswith(path + '/')
-
-    active = candidate.get('active_tools') or []
-    stable_verification_batch = (
-        len(calls) > 1 and len(actions or active) == 1 and not (actions and active)
-        and authority.get('completed_tools_since_fork') is not None
-        and all(tool.get('tool_name') == 'read' for tool in authority['completed_tools_since_fork'])
-        and not authority.get('active_tools') and not capabilities.get('filesystem_passthrough'))
 
     def pair(source, target, running=False):
         name, args = source.get('tool_name'), source.get('arguments') or {}
@@ -817,18 +808,6 @@ def _batch_tool_reuse(calls, actions, candidate, authority, workspace, capabilit
         if name != 'bash' or not running and (code is None or (code != 0) != result['is_error']):
             return None
         command = args.get('command')
-        if stable_verification_batch and (running or code in (0, 1)):
-            required = target_args.get('command')
-            if (is_literal_verification(required) and is_literal_verification(command, allow_pytest_glob=True)
-                    and {**args, 'command': required} == target_args
-                    and match_verification_calls([{'name': name, 'arguments': args}], [target],
-                                                 workspace=workspace)['matched']
-                    and all(call is target or is_readonly_action(call.get('name'), call.get('arguments') or {})
-                            # Preserve ordered, literal reuse before a later verification.
-                            or args == target_args and target is calls[0] and call.get('name') == 'bash'
-                            and is_literal_verification((call.get('arguments') or {}).get('command'))
-                            for call in calls)):
-                return mapping, 'scopes'
         if not is_literal_readonly(command):
             return None
         if args == target_args and len(calls) > 1:
@@ -861,15 +840,12 @@ def _batch_tool_reuse(calls, actions, candidate, authority, workspace, capabilit
             return None, False
     if not pairs:
         return None, False
-    reuse = [mapping for mapping, _ in pairs]
-    if any(dependency == 'scopes' for _, dependency in pairs):
-        return {'intent': 'Salvage', 'scopes': ['workspace', 'tmp'], 'reuse_tool_result': reuse}, False
-    return {'intent': 'Salvage', 'reuse_tool_result': reuse, 'results': [
-        {'id': mapping['source_action_id'], 'notification': 'Matching tool result transferred.',
-         'files': [str(workspace).rstrip('/') + '/' + dependency] if dependency else []} for mapping, dependency in pairs]}, False
+    return {'intent': 'Salvage', 'reuse_tool_result': [mapping for mapping, _ in pairs], 'results': [
+        {'id': mapping['source_action_id'], 'notification': 'Matching tool result transferred.', 'files': []}
+        for mapping, dependency in pairs if dependency is None]}, False
 
 
-def _match_model(proposal, outcome, context, capabilities):
+def _match_model(proposal, outcome, context):
     from ascout_policy.post_edit_test import POST_EDIT_TEST, match_verification
 
     candidate = context.get('candidate') or {}
@@ -883,7 +859,7 @@ def _match_model(proposal, outcome, context, capabilities):
     predicted = predicted or []
     proactive = (proposal.get('provenance') or {}).get('label') == POST_EDIT_TEST
     workspace = context.get('workspace')
-    reuse, running = _batch_tool_reuse(calls, actions, candidate, context.get('authority') or {}, workspace, capabilities)
+    reuse, running = _batch_tool_reuse(calls, actions, candidate, workspace)
     if reuse:
         return {'verdict': 'compatible', 'score': 1.0, 'details': {'tool_reuse': reuse}}
     if running:
@@ -914,7 +890,7 @@ def match_proposal(data, *, policy_config, capabilities):
     proposal = data['proposal']
     context = data.get('match_context') or {}
     if context.get('candidate', {}).get('speculation_kind') == 'model_inference':
-        return _match_model(proposal, outcome, context, capabilities or {})
+        return _match_model(proposal, outcome, context)
     if outcome is None:
         return {'verdict': 'indeterminate'}
     if isinstance(outcome, dict):

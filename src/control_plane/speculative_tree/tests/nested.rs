@@ -367,9 +367,45 @@ fn accept_transfer(
         .unwrap();
     let expected_parent = (parent != "authority").then_some(parent);
     assert!(
-        matches!(actions.commands.as_slice(), [AgentCommand::Promote { parent_branch_id, part, notification, .. }] if parent_branch_id.as_deref() == expected_parent && *part != full && (full || notification.as_deref() == Some("Accepted result: local report")))
+        matches!(actions.commands.as_slice(), [AgentCommand::Promote { parent_branch_id, part, results, .. }] if parent_branch_id.as_deref() == expected_parent && *part != full && (full || results[0].notification == "local report"))
     );
     applied(tree, &actions.commands[0])
+}
+
+#[test]
+fn yielded_candidate_reattaches_twice_and_discards_on_mismatch() {
+    let (mut tree, candidate, child) = nested_tree();
+    tree.branch_mut(&candidate).unwrap().execution_state.turn_active = true;
+    let mut current = "chance-1".to_owned();
+    for (index, id) in ["first", "second"].into_iter().enumerate() {
+        tree.chance_mut(&current).unwrap().authority_outcome = Some(json!({"boundary":index}));
+        tree.change_authority_state(&current, AuthorityState::Arrived).unwrap();
+        let validate = work_matching(&mut tree, |op| matches!(op, ControlOperation::Validate(branch) if branch == &candidate));
+        let results = ["first", "second"].into_iter().take(index + 1).map(|id| {
+            json!({"id":id,"files":[],"notification":id})
+        }).collect::<Vec<_>>();
+        let delivery = tree.complete_work(validate, Ok(ControlResult::Validation(ValidationOutcome {
+            compatible:false, verdict:"incompatible".into(), validated_at_ms:None, audit:None,
+            intent:DispositionIntent::Yield(partial_disposition(json!({"results":results}))),
+        }))).unwrap();
+        assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::ResolvePending { outcome:Some(outcome), .. }
+            if outcome["results"].as_array().is_some_and(|results| results.len() == 1 && results[0]["id"] == id))));
+        assert_eq!(tree.branches[&candidate].yielded_action_ids.len(), index + 1);
+        let next = tree.admit_chance("authority", &format!("next-{index}"), "model", Some("default".into()), json!({}), None, None).unwrap();
+        assert_eq!(tree.branches[&candidate].chance_id.as_deref(), Some(next.as_str()));
+        assert!(!tree.chances[&current].branch_ids.contains(&candidate));
+        assert!(tree.branches[&child].assumption_set.iter().any(|assumption| assumption.chance_id == next));
+        current = next;
+    }
+    tree.chance_mut(&current).unwrap().authority_outcome = Some(json!("different"));
+    tree.change_authority_state(&current, AuthorityState::Arrived).unwrap();
+    let validate = work_matching(&mut tree, |op| matches!(op, ControlOperation::Validate(branch) if branch == &candidate));
+    tree.complete_work(validate, Ok(ControlResult::Validation(ValidationOutcome {
+        compatible:false, verdict:"discard".into(), validated_at_ms:None, audit:None, intent:DispositionIntent::Discard,
+    }))).unwrap();
+    assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
+    assert_eq!(tree.branches[&child].status, BranchStatus::Discarded);
+    assert!(!matches!(tree.chances[&current].stage, ChanceStage::Accepted(_)));
 }
 
 #[test]
@@ -703,7 +739,7 @@ fn check_stopped_yield_batch(finishing: bool) {
     assert_eq!(notices[1]["notification"], "Tool reference\nsecond…");
     assert_eq!(notices[2]["notification"], "Reference\nthird output");
     assert!(matches!(delivery.commands.first(), Some(AgentCommand::ResolvePending { outcome: Some(outcome), .. })
-        if outcome["notification"] == "Tool reference\nfirst\noutput\nTool reference\nsecond…\nReference\nthird output"));
+        if outcome["results"].as_array().unwrap().iter().map(|result| result["id"].as_str().unwrap()).eq(["first", "second", "third"])));
     assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::Discard { branch_id, .. }
         if branch_id == &candidate)));
     // The salvaged candidate was the last pending yield, so its discard releases
@@ -751,7 +787,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
         audit: None,
     }))).unwrap();
     assert!(matches!(delivery.commands.as_slice(), [AgentCommand::ResolvePending { outcome: Some(outcome), .. }]
-        if outcome["notification"] == "new output"));
+        if outcome["results"][0]["notification"] == "new output"));
     let progressed = tree.progress(&capabilities).unwrap();
     assert!(progressed.commands.is_empty());
     assert!(tree.chances.contains_key("chance-3"));

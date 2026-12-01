@@ -57,7 +57,7 @@ def effect(data, *, policy_config, capabilities):
         done = any(r['action_id'] == 'part-report' for r in data['match_context']['candidate_results'])
         return {'verdict': 'compatible' if done else 'indeterminate'}
     evidence = data["evidence"]`);
-                if (mode==='part') source = source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "scopes": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "part-report") + "/part-report.txt"], "notification": "moved"}`);
+                if (mode==='part') source = source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "results": [{"id": "part-report", "files": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "part-report") + "/part-report.txt"], "notification": "moved"}]}`);
             }
             if (nested) {
                 source = source.replace(/^def (predict|match_proposal|dispose)\(/gm, 'def unused_$1(');
@@ -84,13 +84,13 @@ def dispose(data, *, policy_config, capabilities):
         return {'actions': [{'intent': 'Discard'}]}
     if data['branch']['operation_id'] != 'first-tool' and ${innerFull ? 'False' : 'True'}:
         directory = next(r['result']['content'][0]['text'].strip() for r in data['context']['candidate_results'] if r.get('action_id') == 'inner-write')
-        return {'actions': [{'intent': 'Salvage', 'scopes': [directory + '/nested-report.txt'], 'notification': 'nested part delivered'}]}
+        return {'actions': [{'intent': 'Salvage', 'results': [{'id': 'inner-write', 'files': [directory + '/nested-report.txt'], 'notification': 'nested part delivered'}]}]}
     return {'actions': [{'intent': 'Promote'}]}
 `;
             }
             if(selective) {
                 source=source.replace('    evidence = data["evidence"]', `    position = data["match_context"]["candidate"]["branch"]["execution_position"]\n    if position["transcript_index"] < 8:\n        return {"verdict": "indeterminate"}\n    evidence = data["evidence"]`);
-                source=source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "scopes": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "candidate-files") + "/report.txt"], "notification": "selected report"}`);
+                source=source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "results": [{"id": "candidate-files", "files": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "candidate-files") + "/report.txt"], "notification": "selected report"}]}`);
             }
         }
         fs.mkdirSync(root+'/policy/'+path.split('/').slice(0,-1).join('/'),{recursive:true});
@@ -161,9 +161,9 @@ def dispose(data, *, policy_config, capabilities):
         assert.ok(!rows.slice(0, applied).some(e=>e.observation?.event==='authority_changed'&&e.observation.branch_id!=='authority'));
         assert.ok(!fs.existsSync(runPath(root,'workspace/nested-report.txt')), 'inner transfer stays in the speculative environment');
         if (!innerFull) {
-            await wait(()=>fs.readFileSync(root+'/requests.jsonl','utf8').includes('nested part delivered'),'part input delivered to B');
+            await wait(()=>fs.readFileSync(root+'/requests.jsonl','utf8').includes('"tool_call_id":"inner-write"'),'part input delivered to B');
             const requests = fs.readFileSync(root+'/requests.jsonl','utf8').trim().split('\n').map(JSON.parse);
-            assert.ok(requests.some(request=>request.messages.some(message=>message.tool_call_id==='first-tool'&&message.content==='moved') && request.messages.some(message=>JSON.stringify(message.content).includes('nested part delivered'))));
+            assert.ok(requests.some(request=>request.messages.some(message=>message.tool_call_id==='first-tool'&&message.content==='moved') && request.messages.some(message=>message.role==='tool'&&message.tool_call_id==='inner-write')));
         }
         await wait(()=>events().some(e=>e.message==='task_completed'),'nested task completion');
         const done=once(p,'exit');
@@ -229,14 +229,14 @@ def dispose(data, *, policy_config, capabilities):
         };
         const requests=fs.readFileSync(root+'/requests.jsonl','utf8');
         if(selective) {
-            assert.match(requests,/Accepted result: selected report/);
+            assert.match(requests,/"tool_call_id":"candidate-files"/);
             assert.doesNotMatch(requests,/rejected conflict/);
-            assert.deepEqual(receipt.outcome,{part_results:{results:['selected-paths']}});
+            assert.deepEqual(receipt.outcome,{part_results:{results:['candidate-files']}});
             for(const [file, content] of Object.entries({'report.txt':'report','draft.txt':'authority draft','conflict.txt':'authority conflict'})) {
                 assert.equal(fs.readFileSync(runPath(root,`workspace/${file}`),'utf8'),content);
             }
         } else if(mode==='part') {
-            assert.match(requests,/Accepted result: moved/);
+            assert.match(requests,/"tool_call_id":"part-report"/);
             assert.equal(fs.readFileSync(runPath(root,'workspace/part-report.txt'),'utf8'),'part report');
             assert.ok(!rows.some(e=>e.observation?.event==='authority_changed'&&e.observation.branch_id===accepted.branch_id));
         } else {

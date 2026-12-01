@@ -214,12 +214,12 @@ impl FilesystemBackend {
                 tokens.push((base.clone(), format!("env:{}:base", environment.id)));
             }
             for (target, mount) in &environment.mounts {
-                for layer in &mount.lower {
+                for (layer, role) in mount.lower.iter().map(|layer| (layer, "lower")).chain([(&mount.upper, "upper")]) {
                     for (path, id) in &path_to_id {
                         if !layer.starts_with(path) {
                             continue;
                         }
-                        tokens.push((id.clone(), format!("env:{}:lower:{target}", environment.id)));
+                        tokens.push((id.clone(), format!("env:{}:{role}:{target}", environment.id)));
                     }
                 }
             }

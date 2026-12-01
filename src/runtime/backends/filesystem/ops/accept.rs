@@ -1,5 +1,6 @@
 
 use super::*;
+use super::accept_layers::PreparedMount;
 
 fn regular_file(node: &Node) -> Result<(), BackendError> {
     if node.kind == NodeKind::File && !node.metacopy && !node.opaque
@@ -104,18 +105,22 @@ impl FilesystemBackend {
         if full || !part.is_some_and(PartSelection::is_notification_only) {
             self.wait_for_holder(source)?;
         }
-        let handle = self.process.process_handle(&target.environment_id);
-        if self.process.is_running(&target.environment_id)? && handle.is_none() {
-            return Err(BackendError::new("target mount namespace is unavailable"));
-        }
+        let target_mount = || {
+            let handle = self.process.process_handle(&target.environment_id);
+            if self.process.is_running(&target.environment_id)? && handle.is_none() {
+                return Err(BackendError::new("target mount namespace is unavailable"));
+            }
+            Ok(handle.map(|handle| (handle.inner_pid, handle.mount_namespace)))
+        };
         let merge = |scopes: &[PathScope]| {
+            let mount = target_mount()?;
             self.accept(
                 base,
                 source,
                 &target.environment_id,
                 scopes,
-                handle.as_ref().map(|h| h.inner_pid),
-                handle.as_ref().map(|h| h.mount_namespace),
+                mount.map(|(pid, _)| pid),
+                mount.map(|(_, namespace)| namespace),
             )
         };
         let selective = |files: &[String], preflight| {
@@ -124,7 +129,7 @@ impl FilesystemBackend {
                 source,
                 &target.environment_id,
                 &[],
-                handle.as_ref().map(|h| (h.inner_pid, h.mount_namespace)),
+                target_mount()?,
                 Some(files),
                 preflight,
             )
@@ -157,48 +162,33 @@ impl FilesystemBackend {
                 Err(error) => return Err(error),
             }
         }
-        let scopes = match part {
-            None => return Ok(report),
-            Some(PartSelection::Scopes(scopes)) => scopes,
-            Some(PartSelection::Results { results }) => {
-                let mut committed = Vec::new();
-                for result in results {
-                    if result.files.is_empty() {
+        if let Some(PartSelection::Results { results }) = part {
+            let mut committed = Vec::new();
+            for result in results {
+                if result.files.is_empty() {
+                    committed.push(result.id.clone());
+                    continue;
+                }
+                match selective(&result.files, false) {
+                    Ok(receipt) if receipt.confirmation.published => {
+                        report.confirmation.published = true;
                         committed.push(result.id.clone());
-                        continue;
                     }
-                    match selective(&result.files, false) {
-                        Ok(receipt) if receipt.confirmation.published => {
-                            report.confirmation.published = true;
-                            committed.push(result.id.clone());
-                        }
-                        Ok(receipt) => report.conflicts.extend(receipt.conflicts),
-                        Err(error) if !error.is_partial() => report.conflicts.push(
-                            crate::protocol::contract::FilesystemConflict {
-                                kind: "accept".into(),
-                                reason: format!("result {}: {error}", result.id),
-                                ..Default::default()
-                            },
-                        ),
-                        Err(error) => return Err(error),
-                    }
+                    Ok(receipt) => report.conflicts.extend(receipt.conflicts),
+                    Err(error) if !error.is_partial() => report.conflicts.push(
+                        crate::protocol::contract::FilesystemConflict {
+                            kind: "accept".into(),
+                            reason: format!("result {}: {error}", result.id),
+                            ..Default::default()
+                        },
+                    ),
+                    Err(error) => return Err(error),
                 }
-                if !committed.is_empty() {
-                    report.acceptance = Some(Acceptance::PartResults { results: committed });
-                }
-                return Ok(report);
             }
-        };
-        let scopes = normalize_scopes(scopes)?;
-        if !scopes.is_empty() {
-            let result = merge(&scopes)?;
-            report.conflicts.extend(result.conflicts);
-            if !result.confirmation.published {
-                return Ok(report);
+            if !committed.is_empty() {
+                report.acceptance = Some(Acceptance::PartResults { results: committed });
             }
-            report.confirmation = result.confirmation;
         }
-        report.acceptance = Some(Acceptance::Part { scopes });
         Ok(report)
     }
 
@@ -239,7 +229,7 @@ impl FilesystemBackend {
                 "target filesystem environment must be suspended before accept",
             ));
         }
-        let safe_root = match target_mount {
+        match target_mount {
             Some((pid, expected)) => {
                 let actual = fs::metadata(format!("/proc/{pid}/ns/mnt"))
                     .map_err(error)?
@@ -256,10 +246,9 @@ impl FilesystemBackend {
                         "target_mount_pid mount namespace does not match the recorded target environment",
                     ));
                 }
-                Some(SafeRoot::open(pid)?)
             }
-            None => None,
-        };
+            None => {}
+        }
         // With no target PID, the caller vouches that no process has this Environment mounted.
 
         let (base_record, source_environment) = {
@@ -331,7 +320,10 @@ impl FilesystemBackend {
             if let Some(paths) = selected_paths.get(&mount.target) {
                 let (delta, file_conflicts) = selected_file_delta(paths, &base_layers, mount, target_mount)?;
                 conflicts.extend(file_conflicts.into_iter().map(|conflict| prefix_conflict(&mount.target, conflict)));
-                prepared.push((mount.clone(), target_mount.clone(), delta, Vec::new(), Vec::new()));
+                prepared.push(PreparedMount {
+                    source: mount.clone(), target: target_mount.clone(), delta,
+                    redirects: Vec::new(), source_maps: Vec::new(),
+                });
                 continue;
             }
             let base_layer = mount.layer_upper(&base_record.path);
@@ -387,13 +379,9 @@ impl FilesystemBackend {
             } else {
                 Vec::new()
             };
-            prepared.push((
-                mount.clone(),
-                target_mount.clone(),
-                delta,
-                redirects,
-                source_maps,
-            ));
+            prepared.push(PreparedMount {
+                source: mount.clone(), target: target_mount.clone(), delta, redirects, source_maps,
+            });
         }
         if preflight || !conflicts.is_empty() {
             let mut result = FilesystemResult::default();
@@ -401,13 +389,20 @@ impl FilesystemBackend {
             return Ok(result);
         }
 
+        if overwrite && self.accept_layers(&target_environment, &prepared, target_mount)? {
+            let mut result = FilesystemResult::default();
+            result.confirmation.published = true;
+            result.confirmation.refs_updated = true;
+            return Ok(result);
+        }
+        let safe_root = target_mount.map(|(pid, _)| SafeRoot::open(pid)).transpose()?;
         let journal_root = self
             .config
             .state_directory
             .join("replay-journal")
             .join(self.token());
         let mut journal = ReplayJournal::new(journal_root)?;
-        for (mount, target_mount, delta, redirects, source_maps) in prepared {
+        for PreparedMount { source: mount, target: target_mount, delta, redirects, source_maps } in prepared {
             // Replay supports rollback, but concurrent readers can see intermediate writes.
             let applied = (|| {
                 let mount_root = safe_root.as_ref().map(|root| {

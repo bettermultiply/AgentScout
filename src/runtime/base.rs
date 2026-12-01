@@ -756,7 +756,7 @@ impl BaseRuntime {
     }
 
     pub fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
-        let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
+        let _control = self.control([context.environment_id.as_str()], Control::Materialize)?;
         let (connections, _) = self.selected_existing(context, BackendOperation::Materialize)?;
         let mut result = FilesystemResult::default();
         for (index, connection) in connections.iter().enumerate() {

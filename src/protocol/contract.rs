@@ -164,7 +164,6 @@ pub enum PathScope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PartSelection {
-    Scopes(Vec<PathScope>),
     Results { results: Vec<PartResult> },
 }
 
@@ -177,12 +176,11 @@ pub struct PartResult {
 
 impl PartSelection {
     pub(crate) fn is_notification_only(&self) -> bool {
-        matches!(self, Self::Results { .. }) && self.results_only()
+        self.results_only()
     }
 
     pub fn results_only(&self) -> bool {
         match self {
-            Self::Scopes(scopes) => scopes.is_empty(),
             Self::Results { results } => results.iter().all(|result| result.files.is_empty()),
         }
     }
@@ -203,7 +201,6 @@ impl PartSelection {
 
     pub fn results_only_receipt(&self) -> Acceptance {
         match self {
-            Self::Scopes(_) => Acceptance::Part { scopes: vec![] },
             Self::Results { results } => Acceptance::PartResults {
                 results: results.iter().filter(|result| result.files.is_empty())
                     .map(|result| result.id.clone()).collect(),
@@ -252,7 +249,6 @@ pub struct FilesystemConflict {
 #[serde(rename_all = "snake_case")]
 pub enum Acceptance {
     Full,
-    Part { scopes: Vec<PathScope> },
     PartResults { results: Vec<String> },
 }
 

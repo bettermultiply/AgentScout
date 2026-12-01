@@ -383,6 +383,8 @@ impl SpeculativeTree {
                 assumption_set: Vec::new(),
                 allow_promote: true,
                 yielded_action_ids: BTreeSet::new(),
+                yielded: false,
+                reattached: false,
                 startup_deadline: None,
                 cleanup_state: CleanupState::NotNeeded,
                 execution_state: Default::default(),
@@ -519,6 +521,8 @@ impl SpeculativeTree {
             authority_branch_id,
             target_suspended,
             part,
+            keep_candidate: self.pending_acceptance.as_ref().and_then(PendingAcceptance::request)
+                .is_some_and(|request| request.keep_candidate),
             reuse_tool_result: self.pending_acceptance.as_ref()
                 .filter(|pending| pending.branch_id == branch_id)
                 .and_then(PendingAcceptance::request)
@@ -550,6 +554,7 @@ impl SpeculativeTree {
             parent_branch_id: None,
             execution_access: None,
             part,
+            results: Vec::new(),
             reuse_tool_result: None,
             command_id,
             generation,

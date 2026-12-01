@@ -579,7 +579,7 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
         }))).unwrap();
         assert!(matches!(delivery.commands.as_slice(), [
             AgentCommand::ResolvePending { outcome: Some(outcome), .. }, AgentCommand::Discard { branch_id, .. }
-        ] if outcome["notification"] == "baseline passed" && outcome["phase"] == "notify"
+        ] if outcome["results"][0]["notification"] == "baseline passed" && outcome["phase"] == "notify"
             && branch_id == &baseline));
     }
 }
