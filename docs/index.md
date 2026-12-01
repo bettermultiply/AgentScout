@@ -1,6 +1,6 @@
 # AScout 文档导航
 
-AScout 文档以 [心智模型](mental-model.md) 为唯一概念根文档，按概念架构、设计契约、使用指南、开发实现与文献调研组织。待决设计问题集中记录在 [Discussion.md](../Discussion.md)。
+AScout 文档以 [心智模型](mental-model.md) 为唯一概念根文档，按概念架构、设计契约、使用指南、开发实现与文献调研组织。待决设计问题与演进事项统一通过 GitHub Issues 追踪。
 
 ## 顶层概念与架构
 

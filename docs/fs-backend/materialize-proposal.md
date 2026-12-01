@@ -16,4 +16,4 @@
 
 ## 3. 当前实现与验证范围
 
-已打通任务完成等待、写者排空、部分失败重试、权限位物化、工作区 `PATH` 隔离保护及新基准 holder 重建（验证见 `tests/authority-filesystem.mjs` 与 [当前实现状态](current-state.md)）。跨后端组合环境物化、任意扩展宿主写者及完整 ACL/特殊文件属性支持仍在扩展范围（见 [Discussion 第 18 项](../../Discussion.md)）。
+已打通任务完成等待、写者排空、部分失败重试、权限位物化、工作区 `PATH` 隔离保护及新基准 holder 重建（验证见 `tests/authority-filesystem.mjs` 与 [当前实现状态](current-state.md)）。跨后端组合环境物化、任意扩展宿主写者及完整 ACL/特殊文件属性支持仍在后续扩展范围。
