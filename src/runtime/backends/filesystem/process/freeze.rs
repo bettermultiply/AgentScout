@@ -99,7 +99,11 @@ impl Processes {
         // mounts are gone before a subsequent holder tries to mount the same upper.
         if !killed && let Some(init) = &process.init {
             match rustix::process::pidfd_send_signal(init, rustix::process::Signal::KILL) {
-                Ok(()) | Err(rustix::io::Errno::SRCH) => killed = true,
+                Ok(()) | Err(rustix::io::Errno::SRCH) => {
+                    killed = true;
+                    // Resume the wrapper if process-group SIGSTOP froze it so it can reap init and exit.
+                    let _ = unsafe { libc::kill(process.child.id() as libc::pid_t, libc::SIGCONT) };
+                }
                 Err(failure) => failures.push(format!("failed to stop namespace init: {failure}")),
             }
         }

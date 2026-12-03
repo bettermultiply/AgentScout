@@ -453,6 +453,7 @@ impl Holder {
     ) -> io::Result<()> {
         let source = string(request, "command")?;
         let mut command = Command::new("/bin/bash");
+        command.args(["--noprofile", "--norc"]).env_remove("BASH_ENV");
         command
             .arg("-c")
             .arg(source)
