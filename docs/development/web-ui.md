@@ -4,7 +4,7 @@ control plane WebUI 是 `--web` 模式下的正式浏览器界面，随 control 
 
 ## 1. 技术栈、构建与目录
 
-- **技术组成**：React 19 + TypeScript + React Flow + Zustand，源码位于 `webui/`，由 Vite 构建至 `webui/dist/`（不入库），再经 `src/bin/ascout-control-plane.rs` 用 `include_bytes!` 嵌入二进制。
+- **技术组成**：React 19 + TypeScript + React Flow + Zustand + `react-markdown`/`remark-gfm` + `highlight.js` + `lucide-react`，源码位于 `webui/`，由 Vite 构建至 `webui/dist/`（不入库），再经 `src/bin/ascout-control-plane.rs` 用 `include_bytes!` 嵌入二进制。
 - **统一构建**：根目录执行 `make`（依次安装依赖、`npm run build`、再 `cargo build`；直接 `cargo build` 缺少 `dist/` 会失败且不更新前端）。
 - **本地开发代理**：
   ```sh
@@ -29,7 +29,7 @@ webui/src/
 - **主对话与分支窗口**：左侧默认显示随权威演进的“权威窗口”（允许输入）；也可切换至任意 Branch 的只读窗口，连续渲染 `inherited` + 自身消息。右侧可隐藏面板展示投机树，点击枝干、空芽、叶茎、叶片或 Chance 圆环进入对应只读详情。
 - **历史子树折叠**：投机树工具栏支持一键**折叠已结束**（收起所有已结束的非权威旁支子树）与**全部展开**；也支持在树上右键点击任意非权威候选分支或单候选 Chance 圆环进行局部折叠，折叠后在父枝 Chance 处显示实心小圆点，左键点击即可原地展开。已折叠分支会跳过几何布局与 React Flow 节点渲染，减少同屏元素并突出活跃分支。
 - **面板宽度调整**：桌面端通过 8px 分隔线拖动或键盘方向键（`Tab` + `←/→`，`Shift` 步进 50px）调整投机面板宽度（`410px` 起，保障主面板 ≥ `480px`，保存在内存）；`≤ 1020px` 切换为抽屉模式。
-- **交互接口与展示范围**：`AgentPrompt.tsx` 接入 `confirm`/`select`/`input`/`editor`（取消按 `false` / `undefined`，不支持 `custom`），输入 `/` 筛选启动缓存的命令清单；消息采用纯文本渲染（不做 Markdown、图片或远程文件浏览器）。
+- **交互接口与展示范围**：`AgentPrompt.tsx` 接入 `confirm`/`select`/`input`/`editor`（取消按 `false` / `undefined`，不支持 `custom`），输入 `/` 筛选启动缓存的命令清单；Agent 消息与流式输出采用 GFM Markdown 与常见语言代码高亮渲染（带一键复制、思考与工具调用折叠条），不做图片上传或远程文件浏览器。
 - **统计结算展示**：`settlement.time_ms` 与 `money` 的实测与估计严格分开累加和展示，缺测显示“暂无数据”。
 
 ## 3. 投机树几何、缓存与调参

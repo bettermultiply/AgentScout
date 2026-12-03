@@ -62,20 +62,19 @@ export function SpeculationPanel() {
           <>
             <button type="button" className="icon-button" onClick={showTree}>
               <BackIcon />
-              返回树
+              返回
             </button>
             <span className="panel-toolbar-title">
-              分支详情 · <code>{shortId(detailBranch.branchId)}</code>
+              <code>{shortId(detailBranch.branchId)}</code>
             </span>
           </>
         ) : (
           <span className="panel-toolbar-title">
-            投机树
             {task ? (
               <span className="muted">
-                {' '}· {treeGraph.hiddenBranchCount > 0
+                {treeGraph.hiddenBranchCount > 0
                   ? `${visibleBranches} / ${totalBranches}`
-                  : totalBranches} 个 Branch
+                  : totalBranches} 分支
               </span>
             ) : null}
           </span>
