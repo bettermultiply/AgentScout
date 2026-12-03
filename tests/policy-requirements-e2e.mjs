@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import fs from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {piRoot, spawnControl, tempRoot, testBinary} from './control-plane-fixture.mjs';
+import {piRoot, spawnControl, tempRoot, testBinary, writeModels} from './control-plane-fixture.mjs';
 
 for (const [requirements, error] of [
     ['  models: [fixture/missing]', /Policy requires unavailable model: fixture\/missing/],
@@ -20,9 +20,11 @@ for (const [requirements, error] of [
         const runtime = join(root, 'runtime.json');
         fs.writeFileSync(runtime, JSON.stringify({backend: 'filesystem', control_address: '127.0.0.1:0',
             adapter_instance: 'requirements', filesystem: {state_directory: join(root, 'fs'), isolated_paths: [join(root, 'workspace')]}}));
+        const models = join(root, 'models.json');
+        writeModels(models, 1);
         const child = spawnControl(testBinary,
-            [root, piRoot, policy], {
-                env: {...process.env, PI_CODING_AGENT_DIR: join(root, 'pi'), ASCOUT_RUNTIME_CONFIG: runtime},
+            [root, piRoot, policy, '--models', models, '--model', 'fixture/agent'], {
+                env: {...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: join(root, 'pi'), ASCOUT_RUNTIME_CONFIG: runtime},
                 stdio: ['ignore', 'ignore', 'pipe'], signal: AbortSignal.timeout(8000),
             });
         let stderr = '';

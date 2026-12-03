@@ -790,14 +790,17 @@ impl CompiledPolicy {
         self.runtime_config_path.as_deref()
     }
 
-    pub fn confirm_contract(
-        &self,
-        capabilities: &crate::protocol::contract::RuntimeCapabilities,
-        models: &[String],
-    ) -> io::Result<()> {
-        for model in &self.requires.models {
+    pub(crate) fn confirm_models(&self, models: &[String]) -> io::Result<()> {
+        for model in self.required_models() {
             require(models.contains(model), &format!("Policy requires unavailable model: {model}"))?;
         }
+        Ok(())
+    }
+
+    pub(crate) fn confirm_runtime(
+        &self,
+        capabilities: &crate::protocol::contract::RuntimeCapabilities,
+    ) -> io::Result<()> {
         for feature in &self.requires.runtime_features {
             require(capabilities.features.contains(feature) || (feature == "branch_environment" && capabilities.branch_environment),
                 &format!("Policy requires unavailable Runtime feature: {feature}"))?;

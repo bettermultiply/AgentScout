@@ -17,7 +17,11 @@ type Event = Record<string, unknown> & {
 };
 type SessionReference = { file: string; id: string; cwd: string };
 
+export type ModelCompleteRequest = { provider: string; model: string; prompt: string; max_tokens: number };
+
 export interface ProductDriver {
+    models(required: readonly string[]): Promise<string[]>;
+    completeModel(request: ModelCompleteRequest, signal: AbortSignal): Promise<string>;
     capabilities: Record<string, boolean>;
     sessionReference(): SessionReference | undefined;
     handle(command: Command): Promise<void>;
@@ -146,6 +150,25 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
         const commands = replayWindow<{serialized: string; result: Promise<Event | undefined>}>();
         let commandQueue: Promise<unknown> = Promise.resolve();
         let transportError: unknown;
+        const modelRequests = new Map<number, AbortController>();
+
+        async function completeModel(request: ModelCompleteRequest & { request_id: number; timeout_ms: number; trace_context?: unknown }) {
+            const {request_id, timeout_ms} = request;
+            const controller = new AbortController();
+            modelRequests.set(request_id, controller);
+            const timeout = setTimeout(() => controller.abort(), timeout_ms);
+            let text: string | null = null;
+            try {
+                text = await telemetry.policyModel(request.trace_context, () => driver.completeModel(request, controller.signal));
+            } catch {
+                // Provider errors may include credentials; do not send or log them.
+            } finally {
+                clearTimeout(timeout);
+                modelRequests.delete(request_id);
+            }
+            if (!controller.signal.aborted && Buffer.byteLength(text ?? '') > 1024 * 1024) text = null;
+            await ascProxy.send({kind: 'model_result', payload: {request_id, text: controller.signal.aborted ? null : text}});
+        }
         const stale = (command: Command) => {
             const generation = generations.get(command.branch_id);
             return generation !== undefined && command.generation !== undefined && generation !== command.generation;
@@ -212,10 +235,28 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
         try {
             await telemetry.initialize(serviceName);
             await ascProxy.open(socketPath);
-            await report({message: 'agent_connected', agent_id: agentId, capabilities: driver.capabilities});
+            const required: string[] = JSON.parse(process.env.ASCOUT_POLICY_MODELS ?? '[]');
+            const models = await driver.models(required);
+            await report({message: 'agent_connected', agent_id: agentId, capabilities: driver.capabilities, models});
             await report({message: 'agent_ready', agent_id: agentId, session: driver.sessionReference()});
             // Keep the socket open for pending writes on clean EOF.
             for await (const wire of ascProxy.messages()) {
+                if (wire.kind === 'model_complete') {
+                    const {request_id, provider, model, prompt, max_tokens, timeout_ms} = wire.payload;
+                    if (!Number.isSafeInteger(request_id) || request_id <= 0 || typeof provider !== 'string'
+                        || typeof model !== 'string' || typeof prompt !== 'string' || Buffer.byteLength(prompt) > 16384
+                        || !Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 1024
+                        || !Number.isSafeInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > 300000) {
+                        throw Error('Invalid Policy model request');
+                    }
+                    if (modelRequests.has(request_id)) throw Error('Duplicate Policy model request');
+                    track(completeModel(wire.payload));
+                    continue;
+                }
+                if (wire.kind === 'model_cancel') {
+                    modelRequests.get(wire.payload.request_id)?.abort();
+                    continue;
+                }
                 if (wire.kind !== 'command' && wire.kind !== 'delivery') throw Error('Unexpected message direction');
                 const command: Command = wire.kind === 'delivery' ? wire.payload.command : wire.payload;
                 const serialized = JSON.stringify(command);
@@ -280,6 +321,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
             transportError = error;
         } finally {
             closing = true;
+            for (const controller of modelRequests.values()) controller.abort();
             ascProxy.stopBindings();
             try {
                 driver.cancelPending();

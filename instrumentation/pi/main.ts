@@ -2,6 +2,7 @@
 import type { ToolCall, ToolResultMessage } from '../../../pi/packages/ai/src/types.ts';
 import { createRequire } from 'node:module';
 import { resolve, join } from 'node:path';
+import { recordPolicyModelUsage } from '../core/telemetry.ts';
 import { loadModelRuntime } from './model-runtime.ts';
 import { createHost, type ProductDriver } from '../core/index.ts';
 import { SessionTree } from './session-tree.ts';
@@ -1233,6 +1234,22 @@ async function handle(command) {
     }
 }
 const driver: ProductDriver = {
+    async models(required) {
+        return required.filter(id => {
+            const slash = id.indexOf('/');
+            return modelRuntime.getModel(id.slice(0, slash), id.slice(slash + 1)) !== undefined;
+        });
+    },
+    async completeModel(request, signal) {
+        const model = modelRuntime.getModel(request.provider, request.model);
+        if (!model) throw Error('Policy model unavailable');
+        const result = await modelRuntime.complete(model,
+            {messages: [{role: 'user', content: request.prompt, timestamp: Date.now()}]},
+            {signal, maxTokens: request.max_tokens, maxRetries: 0});
+        recordPolicyModelUsage(result.usage);
+        if (result.stopReason !== 'stop' && result.stopReason !== 'length') throw Error('Policy model completion failed');
+        return result.content.filter(part => part.type === 'text').map(part => part.text).join('');
+    },
     capabilities,
     handle,
     sessionReference() {

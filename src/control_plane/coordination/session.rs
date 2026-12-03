@@ -20,7 +20,6 @@ pub struct Prepared {
     pub(super) tree: SpeculativeTree,
     pub(super) policy: CompiledPolicy,
     pub(super) engine: PolicyEngine,
-    pub(super) coordinator: SpeculationCoordinator,
     session: Option<Value>,
     pub(super) policy_record: PolicyRecord,
     runtime_config: PathBuf,
@@ -66,7 +65,6 @@ impl Prepared {
             tree,
             policy,
             engine,
-            coordinator: SpeculationCoordinator::default(),
             session: ended.map(|ended| ended.session),
             policy_record,
             runtime_config,
@@ -86,20 +84,11 @@ impl Prepared {
         &self.settings
     }
 
-    pub fn bind_policy_provider(&mut self, provider: crate::control_plane::policy::ModelProviderProcess) {
-        self.coordinator = SpeculationCoordinator::with_provider(provider);
-    }
-
-    pub fn required_models(&self) -> &[String] {
-        self.policy.required_models()
-    }
-
     pub fn bind_runtime(
         &mut self,
         capabilities: &RuntimeCapabilities,
-        configured_models: &[String],
     ) -> Result<(), Box<dyn std::error::Error>> {
-        self.policy.confirm_contract(capabilities, configured_models)?;
+        self.policy.confirm_runtime(capabilities)?;
         self.tree.bind_capabilities(serde_json::to_value(capabilities)?);
         self.tree.bind_local_policy(self.policy.digest(), self.policy.launch_modes());
         self.tree.rebalance_disabled = !self.policy.rebalance_enabled();
@@ -125,6 +114,7 @@ impl Prepared {
             "ASCOUT_TASK_ID".into(),
             self.tree.execution_id().to_string(),
         );
+        env.insert("ASCOUT_POLICY_MODELS".into(), serde_json::to_string(self.policy.required_models())?);
         env.insert(
             "ASCOUT_SESSION_FILE".into(),
             self.run_dir.join("session.jsonl").display().to_string(),

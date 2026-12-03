@@ -396,6 +396,8 @@ pub enum AgentMessage {
     AgentConnected {
         agent_id: String,
         capabilities: AdapterCapabilities,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        models: Vec<String>,
     },
     AdapterCapabilityGap {
         branch_id: String,
@@ -513,5 +515,16 @@ pub enum AgentWireMessage {
         trace_context: Option<crate::telemetry::Carrier>,
     },
     Received { id: u64 },
+    ModelComplete {
+        request_id: u64,
+        provider: String,
+        model: String,
+        prompt: String,
+        max_tokens: u64,
+        timeout_ms: u64,
+        trace_context: Option<crate::telemetry::Carrier>,
+    },
+    ModelCancel { request_id: u64 },
+    ModelResult { request_id: u64, text: Option<String> },
     Message(AgentMessage),
 }

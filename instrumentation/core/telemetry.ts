@@ -202,9 +202,9 @@ export function recordPolicyModelUsage(usage: unknown) {
     if (tracer) usageAttributes(trace.getActiveSpan(), usage);
 }
 
-export async function policyModel<T>(run: () => Promise<T>): Promise<T> {
+export async function policyModel<T>(incoming: unknown, run: () => Promise<T>): Promise<T> {
     if (!tracer) return run();
-    const cx = active();
+    const cx = incoming ? fromCarrier(incoming) : active();
     if (!trace.getSpanContext(cx)) return run();
     const span = tracer.startSpan('ascout.policy.provider', {}, cx);
     try {

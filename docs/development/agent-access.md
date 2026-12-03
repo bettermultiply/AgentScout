@@ -11,7 +11,7 @@
 | `instrumentation/core/` | `index.ts` 导出 `createHost`、`ProductDriver` 与 `createInterposer`；`host.ts` 装配宿主、分发控制命令并跟踪在飞 action；`interposer.ts` 负责静态过滤、执行前请求和命令落实；`waits.ts` 实现 Branch Gate 与 Action Hold。 |
 | `instrumentation/core/` | `asc-proxy.ts` 管理控制和独立执行连接、分支执行端点及按需绑定等待；`execution-wire.ts` 编解码执行帧；`telemetry.ts` 记录通用遥测。 |
 | `instrumentation/pi/` | `main.ts` 接入 Pi 执行 Hook 和产品驱动；`session-tree.ts` 管理原生会话与历史；`interaction.ts` 绑定交互提示；`notification.ts` 追加原生通知并核对落盘。 |
-| `instrumentation/pi/` | `tools.ts` 适配环境工具；`model-runtime.ts` 初始化模型运行时并加载附加 provider 配置；`policy-provider.ts` 是 control plane 单独启动的 Policy 模型提供方入口；`policy-model-service.ts` 校验并处理单次模型请求，标准输入关闭时取消请求。 |
+| `instrumentation/pi/` | `tools.ts` 适配环境工具；`model-runtime.ts` 初始化模型运行时并加载附加 provider 配置，供 Branch 推理和 Policy 补全共用。 |
 | `instrumentation/dsh/` | `installation.ts` 解析安装根目录。`main.ts` 启动原生 dsh profile 并管理分支会话。`boundaries.ts` 接入工具和模型执行边界。`interaction.ts` 转发交互提示。`execution.ts` 将 dsh 会话关联到 AScout Branch，三个 provider 通过 AscProxy 使用该 Branch 的执行环境。 |
 
 Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
@@ -24,7 +24,7 @@ Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
 
 初始 Authority 创建完成后，驱动从 dsh 命令服务获取一次斜杠命令清单。控制面在权威切换和前端重连后复用清单。工具提问、计划审查和权限确认通过前端的文本输入、选择或确认提示完成。候选提示在控制面挂起，候选成为 Authority 后才显示。丢弃、清理、中断或宿主退出都会取消对应的等待。`ask_user_question` 使用阻塞式提问。
 
-首版的分支拦截和交互限于 AScout 管理的顶层 dsh 会话。`subagent` 和 `agent-team`、部分接受以及复用实际工具结果仍待接入。Policy 需要独立模型提供方的规则仍限 Pi。`--resume` 目前支持 Pi 会话。文件、搜索和命令工具需要配置支持环境操作的 Runtime。
+首版的分支拦截和交互限于 AScout 管理的顶层 dsh 会话。`subagent` 和 `agent-team`、部分接受以及复用实际工具结果仍待接入。`--resume` 目前支持 Pi 会话。文件、搜索和命令工具需要配置支持环境操作的 Runtime。
 
 `ascout` profile 在 dsh 的配置后应用一层覆写，停用 `fs-sandbox`、`subprocess` 和 `sandbox`，注册 AScout 的三个对应服务。`bash-sandbox`、文件观察策略和上层工具继续通过 dsh 的服务接口运行。文件身份包含 Branch 和 Runtime 中的规范路径，观察策略使用 Runtime 返回的文件版本检查过期修改。
 
@@ -38,6 +38,12 @@ Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
 - **独立执行连接**：Runtime 在状态目录写入 `tool-plans/<environment>.json`，`BaseRuntime` 将目标环境执行地址经 control plane 交付 Instrumentation。Pi 的 `read_file` / `write_file` / `replace_text` / `list_directory` / `exec` 及 NLE 声明工具经独立 Unix socket 直连目标环境执行（文件系统使用常驻 namespace holder，Firecracker 使用 vsock guest agent），不在 Runtime 内加载 Pi SDK 或逐工具启动 Node 进程。
 - **按需绑定**：同一候选的并发环境操作共享一次 `environment_requested`。宿主在处理 `resolve_pending` 的 `bind_environment` 阶段时安装执行端点、解除等待，并沿用通用命令回执。驱动调用 ASC-Proxy 即可复用；Pi 在工具执行前先等待端点，以保留环境绑定与工具准入的原有顺序。
 - **取消与代际边界**：执行端点使用 `req-N` 连续序号有界窗口（保留 256 指纹与 1024 未确认/乱序槽位）去重，并通过共享准入锁与 `generation` 协调取消——开始取消即推进 generation 并关闭新准入，待活跃操作终态与后台写者 `drain(cancel:true)` 完成后才开放新 generation。
+
+### Policy 模型服务
+
+控制面启动宿主时传入 Policy 的 `requires.models`。Pi 和 dsh 在 `agent_connected` 中返回各自目录中匹配的模型；控制面在创建 Authority 会话前完成校验。dsh 读取 `ctx.llm` 注册的目录，包括 `cordis.patch.yml` 中配置的 `llm-pi-ai` 路由。`--model`、候选替代模型、Policy 模型检查和补全共用路由解析：`deepseek` 优先匹配同名路由，也可匹配原生的 `deepseek-account` 或 `deepseek-official`。
+
+控制面仅将已授权的补全请求发到同一条控制连接。宿主按请求 ID 并发派发，不等待 Branch 命令队列；请求取消、超时或连接关闭时中止模型调用。每次请求只发送一条用户文本，不提供工具、不写入 Branch 会话；模型客户端与凭据都由现有 Agent 宿主复用。
 
 ### 宿主与隔离边界
 

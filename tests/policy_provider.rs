@@ -1,9 +1,6 @@
-use ascout::control_plane::policy::{Decision, ModelCapability, ModelProviderProcess, PolicyEngine};
+use ascout::control_plane::policy::{Decision, ModelCapability, PolicyEngine};
 use serde_json::json;
-use std::{
-    sync::atomic::{AtomicBool, Ordering},
-    time::Duration,
-};
+use std::time::Duration;
 
 #[test]
 fn compiled_policy_fake_provider_schema_and_revocation() {
@@ -35,29 +32,17 @@ def provider_test_effect(data, *, policy_config, capabilities):
         .unwrap();
     let data = json!({"effect_descriptor":{},"context":{}});
     let models = vec!["fake/small".into()];
-    let provider = ModelProviderProcess {
-        executable: "node".into(),
-        arguments: vec!["tests/fixtures/policy-provider-service.mjs".into()],
-        environment: Default::default(),
-    };
-    let evaluate_with_provider = |requests, provider: &ModelProviderProcess, cancelled| {
+    let evaluate_with_provider = |requests| {
         engine.evaluate(&policy, Decision::Effect, Some("model_explore"), &data, Some(ModelCapability {
-            models: &models, requests, cancelled, timeout: None,
-            complete: &mut |request, deadline| provider.complete_cancellable(request, deadline, cancelled),
+            models: &models, requests, cancelled: None, timeout: None,
+            complete: &mut |request, _| Ok(json!({"text": request["prompt"]})),
         }))
     };
     for _ in 0..2 {
-        assert_eq!(
-            evaluate_with_provider(1, &provider, None)
-                .unwrap(),
-            json!({"mode":"allow"})
-        );
+        assert_eq!(evaluate_with_provider(1).unwrap(), json!({"mode":"allow"}));
     }
     assert!(engine.evaluate(&policy, Decision::Effect, Some("model_explore"), &data, None).is_err());
-    assert!(
-        evaluate_with_provider(0, &provider, None)
-            .is_err()
-    );
+    assert!(evaluate_with_provider(0).is_err());
     assert!(
         engine
             .evaluate(&policy, Decision::Effect, Some("model_explore"), &data, Some(ModelCapability {
@@ -69,38 +54,6 @@ def provider_test_effect(data, *, policy_config, capabilities):
             }))
             .is_err()
     );
-    let blocked = ModelProviderProcess {
-        executable: "python3".into(),
-        arguments: vec!["-c".into(), "import time;time.sleep(60)".into()],
-        environment: Default::default(),
-    };
-    let cancelled = AtomicBool::new(false);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            std::thread::sleep(Duration::from_millis(100));
-            cancelled.store(true, Ordering::Release);
-        });
-        let error = evaluate_with_provider(1, &blocked, Some(&cancelled))
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
-    });
-    assert_eq!(
-        evaluate_with_provider(1, &blocked, None)
-            .unwrap_err()
-            .kind(),
-        std::io::ErrorKind::TimedOut
-    );
-    assert_eq!(
-        evaluate_with_provider(1, &provider, None)
-            .unwrap(),
-        json!({"mode":"allow"})
-    );
-
-    let unavailable = ModelProviderProcess {
-        executable: "false".into(),
-        arguments: vec![],
-        environment: Default::default(),
-    };
     let predict = json!({
         "chance_context": {"kind":"model_inference"}, "process_context": {},
         "capability_context": {}, "assumption_set": [],
@@ -110,11 +63,10 @@ def provider_test_effect(data, *, policy_config, capabilities):
             {"tool_name":"edit", "arguments":{"path":"src.py"}, "status":"succeeded", "timestamp_ms":2}
         ]
     });
-    let not_cancelled = AtomicBool::new(false);
     let result = engine.evaluate(&policy, Decision::Predict, Some("model_explore"), &predict, Some(ModelCapability {
         models: &["deepseek/deepseek-flash".into()], requests: 1,
-        complete: &mut |request, deadline| unavailable.complete_cancellable(request, deadline, Some(&not_cancelled)),
-        cancelled: Some(&not_cancelled), timeout: Some(Duration::from_secs(10)),
+        complete: &mut |_, _| Ok(json!({"text": null})),
+        cancelled: None, timeout: Some(Duration::from_secs(10)),
     })).unwrap();
     assert_eq!(result["proposals"][0]["payload"]["tool_calls"][0]["arguments"]["command"], "pytest tests");
     assert_eq!(result["proposals"][0]["provenance"]["label"], "active_post_edit_test");

@@ -12,7 +12,7 @@
 - **控制面内存路径**：`admit` 完整过滤、`select` 容量及顺序、`rebalance: false`、`launch` 内建模式、`predict.draft`、`match.exact`、默认 `dispose`、`extent` 声明上限和 `effect` 工具表均在 Rust 中处理。配置自定义函数时按需进入 Python。九类 Decision 均由控制面求值。
 - **静态过滤表**：`src/control_plane/policy/compile.rs` 生成 `local_policy` 使用的过滤条目，Gateway 下发策略摘要、操作种类及名称条件、`extent` 检查标记和静态允许的 `effect` 工具。完整 `admit` 条件中的 `max_depth` 由控制面判定，依赖深度的排除项不会用于端侧过滤。Agent 仅在需要控制面裁决或结算时发出 `before_action_request`。
 - **异步合并求值**：`speculative_tree/` 根据 `action_started`、`action_finished` 和执行前边界维护唯一的分支进度。`coordination/controller.rs` 从树构造只读输入，由 Speculation Coordinator 异步求值并将结果交回树，按 `extent` → `effect` → 可选命令前缀拆分 → `admit` 处理适用项。
-- **外部模型授权（`policy_model_grant`）**：YAML 顶层声明 `decisions`、`models`（`provider/model`）、`max_requests`（`1..=16`）与 `timeout_ms`（`100..=300_000`）。控制面在当次求值中代理 `capabilities.model_complete(request)`，通过独立的模型提供方进程（Pi 实现入口为 `instrumentation/pi/policy-provider.ts`）访问模型。求值结束、超时或取消即撤销授权。策略源码和授权均由控制面保管。
+- **外部模型授权（`policy_model_grant`）**：YAML 顶层声明 `decisions`、`models`（`provider/model`）、`max_requests`（`1..=16`）与 `timeout_ms`（`100..=300_000`）。控制面在当次求值中代理 `capabilities.model_complete(request)`，通过现有 Agent 控制连接调用 Pi 或 dsh 宿主的无状态模型补全。求值结束、超时或取消即撤销授权。策略源码和授权均由控制面保管。
 
 ### 运行策略记录与独立 CLI
 - **运行记录（`policy.json`）**：原子发布于运行目录，保存策略 `name`、`parameters`（全局名或 `<rule_name>/<decision>`）、`source` 与声明式模式（`launch_modes`、`rebalance_disabled`、`effects`、`exact_matches`、`dispose_modes`、`predict_defaults`），供 `--resume` 沿用（显式 `--policy` 覆盖）。
