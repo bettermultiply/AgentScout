@@ -7,6 +7,15 @@ type Binding = {
     cancelling: number;
     waiters: Set<(error?: unknown) => void>;
 };
+export class ExecutionError extends Error {
+    readonly error_category: string | undefined;
+    readonly status: string;
+    constructor(message: string, status: string, category?: string) {
+        super(message);
+        this.status = status;
+        this.error_category = category;
+    }
+}
 export class AscProxy {
     private readonly requestEnvironment?: (branch: string) => Promise<void>;
     constructor(requestEnvironment?: (branch: string) => Promise<void>) {
@@ -188,7 +197,7 @@ export class AscProxy {
             const {event, body}=await result;
             try { await active.cancel; }
             finally { await this.request(access,operation,'confirm'); }
-            if(event.status!=='succeeded')throw Error(event.reason??event.status);
+            if(event.status!=='succeeded')throw new ExecutionError(event.reason??event.status,event.status,event.error_category);
             if (environmentOperation) {
                 const {value, exit_code, subcommands, subcommands_truncated, action_writes} = event;
                 const metrics = action_writes === undefined ? {} : {action_writes};

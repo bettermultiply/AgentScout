@@ -35,9 +35,9 @@
 
 ### 通用环境操作与双向二进制帧限制
 
-- **操作集与 cwd**：支持 `read_file`、`write_file`、`replace_text`（默认 `exactly_one`，全量验证匹配后原子替换）、`list_directory`、`exec` 与 backend 声明工具。相对路径与默认 cwd 按目标环境解释（FS 使用映射 `/app` 等，VM 默认 `/root`），`bound_cwd` 不覆盖环境绑定。同环境受管写入按 `canonical path` 串行（不约束 `hardlink`、`exec` 内部任意写或外部符号链接替换）。
+- **操作集与 cwd**：支持 `resolve_path`、`stat_path`、`read_file`、`list_directory`、`write_file`、`replace_text`、`delete_file`、`move_file`、`exec` 与 backend 声明工具。相对路径与默认 cwd 按目标环境解释（FS 使用映射 `/app` 等，VM 默认 `/root`），`bound_cwd` 由环境绑定决定。`replace_text` 默认只接受唯一匹配，验证所有替换后原子发布。同环境受管修改按规范路径加锁，写入、编辑和删除支持版本守卫，移动同时锁住源和目标并返回源删除状态。硬链接、`exec` 内的写入和外部符号链接替换可以绕过这些锁。
 - **协议帧与资源边界**：首行 JSON 上限 1 MiB，后接大端 4 字节分帧二进制流（每帧 ≤ 64 KiB，零帧结束）。`read_file` 行模式上限 32 MiB（Pi 默认 2000 行 / 50 KiB），支持标准图片签名自动回退为二进制；输出事件写入每操作匿名重放文件与 tmpfs/磁盘暂存（无固定单文件体积上限或按 Branch 磁盘配额）。
-- **取消与终态**：单操作取消尽力终止操作进程组，终态包括 `succeeded`、`failed`、`cancelled`、`timed_out`，细分错误 `invalid_input`、`not_found`、`permission_denied`、`timed_out`、`io_error`、`backend_error`。回归见 `tests/runtime_relative_endpoint.rs`、`tests/pi-filesystem-tools.mjs` 与 `tests/pi-asc-proxy.mjs`。
+- **取消与终态**：单操作取消尽力终止操作进程组，终态包括 `succeeded`、`failed`、`cancelled`、`timed_out`，细分错误包括 `invalid_input`、`not_found`、`not_directory`、`not_regular_file`、`already_exists`、`permission_denied`、`timed_out`、`io_error` 和 `backend_error`。回归见 `tests/runtime_relative_endpoint.rs`、`tests/pi-filesystem-tools.mjs` 与 `tests/pi-asc-proxy.mjs`。
 
 ## 4. 外部效果能力差距
 

@@ -14,6 +14,9 @@ pub fn error_category(error: &io::Error) -> &'static str {
         io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "invalid_input",
         io::ErrorKind::NotFound => "not_found",
         io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::NotADirectory => "not_directory",
+        io::ErrorKind::AlreadyExists => "already_exists",
+        io::ErrorKind::IsADirectory => "not_regular_file",
         io::ErrorKind::TimedOut => "timed_out",
         _ => "io_error",
     }
@@ -58,39 +61,115 @@ pub fn validate_body(operation: &str, args: &Value, body_length: Option<u64>) ->
         ));
     }
     match (operation, body_length) {
-        ("write_file" | "replace_text", None) => Err(invalid("operation requires a body")),
+        ("write_file" | "replace_text" | "move_file", None) => {
+            Err(invalid("operation requires a body"))
+        }
         ("replace_text", Some(length)) => replacements(args, length).map(|_| ()),
-        ("write_file" | "exec", _) | (_, None) => Ok(()),
+        ("write_file" | "move_file" | "exec", _) | (_, None) => Ok(()),
         _ => Err(invalid("unexpected operation body")),
     }
 }
 
 fn canonical_target(path: &Path) -> io::Result<PathBuf> {
     match std::fs::canonicalize(path) {
-        Ok(path) => Ok(path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let parent = path.parent().ok_or_else(|| invalid("path has no parent"))?;
-            Ok(canonical_target(parent)?
-                .join(path.file_name().ok_or_else(|| invalid("invalid path"))?))
+        Ok(path) => return Ok(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+        Err(error) => return Err(error),
+    }
+    // Resolve links in the existing prefix, including links to a missing file.
+    let mut result = PathBuf::from("/");
+    let mut remaining: std::collections::VecDeque<_> = path
+        .components()
+        .map(|component| component.as_os_str().to_owned())
+        .collect();
+    let mut links = 0;
+    while let Some(component) = remaining.pop_front() {
+        match component.to_str() {
+            Some("/") => result = PathBuf::from("/"),
+            Some("..") => {
+                result.pop();
+            }
+            Some(".") => (),
+            _ => {
+                result.push(component);
+                match std::fs::read_link(&result) {
+                    Ok(target) => {
+                        links += 1;
+                        if links > 40 {
+                            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                        }
+                        result.pop();
+                        for part in target.components().rev() {
+                            remaining.push_front(part.as_os_str().to_owned());
+                        }
+                    }
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        ()
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
         }
-        Err(e) => Err(e),
+    }
+    Ok(result)
+}
+
+fn version(metadata: &std::fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!(
+        "{}:{}:{}:{}:{}:{}:{}",
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec()
+    )
+}
+
+fn metadata(path: &Path, follow: bool) -> io::Result<Option<std::fs::Metadata>> {
+    let result = if follow {
+        std::fs::metadata(path)
+    } else {
+        std::fs::symlink_metadata(path)
+    };
+    match result {
+        Ok(info) => Ok(Some(info)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
-fn atomic_write(path: &Path, mut source: impl Read, length: u64) -> io::Result<()> {
+fn atomic_write(
+    path: &Path,
+    mut source: impl Read,
+    length: u64,
+    create_only: bool,
+    mode: Option<&std::fs::Metadata>,
+) -> io::Result<()> {
     let mut temporary = tempfile::NamedTempFile::new_in(
         path.parent().ok_or_else(|| invalid("path has no parent"))?,
     )?;
-    if let Ok(metadata) = std::fs::metadata(path) {
+    if io::copy(&mut source, &mut temporary)? != length {
+        return Err(invalid("incomplete write body"));
+    }
+    if let Some(metadata) = mode {
         temporary
             .as_file()
             .set_permissions(metadata.permissions())?;
     }
-    if io::copy(&mut source, &mut temporary)? != length {
-        return Err(invalid("incomplete write body"));
-    }
     temporary.as_file().sync_all()?;
-    temporary.persist(path).map_err(|e| e.error)?;
+    if create_only {
+        temporary.persist_noclobber(path).map_err(|e| e.error)?;
+    } else {
+        temporary.persist(path).map_err(|e| e.error)?;
+    }
     Ok(())
 }
 
@@ -100,6 +179,16 @@ pub fn file_operation(operation: &str, args: &Value, body: Option<&Body>) -> io:
         .as_str()
         .ok_or_else(|| invalid("path is required"))?;
     let path = Path::new(args["bound_cwd"].as_str().unwrap_or("/")).join(path);
+    if operation == "resolve_path" {
+        return Ok(json!({"value":{"path":canonical_target(&path)?}}).into());
+    }
+    if operation == "stat_path" {
+        let info = metadata(&path, args["follow"] != false)?.map(|info| {
+            let kind = info.file_type();
+            json!({"type":if kind.is_symlink(){"symlink"}else if kind.is_dir(){"directory"}else if kind.is_file(){"file"}else{"other"},"size":info.len(),"version":version(&info)})
+        });
+        return Ok(json!({"value":info}).into());
+    }
     if operation == "list_directory" {
         let mut entries = Vec::new();
         for entry in std::fs::read_dir(path)? {
@@ -120,29 +209,91 @@ pub fn file_operation(operation: &str, args: &Value, body: Option<&Body>) -> io:
     if operation == "read_file" {
         return read_file(&path, args);
     }
-    if !matches!(operation, "write_file" | "replace_text") {
+    if !matches!(
+        operation,
+        "write_file" | "replace_text" | "delete_file" | "move_file"
+    ) {
         return Err(invalid("unsupported environment operation"));
     }
     let path = canonical_target(&path)?;
+    let source = if operation == "move_file" {
+        let source = args["source"]
+            .as_str()
+            .ok_or_else(|| invalid("source is required"))?;
+        Some(canonical_target(
+            &Path::new(args["bound_cwd"].as_str().unwrap_or("/")).join(source),
+        )?)
+    } else {
+        None
+    };
+    if source.as_ref() == Some(&path) {
+        return Ok(json!({"value":{"conflict":"same_target"}}).into());
+    }
+    let mut paths = vec![&path];
+    paths.extend(source.as_ref());
+    paths.sort_unstable();
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
-    let lock = {
+    let locks: Vec<_> = {
         let mut locks = LOCKS.get_or_init(Mutex::default).lock().unwrap();
         locks.retain(|_, lock| lock.strong_count() > 0);
-        let lock = locks
-            .get(&path)
-            .and_then(Weak::upgrade)
-            .unwrap_or_else(|| Arc::new(Mutex::new(())));
-        locks.insert(path.clone(), Arc::downgrade(&lock));
-        lock
+        paths
+            .into_iter()
+            .map(|path| {
+                let lock = locks.get(path).and_then(Weak::upgrade).unwrap_or_default();
+                locks.insert(path.clone(), Arc::downgrade(&lock));
+                lock
+            })
+            .collect()
     };
-    let _guard = lock.lock().unwrap();
-    if operation == "write_file" {
+    let _guards: Vec<_> = locks.iter().map(|lock| lock.lock().unwrap()).collect();
+    let source_info = if let Some(source) = &source {
+        let info = metadata(source, true)?;
+        if info.as_ref().map(version).as_deref() != args["source_version"].as_str()
+            || info.is_none()
+        {
+            return Ok(json!({"value":{"conflict":"stale"}}).into());
+        }
+        info
+    } else {
+        None
+    };
+    let current = metadata(&path, true)?;
+    if let Some(expected) = args["expected_version"].as_str() {
+        if current.as_ref().map(version).as_deref() != Some(expected) {
+            return Ok(json!({"value":{"conflict":"stale"}}).into());
+        }
+    }
+    let create_only = args["create_only"] == true;
+    if create_only && current.is_some() {
+        return Ok(json!({"value":{"conflict":"exists"}}).into());
+    }
+    if (args["regular_only"] == true || operation == "delete_file")
+        && current.as_ref().is_some_and(|info| !info.is_file())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "expected a regular file",
+        ));
+    }
+    if operation == "delete_file" {
+        std::fs::remove_file(&path)?;
+        return Ok(json!({"value":{}}).into());
+    }
+    if matches!(operation, "write_file" | "move_file") {
         let body = body.unwrap();
         if args["create_parents"] == true {
-            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::create_dir_all(path.parent().ok_or_else(|| invalid("path has no parent"))?)?;
         }
-        atomic_write(&path, body.reader(), body.len())?;
-        return Ok(json!({"value":{"bytes_written":body.len()}}).into());
+        let mode = source_info.as_ref().or(current.as_ref());
+        atomic_write(&path, body.reader(), body.len(), create_only, mode)?;
+        let mut value = json!({"bytes_written":body.len(),"created":current.is_none(),"version":version(&std::fs::metadata(&path)?)});
+        if let Some(source) = source {
+            if let Err(error) = std::fs::remove_file(source) {
+                value["source_failure"] =
+                    json!({"category":error_category(&error),"message":error.to_string()});
+            }
+        }
+        return Ok(json!({"value":value}).into());
     }
     let original = std::fs::read_to_string(&path)?;
     let mut text = original.clone();
@@ -166,9 +317,15 @@ pub fn file_operation(operation: &str, args: &Value, body: Option<&Body>) -> io:
     }
     let changed = text != original;
     if changed {
-        atomic_write(&path, text.as_bytes(), text.len() as u64)?;
+        atomic_write(
+            &path,
+            text.as_bytes(),
+            text.len() as u64,
+            false,
+            current.as_ref(),
+        )?;
     }
-    Ok(json!({"value":{"counts":counts,"changed":changed,"bytes_written":if changed{text.len()}else{0}}}).into())
+    Ok(json!({"value":{"counts":counts,"changed":changed,"bytes_written":if changed{text.len()}else{0},"version":version(&std::fs::metadata(&path)?)}}).into())
 }
 
 fn read_text(source: &mut impl Read, length: u64) -> io::Result<String> {
@@ -189,6 +346,12 @@ fn read_result(value: Value, body: Body) -> Message {
 fn read_file(path: &Path, args: &Value) -> io::Result<Message> {
     if !args["byte_range"].is_null() && !args["line_range"].is_null() {
         return Err(invalid("byte_range and line_range are mutually exclusive"));
+    }
+    if args["regular_only"] == true && !std::fs::metadata(path)?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "expected a regular file",
+        ));
     }
     let mut file = std::fs::File::open(path)?;
     let size = file.metadata()?.len();

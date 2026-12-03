@@ -43,6 +43,9 @@ export function dshModules() {
     const require = createRequire(anchor);
     return {
         profileBoot: () => import(pathToFileURL(profileBoot).href),
-        load: (name: string) => import(pathToFileURL(require.resolve(name)).href),
+        load: (name: string, dependencyOf?: string) => {
+            const from = dependencyOf ? createRequire(require.resolve(dependencyOf)) : require;
+            return import(pathToFileURL(from.resolve(name)).href);
+        },
     };
 }

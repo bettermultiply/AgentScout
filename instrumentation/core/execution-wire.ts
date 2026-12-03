@@ -6,8 +6,8 @@ const FRAME_SIZE = 64 * 1024;
 export function operationBody(operation: string, args: Record<string, unknown>) {
     const metadata = { ...args };
     let parts: Uint8Array[] | undefined;
-    if (operation === 'write_file' || (operation === 'exec' && args.input !== undefined)) {
-        const key = operation === 'write_file' ? 'bytes' : 'input';
+    if (operation === 'write_file' || operation === 'move_file' || (operation === 'exec' && args.input !== undefined)) {
+        const key = operation === 'exec' ? 'input' : 'bytes';
         const bytes = args[key];
         if (!(bytes instanceof Uint8Array)) throw Error(`${key} must be bytes`);
         parts = [bytes];

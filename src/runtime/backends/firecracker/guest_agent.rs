@@ -294,7 +294,9 @@ fn execute_environment_command(
         .stderr(Stdio::piped());
     if let Some(env) = args["env"].as_object() {
         for (key, value) in env {
-            if let Some(value) = value.as_str() {
+            if value.is_null() {
+                command.env_remove(key);
+            } else if let Some(value) = value.as_str() {
                 command.env(key, value);
             }
         }
