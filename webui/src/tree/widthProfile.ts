@@ -17,9 +17,14 @@ export function makeWidthAt(
   return (distance: number): number => {
     if (distance <= anchors[0].d) return anchors[0].w
     if (distance >= anchors[anchors.length - 1].d) return anchors[anchors.length - 1].w
-    let index = 1
-    while (anchors[index].d < distance) index++
-    const before = anchors[index - 1], after = anchors[index]
+    let low = 1
+    let high = anchors.length - 1
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (anchors[mid].d < distance) low = mid + 1
+      else high = mid
+    }
+    const before = anchors[low - 1], after = anchors[low]
     const t = (distance - before.d) / (after.d - before.d)
     return before.w + (after.w - before.w) * (t * t * (3 - 2 * t))
   }

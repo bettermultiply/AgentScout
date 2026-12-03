@@ -2198,3 +2198,44 @@ select {
   gap: 4px;
   margin-bottom: 8px;
 }
+
+.panel-toolbar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.toolbar-chip {
+  padding: 3px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-raised);
+  color: var(--text-soft);
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.toolbar-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+
+
+.tree-chance-folded {
+  r: max(var(--chance-radius), calc(3.6px / var(--tree-zoom, 1)));
+  fill: var(--tree-chance);
+  stroke: var(--surface);
+  stroke-width: calc(1.4px / var(--tree-zoom, 1));
+  outline: none;
+}
+
+.tree-chance-folded:hover,
+.tree-chance-folded:focus-visible {
+  stroke: var(--accent);
+  stroke-width: calc(2px / var(--tree-zoom, 1));
+}
+

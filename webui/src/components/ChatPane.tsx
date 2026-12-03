@@ -129,9 +129,7 @@ export function ChatPane() {
   const elapsedSeconds = lastActionStarted
     ? Math.max(0, Math.floor((nowMs - lastActionStarted.timestamp_ms) / 1000))
     : null
-  const lastModelOutcome = selected?.events
-    .filter((event) => event.event === 'model_finished')
-    .at(-1)
+  const lastModelOutcome = selected?.lastModelFinished ?? null
   useEffect(() => {
     if (!state.runStatus?.running || (!pendingAction && !lastActionStarted)) return
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000)

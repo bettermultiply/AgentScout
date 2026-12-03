@@ -19,7 +19,7 @@ webui/src/
   types.ts / format.ts / icons.tsx  线上事件/对话类型、格式化与图标
   stats.ts / useConversation.ts     实测/估计分离统计、按需 Branch 对话读取
   usePanelResize.ts / useTreeTuning.ts  分隔线拖宽与 localStorage 调参持久化
-  tree/                             参数元数据(tuning.ts)、几何布局(geometry.ts/widthProfile.ts/stemPlacement.ts)
+  tree/                             参数元数据(tuning.ts)、树图折叠(folding.ts)、几何布局(geometry.ts/widthProfile.ts/stemPlacement.ts)
   geometry/connection.ts            直接三次曲线连接构造
   components/                       权威/分支窗口、AgentPrompt、BranchNode、详情、统计、调参面板
 ```
@@ -27,6 +27,7 @@ webui/src/
 ## 2. 界面行为与交互
 
 - **主对话与分支窗口**：左侧默认显示随权威演进的“权威窗口”（允许输入）；也可切换至任意 Branch 的只读窗口，连续渲染 `inherited` + 自身消息。右侧可隐藏面板展示投机树，点击枝干、空芽、叶茎、叶片或 Chance 圆环进入对应只读详情。
+- **历史子树折叠**：投机树工具栏支持一键**折叠已结束**（收起所有已结束的非权威旁支子树）与**全部展开**；也支持在树上右键点击任意非权威候选分支或单候选 Chance 圆环进行局部折叠，折叠后在父枝 Chance 处显示实心小圆点，左键点击即可原地展开。已折叠分支会跳过几何布局与 React Flow 节点渲染，减少同屏元素并突出活跃分支。
 - **面板宽度调整**：桌面端通过 8px 分隔线拖动或键盘方向键（`Tab` + `←/→`，`Shift` 步进 50px）调整投机面板宽度（`410px` 起，保障主面板 ≥ `480px`，保存在内存）；`≤ 1020px` 切换为抽屉模式。
 - **交互接口与展示范围**：`AgentPrompt.tsx` 接入 `confirm`/`select`/`input`/`editor`（取消按 `false` / `undefined`，不支持 `custom`），输入 `/` 筛选启动缓存的命令清单；消息采用纯文本渲染（不做 Markdown、图片或远程文件浏览器）。
 - **统计结算展示**：`settlement.time_ms` 与 `money` 的实测与估计严格分开累加和展示，缺测显示“暂无数据”。
@@ -39,13 +40,16 @@ webui/src/
 - **父枝截断与根部直接连接**：子枝被接受后，父枝绘制截断至对应 Proposal 的 `match` 验证完成时刻（`proposal_validated`）并绘短横线；根部连接采用 `geometry/connection.ts` 直接三次曲线构造（公式见 [投机树绘制参数](tree-parameters.md)）。
 - **悬停与缩放**：悬停 SVG 绘制区（非矩形边框）时将当前枝及其子树置顶并把其余枝淡化至 20%；初始适配留白（上限 1×，手动缩放上限 4×）。
 
-### 几何缓存与调参原则
-- **两级几何缓存**：观察 store 在树隐藏期间同样后台增量维护 `treeGraph`；第一层以结构、调用时间戳、验证时间与调参签名命中并跳过纯展示/对话更新引起的重算，第二层独立复用中心线采样。
+### 几何缓存、内存控制与调参原则
+- **多级局部增量几何缓存**：观察 store 在树隐藏期间同样后台增量维护 `treeGraph`：
+  1. **分支级独立命中**：移除全树级 `globalKey` 失活后，每条分支仅按自身调用、直接子枝与父侧连接签名缓存，未受影响的子树与已结束旁支直接命中复用。
+  2. **单枝随机行走前缀增量复用**：当单枝在尾部追加新调用时，复用已缓存的随机行走前缀采样点与末端朝向，仅对新增段执行步进计算，并将距离/宽度采样查找优化为 $O(\log N)$ 二分查找。
+  3. **折叠即时裁剪**：折叠后的子树跳过布局计算并立即从布局缓存 `entries` 释放，仅保留当前可见分支的最新一条布局缓存。
+- **长运行事件折叠内存控制**：`fold.ts` 仅保留绘图与统计所需的 `callEvents`（`model_usage` / `tool_finished`）与 `lastModelFinished`，不再在每条分支上无限累积高频 `conversation_updated` 或大载荷 `nle_map_action` 事件；`resync`/`stop` 时同步清理过期的对话版本表与折叠状态。
 - **临时调参（`?tune=1`）**：面板调整参数保存于同源 `localStorage`（`ascout-tree-tuning`），加载时清理 URL 调参键；绝大多数参数仅作开发调试使用，日常保持隐藏或默认。
 
 ## 4. 当前已知缺口
 
 - 无持久化历史聊天任务列表接口（当前任务列表从事件中的 `task_id` 折叠推导，无历史列表回看）；也不提供通用事件回放界面。
-- 几何缓存尚未实现单枝追加前缀的局部增量复用，长运行高密度场景下的帧率与内存收益仍待验证。
 - 密集落点圆环与叶簇目前仅做角度区间避让，不做全局面积碰撞检测，极端密处仍可能遮挡。
 - 模型投机目前无生产路径入口，界面按事件驱动兼容展示。

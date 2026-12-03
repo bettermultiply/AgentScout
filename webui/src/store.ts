@@ -2,7 +2,14 @@ import { create } from 'zustand'
 import { eventStreamUrl, fetchStateEventSet } from './api'
 import { applyEvent, emptyRunState, foldEvents, type RunState, type TaskState } from './fold'
 import type { ObservationEvent, UiPromptEvent, CommandsListedEvent, UiNotificationEvent } from './types'
-import { buildTree, type TreeGraph } from './components/treeGraph'
+import { buildTree, EMPTY_TREE_GRAPH, type TreeGraph } from './components/treeGraph'
+import {
+  collectFinishedNonAuthorityRoots,
+  DEFAULT_TREE_FOLD,
+  isBranchFoldable,
+  pruneTreeFold,
+  type TreeFoldState,
+} from './tree/folding'
 import { cachedLayoutTree, clearCachedTreeLayout } from './tree/geometry'
 import { DEFAULT_TUNING, normalizeTuning, type TreeTuning } from './tree/tuning'
 
@@ -27,7 +34,12 @@ interface AppStore {
   notification: UiNotificationEvent | null
   treeGraph: TreeGraph
   treeTuning: TreeTuning
+  treeFoldByTask: Record<string, TreeFoldState>
   setTreeTuning: (tuning: TreeTuning) => void
+  toggleBranchFold: (branchId: string) => void
+  expandChanceSubtrees: (chanceId: string) => void
+  foldFinishedSubtrees: () => void
+  expandAllTreeBranches: () => void
   state: RunState
   connection: ConnectionState
   error: string | null
@@ -92,21 +104,69 @@ function pickTask(state: RunState, current: string | null): string | null {
   return state.taskOrder.at(-1) ?? null
 }
 
+function foldForTask(foldByTask: Record<string, TreeFoldState>, taskId: string | null): TreeFoldState {
+  if (!taskId) return DEFAULT_TREE_FOLD
+  return foldByTask[taskId] ?? DEFAULT_TREE_FOLD
+}
+
 export const useAppStore = create<AppStore>((set, get) => {
   let previousTask: TaskState | null = null
+  let previousFold: TreeFoldState = DEFAULT_TREE_FOLD
 
-  function graphFor(state: RunState, taskId: string | null, tuning = get().treeTuning) {
+  function graphFor(
+    state: RunState,
+    taskId: string | null,
+    tuning = get().treeTuning,
+    foldByTask = get().treeFoldByTask,
+  ) {
     const task = taskId ? state.tasks[taskId] ?? null : null
+    const fold = foldForTask(foldByTask, taskId)
     const { treeGraph, treeTuning } = get()
     const previous = previousTask
+    const prevFold = previousFold
     previousTask = task
+    previousFold = fold
     if (!task && previous) clearCachedTreeLayout()
-    if (tuning === treeTuning && (task === previous || (task && previous &&
-      task.taskId === previous.taskId && task.branches === previous.branches &&
-      task.branchOrder === previous.branchOrder && task.chances === previous.chances &&
-      task.authority === previous.authority))) return treeGraph
-    return buildTree(task, tuning, cachedLayoutTree, task?.taskId === previous?.taskId ? treeGraph : undefined)
+    if (
+      tuning === treeTuning &&
+      fold === prevFold &&
+      (task === previous || (
+        task && previous &&
+        task.taskId === previous.taskId &&
+        task.branches === previous.branches &&
+        task.branchOrder === previous.branchOrder &&
+        task.chances === previous.chances &&
+        task.authority === previous.authority
+      ))
+    ) {
+      return treeGraph
+    }
+    return buildTree(task, tuning, cachedLayoutTree, task?.taskId === previous?.taskId ? treeGraph : undefined, fold)
   }
+
+  function updateTaskFold(updater: (task: TaskState, current: TreeFoldState) => TreeFoldState): void {
+    const { state, selectedTaskId, treeFoldByTask, treeTuning } = get()
+    if (!selectedTaskId) return
+    const task = state.tasks[selectedTaskId]
+    if (!task) return
+    const current = foldForTask(treeFoldByTask, selectedTaskId)
+    const nextFold = pruneTreeFold(task, updater(task, current))
+    if (
+      nextFold === current ||
+      (
+        nextFold.collapsedSubtrees.length === current.collapsedSubtrees.length &&
+        nextFold.collapsedSubtrees.every((id, i) => id === current.collapsedSubtrees[i])
+      )
+    ) {
+      return
+    }
+    const nextFoldByTask = { ...treeFoldByTask, [selectedTaskId]: nextFold }
+    set({
+      treeFoldByTask: nextFoldByTask,
+      treeGraph: graphFor(state, selectedTaskId, treeTuning, nextFoldByTask),
+    })
+  }
+
   function openSource(after: number, currentGeneration: number): void {
     closeSource()
     const stream = new EventSource(eventStreamUrl(after))
@@ -166,18 +226,27 @@ export const useAppStore = create<AppStore>((set, get) => {
     const explicit = get().selectedAuthorityBranchId
     const selectedAuthorityBranchId =
       explicit && task?.branches[explicit] ? explicit : null
+    // Prune stale fold state for tasks/branches no longer present after resync.
+    const existingFold = get().treeFoldByTask
+    const prunedFoldByTask: Record<string, TreeFoldState> = {}
+    for (const [id, fold] of Object.entries(existingFold)) {
+      if (state.tasks[id]) prunedFoldByTask[id] = pruneTreeFold(state.tasks[id], fold)
+    }
     set({
       ...interaction,
       state,
       selectedTaskId,
       selectedAuthorityBranchId,
-      treeGraph: graphFor(state, selectedTaskId),
+      conversationVersions: {},
+      treeFoldByTask: prunedFoldByTask,
+      treeGraph: graphFor(state, selectedTaskId, get().treeTuning, prunedFoldByTask),
     })
   }
 
   return {
     uiPrompts: {}, agentCommands: null, notification: null,
-    treeGraph: { nodes: [], latestNodeId: null, error: null },
+    treeGraph: EMPTY_TREE_GRAPH,
+    treeFoldByTask: {},
     treeTuning: (() => {
       try {
         const stored = window.localStorage.getItem('ascout-tree-tuning')
@@ -188,6 +257,34 @@ export const useAppStore = create<AppStore>((set, get) => {
       const { state, selectedTaskId, treeTuning } = get()
       if ((Object.keys(DEFAULT_TUNING) as Array<keyof TreeTuning>).every(key => Object.is(treeTuning[key], tuning[key]))) return
       set({ treeTuning: tuning, treeGraph: graphFor(state, selectedTaskId, tuning) })
+    },
+    toggleBranchFold(branchId) {
+      updateTaskFold((task, current) => {
+        const exists = current.collapsedSubtrees.includes(branchId)
+        if (exists) {
+          return { ...current, collapsedSubtrees: current.collapsedSubtrees.filter(id => id !== branchId) }
+        }
+        if (!isBranchFoldable(task, branchId)) return current
+        return { ...current, collapsedSubtrees: [...current.collapsedSubtrees, branchId] }
+      })
+    },
+    expandChanceSubtrees(chanceId) {
+      updateTaskFold((task, current) => {
+        const next = current.collapsedSubtrees.filter(id => task.branches[id]?.chanceId !== chanceId)
+        return next.length === current.collapsedSubtrees.length ? current : { ...current, collapsedSubtrees: next }
+      })
+    },
+    foldFinishedSubtrees() {
+      updateTaskFold((task, current) => {
+        const roots = collectFinishedNonAuthorityRoots(task)
+        if (roots.length === 0) return current
+        const merged = new Set(current.collapsedSubtrees)
+        for (const id of roots) merged.add(id)
+        return { ...current, collapsedSubtrees: [...merged] }
+      })
+    },
+    expandAllTreeBranches() {
+      updateTaskFold(() => DEFAULT_TREE_FOLD)
     },
     state: emptyRunState(),
     connection: 'idle',
@@ -211,8 +308,15 @@ export const useAppStore = create<AppStore>((set, get) => {
       generation += 1
       closeSource()
       previousTask = null
+      previousFold = DEFAULT_TREE_FOLD
       clearCachedTreeLayout()
-      set({ treeGraph: { nodes: [], latestNodeId: null, error: null }, connection: 'idle', uiPrompts: {} })
+      set({
+        treeGraph: EMPTY_TREE_GRAPH,
+        treeFoldByTask: {},
+        conversationVersions: {},
+        connection: 'idle',
+        uiPrompts: {},
+      })
     },
 
     async resync() {
@@ -239,19 +343,37 @@ export const useAppStore = create<AppStore>((set, get) => {
       const selectedAuthorityBranchId =
         explicit && task?.branches[explicit] ? explicit : null
 
-      const conversationVersions = { ...get().conversationVersions }
+      let conversationVersions = get().conversationVersions
       if (event.event === 'conversation_updated') {
-        conversationVersions[event.branch_id] =
-          (conversationVersions[event.branch_id] ?? 0) + 1
+        conversationVersions = {
+          ...conversationVersions,
+          [event.branch_id]: (conversationVersions[event.branch_id] ?? 0) + 1,
+        }
       }
       if (event.event === 'authority_changed') {
-        conversationVersions[event.branch_id] =
-          (conversationVersions[event.branch_id] ?? 0) + 1
+        conversationVersions = {
+          ...conversationVersions,
+          [event.branch_id]: (conversationVersions[event.branch_id] ?? 0) + 1,
+        }
         if (event.previous_authority) {
           conversationVersions[event.previous_authority] =
             (conversationVersions[event.previous_authority] ?? 0) + 1
         }
       }
+
+      // If a folded candidate is promoted to authority, prune it out of collapsedSubtrees automatically.
+      let treeFoldByTask = get().treeFoldByTask
+      if (event.event === 'authority_changed' && selectedTaskId && treeFoldByTask[selectedTaskId]) {
+        const pruned = pruneTreeFold(task, treeFoldByTask[selectedTaskId])
+        if (pruned !== treeFoldByTask[selectedTaskId]) {
+          treeFoldByTask = { ...treeFoldByTask, [selectedTaskId]: pruned }
+        }
+      }
+
+      const skipTree =
+        event.event === 'conversation_updated' &&
+        selectedTaskId === event.task_id &&
+        get().treeGraph.latestNodeId === `branch:${event.branch_id}`
 
       set({
         ...foldInteraction(get(), event),
@@ -259,7 +381,8 @@ export const useAppStore = create<AppStore>((set, get) => {
         selectedTaskId,
         selectedAuthorityBranchId,
         conversationVersions,
-        treeGraph: graphFor(state, selectedTaskId),
+        treeFoldByTask,
+        treeGraph: skipTree ? get().treeGraph : graphFor(state, selectedTaskId, get().treeTuning, treeFoldByTask),
       })
     },
 

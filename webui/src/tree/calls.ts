@@ -35,14 +35,13 @@ function callSpec(event: CallEvent): { kind: CallKind; tone: LeafTone } {
     : { kind: 'model', tone: 'success' }
 }
 
-const groupCache = new WeakMap<BranchState, CallGroup[]>()
+const groupCache = new WeakMap<BranchState['callEvents'], CallGroup[]>()
 
 export function groupBranchCalls(branch: BranchState): CallGroup[] {
-  const cached = groupCache.get(branch)
+  const cached = groupCache.get(branch.callEvents)
   if (cached) return cached
   const groups: CallGroup[] = []
-  for (const event of branch.events) {
-    if (event.event !== 'tool_finished' && event.event !== 'model_usage') continue
+  for (const event of branch.callEvents) {
     const spec = callSpec(event)
     groups.push({
       id: `${branch.branchId}::call::${event.sequence}`,
@@ -53,7 +52,7 @@ export function groupBranchCalls(branch: BranchState): CallGroup[] {
       durationMs: event.duration_ms,
     })
   }
-  groupCache.set(branch, groups)
+  groupCache.set(branch.callEvents, groups)
   return groups
 }
 

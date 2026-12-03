@@ -18,6 +18,7 @@ import type {
 } from './types'
 
 export type SpeculationReason = 'tool' | 'model' | 'other'
+export type BranchCallEvent = Extract<BranchObservationEvent, { event: 'model_usage' | 'tool_finished' }>
 
 export interface EnvironmentState {
   state: RuntimeExecutionState
@@ -69,10 +70,12 @@ export interface BranchState {
   environmentCleaned: EnvironmentCleanState | null
   latestAction: Extract<BranchObservationEvent, { event: 'action_started' }> | null
   lastActionStarted: Extract<BranchObservationEvent, { event: 'action_started' }> | null
+  lastModelFinished: Extract<BranchObservationEvent, { event: 'model_finished' }> | null
   modelUsages: Array<Extract<BranchObservationEvent, { event: 'model_usage' }>>
   tools: Array<Extract<BranchObservationEvent, { event: 'tool_finished' }>>
+  /** Only call-producing events (model_usage / tool_finished) are retained in arrival order to keep long-run memory bounded. */
+  callEvents: BranchCallEvent[]
   settlements: SettlementEvent[]
-  events: BranchObservationEvent[]
   lastEventSequence: number
   lastTimestampMs: number
   conversationUpdatedSequence: number | null
@@ -147,9 +150,10 @@ function newBranch(
     modelUsages: [],
     latestAction: null,
     lastActionStarted: null,
+    lastModelFinished: null,
     tools: [],
+    callEvents: [],
     settlements: [],
-    events: [],
     lastEventSequence: sequence,
     lastTimestampMs: timestampMs,
     conversationUpdatedSequence: null,
@@ -277,7 +281,6 @@ export function applyEvent(state: RunState, event: ObservationEvent): RunState {
       task.branchOrder = [...task.branchOrder, event.branch_id]
     }
 
-    branch.events = [...branch.events, event]
     branch.lastEventSequence = event.sequence
     branch.lastTimestampMs = event.timestamp_ms
 
@@ -344,13 +347,16 @@ export function applyEvent(state: RunState, event: ObservationEvent): RunState {
         break
       case 'model_finished':
         if (branch.latestAction?.action_id === event.action_id) branch.latestAction = null
+        branch.lastModelFinished = event
         break
       case 'model_usage':
         branch.modelUsages = [...branch.modelUsages, event]
+        branch.callEvents = [...branch.callEvents, event]
         break
       case 'tool_finished':
         if (branch.latestAction?.action_id === event.action_id) branch.latestAction = null
         branch.tools = [...branch.tools, event]
+        branch.callEvents = [...branch.callEvents, event]
         break
       case 'nle_map_action':
         break
