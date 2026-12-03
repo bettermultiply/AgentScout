@@ -1,11 +1,11 @@
+use ascout::runtime::backends::filesystem::sys_mount::{self, check};
 use ascout::runtime::launch_plan::{MountEntry, sandbox_root_needs_assembly};
 use serde::Deserialize;
 use serde_json::json;
-use std::ffi::{CString, OsStr};
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Deserialize)]
@@ -18,99 +18,20 @@ struct Plan {
     cgroup: Option<PathBuf>,
 }
 
-fn check(result: libc::c_int) -> io::Result<()> {
-    if result < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    }
-}
-
-fn cstr(value: &OsStr) -> io::Result<CString> {
-    CString::new(value.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
-}
-
-fn mount(
-    source: Option<&Path>,
-    target: &Path,
-    kind: Option<&str>,
-    flags: libc::c_ulong,
-    data: Option<&str>,
-) -> io::Result<()> {
-    let source = source.map(|p| cstr(p.as_os_str())).transpose()?;
-    let target_name = cstr(target.as_os_str())?;
-    let kind = kind.map(CString::new).transpose()?;
-    let data = data.map(CString::new).transpose()?;
-    let ptr = |s: Option<&CString>| s.map_or(std::ptr::null(), |s| s.as_ptr());
-    check(unsafe {
-        libc::mount(
-            ptr(source.as_ref()),
-            target_name.as_ptr(),
-            ptr(kind.as_ref()),
-            flags,
-            ptr(data.as_ref()).cast(),
-        )
-    })
-    .map_err(|err| io::Error::new(err.kind(), format!("mount {target:?} {kind:?}: {err}")))
-}
-
-fn readonly(target: &Path) -> io::Result<()> {
-    let name = cstr(target.as_os_str())?;
-    let attributes = [1_u64, 0, 0, 0]; // MOUNT_ATTR_RDONLY, remaining fields zero
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_mount_setattr,
-            libc::AT_FDCWD,
-            name.as_ptr(),
-            libc::AT_RECURSIVE,
-            attributes.as_ptr(),
-            std::mem::size_of_val(&attributes),
-        )
-    };
-    if result < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn bind(source: &Path, target: &Path, ro: bool) -> io::Result<()> {
-    let directory = source.metadata()?.is_dir();
-    if !target.exists() {
-        if directory {
-            fs::create_dir_all(target)?;
-        } else {
-            fs::create_dir_all(target.parent().unwrap())?;
-            File::create(target)?;
-        }
-    }
-    mount(
-        Some(source),
-        target,
-        None,
-        libc::MS_BIND | if directory { libc::MS_REC } else { 0 },
-        None,
-    )?;
-    if ro {
-        readonly(target)?;
-    }
-    Ok(())
-}
-
-fn tmpfs(path: &Path, mode: &str) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    mount(
-        None,
-        path,
-        Some("tmpfs"),
-        libc::MS_NOSUID | libc::MS_NODEV,
-        Some(mode),
-    )
+enum Preopened {
+    None,
+    Bind(OwnedFd, bool),
+    Overlay {
+        lowers: Vec<OwnedFd>,
+        upper: OwnedFd,
+        work: OwnedFd,
+    },
 }
 
 fn devices(target: &Path) -> io::Result<()> {
-    tmpfs(target, "mode=0755")?;
+    sys_mount::tmpfs(target, "mode=0755")?;
     for name in ["null", "zero", "full", "random", "urandom", "tty"] {
-        bind(&Path::new("/dev").join(name), &target.join(name), false)?;
+        sys_mount::bind_mount(&Path::new("/dev").join(name), &target.join(name), false)?;
     }
     for (name, source) in [
         ("fd", "/proc/self/fd"),
@@ -121,9 +42,9 @@ fn devices(target: &Path) -> io::Result<()> {
     ] {
         std::os::unix::fs::symlink(source, target.join(name))?;
     }
-    tmpfs(&target.join("shm"), "mode=1777")?;
+    sys_mount::tmpfs(&target.join("shm"), "mode=1777")?;
     fs::create_dir(target.join("pts"))?;
-    mount(
+    sys_mount::mount(
         None,
         &target.join("pts"),
         Some("devpts"),
@@ -132,8 +53,50 @@ fn devices(target: &Path) -> io::Result<()> {
     )
 }
 
+fn preopen_sources(entries: &[MountEntry], assemble: bool) -> io::Result<Vec<Preopened>> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            MountEntry::RoBind { source, target } if !(assemble && target == Path::new("/")) => {
+                if target == Path::new("/") {
+                    Ok(Preopened::None)
+                } else {
+                    let (fd, is_dir) = sys_mount::open_path_fd(source)?;
+                    Ok(Preopened::Bind(fd, is_dir))
+                }
+            }
+            MountEntry::Bind { source, .. } => {
+                let (fd, is_dir) = sys_mount::open_path_fd(source)?;
+                Ok(Preopened::Bind(fd, is_dir))
+            }
+            MountEntry::Overlay {
+                lowers,
+                upper,
+                work,
+                ..
+            } => {
+                // Open all layer FDs against the host mount table before any parent overlay
+                // is mounted, so nested submount lowers are never shadowed by a parent overlay.
+                let lower_fds: Vec<OwnedFd> = lowers
+                    .iter()
+                    .rev()
+                    .map(|path| sys_mount::open_dir_fd(path))
+                    .collect::<io::Result<_>>()?;
+                let upper_fd = sys_mount::open_dir_fd(upper)?;
+                let work_fd = sys_mount::open_dir_fd(work)?;
+                Ok(Preopened::Overlay {
+                    lowers: lower_fds,
+                    upper: upper_fd,
+                    work: work_fd,
+                })
+            }
+            _ => Ok(Preopened::None),
+        })
+        .collect()
+}
+
 fn setup(plan: &Plan) -> io::Result<()> {
-    mount(
+    sys_mount::mount(
         None,
         Path::new("/"),
         None,
@@ -152,9 +115,10 @@ fn setup(plan: &Plan) -> io::Result<()> {
         .cloned()
         .collect();
     let assemble = sandbox_root_needs_assembly(&root_entries);
+    let preopened = preopen_sources(&plan.entries, assemble)?;
     if assemble {
-        tmpfs(&plan.stage, "mode=0755")?;
-        mount(None, &plan.stage, None, libc::MS_UNBINDABLE, None)?;
+        sys_mount::tmpfs(&plan.stage, "mode=0755")?;
+        sys_mount::mount(None, &plan.stage, None, libc::MS_UNBINDABLE, None)?;
         for entry in fs::read_dir("/")? {
             let entry = entry?;
             let name = entry.file_name();
@@ -172,11 +136,11 @@ fn setup(plan: &Plan) -> io::Result<()> {
             if entry.file_type()?.is_symlink() {
                 std::os::unix::fs::symlink(fs::read_link(path)?, destination)?;
             } else {
-                bind(&path, &destination, true)?;
+                sys_mount::bind_mount(&path, &destination, true)?;
             }
         }
     }
-    for entry in &plan.entries {
+    for (entry, opened) in plan.entries.iter().zip(preopened.iter()) {
         let path = |absolute: &Path| -> io::Result<PathBuf> {
             if !absolute.is_absolute()
                 || absolute
@@ -190,50 +154,39 @@ fn setup(plan: &Plan) -> io::Result<()> {
             }
             Ok(plan.stage.join(absolute.strip_prefix("/").unwrap()))
         };
-        match entry {
-            MountEntry::RoBind { source, target } if !(assemble && target == Path::new("/")) => {
-                bind(source, &path(target)?, true)?
+        match (entry, opened) {
+            (MountEntry::RoBind { source, target }, Preopened::None)
+                if !(assemble && target == Path::new("/")) =>
+            {
+                sys_mount::bind_mount(source, &path(target)?, true)?
             }
-            MountEntry::RoBind { .. } => (),
-            MountEntry::Bind { source, target } => bind(source, &path(target)?, false)?,
-            MountEntry::Overlay {
-                lowers,
-                upper,
-                work,
-                target,
-            } => {
+            (MountEntry::RoBind { target, .. }, Preopened::Bind(fd, is_dir)) => {
+                sys_mount::bind_mount_fd(fd, *is_dir, &path(target)?, true)?
+            }
+            (MountEntry::RoBind { .. }, _) => (),
+            (MountEntry::Bind { target, .. }, Preopened::Bind(fd, is_dir)) => {
+                sys_mount::bind_mount_fd(fd, *is_dir, &path(target)?, false)?
+            }
+            (MountEntry::Bind { source, target }, _) => {
+                sys_mount::bind_mount(source, &path(target)?, false)?
+            }
+            (
+                MountEntry::Overlay { target, .. },
+                Preopened::Overlay {
+                    lowers,
+                    upper,
+                    work,
+                },
+            ) => {
                 let target = path(target)?;
                 fs::create_dir_all(&target)?;
-                // Fds protect layer paths from delimiters and overlays on the original mount points.
-                let files: Vec<File> = lowers
-                    .iter()
-                    .rev()
-                    .chain([upper, work])
-                    .map(File::open)
-                    .collect::<io::Result<_>>()?;
-                let paths: Vec<_> = files
-                    .iter()
-                    .map(|file| format!("/proc/self/fd/{}", file.as_raw_fd()))
-                    .collect();
-                let n = lowers.len();
-                let options = format!(
-                    "userxattr,lowerdir={},upperdir={},workdir={}",
-                    paths[..n].join(":"),
-                    paths[n],
-                    paths[n + 1]
-                );
-                mount(
-                    None,
-                    &target,
-                    Some("overlay"),
-                    libc::MS_NOSUID | libc::MS_NODEV,
-                    Some(&options),
-                )?;
+                sys_mount::mount_overlay_fds(lowers, Some((upper, work)), &target)?;
             }
-            MountEntry::Proc { target } => {
+            (MountEntry::Overlay { .. }, _) => unreachable!("overlay sources are always preopened"),
+            (MountEntry::Proc { target }, _) => {
                 let target = path(target)?;
                 fs::create_dir_all(&target)?;
-                mount(
+                sys_mount::mount(
                     None,
                     &target,
                     Some("proc"),
@@ -241,15 +194,16 @@ fn setup(plan: &Plan) -> io::Result<()> {
                     None,
                 )?;
             }
-            MountEntry::Dev { target } => devices(&path(target)?)?,
-            MountEntry::Tmpfs { target } => tmpfs(&path(target)?, "mode=0755")?,
-            MountEntry::RemountRo { target } => readonly(&path(target)?)?,
-            MountEntry::Dir { target } => fs::create_dir_all(path(target)?)?,
+            (MountEntry::Dev { target }, _) => devices(&path(target)?)?,
+            (MountEntry::Tmpfs { target }, _) => sys_mount::tmpfs(&path(target)?, "mode=0755")?,
+            (MountEntry::RemountRo { target }, _) => sys_mount::readonly(&path(target)?)?,
+            (MountEntry::Dir { target }, _) => fs::create_dir_all(path(target)?)?,
         }
     }
+    drop(preopened);
     if assemble {
         // Mark only the root read-only. Child mounts may be writable.
-        mount(
+        sys_mount::mount(
             None,
             &plan.stage,
             None,

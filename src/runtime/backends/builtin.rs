@@ -140,8 +140,5 @@ fn filesystem_config(config: &Value) -> Result<FilesystemConfig, Box<dyn Error>>
             .map(|path| filesystem_config.sandbox_target(&path).unwrap_or(path))
             .collect();
     }
-    if let Some(path) = config.get("bubblewrap_path").and_then(|v| v.as_str()) {
-        filesystem_config.bubblewrap_path = PathBuf::from(path);
-    }
     Ok(filesystem_config)
 }

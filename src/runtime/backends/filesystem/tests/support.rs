@@ -49,7 +49,7 @@ pub(super) fn new_backend(root: &Path) -> FilesystemBackend {
     let backend = FilesystemBackend::new(overlapping_state_config(root.join("state"))).unwrap();
     assert!(
         backend.usable,
-        "bubblewrap overlay probe failed; filesystem tests require a working sandbox"
+        "native overlay probe failed; filesystem tests require a working sandbox"
     );
     backend
 }
@@ -58,7 +58,7 @@ pub(super) fn new_overlay_backend(root: &Path) -> FilesystemBackend {
     let mut config = overlapping_state_config(root.join("state"));
     config.force_overlay = true;
     let backend = FilesystemBackend::new(config).unwrap();
-    assert!(backend.usable, "bubblewrap overlay probe failed");
+    assert!(backend.usable, "native overlay probe failed");
     assert_eq!(backend.mechanism(), FilesystemMechanism::Overlay);
     backend
 }

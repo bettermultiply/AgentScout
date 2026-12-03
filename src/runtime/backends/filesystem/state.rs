@@ -91,14 +91,24 @@ impl Environment {
         }
         let mut mounts = Vec::new();
         for scope in scopes {
-            let target = self.scope_target(*scope);
-            if let Some(target) = target
-                && let Some(mount) = self.mount_by_target(&target)
-                && !mounts
-                    .iter()
-                    .any(|unit: &MountUnit| unit.target == mount.target)
-            {
-                mounts.push(mount.clone());
+            let Some(target) = self.scope_target(*scope) else {
+                continue;
+            };
+            for mount in self.mounts.values() {
+                let under_scope = mount.target == target
+                    || mount.target.starts_with(&target)
+                    || (*scope == PathScope::Workspace
+                        && self
+                            .workspace_root
+                            .as_deref()
+                            .is_some_and(|ws| mount.target.starts_with(ws)));
+                if under_scope
+                    && !mounts
+                        .iter()
+                        .any(|unit: &MountUnit| unit.target == mount.target)
+                {
+                    mounts.push(mount.clone());
+                }
             }
         }
         if mounts.is_empty() {

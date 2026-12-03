@@ -1,7 +1,14 @@
-
 use std::path::Path;
 
+use super::overlay_mount::ProbeTarget;
 use super::*;
+
+#[derive(Debug, Clone)]
+pub(super) struct HostMount {
+    pub(super) target: PathBuf,
+    pub(super) writable: bool,
+    pub(super) fstype: String,
+}
 
 impl FilesystemBackend {
     pub(super) fn overlayable_mounts(&self) -> Vec<PathBuf> {
@@ -10,23 +17,37 @@ impl FilesystemBackend {
         {
             return targets.clone();
         }
-        let targets: Vec<PathBuf> = self
-            .config
-            .isolated_paths
-            .clone()
-            .unwrap_or_else(real_writable_mounts)
-            .into_iter()
-            .filter(|target| self.probe_mount_target(target))
-            .collect();
+        let mut candidates = match &self.config.isolated_paths {
+            Some(paths) => {
+                let mut list = paths.clone();
+                // Include writable nested submounts strictly inside any configured isolated path.
+                for mount in real_writable_mounts() {
+                    if paths
+                        .iter()
+                        .any(|parent| mount != *parent && mount.starts_with(parent))
+                        && !list.contains(&mount)
+                    {
+                        list.push(mount);
+                    }
+                }
+                list
+            }
+            None => real_writable_mounts(),
+        };
+        candidates.retain(|target| target != Path::new("/") && target.is_dir());
+        candidates.sort_by_key(|target| (target.components().count(), target.clone()));
+        candidates.dedup();
+
+        let targets = self.probe_mount_targets_batch(&candidates);
         if let Ok(mut cache) = self.overlay_targets.lock() {
             *cache = Some(targets.clone());
         }
         targets
     }
 
-    pub(super) fn probe_mount_target(&self, target: &Path) -> bool {
-        if target == Path::new("/") || !target.is_dir() {
-            return false;
+    pub(super) fn probe_mount_targets_batch(&self, candidates: &[PathBuf]) -> Vec<PathBuf> {
+        if candidates.is_empty() {
+            return Vec::new();
         }
         let token = self.token();
         let root = self
@@ -34,19 +55,37 @@ impl FilesystemBackend {
             .state_directory
             .join(".probe-mounts")
             .join(token);
-        let upper = root.join("upper");
-        let work = root.join("work");
-        if fs::create_dir_all(&upper)
-            .and_then(|_| fs::create_dir_all(&work))
-            .is_err()
-        {
-            let _ = remove_directory_force(&root);
-            return false;
+        let mut prepared = Vec::with_capacity(candidates.len());
+        let mut indices = Vec::with_capacity(candidates.len());
+        for (idx, target) in candidates.iter().enumerate() {
+            if target == Path::new("/") || !target.is_dir() {
+                continue;
+            }
+            let slot = root.join(idx.to_string());
+            let upper = slot.join("upper");
+            let work = slot.join("work");
+            let view = slot.join("view");
+            if fs::create_dir_all(&upper)
+                .and_then(|_| fs::create_dir_all(&work))
+                .and_then(|_| fs::create_dir_all(&view))
+                .is_ok()
+            {
+                prepared.push(ProbeTarget {
+                    lower: target.clone(),
+                    upper,
+                    work,
+                    target: view,
+                });
+                indices.push(idx);
+            }
         }
-        let view = root.join("view");
-        let ok = fs::create_dir(&view).is_ok() && overlay_mount::probe(target, &upper, &work, &view);
+        let results = overlay_mount::probe_batch(prepared);
         let _ = remove_directory_force(&root);
-        ok
+        indices
+            .into_iter()
+            .zip(results)
+            .filter_map(|(idx, ok)| ok.then(|| candidates[idx].clone()))
+            .collect()
     }
 
     /// OverlayFS rejects overlapping lowerdirs. The internal opt-in uses Flatten instead.
@@ -82,12 +121,7 @@ impl FilesystemBackend {
     }
 
     pub(super) fn launch_lowers(&self, mount: &MountUnit) -> Vec<PathBuf> {
-        let mut lowers = vec![
-            mount
-                .base.as_ref()
-                .unwrap_or(&mount.target)
-                .clone(),
-        ];
+        let mut lowers = vec![mount.base.as_ref().unwrap_or(&mount.target).clone()];
         for layer in &mount.lower {
             lowers.push(mount.layer_upper(layer));
         }
@@ -119,7 +153,7 @@ impl FilesystemBackend {
     ) -> Result<Environment, BackendError> {
         if !self.usable {
             return Err(BackendError::new(
-                "no usable filesystem data plane (bubblewrap overlay probe failed)",
+                "no usable filesystem data plane (native overlay probe failed)",
             ));
         }
         let mut environment = {
@@ -252,7 +286,7 @@ impl FilesystemBackend {
             .join("holder-sockets")
             .join(&environment.id);
         fs::create_dir_all(&holder_dir).map_err(error)?;
-        // `/run` is read-only in bubblewrap's host-root view.
+        // `/run` is read-only in the sandbox's host-root view.
         fragment.holder_bind = Some((holder_dir, PathBuf::from("/dev/ascout-holder")));
         fragment
             .mounts
@@ -261,6 +295,7 @@ impl FilesystemBackend {
         // A later parent overlay would hide a child mounted first.
         mounts.sort_by_key(|mount| mount.target.components().count());
         let mut covered: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut host_covered: Vec<PathBuf> = Vec::new();
         for mount in &mounts {
             if !mount.target.is_dir() && mount.base.is_none() {
                 continue;
@@ -276,6 +311,22 @@ impl FilesystemBackend {
                 target: mount.target.clone(),
             });
             covered.insert(mount.target.clone());
+            host_covered.push(mount.base.as_ref().unwrap_or(&mount.target).clone());
+        }
+        // Re-expose read-only nested submounts that would otherwise be shadowed by a parent overlay.
+        for submount in readonly_submounts_under(&host_covered) {
+            let sandbox_target = self
+                .config
+                .sandbox_target(&submount)
+                .unwrap_or_else(|| submount.clone());
+            if covered.contains(&sandbox_target) {
+                continue;
+            }
+            fragment.mounts.push(MountEntry::RoBind {
+                source: submount,
+                target: sandbox_target.clone(),
+            });
+            covered.insert(sandbox_target);
         }
         if !native {
             self.append_unmanaged_mounts(&mut fragment, &covered);
@@ -289,12 +340,7 @@ impl FilesystemBackend {
             }
         }
         self.append_state_masks(&mut fragment);
-        fragment.mounts.sort_by_key(|entry| match entry {
-            MountEntry::RoBind { .. } | MountEntry::Proc { .. } | MountEntry::Dev { .. } => 0,
-            MountEntry::Bind { .. } => 1,
-            MountEntry::Overlay { .. } => 2,
-            MountEntry::Tmpfs { .. } | MountEntry::RemountRo { .. } | MountEntry::Dir { .. } => 3,
-        });
+        sort_mount_entries(&mut fragment.mounts);
         Ok(fragment)
     }
 
@@ -332,11 +378,36 @@ impl FilesystemBackend {
     }
 }
 
-pub(super) fn real_writable_mounts() -> Vec<PathBuf> {
+/// Orders mount entries so base mounts run first, then filesystem mounts strictly by path depth
+/// (preserving parent Overlay -> child Overlay / RoBind / Bind nesting), and finally state masks.
+pub(super) fn sort_mount_entries(entries: &mut [MountEntry]) {
+    entries.sort_by_key(|entry| {
+        let depth = entry
+            .target()
+            .map_or(0, |path| path.components().count());
+        match entry {
+            MountEntry::RoBind { target, .. } if target == Path::new("/") => (0, 0, 0),
+            MountEntry::Proc { .. } => (0, 1, 0),
+            MountEntry::Dev { .. } => (0, 2, 0),
+            MountEntry::Overlay { .. } => (1, depth, 0),
+            MountEntry::Bind { .. } => (1, depth, 1),
+            MountEntry::RoBind { .. } => (1, depth, 2),
+            MountEntry::Tmpfs { .. } => (2, depth, 0),
+            MountEntry::Dir { .. } => (2, depth, 1),
+            MountEntry::RemountRo { .. } => (2, depth, 2),
+        }
+    });
+}
+
+pub(super) fn host_mounts() -> Vec<HostMount> {
     let Ok(text) = fs::read_to_string("/proc/self/mountinfo") else {
         return Vec::new();
     };
-    let mut mounts = Vec::new();
+    parse_mountinfo(&text)
+}
+
+pub(super) fn parse_mountinfo(text: &str) -> Vec<HostMount> {
+    let mut mounts: Vec<HostMount> = Vec::new();
     for line in text.lines() {
         let Some((left, right)) = line.split_once(" - ") else {
             continue;
@@ -347,9 +418,7 @@ pub(super) fn real_writable_mounts() -> Vec<PathBuf> {
         }
         let target = unescape_mount_path(fields[4]);
         let options = fields[5];
-        if !options.split(',').any(|value| value == "rw") {
-            continue;
-        }
+        let writable = options.split(',').any(|value| value == "rw");
         let fstype = right.split_whitespace().next().unwrap_or("");
         if matches!(
             fstype,
@@ -373,12 +442,7 @@ pub(super) fn real_writable_mounts() -> Vec<PathBuf> {
                 | "efivarfs"
                 | "fuse.portal"
                 | "nsfs"
-                | "squashfs"
-                | "iso9660"
                 | "ramfs"
-                | "overlay"
-                | "fuse"
-                | "vfat"
         ) {
             continue;
         }
@@ -389,11 +453,49 @@ pub(super) fn real_writable_mounts() -> Vec<PathBuf> {
         {
             continue;
         }
-        if !mounts.contains(&target) {
-            mounts.push(target);
+        if let Some(existing) = mounts.iter_mut().find(|m| m.target == target) {
+            existing.writable = writable;
+            existing.fstype = fstype.to_string();
+        } else {
+            mounts.push(HostMount {
+                target,
+                writable,
+                fstype: fstype.to_string(),
+            });
         }
     }
     mounts
+}
+
+pub(super) fn real_writable_mounts() -> Vec<PathBuf> {
+    host_mounts()
+        .into_iter()
+        .filter(|mount| {
+            mount.writable
+                && !matches!(
+                    mount.fstype.as_str(),
+                    "squashfs" | "iso9660" | "overlay" | "fuse" | "vfat"
+                )
+        })
+        .map(|mount| mount.target)
+        .collect()
+}
+
+pub(super) fn readonly_submounts_under(parents: &[PathBuf]) -> Vec<PathBuf> {
+    let mut submounts: Vec<PathBuf> = host_mounts()
+        .into_iter()
+        .filter(|mount| {
+            !mount.writable
+                && mount.target.is_dir()
+                && parents
+                    .iter()
+                    .any(|parent| mount.target != *parent && mount.target.starts_with(parent))
+        })
+        .map(|mount| mount.target)
+        .collect();
+    submounts.sort_by_key(|target| (target.components().count(), target.clone()));
+    submounts.dedup();
+    submounts
 }
 
 pub(super) fn unescape_mount_path(value: &str) -> PathBuf {

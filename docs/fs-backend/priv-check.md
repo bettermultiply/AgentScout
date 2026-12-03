@@ -22,7 +22,7 @@ cd /path/to/AgentScout-suit/AgentScout
 
 脚本结束打印覆盖汇总表，**任何一项缺失、失败或输出 `SKIP` 均视为整套失败**（成功输出 `SUMMARY: ALL PRIVILEGED CHECKS PASSED`）：
 
-1. **环境与布局**：核对 `btrfs-progs`、`bubblewrap`、`sudo` 及非重叠布局（通过 `state_overlap_mounts()` 复核）。
+1. **环境与布局**：核对 `btrfs-progs`、`sudo` 及非重叠布局（通过 `state_overlap_mounts()` 复核）。
 2. **btrfs 原始能力**：创建子卷、只读快照（不递归 `chown`）、`btrfs send -p | receive --dump` 与严格子卷删除。
 3. **初始 userns 直接 `lower=/`**：以 `sudo unshare --mount --propagation private` 验证特权 `lower=/` overlay。
 4. **进程冻结测试（4 项）**：验证 `runtime::process::tests::` 与 `runtime::backends::filesystem::tests::process::`（自动 `cgroup` 或显式 `process_group` 回退），不得出现 `none` 或跳过。

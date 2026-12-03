@@ -4,7 +4,6 @@ use std::{collections::BTreeSet, path::PathBuf};
 #[derive(Debug, Clone)]
 pub struct FilesystemConfig {
     pub state_directory: PathBuf,
-    pub bubblewrap_path: PathBuf,
     pub btrfs_path: PathBuf,
     pub force_overlay: bool,
     pub isolated_paths: Option<Vec<PathBuf>>,
@@ -23,7 +22,6 @@ impl FilesystemConfig {
     pub fn new(state_directory: impl Into<PathBuf>) -> Self {
         Self {
             state_directory: state_directory.into(),
-            bubblewrap_path: PathBuf::from("bwrap"),
             btrfs_path: PathBuf::from("btrfs"),
             force_overlay: false,
             isolated_paths: None,

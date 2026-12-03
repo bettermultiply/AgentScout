@@ -5,7 +5,7 @@
 ## 1. 已实现能力
 
 ### 逐挂载 Overlay 与自适应 Fork 布局
-- **挂载发现与遮蔽**：`establish` 读取 `/proc/self/mountinfo`，过滤伪文件系统及不支持的文件系统后，以 `bubblewrap` 逐挂载探测建立 `MountUnit`（覆盖工作区、`/tmp`、`/var/tmp`、`$HOME` 等可写挂载）；`isolated_paths` 支持 `{path, target, publish}` 映射（如 `/app`）并支持跳过不发布的临时挂载。状态目录在沙箱内经 `--tmpfs` + `--remount-ro` 遮蔽。
+- **挂载发现与遮蔽**：`establish` 读取 `/proc/self/mountinfo`，过滤伪文件系统及不支持的文件系统后，以原生 `ascout-fs-holder --overlay` 单进程批量探测建立 `MountUnit`（覆盖工作区、`/tmp`、`/var/tmp`、`$HOME` 及嵌套可写子挂载）；嵌套只读子挂载在父 overlay 后以 `RoBind` 重挂以免被遮蔽；`isolated_paths` 支持 `{path, target, publish}` 映射（如 `/app`）并支持跳过不发布的临时挂载。状态目录在沙箱内经原生 `tmpfs` + `mount_setattr(MOUNT_ATTR_RDONLY)` 遮蔽。
 - **状态目录重叠默认拒绝**：启动前检测状态目录是否落在被隔离挂载点内，重叠则立即拒绝并返回修复提示（仅内部测试开关 `allow_overlapping_state_directory=true` 允许退回强制 Flatten）。
 - **空 upper 跳过与自适应生产者**：`O(1)` 跳过未写入的挂载；非空挂载按条目数自适应选择复制策略：
   1. **方案 A（btrfs 增量）**：仅在 `incremental_diff=true` 探测通过时启用，利用 `btrfs send -p | receive --dump` 构建精准增量视图；
@@ -14,12 +14,12 @@
 - **逐挂载 Chain / Flatten 抉择**：
   - `upper_entry_count < DEFAULT_FORK_FLATTEN_ENTRY_LIMIT (256)` 选 **Flatten**（复制父 upper 到子 upper，不加深 lower 链）；
   - `>= 256` 选 **Chain**（将父快照层 `S` 追加到子 `lower`，子 upper 为空，`diff/accept` 保持 `O(增量)`）；
-  - Chain 深度硬上限 **`MAX_LOWER_DEPTH = 96`**（实测本机 bwrap 上限约 231/232），超限在创建任何目录前直接报错；
+  - Chain 深度硬上限 **`MAX_LOWER_DEPTH = 96`**（为 `mount(2)` 4 KiB `lowerdir` 选项页留足余量），超限在创建任何目录前直接报错；
   - `SnapshotRecord.lower` 统一记录 `父 lower + S`，保障 Flatten 与 Chain 混合场景下三方基线视图正确。
 - **btrfs 同子卷布局**：每个挂载采用 `mounts/<hash>/volume/{upper,work}` 结构确保 `work → upper` copy-up 原子 `rename` 不报 `EXDEV`；启动与恢复校验结构及 `st_dev`，不兼容布局保留旧数据并报错。
 
 ### 执行宿主、冻结与 Live Mount Accept
-- **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内监听 `cmd.sock` 并发执行命令（启动时以 `--json-status-fd` 与管道回传宿主可见 PID 及 mntns 供校验）。
+- **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内原生完成 `O_PATH` 预打开、`mount(2)`/`pivot_root` 装配，并监听 `cmd.sock` 并发执行命令（启动时经管道回传宿主可见 PID 及 mntns 供校验）。
 - **Freeze / Thaw**：优先使用 cgroup v2 `cgroup.freeze`（支持 `clone3(CLONE_INTO_CGROUP)`），不可用时回退进程组 `SIGSTOP`/`SIGCONT` 并扫描该分支 mount namespace 内进程；fork/mark/accept 操作窗口内冻结活跃写者并报告 `writers_quiesced`。
 - **增量 `diff` 与可回滚 `accept`**：Part 执行路径级三方冲突检查。Full 吸收候选相对分叉基线的增量，保留权威环境独有的改动。回放可直接写未挂载的 upper，或用 `/proc/<holder_pid>/root` 和 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 更新 live mount。`state/replay-journal/` 支持失败后逆序回滚。
 - **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
@@ -36,7 +36,7 @@
 
 - **非原子重放**：live mount `accept` 与宿主物化均支持分步重放或回滚，但在写回窗口期并发读者可能观测到中间态；宿主物化失败保留已写部分供重试，不自动回滚宿主文件。
 - **非 cgroup 回退路径非原子**：无 cgroup v2 时，`freeze`/`thaw`/`stop` 回退到进程组信号并扫描该分支 mount namespace 内进程（可覆盖脱离进程组或新建 session 的后代），但 `/proc` 扫描本身非原子，极端竞态下不如 cgroup v2 `cgroup.freeze`/`cgroup.kill` 严格。
-- **嵌套挂载与特权路径**：嵌套子挂载重挂与无特权 `pivot_root` 整根 overlay 尚未接入 bwrap 主路径；`btrfs send` 在无特权下自动降级为 overlay；内核原生 `redirect`/`metacopy` 的复杂属性组合及完整 ACL/特殊文件物化仍待扩展验收。
+- **特权路径与扩展属性**：已由原生 `ascout-fs-holder` 取代 `bubblewrap` 并支持被隔离路径下的嵌套可写/只读子挂载；`btrfs send` 在无特权下自动降级为 overlay；内核原生 `redirect`/`metacopy` 的复杂属性组合及完整 ACL/特殊文件物化仍待扩展验收。
 - **live-target 偶发超时**：早期 live mount 重放测试曾出现原因未明的偶发超时（status pipe 首行仍为阻塞读取）。
 
 ## 3. 关键性能实测与复杂度摘要

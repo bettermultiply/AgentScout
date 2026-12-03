@@ -220,7 +220,7 @@ print_covered_checks
 step "environment"
 begin_check environment
 id
-for tool in cargo bwrap btrfs findmnt python3; do
+for tool in cargo btrfs findmnt python3; do
     if command -v "$tool" >/dev/null 2>&1; then
         echo "found: $tool -> $(command -v "$tool")"
         if [ "$tool" = "btrfs" ]; then
@@ -429,23 +429,18 @@ elif [ "$(id -u)" -ne 0 ] && [ -z "$SUDO" ]; then
     fail "direct lower=/ needs root/initial userns (sudo unavailable)"
 else
     OVER="$WORKSPACE/overlay"
-    if ! mkdir -p -- "$OVER/upper" "$OVER/work"; then
-        fail "cannot prepare overlay upper/work under $OVER"
-    elif [ "$(id -u)" -ne 0 ]; then
-        echo "NEEDS_ROOT: running direct lower=/ check through sudo"
-        if $SUDO unshare --mount --propagation private \
-            bwrap --die-with-parent --ro-bind / / --proc /proc --dev /dev \
-            --overlay-src / --overlay "$OVER/upper" "$OVER/work" / \
-            --chdir / -- /usr/bin/true; then
-            pass "direct lower=/ overlay"
-        else
-            fail "direct lower=/ overlay"
-        fi
+    if ! mkdir -p -- "$OVER/upper" "$OVER/work" "$OVER/merged"; then
+        fail "cannot prepare overlay upper/work/merged under $OVER"
     else
-        if unshare --mount --propagation private \
-            bwrap --die-with-parent --ro-bind / / --proc /proc --dev /dev \
-            --overlay-src / --overlay "$OVER/upper" "$OVER/work" / \
-            --chdir / -- /usr/bin/true; then
+        if [ "$(id -u)" -ne 0 ]; then
+            echo "NEEDS_ROOT: running direct lower=/ check through sudo"
+            RUNNER=("$SUDO")
+        else
+            RUNNER=()
+        fi
+        if "${RUNNER[@]}" unshare --mount --propagation private \
+            sh -c 'mount -t overlay overlay -o "lowerdir=/,upperdir=$1,workdir=$2" "$3" && umount -l "$3"' \
+            _ "$OVER/upper" "$OVER/work" "$OVER/merged"; then
             pass "direct lower=/ overlay"
         else
             fail "direct lower=/ overlay"

@@ -101,7 +101,7 @@ impl Backend for FilesystemBackend {
         validate_component(id)?;
         if !self.usable {
             return Err(BackendError::new(
-                "no usable filesystem data plane (bubblewrap overlay probe failed)",
+                "no usable filesystem data plane (native overlay probe failed)",
             ));
         }
         let root = self.paths(id);
