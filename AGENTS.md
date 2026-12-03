@@ -45,8 +45,8 @@
 
 ## GitHub 协作与分支管理
 
-1. 未收敛的想法与设计问题统一记录为轻量 `design` GitHub Issue；收敛为明确要做的特性、重构或缺陷后，补充或转为执行类 GitHub Issue，记录目标、边界与验收标准。
-2. 跨模块的大特性先创建总追踪 Issue（Tracking Issue），用任务清单拆分为可独立合入的子任务，分别分派执行。
-3. 所有代码与文档改动都在独立分支 / worktree 中完成，通过 PR 合入 `main`，不在 `main` 上直接混改。
-4. PR 必须关联对应 Issue（如 `Closes #编号`），并随代码同步更新 `docs/design/` 或 `docs/development/` 中的对应文档。
+1. 未收敛的想法与设计问题留在 `Discussion.md`；暂不立刻执行的明确需求、重构或缺陷创建 GitHub Issue 追踪。
+2. 跨多 PR 的大特性建 1 个总追踪 Issue（Tracking Issue），用任务清单追踪进度，相关 PR 直接关联该 Tracking Issue（`Part of #编号` / 最终 `Closes #编号`），不再为每个子 PR 单独建子 Issue。
+3. 当场发现、立刻用单个 PR 闭环的问题或小重构，直接开分支提 PR，在 PR 正文中写清背景、改动与验收结果，不必强行先建 Issue。
+4. 所有代码与文档改动都在独立分支 / worktree 中完成，通过 PR 合入 `main`，不在 `main` 上直接混改；随代码同步更新 `docs/design/` 或 `docs/development/` 中的对应文档。
 5. PR 的 Merge 按钮统一由用户（项目负责人）点击；Agent 负责起草、自检、提交 PR 与根据 Review 意见修改，不自行合并 PR。

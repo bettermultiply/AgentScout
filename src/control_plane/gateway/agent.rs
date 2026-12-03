@@ -2,9 +2,12 @@ pub mod protocol;
 
 use self::protocol::{AdapterCapabilities, AgentCommand, AgentMessage, AgentWireMessage};
 use crate::protocol::transport;
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -54,16 +57,26 @@ impl Listener {
             }
         };
         stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-        match transport::read_message(&mut stream)? {
+        let models = match transport::read_message(&mut stream)? {
             Some(AgentWireMessage::Message(AgentMessage::AgentConnected {
                 agent_id,
                 capabilities,
-            })) if agent_id == expected_agent => validate_capabilities(&capabilities, requires_speculation)?,
+                models,
+            })) if agent_id == expected_agent => {
+                validate_capabilities(&capabilities, requires_speculation)?;
+                models
+            }
             _ => return Err(io::Error::other("Agent handshake failed")),
-        }
+        };
         stream.set_read_timeout(None)?;
         stream.set_write_timeout(Some(Duration::from_secs(5)))?;
         Ok(Connection {
+            models,
+            channel: Arc::new(Channel {
+                writer: Mutex::new(stream.try_clone()?),
+                pending: Mutex::new(Some(HashMap::new())),
+                next_request: AtomicU64::new(1),
+            }),
             stream,
             reader: None,
             next_delivery: 0,
@@ -73,6 +86,8 @@ impl Listener {
 }
 
 pub struct Connection {
+    pub models: Vec<String>,
+    channel: Arc<Channel>,
     stream: UnixStream,
     reader: Option<thread::JoinHandle<()>>,
     next_delivery: u64,
@@ -82,6 +97,8 @@ pub struct Connection {
 impl Connection {
     pub fn delivery_writer(&self) -> io::Result<Self> {
         Ok(Self {
+            models: Vec::new(),
+            channel: self.channel.clone(),
             stream: self.stream.try_clone()?,
             reader: None,
             next_delivery: self.next_delivery,
@@ -103,7 +120,11 @@ impl Connection {
         let span = tracing::info_span!(target: "ascout_otel", "ascout.agent.send");
         crate::telemetry::parent(&span, crate::telemetry::current());
         let _entered = span.enter();
-        let message = AgentWireMessage::Delivery { id, command, trace_context: crate::telemetry::Carrier::current() };
+        let message = AgentWireMessage::Delivery {
+            id,
+            command,
+            trace_context: crate::telemetry::Carrier::current(),
+        };
         // A write error can leave a partial frame. Retry only receipt timeouts.
         for _ in 0..3 {
             if cancelled.load(std::sync::atomic::Ordering::Acquire) {
@@ -112,10 +133,7 @@ impl Connection {
                     "delivery cancelled; previously sent frames may have executed",
                 ));
             }
-            if let Err(error) = transport::write_message(&mut self.stream, &message) {
-                let _ = self.stream.shutdown(std::net::Shutdown::Both);
-                return Err(error);
-            }
+            self.channel.send(&message)?;
             let deadline = Instant::now() + Duration::from_millis(200);
             let mut receipt = self.receipts.0.lock().unwrap();
             while *receipt != Some(id)
@@ -145,43 +163,73 @@ impl Connection {
         ))
     }
 
+    pub(crate) fn model_channel(&self) -> Arc<Channel> {
+        self.channel.clone()
+    }
+
     pub fn receive(
         &mut self,
-        deliver: impl Fn(io::Result<Option<AgentMessage>>, Option<crate::telemetry::Carrier>) -> bool + Send + 'static,
+        deliver: impl Fn(io::Result<Option<AgentMessage>>, Option<crate::telemetry::Carrier>) -> bool
+        + Send
+        + 'static,
     ) -> io::Result<()> {
         if self.reader.is_some() {
             return Err(io::Error::other("Agent reader already started"));
         }
         let mut reader = self.stream.try_clone()?;
         let receipts = self.receipts.clone();
-        self.reader = Some(thread::spawn(move || loop {
-            let mut carrier = None;
-            let wire = transport::read_message::<_, serde_json::Value>(&mut reader).and_then(|wire| {
-                wire.map(|mut value| {
-                    carrier = value.as_object_mut().and_then(|fields| fields.remove("trace_context"))
-                        .and_then(|value| serde_json::from_value(value).ok());
-                    serde_json::from_value::<AgentWireMessage>(value).map_err(io::Error::other)
-                }).transpose()
-            });
-            let message = match wire {
-                Ok(Some(AgentWireMessage::Message(message))) => Ok(Some(message)),
-                Ok(Some(AgentWireMessage::Received { id })) => {
-                    let mut receipt = receipts.0.lock().unwrap();
-                    *receipt = Some(receipt.unwrap_or(0).max(id));
-                    drop(receipt);
-                    receipts.1.notify_all();
-                    continue;
+        let channel = self.channel.clone();
+        self.reader = Some(thread::spawn(move || {
+            loop {
+                let mut carrier = None;
+                let wire =
+                    transport::read_message::<_, serde_json::Value>(&mut reader).and_then(|wire| {
+                        wire.map(|mut value| {
+                            carrier = value
+                                .as_object_mut()
+                                .and_then(|fields| fields.remove("trace_context"))
+                                .and_then(|value| serde_json::from_value(value).ok());
+                            serde_json::from_value::<AgentWireMessage>(value)
+                                .map_err(io::Error::other)
+                        })
+                        .transpose()
+                    });
+                let message = match wire {
+                    Ok(Some(AgentWireMessage::Message(message))) => Ok(Some(message)),
+                    Ok(Some(AgentWireMessage::Received { id })) => {
+                        let mut receipt = receipts.0.lock().unwrap();
+                        *receipt = Some(receipt.unwrap_or(0).max(id));
+                        drop(receipt);
+                        receipts.1.notify_all();
+                        continue;
+                    }
+                    Ok(Some(AgentWireMessage::ModelResult { request_id, text })) => {
+                        if let Some(sender) = channel
+                            .pending
+                            .lock()
+                            .unwrap()
+                            .as_mut()
+                            .and_then(|p| p.remove(&request_id))
+                        {
+                            let _ = sender.send(text);
+                        }
+                        continue;
+                    }
+                    Ok(Some(
+                        AgentWireMessage::Command(_)
+                        | AgentWireMessage::Delivery { .. }
+                        | AgentWireMessage::ModelComplete { .. }
+                        | AgentWireMessage::ModelCancel { .. },
+                    )) => Err(io::Error::other("Agent sent a control-plane command")),
+                    Ok(None) => Ok(None),
+                    Err(error) => Err(error),
+                };
+                let done = !matches!(message, Ok(Some(_)));
+                if !deliver(message, carrier) || done {
+                    break;
                 }
-                Ok(Some(AgentWireMessage::Command(_) | AgentWireMessage::Delivery { .. })) => {
-                    Err(io::Error::other("Agent sent a control-plane command"))
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
-            let done = !matches!(message, Ok(Some(_)));
-            if !deliver(message, carrier) || done {
-                break;
             }
+            channel.pending.lock().unwrap().take();
         }));
         Ok(())
     }
@@ -204,6 +252,115 @@ impl Drop for Connection {
         if self.reader.is_some() {
             let _ = self.stream.shutdown(std::net::Shutdown::Both);
             self.stop_receiving();
+        }
+    }
+}
+
+type PendingModels = HashMap<u64, mpsc::Sender<Option<String>>>;
+
+pub(crate) struct Channel {
+    writer: Mutex<UnixStream>,
+    pending: Mutex<Option<PendingModels>>,
+    next_request: AtomicU64,
+}
+
+impl Channel {
+    fn send(&self, message: &AgentWireMessage) -> io::Result<()> {
+        let mut writer = self.writer.lock().unwrap();
+        transport::write_message(&mut *writer, message).inspect_err(|_| {
+            let _ = writer.shutdown(std::net::Shutdown::Both);
+        })
+    }
+
+    pub(crate) fn complete(
+        &self,
+        request: &serde_json::Value,
+        deadline: Instant,
+        cancelled: &AtomicBool,
+    ) -> io::Result<serde_json::Value> {
+        let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.provider");
+        crate::telemetry::parent(&span, crate::telemetry::current());
+        let now = Instant::now();
+        // Leave enough of the evaluation budget for the Policy to use its fallback.
+        let request_deadline = request["timeout_ms"]
+            .as_u64()
+            .filter(|ms| *ms > 0)
+            .and_then(|ms| now.checked_add(Duration::from_millis(ms)))
+            .filter(|limit| {
+                deadline.saturating_duration_since(*limit) >= Duration::from_millis(100)
+            });
+        let limit = request_deadline.unwrap_or(deadline);
+        let remaining = || {
+            if cancelled.load(Ordering::Acquire) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Policy model request cancelled",
+                ));
+            }
+            limit
+                .checked_duration_since(Instant::now())
+                .filter(|left| !left.is_zero())
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::TimedOut, "Policy model request timed out")
+                })
+        };
+        let result = span.in_scope(|| {
+            let timeout_ms = remaining()?.as_millis().max(1) as u64;
+            let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+            let (sender, receiver) = mpsc::channel();
+            let disconnected =
+                || io::Error::new(io::ErrorKind::BrokenPipe, "Agent model connection closed");
+            self.pending
+                .lock()
+                .unwrap()
+                .as_mut()
+                .ok_or_else(disconnected)?
+                .insert(request_id, sender);
+            let result = self
+                .send(&AgentWireMessage::ModelComplete {
+                    request_id,
+                    provider: request["provider"].as_str().unwrap_or_default().into(),
+                    model: request["model"].as_str().unwrap_or_default().into(),
+                    prompt: request["prompt"].as_str().unwrap_or_default().into(),
+                    max_tokens: request["max_tokens"].as_u64().unwrap_or_default(),
+                    timeout_ms,
+                    trace_context: crate::telemetry::Carrier::current(),
+                })
+                .and_then(|()| {
+                    loop {
+                        match receiver.recv_timeout(remaining()?.min(Duration::from_millis(10))) {
+                            Ok(text) => {
+                                break text
+                                    .filter(|text| text.len() <= 1024 * 1024)
+                                    .map(|text| serde_json::json!({"text": text}))
+                                    .ok_or_else(|| {
+                                        io::Error::other("Agent model completion failed")
+                                    });
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => break Err(disconnected()),
+                        }
+                    }
+                });
+            let pending = self
+                .pending
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|p| p.remove(&request_id));
+            if pending.is_some() && result.is_err() {
+                let _ = self.send(&AgentWireMessage::ModelCancel { request_id });
+            }
+            result
+        });
+        crate::telemetry::finish(&span, &result);
+        match result {
+            Err(error)
+                if request_deadline.is_some() && error.kind() != io::ErrorKind::Interrupted =>
+            {
+                Ok(serde_json::json!({"text": null}))
+            }
+            result => result,
         }
     }
 }

@@ -10,6 +10,7 @@ import type { CommandDescriptor } from '@deepseek-ai/dsh-commands';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import type {} from '@deepseek-ai/dsh-session-persistence';
 import { createHost, type ProductDriver } from '../core/index.ts';
+import { recordPolicyModelUsage } from '../core/telemetry.ts';
 import type { ExecutionAccess } from '../core/asc-proxy.ts';
 import { dshModules } from './installation.ts';
 import { executionProfile, registerBranch } from './execution.ts';
@@ -267,7 +268,49 @@ async function closeBranch(id: string) {
     }
 }
 
+const llm = ctx.get('llm')!;
+
+async function policyModelRoute(provider: string, model: string, signal?: AbortSignal) {
+    // dsh's native DeepSeek integration exposes separate account and API-key routes.
+    const routes = provider === 'deepseek' ? [provider, 'deepseek-account', 'deepseek-official'] : [provider];
+    const registered = new Set(llm.listProviders().map(entry => entry.id));
+    for (const route of routes) {
+        if (!registered.has(route)) continue;
+        try {
+            if ((await llm.listModels(route)).some(entry => entry.id === model)) return route;
+        } catch {
+            // Another registered route may still have this model.
+            signal?.throwIfAborted();
+        }
+    }
+}
+
 const driver: ProductDriver = {
+    async models(required) {
+        const checks = await Promise.all(required.map(async id => {
+            const {provider, model} = modelSelection(id);
+            return await policyModelRoute(provider, model) ? id : undefined;
+        }));
+        return checks.filter(id => id !== undefined);
+    },
+    async completeModel(request, signal) {
+        const provider = await policyModelRoute(request.provider, request.model, signal);
+        signal.throwIfAborted();
+        if (!provider) throw Error('Policy model unavailable');
+        let text = '';
+        let finished = false;
+        for await (const chunk of llm.stream({provider, model: request.model, maxTokens: request.max_tokens, signal,
+            messages: [{role: 'user', content: [{type: 'text', text: request.prompt}]}]})) {
+            if (chunk.type === 'text-delta') text += chunk.text;
+            if (chunk.type === 'usage') {
+                const {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens} = chunk.usage;
+                recordPolicyModelUsage({input: inputTokens, output: outputTokens, cacheRead: cacheReadTokens, cacheWrite: cacheWriteTokens, totalTokens});
+            }
+            if (chunk.type === 'finish') finished = chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens';
+        }
+        if (!finished) throw Error('Policy model completion failed');
+        return text;
+    },
     capabilities: { preExecutionInterception: true, localDecisionEvaluation: true, modelInferencePreExecutionInterception: true,
         subagentPreExecutionInterception: false, checkpointContinuation: true, independentCandidateSession: true,
         cancelCompletion: true, toolResultInjection: true },

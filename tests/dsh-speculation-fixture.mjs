@@ -52,9 +52,17 @@ async function verifyPolicyHandshake() {
     const policyDir = join(root, 'policy');
     mkdirSync(workspace);
     mkdirSync(policyDir);
+    const dshHome = join(root, 'control-dsh');
+    mkdirSync(dshHome);
+    writeFileSync(join(dshHome, 'cordis.patch.yml'), JSON.stringify([{ id: 'llm-pi-ai', config: { providers: {
+        teambuddy: { api: 'anthropic-messages', apiKeyEnv: 'DEEPSEEK_API_KEY',
+            baseURL: `http://127.0.0.1:${fake.address().port}/anthropic`, models: [{ id: 'fixture-text' }] },
+    } } }]));
     const entry = name => ({ file: 'decisions.py', function: name });
     const policy = join(policyDir, 'policy.yaml');
     writeFileSync(policy, JSON.stringify({ version: 1, language: 'python', files: ['decisions.py'], fidelity: 'Best-effort',
+        requires: { models: ['deepseek/deepseek-flash', 'teambuddy/fixture-text'] },
+        policy_model_grant: { models: ['deepseek/deepseek-flash', 'teambuddy/fixture-text'], decisions: ['predict'], max_requests: 2, timeout_ms: 5000 },
         select: entry('select'), rebalance: entry('rebalance'),
         rules: [{ name: 'bash', admit: { include: [{ kind: 'tool', name: 'bash', max_depth: 1 }] },
             launch: entry('launch'), predict: entry('predict'), effect: entry('effect'), extent: entry('extent'),
@@ -75,6 +83,10 @@ def extent(data, *, policy_config, capabilities):
     return 'continue'
 
 def predict(data, *, policy_config, capabilities):
+    for provider, model in [('deepseek', 'deepseek-flash'), ('teambuddy', 'fixture-text')]:
+        reply = capabilities.model_complete({'provider': provider, 'model': model, 'prompt': 'policy-model-only', 'max_tokens': 32})
+        if reply['text'] != 'candidate-answer':
+            raise ValueError('Unexpected Policy completion')
     return {'generation': 'batch', 'proposals': [{'payload': 'policy-prediction-fixture'}]}
 
 def match(data, *, policy_config, capabilities):
@@ -88,7 +100,7 @@ def dispose(data, *, policy_config, capabilities):
         adapter_instance: 'dsh-fixture', filesystem: { state_directory: join(root, 'fs'), isolated_paths: [workspace] } }));
     const api = controlApi(await freePort());
     const server = spawnControl(testBinary, [root, undefined, policy, '--web', api.address, '--agent', 'dsh'], {
-        env: { ...process.env, ASCOUT_RUNTIME_CONFIG: runtimePath, DSH_HOME: join(root, 'control-dsh'),
+        env: { ...process.env, ASCOUT_RUNTIME_CONFIG: runtimePath, DSH_HOME: dshHome,
             DEEPSEEK_API_KEY: 'fixture-key', DEEPSEEK_BASE_URL: `http://127.0.0.1:${fake.address().port}/anthropic`, DSH_TELEMETRY_DISABLED: '1' },
         stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -117,7 +129,10 @@ def dispose(data, *, policy_config, capabilities):
             'promoted answer delivered to dsh');
         await wait(async () => (await api.input()).ready, 'control plane turn completion');
         assert.ok(ledger().some(e => e.branch_id === winner.branch_id && e.operation === 'promote' && e.status === 'applied'));
-        assert.ok(requests.some(r => JSON.stringify(r.messages).includes('policy-prediction-fixture')));
+        const policyRequests = requests.filter(r => JSON.stringify(r.messages).includes('policy-model-only'));
+        assert.deepEqual(policyRequests.map(r => r.model), ['deepseek-flash', 'fixture-text']);
+        assert.ok(policyRequests.every(r => r.max_tokens === 32 && !r.tools?.length));
+        assert.ok(!ledger().some(e => e.message === 'transcript' && JSON.stringify(e).includes('policy-model-only')));
         assert.deepEqual(await controlPlane.shutdown(), [0, null]);
         console.log('dsh Policy handshake and candidate prompt visibility passed through the control plane');
     } catch (error) {

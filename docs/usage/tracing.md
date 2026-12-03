@@ -20,7 +20,7 @@ docker run --rm --name ascout-jaeger \
 
 - `ascout.task` 从 Prompt 到首次 `task_completed`，包含控制流程和 Pi 工作。`ascout.branch.authority` 和 `ascout.branch.candidate` 显示权威执行与候选执行区间。`local=true` 标明 Pi 本地先启动的候选。
 - `ascout.policy.evaluate` 显示 Decision 名称及允许公开的结果类别。`decision=dispose` 的 `result=Promote` 表示 Policy 提议。`ascout.agent.command` 中的 `command=promote`、`result=applied` 表示 Pi 应用了命令。候选区间的 `result=promoted` 标记完整接替发生的时间。
-- `ascout.model` 和 `ascout.tool` 复用 Agent 已报告的执行时间。从模型 span 汇总 input、output、cache 和 total token 及 cost。`ascout.policy.provider` 单独记录 Policy 的模型请求，Pi 侧使用同一 SDK 的用量。外部 Rust Policy provider 进程收到 `TRACEPARENT` 和可选的 `TRACESTATE` 环境变量。
+- `ascout.model` 和 `ascout.tool` 复用 Agent 已报告的执行时间。从模型 span 汇总 input、output、cache 和 total token 及 cost。`ascout.policy.provider` 单独记录 Policy 的模型请求，并沿 Agent 控制连接关联控制面和宿主的 span；宿主记录模型客户端报告的用量。
 - `ascout.runtime.operation` 是控制面的 Runtime 请求。`ascout.runtime.tool_rpc` 与 `ascout.runtime.tool_execute` 分别显示 Pi 工具请求和 Runtime 实际执行。W3C Trace Context 经过内部连接和工作线程传递。
 - 续聊后的新 task 创建自己的 trace。
 

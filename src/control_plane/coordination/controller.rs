@@ -1,7 +1,8 @@
 
 use super::*;
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest, BlockedReason, BranchRole};
-use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ModelProviderProcess};
+use crate::control_plane::gateway::agent::Channel;
+use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability};
 use crate::control_plane::speculative_tree::{
     AcceptanceKind, BeforeActionOutcome, DispositionIntent, NotifiedResult, PartialDisposition,
     Promotion, ToolReuse, ValidationOutcome, ValidationVerdict,
@@ -671,7 +672,7 @@ impl SpeculationCoordinator {
 
 #[derive(Clone, Default)]
 pub struct SpeculationCoordinator {
-    provider: Option<Arc<ModelProviderProcess>>,
+    provider: Option<Arc<Channel>>,
     cancelled: Arc<AtomicBool>,
     // Each operation runs on its own clone, so it can return timings with its result.
     phase_timings: RefCell<Vec<Value>>,
@@ -679,9 +680,9 @@ pub struct SpeculationCoordinator {
 }
 
 impl SpeculationCoordinator {
-    pub fn with_provider(provider: ModelProviderProcess) -> Self {
+    pub(super) fn with_provider(provider: Arc<Channel>) -> Self {
         Self {
-            provider: Some(Arc::new(provider)),
+            provider: Some(provider),
             ..Self::default()
         }
     }
@@ -771,7 +772,7 @@ impl SpeculationCoordinator {
                 models: &grant.models,
                 requests: grant.max_requests,
                 complete: &mut |request, deadline| {
-                    provider.complete_cancellable(request, deadline, Some(&self.cancelled))
+                    provider.complete(request, deadline, &self.cancelled)
                 },
                 cancelled: Some(&self.cancelled),
                 timeout: Some(Duration::from_millis(grant.timeout_ms)),

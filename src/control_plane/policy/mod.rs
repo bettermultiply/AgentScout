@@ -2,10 +2,8 @@
 mod compile;
 mod decision;
 mod engine;
-mod provider;
 mod validation;
 mod worker;
-pub use provider::ModelProviderProcess;
 
 pub(crate) use compile::{EffectMode, ExactMatch, Launch, LaunchMode};
 pub use compile::{CompiledPolicy, PolicyMetric, PolicyModelGrant, PolicyRecord};

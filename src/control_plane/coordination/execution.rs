@@ -165,7 +165,6 @@ pub fn execute<Guard>(
         mut tree,
         policy,
         engine,
-        coordinator,
         policy_record,
         ..
     } = prepared;
@@ -180,6 +179,7 @@ pub fn execute<Guard>(
         let context = execution.trace_context.clone().attach();
         let (mut connection, commands) =
             execution.connect(&mut tree, runtime, launch, listener, &policy)?;
+        let coordinator = SpeculationCoordinator::with_provider(connection.model_channel());
         drop(context);
         policy_record.save(&run_dir)?;
         let _guard = before_run()?;
@@ -266,6 +266,7 @@ impl<'a> Execution<'a> {
     ) -> Result<(agent::Connection, Vec<AgentCommand>), Box<dyn std::error::Error>> {
         let command = session::start(tree, runtime, launch)?;
         let connection = listener.accept("agent", Duration::from_secs(30), policy.has_speculation_rules())?;
+        policy.confirm_models(&connection.models)?;
         let commands = session::connected(tree, policy, command)?;
         let _ = self.flush_observations(tree);
         let _ = self.publish(tree.execution_id(), false, false, "Starting Agent session…");

@@ -249,7 +249,7 @@ pub fn run(
             ));
         }
         node_args.push("--experimental-strip-types".into());
-        let mut agent_args = node_args.clone();
+        let mut agent_args = node_args;
         agent_args.extend([
             agent_entry.display().to_string(),
             socket.display().to_string(),
@@ -268,20 +268,6 @@ pub fn run(
         let node = resolve_node()?;
         let mut env = std::collections::BTreeMap::new();
         if let Some(pi_root) = pi_root {
-            let installed_provider = env::var_os("HOME").map(|home| {
-                PathBuf::from(home).join(".local/share/ascout/instrumentation/pi/policy-provider.ts")
-            });
-            let provider_entry = env::var_os("ASCOUT_POLICY_PROVIDER")
-                .map(PathBuf::from)
-                .or_else(|| installed_provider.filter(|path| path.is_file()))
-                .unwrap_or_else(|| {
-                    Path::new(env!("CARGO_MANIFEST_DIR")).join("instrumentation/pi/policy-provider.ts")
-                });
-            let mut provider_args = node_args;
-            provider_args.push(provider_entry.display().to_string());
-            if let Some(models) = &settings.models {
-                provider_args.extend(["--models".into(), models.display().to_string()]);
-            }
             env.insert("ASCOUT_PI_ROOT".into(), pi_root.display().to_string());
             if let Some(directory) = pi_agent_dir {
                 let directory = directory
@@ -289,20 +275,8 @@ pub fn run(
                     .ok_or("Pi agent directory must be UTF-8")?;
                 env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
             }
-            let policy_provider = ascout::control_plane::policy::ModelProviderProcess {
-                executable: node.clone(),
-                arguments: provider_args,
-                environment: env.clone(),
-            };
-            if execution::shutdown_requested() {
-                return Err("shutdown requested before policy provider initialization".into());
-            }
-            let configured_models = policy_provider.configured_models(prepared.required_models())?;
-            prepared.bind_runtime(&capabilities, &configured_models)?;
-            prepared.bind_policy_provider(policy_provider);
-        } else {
-            prepared.bind_runtime(&capabilities, &[])?;
         }
+        prepared.bind_runtime(&capabilities)?;
         let launch =
             prepared.agent_launch(&capabilities, node.display().to_string(), agent_args, env)?;
         let (events, receiver) = mpsc::channel();
