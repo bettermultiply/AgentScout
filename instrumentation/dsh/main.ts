@@ -1,179 +1,349 @@
 import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
+import type { Context } from '@deepseek-ai/cordis';
+import type { Agent, AgentHandle, CreateAgentOptions, ModelSelection } from '@deepseek-ai/dsh-agent';
+import type { ContentBlock, ToolCallBlock } from '@deepseek-ai/dsh-llm';
+import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-agent-default-model';
+import type {} from '@deepseek-ai/dsh-agent-loop';
+import type {} from '@deepseek-ai/dsh-commands';
+import type {} from '@deepseek-ai/dsh-session-persistence';
 import { createHost, type ProductDriver } from '../core/index.ts';
+import type { ExecutionAccess } from '../core/asc-proxy.ts';
 import { dshModules } from './installation.ts';
 import { executionProfile, registerBranch } from './execution.ts';
+import { installBoundaries, toolCalls, type Branch } from './boundaries.ts';
 
-// Structural types for the dsh API loaded from the discovered installation.
-type Text = { type: string; text?: string };
-type Prompt = { content: { type: 'text'; text: string }[]; source: { kind: 'user' } };
-type SessionEvent =
-    | { type: 'user/message'; seq: number; data: { role: string; content: Text[]; source: { kind: string } } }
-    | { type: 'assistant/message'; seq: number; data: { message: { content: Text[] } } }
-    | { type: 'turn/end'; data: { reason: { kind: string; error?: { message: string } } } };
-type AgentHandle = {
-    agent: {
-        followup(message: unknown): void;
-        cancel(cause: { kind: 'user' }): void;
-        whenIdle(): Promise<void>;
-    };
-    dispose(): Promise<void>;
-};
-type Model = { provider: string; model: string };
-type Context = {
-    agentDefaultModel: { currentSelection(): Model };
-    agents: {
-        create(options: {
-            sessionId: string;
-            meta: { cwd: string };
-            agentOptions: Model;
-        }): Promise<AgentHandle>;
-    };
-    on(name: 'session/event', listen: (session: { id: string }, event: SessionEvent) => void): void;
-    sessionPersistence: { stat(id: string): Promise<{ location?: { path?: string } } | undefined> };
-};
-
-const { positionals: [socketPath, agentId = 'agent'], values } = parseArgs({
-    allowPositionals: true,
-    options: { model: { type: 'string' } },
-});
-if (!socketPath) throw Error('dsh instrumentation requires an Agent socket path');
-let agentOptions: Model | undefined;
-if (values.model) {
-    const slash = values.model.indexOf('/');
-    if (slash < 1 || slash === values.model.length - 1) throw Error('--model must use provider/model syntax');
-    agentOptions = { provider: values.model.slice(0, slash), model: values.model.slice(slash + 1) };
+declare module '@deepseek-ai/dsh-llm' {
+    interface MessageSourceMap {
+        'plugin:ascout-notification': { kind: 'plugin:ascout-notification' };
+    }
 }
 
+type ToolResult = Extract<SessionEvent, { type: 'tool/result' }>;
+type LiveBranch = Branch & { sessionId: string; handle: AgentHandle; unregister(): void };
+type Command = Parameters<ProductDriver['handle']>[0];
+
+function modelSelection(value: string, reasoningEffort?: unknown): ModelSelection {
+    const slash = value.indexOf('/');
+    if (slash < 1 || slash === value.length - 1) throw Error('Model must use provider/model syntax');
+    return { provider: value.slice(0, slash), model: value.slice(slash + 1),
+        ...(typeof reasoningEffort === 'string' ? { reasoningEffort: reasoningEffort as ModelSelection['reasoningEffort'] } : {}) };
+}
+
+const { positionals: [socketPath, agentId = 'agent'], values } = parseArgs({
+    allowPositionals: true, options: { model: { type: 'string' } },
+});
+if (!socketPath) throw Error('dsh instrumentation requires an Agent socket path');
+const requestedModel = values.model === undefined ? undefined : modelSelection(values.model);
 const taskId = process.env.ASCOUT_TASK_ID ?? '';
 const host = createHost({ socketPath, agentId, taskId, serviceName: 'ascout-dsh' });
+const { ascProxy, access, report } = host;
 const modules = dshModules();
-const [{ runProfile }, { initProfile, resolveProfileDir, loadLayeredEnv }, { createUserMessage }] = await Promise.all([
-    modules.profileBoot(),
-    modules.load('@deepseek-ai/dsh-app-boot'),
-    modules.load('@deepseek-ai/dsh-llm/message'),
+const [{ runProfile }, { initProfile, resolveProfileDir, loadLayeredEnv }, messages, sessions] = await Promise.all([
+    modules.profileBoot(), modules.load('@deepseek-ai/dsh-app-boot'),
+    modules.load('@deepseek-ai/dsh-llm/message') as Promise<typeof import('@deepseek-ai/dsh-llm/message')>,
+    modules.load('@deepseek-ai/dsh-session', '@deepseek-ai/dsh-agent') as Promise<typeof import('@deepseek-ai/dsh-session')>,
 ]);
+const { createUserMessage, createToolResultMessage } = messages;
+const { SessionId, SessionSeq, SessionLogOffset, buildForkSeed } = sessions;
 const profile = 'ascout';
 const environment = loadLayeredEnv('dsh');
 initProfile(resolveProfileDir(profile), ['@deepseek-ai/dsh-base']);
-const overlay = executionProfile(host.ascProxy, taskId, modules);
+const overlay = executionProfile(ascProxy, taskId, modules, host.toolContext);
 type Profile = { ctx: Context; shutdown: { shutdown(code: number): Promise<void> } };
 const { ctx, shutdown }: Profile = await runProfile({ environment, profile, patchFiles: [overlay.path], args: [] })
     .catch((error: unknown) => { overlay.dispose(); throw error; });
-
-let branch: { id: string; sessionId: string; cwd: string; handle: AgentHandle; unregister(): void } | undefined;
+const registry = ctx.get('agents')!;
+const persistence = ctx.get('sessionPersistence')!;
+const branches = new Map<string, LiveBranch>();
+const bySession = new Map<string, LiveBranch>();
+const setups = new Map<string, AbortController>();
+const cancelled = new Set<string>();
+const yieldCandidates = new Map<string, string>();
+let authority: LiveBranch | undefined;
 let reference: (NonNullable<ReturnType<ProductDriver['sessionReference']>> & { driver: 'dsh' }) | undefined;
+const placeholder = createUserMessage({ content: [],
+    source: { kind: 'runtime-context' } as unknown as Parameters<typeof createUserMessage>[0]['source'] });
+const emit = (id: string, message: string, fields = {}) => report({ ...fields, branch_id: id, message });
+
+installBoundaries(ctx, host, taskId, agent => bySession.get(agent.session.id), id => bySession.get(id),
+    branch => branch === authority, branch => branch === authority && [...yieldCandidates.values()].includes(branch.id), placeholder);
+
+function appendNotification(branch: LiveBranch, notification: unknown) {
+    if (typeof notification !== 'string' || !notification.trim()) throw Error('Invalid notification');
+    const message = createUserMessage({ content: [{ type: 'text', text: notification }],
+        source: { kind: 'plugin:ascout-notification' } });
+    branch.handle.agent.session.append('user/message', message, { surfaceOp: 'append' });
+}
 
 ctx.on('session/event', (session, event) => {
-    if (session.id !== branch?.sessionId) return;
-    const branch_id = branch.id;
-    if (event.type === 'user/message') {
-        if (event.data.source.kind === 'user') {
-            host.track(host.report({ message: 'transcript', branch_id, entry: event.data, session_entry_id: String(event.seq) }));
-        }
-    } else if (event.type === 'assistant/message') {
-        const { message } = event.data;
-        const text = message.content.filter(block => block.type === 'text').map(block => block.text).join('');
-        if (text) host.track(host.report({ message: 'output', branch_id, text }));
-        host.track(host.report({ message: 'transcript', branch_id, entry: message, session_entry_id: String(event.seq) }));
+    const branch = bySession.get(session.id);
+    if (!branch) return;
+    if (event.type === 'user/message' && event.data.source.kind === 'user') {
+        host.track(emit(branch.id, 'transcript', { entry: event.data, session_entry_id: String(event.seq) }));
+    } else if (event.type === 'assistant/message' || event.type === 'tool/result') {
+        host.track(emit(branch.id, 'transcript', { entry: event.data.message, session_entry_id: String(event.seq) }));
     } else if (event.type === 'turn/end') {
         const { reason } = event.data;
         if (reason.kind === 'error' || reason.kind === 'blocked') {
-            host.track(host.report({ message: 'turn_failed', branch_id, reason: reason.error?.message ?? reason.kind }));
+            host.track(emit(branch.id, 'turn_failed', { reason: reason.kind === 'error' ? reason.error.message : reason.kind }));
         }
-        host.track(host.report({ message: 'turn_completed', branch_id }));
+        branch.checkpoints.clear();
+        host.track(emit(branch.id, 'turn_completed'));
+        if (branch === authority) host.track(updateReference(branch));
     }
 });
 
-function prompt(branchId: string, text: unknown) {
-    if (!branch || branch.id !== branchId) throw Error('Only the authority accepts user input');
-    if (typeof text !== 'string') throw Error('Expected a text prompt');
-    const input: Prompt = { content: [{ type: 'text', text }], source: { kind: 'user' } };
-    branch.handle.agent.followup(createUserMessage(input));
+async function updateReference(branch: LiveBranch) {
+    const file = (await persistence.stat(SessionId(branch.sessionId)))?.location?.path;
+    if (file && branch === authority) reference = { file, id: branch.sessionId, cwd: branch.cwd, driver: 'dsh' };
 }
 
-async function closeBranch(branchId: string) {
-    const current = branch;
-    if (!current || current.id !== branchId) return;
-    try { await current.handle.dispose(); }
-    finally { current.unregister(); branch = undefined; }
-    const file = (await ctx.sessionPersistence.stat(current.sessionId))?.location?.path;
-    if (file) reference = { file, id: current.sessionId, cwd: current.cwd, driver: 'dsh' };
+function prompt(branchId: string, text: unknown) {
+    if (authority?.id !== branchId || !branches.has(branchId)) throw Error('Only the authority accepts user input');
+    if (typeof text !== 'string') throw Error('Expected a text prompt');
+    authority.handle.agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }));
+}
+
+async function createBranch(command: Command, options: Omit<CreateAgentOptions, 'sessionId' | 'meta'>,
+    state: Partial<Pick<Branch, 'continueStep' | 'continuationAction' | 'predictedCalls'>> = {}) {
+    const id = command.branch_id;
+    if (typeof command.workspace !== 'string' || branches.has(id)) throw Error('Branch requires a unique id and a workspace');
+    const cwd = command.workspace;
+    const sessionId = SessionId(randomUUID());
+    const unregister = registerBranch(sessionId, { id, cwd });
+    try {
+        const handle = await registry.create({ ...options, sessionId, meta: { cwd, isSeeded: options.seed !== undefined } });
+        if (host.closing || cancelled.has(id) || options.signal?.aborted) {
+            await handle.dispose();
+            throw Error('Branch creation cancelled');
+        }
+        const branch: LiveBranch = { id, sessionId, cwd, handle, unregister,
+            checkpoints: new Map(), continueStep: false, ...state };
+        branches.set(id, branch);
+        bySession.set(sessionId, branch);
+        return branch;
+    } catch (error) { unregister(); throw error; }
+}
+
+async function started(branch: LiveBranch) {
+    for (const message of ['branch_created', 'branch_started', 'branch_ready']) await emit(branch.id, message);
+}
+
+function resultFor(agent: Agent, call: ToolCallBlock, signal: AbortSignal): Promise<ToolResult> {
+    signal.throwIfAborted();
+    const matches = (event: SessionEvent): event is ToolResult => event.type === 'tool/result' && event.data.message.source.callId === call.id;
+    const result = agent.session.snapshotEvents().findLast(matches);
+    if (result) return Promise.resolve(result);
+    return new Promise((resolve, reject) => {
+        const cleanup = () => { off(); signal.removeEventListener('abort', abort); };
+        const abort = () => { cleanup(); reject(signal.reason); };
+        const off = ctx.on('session/event', (session, event) => {
+            if (session !== agent.session) return;
+            if (matches(event)) { cleanup(); resolve(event); }
+            else if (event.type === 'turn/end') { cleanup(); reject(Error('Parent turn ended before its sibling tool result')); }
+        });
+        signal.addEventListener('abort', abort, { once: true });
+    });
+}
+
+function predictedResult(prediction: unknown): { content: ContentBlock[]; isError: boolean } {
+    const body = prediction as { content?: unknown; isError?: boolean } | null;
+    const raw = body?.content ?? (Array.isArray(prediction) ? prediction : [prediction]);
+    if (Array.isArray(raw) && raw.every(block => block?.type === 'text' && typeof block.text === 'string'
+        || block?.type === 'image' && block.attachment)) return { content: raw, isError: body?.isError ?? false };
+    return { content: [{ type: 'text', text: typeof prediction === 'string' ? prediction : JSON.stringify(prediction) }],
+        isError: body?.isError ?? false };
+}
+
+async function startCandidate(command: Command) {
+    const id = command.branch_id;
+    const parent = command.parent_branch_id && branches.get(command.parent_branch_id);
+    const operation = command.operation_id;
+    const checkpoint = parent && operation ? parent.checkpoints.get(operation) : undefined;
+    const token = command.checkpoint as Partial<NonNullable<typeof checkpoint>['token']> | undefined;
+    if (!parent || !operation || !checkpoint || token?.adapter !== 'dsh' || token.kind !== 'checkpoint'
+        || token.opaqueId !== checkpoint.token.opaqueId || cancelled.has(id) || host.closing) throw Error('Candidate checkpoint unavailable');
+    const controller = new AbortController();
+    setups.set(id, controller);
+    await access.control(command);
+    if (command.allow_promote === false) yieldCandidates.set(id, parent.id);
+    try {
+        const log = [...checkpoint.events];
+        const agent = parent.handle.agent;
+        const prediction = command.prediction as { kind?: string; tool_calls?: { name: string; arguments: unknown }[] } | undefined;
+        const predictedCalls = prediction?.kind === 'predicted_tool_calls' ? prediction.tool_calls?.map((call, index): ToolCallBlock => ({
+            type: 'tool-call', name: call.name, id: `pred-${id}-${index}` as ToolCallBlock['id'], arguments: JSON.stringify(call.arguments),
+        })) : undefined;
+        if (prediction?.kind === 'predicted_tool_calls' && !predictedCalls?.length) throw Error('Missing predicted tool calls');
+        if (prediction != null && !predictedCalls) {
+            const assistant = log.findLast(event => event.type === 'assistant/message');
+            if (!assistant) throw Error('Missing tool checkpoint');
+            const calls = toolCalls(assistant.data.message.content);
+            if (!calls.some(call => call.id === operation && call.name === command.tool_name)) throw Error('Invalid tool checkpoint');
+            const results = await Promise.all(calls.map(async call => {
+                if (log.some(event => event.type === 'tool/result' && event.seq > assistant.seq && event.data.message.source.callId === call.id)) return;
+                if (call.id !== operation) return (await resultFor(agent, call, controller.signal)).data;
+                const result = predictedResult(prediction);
+                return { turn: assistant.data.turn, step: assistant.data.step, message: createToolResultMessage({
+                    ...result, callId: call.id, content: [...checkpoint.prefix?.content ?? [], ...result.content],
+                }) };
+            }));
+            for (const data of results) if (data) log.push({ type: 'tool/result', seq: SessionSeq(log.length),
+                time: Date.now(), data, surfaceOp: 'append' });
+        }
+        const seed = buildForkSeed(log, SessionSeq(log.length - 1));
+        const selection = agent.model.current()!;
+        const options = command.model_options as { model?: string; thinking?: string; candidate_guidance?: string } | undefined;
+        const branch = await createBranch(command, { seed, inheritedEventCount: SessionLogOffset(log.length),
+            agentOptions: selection, signal: controller.signal }, { continueStep: true,
+            continuationAction: prediction == null ? operation : undefined, predictedCalls });
+        if (options?.model || options?.thinking) branch.handle.agent.model.select(modelSelection(
+            options.model ?? `${selection.provider}/${selection.model}`, options.thinking ?? selection.reasoningEffort));
+        if (options?.candidate_guidance) appendNotification(branch, options.candidate_guidance);
+        await started(branch);
+        for (const event of log.slice(checkpoint.events.length)) if (event.type === 'tool/result') {
+            await emit(id, 'transcript', { entry: event.data.message, session_entry_id: String(event.seq) });
+        }
+        if (!controller.signal.aborted && !host.closing) branch.handle.agent.followup(placeholder);
+    } catch (error) {
+        await closeBranch(id);
+        await access.control({ command: 'cleanup', branch_id: id });
+        yieldCandidates.delete(id);
+        if (!controller.signal.aborted) throw error;
+    } finally { setups.delete(id); }
+}
+
+function cancelPending(id?: string, terminal = false) {
+    if (id !== undefined && terminal) cancelled.add(id);
+    for (const [branch, setup] of setups) if (id === undefined || id === branch) setup.abort();
+    for (const branch of branches.values()) if (id === undefined || id === branch.id) {
+        branch.handle.agent.cancel({ kind: 'user' });
+        access.actions.cancel(branch.id);
+    }
+}
+
+async function closeBranch(id: string) {
+    const branch = branches.get(id);
+    if (!branch) return;
+    try {
+        await branch.handle.dispose();
+        if (branch === authority) await updateReference(branch);
+    } finally {
+        branch.unregister();
+        bySession.delete(branch.sessionId);
+        branches.delete(id);
+    }
 }
 
 const driver: ProductDriver = {
-    capabilities: {
-        preExecutionInterception: false,
-        localDecisionEvaluation: false,
-        modelInferencePreExecutionInterception: false,
-        subagentPreExecutionInterception: false,
-        checkpointContinuation: false,
-        independentCandidateSession: false,
-        cancelCompletion: true,
-        toolResultInjection: false,
-    },
+    capabilities: { preExecutionInterception: true, localDecisionEvaluation: true, modelInferencePreExecutionInterception: true,
+        subagentPreExecutionInterception: false, checkpointContinuation: true, independentCandidateSession: true,
+        cancelCompletion: true, toolResultInjection: true },
     sessionReference: () => reference,
     async handle(command) {
-        const branch_id = command.branch_id;
+        const id = command.branch_id;
+        const branch = branches.get(id);
+        if (command.command !== 'start_candidate' && command.command !== 'promote') await access.control(command);
         switch (command.command) {
             case 'start_branch': {
-                if (branch || command.role !== 'authority' || typeof command.workspace !== 'string') {
-                    throw Error('dsh requires one authority branch with a workspace');
-                }
-                const cwd = command.workspace;
-                const sessionId = randomUUID();
-                const unregister = registerBranch(sessionId, { id: branch_id, cwd });
-                try {
-                    const handle = await ctx.agents.create({
-                        sessionId, meta: { cwd }, agentOptions: agentOptions ?? ctx.agentDefaultModel.currentSelection(),
-                    });
-                    branch = { id: branch_id, sessionId, cwd, handle, unregister };
-                } catch (error) {
-                    unregister();
-                    throw error;
-                }
-                await host.report({ message: 'branch_created', branch_id });
-                await host.report({ message: 'branch_started', branch_id });
-                await host.report({ message: 'branch_ready', branch_id });
-                if (command.prompt && !host.closing) prompt(branch_id, command.prompt);
+                if (authority || command.role !== 'authority') throw Error('Expected initial authority');
+                authority = await createBranch(command, { agentOptions: requestedModel ?? ctx.get('agentDefaultModel')!.currentSelection() });
+                await started(authority);
+                await emit(id, 'commands_listed', { request_id: 'startup', commands: ctx.get('commands')?.list(authority.handle.agent) ?? [] });
+                if (command.prompt && !host.closing) prompt(id, command.prompt);
                 return;
             }
-            case 'prompt':
-                if (!host.closing) prompt(branch_id, command.prompt);
-                return;
-            case 'abort':
-                if (branch?.id === branch_id) {
-                    branch.handle.agent.cancel({ kind: 'user' });
-                    await branch.handle.agent.whenIdle();
+            case 'start_candidate': return startCandidate(command);
+            case 'prompt': if (!host.closing) prompt(id, command.prompt); return;
+            case 'pause': case 'resume': case 'local_policy': return;
+            case 'resolve_pending': {
+                const outcome = command.outcome as { phase: string; notification?: unknown; yield_candidate?: string } | undefined;
+                if (outcome?.phase === 'execute' && command.operation_id) access.actions.release(id, command.operation_id);
+                if (branch && (outcome?.phase === 'continue' || outcome?.phase === 'notify')) {
+                    if (outcome.yield_candidate) yieldCandidates.set(outcome.yield_candidate, id);
+                    if (outcome.notification !== undefined) appendNotification(branch, outcome.notification);
+                    if (outcome.phase === 'continue') access.gate.release(id, 'result_arbitration', command.operation_id);
                 }
                 return;
-            case 'cleanup':
-                await closeBranch(branch_id);
-                await host.report({ message: 'agent_session_released', branch_id });
-                await host.report({ message: 'branch_released', branch_id });
+            }
+            case 'prepare_acceptance': {
+                const parent = command.authority_branch_id as string;
+                if (!branch || id === parent || !branches.has(parent) || cancelled.has(id) || cancelled.has(parent)) throw Error('Acceptance sessions unavailable');
+                if (command.part || command.reuse_tool_result) throw Error('dsh requires full acceptance');
+                if (command.target_suspended) {
+                    if (![parent, id].every(owner => access.gate.has(owner, 'acceptance'))) throw Error('Acceptance pause missing');
+                } else {
+                    if ([parent, id].some(owner => access.gate.has(owner, 'acceptance'))) throw Error('Acceptance already pending');
+                    for (const owner of [parent, id]) access.gate.block(owner, 'acceptance');
+                }
+                return;
+            }
+            case 'cancel_acceptance': access.gate.release(id, 'acceptance'); return;
+            case 'promote': {
+                const parent = branches.get(command.parent_branch_id ?? authority?.id ?? '');
+                if (!branch || !parent || branch === parent || cancelled.has(id) || cancelled.has(parent.id)
+                    || yieldCandidates.has(id) || command.part) throw Error('Promotion sessions unavailable');
+                if (command.reuse_parent_environment) {
+                    if (parent !== authority) throw Error('Parent environment handoff unavailable');
+                    ascProxy.transfer(parent.id, id);
+                } else if (command.execution_access) {
+                    const execution = command.execution_access as ExecutionAccess;
+                    if (![parent.id, id].every(owner => access.gate.has(owner, 'acceptance'))
+                        || ascProxy.environmentId(parent.id) !== execution.environment_id) throw Error('Full acceptance target mismatch');
+                    ascProxy.unbind(parent.id);
+                    ascProxy.bind(id, execution);
+                }
+                const replacesAuthority = parent === authority;
+                if (replacesAuthority) {
+                    authority = branch;
+                    const selection = parent.handle.agent.model.current();
+                    if (selection) branch.handle.agent.model.select(selection);
+                }
+                await access.control({ ...command, parent_branch_id: parent.id });
+                host.promote(id, parent.id, replacesAuthority);
+                if (command.notification !== undefined) {
+                    try { appendNotification(branch, command.notification); }
+                    catch (error) { await emit(id, 'adapter_capability_gap', { capability: 'notification', status: 'failed', reason: String(error) }); }
+                }
+                if (replacesAuthority) await updateReference(branch);
+                return;
+            }
+            case 'abort':
+                cancelPending(id);
+                await Promise.all([ascProxy.cancel(id), branch?.handle.agent.whenIdle()]);
+                await host.finishActions(id, 'cancelled');
+                return;
+            case 'discard': case 'cleanup':
+                cancelPending(id, true);
+                yieldCandidates.delete(id);
+                await host.waitForSetup(id);
+                if (command.command === 'cleanup') await closeBranch(id);
+                else await branch?.handle.agent.whenIdle();
+                await host.finishActions(id, 'cancelled');
+                if (command.command === 'cleanup') {
+                    await emit(id, 'agent_session_released');
+                    await emit(id, 'branch_released');
+                }
                 return;
             case 'get_commands':
-                await host.report({ message: 'commands_listed', branch_id, request_id: command.request_id, commands: [] });
+                if (authority) await emit(authority.id, 'commands_listed', { request_id: command.request_id,
+                    commands: ctx.get('commands')?.list(authority.handle.agent) ?? [] });
                 return;
-            case 'local_policy':
-                return;
-            default:
-                throw Error(`Unsupported dsh command: ${command.command}`);
+            default: throw Error(`Unsupported dsh command: ${command.command}`);
         }
     },
-    cancelPending(branchId) {
-        if (branch && (branchId === undefined || branchId === branch.id)) branch.handle.agent.cancel({ kind: 'user' });
-    },
-    async abortSessions() { await branch?.handle.agent.whenIdle(); },
-    branches: () => branch ? [branch.id] : [],
+    cancelPending,
+    abortSessions: () => Promise.allSettled([...branches.values()].map(branch => branch.handle.agent.whenIdle())),
+    branches: () => branches.keys(),
     closeBranch,
     close() {},
 };
 
 let status = 1;
-try {
-    status = await host.run(driver);
-} finally {
+try { status = await host.run(driver); }
+finally {
     try { await shutdown.shutdown(status); }
     finally { overlay.dispose(); }
 }

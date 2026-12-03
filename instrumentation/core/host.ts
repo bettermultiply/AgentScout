@@ -22,7 +22,7 @@ export interface ProductDriver {
     sessionReference(): SessionReference | undefined;
     handle(command: Command): Promise<void>;
     // Cancellation must unblock any pending product input before the queue drains.
-    cancelPending(branch?: string): void;
+    cancelPending(branch?: string, terminal?: boolean): void;
     abortSessions(): Promise<unknown>;
     branches(): Iterable<string>;
     closeBranch(branch: string): Promise<void>;
@@ -185,7 +185,12 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                     ascProxy.completeBinding(branch, outcome.execution_access);
                 } else {
                     try {
-                        await driver.handle(command);
+                        if (name === 'discard') {
+                            const results = await Promise.allSettled([driver.handle(command), ascProxy.cancel(branch)]);
+                            for (const result of results) if (result.status === 'rejected') throw result.reason;
+                        } else {
+                            await driver.handle(command);
+                        }
                     } catch (error) {
                         if (name === 'start_branch' || name === 'start_candidate') ascProxy.unbind(branch);
                         throw error;
@@ -243,7 +248,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 const cancels = !old && !stale(command) && cancellationCommands.has(command.command);
                 // Release waits before draining work which may itself be waiting for them.
                 const resume = cancels ? ascProxy.cancelBinding(command.branch_id, command.command !== 'abort') : undefined;
-                if (cancels) driver.cancelPending(command.branch_id);
+                if (cancels) driver.cancelPending(command.branch_id, command.command !== 'abort');
                 const dispatch = async () => {
                     try {
                         return await telemetry.command(command.command, wire.payload.trace_context, () => apply(command));
