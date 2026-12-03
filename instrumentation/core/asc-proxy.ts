@@ -1,8 +1,17 @@
 import {connect} from 'node:net';
 import { carrier } from './telemetry.ts';
 import {executionMessages, operationBody, writeExecution} from './execution-wire.ts';
-type Access = {transport:string;address:string;environment_id:string};
+export type ExecutionAccess = {transport:string;address:string;environment_id:string};
+type Binding = {
+    requested: boolean;
+    cancelling: number;
+    waiters: Set<(error?: unknown) => void>;
+};
 export class AscProxy {
+    private readonly requestEnvironment?: (branch: string) => Promise<void>;
+    constructor(requestEnvironment?: (branch: string) => Promise<void>) {
+        this.requestEnvironment = requestEnvironment;
+    }
     phase?: (payload: Record<string, unknown>) => void;
     private control?:ReturnType<typeof connect>;
     private outgoing=Promise.resolve();
@@ -37,22 +46,91 @@ export class AscProxy {
         if(buffer.length)throw Error('Truncated control frame');
     }
     async close(){await this.outgoing;const socket=this.control;if(socket&&!socket.destroyed)await new Promise<void>(resolve=>socket.end(resolve))}
-    private accesses=new Map<string,Access>();
+    private accesses=new Map<string,ExecutionAccess>();
+    private bindings = new Map<string, Binding>();
+    private closing = false;
     private active=new Map<string,{accepted:Promise<void>;cancel?:Promise<unknown>}>();
     private sequences=new Map<string,number>();
     private operationSequence=0;
     private generations=new Map<string,number>();
     private cancelling=new Map<string,Promise<void>>();
-    bind(branch:string,access:Access|undefined){if(access)this.accesses.set(branch,access)}
-    unbind(branch:string){this.accesses.delete(branch)}
+    start(branch: string, access: ExecutionAccess | null | undefined, onDemand: boolean) {
+        if (this.closing) return;
+        if (onDemand && !access && !this.bindings.has(branch)) {
+            this.bindings.set(branch, {requested: false, cancelling: 0, waiters: new Set()});
+        }
+        if (access) this.bind(branch, access);
+    }
+    bind(branch: string, access: ExecutionAccess | null | undefined) {
+        if (access) this.accesses.set(branch, access);
+        this.finishBinding(branch);
+    }
+    completeBinding(branch: string, access: ExecutionAccess | null | undefined) {
+        // A reply may arrive after the branch was discarded or inherited its parent's access.
+        if (this.bindings.has(branch)) this.bind(branch, access);
+    }
+    unbind(branch: string) {
+        this.cancelBinding(branch, true);
+        this.accesses.delete(branch);
+    }
     transfer(from:string,to:string){
         const access=this.accesses.get(from);
-        if(!access)throw Error('Parent execution access missing');
-        this.accesses.set(to,access);
-        this.accesses.delete(from);
+        if (!access || !this.bindings.has(to)) throw Error('Parent environment handoff unavailable');
+        this.unbind(from);
+        this.bind(to, access);
     }
-    has(branch:string){return this.accesses.has(branch)}
-    private async request(access: Access, operation: string, command: string, extra: Record<string, unknown> = {}, accepted?: () => void, output?: (value: any) => void): Promise<any> {
+    environmentId(branch: string) { return this.accesses.get(branch)?.environment_id; }
+
+    async ensureEnvironment(branch: string, signal?: AbortSignal) {
+        signal?.throwIfAborted();
+        if (this.closing) throw Error('Branch execution interrupted');
+        if (this.accesses.has(branch)) return;
+        const binding = this.bindings.get(branch);
+        const request = this.requestEnvironment;
+        if (binding && request) {
+            if (binding.cancelling) throw Error('Environment binding cancelled');
+            await new Promise<void>((resolve, reject) => {
+                const finish = (error?: unknown) => {
+                    binding.waiters.delete(finish);
+                    signal?.removeEventListener('abort', abort);
+                    if (error === undefined) resolve(); else reject(error);
+                };
+                const abort = () => finish(signal?.reason);
+                signal?.addEventListener('abort', abort, {once: true});
+                binding.waiters.add(finish);
+                if (!binding.requested) {
+                    binding.requested = true;
+                    void request(branch).catch(error => {
+                        if (this.bindings.get(branch) === binding) this.finishBinding(branch, error);
+                    });
+                }
+            });
+        }
+        signal?.throwIfAborted();
+        if (this.closing || !this.accesses.has(branch)) throw Error('Branch execution access missing');
+    }
+    private finishBinding(branch: string, error?: unknown) {
+        const binding = this.bindings.get(branch);
+        this.bindings.delete(branch);
+        for (const finish of binding?.waiters ?? []) finish(error);
+    }
+    cancelBinding(branch: string, terminal: boolean) {
+        const binding = this.bindings.get(branch);
+        if (!binding) return;
+        const error = Error('Environment binding cancelled');
+        if (terminal) {
+            this.finishBinding(branch, error);
+            return;
+        }
+        binding.cancelling++;
+        for (const finish of binding.waiters) finish(error);
+        return () => { binding.cancelling--; };
+    }
+    stopBindings() {
+        this.closing = true;
+        for (const branch of this.bindings.keys()) this.cancelBinding(branch, true);
+    }
+    private async request(access: ExecutionAccess, operation: string, command: string, extra: Record<string, unknown> = {}, accepted?: () => void, output?: (value: any) => void): Promise<any> {
         if (access.transport !== 'unix-json-lines') throw Error('Branch execution access missing or unsupported');
         const request = { ...extra, command, operation_id: operation, environment_id: access.environment_id, trace_context: carrier() };
         let parts: Uint8Array[] | undefined;
@@ -86,6 +164,7 @@ export class AscProxy {
     }
     async execute(branch:string,operation:string,tool:string,args:unknown,context:unknown,signal?:AbortSignal,output?:(value:any)=>void,environmentOperation?:string){
         if(signal?.aborted)throw Error('Tool cancelled before execution');
+        if (!this.accesses.has(branch) || this.closing) await this.ensureEnvironment(branch, signal);
         const access = this.accesses.get(branch);
         if (!access) throw Error('Branch execution access missing');
         const environment = access.environment_id;
@@ -151,7 +230,7 @@ export class AscProxy {
         this.cancelling.set(environment,cancellation);
         try{await cancellation}finally{this.cancelling.delete(environment)}
     }
-    private async cancelEnvironment(access:Access){
+    private async cancelEnvironment(access:ExecutionAccess){
         const environment=access.environment_id;
         // Cancellation needs admission first. Environment drain covers interrupted cancels.
         await Promise.allSettled([...this.active].map(async([identity,active])=>{

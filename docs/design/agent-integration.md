@@ -28,6 +28,7 @@ ASC-Proxy 是 Instrumentation 进程内的受管 Unix socket 客户端（不是�
 2. **独立 Runtime 执行连接**：使用 control plane 交付的执行访问信息，按 `environment_id` 与 `operation_id` 向目标环境端点直连发起 `read_file`、`write_file`、`replace_text`（目标内存全量检查匹配后原子落盘）、`list_directory`、`exec` 及 backend 声明工具。
 
 **执行连接边界**：
+- 未绑定环境的候选可先运行；首次触及受管环境操作时，通用宿主请求环境，ASC-Proxy 暂停同一分支的相关操作直到绑定完成。分支中止、丢弃、关闭或宿主退出时取消挂起的等待。
 - 同 Environment 内受管 `write_file`/`replace_text` 按解析后的 `canonical path` 串行队列执行（`exec` 内部任意写不在该队列约束内）。
 - 执行端以 `generation` 与共同准入边界协调 Branch 取消与新操作：取消立即关闭准入并推进 `generation`，等待活跃操作终态与后台写者排空（`drain`）完成后才允许新 generation 进入，确保延迟旧请求无法在清理后复活。
 - 取消必须等待 backend 返回确定终态，不以本地等待结束替代。

@@ -71,7 +71,6 @@ const args = process.argv.slice(2);
 const socketPath = args.shift();
 const agentId = args.shift() ?? 'agent';
 const taskId = process.env.ASCOUT_TASK_ID ?? '';
-const environments=new Map<string,string>();
 const executionResults=new Map();
 type ToolReuse = {
     source_action_id: string;
@@ -199,7 +198,6 @@ async function stopSession(branch) {
     modelForks.delete(branch);
     acceptanceInputs.delete(branch);
     partialDeliveries.delete(branch);
-    ascProxy.unbind(branch);
     tree.stop(branch);
     for (const records of [checkpoints, reusedToolResults, executionResults]) {
         for (const id of records.keys()) if (JSON.parse(id)[0] === branch) records.delete(id);
@@ -510,10 +508,10 @@ function install(session,branch) {
         if(cancelled.has(branch))throw Error('Tool cancelled');
         const hookKey=key(branch,context.toolCall.id);
         try {
-        await gate.waitUntilClear(branch, signal, 'tool', ['environment_binding', 'rebalanced', 'extent_reached', 'effect_gate']);
-        if(gate.has(branch, 'environment_binding')) await report({message:'environment_requested',branch_id:branch});
         await gate.waitUntilClear(branch, signal, 'tool', ['rebalanced', 'extent_reached', 'effect_gate']);
-        if(cancelled.has(branch)||!ascProxy.has(branch))throw Error('Candidate execution unavailable');
+        await ascProxy.ensureEnvironment(branch, signal);
+        await gate.waitUntilClear(branch, signal, 'tool', ['rebalanced', 'extent_reached', 'effect_gate']);
+        if(cancelled.has(branch)||host.closing)throw Error('Candidate execution unavailable');
         const previous=await before?.(context,signal);
         if(previous?.block||signal?.aborted)return previous;
         let saved, checkpoint;
@@ -806,8 +804,6 @@ async function handle(command) {
         case 'local_policy':
             return;
         case 'start_branch': {
-            environments.set(branch,command.environment_id);
-            ascProxy.bind(branch,command.execution_access);
             if(command.role==='authority'){authority=branch;tree.adoptAuthority(branch)}
             const manager=tree.createBranch(branch,command.workspace,tree.manager,nativeReference ? nativeTail : tree.tail(branch)??tree.manager.getLeafId());
             const {session}=await createAgentSession({...filesystemToolSelection,cwd:command.workspace,sessionManager:manager,model,modelRuntime,thinkingLevel,customTools:tools(branch),beforeModelInference:(modelValue,context,signal)=>beforeModelInference(branch,modelValue,context,signal)});
@@ -833,12 +829,6 @@ async function handle(command) {
             return;
         }
         case 'start_candidate': {
-            if (command.environment_id != null) {
-                environments.set(branch,command.environment_id);
-                ascProxy.bind(branch,command.execution_access);
-            } else {
-                gate.block(branch, 'environment_binding', undefined, 'tool');
-            }
             if (command.allow_promote === false) yieldCandidates.set(branch,command.parent_branch_id);
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
             if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its parent and registered checkpoint');
@@ -969,12 +959,6 @@ async function handle(command) {
         case 'resolve_pending': {
             if (['suspend', 'deny', 'split_execute'].includes(command.outcome?.phase)) return;
             if(command.outcome===undefined)return;
-            if(command.outcome?.phase==='bind_environment'){
-                environments.set(branch,command.outcome.environment_id);
-                ascProxy.bind(branch,command.outcome.execution_access);
-                gate.release(branch, 'environment_binding');
-                return;
-            }
             if(command.outcome?.phase==='execute'){
                 const actionKey=key(branch,command.operation_id);
                 const checkpoint=checkpoints.get(actionKey);
@@ -1066,7 +1050,6 @@ async function handle(command) {
                 await access.control({command:'promote',branch_id:branch});
             }
             gate.release(branch, 'acceptance');
-            if(branch===authority&&ascProxy.has(branch)) gate.release(branch, 'environment_binding');
             return;
         case 'promote': {
             if(cancelled.has(branch)||!sessions.has(branch))throw Error('Branch unavailable');
@@ -1099,21 +1082,15 @@ async function handle(command) {
                 return;
             }
             if (command.reuse_parent_environment) {
-                if(parent!==authority||!gate.has(branch, 'environment_binding')||!environments.has(parent))throw Error('Parent environment handoff unavailable');
+                if(parent!==authority)throw Error('Parent environment handoff unavailable');
                 ascProxy.transfer(parent,branch);
-                gate.release(branch, 'environment_binding');
-                environments.set(branch,environments.get(parent));
-                environments.delete(parent);
-                const inputs=acceptanceInputs.get(parent);
-                if(inputs?.length)acceptanceInputs.set(branch,[...inputs,...(acceptanceInputs.get(branch)??[])]);
-                acceptanceInputs.delete(parent);
             } else if (command.execution_access) {
                 if (!gate.has(branch, 'acceptance') || !gate.has(parent, 'acceptance')) throw Error('Full acceptance pause missing');
-                if (environments.get(parent) !== command.execution_access.environment_id) throw Error('Full acceptance target mismatch');
+                if (ascProxy.environmentId(parent) !== command.execution_access.environment_id) throw Error('Full acceptance target mismatch');
                 ascProxy.unbind(parent);
-                environments.delete(parent);
                 ascProxy.bind(branch, command.execution_access);
-                environments.set(branch, command.execution_access.environment_id);
+            }
+            if (command.reuse_parent_environment || command.execution_access) {
                 const inputs = acceptanceInputs.get(parent);
                 if (inputs?.length) acceptanceInputs.set(branch, [...inputs, ...(acceptanceInputs.get(branch) ?? [])]);
                 acceptanceInputs.delete(parent);

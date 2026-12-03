@@ -9,7 +9,7 @@
 | 目录 | 文件及职责 |
 |---|---|
 | `instrumentation/core/` | `index.ts` 导出 `createHost`、`ProductDriver` 与 `createInterposer`；`host.ts` 装配宿主、分发控制命令并跟踪在飞 action；`interposer.ts` 负责静态过滤、执行前请求和命令落实；`waits.ts` 实现 Branch Gate 与 Action Hold。 |
-| `instrumentation/core/` | `asc-proxy.ts` 管理控制和独立执行连接；`execution-wire.ts` 编解码执行帧；`telemetry.ts` 记录通用遥测。 |
+| `instrumentation/core/` | `asc-proxy.ts` 管理控制和独立执行连接、分支执行端点及按需绑定等待；`execution-wire.ts` 编解码执行帧；`telemetry.ts` 记录通用遥测。 |
 | `instrumentation/pi/` | `main.ts` 接入 Pi 执行 Hook 和产品驱动；`session-tree.ts` 管理原生会话与历史；`interaction.ts` 绑定交互提示；`notification.ts` 追加原生通知并核对落盘。 |
 | `instrumentation/pi/` | `tools.ts` 适配环境工具；`model-runtime.ts` 初始化模型运行时并加载附加 provider 配置；`policy-provider.ts` 是 control plane 单独启动的 Policy 模型提供方入口。 |
 
@@ -19,6 +19,7 @@ Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
 
 - **控制连接**：ASC-Proxy 经 Gateway Unix socket 与 control plane 建立控制会话，握手核对 `agent_id` 与能力，Tree 校验 Branch/task/action 归属。当前握手与身份窗口不提供通用双向凭证认证（缺口见 [Gateway 实现核查](gateway.md)）。
 - **独立执行连接**：Runtime 在状态目录写入 `tool-plans/<environment>.json`，`BaseRuntime` 将目标环境执行地址经 control plane 交付 Instrumentation。Pi 的 `read_file` / `write_file` / `replace_text` / `list_directory` / `exec` 及 NLE 声明工具经独立 Unix socket 直连目标环境执行（文件系统使用常驻 namespace holder，Firecracker 使用 vsock guest agent），不在 Runtime 内加载 Pi SDK 或逐工具启动 Node 进程。
+- **按需绑定**：同一候选的并发环境操作共享一次 `environment_requested`。宿主在处理 `resolve_pending` 的 `bind_environment` 阶段时安装执行端点、解除等待，并沿用通用命令回执。驱动调用 ASC-Proxy 即可复用；Pi 在工具执行前先等待端点，以保留环境绑定与工具准入的原有顺序。
 - **取消与代际边界**：执行端点使用 `req-N` 连续序号有界窗口（保留 256 指纹与 1024 未确认/乱序槽位）去重，并通过共享准入锁与 `generation` 协调取消——开始取消即推进 generation 并关闭新准入，待活跃操作终态与后台写者 `drain(cancel:true)` 完成后才开放新 generation。
 
 ### 宿主与隔离边界
@@ -51,7 +52,7 @@ Pi 作为宿主单一进程托管 Authority 与全部 Candidate session（不使
 
 ### 3.1 候选会话启动
 
-`StartCandidate` 到达后，Pi 从注册的 checkpoint 创建独立原生 `SessionManager` 会话，不等待独立环境。存在 `payload` 时注入假定消息或配对的预测 `toolResult`（保留原生文本/图像块、`isError`、`details`、`usage` 等）；无 `payload` 时按 Proposal 模型/思考档位/指引从 checkpoint 推理。首次需要环境工具时上报 `environment_requested` 并等待 `bind_environment`；无环境候选 Full 晋升时接管父执行端点并恢复权威模型配置。
+`StartCandidate` 到达后，Pi 从注册的 checkpoint 创建独立原生 `SessionManager` 会话，不等待独立环境。存在 `payload` 时注入假定消息或配对的预测 `toolResult`（保留原生文本/图像块、`isError`、`details`、`usage` 等）；无 `payload` 时按 Proposal 模型/思考档位/指引从 checkpoint 推理。无环境候选 Full 晋升时，Pi 通过 ASC-Proxy 接管父执行端点，并恢复权威模型配置。
 
 ### 3.2 交互接口与命令清单
 
