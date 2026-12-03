@@ -70,7 +70,7 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     config.isolated_targets = vec![(workspace.clone(), PathBuf::from("/app"))];
     config.passthrough_rw = vec![probe.clone()];
     let backend = Arc::new(FilesystemBackend::new(config).unwrap());
-    assert!(backend.usable, "bubblewrap overlay probe failed");
+    assert!(backend.usable, "native overlay probe failed");
     backend.establish(&BackendContext::new("authority")).unwrap();
     let authority = launch(&backend, "authority", &workspace);
     let socket = |environment: &str| {

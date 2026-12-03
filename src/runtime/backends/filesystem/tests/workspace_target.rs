@@ -13,7 +13,7 @@ fn workspace_is_mounted_at_its_sandbox_target_and_publishes_back() {
     config.isolated_paths = Some(vec![workspace.clone()]);
     config.isolated_targets = vec![(workspace.clone(), PathBuf::from("/app"))];
     let backend = FilesystemBackend::new(config).unwrap();
-    assert!(backend.usable, "bubblewrap overlay probe failed");
+    assert!(backend.usable, "native overlay probe failed");
     backend.establish(&BackendContext::new("authority")).unwrap();
 
     let mount = mount_for(&backend, "authority", Path::new("/app"));

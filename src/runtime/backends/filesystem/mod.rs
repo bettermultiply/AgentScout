@@ -30,6 +30,8 @@ mod mounts;
 mod ops;
 #[doc(hidden)]
 pub mod overlay_mount;
+#[doc(hidden)]
+pub mod sys_mount;
 mod probe;
 mod process;
 mod profile;
@@ -51,7 +53,7 @@ pub(crate) const SNAPSHOT_CLONE_ENTRY_LIMIT: usize = 256;
 
 pub(crate) const DEFAULT_FORK_FLATTEN_ENTRY_LIMIT: usize = 256;
 
-/// Leave headroom below the measured bwrap limit of 231 lower sources.
+/// Leave headroom below the mount(2) 4 KiB option-page limit for lowerdir FDs.
 /// Reject excess depth before creating directories.
 pub(crate) const MAX_LOWER_DEPTH: usize = 96;
 use state::{BackendState, Environment, MountUnit, OperationRecord, SnapshotRecord};
@@ -245,9 +247,6 @@ impl FilesystemBackend {
         self.fork_cost
     }
 
-    pub fn bubblewrap_path(&self) -> &Path {
-        &self.config.bubblewrap_path
-    }
 
     pub(super) fn environments_root(&self) -> PathBuf {
         self.config.state_directory.join("environments")

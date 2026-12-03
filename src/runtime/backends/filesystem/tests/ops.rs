@@ -362,7 +362,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
         FilesystemBackend::new(overlapping_state_config(root.path().join("state"))).unwrap();
     assert!(
         backend.usable,
-        "bubblewrap overlay probe failed; filesystem tests require a working sandbox"
+        "native overlay probe failed; filesystem tests require a working sandbox"
     );
     if expect_btrfs && backend.mechanism() != FilesystemMechanism::Btrfs {
         panic!(

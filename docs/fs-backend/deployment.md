@@ -10,11 +10,12 @@
 ```json
 {
   "filesystem": {
-    "state_directory": "/var/lib/ascout/fs-state",
-    "bubblewrap_path": "/usr/bin/bwrap"
+    "state_directory": "/var/lib/ascout/fs-state"
   }
 }
 ```
+
+> **容器与 `noexec /tmp` 环境提示**：若宿主或容器将 `/tmp` 以 `noexec` 挂载，请将 `TMPDIR` 设为可执行挂载上的独立目录，同时确保 `state_directory` 位于被隔离挂载点（含该 `TMPDIR` 所在挂载）之外，避免触发 `state_directory_overlaps_mount`。
 
 > 状态目录所在文件系统优先支持 reflink（btrfs / XFS）或 btrfs 快照以获得 `O(1)` 派生与备份，否则退化为逐文件复制。
 

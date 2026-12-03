@@ -90,7 +90,7 @@ src/
     capabilities.rs            多 Backend 能力合并
     selection.rs               Policy、路由与 BackendConnection 选择
     agent_supervisor.rs        run 级 Agent 与 Instrumentation 宿主管理
-    process/                   环境进程的 bwrap、cgroup 与进程组实现
+    process/                   环境进程的原生 namespace/mount、cgroup 与进程组实现
     backends/                  filesystem / firecracker / nle
   bin/                         可执行入口、配置读取与组件装配
 ```

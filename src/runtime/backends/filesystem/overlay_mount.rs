@@ -1,9 +1,13 @@
+use super::sys_mount;
 use super::*;
 use serde::{Deserialize, Serialize};
-use std::ffi::{CString, OsStr};
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::ffi::OsStrExt;
+
+#[derive(Serialize, Deserialize)]
+enum Request {
+    Mount(Overlay),
+    ProbeBatch(Vec<ProbeTarget>),
+}
 
 #[derive(Serialize, Deserialize)]
 struct Overlay {
@@ -14,19 +18,69 @@ struct Overlay {
 }
 
 #[derive(Serialize, Deserialize)]
+pub(super) struct ProbeTarget {
+    pub(super) lower: PathBuf,
+    pub(super) upper: PathBuf,
+    pub(super) work: PathBuf,
+    pub(super) target: PathBuf,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Publication {
     package: PathBuf,
     selection: BTreeMap<String, bool>,
 }
 
 pub(super) fn probe(lower: &Path, upper: &Path, work: &Path, target: &Path) -> bool {
-    execute(Overlay {
-        lowers: vec![lower.into()],
-        writable: Some((upper.into(), work.into())),
+    probe_batch(vec![ProbeTarget {
+        lower: lower.into(),
+        upper: upper.into(),
+        work: work.into(),
         target: target.into(),
-        publication: None,
-    })
-    .is_ok()
+    }])
+    .into_iter()
+    .next()
+    .unwrap_or(false)
+}
+
+pub(super) fn probe_batch(targets: Vec<ProbeTarget>) -> Vec<bool> {
+    if targets.is_empty() {
+        return Vec::new();
+    }
+    let count = targets.len();
+    let Ok(request) = serde_json::to_vec(&Request::ProbeBatch(targets)) else {
+        return vec![false; count];
+    };
+    let Ok(executable) = process::holder_executable() else {
+        return vec![false; count];
+    };
+    let Ok(mut child) = Command::new(executable)
+        .arg("--overlay")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return vec![false; count];
+    };
+    if child
+        .stdin
+        .take()
+        .is_none_or(|mut stdin| stdin.write_all(&request).is_err())
+    {
+        let _ = child.wait();
+        return vec![false; count];
+    }
+    let Ok(output) = child.wait_with_output() else {
+        return vec![false; count];
+    };
+    if !output.status.success() {
+        return vec![false; count];
+    }
+    serde_json::from_slice::<Vec<bool>>(&output.stdout)
+        .ok()
+        .filter(|results| results.len() == count)
+        .unwrap_or_else(|| vec![false; count])
 }
 
 pub(super) fn export(
@@ -35,16 +89,13 @@ pub(super) fn export(
     package: PathBuf,
     selection: BTreeMap<String, bool>,
 ) -> Result<(), BackendError> {
-    execute(Overlay {
+    let request = serde_json::to_vec(&Request::Mount(Overlay {
         lowers,
         writable: None,
         target,
         publication: Some(Publication { package, selection }),
-    })
-}
-
-fn execute(plan: Overlay) -> Result<(), BackendError> {
-    let request = serde_json::to_vec(&plan).map_err(error)?;
+    }))
+    .map_err(error)?;
     let mut child = Command::new(process::holder_executable()?)
         .arg("--overlay")
         .stdin(Stdio::piped())
@@ -65,72 +116,28 @@ fn execute(plan: Overlay) -> Result<(), BackendError> {
 
 /// Runs in the single-threaded mount helper. The adapter's mounts and credentials stay intact.
 pub fn run() -> io::Result<()> {
-    let plan: Overlay = serde_json::from_reader(io::stdin().lock())?;
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    syscall(unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) })?;
-    fs::write("/proc/self/setgroups", "deny")?;
-    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
-    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
-    syscall(unsafe {
-        libc::mount(
-            std::ptr::null(),
-            c"/".as_ptr(),
-            std::ptr::null(),
-            libc::MS_REC | libc::MS_PRIVATE,
-            std::ptr::null(),
-        )
-    })?;
+    let request: Request = serde_json::from_reader(io::stdin().lock())?;
+    sys_mount::enter_user_mount_ns()?;
+    match request {
+        Request::Mount(plan) => run_mount(plan),
+        Request::ProbeBatch(targets) => run_probe_batch(targets),
+    }
+}
 
-    // Layer descriptors avoid escaping paths in the kernel's overlay options.
-    use rustix::fs::{Mode, OFlags, open};
-    let layer = |path: &PathBuf| {
-        open(
-            path,
-            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-    };
-    let fd_path = |fd: &std::os::fd::OwnedFd| format!("/proc/self/fd/{}", fd.as_raw_fd());
-    let lowers = plan
+fn run_mount(plan: Overlay) -> io::Result<()> {
+    let lowers: Vec<_> = plan
         .lowers
         .iter()
         .rev()
-        .map(fs::File::open)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut options = format!(
-        "userxattr,lowerdir={}",
-        lowers
-            .iter()
-            .map(|fd| format!("/proc/self/fd/{}", fd.as_raw_fd()))
-            .collect::<Vec<_>>()
-            .join(":")
-    );
+        .map(|path| sys_mount::open_dir_fd(path))
+        .collect::<io::Result<_>>()?;
     let writable = plan
         .writable
         .as_ref()
-        .map(|(upper, work)| Ok::<_, rustix::io::Errno>((layer(upper)?, layer(work)?)))
+        .map(|(upper, work)| Ok::<_, io::Error>((sys_mount::open_dir_fd(upper)?, sys_mount::open_dir_fd(work)?)))
         .transpose()?;
-    let mut flags = libc::MS_NOSUID | libc::MS_NODEV;
-    if let Some((upper, work)) = &writable {
-        options.push_str(&format!(
-            ",upperdir={},workdir={}",
-            fd_path(upper),
-            fd_path(work)
-        ));
-    } else {
-        flags |= libc::MS_RDONLY;
-    }
-    let target = c_string(plan.target.as_os_str())?;
-    let options = CString::new(options)?;
-    syscall(unsafe {
-        libc::mount(
-            c"overlay".as_ptr(),
-            target.as_ptr(),
-            c"overlay".as_ptr(),
-            flags,
-            options.as_ptr().cast(),
-        )
-    })?;
+    let writable_refs = writable.as_ref().map(|(u, w)| (u, w));
+    sys_mount::mount_overlay_fds(&lowers, writable_refs, &plan.target)?;
     if let Some(publication) = plan.publication {
         materialize::export(&plan.target, &publication.package, publication.selection)
             .map_err(|failure| io::Error::other(failure.to_string()))?;
@@ -138,14 +145,20 @@ pub fn run() -> io::Result<()> {
     Ok(())
 }
 
-fn c_string(value: &OsStr) -> io::Result<CString> {
-    Ok(CString::new(value.as_bytes())?)
-}
-
-fn syscall(result: libc::c_int) -> io::Result<()> {
-    if result == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error())
+fn run_probe_batch(targets: Vec<ProbeTarget>) -> io::Result<()> {
+    let mut results = Vec::with_capacity(targets.len());
+    for probe in targets {
+        let ok = (|| -> io::Result<()> {
+            let lower = sys_mount::open_dir_fd(&probe.lower)?;
+            let upper = sys_mount::open_dir_fd(&probe.upper)?;
+            let work = sys_mount::open_dir_fd(&probe.work)?;
+            sys_mount::mount_overlay_fds(&[lower], Some((&upper, &work)), &probe.target)?;
+            let _ = sys_mount::umount_detach(&probe.target);
+            Ok(())
+        })()
+        .is_ok();
+        results.push(ok);
     }
+    serde_json::to_writer(io::stdout().lock(), &results)?;
+    Ok(())
 }
