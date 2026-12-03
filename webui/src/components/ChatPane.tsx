@@ -1,4 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowUp,
+  ChevronDown,
+  PanelRight,
+  Power,
+  SlidersHorizontal,
+  Square,
+} from 'lucide-react'
 import { sendRequest } from '../api'
 import {
   authorityWindows,
@@ -7,7 +15,6 @@ import {
   statusLabel,
 } from '../fold'
 import { shortId } from '../format'
-import { PanelIcon, SendIcon } from '../icons'
 import { useAppStore } from '../store'
 import type { BranchRole, BranchStatus, ConversationMessage } from '../types'
 import { useConversation } from '../useConversation'
@@ -55,23 +62,19 @@ function isMatchingUserMessage(message: ConversationMessage, text: string): bool
   return message.role === 'user' && messageText(message.content).trim() === text.trim()
 }
 
+function shortModelName(model: string | null): string {
+  if (!model) return '模型设置'
+  const parts = model.split('/')
+  return parts.length > 1 ? parts[parts.length - 1] : model
+}
+
 function BranchBadges({
   role,
   status,
-  isCurrent,
 }: {
   role: BranchRole
   status: BranchStatus
-  isCurrent: boolean
 }) {
-  if (!isCurrent) {
-    return (
-      <span className="badges">
-        <span className={`badge badge-role-${role}`}>{roleLabel(role)}</span>
-        <span className={`badge badge-status-${status}`}>{statusLabel(status)}</span>
-      </span>
-    )
-  }
   return (
     <span className="badges">
       <span className={`badge badge-role-${role}`}>{roleLabel(role)}</span>
@@ -82,9 +85,9 @@ function BranchBadges({
 
 export function ChatPane() {
   const state = useAppStore((store) => store.state)
-  const uiPrompts = useAppStore(store => store.uiPrompts)
-  const agentCommands = useAppStore(store => store.agentCommands)
-  const notification = useAppStore(store => store.notification)
+  const uiPrompts = useAppStore((store) => store.uiPrompts)
+  const agentCommands = useAppStore((store) => store.agentCommands)
+  const notification = useAppStore((store) => store.notification)
   const selectedTaskId = useAppStore((store) => store.selectedTaskId)
   const explicitAuthority = useAppStore((store) => store.selectedAuthorityBranchId)
   const connection = useAppStore((store) => store.connection)
@@ -109,42 +112,73 @@ export function ChatPane() {
   const [prompt, setPrompt] = useState('')
   const [model, setModel] = useState('')
   const [thinking, setThinking] = useState('')
+  const [settingsOpen, setSettingsOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [requestError, setRequestError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [pendingMessages, setPendingMessages] = useState<ConversationMessage[]>([])
   const textarea = useRef<HTMLTextAreaElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
 
   const connected = connection === 'open'
   const ready = state.runStatus?.ready ?? false
+  const running = Boolean(state.runStatus?.running)
   const isCurrent = Boolean(
     selected && current && selected.branchId === current.branchId,
   )
   const canSend = Boolean(selected && isCurrent && connected && ready && !busy)
   const notice = state.runStatus?.notice ?? ''
-  const activeModel = selected?.modelUsages.at(-1)?.model ?? '当前模型未知'
-  const activeThinking = '当前 thinking 未上报'
+  const activeModel = selected?.modelUsages.at(-1)?.model ?? null
   const pendingAction = selected?.latestAction
   const lastActionStarted = selected?.lastActionStarted
   const elapsedSeconds = lastActionStarted
     ? Math.max(0, Math.floor((nowMs - lastActionStarted.timestamp_ms) / 1000))
     : null
   const lastModelOutcome = selected?.lastModelFinished ?? null
+
   useEffect(() => {
-    if (!state.runStatus?.running || (!pendingAction && !lastActionStarted)) return
+    if (!running || (!pendingAction && !lastActionStarted)) return
     const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
     return () => window.clearInterval(timer)
-  }, [lastActionStarted, pendingAction, state.runStatus?.running])
-  const activity = state.runStatus?.running
-    ? lastModelOutcome && ['failed', 'timed_out'].includes(lastModelOutcome.status) && (!pendingAction || lastModelOutcome.sequence > pendingAction.sequence)
-      ? `上次模型请求失败，Agent 正在重试或等待恢复 · 已等待 ${elapsedSeconds ?? 0} 秒`
+  }, [lastActionStarted, pendingAction, running])
+
+  useEffect(() => {
+    if (!settingsOpen) return
+    const onPointerDown = (event: MouseEvent) => {
+      if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
+        setSettingsOpen(false)
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setSettingsOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [settingsOpen])
+
+  useEffect(() => {
+    const el = textarea.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+  }, [prompt])
+
+  const activity = running
+    ? lastModelOutcome &&
+      ['failed', 'timed_out'].includes(lastModelOutcome.status) &&
+      (!pendingAction || lastModelOutcome.sequence > pendingAction.sequence)
+      ? `上次模型请求失败，Agent 正在重试或等待恢复 · ${elapsedSeconds ?? 0}s`
       : pendingAction?.action_kind === 'tool_execution'
-        ? `工具 ${pendingAction.name} 运行中 · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))} 秒`
+        ? `正在运行 ${pendingAction.name} · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))}s`
         : pendingAction?.action_kind === 'model_inference'
-          ? `模型请求中 · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))} 秒`
+          ? `模型思考与生成中 · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))}s`
           : pendingAction
-            ? `当前阶段：${pendingAction.name} · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))} 秒`
-            : 'Agent 正在继续执行…'
+            ? `${pendingAction.name} · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))}s`
+            : 'Agent 正在执行…'
     : null
 
   useEffect(() => {
@@ -220,6 +254,7 @@ export function ChatPane() {
   }
 
   async function shutdown() {
+    setSettingsOpen(false)
     if (!window.confirm('结束这次运行？')) return
     setRequestError(null)
     try {
@@ -229,6 +264,31 @@ export function ChatPane() {
     }
   }
 
+  async function applyModelSwitch() {
+    if (!connected || !model.trim()) return
+    setRequestError(null)
+    try {
+      await sendRequest({
+        action: 'model',
+        model: model.trim(),
+        ...(thinking.trim() ? { thinking: thinking.trim() } : {}),
+      })
+      setSettingsOpen(false)
+    } catch (failure) {
+      setRequestError(failure instanceof Error ? failure.message : String(failure))
+    }
+  }
+
+  const showContextBar =
+    state.taskOrder.length > 1 || windows.length > 1 || Boolean(explicitAuthority)
+
+  const matchedCommands =
+    isCurrent && prompt.startsWith('/') && agentCommands
+      ? agentCommands.commands.filter((command) =>
+          `/${command.name}`.startsWith(prompt),
+        )
+      : []
+
   return (
     <section className="chat-pane" aria-label="权威对话">
       <header className="chat-header">
@@ -236,135 +296,184 @@ export function ChatPane() {
           <span className="brand-mark" aria-hidden="true">
             A
           </span>
-          <span>
-            <strong>AScout</strong>
-            <small>执行观察</small>
+          <strong className="brand-name">AScout</strong>
+          <span
+            className={`connection connection-${connection}`}
+            role="status"
+            title={connectionLabel(connection)}
+          >
+            <span className="connection-dot" aria-hidden="true" />
+            {connection !== 'open' ? (
+              <span className="connection-text">{connectionLabel(connection)}</span>
+            ) : null}
           </span>
         </div>
-        <span className={`connection connection-${connection}`} role="status">
-          <span className="connection-dot" aria-hidden="true" />
-          {connectionLabel(connection)}
-        </span>
+
         <div className="header-actions">
-          <label className="model-control"><span>模型</span><input aria-label="模型 provider/model" placeholder={activeModel} value={model} onChange={event => setModel(event.target.value)} /></label>
-          <label className="model-control"><span>Thinking</span><input aria-label="thinking level" placeholder={activeThinking} value={thinking} onChange={event => setThinking(event.target.value)} /></label>
-          <button type="button" disabled={!connected || !model.trim()} onClick={() => {
-            void sendRequest({ action: 'model', model: model.trim(), ...(thinking.trim() ? { thinking: thinking.trim() } : {}) }).catch(error => setRequestError(String(error)))
-          }}>切换模型</button>
+          <div className="settings-anchor" ref={popoverRef}>
+            <button
+              type="button"
+              className={`header-pill${settingsOpen ? ' active' : ''}`}
+              aria-expanded={settingsOpen}
+              onClick={() => setSettingsOpen((open) => !open)}
+              title={activeModel ? `当前模型：${activeModel}` : '模型与运行设置'}
+            >
+              <SlidersHorizontal size={13} />
+              <span className="header-pill-label">{shortModelName(activeModel)}</span>
+              <ChevronDown size={12} />
+            </button>
+
+            {settingsOpen ? (
+              <div className="settings-popover" role="dialog" aria-label="模型与运行设置">
+                <div className="popover-section">
+                                    {activeModel ? (
+                    <div className="popover-current">
+                      当前：<code>{activeModel}</code>
+                    </div>
+                  ) : null}
+                  <label className="popover-field">
+                    <span>模型</span>
+                    <input
+                      aria-label="模型 provider/model"
+                      placeholder={activeModel ?? 'provider/model'}
+                      value={model}
+                      onChange={(event) => setModel(event.target.value)}
+                    />
+                  </label>
+                  <label className="popover-field">
+                    <span>Thinking</span>
+                    <input
+                      aria-label="thinking level"
+                      placeholder="low / medium / high"
+                      value={thinking}
+                      onChange={(event) => setThinking(event.target.value)}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className="popover-primary-btn"
+                    disabled={!connected || !model.trim()}
+                    onClick={() => void applyModelSwitch()}
+                  >
+                    应用
+                  </button>
+                </div>
+
+                <div className="popover-divider" />
+
+                <div className="popover-section">
+                  <button
+                    type="button"
+                    className="popover-danger-btn"
+                    onClick={() => void shutdown()}
+                    disabled={!connected}
+                  >
+                    <Power size={13} />
+                    <span>结束运行</span>
+                  </button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+
           <button
             type="button"
-            onClick={interrupt}
-            disabled={!connected}
-            title="请求中断当前执行"
-          >
-            中断
-          </button>
-          <button
-            type="button"
-            onClick={shutdown}
-            disabled={!connected}
-            title="结束这次运行"
-          >
-            结束运行
-          </button>
-          <button
-            type="button"
-            className={panelOpen ? 'active' : ''}
+            className={`header-pill${panelOpen ? ' active' : ''}`}
             aria-expanded={panelOpen}
             aria-controls="speculation-panel"
-            title={panelOpen ? '隐藏投机面板' : '显示投机面板'}
+            title={panelOpen ? '隐藏投机树面板' : '显示投机树面板'}
             onClick={() => setPanelOpen(!panelOpen)}
           >
-            <PanelIcon />
-            投机面板
+            <PanelRight size={14} />
+            <span>投机树</span>
           </button>
         </div>
       </header>
 
-      <div className="window-bar">
-        <label className="field">
-          <span>任务</span>
+      {showContextBar ? (
+        <div className="window-bar">
           {state.taskOrder.length > 1 ? (
+            <label className="inline-field">
+              <span>任务</span>
+              <select
+                value={selectedTaskId ?? ''}
+                onChange={(event) => selectTask(event.target.value)}
+              >
+                {state.taskOrder.map((taskId) => (
+                  <option key={taskId} value={taskId}>
+                    {shortId(taskId)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+
+          <label className="inline-field">
+            <span>窗口</span>
             <select
-              value={selectedTaskId ?? ''}
-              onChange={(event) => selectTask(event.target.value)}
+              value={explicitAuthority ?? ''}
+              disabled={windows.length === 0}
+              onChange={(event) =>
+                selectAuthorityWindow(event.target.value || null)
+              }
             >
-              {state.taskOrder.map((taskId) => (
-                <option key={taskId} value={taskId}>
-                  {shortId(taskId)}
+              <option value="">跟随权威窗口</option>
+              {windows.map((window) => (
+                <option key={window.branchId} value={window.branchId}>
+                  {window.branchId === current?.branchId
+                    ? `当前权威 · ${shortId(window.branchId)}`
+                    : `${shortId(window.branchId)} · ${statusLabel(window.status)}`}
                 </option>
               ))}
             </select>
-          ) : (
-            <span className="field-value">{selectedTaskId ? shortId(selectedTaskId) : '等待任务'}</span>
-          )}
-        </label>
-        <label className="field">
-          <span>对话窗口</span>
-          <select
-            value={explicitAuthority ?? ''}
-            disabled={windows.length === 0}
-            onChange={(event) =>
-              selectAuthorityWindow(event.target.value || null)
-            }
-          >
-             <option value="">权威窗口</option>
-            {windows.map((window) => (
-              <option key={window.branchId} value={window.branchId}>
-                {window.branchId === current?.branchId
-                  ? `当前权威窗口 · ${shortId(window.branchId)}`
-                  : `${shortId(window.branchId)} · ${statusLabel(window.status)}`}
-              </option>
-            ))}
-          </select>
-        </label>
-        {selected && explicitAuthority ? (
-          <div className="window-identity">
-            <code title={selected.branchId}>{shortId(selected.branchId)}</code>
-            <BranchBadges
-              role={selected.role}
-              status={selected.status}
-              isCurrent={isCurrent}
-            />
-            {!isCurrent ? <span className="readonly-note">只读</span> : null}
-          </div>
-        ) : null}
-      </div>
+          </label>
 
-      {activity ? <div className="notice activity" role="status">{activity} {activeModel} · {activeThinking}</div> : null}
+          {selected && explicitAuthority ? (
+            <div className="window-identity">
+              <BranchBadges role={selected.role} status={selected.status} />
+              {!isCurrent ? <span className="readonly-note">只读回看</span> : null}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+
       {notice ? (
         <div className="notice" role="status">
           {notice}
         </div>
       ) : null}
+
       {error ? (
         <div className="notice notice-error" role="alert">
           <span>{error}</span>
-          <button
-            type="button"
-            className="notice-dismiss"
-            onClick={() => {
-              dismissError()
-              void resync()
-            }}
-          >
-            重试
-          </button>
-          <button type="button" className="notice-dismiss" onClick={dismissError}>
-            关闭
-          </button>
+          <div className="notice-actions">
+            <button
+              type="button"
+              className="notice-dismiss"
+              onClick={() => {
+                dismissError()
+                void resync()
+              }}
+            >
+              重试
+            </button>
+            <button type="button" className="notice-dismiss" onClick={dismissError}>
+              关闭
+            </button>
+          </div>
         </div>
       ) : null}
 
       {selected ? (
-         <ConversationView
-           entry={conversation}
-           variant="main"
-           pendingMessages={isCurrent ? pendingMessages : []}
+        <ConversationView
+          entry={conversation}
+          variant="main"
+          pendingMessages={isCurrent ? pendingMessages : []}
+          activity={isCurrent ? activity : null}
           emptyText={
             isCurrent
-              ? '当前权威窗口尚无消息。'
-              : '这个历史权威窗口没有可展示的消息。'
+              ? ''
+              : '无消息'
           }
         />
       ) : (
@@ -372,64 +481,101 @@ export function ChatPane() {
           <div className="empty-chat-mark" aria-hidden="true">
             A
           </div>
-          <h2>等待权威窗口</h2>
-          <p>control plane 建立任务后，这里显示当前权威路径的对话。</p>
-          <p className="muted">候选内容只出现在右侧投机面板，且始终保持只读。</p>
+          <h2>等待任务</h2>
         </div>
       )}
 
       <footer className="composer">
-        {isCurrent && Object.values(uiPrompts).filter(item => item.branch_id === current?.branchId).map(item => <AgentPrompt key={item.prompt_id} prompt={item} connected={connected} />)}
-        {isCurrent && notification && notification.branch_id === current?.branchId && <div className="notice message-text">{notification.text}</div>}
-        {isCurrent && prompt.startsWith('/') && agentCommands && <div className="agent-commands">
-          {agentCommands.commands.filter(command => `/${command.name}`.startsWith(prompt)).map(command => <button key={`${command.source}:${command.name}`} type="button" disabled={!canSend} onClick={() => void submit(`/${command.name}`)}>
-            /{command.name}{command.description ? ` — ${command.description}` : ''}
-          </button>)}
-        </div>}
-        {requestError ? <div className="composer-error">{requestError}</div> : null}
-        {!isCurrent && selected ? (
-          <div className="composer-hint">历史权威窗口只读；切回当前权威窗口后可继续输入。</div>
-        ) : !connected ? (
-          <div className="composer-hint">control plane 未连接，输入暂不可用。</div>
-        ) : !ready ? (
-          <div className="composer-hint">等待 control plane 就绪。</div>
-        ) : null}
-        <div className="composer-box">
-          <textarea
-            ref={textarea}
-            rows={3}
-            value={prompt}
-            disabled={!canSend}
-            placeholder={
-              isCurrent ? '向当前权威路径发送消息' : '历史权威窗口只读'
-            }
-            aria-label="消息"
-            onChange={(event) => setPrompt(event.target.value)}
-            onKeyDown={(event) => {
-              if (
-                event.key === 'Enter' &&
-                !event.shiftKey &&
-                !event.nativeEvent.isComposing
-              ) {
-                event.preventDefault()
-                void submit()
+        <div className="composer-inner">
+          {isCurrent &&
+            Object.values(uiPrompts)
+              .filter((item) => item.branch_id === current?.branchId)
+              .map((item) => (
+                <AgentPrompt key={item.prompt_id} prompt={item} connected={connected} />
+              ))}
+
+          {isCurrent && notification && notification.branch_id === current?.branchId ? (
+            <div className="composer-notice">{notification.text}</div>
+          ) : null}
+
+          {matchedCommands.length > 0 ? (
+            <div className="agent-commands">
+              {matchedCommands.map((command) => (
+                <button
+                  key={`${command.source}:${command.name}`}
+                  type="button"
+                  disabled={!canSend}
+                  onClick={() => void submit(`/${command.name}`)}
+                >
+                  <code>/{command.name}</code>
+                  {command.description ? <span>{command.description}</span> : null}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          {requestError ? <div className="composer-error">{requestError}</div> : null}
+
+          {!isCurrent && selected ? (
+            <div className="composer-hint">
+              历史窗口只读
+            </div>
+          ) : !connected ? (
+            <div className="composer-hint">control plane 未连接，输入暂不可用。</div>
+          ) : !ready ? (
+            <div className="composer-hint">等待 control plane 就绪…</div>
+          ) : null}
+
+          <div className="composer-box">
+            <textarea
+              ref={textarea}
+              rows={1}
+              value={prompt}
+              disabled={!canSend}
+              placeholder={
+                isCurrent ? '输入消息…' : '只读'
               }
-            }}
-          />
-          <button
-            type="button"
-            className="send-button"
-            disabled={!canSend || !prompt.trim()}
-            onClick={() => void submit()}
-            aria-label="发送消息"
-          >
-            <SendIcon />
-            {busy ? '发送中…' : '发送'}
-          </button>
-        </div>
-        <div className="composer-foot">
-          <span>Enter 发送 · Shift+Enter 换行</span>
-          <span>只向当前权威路径发送，不会注入候选窗口。</span>
+              aria-label="消息"
+              onChange={(event) => setPrompt(event.target.value)}
+              onKeyDown={(event) => {
+                if (
+                  event.key === 'Enter' &&
+                  !event.shiftKey &&
+                  !event.nativeEvent.isComposing
+                ) {
+                  event.preventDefault()
+                  void submit()
+                }
+              }}
+            />
+
+            <div className="composer-actions">
+              {running && connected ? (
+                <button
+                  type="button"
+                  className="stop-button"
+                  onClick={() => void interrupt()}
+                  aria-label="中断当前执行"
+                  title="中断当前执行"
+                >
+                  <Square size={13} fill="currentColor" />
+                  <span>中断</span>
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                className="send-button"
+                disabled={!canSend || !prompt.trim()}
+                onClick={() => void submit()}
+                aria-label="发送消息"
+                title="发送 (Enter)"
+              >
+                <ArrowUp size={16} />
+              </button>
+            </div>
+          </div>
+
         </div>
       </footer>
     </section>

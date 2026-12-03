@@ -1,5 +1,5 @@
+import { X } from 'lucide-react'
 import { shortId } from '../format'
-import { CloseIcon } from '../icons'
 
 export function SpeculationPanelHeader({
   onClose,
@@ -10,26 +10,22 @@ export function SpeculationPanelHeader({
 }) {
   return (
     <header className="panel-header">
-      <div>
-        <h2>投机面板</h2>
-        <p>
-          只读观察
-          {taskId ? (
-            <>
-              {' '}
-              · 任务 <code>{shortId(taskId)}</code>
-            </>
-          ) : null}
-        </p>
+      <div className="panel-header-title">
+        <h2>投机树</h2>
+        {taskId ? (
+          <code className="panel-task-chip" title={`任务 ${taskId}`}>
+            {shortId(taskId)}
+          </code>
+        ) : null}
       </div>
       <button
         type="button"
         className="icon-button"
         onClick={onClose}
         aria-label="隐藏投机面板"
-        title="隐藏投机面板"
+        title="隐藏 (Esc)"
       >
-        <CloseIcon />
+        <X size={15} />
       </button>
     </header>
   )
