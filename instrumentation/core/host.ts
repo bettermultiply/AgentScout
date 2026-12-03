@@ -1,4 +1,4 @@
-import { AscProxy } from './asc-proxy.ts';
+import { AscProxy, type ExecutionAccess } from './asc-proxy.ts';
 import { createInterposer } from './interposer.ts';
 import * as telemetry from './telemetry.ts';
 
@@ -77,7 +77,7 @@ const actionKey = (branch: string | undefined, action: string | undefined) => JS
 const errorReason = (error: unknown) => String(error instanceof Error ? error.message : error);
 
 export function createHost({ socketPath, agentId, taskId, serviceName }: Options) {
-    const ascProxy = new AscProxy();
+    const ascProxy = new AscProxy(branch => report({message: 'environment_requested', branch_id: branch}));
     const activeActions = new Map<string, Event>();
     const reportedActions = new Set<string>();
     const candidatePhases = new Map<string, { phase: string; startedAt: number }>();
@@ -146,6 +146,10 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
         const commands = replayWindow<{serialized: string; result: Promise<Event | undefined>}>();
         let commandQueue: Promise<unknown> = Promise.resolve();
         let transportError: unknown;
+        const stale = (command: Command) => {
+            const generation = generations.get(command.branch_id);
+            return generation !== undefined && command.generation !== undefined && generation !== command.generation;
+        };
 
         async function apply(command: Command): Promise<Event | undefined> {
             const name = command.command;
@@ -155,15 +159,20 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 command_id: command.command_id, branch_id: branch, operation, status, generation: command.generation ?? 0,
                 ...(command.operation_id ? {operation_id: command.operation_id} : {})});
             let reason: string | undefined;
+            let resumeBinding: (() => void) | undefined;
             try {
-                const generation = generations.get(branch);
-                if (generation !== undefined && command.generation !== undefined && generation !== command.generation) {
-                    throw Error('Stale command generation');
-                }
+                if (stale(command)) throw Error('Stale command generation');
                 if (command.generation !== undefined) generations.set(branch, command.generation);
+                // A queued start can register a branch after cancellation was received.
+                if (cancellationCommands.has(name)) resumeBinding = ascProxy.cancelBinding(branch, name !== 'abort');
                 if (operation && command.command_id) {
                     await report(acknowledgement('accepted'));
                     await report(acknowledgement('started'));
+                }
+                const outcome = command.outcome as {phase?: string; execution_access?: ExecutionAccess | null} | undefined;
+                if (name === 'start_branch' || name === 'start_candidate') {
+                    ascProxy.start(branch, command.execution_access as ExecutionAccess | null | undefined,
+                        name === 'start_candidate' && command.environment_id == null);
                 }
                 if (name === 'start_candidate') {
                     telemetry.startBranch(branch, 'candidate', command.parent_branch_id);
@@ -171,8 +180,24 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 } else if (name === 'prompt') {
                     telemetry.prompt(branch);
                 }
-                await driver.handle(command);
-            } catch (error) { reason = errorReason(error); }
+                if (name === 'resolve_pending' && outcome?.phase === 'bind_environment') {
+                    await access.control(command);
+                    ascProxy.completeBinding(branch, outcome.execution_access);
+                } else {
+                    try {
+                        await driver.handle(command);
+                    } catch (error) {
+                        if (name === 'start_branch' || name === 'start_candidate') ascProxy.unbind(branch);
+                        throw error;
+                    } finally {
+                        if (name === 'cleanup') ascProxy.unbind(branch);
+                    }
+                }
+            } catch (error) {
+                reason = errorReason(error);
+            } finally {
+                resumeBinding?.();
+            }
             if (operation && command.command_id) {
                 return {...acknowledgement(reason ? 'failed' : 'applied'), ...(reason ? {reason} : {})};
             }
@@ -215,9 +240,17 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                         reason: 'Command identity expired or window full; command was not executed'});
                     continue;
                 }
-                // Release extension prompts before a queued command awaits their completion.
-                if (!old && cancellationCommands.has(command.command)) driver.cancelPending(command.branch_id);
-                const dispatch = () => telemetry.command(command.command, wire.payload.trace_context, () => apply(command));
+                const cancels = !old && !stale(command) && cancellationCommands.has(command.command);
+                // Release waits before draining work which may itself be waiting for them.
+                const resume = cancels ? ascProxy.cancelBinding(command.branch_id, command.command !== 'abort') : undefined;
+                if (cancels) driver.cancelPending(command.branch_id);
+                const dispatch = async () => {
+                    try {
+                        return await telemetry.command(command.command, wire.payload.trace_context, () => apply(command));
+                    } finally {
+                        resume?.();
+                    }
+                };
                 let result = old?.result;
                 if (!result) {
                     if (immediateCommands.has(command.command)) result = dispatch();
@@ -242,6 +275,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
             transportError = error;
         } finally {
             closing = true;
+            ascProxy.stopBindings();
             try {
                 driver.cancelPending();
                 access.releaseAll();
@@ -256,6 +290,8 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                         transportError ??= error;
                         console.error(`Session shutdown failed for ${branch}:`, error);
                         await report({message: 'agent_failed', agent_id: agentId, reason: `Session shutdown failed for ${branch}: ${error}`});
+                    } finally {
+                        ascProxy.unbind(branch);
                     }
                 }
                 driver.close();
