@@ -12,7 +12,7 @@
 | `instrumentation/core/` | `asc-proxy.ts` 管理控制和独立执行连接、分支执行端点及按需绑定等待；`execution-wire.ts` 编解码执行帧；`telemetry.ts` 记录通用遥测。 |
 | `instrumentation/pi/` | `main.ts` 接入 Pi 执行 Hook 和产品驱动；`session-tree.ts` 管理原生会话与历史；`interaction.ts` 绑定交互提示；`notification.ts` 追加原生通知并核对落盘。 |
 | `instrumentation/pi/` | `tools.ts` 适配环境工具；`model-runtime.ts` 初始化模型运行时并加载附加 provider 配置；`policy-provider.ts` 是 control plane 单独启动的 Policy 模型提供方入口；`policy-model-service.ts` 校验并处理单次模型请求，标准输入关闭时取消请求。 |
-| `instrumentation/dsh/` | `installation.ts` 解析安装根目录。`main.ts` 启动原生 dsh profile，并把主分支对话与取消接入通用宿主。`execution.ts` 将 dsh 会话关联到 AScout Branch，三个 provider 通过 AscProxy 使用该 Branch 的执行环境。 |
+| `instrumentation/dsh/` | `installation.ts` 解析安装根目录。`main.ts` 启动原生 dsh profile 并管理分支会话。`boundaries.ts` 接入工具和模型执行边界。`interaction.ts` 转发交互提示。`execution.ts` 将 dsh 会话关联到 AScout Branch，三个 provider 通过 AscProxy 使用该 Branch 的执行环境。 |
 
 Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
 
@@ -20,7 +20,11 @@ Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
 
 运行 `ascout --agent dsh --policy serial-baseline`。驱动优先从 `PATH` 中 `dsh` 命令的真实路径定位 `@deepseek-ai/dsh`，找不到 `dsh` 时读取 `ASCOUT_DSH_ROOT`。该变量可指向已构建的 checkout 或 dsh 包目录。原生 `ascout` profile 加载 `@deepseek-ai/dsh-base`，应用 dsh 的配置、凭据和插件。可通过 `--model <provider/model>` 指定模型，省略时读取 dsh 的默认模型选择。
 
-原型覆盖 Authority 创建、文本对话、中断与清理。运行需要无投机规则且无需 Policy 模型提供方的 Policy。使用文件、搜索和命令工具需要配置能执行环境操作的 Runtime。投机边界与分叉见 #45，交互转发见 #46。`--resume` 目前支持 Pi 会话。
+驱动支持文本对话与中断、工具执行前和模型请求前的投机、Bash 前缀拆分、从 checkpoint 分叉、注入预测工具结果或工具调用、候选使用替代模型，以及整分支晋升或丢弃。晋升后，输入和中断转到新 Authority。宿主保留其 dsh 原生会话引用，并可追加无需立即启动回合的通知。
+
+初始 Authority 创建完成后，驱动从 dsh 命令服务获取一次斜杠命令清单。控制面在权威切换和前端重连后复用清单。工具提问、计划审查和权限确认通过前端的文本输入、选择或确认提示完成。候选提示在控制面挂起，候选成为 Authority 后才显示。丢弃、清理、中断或宿主退出都会取消对应的等待。`ask_user_question` 使用阻塞式提问。
+
+首版的分支拦截和交互限于 AScout 管理的顶层 dsh 会话。`subagent` 和 `agent-team`、部分接受以及复用实际工具结果仍待接入。Policy 需要独立模型提供方的规则仍限 Pi。`--resume` 目前支持 Pi 会话。文件、搜索和命令工具需要配置支持环境操作的 Runtime。
 
 `ascout` profile 在 dsh 的配置后应用一层覆写，停用 `fs-sandbox`、`subprocess` 和 `sandbox`，注册 AScout 的三个对应服务。`bash-sandbox`、文件观察策略和上层工具继续通过 dsh 的服务接口运行。文件身份包含 Branch 和 Runtime 中的规范路径，观察策略使用 Runtime 返回的文件版本检查过期修改。
 
@@ -69,7 +73,7 @@ Pi 作为宿主单一进程托管 Authority 与全部 Candidate session（不使
 
 ### 3.2 交互接口与命令清单
 
-- `bindInteraction` 调用 `session.bindExtensions({ uiContext })` 接入 `confirm`、`select`、`input`、`editor`（不支持 `custom`）。`SpeculativeTree.ui_prompts` 挂起候选提示直到晋升为权威后发布，换权威或丢弃/退出时取消旧提示，取消按 Pi RPC 宿主默认值（`confirm: false`，其余 `undefined`）结束等待以防异常中止进程，无人回答保持等待不设超时。
+- Pi 通过 `session.bindExtensions({ uiContext })` 接入 `confirm`、`select`、`input`、`editor`，dsh 通过 `approval/request` 与 `user-questions/request` 接入确认、选择和输入。协调层按 Branch 保存待答提示，待所属候选晋升为全局权威后发布。权威切换、丢弃、中断或退出时，按所属 Branch 取消提示。
 - 初始权威 session 绑定与资源发现完成后，通过原生 inline extension 公开的 `getCommands()` 一次性获取命令清单缓存于 `commandCatalog` 与 Ledger `commands_listed`，输入 `/` 仅筛选缓存。
 - 协议消息与命令：`ui_prompt_requested`、`ui_prompt_cancelled`、`ui_notification`、`commands_listed`，以及 `ui_prompt_answer`、`get_commands`（HTTP 同名 action，过期/重复回答返回 HTTP 409）。
 
@@ -85,4 +89,4 @@ Pi 作为宿主单一进程托管 Authority 与全部 Candidate session（不使
   - 无统一 sub-agent 启动前 Hook；工具 checkpoint 仅覆盖进入 transcript 的顶层调用（`ctx.executeTool()` 嵌套调用无独立投机 checkpoint）。
   - `pi-code-rollback` 已打通同仓库快照关联（`targetId`、`ref`、`repoRoot`），但跨仓库 Git 对象迁移与 NLE 外部资源迁移仍不在范围；在飞推理停止先于历史整理、compaction 原文以外的任意 custom payload 外部引用仍待补全验证。
   - `custom` 交互提示直接 reject；挂起提示与进程内通知去重表均不跨崩溃恢复。
-- **核心回归入口**：`make test-fast` 覆盖宿主、代理、通知、历史和 Policy 协议，`make test` 另覆盖工具执行、取消和投机端到端场景。独立入口包括 `node --test tests/pi-filesystem-tools.mjs tests/resume-ended.mjs tests/predictor-fact-e2e.mjs`。这些回归使用伪造 SDK 或本地伪模型。
+- **核心回归入口**：`make test-fast` 覆盖宿主、代理、通知、历史和 Policy 协议，`make test` 另覆盖工具执行、取消和投机端到端场景。独立入口包括 `node --test tests/pi-filesystem-tools.mjs tests/resume-ended.mjs tests/predictor-fact-e2e.mjs`，以及在安装 dsh 和构建 Rust 二进制后运行的 `node tests/dsh-speculation-fixture.mjs`。这些回归使用伪造 SDK 或本地伪模型。

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -11,10 +12,17 @@ import type { dshModules } from './installation.ts';
 type Branch = { id: string; cwd: string };
 const branches = new Map<string, Branch>();
 let proxy: Pick<AscProxy, 'operation'>;
+let toolContext: <T>(branch: string, action: string, operation: () => T) => T;
+const actionScope = new AsyncLocalStorage<{ branch: string; action: string }>();
+
+export function withAction<T>(branch: string, action: string, operation: () => Promise<T>): Promise<T> {
+    return actionScope.run({ branch, action }, operation);
+}
 let taskId: string;
 export let modules: ReturnType<typeof dshModules>;
 
 export function registerBranch(sessionId: string, branch: Branch) {
+    if (branches.has(sessionId)) throw Error('dsh session already registered');
     branches.set(sessionId, branch);
     return () => branches.delete(sessionId);
 }
@@ -35,20 +43,29 @@ export function runtimePath(branch: Branch, path: string) {
 
 export function operation(branch: Branch, name: string, args: unknown, signal?: AbortSignal,
     output?: (value: { stream: 'stdout' | 'stderr'; bytes: Buffer }) => void) {
-    return proxy.operation(branch.id, randomUUID(), name, args, { task_id: taskId }, signal, output);
+    const scope = actionScope.getStore();
+    const run = () => proxy.operation(branch.id, randomUUID(), name, args, {
+        task_id: taskId, ...(scope?.branch === branch.id ? { tool_call_id: scope.action } : {}),
+    }, signal, output);
+    return scope?.branch === branch.id ? toolContext(branch.id, scope.action, run) : run();
 }
 
-export function executionProfile(runtime: Pick<AscProxy, 'operation'>, task: string, installation: ReturnType<typeof dshModules>) {
+export function executionProfile(runtime: Pick<AscProxy, 'operation'>, task: string, installation: ReturnType<typeof dshModules>,
+    context: typeof toolContext) {
     proxy = runtime;
+    toolContext = context;
     taskId = task;
     modules = installation;
-    const directory = mkdtempSync(join(tmpdir(), 'ascout-dsh-'));
-    const path = join(directory, 'execution.patch.yml');
     const providers = ['fs', 'subprocess', 'sandbox'];
     const patch = [
         ...['fs-sandbox', 'subprocess', 'sandbox'].map(id => ({ id, disabled: true })),
-        { insert: providers.map(name => ({ id: `ascout-${name}`, name: fileURLToPath(new URL(`./${name}.ts`, import.meta.url)) })) },
+        { insert: [
+            ...providers.map(name => ({ id: `ascout-${name}`, name: fileURLToPath(new URL(`./${name}.ts`, import.meta.url)) })),
+            { id: 'tool-ask-user', name: installation.resolve('@deepseek-ai/dsh-tool-ask-user'), config: { mode: 'legacy' } },
+        ] },
     ];
+    const directory = mkdtempSync(join(tmpdir(), 'ascout-dsh-'));
+    const path = join(directory, 'execution.patch.yml');
     try {
         writeFileSync(path, JSON.stringify(patch));
     } catch (error) {

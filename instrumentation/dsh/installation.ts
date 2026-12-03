@@ -40,11 +40,12 @@ export function dshModules() {
     const anchor = join(dir, 'package.json');
     const profileBoot = join(dir, 'lib/profile-boot.js');
     if (!existsSync(profileBoot)) throw Error(`dsh profile boot is missing at ${profileBoot}. Build the dsh checkout or install a compatible dsh package.`);
-    const require = createRequire(anchor);
+    const modules = createRequire(anchor);
     return {
+        resolve: (name: string) => modules.resolve(name),
         profileBoot: () => import(pathToFileURL(profileBoot).href),
         load: (name: string, dependencyOf?: string) => {
-            const from = dependencyOf ? createRequire(require.resolve(dependencyOf)) : require;
+            const from = dependencyOf ? createRequire(modules.resolve(dependencyOf)) : modules;
             return import(pathToFileURL(from.resolve(name)).href);
         },
     };

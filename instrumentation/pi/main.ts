@@ -1217,7 +1217,7 @@ async function handle(command) {
             yieldCandidates.delete(branch);
             modelForks.delete(branch);
             interaction.cancel(branch);cancelled.add(branch);releaseCandidateWaiters(branch);
-            await sessions.get(branch)?.abort();await ascProxy.cancel(branch);await finishActions(branch,'cancelled');return;
+            await sessions.get(branch)?.abort();await finishActions(branch,'cancelled');return;
         }
         case 'cleanup':
             yieldCandidates.delete(branch);
