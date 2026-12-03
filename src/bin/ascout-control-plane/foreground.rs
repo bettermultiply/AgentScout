@@ -45,22 +45,24 @@ fn resolve_node() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     })
 }
 
-fn resolve_agent_entry() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
-    let installed = env::var_os("HOME").map(|home| {
-        std::path::PathBuf::from(home).join(".local/share/ascout/instrumentation/pi/main.ts")
-    });
-    let path = env::var_os("ASCOUT_AGENT_ENTRY")
-        .map(std::path::PathBuf::from)
-        .or_else(|| installed.filter(|path| path.is_file()))
-        .unwrap_or_else(|| {
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("instrumentation/pi/main.ts")
-        });
+#[derive(Clone, Copy)]
+pub enum Agent {
+    Pi,
+    Dsh,
+}
+
+fn resolve_agent_entry(agent: Agent) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let entry = match agent {
+        Agent::Pi => "instrumentation/pi/main.ts",
+        Agent::Dsh => "instrumentation/dsh/main.ts",
+    };
+    let installed = env::var_os("HOME")
+        .map(|home| PathBuf::from(home).join(".local/share/ascout").join(entry));
+    let path = installed
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(entry));
     if !path.is_file() {
-        return Err(format!(
-            "Agent entry point not found at {}; set ASCOUT_AGENT_ENTRY",
-            path.display()
-        )
-        .into());
+        return Err(format!("Agent entry point not found at {}", path.display()).into());
     }
     Ok(path)
 }
@@ -216,7 +218,8 @@ pub fn lock_run(run_id: &str, run_dir: &Path) -> Result<fs::File, Box<dyn std::e
 
 pub fn run(
     mut prepared: Prepared,
-    pi_root: &Path,
+    agent: Agent,
+    pi_root: Option<&Path>,
     pi_agent_dir: Option<&Path>,
     web_address: Option<&str>,
     system_log: &SystemLog,
@@ -236,18 +239,22 @@ pub fn run(
         return Err("shutdown requested during startup handshake".into());
     }
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let agent_entry = resolve_agent_entry()?;
-        let mut agent_args = vec![
-            "--import=".to_string()
-                + &pi_root
-                    .join("packages/coding-agent/src/experimental/source-resolver.ts")
+        let agent_entry = resolve_agent_entry(agent)?;
+        let mut node_args = Vec::new();
+        if let Some(root) = pi_root {
+            node_args.push(format!(
+                "--import={}",
+                root.join("packages/coding-agent/src/experimental/source-resolver.ts")
                     .display()
-                    .to_string(),
-            "--experimental-strip-types".into(),
+            ));
+        }
+        node_args.push("--experimental-strip-types".into());
+        let mut agent_args = node_args.clone();
+        agent_args.extend([
             agent_entry.display().to_string(),
             socket.display().to_string(),
             "agent".into(),
-        ];
+        ]);
         let settings = prepared.agent_settings();
         if let Some(model) = &settings.model {
             agent_args.extend(["--model".into(), model.clone()]);
@@ -259,44 +266,43 @@ pub fn run(
             agent_args.extend(["--thinking".into(), thinking.clone()]);
         }
         let node = resolve_node()?;
-        let installed_provider = env::var_os("HOME").map(|home| {
-            PathBuf::from(home).join(".local/share/ascout/instrumentation/pi/policy-provider.ts")
-        });
-        let provider_entry = env::var_os("ASCOUT_POLICY_PROVIDER")
-            .map(PathBuf::from)
-            .or_else(|| installed_provider.filter(|path| path.is_file()))
-            .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("instrumentation/pi/policy-provider.ts")
+        let mut env = std::collections::BTreeMap::new();
+        if let Some(pi_root) = pi_root {
+            let installed_provider = env::var_os("HOME").map(|home| {
+                PathBuf::from(home).join(".local/share/ascout/instrumentation/pi/policy-provider.ts")
             });
-        let mut provider_args = vec![
-            agent_args[0].clone(),
-            agent_args[1].clone(),
-            provider_entry.display().to_string(),
-        ];
-        if let Some(models) = &settings.models {
-            provider_args.extend(["--models".into(), models.display().to_string()]);
+            let provider_entry = env::var_os("ASCOUT_POLICY_PROVIDER")
+                .map(PathBuf::from)
+                .or_else(|| installed_provider.filter(|path| path.is_file()))
+                .unwrap_or_else(|| {
+                    Path::new(env!("CARGO_MANIFEST_DIR")).join("instrumentation/pi/policy-provider.ts")
+                });
+            let mut provider_args = node_args;
+            provider_args.push(provider_entry.display().to_string());
+            if let Some(models) = &settings.models {
+                provider_args.extend(["--models".into(), models.display().to_string()]);
+            }
+            env.insert("ASCOUT_PI_ROOT".into(), pi_root.display().to_string());
+            if let Some(directory) = pi_agent_dir {
+                let directory = directory
+                    .to_str()
+                    .ok_or("Pi agent directory must be UTF-8")?;
+                env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
+            }
+            let policy_provider = ascout::control_plane::policy::ModelProviderProcess {
+                executable: node.clone(),
+                arguments: provider_args,
+                environment: env.clone(),
+            };
+            if execution::shutdown_requested() {
+                return Err("shutdown requested before policy provider initialization".into());
+            }
+            let configured_models = policy_provider.configured_models(prepared.required_models())?;
+            prepared.bind_runtime(&capabilities, &configured_models)?;
+            prepared.bind_policy_provider(policy_provider);
+        } else {
+            prepared.bind_runtime(&capabilities, &[])?;
         }
-        let mut env = std::collections::BTreeMap::from([(
-            "ASCOUT_PI_ROOT".into(),
-            pi_root.display().to_string(),
-        )]);
-        if let Some(directory) = pi_agent_dir {
-            let directory = directory
-                .to_str()
-                .ok_or("Pi agent directory must be UTF-8")?;
-            env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
-        }
-        let policy_provider = ascout::control_plane::policy::ModelProviderProcess {
-            executable: node.clone(),
-            arguments: provider_args,
-            environment: env.clone(),
-        };
-        if execution::shutdown_requested() {
-            return Err("shutdown requested before policy provider initialization".into());
-        }
-        let configured_models = policy_provider.configured_models(prepared.required_models())?;
-        prepared.bind_runtime(&capabilities, &configured_models)?;
-        prepared.bind_policy_provider(policy_provider);
         let launch =
             prepared.agent_launch(&capabilities, node.display().to_string(), agent_args, env)?;
         let (events, receiver) = mpsc::channel();
