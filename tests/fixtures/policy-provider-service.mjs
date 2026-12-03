@@ -1,4 +1,4 @@
-import { servePolicyModel } from '../../../pi/packages/pi-integration/src/policy-model-service.ts';
+import { servePolicyModel } from '../../instrumentation/pi/policy-model-service.ts';
 await servePolicyModel({
  getModel(provider, id) {
   if (provider !== 'fake' || id !== 'small') throw Error('unexpected model');

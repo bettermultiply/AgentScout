@@ -65,5 +65,5 @@
 
 ## 5. 回归入口
 
-- `make test-fast` 包含 `tests/policy-decision.mjs`、`tests/policy-capability.mjs`、`tests/predictor-fact.mjs` 与 `tests/policy-info-match.py`。
+- `make test-fast` 包含 `tests/policy-decision.mjs`、`tests/predictor-fact.mjs` 与 `tests/policy-info-match.py`。
 - `make test` 另覆盖 `tests/policy-decision-e2e.mjs`、`tests/coding-policy-e2e.mjs`、`tests/policy-requirements-e2e.mjs` 及 Rust 测试。Policy 模型提供方另可用 `cargo test --test policy_provider` 单独验证。
