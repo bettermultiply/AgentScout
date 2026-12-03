@@ -15,6 +15,27 @@ const root = process.env.ASCOUT_PI_ROOT;
 if (!root) throw Error('ASCOUT_PI_ROOT is required');
 const require = createRequire(resolve(root, 'package.json'));
 const { createAgentSession: createNativeAgentSession, DefaultResourceLoader, SettingsManager, getAgentDir, SessionManager, ModelRuntime, resolveCliModel } = require(resolve(root, 'packages/coding-agent/src/index.ts'));
+let markRuntimeStreamFunction;
+try { ({ markRuntimeStreamFunction } = require(resolve(root, 'packages/coding-agent/src/core/agent-session.ts'))); } catch {}
+async function continueSession(session) {
+    if (typeof session.continue === 'function') return session.continue();
+    if (session._isAgentRunActive) throw new Error('Agent session is already processing');
+    session._isAgentRunActive = true;
+    session._agentRunAbortRequested = false;
+    session._failedResponse = undefined;
+    try {
+        await session.agent.continue();
+        while (!session._agentRunAbortRequested && await session._handlePostAgentRun()) {
+            if (session._agentRunAbortRequested) break;
+            await session.agent.continue();
+        }
+    } finally {
+        session._failedResponse = undefined;
+        session._flushPendingBashMessages();
+        session._flushPendingCustomMessages();
+        await session._emitAgentSettled();
+    }
+}
 const nativeCommandSources = new WeakMap();
 async function createAgentSession(options) {
     if (!DefaultResourceLoader) return createNativeAgentSession({...options, modelRuntime: modelForkRuntime(options.modelRuntime)});
@@ -32,6 +53,48 @@ async function createAgentSession(options) {
     });
     const result = await createNativeAgentSession({...options, agentDir, settingsManager, resourceLoader,
         modelRuntime: modelForkRuntime(runtime)});
+    if (options.beforeModelInference && typeof result.session?.agent?.streamFunction === 'function') {
+        const baseStream = result.session.agent.streamFunction.bind(result.session.agent);
+        const wrappedStream = async (model, context, streamOptions) => {
+            const finishModelInference = await options.beforeModelInference(model, context, streamOptions?.signal);
+            try {
+                const stream = await baseStream(model, context, streamOptions);
+                if (finishModelInference) {
+                    const streamResult = stream.result.bind(stream);
+                    const iterate = stream[Symbol.asyncIterator].bind(stream);
+                    const finished = streamResult().then(
+                        message => finishModelInference(
+                            streamOptions?.signal?.aborted || message.stopReason === 'aborted'
+                                ? 'cancelled'
+                                : message.stopReason === 'error'
+                                    ? 'failed'
+                                    : 'succeeded',
+                        ),
+                        () => finishModelInference(streamOptions?.signal?.aborted ? 'cancelled' : 'failed'),
+                    );
+                    stream.result = async () => {
+                        const message = await streamResult();
+                        await finished;
+                        return message;
+                    };
+                    stream[Symbol.asyncIterator] = async function* () {
+                        for await (const event of { [Symbol.asyncIterator]: iterate }) {
+                            if (event.type === 'done' || event.type === 'error') await finished;
+                            yield event;
+                        }
+                        await finished;
+                    };
+                    void finished.catch(() => undefined);
+                }
+                return stream;
+            } catch (error) {
+                if (finishModelInference) await finishModelInference(streamOptions?.signal?.aborted ? 'cancelled' : 'failed');
+                throw error;
+            }
+        };
+        result.session.agent.streamFunction = wrappedStream;
+        if (result.session.modelRuntime) markRuntimeStreamFunction?.(wrappedStream, result.session.modelRuntime);
+    }
     nativeCommandSources.set(result.session, () => extension.getCommands());
     return result;
 }
@@ -692,7 +755,7 @@ async function runCheckpointTools(session, branch, assistant) {
             session.agent.state.messages = tree.context(branch).messages;
             await report({message: 'transcript', branch_id: branch, entry: message, session_entry_id: entry});
         }));
-        if (!controller.signal.aborted) await session.continue();
+        if (!controller.signal.aborted) await continueSession(session);
     } finally {
     }
 }
@@ -889,7 +952,7 @@ async function handle(command) {
                 const session = await createCandidateSession(manager);
                 if(host.closing||cancelled.has(branch)){await stopSession(branch);return}
                 await report({message:'branch_created',branch_id:branch});await report({message:'branch_started',branch_id:branch});await report({message:'branch_ready',branch_id:branch});
-                executeTurn(session,branch,()=>session.continue());return;
+                executeTurn(session,branch,()=>continueSession(session));return;
             }
             if(command.prediction?.kind === 'predicted_tool_calls') {
                 const calls = command.prediction.tool_calls;
@@ -977,7 +1040,7 @@ async function handle(command) {
             for(let i=0;i<paired.length;i++)await report({message:'transcript',branch_id:branch,entry:paired[i],session_entry_id:pairedEntryIds[i]});
             await report({message:'branch_started',branch_id:branch});
             await report({message:'branch_ready',branch_id:branch});
-            executeTurn(session,branch,()=>session.continue());return;
+            executeTurn(session,branch,()=>continueSession(session));return;
         }
         case 'pause':
         case 'resume':

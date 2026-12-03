@@ -274,7 +274,7 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
 });
 
 test('compound Bash shares one timeout across both segments', {timeout: 45000}, async t => {
-    const command = `python -c 'import time; print("EDIT", flush=True); time.sleep(1.25)'\n./pytest`;
+    const command = `python3 -c 'import time; print("EDIT", flush=True); time.sleep(1.25)'\n./pytest`;
     let timedOut = false;
     const {root} = await fixture(t, (messages) => {
         if (!lastTool(messages)) return tool('timed-split', 'bash', {command, timeout: 2});

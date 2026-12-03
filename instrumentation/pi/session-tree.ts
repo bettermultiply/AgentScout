@@ -1,5 +1,6 @@
 // @ts-nocheck
-import { writeFileSync, renameSync, existsSync } from 'node:fs';
+import { writeFileSync, renameSync, existsSync, mkdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
 export class SessionTree {
@@ -48,6 +49,7 @@ export class SessionTree {
     }
 
     static write(file,header,entries) {
+        mkdirSync(dirname(file), { recursive: true });
         const temporary=`${file}.${randomUUID()}.tmp`;
         writeFileSync(temporary,[header,...entries].map(e=>JSON.stringify(e)).join('\n')+'\n',{flag:'wx'});
         renameSync(temporary,file);
