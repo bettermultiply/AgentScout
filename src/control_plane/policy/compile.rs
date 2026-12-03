@@ -928,6 +928,10 @@ impl CompiledPolicy {
         (effect.tools.get(tool).copied(), custom, effect.default.unwrap_or_default())
     }
 
+    pub(crate) fn has_speculation_rules(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
     pub(crate) fn instrumentation_rules(&self) -> Vec<Value> {
         self.rules.iter().map(|rule| {
             let Binding::Extent(extent) = &rule.decisions[&Decision::Extent] else { unreachable!("extent binding") };

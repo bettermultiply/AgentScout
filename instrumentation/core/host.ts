@@ -19,7 +19,7 @@ type SessionReference = { file: string; id: string; cwd: string };
 
 export interface ProductDriver {
     capabilities: Record<string, boolean>;
-    sessionReference(): SessionReference;
+    sessionReference(): SessionReference | undefined;
     handle(command: Command): Promise<void>;
     // Cancellation must unblock any pending product input before the queue drains.
     cancelPending(branch?: string): void;

@@ -31,7 +31,12 @@ impl Listener {
         Ok(Self { listener })
     }
 
-    pub fn accept(&self, expected_agent: &str, timeout: Duration) -> io::Result<Connection> {
+    pub fn accept(
+        &self,
+        expected_agent: &str,
+        timeout: Duration,
+        requires_speculation: bool,
+    ) -> io::Result<Connection> {
         let deadline = Instant::now() + timeout;
         let mut stream = loop {
             match self.listener.accept() {
@@ -53,7 +58,7 @@ impl Listener {
             Some(AgentWireMessage::Message(AgentMessage::AgentConnected {
                 agent_id,
                 capabilities,
-            })) if agent_id == expected_agent => validate_capabilities(&capabilities)?,
+            })) if agent_id == expected_agent => validate_capabilities(&capabilities, requires_speculation)?,
             _ => return Err(io::Error::other("Agent handshake failed")),
         }
         stream.set_read_timeout(None)?;
@@ -203,7 +208,18 @@ impl Drop for Connection {
     }
 }
 
-fn validate_capabilities(capabilities: &AdapterCapabilities) -> io::Result<()> {
+fn validate_capabilities(
+    capabilities: &AdapterCapabilities,
+    requires_speculation: bool,
+) -> io::Result<()> {
+    if !capabilities.cancel_completion {
+        return Err(io::Error::other(
+            "Agent Adapter lacks required capability cancelCompletion",
+        ));
+    }
+    if !requires_speculation {
+        return Ok(());
+    }
     let required = [
         (
             capabilities.pre_execution_interception,
@@ -221,7 +237,6 @@ fn validate_capabilities(capabilities: &AdapterCapabilities) -> io::Result<()> {
             capabilities.independent_candidate_session,
             "independentCandidateSession",
         ),
-        (capabilities.cancel_completion, "cancelCompletion"),
         (capabilities.tool_result_injection, "toolResultInjection"),
     ];
     if let Some((_, name)) = required.into_iter().find(|(supported, _)| !supported) {

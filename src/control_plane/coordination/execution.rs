@@ -265,7 +265,7 @@ impl<'a> Execution<'a> {
         policy: &CompiledPolicy,
     ) -> Result<(agent::Connection, Vec<AgentCommand>), Box<dyn std::error::Error>> {
         let command = session::start(tree, runtime, launch)?;
-        let connection = listener.accept("agent", Duration::from_secs(30))?;
+        let connection = listener.accept("agent", Duration::from_secs(30), policy.has_speculation_rules())?;
         let commands = session::connected(tree, policy, command)?;
         let _ = self.flush_observations(tree);
         let _ = self.publish(tree.execution_id(), false, false, "Starting Agent session…");

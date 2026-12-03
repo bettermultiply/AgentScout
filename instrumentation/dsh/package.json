@@ -1,0 +1,5 @@
+{
+  "name": "@ascout/dsh-instrumentation",
+  "private": true,
+  "type": "module"
+}

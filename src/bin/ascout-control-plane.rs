@@ -31,12 +31,13 @@ Options:
   -h, --help              Show this help and exit
   --web [<address>]       Use the browser UI on a loopback address (default: 127.0.0.1:8080, configurable)
                           Also accepts --web=<address>
+  --agent <pi|dsh>        Select the Agent driver (default: pi)
   --cwd <dir>             Set the workspace (default: current directory)
   --policy <name>         Select a Policy by name
   --backend <name>        Select the backend when no Runtime config is supplied (filesystem by default)
   --runtime <file>        Use an explicit Runtime JSON config
   --resume <run-id>       Reopen an existing run
-  --model <provider/model> Select the Pi model
+  --model <provider/model> Select the Agent model
   --models <file>         Load an additional models file
   --thinking <level>      Set the Pi thinking level
 ";
@@ -166,6 +167,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     execution::install_shutdown_handlers()?;
+    let agent = match take_option(&mut args, "--agent", false)?.as_deref() {
+        None | Some("pi") => foreground::Agent::Pi,
+        Some("dsh") => foreground::Agent::Dsh,
+        Some(value) => return Err(format!("Unknown Agent {value:?}. Expected pi or dsh").into()),
+    };
     let model = take_option(&mut args, "--model", false)?;
     let thinking = take_option(&mut args, "--thinking", false)?;
     let web_value = take_option(&mut args, "--web", true)?;
@@ -186,14 +192,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args == ["runs"] {
         return config.list();
     }
-    let pi_agent_dir = resolve_pi_agent_dir(&config)?;
     if args.len() > 1 {
         return Err("Usage: ascout [pi-root] [options]. See ascout --help.".into());
     }
-    let pi_root = resolve_pi_root(&config, args.pop())?;
+    let (pi_root, pi_agent_dir) = match agent {
+        foreground::Agent::Pi => (
+            Some(resolve_pi_root(&config, args.pop())?),
+            resolve_pi_agent_dir(&config)?,
+        ),
+        foreground::Agent::Dsh => {
+            if resume || !args.is_empty() || explicit_models.is_some() || thinking.is_some() {
+                return Err("--resume, pi-root, --models and --thinking are only supported by the Pi driver".into());
+            }
+            (None, None)
+        }
+    };
     let (run_id, run_dir) = config.run(resume_id.as_deref())?;
     let _run_lock = foreground::lock_run(&run_id, &run_dir)?;
     let ended = resume.then(|| EndedRun::open(&run_dir)).transpose()?;
+    if ended
+        .as_ref()
+        .is_some_and(|run| run.session["driver"] == "dsh")
+    {
+        return Err("Resuming a dsh run is not supported".into());
+    }
     let workspace = fs::canonicalize(
         cwd.map(PathBuf::from)
             .or_else(|| ended.as_ref().and_then(|ended| ended.workspace.clone()))
@@ -205,7 +227,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    let policy_name = policy_name.or_else(|| saved_policy.as_ref().map(|record| record.name.clone()));
+    let policy_name = policy_name
+        .or_else(|| saved_policy.as_ref().map(|record| record.name.clone()))
+        .or_else(|| {
+            (matches!(agent, foreground::Agent::Dsh) && !config.default_policy_configured)
+                .then(|| "serial-baseline".into())
+        });
     let selected_policy = config.select_policy(policy_name)?;
     if run_dir.starts_with(&workspace) {
         return Err(format!("Workspace {} contains the run directory {}. Choose a project subdirectory or use --cwd so AScout's internal fs-state does not overlap the isolated workspace.", workspace.display(), run_dir.display()).into());
@@ -236,9 +263,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         saved_policy,
         runtime,
         session::AgentSettings {
-            model: model.or(config.default_model),
+            model: model.or_else(|| pi_root.as_ref().and(config.default_model)),
             models: explicit_models,
-            thinking: thinking.or(config.default_thinking),
+            thinking: thinking.or_else(|| pi_root.as_ref().and(config.default_thinking)),
         },
         workspace,
     )?;
@@ -253,7 +280,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|value| !value.is_empty());
     foreground::run(
         prepared,
-        &pi_root,
+        agent,
+        pi_root.as_deref(),
         pi_agent_dir.as_deref(),
         web_address.as_deref(),
         &system_log,

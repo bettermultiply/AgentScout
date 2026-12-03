@@ -69,7 +69,9 @@ def never_match(data, *, policy_config, capabilities):
     const api = controlApi(await freePort());
     const web = `http://${api.address}`;
     // The commands_listed Ledger record proves the controller handled earlier Pi frames.
-    const gatedEntry = `${root}/hold-history.mjs`;
+    const installedPi = `${root}/home/.local/share/ascout/instrumentation/pi`;
+    fs.mkdirSync(installedPi, {recursive:true});
+    const gatedEntry = `${installedPi}/main.ts`;
     const releaseHistory = `${root}/release-history`;
     const historyBarrier = 'fixture-hold-history';
     fs.writeFileSync(gatedEntry, `
@@ -89,10 +91,9 @@ def never_match(data, *, policy_config, capabilities):
         };
         await import(${JSON.stringify(pathToFileURL(resolve('instrumentation/pi/main.ts')).href)});
     `);
-    function start(runId, holdHistory = false, policy) {
-        const entry = holdHistory ? {ASCOUT_AGENT_ENTRY:gatedEntry} : {};
+    function start(runId, policy) {
         const child = spawn(testBinary, [piRoot, '--web', web.slice(7), ...(runId ? ['--resume', runId, ...(policy ? ['--policy', policy] : [])] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
-            env:{...process.env, ...entry, PI_OFFLINE:'1', HOME:`${root}/home`, TMPDIR:`${root}/tmp`, PI_CODING_AGENT_DIR:`${root}/pi`, ASCOUT_RUNTIME_CONFIG:`${root}/runtime.json`}, stdio:['ignore','ignore','pipe'],
+            env:{...process.env, PI_OFFLINE:'1', HOME:`${root}/home`, TMPDIR:`${root}/tmp`, PI_CODING_AGENT_DIR:`${root}/pi`, ASCOUT_RUNTIME_CONFIG:`${root}/runtime.json`}, stdio:['ignore','ignore','pipe'],
         });
         child.log = '';
         child.stderr.on('data', chunk => {child.log += chunk; fs.appendFileSync(`${root}/cli.log`, chunk);});
@@ -162,7 +163,7 @@ def never_match(data, *, policy_config, capabilities):
         if (event.message === 'session_file') delete event.workspace_path;
         return JSON.stringify(event);
     }).join('\n') + '\n');
-    child = start(runId, true);
+    child = start(runId);
     await wait(child, () => events().some(event => event.request_id === historyBarrier), 'Pi history held');
     const reopenedBranch = await currentAuthority();
     const conversationFor = async branch => (await fetch(`${web}/api/branches/${branch}/conversation`)).json();
@@ -199,7 +200,7 @@ def never_match(data, *, policy_config, capabilities):
     assert.equal(JSON.parse(history().split('\n')[0]).id, rootSessionId);
     await shutdown(child);
 
-    child = start(runId, false, 'override');
+    child = start(runId, 'override');
     await ready(child);
     assert.equal(readPolicy().name, 'override');
     assert.notEqual(await currentAuthority(), reopenedBranch);

@@ -58,13 +58,14 @@ install: frontend pi-deps
 	fi
 	cargo build --release
 	@set -eu; \
-	mkdir -p "$(BINDIR)" "$(DATADIR)/policies" "$(DATADIR)/runs" "$(DATADIR)/instrumentation/pi" "$(DATADIR)/instrumentation/core" "$(CONFIGDIR)"; \
+	mkdir -p "$(BINDIR)" "$(DATADIR)/policies" "$(DATADIR)/runs" "$(DATADIR)/instrumentation/pi" "$(DATADIR)/instrumentation/dsh" "$(DATADIR)/instrumentation/core" "$(CONFIGDIR)"; \
 	install -m 755 target/release/ascout-control-plane "$(BINDIR)/ascout-control-plane"; \
 	install -m 755 target/release/ascout-runtime-adapter "$(BINDIR)/ascout-runtime-adapter"; \
 	install -m 755 target/release/ascout-fs-holder "$(BINDIR)/ascout-fs-holder"; \
 	ln -sfn ascout-control-plane "$(BINDIR)/ascout"; \
 	cp -a assets/policy/. "$(DATADIR)/policies/"; \
 	cp -a instrumentation/pi/. "$(DATADIR)/instrumentation/pi/"; \
+	cp -a instrumentation/dsh/. "$(DATADIR)/instrumentation/dsh/"; \
 	cp -a instrumentation/core/. "$(DATADIR)/instrumentation/core/"; \
 	if test -e "$(CONFIGDIR)/config.toml"; then echo "Keeping existing config $(CONFIGDIR)/config.toml"; else \
 		sed -e 's|^policy_dir = .*|policy_dir = "$(DATADIR)/policies"|' \

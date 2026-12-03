@@ -1,10 +1,10 @@
 # Instrumentation 通用层
 
-本文记录 Instrumentation 通用层与首个 Pi 接入原型的当前实现、接口及已知限制；目标语义见 [Instrumentation 设计](../design/agent-integration.md)。
+本文记录 Instrumentation 通用层与 Pi、dsh 接入原型的当前实现、接口及已知限制。目标语义见 [Instrumentation 设计](../design/agent-integration.md)。
 
 ## 1. 分层与执行通道
 
-通用宿主引擎位于 `instrumentation/core/`，通过 `ProductDriver` 接入产品。Pi 驱动位于 `instrumentation/pi/`。
+通用宿主引擎位于 `instrumentation/core/`，通过 `ProductDriver` 接入产品。控制面用 `--agent pi|dsh` 选择驱动，默认使用 Pi。
 
 | 目录 | 文件及职责 |
 |---|---|
@@ -12,8 +12,15 @@
 | `instrumentation/core/` | `asc-proxy.ts` 管理控制和独立执行连接、分支执行端点及按需绑定等待；`execution-wire.ts` 编解码执行帧；`telemetry.ts` 记录通用遥测。 |
 | `instrumentation/pi/` | `main.ts` 接入 Pi 执行 Hook 和产品驱动；`session-tree.ts` 管理原生会话与历史；`interaction.ts` 绑定交互提示；`notification.ts` 追加原生通知并核对落盘。 |
 | `instrumentation/pi/` | `tools.ts` 适配环境工具；`model-runtime.ts` 初始化模型运行时并加载附加 provider 配置；`policy-provider.ts` 是 control plane 单独启动的 Policy 模型提供方入口；`policy-model-service.ts` 校验并处理单次模型请求，标准输入关闭时取消请求。 |
+| `instrumentation/dsh/` | `installation.ts` 解析安装根目录。`main.ts` 使用原生 dsh profile 启动流程加载完整 base bundle，并把主分支对话与取消接入通用宿主。 |
 
 Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
+
+### dsh 原型
+
+运行 `ascout --agent dsh --policy serial-baseline`。驱动优先从 `PATH` 中 `dsh` 命令的真实路径定位 `@deepseek-ai/dsh`，找不到 `dsh` 时读取 `ASCOUT_DSH_ROOT`。该变量可指向已构建的 checkout 或 dsh 包目录。原生 `ascout` profile 加载 `@deepseek-ai/dsh-base`，应用 dsh 的配置、凭据和插件。可通过 `--model <provider/model>` 指定模型，省略时读取 dsh 的默认模型选择。
+
+原型覆盖 Authority 创建、文本对话、中断与清理。运行需要无投机规则且无需 Policy 模型提供方的 Policy。dsh 原生工具继续使用 dsh 的执行与权限设置，接入 AScout Runtime 执行环境见 #44，投机边界与分叉见 #45，交互转发见 #46。`--resume` 目前支持 Pi 会话。
 
 ### 执行与控制双通道
 
