@@ -1,6 +1,6 @@
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdir, rm, symlink, writeFile} from 'node:fs/promises';
+import {mkdir, rm, writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
 import {join} from 'node:path';
 import {piRoot, projectRoot, tempRoot, waitFor} from './control-plane-fixture.mjs';
@@ -24,7 +24,6 @@ export async function piAdapter(t, source, {execution, tools = [], env = {}} = {
         } finally { await rm(root, {recursive: true, force: true}); }
     });
     await mkdir(join(root, 'packages/coding-agent/src'), {recursive: true});
-    await symlink(join(piRoot, 'packages/pi-integration'), join(root, 'packages/pi-integration'), 'dir');
     await mkdir(join(root, 'node_modules/typebox'), {recursive: true});
     await writeFile(join(root, 'package.json'), '{"type":"module"}');
     await writeFile(join(root, 'node_modules/typebox/index.js'), 'exports.Type={Unsafe:x=>x};');

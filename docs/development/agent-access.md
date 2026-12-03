@@ -11,7 +11,7 @@
 | `instrumentation/core/` | `index.ts` 导出 `createHost`、`ProductDriver` 与 `createInterposer`；`host.ts` 装配宿主、分发控制命令并跟踪在飞 action；`interposer.ts` 负责静态过滤、执行前请求和命令落实；`waits.ts` 实现 Branch Gate 与 Action Hold。 |
 | `instrumentation/core/` | `asc-proxy.ts` 管理控制和独立执行连接；`execution-wire.ts` 编解码执行帧；`telemetry.ts` 记录通用遥测。 |
 | `instrumentation/pi/` | `main.ts` 接入 Pi 执行 Hook 和产品驱动；`session-tree.ts` 管理原生会话与历史；`interaction.ts` 绑定交互提示；`notification.ts` 追加原生通知并核对落盘。 |
-| `instrumentation/pi/` | `tools.ts` 适配环境工具；`model-runtime.ts` 初始化模型运行时并加载附加 provider 配置；`policy-provider.ts` 是 control plane 单独启动的 Policy 模型提供方入口。 |
+| `instrumentation/pi/` | `tools.ts` 适配环境工具；`model-runtime.ts` 初始化模型运行时并加载附加 provider 配置；`policy-provider.ts` 是 control plane 单独启动的 Policy 模型提供方入口；`policy-model-service.ts` 校验并处理单次模型请求，标准输入关闭时取消请求。 |
 
 Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
 
