@@ -56,13 +56,16 @@ export function executionProfile(runtime: Pick<AscProxy, 'operation'>, task: str
     toolContext = context;
     taskId = task;
     modules = installation;
-    const directory = mkdtempSync(join(tmpdir(), 'ascout-dsh-'));
-    const path = join(directory, 'execution.patch.yml');
     const providers = ['fs', 'subprocess', 'sandbox'];
     const patch = [
         ...['fs-sandbox', 'subprocess', 'sandbox'].map(id => ({ id, disabled: true })),
-        { insert: providers.map(name => ({ id: `ascout-${name}`, name: fileURLToPath(new URL(`./${name}.ts`, import.meta.url)) })) },
+        { insert: [
+            ...providers.map(name => ({ id: `ascout-${name}`, name: fileURLToPath(new URL(`./${name}.ts`, import.meta.url)) })),
+            { id: 'tool-ask-user', name: installation.resolve('@deepseek-ai/dsh-tool-ask-user'), config: { mode: 'legacy' } },
+        ] },
     ];
+    const directory = mkdtempSync(join(tmpdir(), 'ascout-dsh-'));
+    const path = join(directory, 'execution.patch.yml');
     try {
         writeFileSync(path, JSON.stringify(patch));
     } catch (error) {

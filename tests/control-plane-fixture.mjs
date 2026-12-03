@@ -205,5 +205,5 @@ const child = cp.spawn(${JSON.stringify(adapter)}, process.argv.slice(2), {stdio
 for (const signal of ['SIGTERM','SIGINT']) process.on(signal, () => child.kill(signal));
 child.on('exit', code => process.exit(code ?? 1));
 `, {mode:0o755});
-  return spawn(binary,[piRoot,'--cwd',path.join(root,'workspace'),...rest],{...options,env:{...options.env,HOME:home,ASCOUT_RUNTIME_ADAPTER:launcher}});
+  return spawn(binary,[...(piRoot ? [piRoot] : []),'--cwd',path.join(root,'workspace'),...rest],{...options,env:{...options.env,HOME:home,ASCOUT_RUNTIME_ADAPTER:launcher}});
 }

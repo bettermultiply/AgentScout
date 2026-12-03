@@ -90,7 +90,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
     }
     ascProxy.phase = reportPhase;
 
-    function report(payload: Record<string, unknown>) {
+    function report(payload: Record<string, unknown>): Promise<void> {
         const event = payload as Event;
         const { branch_id: branch, action_id: action } = event;
         let timing: Record<string, unknown> | undefined;

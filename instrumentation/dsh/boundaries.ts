@@ -130,7 +130,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         if (decision.kind !== 'enter') return decision;
         const admitted = decision.messages.filter(message => message.id !== placeholder.id);
         return { ...decision, messages: admitted.length ? admitted : [placeholder] };
-    });
+    }, { prepend: true });
     ctx.on('agent/request', ({ agent, signal }, next) => {
         const branch = branchFor(agent);
         if (branch) modelSignals.set(signal, { agent, branch });

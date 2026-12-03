@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as httpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
-import { waitFor } from './control-plane-fixture.mjs';
+import { controlApi, freePort, manageControl, runPath, spawnControl, testBinary, waitFor } from './control-plane-fixture.mjs';
 import { executionMessages, writeExecution } from '../instrumentation/core/execution-wire.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'as45-'));
@@ -18,10 +18,23 @@ const fake = httpServer(async (req, res) => {
     const body = JSON.parse(Buffer.concat(chunks));
     requests.push(body);
     const history = JSON.stringify(body.messages);
-    const call = body.tools?.length && history.includes('start-fixture') && !history.includes('prediction-fixture')
+    // Keep the original continuation in flight while Policy validates its Bash result.
+    if (body.tools?.length && history.includes('policy-handshake-fixture') && history.includes('policy-bash')
+        && !history.includes('policy-prediction-fixture')) return;
+    const questionId = history.includes('prediction-fixture') ? 'q-promoted' : history.includes('model-candidate-fixture')
+        ? 'q-discarded' : history.includes('authority-question-fixture') && !history.includes('start-fixture') ? 'q-authority' : undefined;
+    const ask = body.tools?.length && questionId && !history.includes(questionId);
+    const bash = body.tools?.length && history.includes('start-fixture') && !history.includes('prediction-fixture')
         && !history.includes('model-candidate-fixture');
-    const block = call ? { type: 'tool_use', name: 'bash', id: 'bash-fixture', input: {} } : { type: 'text', text: '' };
-    const delta = call ? { type: 'input_json_delta', partial_json: JSON.stringify({ command: 'printf prefix && printf verify', description: 'Fixture' }) }
+    const policyBash = body.tools?.length && history.includes('policy-handshake-fixture') && !history.includes('policy-bash');
+    const call = ask || bash || policyBash;
+    if (ask) assert.ok(body.tools.some(tool => tool.name === 'ask_user_question'));
+    const name = ask ? 'ask_user_question' : 'bash';
+    const block = call ? { type: 'tool_use', name, id: ask ? questionId : policyBash ? 'policy-bash' : 'bash-fixture', input: {} }
+        : { type: 'text', text: '' };
+    const args = ask ? { questions: [{ id: questionId, question: questionId, options: [{ label: 'Yes' }, { label: 'No' }] }] }
+        : { command: policyBash ? 'sleep 1.5' : 'printf prefix && printf verify', description: 'Fixture' };
+    const delta = call ? { type: 'input_json_delta', partial_json: JSON.stringify(args) }
         : { type: 'text_delta', text: history.includes('followup-fixture') ? 'followup-answer' : 'candidate-answer' };
     res.writeHead(200, { 'content-type': 'text/event-stream' });
     for (const event of [
@@ -34,6 +47,87 @@ const fake = httpServer(async (req, res) => {
     ]) res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     res.end();
 });
+async function verifyPolicyHandshake() {
+    const workspace = join(root, 'workspace');
+    const policyDir = join(root, 'policy');
+    mkdirSync(workspace);
+    mkdirSync(policyDir);
+    const entry = name => ({ file: 'decisions.py', function: name });
+    const policy = join(policyDir, 'policy.yaml');
+    writeFileSync(policy, JSON.stringify({ version: 1, language: 'python', files: ['decisions.py'], fidelity: 'Best-effort',
+        select: entry('select'), rebalance: entry('rebalance'),
+        rules: [{ name: 'bash', admit: { include: [{ kind: 'tool', name: 'bash', max_depth: 1 }] },
+            launch: entry('launch'), predict: entry('predict'), effect: entry('effect'), extent: entry('extent'),
+            match: { ...entry('match'), inputs: ['outcome'] }, dispose: entry('dispose') }] }));
+    writeFileSync(join(policyDir, 'decisions.py'), `def select(data, *, policy_config, capabilities):
+    return [chance['chance_id'] for chance in data['frontier_view']]
+
+def rebalance(data, *, policy_config, capabilities):
+    return []
+
+def launch(data, *, policy_config, capabilities):
+    return True
+
+def effect(data, *, policy_config, capabilities):
+    return {'mode': 'allow'}
+
+def extent(data, *, policy_config, capabilities):
+    return 'continue'
+
+def predict(data, *, policy_config, capabilities):
+    return {'generation': 'batch', 'proposals': [{'payload': 'policy-prediction-fixture'}]}
+
+def match(data, *, policy_config, capabilities):
+    return {'verdict': 'compatible'}
+
+def dispose(data, *, policy_config, capabilities):
+    return {'actions': [{'intent': 'Promote' if data['resolution'] == 'accepted' else 'Discard'}]}
+`);
+    const runtimePath = join(root, 'runtime.json');
+    writeFileSync(runtimePath, JSON.stringify({ backend: 'filesystem', control_address: `127.0.0.1:${await freePort()}`,
+        adapter_instance: 'dsh-fixture', filesystem: { state_directory: join(root, 'fs'), isolated_paths: [workspace] } }));
+    const api = controlApi(await freePort());
+    const server = spawnControl(testBinary, [root, undefined, policy, '--web', api.address, '--agent', 'dsh'], {
+        env: { ...process.env, ASCOUT_RUNTIME_CONFIG: runtimePath, DSH_HOME: join(root, 'control-dsh'),
+            DEEPSEEK_API_KEY: 'fixture-key', DEEPSEEK_BASE_URL: `http://127.0.0.1:${fake.address().port}/anthropic`, DSH_TELEMETRY_DISABLED: '1' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const controlPlane = manageControl(server, api);
+    const wait = (check, label) => waitFor(async () => {
+        if (server.exitCode !== null) throw Error(controlPlane.logs());
+        try { return await check(); }
+        catch (error) { if (error.cause?.code !== 'ECONNREFUSED') throw error; }
+    }, label);
+    try {
+        await wait(async () => (await api.input()).ready, 'control plane input');
+        assert.equal((await api.post('prompt', { prompt: 'policy-handshake-fixture' })).status, 202);
+        const ledger = () => readFileSync(runPath(root, 'events.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+        const pending = await wait(() => ledger().find(e => e.message === 'ui_prompt_requested' && e.title === 'q-promoted'),
+            'candidate question at the adapter');
+        assert.ok(!(await api.events()).some(e => e.event === 'ui_prompt_requested' && e.prompt_id === pending.prompt_id));
+        assert.equal((await api.post('ui_prompt_answer', { prompt_id: pending.prompt_id, answer: 'No' })).status, 409);
+        const winner = await wait(async () => (await api.events()).find(e => e.event === 'authority_changed' && e.branch_id !== 'authority'),
+            'policy promotion');
+        assert.equal(winner.branch_id, pending.branch_id);
+        await wait(async () => (await api.events()).find(e => e.event === 'ui_prompt_requested' && e.prompt_id === pending.prompt_id),
+            'candidate prompt revealed');
+        const reply = await api.post('ui_prompt_answer', { prompt_id: pending.prompt_id, answer: 'Yes' });
+        assert.equal(reply.status, 202, `${await reply.text()} ${JSON.stringify(ledger().filter(e => e.operation === 'prepare_acceptance' || e.message === 'turn_failed' || e.observation?.event === 'ui_prompt_resolved'))}`);
+        await wait(() => ledger().some(e => e.branch_id === winner.branch_id && e.action_id === 'q-promoted' && e.status === 'succeeded'),
+            'promoted answer delivered to dsh');
+        await wait(async () => (await api.input()).ready, 'control plane turn completion');
+        assert.ok(ledger().some(e => e.branch_id === winner.branch_id && e.operation === 'promote' && e.status === 'applied'));
+        assert.ok(requests.some(r => JSON.stringify(r.messages).includes('policy-prediction-fixture')));
+        assert.deepEqual(await controlPlane.shutdown(), [0, null]);
+        console.log('dsh Policy handshake and candidate prompt visibility passed through the control plane');
+    } catch (error) {
+        console.error(controlPlane.logs());
+        throw error;
+    } finally {
+        await controlPlane.shutdown();
+    }
+}
+
 const executed = [];
 const runtime = createServer(socket => {
     void (async () => {
@@ -99,9 +193,18 @@ try {
     await event('agent_ready');
     send('a', 'start_branch', { role: 'authority', workspace: root, execution_access: execution('a') });
     await event('branch_ready', 'a');
+    const catalog = (await event('commands_listed', 'a', e => e.request_id === 'startup')).commands;
+    assert.ok(catalog.length);
+    send('a', 'get_commands', { request_id: 'initial-fetch' });
+    assert.deepEqual((await event('commands_listed', 'a', e => e.request_id === 'initial-fetch')).commands, catalog);
+    send('a', 'prompt', { prompt: 'authority-question-fixture' });
+    const question = await event('ui_prompt_requested', 'a', e => e.title === 'q-authority');
+    send('a', 'ui_prompt_answer', { prompt_id: question.prompt_id, answer: 'Yes' });
+    await event('turn_completed', 'a');
+    assert.ok(requests.some(r => JSON.stringify(r.messages).includes('\\"selected\\":[\\"Yes\\"]')));
     send('a', 'local_policy', { policy_digest: 'fixture', rules: [
         { name: 'bash', admit: { include: [{ names: ['bash'] }], exclude: [] }, extent: {}, effect: {} },
-        { name: 'model', admit: { include: [{ kind: 'model_inference' }], exclude: [] }, extent: {}, effect: {} },
+        { name: 'model', admit: { include: [{ kind: 'model_inference' }], exclude: [] }, extent: {}, effect: { default_allow: true } },
     ] });
     send('a', 'prompt', { prompt: 'start-fixture' });
     const model = await event('before_action_request', 'a', e => e.action_kind === 'model_inference');
@@ -110,12 +213,15 @@ try {
         model_options: { candidate_guidance: 'model-candidate-fixture' } });
     const replayed = await event('action_started', 'm');
     assert.equal(replayed.action_id, model.action_id);
-    await event('turn_completed', 'm');
+    const discarded = await event('ui_prompt_requested', 'm', e => e.title === 'q-discarded');
+    assert.ok(!events.some(e => e.branch_id === 'm' && e.message === 'turn_completed'));
+    send('m', 'discard');
+    await event('ui_prompt_cancelled', 'm', e => e.prompt_id === discarded.prompt_id);
     send('m', 'cleanup');
     await event('branch_released', 'm');
     send('a', 'resolve_pending', { operation_id: model.action_id, outcome: { phase: 'execute' } });
     const first = await event('before_action_request', 'a', e => e.action_kind === 'tool_execution');
-    const initial = await event('action_started', 'a');
+    const initial = await event('action_started', 'a', e => e.action_id === model.action_id);
     assert.equal(first.action_kind, 'tool_execution');
     assert.equal(first.allow_split_prefix, true);
     send('a', 'resolve_pending', { operation_id: first.action_id,
@@ -126,21 +232,24 @@ try {
     send('a', 'local_policy', { policy_digest: 'fixture', rules: [] });
     send('b', 'start_candidate', { parent_branch_id: 'a', operation_id: held.action_id, workspace: root,
         rule_name: 'bash', checkpoint: held.checkpoint, tool_name: 'bash', prediction: 'prediction-fixture',
-        environment_id: 'b', execution_access: execution('b'),
         model_options: { model: `${initial.arguments.model.split('/')[0]}/deepseek-v4-pro` } });
-    await event('output', 'b', e => e.text.includes('candidate-answer'));
-    await event('turn_completed', 'b');
+    await event('branch_ready', 'b');
+    await event('environment_requested', 'b');
+    send('b', 'promote', { parent_branch_id: 'a', command_id: 'promote', reuse_parent_environment: true, notification: 'notice-fixture' });
+    await event('command_result', 'b', e => e.command_id === 'promote' && e.status === 'applied');
+    const promoted = await event('ui_prompt_requested', 'b', e => e.title === 'q-promoted');
     const usage = await event('usage', 'b');
     assert.equal(usage.model, 'deepseek-v4-pro');
     assert.ok(usage.finished_at_ms >= usage.started_at_ms);
     const inferred = requests.find(r => JSON.stringify(r.messages).includes('prediction-fixture'));
     assert.ok(inferred);
     assert.ok(inferred.messages.every(m => m.role !== 'user' || m.content.length > 0));
-    send('b', 'prepare_acceptance', { authority_branch_id: 'a', command_id: 'prepare' });
-    await event('command_result', 'b', e => e.command_id === 'prepare' && e.status === 'applied');
-    send('b', 'promote', { parent_branch_id: 'a', command_id: 'promote', execution_access: execution('a'), notification: 'notice-fixture' });
-    await event('command_result', 'b', e => e.command_id === 'promote' && e.status === 'applied');
-    send('b', 'cancel_acceptance');
+    send('b', 'get_commands', { request_id: 'after-promotion' });
+    assert.deepEqual((await event('commands_listed', 'b', e => e.request_id === 'after-promotion')).commands, catalog);
+    send('b', 'ui_prompt_answer', { prompt_id: promoted.prompt_id, answer: 'No' });
+    await event('output', 'b', e => e.text.includes('candidate-answer'));
+    await event('turn_completed', 'b');
+    assert.ok(requests.some(r => JSON.stringify(r.messages).includes('\\"selected\\":[\\"No\\"]')));
     send('a', 'discard', { command_id: 'discard' });
     await event('command_result', 'a', e => e.command_id === 'discard' && e.status === 'applied');
     send('a', 'cleanup');
@@ -156,9 +265,10 @@ try {
     const log = (released.session.file.endsWith('.zstd') ? zstdDecompressSync(bytes) : bytes).toString('utf8');
     assert.match(log, /prediction-fixture/);
     assert.doesNotMatch(log, /"type":"user\/message"[^\n]*"content":\[\]/);
-    console.log('dsh model checkpoints, bash prefix, predicted tool result, alternate model, promotion and durable history passed');
+    console.log('dsh checkpoints, prefix, prediction, alternate model, promotion, command catalog, questions and durable history passed');
+    await verifyPolicyHandshake();
 } catch (error) {
-    console.error(events.slice(-20));
+    if (child.exitCode === null) console.error(JSON.stringify(events.filter(e => e.message !== 'phase_timing').slice(-30), null, 2));
     throw error;
 } finally {
     socket?.destroy();

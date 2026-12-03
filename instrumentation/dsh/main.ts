@@ -6,13 +6,15 @@ import type { ContentBlock, ToolCallBlock } from '@deepseek-ai/dsh-llm';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type {} from '@deepseek-ai/dsh-agent-default-model';
 import type {} from '@deepseek-ai/dsh-agent-loop';
-import type {} from '@deepseek-ai/dsh-commands';
+import type { CommandDescriptor } from '@deepseek-ai/dsh-commands';
+import type {} from '@deepseek-ai/dsh-user-approval';
 import type {} from '@deepseek-ai/dsh-session-persistence';
 import { createHost, type ProductDriver } from '../core/index.ts';
 import type { ExecutionAccess } from '../core/asc-proxy.ts';
 import { dshModules } from './installation.ts';
 import { executionProfile, registerBranch } from './execution.ts';
 import { installBoundaries, toolCalls, type Branch } from './boundaries.ts';
+import { interaction } from './interaction.ts';
 
 declare module '@deepseek-ai/dsh-llm' {
     interface MessageSourceMap {
@@ -62,10 +64,27 @@ const setups = new Map<string, AbortController>();
 const cancelled = new Set<string>();
 const yieldCandidates = new Map<string, string>();
 let authority: LiveBranch | undefined;
+let commandCatalog: readonly CommandDescriptor[] | undefined;
 let reference: (NonNullable<ReturnType<ProductDriver['sessionReference']>> & { driver: 'dsh' }) | undefined;
 const placeholder = createUserMessage({ content: [],
     source: { kind: 'runtime-context' } as unknown as Parameters<typeof createUserMessage>[0]['source'] });
 const emit = (id: string, message: string, fields = {}) => report({ ...fields, branch_id: id, message });
+const ui = interaction(report);
+
+ctx.on('approval/request', (request, next) => {
+    const branch = bySession.get(request.agent.session.id);
+    if (!branch) return next();
+    if (host.closing || cancelled.has(branch.id)) return Promise.resolve('cancelled');
+    return ui.approve(branch.id, request.toolName, request.displayReason?.en ?? request.reason, request.signal);
+}, { prepend: true });
+ctx.on('user-questions/request', async (request, next) => {
+    const branch = request.agent && bySession.get(request.agent.session.id);
+    if (!branch) return next();
+    const answer = !host.closing && !cancelled.has(branch.id)
+        ? await ui.ask(branch.id, request.questions, request.signal) : undefined;
+    if (!answer) throw Error('User question cancelled');
+    return answer;
+}, { prepend: true });
 
 installBoundaries(ctx, host, taskId, agent => bySession.get(agent.session.id), id => bySession.get(id),
     branch => branch === authority, branch => branch === authority && [...yieldCandidates.values()].includes(branch.id), placeholder);
@@ -86,12 +105,20 @@ ctx.on('session/event', (session, event) => {
         host.track(emit(branch.id, 'transcript', { entry: event.data.message, session_entry_id: String(event.seq) }));
     } else if (event.type === 'turn/end') {
         const { reason } = event.data;
-        if (reason.kind === 'error' || reason.kind === 'blocked') {
-            host.track(emit(branch.id, 'turn_failed', { reason: reason.kind === 'error' ? reason.error.message : reason.kind }));
-        }
         branch.checkpoints.clear();
-        host.track(emit(branch.id, 'turn_completed'));
-        if (branch === authority) host.track(updateReference(branch));
+        host.track((async () => {
+            // Runtime can suspend a workspace while dsh is still preparing its next step.
+            // Publish the turn end after acceptance settles so the old writer cannot end the winner's task.
+            if (access.gate.has(branch.id, 'acceptance')) {
+                await access.gate.waitUntilClear(branch.id, undefined, undefined,
+                    ['rebalanced', 'extent_reached', 'effect_gate', 'result_arbitration']);
+            }
+            if (reason.kind === 'error' || reason.kind === 'blocked') {
+                await emit(branch.id, 'turn_failed', { reason: reason.kind === 'error' ? reason.error.message : reason.kind });
+            }
+            await emit(branch.id, 'turn_completed');
+            if (branch === authority) await updateReference(branch);
+        })());
     }
 });
 
@@ -222,11 +249,14 @@ function cancelPending(id?: string, terminal = false) {
         branch.handle.agent.cancel({ kind: 'user' });
         access.actions.cancel(branch.id);
     }
+    ui.cancel(id);
 }
 
 async function closeBranch(id: string) {
     const branch = branches.get(id);
     if (!branch) return;
+    cancelled.add(id);
+    ui.cancel(id);
     try {
         await branch.handle.dispose();
         if (branch === authority) await updateReference(branch);
@@ -250,8 +280,9 @@ const driver: ProductDriver = {
             case 'start_branch': {
                 if (authority || command.role !== 'authority') throw Error('Expected initial authority');
                 authority = await createBranch(command, { agentOptions: requestedModel ?? ctx.get('agentDefaultModel')!.currentSelection() });
+                commandCatalog = ctx.get('commands')?.list(authority.handle.agent) ?? [];
                 await started(authority);
-                await emit(id, 'commands_listed', { request_id: 'startup', commands: ctx.get('commands')?.list(authority.handle.agent) ?? [] });
+                await emit(id, 'commands_listed', { request_id: 'startup', commands: commandCatalog });
                 if (command.prompt && !host.closing) prompt(id, command.prompt);
                 return;
             }
@@ -327,9 +358,12 @@ const driver: ProductDriver = {
                     await emit(id, 'branch_released');
                 }
                 return;
+            case 'ui_prompt_answer':
+                if (command.cancelled || authority?.id === id) ui.answer(id, command.prompt_id, command.answer, command.cancelled);
+                return;
             case 'get_commands':
-                if (authority) await emit(authority.id, 'commands_listed', { request_id: command.request_id,
-                    commands: ctx.get('commands')?.list(authority.handle.agent) ?? [] });
+                if (authority && commandCatalog) await emit(authority.id, 'commands_listed', { request_id: command.request_id,
+                    commands: commandCatalog });
                 return;
             default: throw Error(`Unsupported dsh command: ${command.command}`);
         }
