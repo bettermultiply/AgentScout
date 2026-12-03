@@ -1,4 +1,4 @@
-use ascout::runtime::bash_observation::BashObservation;
+use ascout::runtime::{bash_observation::BashObservation, environment, execution_wire::Body};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
@@ -11,7 +11,7 @@ use std::os::unix::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -21,13 +21,10 @@ const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(10);
 const FLUSH: Duration = Duration::from_millis(500);
 
-type Mutations = HashMap<PathBuf, Weak<Mutex<()>>>;
-
 #[derive(Default)]
 struct Holder {
     spool_directory: PathBuf,
     writers: Mutex<HashSet<i32>>,
-    mutations: Mutex<Mutations>,
 }
 
 pub fn listen(socket: &Path) -> io::Result<UnixListener> {
@@ -75,13 +72,10 @@ pub fn serve(listener: UnixListener) -> io::Result<()> {
         let holder = holder.clone();
         thread::spawn(move || {
             if let Err(error) = holder.request(&mut socket) {
-                let category = match error.kind() {
-                    io::ErrorKind::NotFound => "not_found",
-                    io::ErrorKind::PermissionDenied => "permission_denied",
-                    io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => "invalid_input",
-                    io::ErrorKind::TimedOut => "timed_out",
-                    io::ErrorKind::Interrupted => "cancelled",
-                    _ => "io_error",
+                let category = if error.kind() == io::ErrorKind::Interrupted {
+                    "cancelled"
+                } else {
+                    environment::error_category(&error)
                 };
                 let _ = header(
                     &mut socket,
@@ -190,7 +184,7 @@ impl Holder {
             .map(|_| number(&request, "body_length", None))
             .transpose()?;
         if let Some(mut remaining) = length {
-            if !matches!(op, "exec" | "write_file" | "replace_text") {
+            if !matches!(op, "exec" | "write_file" | "replace_text" | "move_file") {
                 return Err(invalid("unexpected operation body"));
             }
             let mut file = tempfile::tempfile_in(&self.spool_directory)?;
@@ -218,21 +212,21 @@ impl Holder {
         match op {
             "exec" => self.exec(socket, &request, spool),
             "drain" => self.drain(socket, enabled(&request, "cancel")),
-            "read_file" | "list_directory" | "write_file" | "replace_text" => {
+            "read_file" | "list_directory" => {
                 let path = Path::new(request["bound_cwd"].as_str().unwrap_or("/"))
                     .join(string(&request, "path")?);
-                match op {
-                    "read_file" => self.read_file(socket, &request, &path),
-                    "list_directory" => self.list(socket, &path),
-                    _ => self.mutate(
-                        socket,
-                        op,
-                        &request,
-                        &path,
-                        spool.ok_or_else(|| invalid("operation requires a body"))?,
-                        length.unwrap(),
-                    ),
+                if op == "read_file" {
+                    self.read_file(socket, &request, &path)
+                } else {
+                    self.list(socket, &path)
                 }
+            }
+            "resolve_path" | "stat_path" | "write_file" | "replace_text" | "delete_file"
+            | "move_file" => {
+                let body = spool
+                    .zip(length)
+                    .map(|(file, length)| Body::file(file, 0, length));
+                environment::file_operation(op, &request, body.as_ref())?.write(socket)
             }
             _ => Err(io::Error::other("unknown holder operation")),
         }
@@ -274,6 +268,12 @@ impl Holder {
     fn read_file(&self, socket: &mut UnixStream, request: &Value, path: &Path) -> io::Result<()> {
         if request.get("line_range").is_some() && request.get("byte_range").is_some() {
             return Err(invalid("byte_range and line_range are mutually exclusive"));
+        }
+        if enabled(request, "regular_only") && !fs::metadata(path)?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::IsADirectory,
+                "expected a regular file",
+            ));
         }
         let mut source = BufReader::new(File::open(path)?);
         let prefix = source.fill_buf()?;
@@ -370,55 +370,6 @@ impl Holder {
         )
     }
 
-    fn mutation_lock(&self, path: &Path) -> (PathBuf, Arc<Mutex<()>>) {
-        let path = canonical(path);
-        let mut locks = self.mutations.lock().unwrap();
-        let lock = locks.get(&path).and_then(Weak::upgrade).unwrap_or_else(|| {
-            let lock = Arc::new(Mutex::new(()));
-            locks.insert(path.clone(), Arc::downgrade(&lock));
-            lock
-        });
-        (path, lock)
-    }
-
-    fn mutate(
-        &self,
-        socket: &mut UnixStream,
-        op: &str,
-        request: &Value,
-        path: &Path,
-        mut spool: File,
-        length: u64,
-    ) -> io::Result<()> {
-        let (path, lock) = self.mutation_lock(path);
-        let result = {
-            let _guard = lock.lock().unwrap();
-            if op == "write_file" {
-                (|| {
-                    if enabled(request, "create_parents") {
-                        fs::create_dir_all(
-                            path.parent().ok_or_else(|| invalid("invalid file path"))?,
-                        )?;
-                    }
-                    atomic_write(&path, &mut spool)?;
-                    Ok(json!({"bytes_written":length}))
-                })()
-            } else {
-                replace_text(&path, request, spool, length)
-            }
-        };
-        let mut locks = self.mutations.lock().unwrap();
-        drop(lock);
-        if locks
-            .get(&path)
-            .is_some_and(|lock| lock.strong_count() == 0)
-        {
-            locks.remove(&path);
-        }
-        drop(locks);
-        header(socket, json!({"value":result?}))
-    }
-
     fn drain(&self, socket: &mut UnixStream, cancel: bool) -> io::Result<()> {
         loop {
             let writers = self.writers.lock().unwrap();
@@ -453,7 +404,9 @@ impl Holder {
     ) -> io::Result<()> {
         let source = string(request, "command")?;
         let mut command = Command::new("/bin/bash");
-        command.args(["--noprofile", "--norc"]).env_remove("BASH_ENV");
+        command
+            .args(["--noprofile", "--norc"])
+            .env_remove("BASH_ENV");
         command
             .arg("-c")
             .arg(source)
@@ -469,12 +422,16 @@ impl Holder {
                 .as_object()
                 .ok_or_else(|| invalid("invalid command environment"))?
             {
-                command.env(
-                    key,
-                    value
-                        .as_str()
-                        .ok_or_else(|| invalid("invalid environment value"))?,
-                );
+                if value.is_null() {
+                    command.env_remove(key);
+                } else {
+                    command.env(
+                        key,
+                        value
+                            .as_str()
+                            .ok_or_else(|| invalid("invalid environment value"))?,
+                    );
+                }
             }
         }
         unsafe {
@@ -523,7 +480,8 @@ impl Holder {
         }
         streamed?;
         let status = status?;
-        let mut event = json!({"exit_code":status.code().unwrap_or_else(|| -status.signal().unwrap_or(1))});
+        let mut event =
+            json!({"exit_code":status.code().unwrap_or_else(|| -status.signal().unwrap_or(1))});
         if let Some(observation) = observation {
             observation.add_to(&mut event);
         }
@@ -533,116 +491,6 @@ impl Holder {
 
 fn range(offset: u64, limit: u64, has_more: bool, truncated: bool) -> Value {
     json!({"value":{"actual_range":{"offset":offset,"limit":limit},"has_more":has_more,"truncated":truncated},"body_kind":"file_bytes"})
-}
-
-// Resolve existing symlinks even when part of the write path doesn't exist yet.
-fn canonical(path: &Path) -> PathBuf {
-    let mut result = PathBuf::from("/");
-    let mut components: std::collections::VecDeque<_> = path
-        .components()
-        .map(|c| c.as_os_str().to_owned())
-        .collect();
-    let mut links = 0;
-    while let Some(component) = components.pop_front() {
-        if component == "/" {
-            result = PathBuf::from("/");
-            continue;
-        }
-        if component == ".." {
-            result.pop();
-            continue;
-        }
-        if component == "." {
-            continue;
-        }
-        result.push(component);
-        if links < 40
-            && let Ok(target) = fs::read_link(&result)
-        {
-            result.pop();
-            links += 1;
-            for part in target.components().rev() {
-                components.push_front(part.as_os_str().to_owned());
-            }
-        }
-    }
-    result
-}
-
-fn atomic_write(path: &Path, content: &mut impl Read) -> io::Result<()> {
-    let parent = path.parent().ok_or_else(|| invalid("invalid file path"))?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    let permissions = match fs::metadata(path) {
-        Ok(metadata) => Some(metadata.permissions()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e),
-    };
-    io::copy(content, &mut temporary)?;
-    if let Some(mode) = permissions {
-        temporary.as_file().set_permissions(mode)?;
-    }
-    temporary.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
-
-fn replace_text(path: &Path, request: &Value, mut spool: File, length: u64) -> io::Result<Value> {
-    let replacements = request["replacements"]
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| invalid("replacements must not be empty"))?;
-    let mut sizes = Vec::new();
-    let mut total = 0_u64;
-    for edit in replacements {
-        if !edit.as_object().is_some_and(|v| {
-            v.keys()
-                .all(|key| ["old_length", "new_length", "match"].contains(&key.as_str()))
-        }) {
-            return Err(invalid("invalid replacement metadata"));
-        }
-        let old = number(edit, "old_length", None)?;
-        let new = number(edit, "new_length", None)?;
-        let mode = if edit.get("match").is_some() {
-            string(edit, "match")?
-        } else {
-            "exactly_one"
-        };
-        if old == 0 || !matches!(mode, "all" | "exactly_one") {
-            return Err(invalid("invalid replacement lengths or match"));
-        }
-        total = total
-            .checked_add(old)
-            .and_then(|n| n.checked_add(new))
-            .ok_or_else(|| invalid("invalid replacement body lengths"))?;
-        sizes.push((old, new, mode));
-    }
-    if total != length {
-        return Err(invalid("invalid replacement body lengths"));
-    }
-    let original = fs::read_to_string(path)?;
-    let mut text = original.clone();
-    let mut counts = Vec::new();
-    for (old_size, new_size, mode) in sizes {
-        let mut old = String::new();
-        let mut new = String::new();
-        (&mut spool).take(old_size).read_to_string(&mut old)?;
-        (&mut spool).take(new_size).read_to_string(&mut new)?;
-        let count = text.matches(&old).count();
-        if count == 0 {
-            return Err(invalid("Could not find exact old_text"));
-        }
-        if mode == "exactly_one" && count != 1 {
-            return Err(invalid(
-                "old_text is ambiguous; expected exactly one occurrence",
-            ));
-        }
-        text = text.replace(&old, &new);
-        counts.push(count);
-    }
-    let changed = text != original;
-    if changed {
-        atomic_write(path, &mut text.as_bytes())?;
-    }
-    Ok(json!({"counts":counts,"changed":changed,"bytes_written":if changed {text.len()} else {0}}))
 }
 
 fn processes() -> HashMap<i32, (i32, u8)> {
@@ -671,7 +519,8 @@ fn owned_writers() -> Vec<i32> {
     // In the holder's PID namespace every other live process belongs to it. Do not
     // infer ancestry from a /proc scan that can race a child's reparenting to PID 1.
     if me == 1 {
-        return processes.into_iter()
+        return processes
+            .into_iter()
             .filter_map(|(pid, (_, state))| (pid != me && state != b'Z').then_some(pid))
             .collect();
     }

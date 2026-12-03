@@ -685,6 +685,7 @@ fn serve(
                 !matches!(
                     operation,
                     "read_file" | "write_file" | "replace_text" | "list_directory" | "exec"
+                        | "resolve_path" | "stat_path" | "delete_file" | "move_file"
                 )
             }) || (environment_operation.is_some() && !tool.is_empty())
                 || (environment_operation.is_none() && tool.is_empty())

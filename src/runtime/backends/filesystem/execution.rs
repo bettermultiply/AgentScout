@@ -278,7 +278,7 @@ impl FilesystemBackend {
                 host.as_deref(),
                 workspace.as_deref(),
             ) {
-                for field in ["path", "cwd"] {
+                for field in ["path", "source", "cwd"] {
                     if let Some(path) = request[field].as_str() {
                         if let Ok(relative) = std::path::Path::new(path).strip_prefix(host) {
                             request[field] = Value::String(

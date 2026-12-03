@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { parseArgs } from 'node:util';
 import { createHost, type ProductDriver } from '../core/index.ts';
 import { dshModules } from './installation.ts';
+import { executionProfile, registerBranch } from './execution.ts';
 
 // Structural types for the dsh API loaded from the discovered installation.
 type Text = { type: string; text?: string };
@@ -55,10 +56,12 @@ const [{ runProfile }, { initProfile, resolveProfileDir, loadLayeredEnv }, { cre
 const profile = 'ascout';
 const environment = loadLayeredEnv('dsh');
 initProfile(resolveProfileDir(profile), ['@deepseek-ai/dsh-base']);
-const { ctx, shutdown }: { ctx: Context; shutdown: { shutdown(code: number): Promise<void> } } =
-    await runProfile({ environment, profile, patchFiles: [], args: [] });
+const overlay = executionProfile(host.ascProxy, taskId, modules);
+type Profile = { ctx: Context; shutdown: { shutdown(code: number): Promise<void> } };
+const { ctx, shutdown }: Profile = await runProfile({ environment, profile, patchFiles: [overlay.path], args: [] })
+    .catch((error: unknown) => { overlay.dispose(); throw error; });
 
-let branch: { id: string; sessionId: string; cwd: string; handle: AgentHandle } | undefined;
+let branch: { id: string; sessionId: string; cwd: string; handle: AgentHandle; unregister(): void } | undefined;
 let reference: (NonNullable<ReturnType<ProductDriver['sessionReference']>> & { driver: 'dsh' }) | undefined;
 
 ctx.on('session/event', (session, event) => {
@@ -92,8 +95,8 @@ function prompt(branchId: string, text: unknown) {
 async function closeBranch(branchId: string) {
     const current = branch;
     if (!current || current.id !== branchId) return;
-    await current.handle.dispose();
-    branch = undefined;
+    try { await current.handle.dispose(); }
+    finally { current.unregister(); branch = undefined; }
     const file = (await ctx.sessionPersistence.stat(current.sessionId))?.location?.path;
     if (file) reference = { file, id: current.sessionId, cwd: current.cwd, driver: 'dsh' };
 }
@@ -119,10 +122,16 @@ const driver: ProductDriver = {
                 }
                 const cwd = command.workspace;
                 const sessionId = randomUUID();
-                const handle = await ctx.agents.create({
-                    sessionId, meta: { cwd }, agentOptions: agentOptions ?? ctx.agentDefaultModel.currentSelection(),
-                });
-                branch = { id: branch_id, sessionId, cwd, handle };
+                const unregister = registerBranch(sessionId, { id: branch_id, cwd });
+                try {
+                    const handle = await ctx.agents.create({
+                        sessionId, meta: { cwd }, agentOptions: agentOptions ?? ctx.agentDefaultModel.currentSelection(),
+                    });
+                    branch = { id: branch_id, sessionId, cwd, handle, unregister };
+                } catch (error) {
+                    unregister();
+                    throw error;
+                }
                 await host.report({ message: 'branch_created', branch_id });
                 await host.report({ message: 'branch_started', branch_id });
                 await host.report({ message: 'branch_ready', branch_id });
@@ -165,5 +174,6 @@ let status = 1;
 try {
     status = await host.run(driver);
 } finally {
-    await shutdown.shutdown(status);
+    try { await shutdown.shutdown(status); }
+    finally { overlay.dispose(); }
 }
