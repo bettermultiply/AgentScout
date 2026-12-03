@@ -175,7 +175,7 @@ const control = createServer({ allowHalfOpen: true });
 await new Promise(resolve => fake.listen(0, '127.0.0.1', resolve));
 await new Promise(resolve => control.listen(join(root, 'control.sock'), resolve));
 const peer = once(control, 'connection');
-const child = spawn(process.execPath, ['instrumentation/dsh/main.ts', join(root, 'control.sock')], {
+const child = spawn(process.execPath, ['instrumentation/dsh/main.ts', join(root, 'control.sock'), '--model', 'deepseek/deepseek-flash'], {
     env: { ...process.env, DSH_HOME: join(root, 'dsh'), DEEPSEEK_API_KEY: 'fixture-key',
         DEEPSEEK_BASE_URL: `http://127.0.0.1:${fake.address().port}/anthropic`, DSH_TELEMETRY_DISABLED: '1' },
     stdio: ['ignore', 'ignore', 'inherit'],
@@ -237,6 +237,7 @@ try {
     send('a', 'resolve_pending', { operation_id: model.action_id, outcome: { phase: 'execute' } });
     const first = await event('before_action_request', 'a', e => e.action_kind === 'tool_execution');
     const initial = await event('action_started', 'a', e => e.action_id === model.action_id);
+    assert.match(initial.arguments.model, /^deepseek-(account|official)\/deepseek-flash$/);
     assert.equal(first.action_kind, 'tool_execution');
     assert.equal(first.allow_split_prefix, true);
     send('a', 'resolve_pending', { operation_id: first.action_id,
@@ -247,7 +248,7 @@ try {
     send('a', 'local_policy', { policy_digest: 'fixture', rules: [] });
     send('b', 'start_candidate', { parent_branch_id: 'a', operation_id: held.action_id, workspace: root,
         rule_name: 'bash', checkpoint: held.checkpoint, tool_name: 'bash', prediction: 'prediction-fixture',
-        model_options: { model: `${initial.arguments.model.split('/')[0]}/deepseek-v4-pro` } });
+        model_options: { model: 'deepseek/deepseek-v4-pro' } });
     await event('branch_ready', 'b');
     await event('environment_requested', 'b');
     send('b', 'promote', { parent_branch_id: 'a', command_id: 'promote', reuse_parent_environment: true, notification: 'notice-fixture' });

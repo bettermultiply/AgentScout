@@ -41,7 +41,7 @@ Pi 将产品专有 checkpoint 作为不透明数据交给通用层透传。
 
 ### Policy 模型服务
 
-控制面启动宿主时传入 Policy 的 `requires.models`。Pi 和 dsh 在 `agent_connected` 中返回各自目录中匹配的模型；控制面在创建 Authority 会话前完成校验。dsh 读取 `ctx.llm` 注册的目录，包括 `cordis.patch.yml` 中配置的 `llm-pi-ai` 路由；`deepseek` 优先匹配同名路由，也可匹配原生的 `deepseek-account` 或 `deepseek-official`。
+控制面启动宿主时传入 Policy 的 `requires.models`。Pi 和 dsh 在 `agent_connected` 中返回各自目录中匹配的模型；控制面在创建 Authority 会话前完成校验。dsh 读取 `ctx.llm` 注册的目录，包括 `cordis.patch.yml` 中配置的 `llm-pi-ai` 路由。`--model`、候选替代模型、Policy 模型检查和补全共用路由解析：`deepseek` 优先匹配同名路由，也可匹配原生的 `deepseek-account` 或 `deepseek-official`。
 
 控制面仅将已授权的补全请求发到同一条控制连接。宿主按请求 ID 并发派发，不等待 Branch 命令队列；请求取消、超时或连接关闭时中止模型调用。每次请求只发送一条用户文本，不提供工具、不写入 Branch 会话；模型客户端与凭据都由现有 Agent 宿主复用。
 
