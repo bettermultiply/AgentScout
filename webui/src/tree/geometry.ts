@@ -12,6 +12,20 @@ import { connectionSide, connectSides, type ConnectionSides } from '../geometry/
 export const NODE_HALF_WIDTH = FIXED_GEOMETRY.nodeOrigin
 export const NODE_WIDTH = NODE_HALF_WIDTH * 2
 
+export interface TreeLayoutOptions {
+  hiddenBranchIds?: ReadonlySet<string>
+}
+
+export interface TreeLayoutStats {
+  computedBranches: number
+  computedWalks: number
+  incrementalWalks: number
+  reusedWalks: number
+  computedWalkSegments: number
+  layouts: number
+  entries: number
+}
+
 export interface BranchSection {
   id: string
   twig: CallGroup
@@ -102,12 +116,22 @@ function segmentLength(dt: number, tuning: TreeTuning): number {
   return tuning.segmentK * Math.log1p(Math.max(0, dt) / tuning.segmentTauMs)
 }
 
+function lowerBound(values: readonly number[], target: number): number {
+  let low = 1
+  let high = values.length - 1
+  while (low < high) {
+    const mid = (low + high) >>> 1
+    if (values[mid] < target) low = mid + 1
+    else high = mid
+  }
+  return low
+}
+
 export function sampleGeometry(geometry: BranchGeometry, distance: number): { x: number; y: number; width: number } {
   const points = geometry.pathPoints
   if (points.length === 1) return { ...points[0], width: geometry.trunkWidths[0] }
   const distances = geometry.pathDistances
-  let index = 1
-  while (index < points.length - 1 && distances[index] < distance) index++
+  const index = lowerBound(distances, distance)
   const span = Math.max(1e-6, distances[index] - distances[index - 1])
   const t = Math.max(0, Math.min(1, (distance - distances[index - 1]) / span))
   return {
@@ -230,36 +254,51 @@ function contentOf(branch: BranchState, units: CallUnit[], distanceOfCall: Map<s
   })
 }
 
+interface WalkCache {
+  calls: Array<[number, number]>
+  points: Point[]
+  distances: number[]
+  callDistances: number[]
+  endHeading: number
+}
+
 interface LayoutEntry {
   key: string
-  globalKey: string
   raw: BranchGeometry
   final: BranchGeometry
   boundary: ConnectionSides
   input: { root: Point; initialAngle: number; startWidth: number; attach?: { center: Point; distance: number; width: number; side: -1 | 1; heading: number } }
   revision: number
-  walkKey: string
-  walk: { points: Point[]; distances: number[]; callDistances: number[] }
+  walkConfigKey: string
+  walk: WalkCache
 }
 
 // JSON normally aliases NaN/Infinity to null, which is unsafe for invalidation.
 const inputKey = (value: unknown) => JSON.stringify(value, (_key, item: unknown) =>
   typeof item === 'number' && !Number.isFinite(item) ? String(item) : item)
 
-/** One latest entry per current Branch, never an archive of input revisions. */
+/** One latest entry per currently visible Branch, never an archive of input revisions. */
 export function createTreeLayoutCache() {
   let entries = new Map<string, LayoutEntry>()
   let taskId: string | null = null
-  const stats = { computedBranches: 0, computedWalks: 0, layouts: 0, entries: 0 }
+  const stats: TreeLayoutStats = {
+    computedBranches: 0,
+    computedWalks: 0,
+    incrementalWalks: 0,
+    reusedWalks: 0,
+    computedWalkSegments: 0,
+    layouts: 0,
+    entries: 0,
+  }
   return {
     stats,
     clear() { entries.clear(); taskId = null; stats.entries = 0 },
-    layout(task: TaskState, tuning: TreeTuning = DEFAULT_TUNING) {
+    layout(task: TaskState, tuning: TreeTuning = DEFAULT_TUNING, options?: TreeLayoutOptions) {
       if (taskId !== task.taskId) entries.clear()
       taskId = task.taskId
       const next = new Map<string, LayoutEntry>()
       try {
-        const result = computeLayout(task, tuning, entries, next, stats)
+        const result = computeLayout(task, tuning, options, entries, next, stats)
         entries = next
         stats.entries = entries.size
         return result
@@ -273,11 +312,11 @@ export function createTreeLayoutCache() {
 }
 
 const activeTreeLayouts = createTreeLayoutCache()
-export function cachedLayoutTree(task: TaskState, tuning: TreeTuning = DEFAULT_TUNING) {
-  return activeTreeLayouts.layout(task, tuning)
+export function cachedLayoutTree(task: TaskState, tuning: TreeTuning = DEFAULT_TUNING, options?: TreeLayoutOptions) {
+  return activeTreeLayouts.layout(task, tuning, options)
 }
 export function clearCachedTreeLayout() { activeTreeLayouts.clear() }
-export function treeLayoutStats() { return { ...activeTreeLayouts.stats } }
+export function treeLayoutStats(): TreeLayoutStats { return { ...activeTreeLayouts.stats } }
 
 function withCalls(g: BranchGeometry, calls: CallGroup[]): BranchGeometry {
   if (g.calls.length === calls.length && g.calls.every((call, i) => call.events[0] === calls[i].events[0])) return g
@@ -288,32 +327,57 @@ function withCalls(g: BranchGeometry, calls: CallGroup[]): BranchGeometry {
   })) }
 }
 
-export function layoutTree(task: TaskState, tuning: TreeTuning = DEFAULT_TUNING): Map<string, BranchGeometry> {
-  return computeLayout(task, tuning)
+export function layoutTree(
+  task: TaskState,
+  tuning: TreeTuning = DEFAULT_TUNING,
+  options?: TreeLayoutOptions,
+): Map<string, BranchGeometry> {
+  return computeLayout(task, tuning, options)
 }
 
-function computeLayout(task: TaskState, tuning: TreeTuning,
-  previous = new Map<string, LayoutEntry>(), next = new Map<string, LayoutEntry>(),
-  stats?: { computedBranches: number; computedWalks: number; layouts: number }): Map<string, BranchGeometry> {
+function computeLayout(
+  task: TaskState,
+  tuning: TreeTuning,
+  options?: TreeLayoutOptions,
+  previous = new Map<string, LayoutEntry>(),
+  next = new Map<string, LayoutEntry>(),
+  stats?: TreeLayoutStats,
+): Map<string, BranchGeometry> {
   const result = new Map<string, BranchGeometry>()
   const boundaries = new WeakMap<BranchGeometry, ConnectionSides>()
-  const branches = task.branchOrder.map(id => task.branches[id]).filter(Boolean)
+  const hidden = options?.hiddenBranchIds
+  const isHidden = (id: string) => Boolean(hidden && hidden.has(id))
+  const branches = task.branchOrder
+    .map(id => task.branches[id])
+    .filter((b): b is BranchState => Boolean(b) && !isHidden(b.branchId))
+  const visibleIds = new Set(branches.map(b => b.branchId))
   const childrenByParent = new Map<string, BranchState[]>()
   const chancesByParent = new Map<string, ChanceState[]>()
   const taskChances = Object.values(task.chances)
   for (const branch of branches) {
-    if (branch.parentBranchId === null) continue
+    if (branch.parentBranchId === null || !visibleIds.has(branch.parentBranchId)) continue
     const siblings = childrenByParent.get(branch.parentBranchId) ?? []
     siblings.push(branch)
     childrenByParent.set(branch.parentBranchId, siblings)
   }
   for (const chance of taskChances) {
+    if (!visibleIds.has(chance.parentBranchId)) continue
     const siblings = chancesByParent.get(chance.parentBranchId) ?? []
     siblings.push(chance)
     chancesByParent.set(chance.parentBranchId, siblings)
   }
   const children = (id: string) => childrenByParent.get(id) ?? []
   const chancesFor = (id: string) => chancesByParent.get(id) ?? []
+
+  const candidatesByChance = new Map<string, string[]>()
+  for (const branch of branches) {
+    if (branch.chanceId === null) continue
+    const ids = candidatesByChance.get(branch.chanceId) ?? []
+    ids.push(branch.branchId)
+    candidatesByChance.set(branch.chanceId, ids)
+  }
+  for (const ids of candidatesByChance.values()) ids.sort()
+
   const cutoff = (branch: BranchState): number | null => {
     const accepted = chancesFor(branch.branchId).filter(c => typeof c.stage === 'object' && 'accepted' in c.stage)
     if (accepted.length > 1) throw new Error(`Branch ${branch.branchId} 有多个已接受的 Chance，无法确定截止点`)
@@ -339,17 +403,16 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
   const hits = new Map<string, LayoutEntry>()
   let computed = false
   const tuningKey = inputKey(tuning)
-  // Attachments and widths depend on other branches too, so invalidate on tree structure changes.
-  const structureKey = JSON.stringify([branches.map(b => [b.branchId, b.parentBranchId, b.chanceId]),
-    taskChances.map(c => [c.chanceId, c.parentBranchId])])
-  const workloadKey = JSON.stringify(branches.map(b => [b.branchId, count(b)]))
-  const globalKey = JSON.stringify([structureKey, workloadKey])
   let revision = 0
   for (const entry of previous.values()) revision = Math.max(revision, entry.revision)
 
-  const place = (branch: BranchState, root: Point, initialAngle: number, startWidth: number,
+  const place = (
+    branch: BranchState,
+    root: Point,
+    initialAngle: number,
+    startWidth: number,
     attach?: { parent: BranchGeometry; center: Point; distance: number; width: number; side: -1 | 1; heading: number },
-    ): void => {
+  ): void => {
     const allCalls = [...groupBranchCalls(branch)].sort(
       (a, b) => (a.startMs ?? 0) - (b.startMs ?? 0) || a.firstSequence - b.firstSequence,
     )
@@ -358,17 +421,23 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
     const calls = end === null ? allCalls : allCalls.filter(call => call.startMs! <= end)
     const kids = children(branch.branchId)
     const chances = chancesFor(branch.branchId)
-    const key = inputKey([tuningKey, root, initialAngle, startWidth,
+    const key = inputKey([
+      tuningKey, root, initialAngle, startWidth,
       branch.parentBranchId, branch.chanceId, end,
       allCalls.map(c => [c.id, c.kind, c.firstSequence, c.startMs, c.durationMs, c.events[0]?.finished_at_ms]),
-      kids.map(child => [child.branchId, child.chanceId, count(child),
-        groupBranchCalls(child).map(c => [c.firstSequence, c.startMs]),
-        cutoffs.get(child.branchId),
-        chancesFor(child.branchId).map(c => [c.chanceId, c.speculationStartedAtMs])]),
-      chances.map(c => [c.chanceId, c.speculationStartedAtMs]),
-      attach ? [next.get(attach.parent.branchId)?.revision, attach.center, attach.distance, attach.width, attach.side, attach.heading] : null])
+      kids.map(child => {
+        const childCalls = groupBranchCalls(child)
+        return [
+          child.branchId, child.chanceId, count(child),
+          childCalls.slice(0, 2).map(c => [c.firstSequence, c.startMs]),
+          cutoffs.get(child.branchId),
+        ]
+      }),
+      chances.map(c => [c.chanceId, c.speculationStartedAtMs, candidatesByChance.get(c.chanceId) ?? []]),
+      attach ? [next.get(attach.parent.branchId)?.revision, attach.center, attach.distance, attach.width, attach.side, attach.heading] : null,
+    ])
     const cached = previous.get(branch.branchId)
-    if (cached?.key === key && cached.globalKey === globalKey) {
+    if (cached?.key === key && kids.every(child => previous.has(child.branchId))) {
       // A changed child can write its fork point. Keep cached geometry immutable.
       const raw = withCalls(cached.raw, calls)
       const geometry = { ...raw, forkPoints: new Map(raw.forkPoints) }
@@ -377,8 +446,7 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
       hits.set(branch.branchId, cached)
       next.set(branch.branchId, { ...cached, raw: geometry })
       for (const child of kids) {
-        const old = previous.get(child.branchId)
-        if (!old) throw new Error('缺少子枝布局缓存')
+        const old = previous.get(child.branchId)!
         const input = old.input
         place(child, input.root, input.initialAngle, input.startWidth,
           input.attach ? { ...input.attach, parent: geometry } : undefined)
@@ -389,18 +457,68 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
     if (stats) stats.computedBranches++
     computed = true
 
-    const walkKey = inputKey([initialAngle, tuning.segmentK, tuning.segmentTauMs,
+    // Single-branch incremental prefix walk cache:
+    // Because the random walk is strictly prefix-deterministic per (branchId, firstSequence, startMs),
+    // appending new calls to a branch reuses the cached prefix and computes only the new tail segments.
+    const walkConfigKey = inputKey([
+      initialAngle, tuning.segmentK, tuning.segmentTauMs,
       tuning.recenterRange, tuning.turnStepDeg, tuning.maxLeanDeg, tuning.sampleGap,
-      allCalls.map(c => [c.firstSequence, c.startMs])])
-    const walk = cached?.walkKey === walkKey ? cached.walk : null
-    const walkPoints: Point[] = walk?.points ?? [{ x: NODE_HALF_WIDTH, y: 0 }]
-    const walkDistances: number[] = walk?.distances ?? [0]
-    const callDistances: number[] = walk?.callDistances ?? [0]
-    if (!walk && stats) stats.computedWalks++
-    let heading = initialAngle
-    let x = NODE_HALF_WIDTH
-    let y = 0
-    for (let i = 1; !walk && i < allCalls.length; i++) {
+    ])
+    const prevWalk = cached && cached.walkConfigKey === walkConfigKey ? cached.walk : null
+    let walkPoints: Point[]
+    let walkDistances: number[]
+    let callDistances: number[]
+    let heading: number
+    let x: number
+    let y: number
+    let startIndex: number
+
+    let prefixMatches = false
+    if (prevWalk && prevWalk.calls.length > 0 && prevWalk.calls.length <= allCalls.length) {
+      prefixMatches = true
+      for (let j = 0; j < prevWalk.calls.length; j++) {
+        if (prevWalk.calls[j][0] !== allCalls[j].firstSequence || prevWalk.calls[j][1] !== starts[j]) {
+          prefixMatches = false
+          break
+        }
+      }
+    }
+
+    if (prevWalk && prefixMatches) {
+      if (prevWalk.calls.length === allCalls.length) {
+        walkPoints = prevWalk.points
+        walkDistances = prevWalk.distances
+        callDistances = prevWalk.callDistances
+        heading = prevWalk.endHeading
+        x = walkPoints[walkPoints.length - 1].x
+        y = walkPoints[walkPoints.length - 1].y
+        startIndex = allCalls.length
+        if (stats) stats.reusedWalks++
+      } else {
+        walkPoints = prevWalk.points.slice()
+        walkDistances = prevWalk.distances.slice()
+        callDistances = prevWalk.callDistances.slice()
+        heading = prevWalk.endHeading
+        x = walkPoints[walkPoints.length - 1].x
+        y = walkPoints[walkPoints.length - 1].y
+        startIndex = prevWalk.calls.length
+        if (stats) stats.incrementalWalks++
+      }
+    } else {
+      walkPoints = [{ x: NODE_HALF_WIDTH, y: 0 }]
+      walkDistances = [0]
+      callDistances = [0]
+      heading = initialAngle
+      x = NODE_HALF_WIDTH
+      y = 0
+      startIndex = 1
+      if (stats) stats.computedWalks++
+    }
+
+    const turn = tuning.turnStepDeg * Math.PI / 180
+    const lean = tuning.maxLeanDeg * Math.PI / 180
+    for (let i = startIndex; i < allCalls.length; i++) {
+      if (stats) stats.computedWalkSegments++
       const length = segmentLength(starts[i] - starts[i - 1], tuning)
       if (length === 0) {
         callDistances.push(callDistances[i - 1])
@@ -408,36 +526,34 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
       }
       const aim = (x - NODE_HALF_WIDTH) + tuning.recenterRange * Math.sin(heading)
       const pRight = Math.max(0, Math.min(1, .5 - aim / (2 * tuning.recenterRange)))
-      const turn = tuning.turnStepDeg * Math.PI / 180
-      const lean = tuning.maxLeanDeg * Math.PI / 180
-      const next = Math.max(-lean, Math.min(lean, heading + (hash(`${branch.branchId}/turn/${allCalls[i].firstSequence}`) < pRight ? turn : -turn)))
+      const nextHeading = Math.max(-lean, Math.min(lean, heading + (hash(`${branch.branchId}/turn/${allCalls[i].firstSequence}`) < pRight ? turn : -turn)))
       const steps = Math.max(1, Math.ceil(length / tuning.sampleGap))
       for (let step = 1; step <= steps; step++) {
         const t = step / steps
         const eased = t * t * (3 - 2 * t)
-        const h = heading + (next - heading) * eased
+        const h = heading + (nextHeading - heading) * eased
         x += Math.sin(h) * length / steps
         y += Math.cos(h) * length / steps
         walkPoints.push({ x, y })
         walkDistances.push(callDistances[i - 1] + length * t)
       }
-      heading = next
+      heading = nextHeading
       callDistances.push(callDistances[i - 1] + length)
     }
+
+    const walkCalls: Array<[number, number]> = allCalls.map((c, idx) => [c.firstSequence, starts[idx]])
     const fullLength = callDistances[callDistances.length - 1]
     const fullDistanceAtTime = (time: number): number => {
       if (!starts.length || time <= starts[0]) return 0
       if (time >= starts[starts.length - 1]) return fullLength
-      let index = 1
-      while (index < starts.length && starts[index] < time) index++
+      const index = lowerBound(starts, time)
       const span = starts[index] - starts[index - 1]
       return callDistances[index - 1] + (callDistances[index] - callDistances[index - 1]) * (span > 0 ? (time - starts[index - 1]) / span : 0)
     }
     const totalLength = end === null ? fullLength : fullDistanceAtTime(end)
     let points = walkPoints, pointDistances = walkDistances
     if (end !== null && totalLength < fullLength) {
-      let index = 1
-      while (index < walkDistances.length && walkDistances[index] < totalLength) index++
+      const index = lowerBound(walkDistances, totalLength)
       points = walkPoints.slice(0, index)
       pointDistances = walkDistances.slice(0, index)
       if (totalLength > 0 && index < walkDistances.length) {
@@ -474,8 +590,7 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
 
     const at = (distance: number): Point => {
       if (points.length === 1) return points[0]
-      let index = 1
-      while (index < points.length - 1 && pointDistances[index] < distance) index++
+      const index = lowerBound(pointDistances, distance)
       const span = Math.max(1e-6, pointDistances[index] - pointDistances[index - 1])
       const t = Math.max(0, Math.min(1, (distance - pointDistances[index - 1]) / span))
       return {
@@ -485,8 +600,7 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
     }
     const headingAt = (distance: number): number => {
       if (points.length === 1) return initialAngle
-      let index = 1
-      while (index < pointDistances.length - 1 && pointDistances[index] < distance) index++
+      const index = lowerBound(pointDistances, distance)
       const before = points[index - 1]
       const after = points[index]
       return Math.atan2(after.x - before.x, after.y - before.y)
@@ -617,10 +731,13 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
       const cap = rotate(tip, shape.angle, shape.anchor)
       shape.cap = { cx: cap.x, cy: cap.y, r: shape.width / 2 }
     }
-    next.set(branch.branchId, { key, globalKey, raw: geometry, final: geometry, boundary,
+    next.set(branch.branchId, {
+      key, raw: geometry, final: geometry, boundary,
       revision: ++revision,
-      walkKey, walk: { points: walkPoints, distances: walkDistances, callDistances },
-      input: { root, initialAngle, startWidth, attach: attach ? { center: attach.center, distance: attach.distance, width: attach.width, side: attach.side, heading: attach.heading } : undefined } })
+      walkConfigKey,
+      walk: { calls: walkCalls, points: walkPoints, distances: walkDistances, callDistances, endHeading: heading },
+      input: { root, initialAngle, startWidth, attach: attach ? { center: attach.center, distance: attach.distance, width: attach.width, side: attach.side, heading: attach.heading } : undefined },
+    })
 
     for (const { child, distance, side, angle } of childPlacements) {
       const point = at(distance)
@@ -635,18 +752,9 @@ function computeLayout(task: TaskState, tuning: TreeTuning,
     }
   }
 
-  for (const branch of branches.filter(b => !b.parentBranchId)) {
+  for (const branch of branches.filter(b => !b.parentBranchId || !visibleIds.has(b.parentBranchId))) {
     place(branch, { x: 0, y: 0 }, 0, tuning.rootWidth)
   }
-
-  const candidatesByChance = new Map<string, string[]>()
-  for (const branch of branches) {
-    if (branch.chanceId === null) continue
-    const ids = candidatesByChance.get(branch.chanceId) ?? []
-    ids.push(branch.branchId)
-    candidatesByChance.set(branch.chanceId, ids)
-  }
-  for (const ids of candidatesByChance.values()) ids.sort()
 
   for (const geometry of result.values()) {
     const hit = hits.get(geometry.branchId)

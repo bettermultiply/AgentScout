@@ -1,23 +1,50 @@
 import { authorityPath, type TaskState } from '../fold'
 import type { BranchFlowNode } from '../components/BranchNode'
-import { layoutTree, type TreeTuning } from '../tree'
+import {
+  computeFoldedTreeView,
+  DEFAULT_TREE_FOLD,
+  isBranchFoldable,
+  layoutTree,
+  type FoldedTreeView,
+  type TreeFoldState,
+  type TreeLayoutOptions,
+  type TreeTuning,
+} from '../tree'
 
 export interface TreeGraph {
   nodes: BranchFlowNode[]
   latestNodeId: string | null
   error: string | null
+  hiddenBranchCount: number
+  foldableFinishedCount: number
 }
 
-export function buildTree(task: TaskState | null, tuning: TreeTuning, layout = layoutTree, previous?: TreeGraph): TreeGraph {
-  if (!task) return { nodes: [], latestNodeId: null, error: null }
+export const EMPTY_TREE_GRAPH: TreeGraph = {
+  nodes: [],
+  latestNodeId: null,
+  error: null,
+  hiddenBranchCount: 0,
+  foldableFinishedCount: 0,
+}
+
+type LayoutFn = (task: TaskState, tuning: TreeTuning, options?: TreeLayoutOptions) => ReturnType<typeof layoutTree>
+
+export function buildTree(
+  task: TaskState | null,
+  tuning: TreeTuning,
+  layout: LayoutFn = layoutTree,
+  previous?: TreeGraph,
+  fold: TreeFoldState | FoldedTreeView = DEFAULT_TREE_FOLD,
+): TreeGraph {
+  if (!task) return EMPTY_TREE_GRAPH
+  const folded: FoldedTreeView = 'hiddenBranchIds' in fold ? fold : computeFoldedTreeView(task, fold)
   const path = authorityPath(task)
   let geometry: ReturnType<typeof layoutTree>
   try {
-    geometry = layout(task, tuning)
+    geometry = layout(task, tuning, { hiddenBranchIds: folded.hiddenBranchIds })
   } catch (error) {
     return {
-      nodes: [],
-      latestNodeId: null,
+      ...EMPTY_TREE_GRAPH,
       error: error instanceof Error ? error.message : String(error),
     }
   }
@@ -30,7 +57,9 @@ export function buildTree(task: TaskState | null, tuning: TreeTuning, layout = l
     const cached = depth.get(branchId)
     if (cached !== undefined) return cached
     const parentId = task.branches[branchId]?.parentBranchId
-    const value = parentId ? branchDepth(parentId) + 1 : 0
+    const value = parentId && !folded.hiddenBranchIds.has(parentId)
+      ? branchDepth(parentId) + 1
+      : 0
     depth.set(branchId, value)
     return value
   }
@@ -38,31 +67,61 @@ export function buildTree(task: TaskState | null, tuning: TreeTuning, layout = l
   let latestSequence = -1
 
   for (const branchId of task.branchOrder) {
+    if (folded.hiddenBranchIds.has(branchId)) continue
     const branch = task.branches[branchId]
-    const layout = geometry.get(branchId)
-    if (!branch || !layout) continue
+    const layoutGeom = geometry.get(branchId)
+    if (!branch || !layoutGeom) continue
 
     const isAuthorityPath = path.has(branchId)
     const isCurrentAuthority = task.authority === branchId
+    const foldable = isBranchFoldable(task, branchId)
 
     const id = `branch:${branchId}`
     const old = previousNodes.get(id)
     const zIndex = 100 - branchDepth(branchId)
     const oldData = old?.data
-    const childForks = oldData?.geometry === layout && oldData.childForks.every((fork, i) =>
-      fork.chance === (task.chances[layout.chanceCircles[i].chanceId] ?? null))
+    const childForks = oldData?.geometry === layoutGeom &&
+      oldData.childForks.length === layoutGeom.chanceCircles.length &&
+      oldData.childForks.every((fork, i) => {
+        const circle = layoutGeom.chanceCircles[i]
+        const foldedSummary = folded.foldedByChance.get(circle.chanceId)
+        return fork.chance === (task.chances[circle.chanceId] ?? null) &&
+          fork.foldedCount === (foldedSummary?.hiddenBranchCount ?? 0)
+      })
       ? oldData.childForks
-      : layout.chanceCircles.map(circle => ({ ...circle, chance: task.chances[circle.chanceId] ?? null }))
-    const data = oldData && oldData.branch === branch && oldData.geometry === layout && oldData.tuning === tuning &&
-      oldData.isAuthorityPath === isAuthorityPath && oldData.isCurrentAuthority === isCurrentAuthority && oldData.childForks === childForks
-      ? oldData : { branch, geometry: layout, tuning, isAuthorityPath, isCurrentAuthority, childForks }
+      : layoutGeom.chanceCircles.map(circle => {
+          const foldedSummary = folded.foldedByChance.get(circle.chanceId)
+          return {
+            ...circle,
+            chance: task.chances[circle.chanceId] ?? null,
+            foldedCount: foldedSummary?.hiddenBranchCount ?? 0,
+          }
+        })
+    const data = oldData &&
+      oldData.branch === branch &&
+      oldData.geometry === layoutGeom &&
+      oldData.tuning === tuning &&
+      oldData.isAuthorityPath === isAuthorityPath &&
+      oldData.isCurrentAuthority === isCurrentAuthority &&
+      oldData.foldable === foldable &&
+      oldData.childForks === childForks
+      ? oldData
+      : {
+          branch,
+          geometry: layoutGeom,
+          tuning,
+          isAuthorityPath,
+          isCurrentAuthority,
+          foldable,
+          childForks,
+        }
 
     nodes.push(old && old.data === data && old.zIndex === zIndex ? old : {
       id,
       type: 'branch',
-      position: old && old.position.x === layout.x && old.position.y === layout.y ? old.position : { x: layout.x, y: layout.y },
-      width: layout.width,
-      height: layout.height,
+      position: old && old.position.x === layoutGeom.x && old.position.y === layoutGeom.y ? old.position : { x: layoutGeom.x, y: layoutGeom.y },
+      width: layoutGeom.width,
+      height: layoutGeom.height,
       data,
       draggable: false,
       selectable: false,
@@ -85,6 +144,20 @@ export function buildTree(task: TaskState | null, tuning: TreeTuning, layout = l
   }
 
   const sameNodes = previous && nodes.length === previous.nodes.length && nodes.every((node, i) => node === previous.nodes[i])
-  if (sameNodes && previous.error === null && previous.latestNodeId === latestNodeId) return previous
-  return { nodes: sameNodes ? previous.nodes : nodes, latestNodeId, error: null }
+  if (
+    sameNodes &&
+    previous.error === null &&
+    previous.latestNodeId === latestNodeId &&
+    previous.hiddenBranchCount === folded.hiddenCount &&
+    previous.foldableFinishedCount === folded.foldableFinishedCount
+  ) {
+    return previous
+  }
+  return {
+    nodes: sameNodes ? previous.nodes : nodes,
+    latestNodeId,
+    error: null,
+    hiddenBranchCount: folded.hiddenCount,
+    foldableFinishedCount: folded.foldableFinishedCount,
+  }
 }

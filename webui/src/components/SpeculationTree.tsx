@@ -33,7 +33,7 @@ function hitInk(target: EventTarget | null, point: PointerPosition): Hover | nul
   if (branchId === undefined || branchId === null) return null
   return { ...point, branchId,
     callId: target.closest('[data-tree-call]')?.getAttribute('data-tree-call') ?? null,
-    chanceId: target.getAttribute('data-chance-id'),
+    chanceId: target.closest('[data-chance-id]')?.getAttribute('data-chance-id') ?? null,
   }
 }
 
@@ -189,12 +189,13 @@ function TreeCanvas({ graph, tuning, onTuning }: { graph: TreeGraph; tuning: Tre
           style={{ left: Math.max(0, Math.min(hover.x, window.innerWidth - 350)), top: hover.y + 10 }}>
           <span>{hovered.branch.branchId} · {statusLabel(hovered.branch.status)}{hovered.branch.cleanupState !== 'not_needed' && ` · ${cleanupStateLabel(hovered.branch.cleanupState)}`}</span>
           {hoverFork?.chance ? <span>Chance {hoverFork.chance.chanceId} · {hoverFork.chance.toolName ?? '未上报'}</span> : null}
-          {hoverFork && hoverFork.candidateBranchIds.length > 1 ? <>
+          {hoverFork && hoverFork.foldedCount > 0 ? <span>已折叠 {hoverFork.foldedCount} 个分支 · 点击圆点展开</span> : null}
+          {hoverFork && hoverFork.foldedCount === 0 && hoverFork.candidateBranchIds.length > 1 ? <>
             <span>候选 Branch（点击枝或叶茎查看）</span>
             {hoverFork.candidateBranchIds.map(id => <span key={id}>{id}</span>)}
           </> : null}
           {hoverGroup ? callDetailLines(hoverGroup).map(c => <span key={c.sequence}>#{c.sequence} {c.text}</span>)
-            : <span>{hovered.branch.modelUsages.length + hovered.branch.tools.length} 次调用</span>}
+            : <span>{hovered.branch.modelUsages.length + hovered.branch.tools.length} 次调用{hovered.foldable ? ' · 右键可折叠此子树' : ''}</span>}
         </div>, document.body) : null}
     </div>
   )

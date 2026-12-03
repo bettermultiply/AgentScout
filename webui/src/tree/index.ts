@@ -1,4 +1,5 @@
 export * from './tuning'
 export * from './calls'
+export * from './folding'
 export * from './geometry'
 export * from './details'

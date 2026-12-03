@@ -14,14 +14,19 @@ export function SpeculationPanel() {
   const panelView = useAppStore((store) => store.panelView)
   const selectedBranchId = useAppStore((store) => store.selectedBranchId)
   const detailAnchor = useAppStore((store) => store.detailAnchor)
+  const treeGraph = useAppStore((store) => store.treeGraph)
   const showTree = useAppStore((store) => store.showTree)
   const setPanelOpen = useAppStore((store) => store.setPanelOpen)
+  const foldFinishedSubtrees = useAppStore((store) => store.foldFinishedSubtrees)
+  const expandAllTreeBranches = useAppStore((store) => store.expandAllTreeBranches)
 
   const task = selectedTaskId ? state.tasks[selectedTaskId] ?? null : null
   const branch = selectedBranchId ? task?.branches[selectedBranchId] ?? null : null
   const detailBranch = panelView === 'detail' ? branch : null
   const detailChance =
     detailBranch?.chanceId ? task?.chances[detailBranch.chanceId] ?? null : null
+  const totalBranches = task?.branchOrder.length ?? 0
+  const visibleBranches = treeGraph.nodes.length
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -67,11 +72,39 @@ export function SpeculationPanel() {
           <span className="panel-toolbar-title">
             投机树
             {task ? (
-              <span className="muted"> · {task.branchOrder.length} 个 Branch</span>
+              <span className="muted">
+                {' '}· {treeGraph.hiddenBranchCount > 0
+                  ? `${visibleBranches} / ${totalBranches}`
+                  : totalBranches} 个 Branch
+              </span>
             ) : null}
           </span>
         )}
         <span className="panel-toolbar-spacer" />
+        {!detailBranch && task && (treeGraph.foldableFinishedCount > 0 || treeGraph.hiddenBranchCount > 0) ? (
+          <div className="panel-toolbar-actions" role="group" aria-label="树图折叠控制">
+            {treeGraph.foldableFinishedCount > 0 ? (
+              <button
+                type="button"
+                className="toolbar-chip"
+                onClick={foldFinishedSubtrees}
+                title="折叠所有已结束的非权威旁支子树"
+              >
+                折叠已结束
+              </button>
+            ) : null}
+            {treeGraph.hiddenBranchCount > 0 ? (
+              <button
+                type="button"
+                className="toolbar-chip"
+                onClick={expandAllTreeBranches}
+                title="展开所有已折叠的子树"
+              >
+                全部展开 (+{treeGraph.hiddenBranchCount})
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         <Legend />
       </div>
       <div className={detailBranch ? 'panel-content panel-content-detail' : 'panel-content'}>
