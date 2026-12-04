@@ -38,8 +38,7 @@ async function continueSession(session) {
     }
 }
 const nativeCommandSources = new WeakMap();
-async function createAgentSession(options) {
-    if (!DefaultResourceLoader) return createNativeAgentSession({...options, modelRuntime: modelForkRuntime(options.modelRuntime)});
+async function createAgentSession({beforeModelInference, ...options}) {
     const agentDir = options.agentDir ?? getAgentDir();
     const settingsManager = options.settingsManager ?? SettingsManager.create(options.cwd, agentDir);
     let extension;
@@ -54,10 +53,10 @@ async function createAgentSession(options) {
     });
     const result = await createNativeAgentSession({...options, agentDir, settingsManager, resourceLoader,
         modelRuntime: modelForkRuntime(runtime)});
-    if (options.beforeModelInference && typeof result.session?.agent?.streamFunction === 'function') {
+    if (beforeModelInference) {
         const baseStream = result.session.agent.streamFunction.bind(result.session.agent);
         const wrappedStream = async (model, context, streamOptions) => {
-            const finishModelInference = await options.beforeModelInference(model, context, streamOptions?.signal);
+            const finishModelInference = await beforeModelInference(model, context, streamOptions?.signal);
             try {
                 const stream = await baseStream(model, context, streamOptions);
                 if (finishModelInference) {
@@ -192,11 +191,7 @@ function cacheCommands(session, branch) {
     if (branch !== authority || commandCatalogStarted) return;
     commandCatalogStarted = true;
     void extensionBindings.get(branch).then(async () => {
-        commandCatalog = nativeCommandSources.has(session) ? await nativeCommandSources.get(session)() : typeof session.getCommands === 'function' ? await session.getCommands() : [
-            ...(session.extensionRunner?.getRegisteredCommands() ?? []).map(item => ({name:item.invocationName,description:item.description,source:'extension',sourceInfo:item.sourceInfo})),
-            ...(session.promptTemplates ?? []).map(item => ({name:item.name,description:item.description,source:'prompt',sourceInfo:item.sourceInfo})),
-            ...(session.resourceLoader?.getSkills().skills ?? []).map(item => ({name:`skill:${item.name}`,description:item.description,source:'skill',sourceInfo:item.sourceInfo})),
-        ];
+        commandCatalog = await nativeCommandSources.get(session)();
         await report({message:'commands_listed',branch_id:authority,request_id:'startup',commands:commandCatalog});
     }).catch(error => report({message:'branch_failed',branch_id:branch,reason:String(error)}));
 }

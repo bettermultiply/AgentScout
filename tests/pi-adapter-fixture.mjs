@@ -30,7 +30,31 @@ export async function piAdapter(t, source, {execution, tools = [], env = {}} = {
     await writeFile(join(root, 'packages/coding-agent/src/index.ts'), `
 export {SessionManager} from '${join(piRoot, 'packages/coding-agent/src/core/session-manager.ts')}';
 import {SessionManager} from '${join(piRoot, 'packages/coding-agent/src/core/session-manager.ts')}';
-export const ModelRuntime = {}, resolveCliModel = () => ({});
+export const ModelRuntime = {create: async () => ({})}, resolveCliModel = () => ({});
+export const SettingsManager = {create: () => ({})}, getAgentDir = () => ${JSON.stringify(root)};
+export class DefaultResourceLoader {
+    constructor({extensionFactories}) {
+        this.extensionFactories = extensionFactories;
+        this.api = {getCommands: () => []};
+    }
+    async reload() {
+        for (const factory of this.extensionFactories) factory(this.api);
+    }
+}
+function fixtureStream(_model, {response}) {
+    return {result: async () => response, async *[Symbol.asyncIterator]() {}};
+}
+function streamMessage(session, response, signal) {
+    return session.agent.streamFunction(
+        {provider: 'fixture', id: 'fixture'}, {messages: session.messages, response}, {signal},
+    );
+}
+export async function createAgentSession(options) {
+    if ('beforeModelInference' in options) throw Error('Inference hook reached the Pi SDK');
+    const result = await createFixtureSession(options);
+    result.session.agent.streamFunction = fixtureStream;
+    return result;
+}
 ${source(root)}
 `);
     async function listen(name, onConnection) {

@@ -10,7 +10,7 @@ test(`notification through main.ts: ${mode}`,{timeout:15000},async t=>{
     let toolSocket;
     const adapter = await piAdapter(t, root => `
 import {appendFileSync,existsSync} from 'node:fs';
-export async function createAgentSession(options){
+async function createFixtureSession(options){
  const manager=options.sessionManager,controller=new AbortController();let subscriber=()=>{},running,queued=[];
  const audit=value=>appendFileSync(${JSON.stringify(join(root,'audit.jsonl'))},JSON.stringify(value)+'\\n');
  const persist=manager._persist.bind(manager);
@@ -22,10 +22,10 @@ export async function createAgentSession(options){
  async abort(){audit('abort');controller.abort();await running},
  async sendCustomMessage(message,options){audit({send:message,options});if(running)queued.push(message);else append(message)},
  async prompt(){audit('model');running=(async()=>{
-  const done=await options.beforeModelInference({provider:'fixture',id:'fixture'},{messages:session.messages},controller.signal);
   const toolCall={id:'op',name:'runtime_tool'};
   const message={role:'assistant',content:[{type:'toolCall',...toolCall}],stopReason:'toolUse',model:'fixture',usage:{}};
-  subscriber({type:'message_start',message});session.messages.push(message);manager.appendMessage(message);subscriber({type:'message_end',message});await done('succeeded');
+  const stream=await streamMessage(session,message,controller.signal);
+  subscriber({type:'message_start',message});session.messages.push(message);manager.appendMessage(message);subscriber({type:'message_end',message});await stream.result();
   await session.agent.beforeToolCall({toolCall,args:{}},controller.signal);
    try {const result=await options.customTools.find(t=>t.name==='runtime_tool').execute('op',{},controller.signal);await session.agent.afterToolCall({toolCall,result,isError:false});
    const message={role:'toolResult',toolCallId:'op',toolName:'runtime_tool',content:result.content};session.messages.push(message);manager.appendMessage(message);subscriber({type:'message_end',message});

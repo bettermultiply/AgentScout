@@ -18,7 +18,7 @@ for (const shutdownAt of ['completed', 'tool_wait', 'candidate_gate', 'admission
 test(`runtime result commands and graceful shutdown at ${shutdownAt}`, async t => {
     const executions = [];
     const adapter = await piAdapter(t, () => `
-export async function createAgentSession(options) {
+async function createFixtureSession(options) {
     const tool = options.customTools.find(tool=>tool.name==='runtime_tool');
     const messages = options.sessionManager.buildSessionContext().messages;
     const controller = new AbortController();
@@ -26,10 +26,12 @@ export async function createAgentSession(options) {
     const session = {
         async bindExtensions({uiContext}) {
             await uiContext.confirm('Startup', 'Load resources?');
-            session.promptTemplates=[{name:'loaded',description:'after startup'}];
+            options.resourceLoader.api.getCommands = () => {
+                if (session.catalogRead) throw Error('catalog read twice');
+                session.catalogRead = true;
+                return [{name:'loaded',description:'after startup'}];
+            };
         },
-        promptTemplates:[], resourceLoader:{getSkills:()=>({skills:[]})},
-        getCommands() { if(session.catalogRead) throw Error('catalog read twice'); session.catalogRead=true; return session.promptTemplates; },
         extensionRunner:{hasHandlers:()=>true,async emit(event){if(event.type==='session_shutdown'){await new Promise(r=>setImmediate(r));options.sessionManager.appendCustomEntry('shutdown-final',{reason:event.reason})}}},
          agent: {state: {messages}}, sessionManager:options.sessionManager, messages, subscribe(fn) {subscriber=fn}, dispose() {}, async abort() {controller.abort()},
         async continue() { return session.prompt('candidate'); },
@@ -37,18 +39,14 @@ export async function createAgentSession(options) {
              const prediction = session.messages.find(m => m.role === 'toolResult');
              const isCandidate = Boolean(prediction);
              if (isCandidate && (prediction.content[0].text !== 'guess' || !prediction.isError)) throw Error('Missing prediction before Promote');
-             const toolCall = {id:isCandidate?'operation-2':'operation-1',name:'runtime_tool'};
-            const finishModelInference = await options.beforeModelInference?.(
-                {provider:'test',id:'test'},
-                {messages:session.messages},
-                controller.signal,
-            );
+            const toolCall = {id:isCandidate?'operation-2':'operation-1',name:'runtime_tool'};
             const message={role:'assistant',content:[{type:'toolCall',...toolCall}],stopReason:'toolUse',model:'test',usage:{}};
+            const stream = await streamMessage(session, message, controller.signal);
             subscriber({type:'message_start',message});
             session.messages.push(message);
             subscriber({type:'message_end',message});
             options.sessionManager.appendMessage(message);
-            await finishModelInference?.('succeeded');
+            await stream.result();
             await session.agent.beforeToolCall({toolCall,args:{}}, controller.signal);
             if (isCandidate) {
                 const results = session.agent.state.messages.filter(m => m.role === 'toolResult' && m.toolCallId === 'operation-1');
@@ -209,7 +207,7 @@ export async function createAgentSession(options) {
 
 test('model usage survives completion before message_end and reports an unpaired call', async t => {
     const adapter = await piAdapter(t, () => `
-export async function createAgentSession(options) {
+async function createFixtureSession() {
     const controller = new AbortController();
     let subscriber = () => {};
     const session = {
@@ -227,22 +225,18 @@ export async function createAgentSession(options) {
                 return;
             }
             const started = Date.now();
-            const finishModelInference = await options.beforeModelInference?.(
-                {provider:'test',id:'test'},
-                {messages:session.messages},
-                controller.signal,
-            );
             const message = {role:'assistant',content:[{type:'text',text:'paired'}],stopReason:'stop',model:'test',usage:use,timestamp:started,durationMs:12};
+            const stream = await streamMessage(session, message, controller.signal);
             subscriber({type:'message_start',message});
             session.messages.push(message);
-            await finishModelInference?.('succeeded');
+            await stream.result();
             subscriber({type:'message_end',message});
         }
     };
     return {session};
 }
 `);
-    const {root, child, end, send, wait: expectMessage} = adapter;
+    const {root, child, end, messages, send, wait: expectMessage} = adapter;
     await expectMessage(m => m.message === 'agent_connected');
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:''});
     await expectMessage(m => m.message === 'branch_started' && m.branch_id === 'authority');
@@ -256,6 +250,7 @@ export async function createAgentSession(options) {
     send({command:'prompt',branch_id:'authority',prompt:'unpaired'});
     const unpaired = await expectMessage(m => m.message === 'usage' && m.branch_id === 'authority' && m.action_id === null);
     assert.equal(unpaired.model, 'test');
+    assert.equal(messages.filter(m => m.message === 'action_started' && m.action_kind === 'model_inference').length, 1);
     assert.equal(unpaired.usage.totalTokens, 3);
     assert.equal(unpaired.usage.cost.total, 0.25);
     send({command:'cleanup',branch_id:'authority',workspace:root,command_id:'cleanup-authority',generation:1});
