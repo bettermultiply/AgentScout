@@ -10,7 +10,7 @@
 
 ## 2. 记录还原与请求匹配
 
-- **原生父链还原（`tools/replay/recording.ts`）**：正常运行不计算或持久化任何回放专用键。导出与加载完全在内存中按原生 `id`、`candidate_created`（`parent`/`chance`）、`chance_created`（`operation_id`）及 applied `Promote` 将预测批次后的首条后续记录（支持 `custom`、`compaction`、`context_edit`、`custom_message`）接回批次尾部，还原真实请求上下文（跳过失败 assistant，仅按 `message.role=user` 纯文本顺序送入 `POST /api/request`）。
+- **原生父链还原（`tools/replay/recording.ts`）**：正常运行不计算或持久化任何回放专用键。导出与加载完全在内存中按原生 `id`、`candidate_created`（`parent`/`chance`）、`chance_created`（`operation_id`）及 applied `Promote` 将预测批次后的首条后续记录（支持 `custom`、`compaction`、`context_edit`、`custom_message`）接回批次尾部，还原真实请求上下文（跳过失败 assistant，仅按 `message.role=user` 纯文本顺序送入 `POST /api/runs/{run_id}/request`）。
 - **请求键构造（`normalize.ts`）**：
   - **工具调用投机**：取最近 assistant 之后的待决工具名称、规范化键序的 JSON 参数与 Pi 文本结果（附带后续 user/custom）。
   - **模型调用投机**：取最后一条 user 消息文本（不含跨运行 ID、时间戳、Branch 名或完整历史）。

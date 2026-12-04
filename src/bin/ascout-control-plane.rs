@@ -16,6 +16,8 @@ mod tui;
 mod ui;
 #[path = "ascout-control-plane/view.rs"]
 mod view;
+#[path = "ascout-control-plane/web.rs"]
+mod web;
 
 const HELP: &str = "\
 Usage: ascout [pi-root] [options]
@@ -208,7 +210,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     let (run_id, run_dir) = config.run(resume_id.as_deref())?;
-    let _run_lock = foreground::lock_run(&run_id, &run_dir)?;
+    let run_lock = foreground::lock_run(&run_id, &run_dir)?;
     let ended = resume.then(|| EndedRun::open(&run_dir)).transpose()?;
     if ended
         .as_ref()
@@ -237,11 +239,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if run_dir.starts_with(&workspace) {
         return Err(format!("Workspace {} contains the run directory {}. Choose a project subdirectory or use --cwd so AScout's internal fs-state does not overlap the isolated workspace.", workspace.display(), run_dir.display()).into());
     }
-    let runtime = if let Some(path) = runtime_option
+    let runtime_option_resolved = runtime_option
         .map(PathBuf::from)
         .or_else(|| env::var_os("ASCOUT_RUNTIME_CONFIG").map(PathBuf::from))
-        .or_else(|| config.runtime_config.clone())
-    {
+        .or_else(|| config.runtime_config.clone());
+    let effective_backend = backend_option.unwrap_or(config.default_backend);
+    let runtime = if let Some(path) = runtime_option_resolved.clone() {
         let value: serde_json::Value = serde_json::from_slice(
             &fs::read(&path)
                 .map_err(|e| format!("Runtime config {} cannot be opened: {e}", path.display()))?,
@@ -249,25 +252,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("Runtime config {} is not valid JSON: {e}", path.display()))?;
         validate_explicit_runtime_workspace(&path, &value, &workspace)?;
         path
-    } else if backend_option.as_deref().unwrap_or(&config.default_backend) == "filesystem" {
+    } else if effective_backend == "filesystem" {
         make_runtime_config(&run_dir, &workspace)?
     } else {
         return Err("No Runtime selected. Configure runtime_config, use --runtime, or select filesystem backend".into());
     };
     let _run_notice = RunNotice::new(&run_id);
+    let effective_model = model.or_else(|| pi_root.as_ref().and(config.default_model));
+    let effective_thinking = thinking.or_else(|| pi_root.as_ref().and(config.default_thinking));
     let prepared = session::Prepared::new(
-        run_id,
+        run_id.clone(),
         run_dir,
         ended,
-        selected_policy,
+        selected_policy.clone(),
         saved_policy,
         runtime,
         session::AgentSettings {
-            model: model.or_else(|| pi_root.as_ref().and(config.default_model)),
-            models: explicit_models,
-            thinking: thinking.or_else(|| pi_root.as_ref().and(config.default_thinking)),
+            model: effective_model.clone(),
+            models: explicit_models.clone(),
+            thinking: effective_thinking.clone(),
         },
-        workspace,
+        workspace.clone(),
     )?;
     let web_address = web_value
         .map(|value| {
@@ -278,15 +283,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .filter(|value| !value.is_empty());
-    foreground::run(
-        prepared,
-        agent,
-        pi_root.as_deref(),
-        pi_agent_dir.as_deref(),
-        web_address.as_deref(),
-        &system_log,
-        config.runtime_adapter.as_deref(),
-    )
+    if let Some(address) = web_address {
+        let template = web::WebLaunchTemplate {
+            runs_dir: config.runs_dir,
+            policy_dir: config.policy_dir,
+            default_policy_path: selected_policy,
+            agent,
+            pi_root,
+            pi_agent_dir,
+            default_workspace: workspace,
+            runtime_option: runtime_option_resolved,
+            backend: effective_backend,
+            default_model: effective_model,
+            default_thinking: effective_thinking,
+            explicit_models,
+            system_log: system_log.clone(),
+            adapter_override: config.runtime_adapter,
+        };
+        web::run(&address, template, run_id, run_lock, prepared)
+    } else {
+        let _run_lock = run_lock;
+        foreground::run(
+            prepared,
+            agent,
+            pi_root.as_deref(),
+            pi_agent_dir.as_deref(),
+            &system_log,
+            config.runtime_adapter.as_deref(),
+        )
+    }
 }
 
 fn validate_explicit_runtime_workspace(

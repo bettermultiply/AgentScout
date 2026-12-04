@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { fetchConversation } from './api'
+import { fetchRunConversation } from './api'
 import { authorityWindows, currentAuthority, type TaskState } from './fold'
 import type { ConversationMessage } from './types'
 import type { ConversationEntry } from './useConversation'
@@ -21,6 +21,8 @@ function appendStable(
 }
 
 export function useAuthorityConversation(task: TaskState | null): ConversationEntry {
+  const activeRunId = useAppStore((state) => state.activeRunId)
+  const activeRunLive = useAppStore((state) => state.activeRunLive)
   const versions = useAppStore((state) => state.conversationVersions)
   const ids = authorityWindows(task).map((branch) => branch.branchId)
   const current = currentAuthority(task)
@@ -28,11 +30,22 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
   const [status, setStatus] = useState<ConversationEntry['status']>('idle')
   const [error, setError] = useState<string | null>(null)
   const previous = useRef<ConversationEntry['data']>(null)
+  const previousRunRef = useRef<string | null>(activeRunId)
+
   useEffect(() => {
-    if (!current || ids.length === 0) { setData(null); setStatus('idle'); return }
+    if (previousRunRef.current !== activeRunId) {
+      previousRunRef.current = activeRunId
+      previous.current = null
+      setData(null)
+    }
+    if (!activeRunId || !current || ids.length === 0) {
+      setData(null)
+      setStatus('idle')
+      return
+    }
     let cancelled = false
-    setStatus(data ? 'refreshing' : 'loading')
-    Promise.all(ids.map((id) => fetchConversation(id))).then((conversations) => {
+    setStatus(previous.current ? 'refreshing' : 'loading')
+    Promise.all(ids.map((id) => fetchRunConversation(activeRunId, id))).then((conversations) => {
       if (cancelled) return
       const inherited: ConversationMessage[] = []
       const messages: ConversationMessage[] = []
@@ -52,13 +65,18 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
       }
       previous.current = next
       setData(next)
-      setStatus('ready'); setError(null)
+      setStatus('ready')
+      setError(null)
     }).catch((failure: unknown) => {
-      if (!cancelled) { setStatus('error'); setError(failure instanceof Error ? failure.message : String(failure)) }
+      if (!cancelled) {
+        setStatus('error')
+        setError(failure instanceof Error ? failure.message : String(failure))
+      }
     })
     return () => { cancelled = true }
-    // Only observation versions invalidate the transcript.
+    // Only observation versions and activeRunId invalidate the transcript.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [ids.join('|'), current?.branchId, ids.map((id) => versions[id] ?? 0).join('|')])
+  }, [activeRunId, ids.join('|'), current?.branchId, activeRunLive ? ids.map((id) => versions[id] ?? 0).join('|') : ''])
+
   return { branchId: current?.branchId ?? null, status, data, error }
 }

@@ -2,12 +2,13 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowUp,
   ChevronDown,
+  History,
   PanelRight,
   Power,
   SlidersHorizontal,
   Square,
 } from 'lucide-react'
-import { sendRequest } from '../api'
+import { sendRunRequest } from '../api'
 import {
   authorityWindows,
   currentAuthority,
@@ -34,8 +35,10 @@ function connectionLabel(connection: string): string {
       return '已连接'
     case 'reconnecting':
       return '正在重连…'
+    case 'dormant':
+      return '已休眠'
     case 'closed':
-      return 'control plane 已断开'
+      return '已停止'
     case 'error':
       return '连接失败'
     default:
@@ -88,9 +91,15 @@ export function ChatPane() {
   const uiPrompts = useAppStore((store) => store.uiPrompts)
   const agentCommands = useAppStore((store) => store.agentCommands)
   const notification = useAppStore((store) => store.notification)
+  const activeRunId = useAppStore((store) => store.activeRunId)
+  const activeRunLive = useAppStore((store) => store.activeRunLive)
+  const activeRunResumable = useAppStore((store) => store.activeRunResumable)
   const selectedTaskId = useAppStore((store) => store.selectedTaskId)
   const explicitAuthority = useAppStore((store) => store.selectedAuthorityBranchId)
   const connection = useAppStore((store) => store.connection)
+  const historyOpen = useAppStore((store) => store.historyOpen)
+  const setHistoryOpen = useAppStore((store) => store.setHistoryOpen)
+  const attachActiveRunStream = useAppStore((store) => store.attachActiveRunStream)
   const panelOpen = useAppStore((store) => store.panelOpen)
   const setPanelOpen = useAppStore((store) => store.setPanelOpen)
   const selectTask = useAppStore((store) => store.selectTask)
@@ -121,13 +130,19 @@ export function ChatPane() {
   const popoverRef = useRef<HTMLDivElement>(null)
 
   const connected = connection === 'open'
-  const ready = state.runStatus?.ready ?? false
-  const running = Boolean(state.runStatus?.running)
+  const isDormant = !activeRunLive && connection === 'dormant'
+  const ready = activeRunLive && (state.runStatus?.ready ?? false)
+  const running = activeRunLive && Boolean(state.runStatus?.running)
   const isCurrent = Boolean(
-    selected && current && selected.branchId === current.branchId,
+    !explicitAuthority && (isDormant ? activeRunResumable : Boolean(selected && current && selected.branchId === current.branchId)),
   )
-  const canSend = Boolean(selected && isCurrent && connected && ready && !busy)
-  const notice = state.runStatus?.notice ?? ''
+  const canSend = Boolean(
+    activeRunId &&
+      !busy &&
+      !explicitAuthority &&
+      ((activeRunLive && connected && ready) || (isDormant && activeRunResumable)),
+  )
+  const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
   const activeModel = selected?.modelUsages.at(-1)?.model ?? null
   const pendingAction = selected?.latestAction
   const lastActionStarted = selected?.lastActionStarted
@@ -135,6 +150,11 @@ export function ChatPane() {
     ? Math.max(0, Math.floor((nowMs - lastActionStarted.timestamp_ms) / 1000))
     : null
   const lastModelOutcome = selected?.lastModelFinished ?? null
+
+  useEffect(() => {
+    setPendingMessages([])
+    setRequestError(null)
+  }, [activeRunId])
 
   useEffect(() => {
     if (!running || (!pendingAction && !lastActionStarted)) return
@@ -210,7 +230,7 @@ export function ChatPane() {
           setRequestError('消息等待确认超时')
           return messages.filter((message) => message !== pending)
         })
-      }, Math.max(0, sentAt + 15_000 - Date.now()))
+      }, Math.max(0, sentAt + 30_000 - Date.now()))
     })
     return () => timers.forEach((timer) => window.clearTimeout(timer))
   }, [pendingMessages])
@@ -222,7 +242,7 @@ export function ChatPane() {
   }, [requestError])
 
   async function submit(text = prompt) {
-    if (!text.trim() || !canSend) return
+    if (!activeRunId || !text.trim() || !canSend) return
     setBusy(true)
     setRequestError(null)
     const pending: ConversationMessage = {
@@ -233,8 +253,11 @@ export function ChatPane() {
     }
     setPendingMessages((messages) => [...messages, pending])
     try {
-      await sendRequest({ action: 'prompt', prompt: text })
+      const result = await sendRunRequest(activeRunId, { action: 'prompt', prompt: text })
       setPrompt('')
+      if (result.resumed) {
+        attachActiveRunStream()
+      }
       textarea.current?.focus()
     } catch (failure) {
       setPendingMessages((messages) => messages.filter((message) => message !== pending))
@@ -245,30 +268,32 @@ export function ChatPane() {
   }
 
   async function interrupt() {
+    if (!activeRunId) return
     setRequestError(null)
     try {
-      await sendRequest({ action: 'interrupt' })
+      await sendRunRequest(activeRunId, { action: 'interrupt' })
     } catch (failure) {
       setRequestError(failure instanceof Error ? failure.message : String(failure))
     }
   }
 
   async function shutdown() {
+    if (!activeRunId) return
     setSettingsOpen(false)
-    if (!window.confirm('结束这次运行？')) return
+    if (!window.confirm('停止当前会话的后台运行？')) return
     setRequestError(null)
     try {
-      await sendRequest({ action: 'shutdown' })
+      await sendRunRequest(activeRunId, { action: 'shutdown' })
     } catch (failure) {
       setRequestError(failure instanceof Error ? failure.message : String(failure))
     }
   }
 
   async function applyModelSwitch() {
-    if (!connected || !model.trim()) return
+    if (!activeRunId || !connected || !model.trim()) return
     setRequestError(null)
     try {
-      await sendRequest({
+      await sendRunRequest(activeRunId, {
         action: 'model',
         model: model.trim(),
         ...(thinking.trim() ? { thinking: thinking.trim() } : {}),
@@ -283,7 +308,7 @@ export function ChatPane() {
     state.taskOrder.length > 1 || windows.length > 1 || Boolean(explicitAuthority)
 
   const matchedCommands =
-    isCurrent && prompt.startsWith('/') && agentCommands
+    activeRunLive && isCurrent && prompt.startsWith('/') && agentCommands
       ? agentCommands.commands.filter((command) =>
           `/${command.name}`.startsWith(prompt),
         )
@@ -292,89 +317,105 @@ export function ChatPane() {
   return (
     <section className="chat-pane" aria-label="权威对话">
       <header className="chat-header">
-        <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            A
-          </span>
-          <strong className="brand-name">AScout</strong>
-          <span
-            className={`connection connection-${connection}`}
-            role="status"
-            title={connectionLabel(connection)}
+        <div className="chat-header-left">
+          <button
+            type="button"
+            className={`header-pill${historyOpen ? ' active' : ''}`}
+            aria-expanded={historyOpen}
+            aria-controls="history-drawer"
+            title={historyOpen ? '隐藏会话列表' : '打开会话列表'}
+            onClick={() => setHistoryOpen(!historyOpen)}
           >
-            <span className="connection-dot" aria-hidden="true" />
-            {connection !== 'open' ? (
-              <span className="connection-text">{connectionLabel(connection)}</span>
-            ) : null}
-          </span>
+            <History size={14} />
+            <span>会话</span>
+          </button>
+
+          <div className="brand">
+            <span className="brand-mark" aria-hidden="true">
+              A
+            </span>
+            <strong className="brand-name">AScout</strong>
+            <span
+              className={`connection connection-${connection}`}
+              role="status"
+              title={connectionLabel(connection)}
+            >
+              <span className="connection-dot" aria-hidden="true" />
+              {connection !== 'open' ? (
+                <span className="connection-text">{connectionLabel(connection)}</span>
+              ) : null}
+            </span>
+          </div>
         </div>
 
         <div className="header-actions">
-          <div className="settings-anchor" ref={popoverRef}>
-            <button
-              type="button"
-              className={`header-pill${settingsOpen ? ' active' : ''}`}
-              aria-expanded={settingsOpen}
-              onClick={() => setSettingsOpen((open) => !open)}
-              title={activeModel ? `当前模型：${activeModel}` : '模型与运行设置'}
-            >
-              <SlidersHorizontal size={13} />
-              <span className="header-pill-label">{shortModelName(activeModel)}</span>
-              <ChevronDown size={12} />
-            </button>
+          {activeRunLive ? (
+            <div className="settings-anchor" ref={popoverRef}>
+              <button
+                type="button"
+                className={`header-pill${settingsOpen ? ' active' : ''}`}
+                aria-expanded={settingsOpen}
+                onClick={() => setSettingsOpen((open) => !open)}
+                title={activeModel ? `当前模型：${activeModel}` : '模型与运行设置'}
+              >
+                <SlidersHorizontal size={13} />
+                <span className="header-pill-label">{shortModelName(activeModel)}</span>
+                <ChevronDown size={12} />
+              </button>
 
-            {settingsOpen ? (
-              <div className="settings-popover" role="dialog" aria-label="模型与运行设置">
-                <div className="popover-section">
-                                    {activeModel ? (
-                    <div className="popover-current">
-                      当前：<code>{activeModel}</code>
-                    </div>
-                  ) : null}
-                  <label className="popover-field">
-                    <span>模型</span>
-                    <input
-                      aria-label="模型 provider/model"
-                      placeholder={activeModel ?? 'provider/model'}
-                      value={model}
-                      onChange={(event) => setModel(event.target.value)}
-                    />
-                  </label>
-                  <label className="popover-field">
-                    <span>Thinking</span>
-                    <input
-                      aria-label="thinking level"
-                      placeholder="low / medium / high"
-                      value={thinking}
-                      onChange={(event) => setThinking(event.target.value)}
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    className="popover-primary-btn"
-                    disabled={!connected || !model.trim()}
-                    onClick={() => void applyModelSwitch()}
-                  >
-                    应用
-                  </button>
+              {settingsOpen ? (
+                <div className="settings-popover" role="dialog" aria-label="模型与运行设置">
+                  <div className="popover-section">
+                    {activeModel ? (
+                      <div className="popover-current">
+                        当前：<code>{activeModel}</code>
+                      </div>
+                    ) : null}
+                    <label className="popover-field">
+                      <span>模型</span>
+                      <input
+                        aria-label="模型 provider/model"
+                        placeholder={activeModel ?? 'provider/model'}
+                        value={model}
+                        onChange={(event) => setModel(event.target.value)}
+                      />
+                    </label>
+                    <label className="popover-field">
+                      <span>Thinking</span>
+                      <input
+                        aria-label="thinking level"
+                        placeholder="low / medium / high"
+                        value={thinking}
+                        onChange={(event) => setThinking(event.target.value)}
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      className="popover-primary-btn"
+                      disabled={!connected || !model.trim()}
+                      onClick={() => void applyModelSwitch()}
+                    >
+                      应用
+                    </button>
+                  </div>
+
+                  <div className="popover-divider" />
+
+                  <div className="popover-section">
+                    <button
+                      type="button"
+                      className="popover-danger-btn"
+                      onClick={() => void shutdown()}
+                      disabled={!connected}
+                    >
+                      <Power size={13} />
+                      <span>停止此运行</span>
+                    </button>
+                  </div>
                 </div>
-
-                <div className="popover-divider" />
-
-                <div className="popover-section">
-                  <button
-                    type="button"
-                    className="popover-danger-btn"
-                    onClick={() => void shutdown()}
-                    disabled={!connected}
-                  >
-                    <Power size={13} />
-                    <span>结束运行</span>
-                  </button>
-                </div>
-              </div>
-            ) : null}
-          </div>
+              ) : null}
+            </div>
+          ) : null}
 
           <button
             type="button"
@@ -431,7 +472,7 @@ export function ChatPane() {
           {selected && explicitAuthority ? (
             <div className="window-identity">
               <BranchBadges role={selected.role} status={selected.status} />
-              {!isCurrent ? <span className="readonly-note">只读回看</span> : null}
+              <span className="readonly-note">分支窗口只读</span>
             </div>
           ) : null}
         </div>
@@ -464,37 +505,41 @@ export function ChatPane() {
         </div>
       ) : null}
 
-      {selected ? (
+      {connection === 'loading' ? (
+        <div className="empty-chat">
+          <div className="empty-chat-mark" aria-hidden="true">
+            A
+          </div>
+          <h2>正在加载会话…</h2>
+        </div>
+      ) : selected ? (
         <ConversationView
           entry={conversation}
           variant="main"
           pendingMessages={isCurrent ? pendingMessages : []}
           activity={isCurrent ? activity : null}
-          emptyText={
-            isCurrent
-              ? ''
-              : '无消息'
-          }
+          emptyText={isCurrent ? '' : '无消息'}
         />
       ) : (
         <div className="empty-chat">
           <div className="empty-chat-mark" aria-hidden="true">
             A
           </div>
-          <h2>等待任务</h2>
+          <h2>{isDormant ? '输入消息以继续对话' : '等待任务'}</h2>
         </div>
       )}
 
       <footer className="composer">
         <div className="composer-inner">
-          {isCurrent &&
+          {activeRunLive &&
+            isCurrent &&
             Object.values(uiPrompts)
               .filter((item) => item.branch_id === current?.branchId)
               .map((item) => (
                 <AgentPrompt key={item.prompt_id} prompt={item} connected={connected} />
               ))}
 
-          {isCurrent && notification && notification.branch_id === current?.branchId ? (
+          {activeRunLive && isCurrent && notification && notification.branch_id === current?.branchId ? (
             <div className="composer-notice">{notification.text}</div>
           ) : null}
 
@@ -516,13 +561,13 @@ export function ChatPane() {
 
           {requestError ? <div className="composer-error">{requestError}</div> : null}
 
-          {!isCurrent && selected ? (
-            <div className="composer-hint">
-              历史窗口只读
-            </div>
-          ) : !connected ? (
+          {explicitAuthority ? (
+            <div className="composer-hint">分支窗口只读，切回“跟随权威窗口”可继续对话</div>
+          ) : isDormant && !activeRunResumable ? (
+            <div className="composer-hint">该运行缺少可恢复的会话记录，仅支持只读回看</div>
+          ) : !isDormant && !connected ? (
             <div className="composer-hint">control plane 未连接，输入暂不可用。</div>
-          ) : !ready ? (
+          ) : !isDormant && !ready ? (
             <div className="composer-hint">等待 control plane 就绪…</div>
           ) : null}
 
@@ -533,7 +578,13 @@ export function ChatPane() {
               value={prompt}
               disabled={!canSend}
               placeholder={
-                isCurrent ? '输入消息…' : '只读'
+                explicitAuthority
+                  ? '分支窗口只读'
+                  : isDormant && activeRunResumable
+                    ? '输入消息以继续此会话…'
+                    : isDormant
+                      ? '只读'
+                      : '输入消息…'
               }
               aria-label="消息"
               onChange={(event) => setPrompt(event.target.value)}
@@ -575,7 +626,6 @@ export function ChatPane() {
               </button>
             </div>
           </div>
-
         </div>
       </footer>
     </section>

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { eventStreamUrl, fetchStateEventSet } from './api'
+import { fetchRuns, fetchRunStateEventSet, runEventStreamUrl } from './api'
 import type { ObservationEvent } from './types'
 import { eventHistory, type MapCell as Cell, type MapHistoryResult as HistoryResult, type MapSnapshot } from './nleMapHistory'
 
@@ -73,12 +73,19 @@ export function NleMapPage() {
       stream?.close()
       stream = null
       try {
-        const state = await fetchStateEventSet()
+        const requestedRun = new URLSearchParams(window.location.search).get('run')
+        const runs = await fetchRuns()
+        if (!active) return
+        const runId = requestedRun || runs.default_run_id || runs.runs[0]?.run_id
+        if (!runId) throw new Error('未找到可用运行')
+        const runInfo = runs.runs.find((item) => item.run_id === runId)
+        const state = await fetchRunStateEventSet(runId)
         if (!active) return
         events = state.events.slice()
         sequence = state.sequence
         applyEvents(events, initial)
-        stream = new EventSource(eventStreamUrl(sequence))
+        if (runInfo?.active) {
+          stream = new EventSource(runEventStreamUrl(runId, sequence))
         stream.onmessage = (message) => {
             if (!active) return
             let event: ObservationEvent
@@ -92,6 +99,7 @@ export function NleMapPage() {
             events = [...events, event]
             applyEvents(events)
           }
+        }
       } catch (reason: unknown) {
         if (!active) return
         setError(reason instanceof Error ? reason.message : String(reason))

@@ -42,12 +42,24 @@ if (!options.includes('--web')) options.push('--web','127.0.0.1:0');
 let endpoint = '';
 const { promise: endpointReady, resolve: resolveEndpoint } = Promise.withResolvers<void>();
 const binary = process.env.ASCOUT_BIN || path.resolve('target/debug/ascout-control-plane');
+let activeRunId: string | null = null;
+async function resolveRunId() {
+  if (activeRunId) return activeRunId;
+  const response = await fetch(`${endpoint}/api/runs`, {signal:AbortSignal.timeout(5000)});
+  if (!response.ok) throw Error(`Runs HTTP ${response.status}`);
+  const list: unknown = await response.json();
+  if (!isObject(list) || typeof list.default_run_id !== 'string' || !list.default_run_id) throw Error('Invalid AScout runs response');
+  activeRunId = list.default_run_id;
+  return activeRunId;
+}
 async function request(body: { action: string; prompt: string }) {
-  const response = await fetch(`${endpoint}/api/request`, {method:'POST', headers:{origin:endpoint,'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
+  const id = encodeURIComponent(await resolveRunId());
+  const response = await fetch(`${endpoint}/api/runs/${id}/request`, {method:'POST', headers:{origin:endpoint,'content-type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(5000)});
   if (!response.ok) throw Error(`AScout request ${response.status}: ${await response.text()}`);
 }
 async function readInputStatus() {
-  const response = await fetch(`${endpoint}/api/input-status`, {signal:AbortSignal.timeout(5000)});
+  const id = encodeURIComponent(await resolveRunId());
+  const response = await fetch(`${endpoint}/api/runs/${id}/input-status`, {signal:AbortSignal.timeout(5000)});
   if (!response.ok) throw Error(`Input status HTTP ${response.status}`);
   const status: unknown = await response.json();
   if (!isObject(status) || typeof status.sequence !== 'number' || typeof status.ready !== 'boolean' ||

@@ -65,7 +65,7 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
   assert.equal(completed().length,3,'failure cannot announce success');
   // Report the public API check separately so a failure still exercises retry and shutdown.
   await t.test('publication failure is visible in the public state',async()=>{
-    const response=await fetch(`http://127.0.0.1:${port}/api/observation/state-event-set`);
+    const response=await fetch(`http://127.0.0.1:${port}/api/runs/${encodeURIComponent(await api.runId())}/state-event-set`);
     assert.equal(response.status,200);
     assert.match(JSON.stringify(await response.json()),/Materialization failed/);
   });

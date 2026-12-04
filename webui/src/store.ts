@@ -1,7 +1,19 @@
 import { create } from 'zustand'
-import { eventStreamUrl, fetchStateEventSet } from './api'
+import {
+  createRun,
+  fetchRuns,
+  fetchRunStateEventSet,
+  runEventStreamUrl,
+} from './api'
 import { applyEvent, emptyRunState, foldEvents, type RunState, type TaskState } from './fold'
-import type { ObservationEvent, UiPromptEvent, CommandsListedEvent, UiNotificationEvent } from './types'
+import type {
+  CommandsListedEvent,
+  CreateRunPayload,
+  HistoryRunSummary,
+  ObservationEvent,
+  UiNotificationEvent,
+  UiPromptEvent,
+} from './types'
 import { buildTree, EMPTY_TREE_GRAPH, type TreeGraph } from './components/treeGraph'
 import {
   collectFinishedNonAuthorityRoots,
@@ -19,6 +31,7 @@ export type ConnectionState =
   | 'connecting'
   | 'open'
   | 'reconnecting'
+  | 'dormant'
   | 'closed'
   | 'error'
 
@@ -40,6 +53,21 @@ interface AppStore {
   expandChanceSubtrees: (chanceId: string) => void
   foldFinishedSubtrees: () => void
   expandAllTreeBranches: () => void
+  /** Currently selected run (active or dormant). */
+  activeRunId: string | null
+  activeRunLive: boolean
+  activeRunResumable: boolean
+  /** Session list sidebar state. */
+  historyOpen: boolean
+  historyLoading: boolean
+  historyError: string | null
+  runs: HistoryRunSummary[]
+  creatingRun: boolean
+  setHistoryOpen: (open: boolean) => void
+  refreshRuns: () => Promise<void>
+  selectRun: (runId: string, taskId?: string | null) => Promise<void>
+  createNewRun: (payload?: CreateRunPayload) => Promise<void>
+  attachActiveRunStream: () => void
   state: RunState
   connection: ConnectionState
   error: string | null
@@ -67,7 +95,10 @@ let source: EventSource | null = null
 let generation = 0
 let started = false
 
-function foldInteraction(state: Pick<AppStore, 'uiPrompts' | 'agentCommands' | 'notification'>, event: ObservationEvent) {
+function foldInteraction(
+  state: Pick<AppStore, 'uiPrompts' | 'agentCommands' | 'notification'>,
+  event: ObservationEvent,
+) {
   let { uiPrompts, agentCommands, notification } = state
   if (event.event === 'ui_prompt_requested') uiPrompts = { ...uiPrompts, [event.prompt_id]: event }
   if (event.event === 'ui_prompt_resolved') {
@@ -76,7 +107,11 @@ function foldInteraction(state: Pick<AppStore, 'uiPrompts' | 'agentCommands' | '
   }
   if (event.event === 'commands_listed') agentCommands = event
   if (event.event === 'ui_notification') notification = event
-  if (event.event === 'authority_changed') uiPrompts = Object.fromEntries(Object.entries(uiPrompts).filter(([, prompt]) => prompt.branch_id === event.branch_id))
+  if (event.event === 'authority_changed') {
+    uiPrompts = Object.fromEntries(
+      Object.entries(uiPrompts).filter(([, prompt]) => prompt.branch_id === event.branch_id),
+    )
+  }
   if (event.event === 'run_status' && !event.connected) uiPrompts = {}
   return { uiPrompts, agentCommands, notification }
 }
@@ -104,13 +139,24 @@ function pickTask(state: RunState, current: string | null): string | null {
   return state.taskOrder.at(-1) ?? null
 }
 
-function foldForTask(foldByTask: Record<string, TreeFoldState>, taskId: string | null): TreeFoldState {
-  if (!taskId) return DEFAULT_TREE_FOLD
-  return foldByTask[taskId] ?? DEFAULT_TREE_FOLD
+function foldKey(runId: string | null, taskId: string | null): string | null {
+  if (!taskId) return null
+  return runId ? `${runId}:${taskId}` : taskId
+}
+
+function foldForTask(
+  foldByTask: Record<string, TreeFoldState>,
+  runId: string | null,
+  taskId: string | null,
+): TreeFoldState {
+  const key = foldKey(runId, taskId)
+  if (!key) return DEFAULT_TREE_FOLD
+  return foldByTask[key] ?? DEFAULT_TREE_FOLD
 }
 
 export const useAppStore = create<AppStore>((set, get) => {
   let previousTask: TaskState | null = null
+  let previousRunId: string | null = null
   let previousFold: TreeFoldState = DEFAULT_TREE_FOLD
 
   function graphFor(
@@ -118,16 +164,20 @@ export const useAppStore = create<AppStore>((set, get) => {
     taskId: string | null,
     tuning = get().treeTuning,
     foldByTask = get().treeFoldByTask,
+    runId = get().activeRunId,
   ) {
     const task = taskId ? state.tasks[taskId] ?? null : null
-    const fold = foldForTask(foldByTask, taskId)
+    const fold = foldForTask(foldByTask, runId, taskId)
     const { treeGraph, treeTuning } = get()
     const previous = previousTask
+    const prevRunId = previousRunId
     const prevFold = previousFold
     previousTask = task
+    previousRunId = runId
     previousFold = fold
-    if (!task && previous) clearCachedTreeLayout()
+    if ((!task && previous) || runId !== prevRunId) clearCachedTreeLayout()
     if (
+      runId === prevRunId &&
       tuning === treeTuning &&
       fold === prevFold &&
       (task === previous || (
@@ -141,15 +191,18 @@ export const useAppStore = create<AppStore>((set, get) => {
     ) {
       return treeGraph
     }
-    return buildTree(task, tuning, cachedLayoutTree, task?.taskId === previous?.taskId ? treeGraph : undefined, fold)
+    const reusableGraph =
+      runId === prevRunId && task?.taskId === previous?.taskId ? treeGraph : undefined
+    return buildTree(task, tuning, cachedLayoutTree, reusableGraph, fold)
   }
 
   function updateTaskFold(updater: (task: TaskState, current: TreeFoldState) => TreeFoldState): void {
-    const { state, selectedTaskId, treeFoldByTask, treeTuning } = get()
-    if (!selectedTaskId) return
+    const { state, selectedTaskId, activeRunId, treeFoldByTask, treeTuning } = get()
+    const key = foldKey(activeRunId, selectedTaskId)
+    if (!selectedTaskId || !key) return
     const task = state.tasks[selectedTaskId]
     if (!task) return
-    const current = foldForTask(treeFoldByTask, selectedTaskId)
+    const current = foldForTask(treeFoldByTask, activeRunId, selectedTaskId)
     const nextFold = pruneTreeFold(task, updater(task, current))
     if (
       nextFold === current ||
@@ -160,16 +213,16 @@ export const useAppStore = create<AppStore>((set, get) => {
     ) {
       return
     }
-    const nextFoldByTask = { ...treeFoldByTask, [selectedTaskId]: nextFold }
+    const nextFoldByTask = { ...treeFoldByTask, [key]: nextFold }
     set({
       treeFoldByTask: nextFoldByTask,
-      treeGraph: graphFor(state, selectedTaskId, treeTuning, nextFoldByTask),
+      treeGraph: graphFor(state, selectedTaskId, treeTuning, nextFoldByTask, activeRunId),
     })
   }
 
-  function openSource(after: number, currentGeneration: number): void {
+  function openSource(runId: string, after: number, currentGeneration: number): void {
     closeSource()
-    const stream = new EventSource(eventStreamUrl(after))
+    const stream = new EventSource(runEventStreamUrl(runId, after))
     source = stream
     let errors = 0
 
@@ -177,11 +230,13 @@ export const useAppStore = create<AppStore>((set, get) => {
       if (currentGeneration !== generation) return
       if (errors > 0) { void get().resync(); return }
       errors = 0
-      set({ connection: 'open', error: null })
+      set({ connection: 'open', activeRunLive: true, error: null })
     }
 
     stream.addEventListener('system-warning', (message) => {
-      if (currentGeneration === generation) set({ error: JSON.parse((message as MessageEvent).data) as string })
+      if (currentGeneration === generation) {
+        set({ error: JSON.parse((message as MessageEvent).data) as string })
+      }
     })
 
     stream.onmessage = (message) => {
@@ -202,7 +257,8 @@ export const useAppStore = create<AppStore>((set, get) => {
       get().ingestEvent(event)
       if (event.event === 'run_status' && !event.connected) {
         closeSource()
-        set({ connection: 'closed' })
+        set({ connection: 'dormant', activeRunLive: false })
+        void get().refreshRuns()
       }
     }
 
@@ -210,6 +266,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       if (currentGeneration !== generation) return
       errors += 1
       if (errors > 3) {
+        closeSource()
         void get().resync()
         return
       }
@@ -217,29 +274,38 @@ export const useAppStore = create<AppStore>((set, get) => {
     }
   }
 
-  function loadStateEventSet(events: ObservationEvent[]): void {
-    let interaction = { uiPrompts: {} as Record<string, UiPromptEvent>, agentCommands: null as CommandsListedEvent | null, notification: null as UiNotificationEvent | null }
+  function applyLoadedState(
+    runId: string,
+    events: ObservationEvent[],
+    preferredTaskId: string | null,
+    keepSelection: boolean,
+  ): void {
+    let interaction = {
+      uiPrompts: {} as Record<string, UiPromptEvent>,
+      agentCommands: null as CommandsListedEvent | null,
+      notification: null as UiNotificationEvent | null,
+    }
     for (const event of events) interaction = foldInteraction(interaction, event)
     const state = foldEvents(events)
-    const selectedTaskId = pickTask(state, get().selectedTaskId)
+    const selectedTaskId = pickTask(
+      state,
+      preferredTaskId ?? (keepSelection ? get().selectedTaskId : null),
+    )
     const task = selectedTaskId ? state.tasks[selectedTaskId] : null
-    const explicit = get().selectedAuthorityBranchId
+    const explicit = keepSelection ? get().selectedAuthorityBranchId : null
     const selectedAuthorityBranchId =
       explicit && task?.branches[explicit] ? explicit : null
-    // Prune stale fold state for tasks/branches no longer present after resync.
-    const existingFold = get().treeFoldByTask
-    const prunedFoldByTask: Record<string, TreeFoldState> = {}
-    for (const [id, fold] of Object.entries(existingFold)) {
-      if (state.tasks[id]) prunedFoldByTask[id] = pruneTreeFold(state.tasks[id], fold)
-    }
+
     set({
       ...interaction,
       state,
       selectedTaskId,
       selectedAuthorityBranchId,
       conversationVersions: {},
-      treeFoldByTask: prunedFoldByTask,
-      treeGraph: graphFor(state, selectedTaskId, get().treeTuning, prunedFoldByTask),
+      ...(keepSelection
+        ? {}
+        : { panelView: 'tree' as const, selectedBranchId: null, detailAnchor: null }),
+      treeGraph: graphFor(state, selectedTaskId, get().treeTuning, get().treeFoldByTask, runId),
     })
   }
 
@@ -254,9 +320,9 @@ export const useAppStore = create<AppStore>((set, get) => {
       } catch { return DEFAULT_TUNING }
     })(),
     setTreeTuning(tuning) {
-      const { state, selectedTaskId, treeTuning } = get()
+      const { state, selectedTaskId, treeTuning, activeRunId } = get()
       if ((Object.keys(DEFAULT_TUNING) as Array<keyof TreeTuning>).every(key => Object.is(treeTuning[key], tuning[key]))) return
-      set({ treeTuning: tuning, treeGraph: graphFor(state, selectedTaskId, tuning) })
+      set({ treeTuning: tuning, treeGraph: graphFor(state, selectedTaskId, tuning, get().treeFoldByTask, activeRunId) })
     },
     toggleBranchFold(branchId) {
       updateTaskFold((task, current) => {
@@ -286,6 +352,14 @@ export const useAppStore = create<AppStore>((set, get) => {
     expandAllTreeBranches() {
       updateTaskFold(() => DEFAULT_TREE_FOLD)
     },
+    activeRunId: null,
+    activeRunLive: false,
+    activeRunResumable: true,
+    historyOpen: false,
+    historyLoading: false,
+    historyError: null,
+    runs: [],
+    creatingRun: false,
     state: emptyRunState(),
     connection: 'idle',
     error: null,
@@ -296,6 +370,101 @@ export const useAppStore = create<AppStore>((set, get) => {
     selectedBranchId: null,
     detailAnchor: null,
     conversationVersions: {},
+
+    setHistoryOpen(open) {
+      set({ historyOpen: open })
+      if (open) void get().refreshRuns()
+    },
+
+    async refreshRuns() {
+      set({ historyLoading: true, historyError: null })
+      try {
+        const response = await fetchRuns()
+        const activeId = get().activeRunId
+        const activeSummary = activeId
+          ? response.runs.find((run) => run.run_id === activeId) ?? null
+          : null
+        set({
+          runs: response.runs,
+          historyLoading: false,
+          ...(activeSummary
+            ? {
+                activeRunResumable: activeSummary.resumable,
+              }
+            : {}),
+        })
+      } catch (error) {
+        set({ historyLoading: false, historyError: errorText(error) })
+      }
+    },
+
+    async selectRun(runId, taskId = null) {
+      const sameRun = get().activeRunId === runId
+      if (sameRun && taskId && get().state.tasks[taskId]) {
+        get().selectTask(taskId)
+        if (window.matchMedia('(max-width: 1020px)').matches) {
+          set({ historyOpen: false })
+        }
+        return
+      }
+      const currentGeneration = ++generation
+      closeSource()
+      const known = get().runs.find((run) => run.run_id === runId) ?? null
+      set({
+        activeRunId: runId,
+        activeRunLive: known?.active ?? false,
+        activeRunResumable: known?.resumable ?? true,
+        connection: 'loading',
+        error: null,
+      })
+      try {
+        const [runsResponse, stateEventSet] = await Promise.all([
+          fetchRuns().catch(() => null),
+          fetchRunStateEventSet(runId),
+        ])
+        if (currentGeneration !== generation) return
+        const runs = runsResponse?.runs ?? get().runs
+        const summary = runs.find((run) => run.run_id === runId) ?? known
+        const isLive = summary?.active ?? false
+        const isResumable = summary?.resumable ?? true
+        const narrow = window.matchMedia('(max-width: 1020px)').matches
+        applyLoadedState(runId, stateEventSet.events, taskId, sameRun)
+        set({
+          runs,
+          activeRunLive: isLive,
+          activeRunResumable: isResumable,
+          historyOpen: narrow ? false : get().historyOpen,
+          connection: isLive ? 'connecting' : 'dormant',
+        })
+        if (isLive) {
+          openSource(runId, stateEventSet.sequence, currentGeneration)
+        }
+      } catch (error) {
+        if (currentGeneration !== generation) return
+        set({ connection: 'error', error: errorText(error) })
+      }
+    },
+
+    async createNewRun(payload = {}) {
+      if (get().creatingRun) return
+      set({ creatingRun: true, error: null })
+      try {
+        const { run_id } = await createRun(payload)
+        set({ creatingRun: false })
+        await get().selectRun(run_id)
+      } catch (error) {
+        set({ creatingRun: false, error: errorText(error) })
+      }
+    },
+
+    attachActiveRunStream() {
+      const runId = get().activeRunId
+      if (!runId) return
+      const currentGeneration = ++generation
+      set({ activeRunLive: true, activeRunResumable: true, connection: 'connecting', error: null })
+      openSource(runId, get().state.sequence, currentGeneration)
+      void get().refreshRuns()
+    },
 
     async start() {
       if (started) return
@@ -308,6 +477,7 @@ export const useAppStore = create<AppStore>((set, get) => {
       generation += 1
       closeSource()
       previousTask = null
+      previousRunId = null
       previousFold = DEFAULT_TREE_FOLD
       clearCachedTreeLayout()
       set({
@@ -324,11 +494,35 @@ export const useAppStore = create<AppStore>((set, get) => {
       closeSource()
       set({ connection: 'loading', error: null })
       try {
-        const stateEventSet = await fetchStateEventSet()
+        const runsResponse = await fetchRuns()
         if (currentGeneration !== generation) return
-        loadStateEventSet(stateEventSet.events)
-        set({ connection: 'connecting' })
-        openSource(stateEventSet.sequence, currentGeneration)
+        const targetId =
+          get().activeRunId && runsResponse.runs.some((r) => r.run_id === get().activeRunId)
+            ? get().activeRunId!
+            : runsResponse.default_run_id || runsResponse.runs[0]?.run_id || null
+        set({ runs: runsResponse.runs })
+        if (!targetId) {
+          set({ activeRunId: null, activeRunLive: false, connection: 'dormant' })
+          return
+        }
+        const summary = runsResponse.runs.find((run) => run.run_id === targetId) ?? null
+        const stateEventSet = await fetchRunStateEventSet(targetId)
+        if (currentGeneration !== generation) return
+        const sameRun = get().activeRunId === targetId
+        const isLive = summary?.active ?? false
+        const isResumable = summary?.resumable ?? true
+        set({
+          activeRunId: targetId,
+          activeRunLive: isLive,
+          activeRunResumable: isResumable,
+        })
+        applyLoadedState(targetId, stateEventSet.events, null, sameRun)
+        if (isLive) {
+          set({ connection: 'connecting' })
+          openSource(targetId, stateEventSet.sequence, currentGeneration)
+        } else {
+          set({ connection: 'dormant' })
+        }
       } catch (error) {
         if (currentGeneration !== generation) return
         set({ connection: 'error', error: errorText(error) })
@@ -361,12 +555,13 @@ export const useAppStore = create<AppStore>((set, get) => {
         }
       }
 
-      // If a folded candidate is promoted to authority, prune it out of collapsedSubtrees automatically.
+      const activeRunId = get().activeRunId
       let treeFoldByTask = get().treeFoldByTask
-      if (event.event === 'authority_changed' && selectedTaskId && treeFoldByTask[selectedTaskId]) {
-        const pruned = pruneTreeFold(task, treeFoldByTask[selectedTaskId])
-        if (pruned !== treeFoldByTask[selectedTaskId]) {
-          treeFoldByTask = { ...treeFoldByTask, [selectedTaskId]: pruned }
+      const key = foldKey(activeRunId, selectedTaskId)
+      if (event.event === 'authority_changed' && key && treeFoldByTask[key]) {
+        const pruned = pruneTreeFold(task, treeFoldByTask[key])
+        if (pruned !== treeFoldByTask[key]) {
+          treeFoldByTask = { ...treeFoldByTask, [key]: pruned }
         }
       }
 
@@ -382,12 +577,22 @@ export const useAppStore = create<AppStore>((set, get) => {
         selectedAuthorityBranchId,
         conversationVersions,
         treeFoldByTask,
-        treeGraph: skipTree ? get().treeGraph : graphFor(state, selectedTaskId, get().treeTuning, treeFoldByTask),
+        treeGraph: skipTree
+          ? get().treeGraph
+          : graphFor(state, selectedTaskId, get().treeTuning, treeFoldByTask, activeRunId),
       })
     },
 
     selectTask(taskId) {
-      set({ selectedTaskId: taskId, selectedAuthorityBranchId: null, treeGraph: graphFor(get().state, taskId) })
+      const { state, activeRunId } = get()
+      set({
+        selectedTaskId: taskId,
+        selectedAuthorityBranchId: null,
+        panelView: 'tree',
+        selectedBranchId: null,
+        detailAnchor: null,
+        treeGraph: graphFor(state, taskId, get().treeTuning, get().treeFoldByTask, activeRunId),
+      })
     },
 
     selectAuthorityWindow(branchId) {
