@@ -278,7 +278,7 @@ mod tests {
         fs::write(&path, changed).unwrap();
         let mut resumed = compiler.compile(&path).unwrap();
         resumed.apply_parameters(&PolicyRecord::read(dir.path()).unwrap().unwrap()).unwrap();
-        assert_eq!(resumed.instrumentation_rules(), original.instrumentation_rules());
+        assert_eq!(resumed.instrumentation_rules(Default::default()), original.instrumentation_rules(Default::default()));
         let engine = PolicyEngine::new(dir.path().join("missing-python"), Duration::from_secs(1)).unwrap();
         assert_eq!(engine.evaluate(&resumed, Decision::Rebalance, None,
             &json!({"active_view":[{"branch_id":"candidate"}], "paused_view":[], "scheduling_context":{}}), None).unwrap(), json!([]));
@@ -386,7 +386,7 @@ def dispose(data, *, policy_config, capabilities):
         assert_eq!(result, json!({"generation":"batch", "proposals":[{"thinking":"low", "provenance":{
             "source":"draft_model", "label":"fixed", "confidence":0.5, "extra":{"key":"value"}
         }}]}));
-        assert_eq!(resumed.instrumentation_rules()[0]["extent"], json!({"stop_at":null, "check_before_action":true}));
+        assert_eq!(resumed.instrumentation_rules(Default::default())[0]["extent"], json!({"stop_at":null, "check_before_action":true}));
         assert!(resumed.manifest(false)["decisions"].get(&Decision::Predict.route(Some(rule))).is_none());
         assert!(resumed.manifest(true)["decisions"].get(&Decision::Extent.route(Some(rule))).is_none());
     }

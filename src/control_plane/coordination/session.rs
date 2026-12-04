@@ -137,6 +137,7 @@ pub fn start(
     tree: &mut SpeculativeTree,
     runtime: &dyn Runtime,
     launch: AgentLaunch,
+    policy: &CompiledPolicy,
 ) -> Result<AgentCommand, Box<dyn std::error::Error>> {
     tree.set_agent_launch(launch.clone());
     let authority = tree.reopened_execution_scope().map_or_else(
@@ -151,6 +152,10 @@ pub fn start(
     }
     if established.status != ResultStatus::Completed || environment.is_empty() {
         return Err("Runtime failed to establish the authority Environment".into());
+    }
+    let rules = policy.domain_effect_rules(None);
+    if !rules.is_empty() {
+        runtime.bind_effect_rules(&environment, &authority, rules)?;
     }
     let started = runtime_call(
         runtime,
@@ -167,6 +172,7 @@ pub fn start(
 pub fn connected(
     tree: &mut SpeculativeTree,
     policy: &CompiledPolicy,
+    capabilities: &RuntimeCapabilities,
     command: AgentCommand,
 ) -> Result<Vec<AgentCommand>, Box<dyn std::error::Error>> {
     let authority = tree
@@ -178,7 +184,8 @@ pub fn connected(
         AgentCommand::LocalPolicy {
             branch_id: authority,
             policy_digest: policy.digest().into(),
-            rules: policy.instrumentation_rules(),
+            effect: serde_json::to_value(policy.effect_rules(None, capabilities.effect_protection).0)?,
+            rules: policy.instrumentation_rules(capabilities.effect_protection),
         },
         command,
     ])

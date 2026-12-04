@@ -17,6 +17,8 @@ use super::validation::{
 };
 use super::worker::{Worker, runner_script};
 use crate::control_plane::gateway::agent::protocol::ActionKind;
+use crate::protocol::contract::{DomainEffectRules, EffectProtection};
+pub(crate) use crate::protocol::contract::EffectMode;
 use super::{MAX_BYTES, MAX_FILES, RUNNER};
 
 pub(super) fn builtin_sources() -> BTreeMap<String, String> {
@@ -185,6 +187,45 @@ pub(super) struct EffectOptions {
     #[serde(default)]
     pub(super) tools: BTreeMap<String, EffectMode>,
     pub(super) default: Option<EffectMode>,
+    pub(super) fs_read: Option<crate::protocol::contract::DomainEffect>,
+    pub(super) fs_write: Option<crate::protocol::contract::DomainEffect>,
+    pub(super) net_access: Option<crate::protocol::contract::DomainEffect>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ToolEffectRules {
+    pub tools: BTreeMap<String, EffectMode>,
+    pub default: EffectMode,
+    pub custom: bool,
+    pub block_detail: Option<&'static str>,
+    pub eec: bool,
+}
+
+impl EffectOptions {
+    fn domains(&self) -> DomainEffectRules {
+        DomainEffectRules { fs_read: self.fs_read.clone(), fs_write: self.fs_write.clone(), net_access: self.net_access.clone() }
+    }
+
+    fn tools(&self, custom: bool, fallback: EffectMode, isolated_writes: bool, protection: EffectProtection) -> ToolEffectRules {
+        let max = |rule: &Option<crate::protocol::contract::DomainEffect>| rule.as_ref().map_or(EffectMode::Allow, |rule| rule.upper_bound());
+        let read = max(&self.fs_read);
+        let write = max(&self.fs_write);
+        let net = max(&self.net_access);
+        let simulate = [&self.fs_read, &self.fs_write, &self.net_access].into_iter()
+            .flatten().any(|domain| domain.contains(EffectMode::Simulate));
+        let block_detail = if !protection.eec && simulate {
+            Some("simulate: Runtime effect simulation unavailable")
+        } else if !protection.fs_intercept && read.max(write) > EffectMode::Allow {
+            Some("Runtime filesystem interception unavailable")
+        } else if !protection.net_intercept && net > EffectMode::Allow {
+            Some("Runtime network interception unavailable")
+        } else if isolated_writes && !protection.fs_cow {
+            Some("Runtime filesystem COW isolation unavailable")
+        } else {
+            None
+        };
+        ToolEffectRules { tools: self.tools.clone(), default: self.default.unwrap_or(fallback), custom, block_detail, eec: protection.eec }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -235,17 +276,6 @@ pub(crate) enum Launch {
 
 impl Default for Launch {
     fn default() -> Self { Self::Custom(false) }
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum EffectMode {
-    #[default]
-    Block,
-    Allow,
-    Deny,
-    Stage,
-    Simulate,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,6 +480,7 @@ pub(super) struct Definition {
     #[serde(default)]
     pub(super) metrics: Vec<PolicyMetric>,
     pub(super) select: SelectBinding,
+    pub(super) effect: Option<EffectBinding>,
     pub(super) rebalance: RebalanceBinding,
     pub(super) rules: Vec<RuleDefinition>,
     #[serde(default)]
@@ -552,12 +583,16 @@ pub(super) struct Rule {
 
 impl Rule {
     fn effect(&self) -> (Cow<'_, EffectOptions>, bool) {
-        match &self.decisions[&Decision::Effect] {
-            Binding::Effect(EffectBinding::Mode(mode)) => (Cow::Owned(EffectOptions { default: Some(*mode), ..EffectOptions::default() }), false),
-            Binding::Effect(EffectBinding::Builtin(options)) => (Cow::Borrowed(options), false),
-            Binding::Effect(EffectBinding::Python(binding)) => (Cow::Borrowed(&binding.options), true),
-            _ => unreachable!("effect binding"),
-        }
+        effect_options(self.decisions.get(&Decision::Effect))
+    }
+}
+
+fn effect_options(binding: Option<&Binding>) -> (Cow<'_, EffectOptions>, bool) {
+    match binding {
+        Some(Binding::Effect(EffectBinding::Mode(mode))) => (Cow::Owned(EffectOptions { default: Some(*mode), ..EffectOptions::default() }), false),
+        Some(Binding::Effect(EffectBinding::Builtin(options))) => (Cow::Borrowed(options), false),
+        Some(Binding::Effect(EffectBinding::Python(binding))) => (Cow::Borrowed(&binding.options), true),
+        _ => (Cow::Owned(EffectOptions::default()), false),
     }
 }
 
@@ -599,8 +634,8 @@ enum SavedDisposeMode {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct EffectRecord {
-    tools: BTreeMap<String, EffectMode>,
-    default: Option<EffectMode>,
+    #[serde(flatten)]
+    options: EffectOptions,
     custom: bool,
 }
 
@@ -694,7 +729,7 @@ impl CompiledPolicy {
             effects: self.rules.iter().map(|rule| {
                 let (options, custom) = rule.effect();
                 let options = options.into_owned();
-                (rule.name.clone(), EffectRecord { tools: options.tools, default: options.default, custom })
+                (rule.name.clone(), EffectRecord { options, custom })
             }).collect(),
             exact_matches: self.rules.iter().filter_map(|rule| match &rule.decisions[&Decision::Match] {
                 Binding::Match(MatchBinding::Exact { exact }) => Some((rule.name.clone(), *exact)),
@@ -748,7 +783,7 @@ impl CompiledPolicy {
                 }
             }
             if let Some(saved) = record.effects.get(&rule.name) {
-                let options = EffectOptions { tools: saved.tools.clone(), default: saved.default };
+                let options = saved.options.clone();
                 if saved.custom {
                     let Some(Binding::Effect(EffectBinding::Python(binding))) = rule.decisions.get_mut(&Decision::Effect) else {
                         return Err(invalid(format!("missing saved effect function for rule {}", rule.name)));
@@ -802,7 +837,12 @@ impl CompiledPolicy {
         capabilities: &crate::protocol::contract::RuntimeCapabilities,
     ) -> io::Result<()> {
         for feature in &self.requires.runtime_features {
-            require(capabilities.features.contains(feature) || (feature == "branch_environment" && capabilities.branch_environment),
+            let available = match feature.as_str() {
+                "net_isolation" => capabilities.effect_protection.net_intercept,
+                "branch_environment" => capabilities.branch_environment,
+                _ => capabilities.features.contains(feature),
+            };
+            require(available,
                 &format!("Policy requires unavailable Runtime feature: {feature}"))?;
         }
         self.confirm_backends(capabilities)
@@ -925,20 +965,24 @@ impl CompiledPolicy {
         self.binding(Decision::Extent, Some(rule)).map_or(&[], Binding::inputs)
     }
 
-    pub(crate) fn before_action_effect(&self, rule_name: &str, tool: &str) -> (Option<EffectMode>, bool, EffectMode) {
-        let Some(rule) = self.rules.iter().find(|rule| rule.name == rule_name) else { return (None, false, EffectMode::Block) };
-        let (effect, custom) = rule.effect();
-        (effect.tools.get(tool).copied(), custom, effect.default.unwrap_or_default())
+    pub(crate) fn domain_effect_rules(&self, rule: Option<&str>) -> DomainEffectRules {
+        effect_options(self.binding(Decision::Effect, rule)).0.domains()
     }
 
     pub(crate) fn has_speculation_rules(&self) -> bool {
         !self.rules.is_empty()
     }
 
-    pub(crate) fn instrumentation_rules(&self) -> Vec<Value> {
+    pub(crate) fn effect_rules(&self, rule: Option<&str>, protection: EffectProtection) -> (ToolEffectRules, DomainEffectRules) {
+        let fallback = if rule.is_some() { EffectMode::Block } else { EffectMode::Allow };
+        let (options, custom) = effect_options(self.binding(Decision::Effect, rule));
+        (options.tools(custom, fallback, rule.is_some(), protection), options.domains())
+    }
+
+    pub(crate) fn instrumentation_rules(&self, protection: EffectProtection) -> Vec<Value> {
         self.rules.iter().map(|rule| {
             let Binding::Extent(extent) = &rule.decisions[&Decision::Extent] else { unreachable!("extent binding") };
-            let (effect, custom_effect) = rule.effect();
+            let (effect, _) = self.effect_rules(Some(&rule.name), protection);
             json!({
                 "name": rule.name,
                 "admit": {
@@ -952,11 +996,7 @@ impl CompiledPolicy {
                     "check_before_action": extent.limits().max_steps.is_some() || extent.limits().stop_at.is_some()
                         || matches!(extent, ExtentBinding::Python(_)),
                 },
-                "effect": {
-                    "tools": effect.tools.iter().filter_map(|(tool, mode)| (*mode == EffectMode::Allow).then_some(tool)).collect::<Vec<_>>(),
-                    "default_allow": !custom_effect && effect.default == Some(EffectMode::Allow)
-                        && effect.tools.values().all(|mode| *mode == EffectMode::Allow),
-                },
+                "effect": effect,
             })
         }).collect()
     }
@@ -1005,7 +1045,7 @@ impl CompiledPolicy {
     fn validate(&self) -> io::Result<()> {
         require(self.version == 1, "unsupported compiled Policy version")?;
         require(
-            self.decisions.keys().copied().collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
+            self.decisions.keys().copied().filter(|decision| *decision != Decision::Effect).collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
             "incomplete global Decision bindings",
         )?;
         require(
@@ -1046,6 +1086,26 @@ impl CompiledPolicy {
             "requires.models must use provider/model format")?;
         require(self.requires.runtime_features.iter().all(|feature| !feature.trim().is_empty()),
             "requires.runtime_features must contain nonempty feature names")?;
+        for (rule, decision, binding) in self.bindings() {
+            if decision != Decision::Effect { continue; }
+            let (options, _) = effect_options(Some(binding));
+            let domains = options.domains();
+            for (domain, fs) in [(&domains.fs_read, true), (&domains.fs_write, true), (&domains.net_access, false)] {
+                if let Some(crate::protocol::contract::DomainEffect::Conditional(rules)) = domain {
+                    require(rules.iter().all(|rule| if fs {
+                        rule.domain.is_none() && rule.method.is_none()
+                            && rule.path.as_ref().is_none_or(|path| Path::new(path).is_absolute())
+                    } else {
+                        rule.path.is_none() && [&rule.domain, &rule.method].into_iter().flatten().all(|value| !value.trim().is_empty())
+                    }), "effect conditions must use absolute paths for filesystem rules, or domain/method for network rules")?;
+                }
+            }
+            if options.tools.values().any(|mode| *mode == EffectMode::Allow)
+                && [domains.fs_read, domains.fs_write, domains.net_access].iter().flatten().any(|domain| domain.upper_bound() > EffectMode::Allow)
+            {
+                eprintln!("warning: effect for {} allows named tools but domain constraints still apply", rule.unwrap_or("authority"));
+            }
+        }
         if let Some(grant) = &self.policy_model_grant {
             validate_model_grant(grant)?;
         }
@@ -1115,10 +1175,13 @@ impl PolicyEngine {
             let source = String::from_utf8(source).map_err(invalid)?;
             require(files.insert(name, source).is_none(), "duplicate file")?;
         }
-        let decisions = BTreeMap::from([
+        let mut decisions = BTreeMap::from([
             (Decision::Select, Binding::Select(definition.select)),
             (Decision::Rebalance, Binding::Rebalance(definition.rebalance)),
         ]);
+        if let Some(effect) = definition.effect {
+            decisions.insert(Decision::Effect, Binding::Effect(effect));
+        }
         let rules = definition.rules.into_iter().map(|mut rule| {
             if let PredictBinding::Python(binding) = &mut rule.predict
                 && binding.options.history.is_some() {

@@ -68,7 +68,6 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         const point = (effective: unknown, split = false, prefix?: ToolExecutionResult) => ({
             branch: branch.id, workspace: branch.cwd, actionId: id, actionKind: 'tool_execution', name: exec.name,
             arguments: effective, signal: exec.signal,
-            isolated: !isAuthority(branch) && host.ascProxy.environmentId(branch.id) !== undefined,
             admit: true, allowSplitPrefix: split, checkpoint: () => checkpoint(branch, agent, id, prefix),
         });
         try {

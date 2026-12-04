@@ -747,6 +747,18 @@ impl BaseRuntime {
         None
     }
 
+    pub fn bind_effect_rules(&self, context: &BackendContext, branch_id: &str, rules: &crate::protocol::contract::DomainEffectRules) -> Result<(), BackendError> {
+        let _control = self.control([context.environment_id.as_str()], Control::Drain)?;
+        let participants = self.participants_for(&context.environment_id)
+            .ok_or_else(|| BackendError::new("unknown Environment"))?;
+        for connection in &self.connections {
+            if participants.contains(&connection.id) {
+                connection.backend.bind_effect_rules(context, branch_id, rules)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn capabilities(&self) -> RuntimeCapabilities {
         super::capabilities::merged_capabilities(&self.connections)
     }

@@ -604,7 +604,6 @@ function install(session,branch) {
             checkpoints.set(hookKey,{saved,checkpoint,treeTail});
             return checkpoint;
         };
-        const isolated = !runtimeTools.some(tool => tool.name === context.toolCall.name);
         const point = (args, allowSplitPrefix = false) => ({
             branch,
             workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
@@ -612,10 +611,8 @@ function install(session,branch) {
             actionKind:'tool_execution',
             name:context.toolCall.name,
             arguments:args,
-            isolated,
             allowSplitPrefix,
-            admit:()=>(!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null)
-                && (branch===authority || isolated),
+            admit:()=>!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null,
             checkpoint:()=>{
                 const checkpoint = prepareCheckpoint();
                 Object.assign(checkpoints.get(hookKey), {toolAdmitted:true, bash});

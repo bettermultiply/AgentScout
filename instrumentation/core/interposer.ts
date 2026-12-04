@@ -8,8 +8,10 @@ type Rule = {
     name: string;
     admit: {include: readonly Filter[]; exclude: readonly Filter[]};
     extent: {stop_at: string | null; check_before_action: boolean};
-    effect: {tools: readonly string[]; default_allow: boolean};
+    effect: EffectRules;
 };
+type EffectMode = 'allow' | 'simulate' | 'block' | 'deny';
+type EffectRules = {tools: Record<string, EffectMode>; default: EffectMode; custom: boolean; block_detail?: string | null};
 type FilterTable = {digest: string; rules: readonly Rule[]};
 type ControlCommand = {command: string; branch_id: string; [field: string]: unknown};
 type ExecutionPoint = {
@@ -19,7 +21,6 @@ type ExecutionPoint = {
     actionKind: string;
     name: string;
     arguments?: unknown;
-    isolated?: boolean;
     allowSplitPrefix?: boolean;
     admit: boolean | (() => boolean);
     collectYield?: () => boolean;
@@ -37,6 +38,7 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
     const tables = new Map<string, FilterTable>();
     // The control plane selects this binding in StartCandidate. It is not execution progress.
     const candidateRules = new Map<string, Rule | undefined>();
+    const effects = new Map<string, EffectRules>();
     const gate = new BranchGate();
     const actions = new ActionHold<Reply>();
 
@@ -51,11 +53,14 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
                         throw Error('Invalid Policy filter table');
                     }
                     tables.set(branch, {digest: command.policy_digest, rules: command.rules});
+                    effects.set(branch, command.effect as EffectRules);
                     return;
                 case 'start_candidate': {
                     const table = tables.get(command.parent_branch_id as string);
                     if (table) tables.set(branch, table);
-                    candidateRules.set(branch, table?.rules.find(rule => rule.name === command.rule_name));
+                    const rule = table?.rules.find(rule => rule.name === command.rule_name);
+                    candidateRules.set(branch, rule);
+                    effects.set(branch, rule?.effect ?? {tools: {}, default: 'block', custom: false});
                     return;
                 }
                 case 'pause':
@@ -89,12 +94,15 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
                     }
                 }
                 case 'promote': {
-                    const parent = command.parent_branch_id as string;
+                    if (command.part || typeof command.parent_branch_id !== 'string') return;
+                    const parent = command.parent_branch_id;
+                    const next = effects.get(parent);
+                    if (next) effects.set(branch, next);
+                    else if (tables.has(parent)) throw Error('Promotion target has no bound effect rules');
+                    else effects.delete(branch);
                     if (candidateRules.has(parent)) candidateRules.set(branch, candidateRules.get(parent));
-                    else {
-                        candidateRules.delete(branch);
-                        gate.release(branch, 'effect_gate');
-                    }
+                    else candidateRules.delete(branch);
+                    gate.release(branch, 'effect_gate');
                     gate.release(branch, 'extent_reached');
                     return;
                 }
@@ -102,6 +110,7 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
                 case 'cleanup':
                     actions.cancel(branch);
                     candidateRules.delete(branch);
+                    effects.delete(branch);
                     gate.clear(branch);
                     if (command.command === 'cleanup') tables.delete(branch);
             }
@@ -125,11 +134,7 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
             if (paused) await report({message: 'branch_suspended', branch_id: branch, reason: 'rebalanced'});
             await gate.waitUntilClear(branch, signal, scope);
             if (paused) await report({message: 'branch_resumed', branch_id: branch});
-            if (actions.has(branch, actionId)) {
-                const outcome = await actions.wait(branch, actionId, actionKind, signal);
-                return outcome?.kind === 'split_execute' ? outcome : allowed;
-            }
-            const wasCandidate = candidateRules.has(branch);
+            const previous = actions.has(branch, actionId);
             const candidate = candidateRules.get(branch);
             const table = tables.get(branch);
             const collectYield = point.collectYield?.() ?? false;
@@ -139,23 +144,23 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
             const admit = (typeof point.admit === 'function' ? point.admit() : point.admit)
                 && Boolean(table?.rules.some(rule => rule.admit.include.some(matches) && !rule.admit.exclude.some(matches)));
             const extent = candidate?.extent.check_before_action === true;
-            const effect = tool && candidateRules.has(branch) && !(point.isolated === true
-                && (candidate?.effect.default_allow || candidate?.effect.tools.includes(name)));
+            const rule = effects.get(branch);
+            const declared = rule && Object.hasOwn(rule.tools, name) ? rule.tools[name] : undefined;
+            const effect = tool && rule !== undefined && Boolean(rule.block_detail || (declared ?? (rule.custom ? undefined : rule.default)) !== 'allow');
             const allowSplitPrefix = point.allowSplitPrefix === true && admit;
-            if (!admit && !collectYield && !extent && !effect && !allowSplitPrefix) return allowed;
+            if (!previous && !admit && !collectYield && !extent && !effect && !allowSplitPrefix) return allowed;
             const outcome = await actions.wait(branch, actionId, actionKind, signal, () => report({
                 message: 'before_action_request', task_id: taskId, policy_digest: table?.digest,
                 branch_id: branch, action_id: actionId, action_kind: actionKind, name,
                 arguments: point.arguments, checkpoint: admit ? point.checkpoint?.() : undefined,
-                workspace: point.workspace, isolated: point.isolated,
+                workspace: point.workspace,
                 allow_split_prefix: allowSplitPrefix, collect_yield: collectYield, admit,
                 timestamp_ms: now(),
             }));
             await gate.waitUntilClear(branch, signal, scope);
             if (outcome?.kind === 'suspended') {
                 actions.remove(branch, actionId);
-                if (wasCandidate && !candidateRules.has(branch)) return beforeAction(point);
-                return allowed;
+                return beforeAction(point);
             }
             return outcome ?? allowed;
     }

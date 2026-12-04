@@ -128,6 +128,12 @@ impl Shared {
             Operation::EstablishEnvironment => {
                 self.execute_establish(environment_id, request, state, &context)
             }
+            Operation::BindEffectRules { branch_id, rules } => {
+                match self.runtime.bind_effect_rules(&context, branch_id, rules) {
+                    Ok(()) => self.success(request, state, can_accept(state)),
+                    Err(error) => self.backend_error(request, environment_id, error),
+                }
+            }
             Operation::LaunchAgent { agent } => {
                 self.execute_launch_agent(environment_id, request, state, &context, agent)
             }

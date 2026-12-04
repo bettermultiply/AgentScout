@@ -41,7 +41,7 @@
 
 ## 4. 外部效果能力差距
 
-当前原型尚未实现 Runtime 内 **External Effect Coordinator** 与 network backend 协同的完整闭环（外部请求本机暂存、模拟能力判断、带来源标记临时结果、不可模拟时的 `EffectGate` 阻塞及后续释放/取消）。相关目标语义见 [效果管理设计](../design/effect-management.md)。
+当前原型通过 Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules` 契约。filesystem 只声明 COW 隔离；文件系统实时拦截、网络实时拦截和效果模拟均未接入。没有相应能力时，受限域和模拟请求会在 `EffectGate` 挂起，不会通过空实现放行。目标语义见[效果管理设计](../design/effect-management.md)。
 
 ## 相关文档
 

@@ -2,7 +2,7 @@
 use super::*;
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest, BlockedReason, BranchRole};
 use crate::control_plane::gateway::agent::Channel;
-use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability};
+use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
     AcceptanceKind, BeforeActionOutcome, DispositionIntent, NotifiedResult, PartialDisposition,
     Promotion, ToolReuse, ValidationOutcome, ValidationVerdict,
@@ -28,6 +28,7 @@ pub(super) enum DispatchedOperation {
         environment: String,
         operation: Operation,
     },
+    LegacyPromote { environment: String, branch: String, effect: crate::protocol::contract::DomainEffectRules },
     Mark {
         environment: String,
         mark_id: String,
@@ -37,10 +38,12 @@ pub(super) enum DispatchedOperation {
         agent: Option<AgentLaunch>,
         base: EnvironmentBase,
         mark_id: Option<String>,
+        effect: (String, crate::protocol::contract::DomainEffectRules),
     },
     Accept {
         target: String,
         transfer: Result<AcceptanceTransfer, String>,
+        effect: Option<(String, crate::protocol::contract::DomainEffectRules)>,
     },
     Evaluate(PolicyInput),
     DeclarativeSelect {
@@ -100,9 +103,8 @@ pub(super) struct BeforeActionInput {
     request: BeforeActionRequest,
     extent: Option<PolicyInput>,
     extent_stop: bool,
-    candidate_rule: Option<String>,
     admit: Option<PolicyInput>,
-    effect: PolicyInput,
+    effect: Option<(ToolEffectRules, PolicyInput)>,
     depth: usize,
     candidate: bool,
 }
@@ -186,7 +188,7 @@ impl SpeculationCoordinator {
                 Self::prepare_validation(tree, policy, candidate, Some(resolution))
             }
             ControlOperation::Establish(command) => {
-                Self::prepare_establish(tree, capabilities, command)
+                Self::prepare_establish(tree, policy, capabilities, command)
             }
             ControlOperation::SuspendAcceptance(candidate) => {
                 let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
@@ -199,18 +201,14 @@ impl SpeculationCoordinator {
                 call(parent, Operation::ResumeEnvironment)
             }
             ControlOperation::Promote(candidate, Promotion::Suspended(request)) => {
-                Self::prepare_accept(tree, candidate, &request.kind)
+                Self::prepare_accept(tree, policy, candidate, &request.kind)
             }
             ControlOperation::Promote(candidate, Promotion::Legacy(_)) => {
                 let source_environment_id = Self::environment_for(tree, candidate)?.to_owned();
-                Ok(Runtime {
-                    environment: source_environment_id.clone(),
-                    operation: Operation::AcceptEnvironment {
-                        source_environment_id,
-                        full: true,
-                        part: None,
-                        target_suspended: false,
-                    },
+                Ok(LegacyPromote {
+                    environment: source_environment_id,
+                    branch: candidate.clone(),
+                    effect: policy.domain_effect_rules(None),
                 })
             }
             ControlOperation::Cleanup(branch) => Ok(
@@ -262,6 +260,13 @@ impl SpeculationCoordinator {
             } => super::execution::runtime_call(runtime, &environment, operation)
                 .map(|_| ControlResult::Completed)
                 .map_err(|error| error.to_string()),
+            LegacyPromote { environment, branch, effect } => {
+                super::execution::runtime_call(runtime, &environment, Operation::AcceptEnvironment {
+                    source_environment_id: environment.clone(), full: true, part: None, target_suspended: false,
+                }).map_err(|error| error.to_string())?;
+                runtime.bind_effect_rules(&environment, &branch, effect).map_err(|error| error.to_string())?;
+                Ok(ControlResult::Completed)
+            }
             Mark {
                 environment,
                 mark_id,
@@ -285,8 +290,9 @@ impl SpeculationCoordinator {
                 agent,
                 base,
                 mark_id,
-            } => Self::perform_establish(runtime, &parent, agent, base, mark_id),
-            Accept { target, transfer } => Self::perform_accept(runtime, &target, transfer),
+                effect,
+            } => Self::perform_establish(runtime, &parent, agent, base, mark_id, effect),
+            Accept { target, transfer, effect } => Self::perform_accept(runtime, &target, transfer, effect),
             Evaluate(input) => self
                 .perform_evaluation(engine, policy, input)
                 .map_err(|error| error.to_string()),
@@ -366,7 +372,7 @@ impl SpeculationCoordinator {
         let tool = request.action_kind == ActionKind::ToolExecution;
         let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
         let depth = branch.assumption_set.len();
-        let mut context = if tool { json!({"arguments":request.arguments, "isolated":request.isolated}) } else { request.arguments.clone() };
+        let mut context = if tool { json!({"arguments":request.arguments}) } else { request.arguments.clone() };
         if !context.is_object() { context = json!({}); }
         context["runtime_capabilities"] = json!(capabilities.tools);
         let admit = (request.policy_digest.is_some() && ((request.admit && branch.allow_promote) || (!candidate && request.allow_split_prefix))).then(|| {
@@ -378,49 +384,58 @@ impl SpeculationCoordinator {
                 "contract_context":context,
             }))
         });
-        let effect = PolicyInput::new(tree, Decision::Effect, Some(id), rule, json!({
-            "effect_descriptor":{"kind":request.action_kind,"tool":request.name,"arguments":request.arguments},
-            "context":{"branch_id":id,"capabilities":context},
-        }));
+        let effect = tool.then(|| {
+            let (mut rules, _) = policy.effect_rules(rule, capabilities.effect_protection);
+            if candidate && rule.is_none() {
+                rules.block_detail = Some("Candidate has no bound effect rules");
+            }
+            (rules, PolicyInput::new(tree, Decision::Effect, Some(id), rule, json!({
+                "effect_descriptor":{"kind":request.action_kind,"tool":request.name,"arguments":request.arguments},
+                "context":{"branch_id":id,"capabilities":context},
+            })))
+        });
         Ok(DispatchedOperation::BeforeAction(Box::new(BeforeActionInput {
-            request:request.clone(), extent, extent_stop, candidate_rule:rule.map(str::to_owned), admit, effect, depth, candidate,
+            request:request.clone(), extent, extent_stop, admit, effect, depth, candidate,
         })))
     }
 
     fn perform_before_action(&self, policy: &CompiledPolicy, engine: &PolicyEngine, input: BeforeActionInput) -> io::Result<BeforeActionOutcome> {
         use BeforeActionOutcome::*;
-        let BeforeActionInput { request, extent, extent_stop, candidate_rule, admit, mut effect, depth, candidate } = input;
+        let BeforeActionInput { request, extent, extent_stop, admit, effect, depth, candidate } = input;
         if extent_stop || match extent {
             Some(mut extent) => self.evaluate(engine, policy, &mut extent)? == "stop",
             None => false,
         } {
             return Ok(Suspend { reason: BlockedReason::ExtentReached, detail: None });
         }
-        if candidate && request.action_kind == ActionKind::ToolExecution {
-            let (declared, custom, default) = candidate_rule.as_deref().map(|rule| policy.before_action_effect(rule, &request.name)).unwrap_or_default();
+        if let Some((rules, mut effect)) = effect {
+            let declared = rules.tools.get(&request.name).copied();
+            if declared == Some(EffectMode::Deny) {
+                return Ok(Deny { reason: "Effect denied by Policy".into() });
+            }
+            if let Some(detail) = rules.block_detail {
+                return Ok(Suspend { reason: BlockedReason::EffectGate, detail: Some(detail.into()) });
+            }
+            let default = rules.default;
             let mut detail = None;
-            let mode = if let Some(mode) = declared { mode } else if custom {
+            let mode = if let Some(mode) = declared { mode } else if rules.custom {
                 let result = self.evaluate(engine, policy, &mut effect)?;
                 detail = result["reason"].as_str().map(str::to_owned);
                 match result["mode"].as_str() {
                     Some("allow") => EffectMode::Allow,
                     Some("deny") => EffectMode::Deny,
                     Some("block") => EffectMode::Block,
-                    Some("stage") => EffectMode::Stage,
                     Some("simulate") => EffectMode::Simulate,
                     _ => default,
                 }
             } else { default };
             match mode {
-                EffectMode::Deny => return Ok(Deny { reason: "Effect denied by Policy".into() }),
-                EffectMode::Allow if request.isolated == Some(true) => {},
-                _ => {
-                    if matches!(mode, EffectMode::Stage | EffectMode::Simulate) {
-                        let mode = if mode == EffectMode::Stage { "stage" } else { "simulate" };
-                        detail = Some(match detail {
-                            Some(detail) => format!("{mode}: external effect coordinator unavailable ({detail})"),
-                            None => format!("{mode}: external effect coordinator unavailable"),
-                        });
+                EffectMode::Deny => return Ok(Deny { reason: detail.unwrap_or_else(|| "Effect denied by Policy".into()) }),
+                EffectMode::Allow => {},
+                EffectMode::Simulate | EffectMode::Block => {
+                    if mode == EffectMode::Simulate {
+                        let unavailable = if rules.eec { "tool simulation is not connected" } else { "Runtime effect simulation unavailable" };
+                        detail = Some(format!("simulate: {unavailable}{}", detail.map_or_else(String::new, |detail| format!(" ({detail})"))));
                     }
                     return Ok(Suspend { reason: BlockedReason::EffectGate, detail });
                 }
@@ -496,6 +511,7 @@ impl SpeculationCoordinator {
 
     fn prepare_establish(
         tree: &SpeculativeTree,
+        policy: &CompiledPolicy,
         capabilities: &RuntimeCapabilities,
         command: &AgentCommand,
     ) -> Result<DispatchedOperation, String> {
@@ -505,6 +521,7 @@ impl SpeculationCoordinator {
         let AgentCommand::StartCandidate {
             parent_branch_id,
             branch_id,
+            rule_name,
             ..
         } = command
         else {
@@ -522,6 +539,7 @@ impl SpeculationCoordinator {
             agent,
             base: environment_base,
             mark_id: base_mark_id,
+            effect: (branch_id.clone(), policy.domain_effect_rules(rule_name.as_deref())),
         })
     }
 
@@ -531,11 +549,14 @@ impl SpeculationCoordinator {
         agent: Option<AgentLaunch>,
         environment_base: EnvironmentBase,
         base_mark_id: Option<String>,
+        (branch, rules): (String, crate::protocol::contract::DomainEffectRules),
     ) -> Result<ControlResult, String> {
+        let bind_before_launch = !rules.is_empty();
+        let launch = if bind_before_launch { None } else { agent.clone() };
         let result = if environment_base == EnvironmentBase::Parent && base_mark_id.is_none() {
-            runtime.branch(parent, agent)
+            runtime.branch(parent, launch)
         } else {
-            runtime.call(parent, Operation::BranchEnvironment { agent, environment_base, base_mark_id })
+            runtime.call(parent, Operation::BranchEnvironment { agent: launch, environment_base, base_mark_id })
         }.map_err(|error| error.to_string())?;
         if result.status != crate::protocol::contract::ResultStatus::Completed {
             let reason = result
@@ -552,14 +573,25 @@ impl SpeculationCoordinator {
         if result.environment_id.is_empty() {
             return Err("Runtime returned an empty or already bound Environment identity".into());
         }
-        Ok(ControlResult::Environment(
-            result.environment_id,
-            result.execution_access,
-        ))
+        let environment = result.environment_id;
+        let mut access = result.execution_access;
+        if bind_before_launch {
+            if let Err(error) = runtime.bind_effect_rules(&environment, &branch, rules) {
+                return Ok(ControlResult::EnvironmentFailed(environment, error.to_string()));
+            }
+            if let Some(agent) = agent {
+                match super::execution::runtime_call(runtime, &environment, Operation::LaunchAgent { agent }) {
+                    Ok(started) => access = started.execution_access.or(access),
+                    Err(error) => return Ok(ControlResult::EnvironmentFailed(environment, error.to_string())),
+                }
+            }
+        }
+        Ok(ControlResult::Environment(environment, access))
     }
 
     fn prepare_accept(
         tree: &SpeculativeTree,
+        policy: &CompiledPolicy,
         candidate: &str,
         kind: &AcceptanceKind,
     ) -> Result<DispatchedOperation, String> {
@@ -594,6 +626,16 @@ impl SpeculationCoordinator {
         Ok(DispatchedOperation::Accept {
             target: target.into(),
             transfer: transfer(),
+            effect: matches!(kind, AcceptanceKind::Full).then(|| {
+                let parent_rule = tree.branches.get(parent).filter(|branch| branch.role == BranchRole::Candidate)
+                    .and_then(|branch| branch.chance_id.as_ref()).and_then(|id| tree.chances.get(id))
+                    .and_then(|chance| chance.rule_name.as_deref());
+                let next = policy.domain_effect_rules(parent_rule);
+                let previous = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id))
+                    .and_then(|chance| chance.rule_name.as_deref());
+                (!next.is_empty() || !policy.domain_effect_rules(previous).is_empty())
+                    .then(|| (candidate.into(), next))
+            }).flatten(),
         })
     }
 
@@ -601,6 +643,7 @@ impl SpeculationCoordinator {
         runtime: &dyn Runtime,
         target: &str,
         transfer: Result<AcceptanceTransfer, String>,
+        effect: Option<(String, crate::protocol::contract::DomainEffectRules)>,
     ) -> Result<ControlResult, String> {
         let (source, full, part) = match transfer {
             Ok(AcceptanceTransfer::Eligible { source, full, part }) => (source, full, part),
@@ -646,6 +689,9 @@ impl SpeculationCoordinator {
                     .is_some_and(|access| access.environment_id != result.environment_id)
                 {
                     return Err("Runtime acceptance execution access has the wrong Environment identity".into());
+                }
+                if filesystem.acceptance == Some(Acceptance::Full) && let Some((branch, rules)) = effect {
+                    runtime.bind_effect_rules(&result.environment_id, &branch, rules).map_err(|error| error.to_string())?;
                 }
                 let reason = (!filesystem.conflicts.is_empty())
                     .then(|| format!("Filesystem conflicts: {:?}", filesystem.conflicts));

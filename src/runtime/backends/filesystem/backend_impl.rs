@@ -74,6 +74,7 @@ impl Backend for FilesystemBackend {
         RuntimeCapabilities {
             backends: vec![self.backend_id().to_string()],
             branch_environment: self.usable,
+            effect_protection: crate::protocol::contract::EffectProtection { fs_cow: self.usable, ..Default::default() },
             tools: Vec::new(),
             features: Vec::new(),
             filesystem_fast_delete: Some(self.fast_delete),

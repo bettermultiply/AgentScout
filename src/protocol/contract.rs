@@ -83,8 +83,106 @@ pub struct RuntimeTool {
     pub parameters: Value,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectMode {
+    Allow,
+    Simulate,
+    #[default]
+    Block,
+    Deny,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum DomainEffect {
+    Mode(EffectMode),
+    Conditional(Vec<ConditionalEffect>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConditionalEffect {
+    pub mode: EffectMode,
+    pub path: Option<String>,
+    pub domain: Option<String>,
+    pub method: Option<String>,
+}
+
+impl DomainEffect {
+    pub fn upper_bound(&self) -> EffectMode {
+        self.resolve(|_| true)
+    }
+
+    fn resolve(&self, matches: impl Fn(&ConditionalEffect) -> bool) -> EffectMode {
+        match self {
+            Self::Mode(mode) => *mode,
+            Self::Conditional(rules) => rules.iter().filter(|rule| matches(rule))
+                .map(|rule| rule.mode).max().unwrap_or(EffectMode::Allow),
+        }
+    }
+
+    pub fn contains(&self, mode: EffectMode) -> bool {
+        match self {
+            Self::Mode(rule) => *rule == mode,
+            Self::Conditional(rules) => rules.iter().any(|rule| rule.mode == mode),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DomainEffectRules {
+    pub fs_read: Option<DomainEffect>,
+    pub fs_write: Option<DomainEffect>,
+    pub net_access: Option<DomainEffect>,
+}
+
+pub enum EffectAccess<'a> {
+    FsRead(&'a str),
+    FsWrite(&'a str),
+    NetAccess { domain: &'a str, method: &'a str },
+}
+
+impl DomainEffectRules {
+    /// Resolve the least upper bound of all actions for the reported accesses.
+    /// Backends supply their normalized execution targets, not tool arguments.
+    pub fn resolve<'a>(&self, accesses: impl IntoIterator<Item = EffectAccess<'a>>) -> EffectMode {
+        accesses.into_iter().map(|access| {
+            let rules = match access {
+                EffectAccess::FsRead(_) => &self.fs_read,
+                EffectAccess::FsWrite(_) => &self.fs_write,
+                EffectAccess::NetAccess { .. } => &self.net_access,
+            };
+            rules.as_ref().map_or(EffectMode::Allow, |rules| rules.resolve(|rule| match access {
+                EffectAccess::FsRead(path) | EffectAccess::FsWrite(path) => {
+                    rule.path.as_ref().is_none_or(|prefix| std::path::Path::new(path).starts_with(prefix))
+                }
+                EffectAccess::NetAccess { domain, method } => {
+                    rule.domain.as_ref().is_none_or(|expected| domain.eq_ignore_ascii_case(expected))
+                        && rule.method.as_ref().is_none_or(|expected| method.eq_ignore_ascii_case(expected))
+                }
+            }))
+        }).max().unwrap_or(EffectMode::Allow)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.fs_read.is_none() && self.fs_write.is_none() && self.net_access.is_none()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EffectProtection {
+    pub fs_cow: bool,
+    pub fs_intercept: bool,
+    pub net_intercept: bool,
+    pub eec: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeCapabilities {
+    #[serde(default)]
+    pub effect_protection: EffectProtection,
     #[serde(default)]
     pub backends: Vec<String>,
     #[serde(default)]
@@ -123,6 +221,7 @@ pub enum EnvironmentBase {
 pub enum Operation {
     MaterializeAuthority,
     EstablishEnvironment,
+    BindEffectRules { branch_id: String, rules: DomainEffectRules },
     LaunchAgent {
         agent: AgentLaunch,
     },
