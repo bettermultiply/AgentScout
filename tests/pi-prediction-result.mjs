@@ -12,7 +12,7 @@ for (const [name, prediction, expected] of [
 ]) test(`Pi exposes normalized prediction: ${name}`, {timeout:10000}, async t => {
     let executed = false;
     const {root, executionPath, send, wait} = await piAdapter(t, () => `
-export async function createAgentSession(options) {
+async function createFixtureSession(options) {
     const manager = options.sessionManager;
     let subscriber;
     const session = {
