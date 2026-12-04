@@ -73,8 +73,6 @@ pub struct BeforeActionRequest {
     #[serde(default)]
     pub workspace: Option<PathBuf>,
     #[serde(default)]
-    pub isolated: Option<bool>,
-    #[serde(default)]
     pub allow_split_prefix: bool,
     #[serde(default)]
     pub collect_yield: bool,
@@ -166,6 +164,7 @@ pub enum AgentCommand {
     LocalPolicy {
         branch_id: String,
         policy_digest: String,
+        effect: Value,
         /// Stateless filtering metadata compiled by the control plane.
         rules: Vec<Value>,
     },

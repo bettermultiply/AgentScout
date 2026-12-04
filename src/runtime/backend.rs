@@ -247,6 +247,9 @@ impl BackendActionResult {
 }
 
 pub trait Backend: Send + Sync {
+    fn bind_effect_rules(&self, _context: &BackendContext, _branch_id: &str, _rules: &crate::protocol::contract::DomainEffectRules) -> Result<(), BackendError> {
+        Ok(())
+    }
     fn cancel_tool_writers(&self, _context: &BackendContext) -> Result<(), BackendError> {
         Ok(())
     }

@@ -217,9 +217,9 @@ try {
     send('a', 'ui_prompt_answer', { prompt_id: question.prompt_id, answer: 'Yes' });
     await event('turn_completed', 'a');
     assert.ok(requests.some(r => JSON.stringify(r.messages).includes('\\"selected\\":[\\"Yes\\"]')));
-    send('a', 'local_policy', { policy_digest: 'fixture', rules: [
-        { name: 'bash', admit: { include: [{ names: ['bash'] }], exclude: [] }, extent: {}, effect: {} },
-        { name: 'model', admit: { include: [{ kind: 'model_inference' }], exclude: [] }, extent: {}, effect: { default_allow: true } },
+    send('a', 'local_policy', { policy_digest: 'fixture', effect: { tools: {}, default: 'allow', custom: false }, rules: [
+        { name: 'bash', admit: { include: [{ names: ['bash'] }], exclude: [] }, extent: {}, effect: { tools: {}, default: 'block', custom: false } },
+        { name: 'model', admit: { include: [{ kind: 'model_inference' }], exclude: [] }, extent: {}, effect: { tools: {}, default: 'allow', custom: false } },
     ] });
     send('a', 'prompt', { prompt: 'start-fixture' });
     const model = await event('before_action_request', 'a', e => e.action_kind === 'model_inference');
@@ -245,7 +245,7 @@ try {
     const held = await event('before_action_request', 'a', e => e.arguments.command === ' printf verify');
     assert.ok(executed.some(command => command.includes('printf prefix')));
     assert.ok(executed.every(command => !command.includes('printf verify')));
-    send('a', 'local_policy', { policy_digest: 'fixture', rules: [] });
+    send('a', 'local_policy', { policy_digest: 'fixture', effect: { tools: {}, default: 'allow', custom: false }, rules: [] });
     send('b', 'start_candidate', { parent_branch_id: 'a', operation_id: held.action_id, workspace: root,
         rule_name: 'bash', checkpoint: held.checkpoint, tool_name: 'bash', prediction: 'prediction-fixture',
         model_options: { model: 'deepseek/deepseek-v4-pro' } });

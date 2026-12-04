@@ -109,9 +109,9 @@ export async function createAgentSession(options) {
         cancelCompletion: true,
         toolResultInjection: true,
     });
-    send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',rules:[{
+    send({command:'local_policy',branch_id:'authority',policy_digest:'test-policy',effect:{tools:{},default:'allow',custom:false},rules:[{
         name:'runtime_tool',admit:{include:[{kind:'runtime_tool'}],exclude:[]},
-        extent:{check_before_action:false,stop_at:null},effect:{tools:[],default_allow:false},
+        extent:{check_before_action:false,stop_at:null},effect:{tools:{},default:'block',custom:false},
     }]});
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',environment_id:authorityAccess.environment_id,execution_access:authorityAccess});
     await expectMessage(m => m.message === 'branch_started');

@@ -32,9 +32,9 @@ export async function createAgentSession(options) {
 `, {tools:[runtimeTool], execution(_request, socket) {executed = true; socket.end();}});
     await wait(message => message.message === 'agent_connected');
     const execution_access = {transport:'unix-json-lines', address:executionPath, environment_id:'fixture'};
-    send({command:'local_policy',branch_id:'authority',policy_digest:'fixture',rules:[{
+    send({command:'local_policy',branch_id:'authority',policy_digest:'fixture',effect:{tools:{},default:'allow',custom:false},rules:[{
         name:'fixture',admit:{include:[{kind:'runtime_tool'}],exclude:[]},
-        extent:{check_before_action:false,stop_at:null},effect:{tools:[],default_allow:false},
+        extent:{check_before_action:false,stop_at:null},effect:{tools:{},default:'block',custom:false},
     }]});
     send({command:'start_branch',branch_id:'authority',workspace:root,prompt:'',execution_access});
     await wait(message => message.message === 'branch_started');

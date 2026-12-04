@@ -212,6 +212,7 @@ pub struct NleBackend {
 impl NleBackend {
     pub(super) fn capability_declaration() -> RuntimeCapabilities {
         RuntimeCapabilities {
+            effect_protection: Default::default(),
             backends: Vec::new(),
             tools: vec![
                 RuntimeTool {

@@ -102,18 +102,20 @@ Proposal = {
 
 自定义 `launch(input) -> bool` 返回 `false` 表示暂不放行，不等同于 `absent`。当真实来源为系统外输入（用户/环境）时，`eager`/`lazy` 语义对应“照常等待”或“必要时才等待”。
 
-### 2.5 `effect` - 管理投机效果
+### 2.5 `effect` - 管理工具效果
 
-`effect` 可省略（默认 `block`）、简写单值（`allow` / `deny` / `block` / `stage` / `simulate`）或结构化声明（`tools` 工具映射、`file`+`function`、`default`）。控制面按“工具表 → 自定义函数 → `default`”求值并返回 `EffectPlan`，Instrumentation 落实相应控制命令：
+Policy 顶层的 `effect` 绑定权威分支，每条 `rule.effect` 绑定对应候选分支。省略时，权威工具默认 `allow`，候选工具默认 `block`，三个效果域默认 `allow`。简写 `effect: block` 等价于 `effect: {default: block}`。
 
-| 模式 | 含义 |
-|---|---|
-| `allow` / `deny` / `block` | 声明范围内直通 / 拒绝 / 在效果边界暂停等待裁决 |
-| `stage` / `transform` / `mediate` | 暂存待提交释放 / 转为等价非变异形式 / 经受管代理执行 |
-| `simulate` | 在本机暂存真实请求之上交由 External Effect Coordinator 返回带标记模拟结果（伪装执行）；不可模拟时安全阻塞于 `EffectGate` |
-| `default` | 采用 Service Adapter 声明的默认方案（无默认时不能静默放行） |
+```yaml
+effect:
+  tools: {read: allow, tee: allow, send_email: deny}
+  default: block
+  fs_read: allow
+  fs_write: [{path: /protected, mode: deny}]
+  net_access: [{domain: example.com, method: POST, mode: block}]
+```
 
-`simulate` 作为未验证假设参与 `AssumptionSet` 验证；Runtime 无外部效果协调器时，`stage` 与 `simulate` 均在 `EffectGate` 阻塞。完整效果分类与保证见 [效果管理设计](effect-management.md)。
+工具名按精确名称匹配；未命中工具表时，可调用同一对象中 `file` 与 `function` 指定的 Python 函数，返回 `{mode, reason?}`，否则采用 `default`。工具许可不能覆盖域约束。配置 `requires.runtime_features: [net_isolation]` 时，没有网络拦截能力的 Runtime 不得启动任务。处置动作、能力不足时的降级和晋升顺序见[效果管理设计](effect-management.md)。
 
 ### 2.6 `match` - 判断兼容或可接受
 

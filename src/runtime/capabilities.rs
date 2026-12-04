@@ -7,6 +7,7 @@ use crate::protocol::contract::{RuntimeCapabilities, RuntimeTool};
 pub(super) fn merged_capabilities(connections: &[BackendConnection]) -> RuntimeCapabilities {
     let mut tools = BTreeMap::<String, RuntimeTool>::new();
     let mut features = BTreeSet::new();
+    let mut effect_protection = crate::protocol::contract::EffectProtection::default();
     let mut conflicting_tools = BTreeSet::new();
     let mut branch_environment = true;
     let mut filesystem_fast_delete: Option<bool> = None;
@@ -24,6 +25,10 @@ pub(super) fn merged_capabilities(connections: &[BackendConnection]) -> RuntimeC
     for connection in connections {
         let capabilities = connection.backend.capabilities();
         branch_environment &= capabilities.branch_environment;
+        effect_protection.fs_cow |= capabilities.effect_protection.fs_cow;
+        effect_protection.fs_intercept |= capabilities.effect_protection.fs_intercept;
+        effect_protection.net_intercept |= capabilities.effect_protection.net_intercept;
+        effect_protection.eec |= capabilities.effect_protection.eec;
         features.extend(capabilities.features);
         if let Some(value) = capabilities.filesystem_fast_delete {
             match filesystem_fast_delete {
@@ -81,6 +86,7 @@ pub(super) fn merged_capabilities(connections: &[BackendConnection]) -> RuntimeC
         tools.remove(&name);
     }
     RuntimeCapabilities {
+        effect_protection,
         backends: connections
             .iter()
             .map(|connection| connection.id.clone())

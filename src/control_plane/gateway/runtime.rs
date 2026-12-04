@@ -24,6 +24,9 @@ fn no_result(request_id: &str) -> io::Error {
 
 pub trait Runtime: Sync {
     fn call(&self, environment_id: &str, operation: Operation) -> io::Result<OperationResult>;
+    fn bind_effect_rules(&self, _environment: &str, _branch: &str, _rules: crate::protocol::contract::DomainEffectRules) -> io::Result<()> {
+        Ok(())
+    }
     fn accept_suspended(
         &self,
         target: &str,
@@ -66,6 +69,13 @@ pub(crate) fn resume_acceptance_target(runtime: &(impl Runtime + ?Sized), target
 }
 
 impl Runtime for ControlSession {
+    fn bind_effect_rules(&self, environment: &str, branch: &str, rules: crate::protocol::contract::DomainEffectRules) -> io::Result<()> {
+        let result = self.call(environment, Operation::BindEffectRules { branch_id: branch.into(), rules })?;
+        if result.status != crate::protocol::contract::ResultStatus::Completed {
+            return Err(io::Error::other(result.reason.unwrap_or_else(|| "Runtime rejected effect rules".into())));
+        }
+        Ok(())
+    }
     fn accept_suspended(
         &self,
         target: &str,
