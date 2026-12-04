@@ -2,6 +2,7 @@
 pub mod speculative_tree;
 pub mod coordination;
 pub mod gateway;
+pub mod history;
 pub mod ledger;
 pub mod observation;
 pub mod policy;

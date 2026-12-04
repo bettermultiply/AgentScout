@@ -23,7 +23,7 @@ import {
 } from '../format'
 import { toolName } from '../tree'
 import { useConversation, useNow } from '../useConversation'
-import type { DetailAnchor } from '../store'
+import { useAppStore, type DetailAnchor } from '../store'
 import { ConversationView } from './ConversationView'
 
 function Field({
@@ -80,7 +80,8 @@ export function BranchDetails({
   chance: ChanceState | null
   anchor: DetailAnchor | null
 }) {
-  const active = !isTerminalStatus(branch.status)
+  const isLive = useAppStore((store) => store.activeRunLive)
+  const active = isLive && !isTerminalStatus(branch.status)
   const now = useNow(active && branch.speculationStartedAtMs !== null)
   const conversation = useConversation(branch.branchId, true)
   const tokens = branchTokenTotal(branch)

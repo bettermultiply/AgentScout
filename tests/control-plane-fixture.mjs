@@ -84,14 +84,36 @@ export function writeModels(file, port, {models = ['agent'], responses = false, 
 
 export function controlApi(port) {
   const address = `127.0.0.1:${port}`, web = `http://${address}`;
+  let cachedRunId = null;
   const get = async route => {
     const response = await fetch(`${web}${route}`, {signal: AbortSignal.timeout(1500)});
     if (!response.ok) throw Error(`${route}: HTTP ${response.status}`);
     return response.json();
   };
-  return {address, post: (action, fields = {}) => fetch(`${web}/api/request`, {method: 'POST',
-    headers: {origin: web, 'content-type': 'application/json'}, body: JSON.stringify({action, ...fields}), signal: AbortSignal.timeout(1500)}),
-    input: () => get('/api/input-status'), events: async () => (await get('/api/observation/state-event-set')).events};
+  const runId = async () => {
+    if (cachedRunId) return cachedRunId;
+    const list = await get('/api/runs');
+    cachedRunId = list.default_run_id || list.runs?.[0]?.run_id;
+    if (!cachedRunId) throw Error('No run_id returned by /api/runs');
+    return cachedRunId;
+  };
+  const post = async (action, fields = {}) => {
+    if (action === 'shutdown') {
+      return fetch(`${web}/api/shutdown`, {method: 'POST',
+        headers: {origin: web, 'content-type': 'application/json'}, body: '{}', signal: AbortSignal.timeout(1500)});
+    }
+    const id = encodeURIComponent(await runId());
+    return fetch(`${web}/api/runs/${id}/request`, {method: 'POST',
+      headers: {origin: web, 'content-type': 'application/json'}, body: JSON.stringify({action, ...fields}), signal: AbortSignal.timeout(1500)});
+  };
+  return {
+    address,
+    runId,
+    post,
+    input: async () => get(`/api/runs/${encodeURIComponent(await runId())}/input-status`),
+    events: async () => (await get(`/api/runs/${encodeURIComponent(await runId())}/state-event-set`)).events,
+    conversation: async branch => get(`/api/runs/${encodeURIComponent(await runId())}/branches/${encodeURIComponent(branch)}/conversation`),
+  };
 }
 
 export async function waitFor(predicate, label, timeout = 15000) {

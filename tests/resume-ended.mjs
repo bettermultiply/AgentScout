@@ -166,7 +166,7 @@ def never_match(data, *, policy_config, capabilities):
     child = start(runId);
     await wait(child, () => events().some(event => event.request_id === historyBarrier), 'Pi history held');
     const reopenedBranch = await currentAuthority();
-    const conversationFor = async branch => (await fetch(`${web}/api/branches/${branch}/conversation`)).json();
+    const conversationFor = async branch => api.conversation(branch);
     assert.deepEqual((await conversationFor(reopenedBranch)).inherited, [], 'current authority history is held');
     assert.equal((await inputStatus()).ready, false, 'input stays closed while inherited history is held');
     fs.writeFileSync(releaseHistory, '');

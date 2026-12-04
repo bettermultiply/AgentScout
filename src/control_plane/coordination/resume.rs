@@ -13,6 +13,15 @@ pub struct EndedRun {
 
 impl EndedRun {
     pub fn open(run_dir: &Path) -> io::Result<Self> {
+        Self::open_with_policy(run_dir, true)
+    }
+
+    /// Reopen any run whose Pi session file is intact, even if the latest task was cancelled or failed.
+    pub fn open_resumable(run_dir: &Path) -> io::Result<Self> {
+        Self::open_with_policy(run_dir, false)
+    }
+
+    fn open_with_policy(run_dir: &Path, require_succeeded: bool) -> io::Result<Self> {
         let file = fs::File::open(run_dir.join("events.jsonl"))?;
         let mut sequence = 0;
         let mut completed = None;
@@ -46,7 +55,7 @@ impl EndedRun {
                 _ => {}
             }
         }
-        if completed.is_none() {
+        if require_succeeded && completed.is_none() {
             return Err(io::Error::other("Latest task did not finish successfully"));
         }
         let session = session.unwrap_or_else(|| json!({"file": run_dir.join("session.jsonl")}));

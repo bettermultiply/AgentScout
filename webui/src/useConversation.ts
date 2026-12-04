@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { fetchConversation } from './api'
+import { fetchRunConversation } from './api'
 import { useAppStore } from './store'
 import type { Conversation } from './types'
 
@@ -24,43 +24,47 @@ export function useConversation(
   branchId: string | null,
   enabled: boolean,
 ): ConversationEntry {
+  const activeRunId = useAppStore((state) => state.activeRunId)
+  const activeRunLive = useAppStore((state) => state.activeRunLive)
   const version = useAppStore((state) =>
-    branchId ? state.conversationVersions[branchId] ?? 0 : 0,
+    branchId && state.activeRunLive ? state.conversationVersions[branchId] ?? 0 : 0,
   )
   const [entry, setEntry] = useState<ConversationEntry>(idle)
 
   useEffect(() => {
-    if (!branchId || !enabled) {
+    if (!activeRunId || !branchId || !enabled) {
       setEntry(idle)
       return
     }
     let cancelled = false
+    const key = `${activeRunId}:${branchId}`
     setEntry((previous) =>
-      previous.branchId === branchId && previous.data
+      previous.branchId === key && previous.data
         ? { ...previous, status: 'refreshing', error: null }
-        : { branchId, status: 'loading', data: null, error: null },
+        : { branchId: key, status: 'loading', data: null, error: null },
     )
+    const delay = activeRunLive ? 140 : 0
     const timer = window.setTimeout(() => {
-      fetchConversation(branchId)
+      fetchRunConversation(activeRunId, branchId)
         .then((data) => {
           if (cancelled) return
-          setEntry({ branchId, status: 'ready', data, error: null })
+          setEntry({ branchId: key, status: 'ready', data, error: null })
         })
         .catch((error: unknown) => {
           if (cancelled) return
           setEntry((previous) => ({
-            branchId,
+            branchId: key,
             status: 'error',
-            data: previous.branchId === branchId ? previous.data : null,
+            data: previous.branchId === key ? previous.data : null,
             error: error instanceof Error ? error.message : String(error),
           }))
         })
-    }, 140)
+    }, delay)
     return () => {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [branchId, enabled, version])
+  }, [activeRunId, activeRunLive, branchId, enabled, version])
 
   return entry
 }

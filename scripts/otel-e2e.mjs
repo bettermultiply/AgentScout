@@ -53,8 +53,8 @@ function writePolicy(root, speculation) {
     fs.writeFileSync(policy, encode({version:1, language:'python', files:['decisions.py'], fidelity:'Best-effort', select:entry('select'), rebalance:entry('rebalance'), rules:[{name:'edit', ...bindings}]}));
     return policy;
 }
-async function readSse(url, count, lastId) {
-    const response = await fetch(`${url}/api/observation/events?after=0`, {
+async function readSse(url, runId, count, lastId) {
+    const response = await fetch(`${url}/api/runs/${encodeURIComponent(runId)}/events?after=0`, {
         headers:lastId ? {'Last-Event-ID':String(lastId)} : {}, signal:AbortSignal.timeout(5000),
     });
     assert.equal(response.status, 200);
@@ -167,8 +167,25 @@ async function scenario(mode) {
         try { return fs.readFileSync(runPath(root,'events.jsonl'),'utf8').split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }); }
         catch (error) { if (error.code === 'ENOENT') return []; throw error; }
     };
-    const post = async (action, extra = {}) => assert.equal((await fetch(`${url}/api/request`, {method:'POST',signal:AbortSignal.timeout(5000),
-        headers:{origin:url,'content-type':'application/json'}, body:encode({action,...extra})})).status, 202);
+    let activeRunId = null;
+    const resolveRunId = async () => {
+        if (activeRunId) return activeRunId;
+        const r = await fetch(`${url}/api/runs`, {signal:AbortSignal.timeout(5000)});
+        if (!r.ok) return null;
+        const list = await r.json();
+        activeRunId = list.default_run_id || list.runs?.[0]?.run_id || null;
+        return activeRunId;
+    };
+    const post = async (action, extra = {}) => {
+        if (action === 'shutdown') {
+            assert.equal((await fetch(`${url}/api/shutdown`, {method:'POST',signal:AbortSignal.timeout(5000),
+                headers:{origin:url,'content-type':'application/json'}, body:'{}'})).status, 202);
+            return;
+        }
+        const id = encodeURIComponent(await resolveRunId());
+        assert.equal((await fetch(`${url}/api/runs/${id}/request`, {method:'POST',signal:AbortSignal.timeout(5000),
+            headers:{origin:url,'content-type':'application/json'}, body:encode({action,...extra})})).status, 202);
+    };
     async function start() {
         const env = {...process.env, PI_CODING_AGENT_DIR:join(root,'pi'), ASCOUT_RUNTIME_CONFIG:runtime,
             OTEL_EXPORTER_OTLP_ENDPOINT:localEndpoint, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:'', OTEL_EXPORTER_OTLP_HEADERS:'',
@@ -181,7 +198,7 @@ async function scenario(mode) {
         exit = once(child,'exit');
         await until(async () => {
             assert.equal(child.exitCode,null,logs);
-            try { return (await fetch(`${url}/api/observation/state-event-set`)).ok && rows().some(row => row.message === 'branch_ready'); }
+            try { const id = await resolveRunId(); return Boolean(id) && (await fetch(`${url}/api/runs/${encodeURIComponent(id)}/state-event-set`)).ok && rows().some(row => row.message === 'branch_ready'); }
             catch { return false; }
         }, 'ready');
     }
@@ -190,7 +207,7 @@ async function scenario(mode) {
         await post('prompt',{prompt:`Edit a.txt ${marker}`});
         const completed = await until(() => rows().find(row => row.message === 'task_completed'), 'task completion');
         assert.equal(completed.status, 'succeeded');
-        const replay = await readSse(url, rows().filter(row => row.observation).length);
+        const replay = await readSse(url, await resolveRunId(), rows().filter(row => row.observation).length);
         const action = replay.findIndex(event => event.data.event === 'action_started');
         assert.ok(action > 0, 'action observations must be replayable');
         assert.deepEqual(await readSse(url, 2, replay[action - 1].id), replay.slice(action, action + 2));

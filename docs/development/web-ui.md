@@ -1,6 +1,6 @@
 # control plane WebUI
 
-control plane WebUI 是 `--web` 模式下的正式浏览器界面，随 control plane 由 Gateway 统一启停。它仅消费 [观察接口](observation.md) 与按 Branch 对话接口，输入统一走 `POST /api/request`。
+control plane WebUI 是 `--web` 模式下的正式浏览器界面，随 control plane 由 Gateway 统一启停。它仅消费 [观察接口](observation.md) 与按 Branch 对话接口，输入统一走 `POST /api/runs/{run_id}/request`。
 
 ## 1. 技术栈、构建与目录
 
@@ -21,12 +21,13 @@ webui/src/
   usePanelResize.ts / useTreeTuning.ts  分隔线拖宽与 localStorage 调参持久化
   tree/                             参数元数据(tuning.ts)、树图折叠(folding.ts)、几何布局(geometry.ts/widthProfile.ts/stemPlacement.ts)
   geometry/connection.ts            直接三次曲线连接构造
-  components/                       权威/分支窗口、AgentPrompt、BranchNode、详情、统计、调参面板
+  components/                       权威/分支窗口、HistoryDrawer、AgentPrompt、BranchNode、详情、统计、调参面板
 ```
 
 ## 2. 界面行为与交互
 
 - **主对话与分支窗口**：左侧默认显示随权威演进的“权威窗口”（允许输入）；也可切换至任意 Branch 的只读窗口，连续渲染 `inherited` + 自身消息。右侧可隐藏面板展示投机树，点击枝干、空芽、叶茎、叶片或 Chance 圆环进入对应只读详情。
+- **多会话列表、并发执行与历史接续**：顶栏左侧提供**会话**入口，展开可折叠会话侧边栏（窄屏 `≤ 1020px` 为覆盖抽屉），展示所有持久化运行与任务子项、运行中/活跃/休眠状态、时间、工作区与分支/命中摘要（超过 4 条时提供关键词筛选），顶部提供**新建**按钮创建独立新会话。点击任意历史运行即可完整还原权威对话、分支对话、投机树（含折叠与详情）与统计结算；只要该运行具备完整 `session.jsonl`，可直接在输入框发送消息就地唤醒并接续对话，切换会话时不中断其他正在后台执行的 Run（仅缺失有效 session 的损坏运行降级为只读提示）。
 - **历史子树折叠**：投机树工具栏支持一键**折叠已结束**（收起所有已结束的非权威旁支子树）与**全部展开**；也支持在树上右键点击任意非权威候选分支或单候选 Chance 圆环进行局部折叠，折叠后在父枝 Chance 处显示实心小圆点，左键点击即可原地展开。已折叠分支会跳过几何布局与 React Flow 节点渲染，减少同屏元素并突出活跃分支。
 - **面板宽度调整**：桌面端通过 8px 分隔线拖动或键盘方向键（`Tab` + `←/→`，`Shift` 步进 50px）调整投机面板宽度（`410px` 起，保障主面板 ≥ `480px`，保存在内存）；`≤ 1020px` 切换为抽屉模式。
 - **交互接口与展示范围**：`AgentPrompt.tsx` 接入 `confirm`/`select`/`input`/`editor`（取消按 `false` / `undefined`，不支持 `custom`），输入 `/` 筛选启动缓存的命令清单；Agent 消息与流式输出采用 GFM Markdown 与常见语言代码高亮渲染（带一键复制、思考与工具调用折叠条），不做图片上传或远程文件浏览器。
@@ -50,6 +51,6 @@ webui/src/
 
 ## 4. 当前已知缺口
 
-- 无持久化历史聊天任务列表接口（当前任务列表从事件中的 `task_id` 折叠推导，无历史列表回看）；也不提供通用事件回放界面。
+- 不提供通用时间轴逐帧回放界面（历史运行以完整状态还原，并支持继续发送消息接续）。
 - 密集落点圆环与叶簇目前仅做角度区间避让，不做全局面积碰撞检测，极端密处仍可能遮挡。
 - 模型投机目前无生产路径入口，界面按事件驱动兼容展示。

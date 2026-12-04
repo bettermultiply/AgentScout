@@ -359,3 +359,43 @@ export function isChanceEvent(event: ObservationEvent): event is ChanceObservati
     event.event === 'proposal_validated'
   )
 }
+
+export interface HistoryTaskSummary {
+  task_id: string
+  title: string | null
+  status: string | null
+  started_at_ms: number | null
+  updated_at_ms: number | null
+  branch_count: number
+  chance_count: number
+  hit_count: number
+  miss_count: number
+}
+
+export interface HistoryRunSummary {
+  run_id: string
+  is_current: boolean
+  active: boolean
+  running: boolean
+  ready: boolean
+  resumable: boolean
+  workspace_path: string | null
+  policy_name: string | null
+  started_at_ms: number | null
+  updated_at_ms: number | null
+  event_count: number
+  tasks: HistoryTaskSummary[]
+}
+
+export interface HistoryRunsResponse {
+  default_run_id: string
+  current_run_id: string
+  runs: HistoryRunSummary[]
+}
+
+export interface CreateRunPayload {
+  workspace?: string
+  policy?: string
+  model?: string
+  thinking?: string
+}

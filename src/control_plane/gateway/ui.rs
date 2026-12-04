@@ -1,3 +1,6 @@
+use crate::control_plane::history::{HistoryError, HistoryRunsResponse};
+use crate::control_plane::observation::StateEventSet;
+use crate::control_plane::ui_projection::UiProjection;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -43,13 +46,13 @@ pub enum Request {
 
 #[derive(Clone)]
 pub struct Connection {
-    reader: crate::control_plane::ui_projection::UiProjection,
+    reader: UiProjection,
     deliver: Arc<dyn Fn(Request) -> Result<(), String> + Send + Sync>,
 }
 
 impl Connection {
     pub fn new(
-        reader: crate::control_plane::ui_projection::UiProjection,
+        reader: UiProjection,
         deliver: impl Fn(Request) -> Result<(), String> + Send + Sync + 'static,
     ) -> Self {
         Self {
@@ -64,4 +67,63 @@ impl Connection {
         }
         (self.deliver)(request)
     }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateRunRequest {
+    pub workspace: Option<String>,
+    pub policy: Option<String>,
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum RequestError {
+    BadRequest(String),
+    NotFound(String),
+    Conflict(String),
+    Unavailable(String),
+}
+
+impl RequestError {
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::BadRequest(_) => "400 Bad Request",
+            Self::NotFound(_) => "404 Not Found",
+            Self::Conflict(_) => "409 Conflict",
+            Self::Unavailable(_) => "503 Service Unavailable",
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::BadRequest(msg)
+            | Self::NotFound(msg)
+            | Self::Conflict(msg)
+            | Self::Unavailable(msg) => msg,
+        }
+    }
+}
+
+pub trait RunHost: Send + Sync {
+    fn list_runs(&self) -> Result<HistoryRunsResponse, HistoryError>;
+    fn create_run(&self, request: CreateRunRequest) -> Result<String, RequestError>;
+    fn live_projection(&self, run_id: &str) -> Option<UiProjection>;
+    fn state_event_set(
+        &self,
+        run_id: &str,
+        task_id: Option<&str>,
+    ) -> Result<StateEventSet, HistoryError>;
+    fn conversation(
+        &self,
+        run_id: &str,
+        branch_id: &str,
+    ) -> Result<serde_json::Value, HistoryError>;
+    fn input_status(&self, run_id: &str) -> Result<serde_json::Value, HistoryError>;
+    /// Send a request to `run_id`. Returns `Ok(true)` if a dormant run was lazily resumed.
+    fn send_request(&self, run_id: &str, request: Request) -> Result<bool, RequestError>;
+    /// Request graceful shutdown of the WebUI server and all active runs.
+    fn shutdown_server(&self);
+    fn wake_all_readers(&self);
 }

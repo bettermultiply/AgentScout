@@ -1,6 +1,6 @@
 use super::{
     ledger::LedgerReader,
-    observation::{ObservationEvent, StateEventSet},
+    observation::{ObservationContent, ObservationEvent, StateEventSet},
     system_log::SystemLog,
 };
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,19 @@ impl UiProjection {
     pub fn connected(&self) -> bool {
         self.reader.connected()
     }
+    pub fn latest_run_status(&self) -> Option<(bool, bool)> {
+        let mut cache = self.cache.lock().unwrap();
+        let after = cache.last().map(|e| e.sequence).unwrap_or(0);
+        if self.reader.sequence() > after
+            && let Ok(more) = self.reader.read_saved_after(after)
+        {
+            cache.extend(more);
+        }
+        cache.iter().rev().find_map(|event| match &event.content {
+            ObservationContent::RunStatus { ready, running, .. } => Some((*ready, *running)),
+            _ => None,
+        })
+    }
     pub fn warnings(&self) -> Vec<String> {
         self.log
             .as_ref()
@@ -63,7 +76,7 @@ impl UiProjection {
     pub fn events_after(&self, sequence: u64) -> Result<Vec<ObservationEvent>, String> {
         self.reader.events_after(sequence)
     }
-    pub(crate) fn wake_readers(&self) {
+    pub fn wake_readers(&self) {
         self.reader.wake_readers();
     }
     pub(crate) fn events_after_until(
