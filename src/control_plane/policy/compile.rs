@@ -190,6 +190,14 @@ pub(super) struct EffectOptions {
     pub(super) fs_read: Option<crate::protocol::contract::DomainEffect>,
     pub(super) fs_write: Option<crate::protocol::contract::DomainEffect>,
     pub(super) net_access: Option<crate::protocol::contract::DomainEffect>,
+    pub(super) fs_retry: Option<FilesystemRetry>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FilesystemRetry {
+    pub max_retries: u32,
+    pub timeout_ms: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -963,6 +971,10 @@ impl CompiledPolicy {
 
     pub(crate) fn extent_inputs(&self, rule: &str) -> &[String] {
         self.binding(Decision::Extent, Some(rule)).map_or(&[], Binding::inputs)
+    }
+
+    pub(crate) fn filesystem_retry(&self, rule: Option<&str>) -> Option<FilesystemRetry> {
+        effect_options(self.binding(Decision::Effect, rule)).0.fs_retry
     }
 
     pub(crate) fn domain_effect_rules(&self, rule: Option<&str>) -> DomainEffectRules {

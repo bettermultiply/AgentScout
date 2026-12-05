@@ -119,6 +119,58 @@ test('control framing and execution output use independent ASC-Proxy connections
     assert.deepEqual(output,['partial']);await proxy.cancel('branch');assert.equal(cancelled,true);await proxy.close();
 });
 
+test('blocked exec waits for a new attempt and confirms only after retry in the receiving environment', {timeout: 3000}, async t=>{
+    const root = tempRoot('asc-proxy-retry-');
+    const address = root + '/execution.sock';
+    const requests = [];
+    const sockets = new Set();
+    const server = createServer(socket=>{
+        sockets.add(socket);
+        socket.on('close', ()=>sockets.delete(socket));
+        void receive(socket, async (request, body)=>{
+            requests.push({request, body});
+            if (request.command === 'confirm') {
+                await writeExecution(socket, {event:'confirmed'});
+            } else {
+                await writeExecution(socket, {event:'accepted'});
+                const identity = {action_id:request.action_id, attempt_id:request.attempt_id};
+                const terminal = request.environment_id === 'candidate'
+                    ? {status:'failed', effect_blocked:{...identity, rule_epoch:1, domain:'fs_write', path:'/x', match_kind:'path', retryable:true}}
+                    : {status:'succeeded', exit_code:0};
+                await writeExecution(socket, {event:'terminal', ...identity, ...terminal});
+            }
+            socket.end();
+        });
+    });
+    await new Promise(resolve=>server.listen(address, resolve));
+    t.after(async ()=>{
+        for (const socket of sockets) socket.destroy();
+        await new Promise(resolve=>server.close(resolve));
+        await rm(root, {recursive:true, force:true});
+    });
+    const proxy = new AscProxy();
+    const bind = environment_id=>proxy.bind('branch', {transport:'unix-json-lines', address, environment_id});
+    bind('candidate');
+    let reported;
+    const blocked = new Promise(resolve=>{ reported = resolve; });
+    proxy.effectReport = async event=>{ if (event.message === 'effect_blocked') reported(event); };
+    const result = proxy.operation('branch', 'tool', 'exec', {command:'cat', input:Buffer.from([0,255,10])}, {});
+    const report = await blocked;
+    assert.deepEqual(requests.map(({request})=>request.command), ['execute']);
+    bind('receiving');
+    proxy.resolveEffectBlock({branch_id:'branch', action_id:report.action_id,
+        blocked_attempt_id:report.attempt_id, attempt_id:'retry-attempt', expires_at_ms:Date.now()+2000});
+    assert.deepEqual(await result, {exit_code:0});
+    assert.deepEqual(requests.map(({request})=>request.command), ['execute','execute','confirm']);
+    assert.deepEqual(requests[0].body, Buffer.from([0,255,10]));
+    assert.equal(requests[1].body, undefined);
+    assert.equal(requests[1].request.arguments.command, 'cat');
+    assert.equal(requests[1].request.retry_environment, 'candidate');
+    assert.equal(requests[1].request.retry_of, report.attempt_id);
+    assert.equal(requests[1].request.environment_id, 'receiving');
+    assert.equal(requests[2].request.environment_id, 'receiving');
+});
+
 test('branch drain follows an active-operation cancel rejection',async t=>{
     const root=tempRoot('asc-proxy-'),commands=[];let active;
     const server=createServer(socket=>receive(socket,request=>{

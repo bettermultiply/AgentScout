@@ -26,11 +26,14 @@ struct HolderProcess {
     /// Pins the inode until the last namespace sweep so it cannot match a reused namespace.
     namespace_fd: Option<OwnedFd>,
     cgroup_path: Option<PathBuf>,
+    control: Option<std::os::unix::net::UnixStream>,
+    mount_ids: Vec<u64>,
 }
 
 static NEXT_PROCESS_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Processes {
+    pub(super) intercept: Option<super::intercept::Instance>,
     freeze: FreezeMechanism,
     cgroup_root: Option<PathBuf>,
     processes: Mutex<HashMap<String, HolderProcess>>,
@@ -49,8 +52,26 @@ impl Processes {
         Self::empty(freeze, cgroup_root)
     }
 
+    pub(super) fn with_instance(intercept: super::intercept::Instance) -> Self {
+        let root = intercept
+            .root()
+            .filter(|path| path.join("cgroup.freeze").exists());
+        let freeze = if root.is_some() {
+            FreezeMechanism::Cgroup
+        } else {
+            FreezeMechanism::ProcessGroup
+        };
+        Self {
+            intercept: Some(intercept),
+            freeze,
+            cgroup_root: root,
+            processes: Mutex::default(),
+        }
+    }
+
     fn empty(freeze: FreezeMechanism, cgroup_root: Option<PathBuf>) -> Self {
         Self {
+            intercept: None,
             freeze,
             cgroup_root,
             processes: Mutex::new(HashMap::new()),
@@ -74,6 +95,108 @@ impl Processes {
     #[cfg(test)]
     pub fn new_process_group() -> Self {
         Self::empty(FreezeMechanism::ProcessGroup, None)
+    }
+
+    pub fn command_cgroup(
+        &self,
+        id: &str,
+        command: u64,
+    ) -> Result<Option<(PathBuf, PathBuf)>, BackendError> {
+        let processes = self.processes.lock().map_err(error)?;
+        let Some(environment) = processes.get(id).and_then(|p| p.cgroup_path.as_ref()) else {
+            return Ok(None);
+        };
+        if !environment.join("cgroup.kill").exists() {
+            return Ok(None);
+        }
+        let path = environment.join("cmds").join(format!("cmd-{command}"));
+        fs::create_dir(&path).map_err(error)?;
+        Ok(Some((path, environment.join("bg"))))
+    }
+
+    pub fn request(&self, id: &str) -> Result<std::os::unix::net::UnixStream, BackendError> {
+        let processes = self.processes.lock().map_err(error)?;
+        let control = processes
+            .get(id)
+            .and_then(|process| process.control.as_ref())
+            .ok_or_else(|| BackendError::new("holder control channel is unavailable"))?;
+        let control = control.try_clone().map_err(error)?;
+        drop(processes);
+        crate::runtime::holder_control::request(&control).map_err(error)
+    }
+
+    pub fn bind_policy(
+        &self,
+        id: &str,
+        epoch: u64,
+        rules: &crate::protocol::contract::DomainEffectRules,
+    ) -> Result<(), BackendError> {
+        let policy = super::intercept::rules::CompiledPolicy::compile(rules, self.mount_ids(id)?)
+            .map_err(error)?;
+        self.send_policy(id, epoch, &policy)
+    }
+
+    pub(super) fn send_policy(
+        &self,
+        id: &str,
+        epoch: u64,
+        policy: &super::intercept::rules::CompiledPolicy,
+    ) -> Result<(), BackendError> {
+        if !self.is_running(id)? {
+            return Ok(());
+        }
+        let mut socket = self.request(id)?;
+        let timeout = Some(std::time::Duration::from_secs(2));
+        socket.set_read_timeout(timeout).map_err(error)?;
+        socket.set_write_timeout(timeout).map_err(error)?;
+        let request: crate::runtime::execution_wire::Message = serde_json::json!({
+            "op": "bind_fs_policy", "policy": policy, "epoch": epoch,
+        })
+        .into();
+        request.write(&mut socket).map_err(error)?;
+        let reply =
+            crate::runtime::execution_wire::read(&mut std::io::BufReader::new(socket), false)
+                .map_err(error)?;
+        if reply.meta["exit_code"] != 0 {
+            return Err(BackendError::new(format!(
+                "holder policy update failed: {}",
+                reply.meta
+            )));
+        }
+        Ok(())
+    }
+
+    pub(super) fn publish_policy(
+        &self,
+        id: &str,
+        epoch: u64,
+        policy: &super::intercept::rules::CompiledPolicy,
+    ) -> Result<(), BackendError> {
+        if let Some(instance) = &self.intercept {
+            instance
+                .publish(id, self.cgroup_path(id)?.as_deref(), epoch, policy)
+                .map_err(error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cgroup_path(&self, id: &str) -> Result<Option<PathBuf>, BackendError> {
+        Ok(self
+            .processes
+            .lock()
+            .map_err(error)?
+            .get(id)
+            .and_then(|process| process.cgroup_path.clone()))
+    }
+
+    pub fn mount_ids(&self, id: &str) -> Result<Vec<u64>, BackendError> {
+        Ok(self
+            .processes
+            .lock()
+            .map_err(error)?
+            .get(id)
+            .map(|process| process.mount_ids.clone())
+            .unwrap_or_default())
     }
 
     pub fn freeze_mechanism(&self) -> FreezeMechanism {
@@ -138,7 +261,9 @@ impl Drop for Processes {
             }
         }
         self.stop_all();
-        if let Some(root) = &self.cgroup_root {
+        if self.intercept.is_none()
+            && let Some(root) = &self.cgroup_root
+        {
             let _ = fs::remove_dir(root);
         }
     }
@@ -191,6 +316,8 @@ mod tests {
                 namespace_fd: None,
                 init: None,
                 cgroup_path: None,
+                control: None,
+                mount_ids: Vec::new(),
             },
         );
         let fake_cgroup = tempfile::tempdir().unwrap();

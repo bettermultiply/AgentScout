@@ -10,7 +10,8 @@ export function operationBody(operation: string, args: Record<string, unknown>) 
         const key = operation === 'exec' ? 'input' : 'bytes';
         const bytes = args[key];
         if (!(bytes instanceof Uint8Array)) throw Error(`${key} must be bytes`);
-        parts = [bytes];
+        if (operation === 'exec' && bytes.byteLength > 32 * 1024 * 1024) throw Error('exec stdin exceeds the 32 MiB limit');
+        parts = [operation === 'exec' ? new Uint8Array(bytes) : bytes];
         delete metadata[key];
     } else if (operation === 'replace_text') {
         if (!Array.isArray(args.replacements)) throw Error('Replacements must be an array');

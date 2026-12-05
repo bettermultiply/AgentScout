@@ -138,6 +138,36 @@ pub struct DomainEffectRules {
     pub net_access: Option<DomainEffect>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectMatchKind {
+    Path,
+    Global,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EffectBlocked {
+    pub action_id: String,
+    pub attempt_id: String,
+    pub rule_epoch: u64,
+    pub domain: String,
+    pub path: Option<String>,
+    pub match_kind: EffectMatchKind,
+    pub retryable: bool,
+}
+
+impl EffectBlocked {
+    pub fn resolve(&self, rules: &DomainEffectRules) -> EffectMode {
+        match (self.match_kind, self.domain.as_str(), self.path.as_deref()) {
+            (EffectMatchKind::Path, "fs_read", Some(path)) => rules.resolve([EffectAccess::FsRead(path)]),
+            (EffectMatchKind::Path, "fs_write", Some(path)) => rules.resolve([EffectAccess::FsWrite(path)]),
+            (EffectMatchKind::Global, "fs_read", _) => rules.fs_read.as_ref().map_or(EffectMode::Allow, DomainEffect::upper_bound),
+            (EffectMatchKind::Global, "fs_write", _) => rules.fs_write.as_ref().map_or(EffectMode::Allow, DomainEffect::upper_bound),
+            _ => EffectMode::Deny,
+        }
+    }
+}
+
 pub enum EffectAccess<'a> {
     FsRead(&'a str),
     FsWrite(&'a str),
@@ -441,8 +471,22 @@ pub struct Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionIdentity {
+    pub branch_id: String,
+    pub action_id: String,
+    pub attempt_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EventPayload {
+    FirstWrite {
+        #[serde(flatten)]
+        identity: ExecutionIdentity,
+        cmd_id: u64,
+        rule_epoch: u64,
+        path: Option<String>,
+    },
     OperationStarted {
         operation: Operation,
     },

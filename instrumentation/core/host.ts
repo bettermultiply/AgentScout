@@ -1,4 +1,4 @@
-import { AscProxy, type ExecutionAccess } from './asc-proxy.ts';
+import { AscProxy, type EffectResolution, type ExecutionAccess } from './asc-proxy.ts';
 import { createInterposer } from './interposer.ts';
 import * as telemetry from './telemetry.ts';
 
@@ -93,6 +93,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
         void ascProxy.send({kind: 'message', payload: {...payload, message: 'phase_timing', task_id: taskId}});
     }
     ascProxy.phase = reportPhase;
+    ascProxy.effectReport = report;
 
     function report(payload: Record<string, unknown>): Promise<void> {
         const event = payload as Event;
@@ -274,6 +275,10 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                     if (previous !== undefined) continue;
                 }
 
+                if (command.command === 'resolve_effect_block') {
+                    ascProxy.resolveEffectBlock(command as unknown as EffectResolution);
+                    continue;
+                }
                 const id = command.command_id;
                 const old = id ? commands.get(id) : undefined;
                 if (old && old.serialized !== serialized) {
@@ -289,7 +294,10 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 const cancels = !old && !stale(command) && cancellationCommands.has(command.command);
                 // Release waits before draining work which may itself be waiting for them.
                 const resume = cancels ? ascProxy.cancelBinding(command.branch_id, command.command !== 'abort') : undefined;
-                if (cancels) driver.cancelPending(command.branch_id, command.command !== 'abort');
+                if (cancels) {
+                    ascProxy.cancelActions(command.branch_id);
+                    driver.cancelPending(command.branch_id, command.command !== 'abort');
+                }
                 const dispatch = async () => {
                     try {
                         return await telemetry.command(command.command, wire.payload.trace_context, () => apply(command));

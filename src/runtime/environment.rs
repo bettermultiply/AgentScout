@@ -174,11 +174,26 @@ fn atomic_write(
 }
 
 pub fn file_operation(operation: &str, args: &Value, body: Option<&Body>) -> io::Result<Message> {
+    file_operation_with_policy(operation, args, body, None)
+}
+
+#[doc(hidden)]
+pub fn file_operation_with_policy(
+    operation: &str,
+    args: &Value,
+    body: Option<&Body>,
+    snapshot: Option<(&crate::runtime::backends::filesystem::intercept::rules::CompiledPolicy, u64)>,
+) -> io::Result<Message> {
     validate_body(operation, args, body.map(Body::len))?;
     let path = args["path"]
         .as_str()
         .ok_or_else(|| invalid("path is required"))?;
     let path = Path::new(args["bound_cwd"].as_str().unwrap_or("/")).join(path);
+    if let Some((policy, epoch)) = snapshot {
+        if let Some(result) = file_policy(operation, args, &path, policy, epoch)? {
+            return Ok(result);
+        }
+    }
     if operation == "resolve_path" {
         return Ok(json!({"value":{"path":canonical_target(&path)?}}).into());
     }
@@ -326,6 +341,67 @@ pub fn file_operation(operation: &str, args: &Value, body: Option<&Body>) -> io:
         )?;
     }
     Ok(json!({"value":{"counts":counts,"changed":changed,"bytes_written":if changed{text.len()}else{0},"version":version(&std::fs::metadata(&path)?)}}).into())
+}
+
+/// Checks the host-supplied filesystem snapshot before performing a holder operation.
+#[doc(hidden)]
+pub fn file_policy(
+    operation: &str,
+    args: &Value,
+    path: &Path,
+    policy: &crate::runtime::backends::filesystem::intercept::rules::CompiledPolicy,
+    epoch: u64,
+) -> io::Result<Option<Message>> {
+    use crate::protocol::contract::EffectMode;
+    use crate::runtime::backends::filesystem::intercept::rules::mount_id;
+    let resolved = canonical_target(path)?;
+    let mut accesses = Vec::new();
+    match operation {
+        "read_file" | "list_directory" | "resolve_path" | "stat_path" => accesses.push((false, resolved)),
+        "write_file" | "replace_text" | "delete_file" | "move_file" => {
+            if operation == "replace_text" { accesses.push((false, resolved.clone())); }
+            if operation == "move_file" {
+                let source = args["source"].as_str().ok_or_else(|| invalid("source is required"))?;
+                let source = canonical_target(&Path::new(args["bound_cwd"].as_str().unwrap_or("/")).join(source))?;
+                accesses.extend([(false, source.clone()), (true, source)]);
+            }
+            if args["create_parents"] == true && matches!(operation, "write_file" | "move_file") {
+                for parent in resolved.ancestors().skip(1) {
+                    if parent.try_exists()? { break; }
+                    accesses.push((true, parent.to_owned()));
+                }
+            }
+            accesses.push((true, resolved));
+        }
+        _ => return Ok(None),
+    }
+    let mut strongest = None;
+    for (write, target) in accesses {
+        let mut mode = policy.mode(write, &target);
+        if write {
+            let mut id = None;
+            for ancestor in target.ancestors() {
+                match mount_id(ancestor) {
+                    Ok(mount) => { id = Some(mount); break; }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(e),
+                }
+            }
+            if !id.is_some_and(|id| policy.isolated_mnt_ids.contains(&id)) { mode = EffectMode::Deny; }
+        }
+        if mode != EffectMode::Allow && strongest.as_ref().is_none_or(|(current, _, _)| mode > *current) {
+            strongest = Some((mode, write, target));
+        }
+    }
+    Ok(strongest.map(|(mode, write, path)| {
+        let domain = if write { "fs_write" } else { "fs_read" };
+        let decision = json!({"domain": domain, "path": path.to_string_lossy(), "rule_epoch": epoch, "match_kind": "path", "retryable": false});
+        if mode == EffectMode::Block {
+            json!({"effect_blocked": decision}).into()
+        } else {
+            json!({"error":"filesystem access denied by policy","error_category":"permission_denied","policy_deny": decision}).into()
+        }
+    }))
 }
 
 fn read_text(source: &mut impl Read, length: u64) -> io::Result<String> {

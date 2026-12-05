@@ -5,7 +5,8 @@ use crate::protocol::contract::Acceptance;
 impl SpeculativeTree {
     pub fn handle_message(&mut self, message: AgentMessage) -> io::Result<Vec<AgentCommand>> {
         match message {
-            AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. } => Ok(Vec::new()),
+            AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. }
+            | AgentMessage::EffectBlocked { .. } | AgentMessage::EffectActionFinished { .. } => Ok(Vec::new()),
             AgentMessage::UiPromptRequested { .. }
             | AgentMessage::UiPromptCancelled { .. }
             | AgentMessage::UiNotification { .. }
@@ -956,6 +957,13 @@ impl SpeculativeTree {
         }
     }
 
+    fn record_full_promotion(&mut self, branch_id: &str) {
+        let previous_rule = self.branches[branch_id].chance_id.as_ref()
+            .and_then(|chance_id| self.chances.get(chance_id))
+            .and_then(|chance| chance.rule_name.clone());
+        self.pending_events.push(TreeEvent::FullPromotion { branch_id: branch_id.into(), previous_rule });
+    }
+
     fn apply_local_full_acceptance(
         &mut self,
         winner: &str,
@@ -973,6 +981,7 @@ impl SpeculativeTree {
             .chance_id
             .clone()
             .ok_or_else(|| invalid_input("missing inner Chance"))?;
+        self.record_full_promotion(winner);
         self.record_accepted_chance(winner, "Full acceptance applied within speculative parent")?;
         self.queue_settlement(winner, true)?;
 
@@ -1005,6 +1014,7 @@ impl SpeculativeTree {
         if old_authority == branch_id {
             return Ok(vec![]);
         }
+        self.record_full_promotion(branch_id);
         self.change_authority(branch_id)?;
         self.change_status(branch_id, BranchStatus::Promoted, "Agent promotion applied")?;
         let branch = self.branch_mut(branch_id)?;

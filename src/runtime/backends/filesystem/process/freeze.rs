@@ -141,23 +141,20 @@ impl Processes {
         self.stop(environment_id)?;
         if let Some(root) = &self.cgroup_root {
             let path = root.join(sanitize(environment_id));
-            let mut last = None;
-            for _ in 0..200 {
-                match fs::remove_dir(&path) {
-                    Ok(()) => return Ok(()),
-                    Err(value) if value.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                    Err(value) => {
-                        last = Some(value);
-                        std::thread::sleep(std::time::Duration::from_millis(5));
+            if path.join("cgroup.kill").exists() {
+                super::super::intercept::cgroup::remove_tree(&path).map_err(error)?;
+            } else {
+                for leaf in ["holder", "cmds", "bg", ""] {
+                    match fs::remove_dir(path.join(leaf)) {
+                        Ok(()) => (),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                        Err(failure) => return Err(error(failure)),
                     }
                 }
             }
-            if let Some(value) = last {
-                return Err(BackendError::new(format!(
-                    "failed to remove cgroup {}: {value}",
-                    path.display()
-                )));
-            }
+        }
+        if let Some(instance) = &self.intercept {
+            instance.release(environment_id, false).map_err(error)?;
         }
         Ok(())
     }

@@ -471,6 +471,16 @@ impl SpeculativeTree {
         Ok(id)
     }
 
+    pub(crate) fn effect_retry_allowed(&self, branch_id: &str) -> bool {
+        !self.is_stopping() && !self.task_finishing()
+            && self.branches.get(branch_id).is_some_and(|branch| {
+                !branch.status.is_discarded() && branch.execution_state.turn_active
+            })
+            && !self.pending_commands.values().any(|command| {
+                command.branch_id == branch_id && command.operation == CommandOperation::Abort
+            })
+    }
+
     pub(super) fn make_abort_command(&mut self, branch_id: &str) -> io::Result<AgentCommand> {
         let generation = self.branch(branch_id)?.generation;
         let command_id = self.register(branch_id, CommandOperation::Abort, None, generation)?;

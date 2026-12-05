@@ -23,6 +23,7 @@ export async function executeBash(proxy: Pick<AscProxy, 'operation'>, branch: st
         onOutput?.(output);
     });
     for (const decoder of Object.values(decoders)) output += decoder.end();
+    if (result.policy_denial) output += `\n${result.policy_denial}\n`;
     const details: BashDetails = {
         exitCode: result.exit_code,
         ...(result.subcommands !== undefined ? {subcommands: result.subcommands} : {}),

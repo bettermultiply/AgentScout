@@ -1,6 +1,6 @@
 # 文件系统 Backend 当前实现状态
 
-本文记录 `FilesystemBackend` 与环境进程实现的当前工程现状、已知偏差及复跑入口；设计契约见 [Runtime 设计](../design/runtime.md) 与 [Authority 物化](materialize-proposal.md)。
+本文记录 `FilesystemBackend` 与环境进程实现的当前工程现状、已知偏差及复跑入口。设计契约见 [Runtime 设计](../design/runtime.md)、[Authority 物化](materialize-proposal.md)和[文件系统执行期拦截与观测](fs-intercept.md)。
 
 ## 1. 已实现能力
 
@@ -19,7 +19,7 @@
 - **btrfs 同子卷布局**：每个挂载采用 `mounts/<hash>/volume/{upper,work}` 结构确保 `work → upper` copy-up 原子 `rename` 不报 `EXDEV`；启动与恢复校验结构及 `st_dev`，不兼容布局保留旧数据并报错。
 
 ### 执行宿主、冻结与 Live Mount Accept
-- **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内原生完成 `O_PATH` 预打开、`mount(2)`/`pivot_root` 装配，并监听 `cmd.sock` 并发执行命令（启动时经管道回传宿主可见 PID 及 mntns 供校验）。
+- **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内原生完成 `O_PATH` 预打开、`mount(2)`/`pivot_root` 装配。宿主通过继承的匿名控制套接字传入独立请求描述符。启动状态包含宿主可见 PID、mount namespace inode 和可写 overlay 实例的挂载 ID。
 - **Freeze / Thaw**：优先使用 cgroup v2 `cgroup.freeze`（支持 `clone3(CLONE_INTO_CGROUP)`），不可用时回退进程组 `SIGSTOP`/`SIGCONT` 并扫描该分支 mount namespace 内进程；fork/mark/accept 操作窗口内冻结活跃写者并报告 `writers_quiesced`。
 - **增量 `diff` 与可回滚 `accept`**：Part 执行路径级三方冲突检查。Full 吸收候选相对分叉基线的增量，保留权威环境独有的改动。回放可直接写未挂载的 upper，或用 `/proc/<holder_pid>/root` 和 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 更新 live mount。`state/replay-journal/` 支持失败后逆序回滚。
 - **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
@@ -33,6 +33,12 @@
 - 任务完成、取消或中止时排空受管写者并停止旧 holder，按 Authority 相对基准的增量最终视图（展开 `opaque`/`redirect`）经只读 overlay 内核视图导出受影响子树并逐路径写回宿主（通过 `O_PATH|O_NOFOLLOW` 固定目录 inode，不沿符号链接写越界）；首版属性变更支持权限位（保留普通文件既有 owner、xattr 与时间戳），失败保留已成功路径回执以支持幂等重试，成功后重建新 generation holder。
 
 ## 2. 已知偏差与未实现边界
+
+- **执行期文件拦截与观测**：`FilesystemBackend` 持有实例锁，按 cgroup、BPF pin、锁文件的顺序清理；启动时按同样顺序回收可取得旧锁的实例。全部 15 个钩子挂接、pin 和事件处理启动成功后才声明 `fs_intercept = true`；加载失败时保留原有执行路径及 `inotify` 写入记录。holder 装配或重建后，用新挂载 ID 发布 BPF 规则并同步 holder；结构化工具仍由 holder 执行规则。启用拦截时，`exec` 在进程凭据握手放行前登记命令状态，消费 BPF 事件并每 20 ms 兜底检查阻断，确认命令 cgroup 清空后才交付输出。`ASCOUT_ACTION_WRITES=1` 时，`exec` 的写入明细由 BPF 事件提供。[执行期规格](fs-intercept.md)
+- **Runtime 对接**：全局 `fs_intercept` 握手不再合并为跨后端的 OR；`BaseRuntime::fs_intercept_for` 可核验环境实际文件与 `exec` 路由的全部参与者。命令登记捕获规则绑定的分支及逻辑动作和尝试 ID，首次写经 Runtime 控制连接送达控制面，按环境与尝试去重并写入观测记录。`exec` 二进制输入单次请求上限为 32 MiB，终态输出仍由 Proxy 保留到 `Confirm`。
+- **执行期阻断与重跑**：启用文件拦截的 `exec` 在首次获准修改前命中 `block` 时，终止并清理旧尝试，丢弃其输出后报告阻断。Policy 可通过 `effect.fs_retry` 配置 `max_retries` 与 `timeout_ms`。全量晋升并完成规则绑定后，控制面按报告的路径或域全局上界复演。允许时登记新尝试，仍阻断时继续等待，拒绝、取消、淘汰或预算用尽时结束。Runtime 保留最多 32 MiB 的原始二进制 `stdin`，目标环境接管后仍可从偏移 0 通过只读描述符重放。普通退出可附 `policy_deny`。
+- **特权环境验证**：本机以 root 运行 `priv_fs_intercept_loads_and_enforces_production_hooks`，确认全部 15 个生产 eBPF LSM 钩子通过内核 verifier 并成功挂接，后端报告 `fs_intercept = true`。实测区外写入触发 `DENY`，隔离内受限写入触发 `BLOCK`。
+- **待验证的拦截路径**：命令 cgroup 清理和晋升重跑的完整链路仍需在特权环境验证。首次写事件已进入观测记录，Policy 直接消费该事件仍待接入。
 
 - **非原子重放**：live mount `accept` 与宿主物化均支持分步重放或回滚，但在写回窗口期并发读者可能观测到中间态；宿主物化失败保留已写部分供重试，不自动回滚宿主文件。
 - **非 cgroup 回退路径非原子**：无 cgroup v2 时，`freeze`/`thaw`/`stop` 回退到进程组信号并扫描该分支 mount namespace 内进程（可覆盖脱离进程组或新建 session 的后代），但 `/proc` 扫描本身非原子，极端竞态下不如 cgroup v2 `cgroup.freeze`/`cgroup.kill` 严格。

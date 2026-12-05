@@ -64,6 +64,58 @@ fn observations(tree: &mut SpeculativeTree) -> Vec<crate::control_plane::observa
 }
 
 #[test]
+fn execution_block_replays_the_reported_scope_only_after_full_promotion() {
+    use super::effect_retries::EffectRetries;
+
+    let (mut tree, root) = task();
+    tree.branches.get_mut("authority").unwrap().execution_state.turn_active = true;
+    let path = root.path().join("policy.yaml");
+    std::fs::write(root.path().join("decisions.py"), "").unwrap();
+    std::fs::write(&path, r#"version: 1
+language: python
+files: [decisions.py]
+fidelity: Best-effort
+select: {max_active_candidates: 1}
+rebalance: false
+effect:
+  fs_retry: {max_retries: 1, timeout_ms: 10000}
+  fs_write:
+    - {mode: block, path: /blocked}
+    - {mode: deny, path: /denied}
+rules: []
+"#).unwrap();
+    let policy = PolicyEngine::default().compile(&path).unwrap();
+    let mut retries = EffectRetries::default();
+    for (action, match_kind, path) in [
+        ("allow", "path", "/allowed"),
+        ("deny", "path", "/denied"),
+        ("wait", "path", "/blocked"),
+        ("global", "global", "/allowed"),
+    ] {
+        let report = serde_json::from_value(json!({"message":"effect_blocked", "branch_id":"authority",
+            "action_id":action, "attempt_id":"old", "domain":"fs_write", "path":path,
+            "match_kind":match_kind, "rule_epoch":1, "retryable":true, "elapsed_ms":0})).unwrap();
+        retries.report(&report, &tree, &policy, true);
+    }
+    let mut commands = Vec::new();
+    retries.progress(&tree, &policy, vec![], &mut commands);
+    assert!(commands.is_empty());
+    retries.progress(&tree, &policy, vec![("authority".into(), None)], &mut commands);
+    assert!(matches!(&commands[..], [
+        AgentCommand::ResolveEffectBlock { action_id: allow, attempt_id: Some(_), .. },
+        AgentCommand::ResolveEffectBlock { action_id: deny, status: Some(denied), .. },
+        AgentCommand::ResolveEffectBlock { action_id: global, status: Some(global_denied), .. },
+    ] if allow == "allow" && deny == "deny" && global == "global" && denied == "failed" && global_denied == "failed"));
+    commands.clear();
+    retries.progress(&tree, &policy, vec![], &mut commands);
+    assert!(commands.is_empty());
+    tree.branches.get_mut("authority").unwrap().execution_state.turn_active = false;
+    retries.progress(&tree, &policy, vec![], &mut commands);
+    assert!(matches!(&commands[..], [AgentCommand::ResolveEffectBlock { action_id, status: Some(status), .. }]
+        if action_id == "wait" && status == "cancelled"));
+}
+
+#[test]
 fn declarative_select_runs_without_python_and_custom_select_is_capped() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("policy.yaml");

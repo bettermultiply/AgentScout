@@ -113,9 +113,18 @@ effect:
   fs_read: allow
   fs_write: [{path: /protected, mode: deny}]
   net_access: [{domain: example.com, method: POST, mode: block}]
+  fs_retry: {max_retries: 1, timeout_ms: 30000}
 ```
 
-工具名按精确名称匹配；未命中工具表时，可调用同一对象中 `file` 与 `function` 指定的 Python 函数，返回 `{mode, reason?}`，否则采用 `default`。工具许可不能覆盖域约束。配置 `requires.runtime_features: [net_isolation]` 时，没有网络拦截能力的 Runtime 不得启动任务。处置动作、能力不足时的降级和晋升顺序见[效果管理设计](effect-management.md)。
+工具名按精确名称匹配；未命中工具表时，可调用同一对象中 `file` 与 `function` 指定的 Python 函数，返回 `{mode, reason?}`，否则采用 `default`。工具许可不能覆盖域约束。配置 `requires.runtime_features: [net_isolation]` 时，没有网络拦截能力的 Runtime 不得启动任务。
+
+`effect` 在执行前命中 `block` 时保留待执行调用。具备文件系统实时拦截能力时，执行中的命令在首次获准修改文件前命中 `block`，整条命令中止且丢弃尚未外发的输出。Policy 可启用晋升后自动重跑，由接收位置的规则重新裁决原阻断条件。已有获准修改时，后续 `block` 按 `deny` 拒绝该次访问，工具结果附上策略拒绝说明。
+
+`effect.fs_retry` 设置逻辑动作的最大重跑次数和总时限（毫秒）。候选规则可覆盖全局重跑配置，`max_retries: 0` 关闭重跑。总时限从首次执行起计，包含等待晋升的时间。
+
+命令级首次写信号按单次尝试去重，在首次获准真实文件修改时上报。它反映授予写许可的事实，文件变化是否成功或持久化须以其他结果判断。该信号独立于可选的 `action_writes` 工作区路径明细。
+
+处置动作、能力不足时的降级和晋升顺序见[效果管理设计](effect-management.md)。
 
 ### 2.6 `match` - 判断兼容或可接受
 

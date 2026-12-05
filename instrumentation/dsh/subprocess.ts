@@ -47,9 +47,10 @@ export default class AscSubprocessRuntime extends SubprocessRuntime {
             ? `test -f ${quote(command)} && test -x ${quote(command)} && realpath -- ${quote(command)}`
             : `p=$(type -P -- ${quote(command)}) && realpath -- "$p"`;
         const chunks: Buffer[] = [];
-        const { exit_code } = await operation(branch, 'exec', { command: lookup, env }, signal, event => {
+        const { exit_code, policy_denial } = await operation(branch, 'exec', { command: lookup, env }, signal, event => {
             if (event.stream === 'stdout') chunks.push(event.bytes);
         });
+        if (policy_denial) throw new ExecutionError(policy_denial, 'failed', 'permission_denied');
         if (exit_code !== 0) throw new SubprocessExecutableNotFoundError(`Executable not found: ${command}`);
         return Buffer.concat(chunks).toString('utf8').replace(/\n$/, '');
     }
@@ -79,8 +80,9 @@ export default class AscSubprocessRuntime extends SubprocessRuntime {
         const done: Promise<SubprocessOutcome> = operation(branch, 'exec', {
             command, cwd: runtimePath(branch, spec.cwd), env,
             input: typeof spec.stdio.stdin === 'object' ? Buffer.from(spec.stdio.stdin.data) : undefined,
-        }, signal, event => streams[event.stream]?.push(event.bytes)).then(({ exit_code }) => {
+        }, signal, event => streams[event.stream]?.push(event.bytes)).then(({ exit_code, policy_denial }) => {
             quiescent = true;
+            if (policy_denial) streams.stderr.push(Buffer.from(`\n${policy_denial}\n`));
             if (exit_code >= 0) return { exitCode: exit_code, signal: null };
             const name = Object.entries(constants.signals).find(([, value]) => value === -exit_code)?.[0];
             return { exitCode: null, signal: (name as NodeJS.Signals | undefined) ?? null };
