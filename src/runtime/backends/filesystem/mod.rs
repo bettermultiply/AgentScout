@@ -23,6 +23,8 @@ mod btrfs;
 mod config;
 mod copy;
 mod execution;
+#[doc(hidden)]
+pub mod intercept;
 mod layer;
 mod materialize;
 mod merge;
@@ -41,6 +43,7 @@ mod state;
 mod util;
 
 pub use config::{FilesystemConfig, FilesystemMechanism, ForkCost};
+pub use intercept::{FirstWriteSignal, FirstWriteSink};
 use copy::*;
 use layer::*;
 use merge::*;
@@ -75,6 +78,7 @@ pub struct FilesystemBackend {
     overlay_targets: Mutex<Option<Vec<PathBuf>>>,
     next_token: AtomicU64,
     delete_worker: Arc<DeleteWorker>,
+    intercept_policies: Arc<Mutex<HashMap<String, (u64, crate::protocol::contract::DomainEffectRules)>>>,
 }
 
 impl FilesystemBackend {
@@ -142,6 +146,7 @@ impl FilesystemBackend {
             overlay_targets: Mutex::new(None),
             next_token: AtomicU64::new(1),
             delete_worker: Arc::new(DeleteWorker::new(&config, false, false)),
+            intercept_policies: Arc::default(),
         };
         let overlay_ok = probe.probe_overlay();
         let (btrfs_ok, fast_delete) = if overlay_ok && !config.force_overlay {
@@ -194,7 +199,7 @@ impl FilesystemBackend {
         ));
         let backend = Self {
             _state_directory_lock: directory_lock,
-            process: Arc::new(crate::runtime::backends::filesystem::process::Processes::new()),
+            process: Arc::new(process::Processes::with_instance(intercept::Instance::new(&config.state_directory, overlay_ok).map_err(error)?)),
             holder_starts: Mutex::default(),
             launches: Mutex::default(),
             config,
@@ -213,6 +218,7 @@ impl FilesystemBackend {
             overlay_targets: Mutex::new(None),
             next_token: AtomicU64::new(1),
             delete_worker,
+            intercept_policies: Arc::default(),
         };
         fs::create_dir_all(backend.environments_root()).map_err(error)?;
         fs::create_dir_all(backend.snapshots_root()).map_err(error)?;
@@ -233,6 +239,14 @@ impl FilesystemBackend {
             );
         }
         Ok(backend)
+    }
+
+    pub fn set_first_write_sink(&self, sink: Option<FirstWriteSink>) {
+        if let Some(instance) = &self.process.intercept { instance.set_sink(sink); }
+    }
+
+    fn fs_intercept(&self) -> bool {
+        self.process.intercept.as_ref().is_some_and(intercept::Instance::enabled)
     }
 
     pub fn mechanism(&self) -> FilesystemMechanism {

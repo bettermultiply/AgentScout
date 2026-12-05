@@ -5,22 +5,15 @@ use crate::runtime::execution_wire::{self as wire, Body, Message};
 use crate::runtime::backends::filesystem::process::Processes;
 use serde_json::json;
 use std::io::BufReader;
-use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-fn request(socket: &Path, value: serde_json::Value) -> serde_json::Value {
+fn request(socket: UnixStream, value: serde_json::Value) -> serde_json::Value {
     request_message(socket, value.into())
 }
 
-fn request_message(socket: &Path, message: Message) -> serde_json::Value {
-    let directory = fs::File::open(socket.parent().unwrap()).unwrap();
-    let mut stream = UnixStream::connect(format!(
-        "/proc/self/fd/{}/cmd.sock",
-        directory.as_raw_fd()
-    ))
-    .unwrap();
+fn request_message(mut stream: UnixStream, message: Message) -> serde_json::Value {
     message.write(&mut stream).unwrap();
     let mut reader = BufReader::new(stream);
     loop {
@@ -31,7 +24,7 @@ fn request_message(socket: &Path, message: Message) -> serde_json::Value {
     }
 }
 
-fn success(socket: &Path, command: &str) {
+fn success(socket: UnixStream, command: &str) {
     let result = request(socket, json!({"op":"exec","command":command,"cwd":"/app"}));
     assert_eq!(result["exit_code"], 0, "{command}: {result}");
 }
@@ -73,14 +66,8 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     assert!(backend.usable, "native overlay probe failed");
     backend.establish(&BackendContext::new("authority")).unwrap();
     let authority = launch(&backend, "authority", &workspace);
-    let socket = |environment: &str| {
-        root.path()
-            .join("state/holder-sockets")
-            .join(environment)
-            .join("cmd.sock")
-    };
 
-    success(&socket("authority"), "printf parent > /app/from-parent");
+    success(authority.request("authority").unwrap(), "printf parent > /app/from-parent");
     assert!(!workspace.join("from-parent").exists());
     backend
         .fork("authority", "candidate", &[PathScope::Workspace])
@@ -88,14 +75,14 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     let candidate = launch(&backend, "candidate", &workspace);
 
     success(
-        &socket("candidate"),
+        candidate.request("candidate").unwrap(),
         "test \"$(cat /app/from-parent)\" = parent",
     );
-    success(&socket("authority"), "printf later > /app/later");
-    success(&socket("candidate"), "test ! -e /app/later");
+    success(authority.request("authority").unwrap(), "printf later > /app/later");
+    success(candidate.request("candidate").unwrap(), "test ! -e /app/later");
 
     let input = request_message(
-        &socket("candidate"),
+        candidate.request("candidate").unwrap(),
         Message {
             meta: json!({"op":"exec","command":"cat > /app/input.txt","cwd":"/app"}),
             body: Some(Body::bytes(b"hello".to_vec())),
@@ -103,23 +90,23 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     );
     assert_eq!(input["exit_code"], 0);
     success(
-        &socket("candidate"),
+        candidate.request("candidate").unwrap(),
         "test \"$(cat /app/input.txt)\" = hello",
     );
 
     let start = Instant::now();
     let slow = std::thread::spawn({
-        let socket = socket("candidate");
+        let socket = candidate.request("candidate").unwrap();
         move || {
             let result = request(
-                &socket,
+                socket,
                 json!({"op":"exec","command":"sleep 0.35; echo slow","cwd":"/app"}),
             );
             assert_eq!(result["exit_code"], 0);
             Instant::now() - start
         }
     });
-    success(&socket("candidate"), "echo fast");
+    success(candidate.request("candidate").unwrap(), "echo fast");
     let fast_at = start.elapsed();
     let slow_at = slow.join().unwrap();
     assert!(
@@ -129,7 +116,7 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
 
     let pid_file = probe.join("background.pid");
     success(
-        &socket("candidate"),
+        candidate.request("candidate").unwrap(),
         &format!("sleep 10 & echo $! > '{}'", pid_file.display()),
     );
     let pid: i32 = fs::read_to_string(&pid_file)
@@ -137,19 +124,19 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
         .trim()
         .parse()
         .unwrap();
-    success(&socket("candidate"), &format!("kill -0 {pid}"));
+    success(candidate.request("candidate").unwrap(), &format!("kill -0 {pid}"));
 
-    let drained = request(&socket("candidate"), json!({"op":"drain","cancel":true}));
+    let drained = request(candidate.request("candidate").unwrap(), json!({"op":"drain","cancel":true}));
     assert_eq!(drained["exit_code"], 0, "{drained}");
     let alive = request(
-        &socket("candidate"),
+        candidate.request("candidate").unwrap(),
         json!({"op":"exec","command":format!("awk '{{ exit ($3 == \"Z\") }}' /proc/{pid}/stat"),"cwd":"/app"}),
     );
     assert_ne!(
         alive["exit_code"], 0,
         "completed command's background writer must stop before drain confirms"
     );
-    success(&socket("candidate"), "echo holder remains available");
+    success(candidate.request("candidate").unwrap(), "echo holder remains available");
 
     candidate.stop("candidate").unwrap();
     candidate.cleanup("candidate").unwrap();

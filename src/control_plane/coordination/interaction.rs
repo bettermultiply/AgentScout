@@ -10,6 +10,7 @@ pub(crate) struct Interaction {
     command_catalog: Option<Value>,
     ui_commands: Vec<AgentCommand>,
     pub(super) observations: Vec<ObservationContent>,
+    pub(super) full_promotions: Vec<(String, Option<String>)>,
 }
 
 impl Interaction {

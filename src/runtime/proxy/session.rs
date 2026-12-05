@@ -52,11 +52,24 @@ impl RuntimeProxy {
         let shared = Arc::new(Shared {
             commands: Some(commands::Commands::start(self.runtime.clone())?),
             runtime: self.runtime.clone(),
-            out,
+            out: out.clone(),
             queues: Mutex::new(HashMap::new()),
             seen: Mutex::new(Default::default()),
             known: Mutex::new(HashMap::new()),
         });
+        let first_write_out = out.clone();
+        self.runtime.set_first_write_sink(Some(Arc::new(move |signal| {
+            if let Some(identity) = signal.identity {
+                let _ = first_write_out.send(AdapterMessage::Event(Event {
+                    environment_id: signal.environment_id,
+                    request_id: None,
+                    payload: EventPayload::FirstWrite {
+                        identity, cmd_id: signal.cmd_id, rule_epoch: signal.rule_epoch,
+                        path: signal.path.map(|path| path.to_string_lossy().into_owned()),
+                    },
+                }));
+            }
+        })));
         shared.clone().start_state_watcher();
 
         loop {
@@ -78,6 +91,7 @@ impl RuntimeProxy {
         if let Some(commands) = &shared.commands {
             commands.stop();
         }
+        self.runtime.set_first_write_sink(None);
         Ok(())
     }
 }

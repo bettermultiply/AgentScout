@@ -497,7 +497,6 @@ pub(super) fn spawn_holder_command(
     env: BTreeMap<String, String>,
     process: process::Processes,
 ) -> (RunningCommand, u32, u64) {
-    use std::os::fd::AsRawFd;
     let launch = AgentLaunch {
         command: "/bin/bash".into(),
         args: Vec::new(),
@@ -510,9 +509,7 @@ pub(super) fn spawn_holder_command(
     let fragment = backend.holder_fragment(&context, &launch).unwrap();
     process.launch_holder(&context, &fragment).unwrap();
     let handle = process.process_handle(environment_id).unwrap();
-    let (directory, _) = fragment.holder_bind.unwrap();
-    let directory = fs::File::open(directory).unwrap();
-    let mut socket = std::os::unix::net::UnixStream::connect(format!("/proc/self/fd/{}/cmd.sock", directory.as_raw_fd())).unwrap();
+    let mut socket = process.request(environment_id).unwrap();
     let request: crate::runtime::execution_wire::Message = serde_json::json!({
         "op": "exec", "command": script, "cwd": fragment.chdir, "env": env,
     }).into();

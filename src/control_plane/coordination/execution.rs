@@ -1,3 +1,4 @@
+use super::effect_retries::EffectRetries;
 use super::interaction::Interaction;
 use super::session::{self, Prepared, Session};
 use super::{ControlActions, ControlResult, SpeculationCoordinator};
@@ -265,7 +266,7 @@ impl<'a> Execution<'a> {
         policy: &CompiledPolicy,
         capabilities: &RuntimeCapabilities,
     ) -> Result<(agent::Connection, Vec<AgentCommand>), Box<dyn std::error::Error>> {
-        let command = session::start(tree, runtime, launch, policy)?;
+        let command = session::start(tree, runtime, launch, policy, capabilities)?;
         let connection = listener.accept("agent", Duration::from_secs(30), policy.has_speculation_rules())?;
         policy.confirm_models(&connection.models)?;
         let commands = session::connected(tree, policy, capabilities, command)?;
@@ -531,6 +532,9 @@ pub(crate) fn project_tree_events(tree: &mut SpeculativeTree, interaction: &mut 
                     interaction.reveal_prompts(&branch_id);
                 }
             }
+            TreeEvent::FullPromotion { branch_id, previous_rule } => {
+                interaction.full_promotions.push((branch_id, previous_rule));
+            }
             TreeEvent::SessionInterrupted { branch_id, reason } => {
                 interaction.cancel_ui_prompts(branch_id.as_deref(), reason);
             }
@@ -587,16 +591,17 @@ struct Task<'a, 'b> {
     draining: bool,
     delivery_failed: bool,
     control: Session,
+    effect_retries: EffectRetries,
+    first_writes: std::collections::HashSet<(String, String)>,
 }
 
 impl<'a> Task<'a, '_> {
     fn next_event(&self, receiver: &mpsc::Receiver<Event>) -> io::Result<Event> {
         let disconnected = || io::Error::other("Control event channel disconnected");
-        let deadline = self.tree.next_deadline();
-        match deadline {
-            Some(deadline) => match receiver
-                .recv_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())))
-            {
+        let tree_wait = self.tree.next_deadline().map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms())));
+        let retry_wait = self.effect_retries.deadline().map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        match tree_wait.into_iter().chain(retry_wait).min() {
+            Some(wait) => match receiver.recv_timeout(wait) {
                 Ok(event) => Ok(event),
                 Err(mpsc::RecvTimeoutError::Timeout) => Ok(Event::Timer),
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(disconnected()),
@@ -615,6 +620,11 @@ impl<'a> Task<'a, '_> {
             )?;
         }
         for event in runtime.drain_events() {
+            if let crate::protocol::contract::EventPayload::FirstWrite { identity, .. } = &event.payload {
+                if !self.first_writes.insert((event.environment_id.clone(), identity.attempt_id.clone())) {
+                    continue;
+                }
+            }
             self.record(json!({"source":"runtime","message":"runtime_event","event":event}))?;
         }
         Ok(())
@@ -773,7 +783,7 @@ impl<'a> Task<'a, '_> {
             })
     }
 
-    fn handle(&mut self, event: Event) -> io::Result<Option<ControlActions>> {
+    fn handle(&mut self, event: Event, policy: &CompiledPolicy) -> io::Result<Option<ControlActions>> {
         let mut actions = match event {
             Event::Interaction(request, reply) => {
                 let result = self.execution.interaction_request(self.tree, request);
@@ -833,6 +843,7 @@ impl<'a> Task<'a, '_> {
                         return Ok(Some(self.progress(actions)?));
                     }
                 };
+                self.effect_retries.report(&message, self.tree, policy, self.capabilities.effect_protection.fs_intercept);
                 let actions = match &message {
                     AgentMessage::UiPromptRequested { .. }
                     | AgentMessage::UiPromptCancelled { .. }
@@ -869,6 +880,8 @@ impl<'a> Task<'a, '_> {
             }
         };
         actions = self.progress(actions)?;
+        let promoted = std::mem::take(&mut self.execution.interaction.full_promotions);
+        self.effect_retries.progress(self.tree, policy, promoted, &mut actions.commands);
         Ok(Some(actions))
     }
 
@@ -963,6 +976,8 @@ impl Execution<'_> {
             draining: false,
             delivery_failed: false,
             control: Session::new(),
+            effect_retries: EffectRetries::default(),
+            first_writes: Default::default(),
         };
         let result = thread::scope(|scope| {
             let completed = events.clone();
@@ -1030,9 +1045,9 @@ impl Execution<'_> {
                         let span =
                             tracing::info_span!(target: "ascout_otel", "ascout.agent.receive");
                         telemetry::parent(&span, context.clone());
-                        span.in_scope(|| task.handle(event))
+                        span.in_scope(|| task.handle(event, policy))
                     } else {
-                        task.handle(event)
+                        task.handle(event, policy)
                     };
                     let mut cleanup = if handled.is_err() {
                         task.tree.discard_undispatched(checkpoint)
@@ -1144,6 +1159,7 @@ fn queue_deliveries(
                 | AgentCommand::StartBranch { .. }
                 | AgentCommand::Prompt { .. }
                 | AgentCommand::ResolvePending { .. }
+                | AgentCommand::ResolveEffectBlock { attempt_id: Some(_), .. }
         ) {
             pending.push((branch.to_owned(), token.clone()));
         }

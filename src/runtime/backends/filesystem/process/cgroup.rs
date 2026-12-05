@@ -17,7 +17,7 @@ pub(super) fn probe_cgroup_root() -> Option<PathBuf> {
         .trim();
     let root = PathBuf::from("/sys/fs/cgroup").join(path.trim_start_matches('/'));
     let candidate = root.join(format!(
-        "ascout-process-{}-{}",
+        "ascout-inst-{}-{}",
         std::process::id(),
         NEXT_PROCESS_ID.fetch_add(1, Ordering::SeqCst)
     ));

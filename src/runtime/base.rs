@@ -25,6 +25,7 @@ pub struct BaseRuntime {
     /// 部分创建失败时仅保留仍持有资源的参与者。清理后保留记录以解释最终状态。
     participants: Mutex<HashMap<String, Vec<String>>>,
     coordination: Arc<Coordination>,
+    effect_branches: Mutex<HashMap<String, String>>,
 }
 
 pub(super) struct ExecutionAdmission {
@@ -50,6 +51,7 @@ impl BaseRuntime {
             lifecycle: Arc::new(Lifecycle::default()),
             agent_supervisor: AgentSupervisor::default(),
             participants: Mutex::new(HashMap::new()),
+            effect_branches: Mutex::default(),
         }
     }
 
@@ -68,6 +70,7 @@ impl BaseRuntime {
             lifecycle: Arc::new(Lifecycle::default()),
             agent_supervisor: AgentSupervisor::default(),
             participants: Mutex::new(HashMap::new()),
+            effect_branches: Mutex::default(),
         })
     }
 
@@ -631,7 +634,9 @@ impl BaseRuntime {
     pub fn cleanup_environment(&self, context: &BackendContext) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Cleanup)?;
         self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
-        self.cleanup_all(context)
+        self.cleanup_all(context)?;
+        self.effect_branches.lock().unwrap().remove(&context.environment_id);
+        Ok(())
     }
 
     fn cleanup_all(&self, context: &BackendContext) -> Result<(), BackendError> {
@@ -756,11 +761,35 @@ impl BaseRuntime {
                 connection.backend.bind_effect_rules(context, branch_id, rules)?;
             }
         }
+        self.effect_branches.lock().unwrap().insert(context.environment_id.clone(), branch_id.to_owned());
         Ok(())
     }
 
+    pub(super) fn set_first_write_sink(&self, sink: Option<super::backends::filesystem::FirstWriteSink>) {
+        for connection in &self.connections {
+            connection.backend.set_first_write_sink(sink.clone());
+        }
+    }
+
+    pub fn fs_intercept_for(&self, context: &BackendContext) -> bool {
+        self.selected_existing(context, BackendOperation::EnvironmentOperation)
+            .is_ok_and(|(connections, _)| super::capabilities::has_fs_intercept(connections))
+    }
+
     pub fn capabilities(&self) -> RuntimeCapabilities {
-        super::capabilities::merged_capabilities(&self.connections)
+        let mut capabilities = super::capabilities::merged_capabilities(&self.connections);
+        // The handshake is global; it may only promise interception if every
+        // possible environment-operation route supports it.
+        let routes: Vec<_> = std::iter::once(&self.policy.default)
+            .chain(self.policy.routes.iter().filter(|route| matches!(route.operation,
+                None | Some(BackendOperation::EnvironmentOperation | BackendOperation::ExecuteTool)))
+                .map(|route| &route.backends))
+            .filter(|ids| !ids.is_empty())
+            .collect();
+        capabilities.effect_protection.fs_intercept = !routes.is_empty()
+            && routes.iter().all(|ids| super::capabilities::has_fs_intercept(self.connections.iter()
+                .filter(|connection| ids.contains(&connection.id))));
+        capabilities
     }
 
     pub fn registry(&self) -> &BackendRegistry {
@@ -877,7 +906,7 @@ impl BaseRuntime {
 
     pub(super) fn admit_execution(
         &self,
-        context: BackendContext,
+        mut context: BackendContext,
         generation: Option<u64>,
         cancel: &CancelHandle,
     ) -> Result<ExecutionAdmission, BackendError> {
@@ -886,6 +915,10 @@ impl BaseRuntime {
             .coordination
             .enter(&context.environment_id, generation, cancel)
             .map_err(BackendError::new)?;
+        context.execution_identity = context.execution_identity.take().and_then(|mut identity| {
+            identity.branch_id = self.effect_branches.lock().unwrap().get(&context.environment_id)?.clone();
+            Some(identity)
+        });
         Ok(ExecutionAdmission {
             _action: action,
             _operation: operation,

@@ -596,6 +596,7 @@ mod tests;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TreeEvent {
     Observation(ObservationContent),
+    FullPromotion { branch_id: String, previous_rule: Option<String> },
     SessionInterrupted {
         branch_id: Option<String>,
         reason: &'static str,

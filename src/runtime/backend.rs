@@ -10,6 +10,7 @@ use crate::runtime::launch_plan::LaunchFragment;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackendContext {
     pub operation_id: String,
+    pub execution_identity: Option<crate::protocol::contract::ExecutionIdentity>,
     /// Original product tool call when one tool performs multiple operations.
     pub tool_call_id: Option<String>,
     pub generation: u64,
@@ -247,6 +248,7 @@ impl BackendActionResult {
 }
 
 pub trait Backend: Send + Sync {
+    fn set_first_write_sink(&self, _sink: Option<super::backends::filesystem::FirstWriteSink>) {}
     fn bind_effect_rules(&self, _context: &BackendContext, _branch_id: &str, _rules: &crate::protocol::contract::DomainEffectRules) -> Result<(), BackendError> {
         Ok(())
     }
