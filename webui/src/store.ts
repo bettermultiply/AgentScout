@@ -35,6 +35,9 @@ export type ConnectionState =
   | 'closed'
   | 'error'
 
+export type UiTheme = 'dark' | 'light'
+export type TreeStyle = 'schematic' | 'organic'
+
 export interface DetailAnchor {
   kind: 'tool' | 'model'
   actionId: string | null
@@ -45,6 +48,10 @@ interface AppStore {
   uiPrompts: Record<string, UiPromptEvent>
   agentCommands: CommandsListedEvent | null
   notification: UiNotificationEvent | null
+  theme: UiTheme
+  toggleTheme: () => void
+  treeStyle: TreeStyle
+  setTreeStyle: (style: TreeStyle) => void
   treeGraph: TreeGraph
   treeTuning: TreeTuning
   treeFoldByTask: Record<string, TreeFoldState>
@@ -86,6 +93,7 @@ interface AppStore {
   selectTask: (taskId: string) => void
   selectAuthorityWindow: (branchId: string | null) => void
   setPanelOpen: (open: boolean) => void
+  selectBranch: (branchId: string | null, anchor?: DetailAnchor | null) => void
   openBranch: (branchId: string, anchor?: DetailAnchor | null) => void
   showTree: () => void
   dismissError: () => void
@@ -94,6 +102,30 @@ interface AppStore {
 let source: EventSource | null = null
 let generation = 0
 let started = false
+
+function readTheme(): UiTheme {
+  try {
+    const stored = window.localStorage.getItem('ascout.theme')
+    if (stored === 'light' || stored === 'dark') return stored
+  } catch {
+  }
+  return 'dark'
+}
+
+function applyThemeToDocument(theme: UiTheme): void {
+  if (typeof document === 'undefined') return
+  document.documentElement.classList.remove('dark', 'light')
+  document.documentElement.classList.add(theme)
+}
+
+function readTreeStyle(): TreeStyle {
+  try {
+    const stored = window.localStorage.getItem('ascout.treeStyle')
+    if (stored === 'organic' || stored === 'schematic') return stored
+  } catch {
+  }
+  return 'schematic'
+}
 
 function foldInteraction(
   state: Pick<AppStore, 'uiPrompts' | 'agentCommands' | 'notification'>,
@@ -153,6 +185,9 @@ function foldForTask(
   if (!key) return DEFAULT_TREE_FOLD
   return foldByTask[key] ?? DEFAULT_TREE_FOLD
 }
+
+const initialTheme = readTheme()
+applyThemeToDocument(initialTheme)
 
 export const useAppStore = create<AppStore>((set, get) => {
   let previousTask: TaskState | null = null
@@ -296,6 +331,12 @@ export const useAppStore = create<AppStore>((set, get) => {
     const selectedAuthorityBranchId =
       explicit && task?.branches[explicit] ? explicit : null
 
+    const prevBranchId = keepSelection ? get().selectedBranchId : null
+    const defaultBranchId =
+      prevBranchId && task?.branches[prevBranchId]
+        ? prevBranchId
+        : task?.authority ?? task?.branchOrder.at(-1) ?? null
+
     set({
       ...interaction,
       state,
@@ -303,14 +344,32 @@ export const useAppStore = create<AppStore>((set, get) => {
       selectedAuthorityBranchId,
       conversationVersions: {},
       ...(keepSelection
-        ? {}
-        : { panelView: 'tree' as const, selectedBranchId: null, detailAnchor: null }),
+        ? { selectedBranchId: defaultBranchId }
+        : { panelView: 'tree' as const, selectedBranchId: defaultBranchId, detailAnchor: null }),
       treeGraph: graphFor(state, selectedTaskId, get().treeTuning, get().treeFoldByTask, runId),
     })
   }
 
   return {
     uiPrompts: {}, agentCommands: null, notification: null,
+    theme: initialTheme,
+    toggleTheme() {
+      const next: UiTheme = get().theme === 'dark' ? 'light' : 'dark'
+      try {
+        window.localStorage.setItem('ascout.theme', next)
+      } catch {
+      }
+      applyThemeToDocument(next)
+      set({ theme: next })
+    },
+    treeStyle: readTreeStyle(),
+    setTreeStyle(style) {
+      try {
+        window.localStorage.setItem('ascout.treeStyle', style)
+      } catch {
+      }
+      set({ treeStyle: style })
+    },
     treeGraph: EMPTY_TREE_GRAPH,
     treeFoldByTask: {},
     treeTuning: (() => {
@@ -570,11 +629,18 @@ export const useAppStore = create<AppStore>((set, get) => {
         selectedTaskId === event.task_id &&
         get().treeGraph.latestNodeId === `branch:${event.branch_id}`
 
+      const prevSelectedBranch = get().selectedBranchId
+      const selectedBranchId =
+        prevSelectedBranch && task?.branches[prevSelectedBranch]
+          ? prevSelectedBranch
+          : task?.authority ?? task?.branchOrder.at(-1) ?? null
+
       set({
         ...foldInteraction(get(), event),
         state,
         selectedTaskId,
         selectedAuthorityBranchId,
+        selectedBranchId,
         conversationVersions,
         treeFoldByTask,
         treeGraph: skipTree
@@ -585,11 +651,12 @@ export const useAppStore = create<AppStore>((set, get) => {
 
     selectTask(taskId) {
       const { state, activeRunId } = get()
+      const task = state.tasks[taskId] ?? null
       set({
         selectedTaskId: taskId,
         selectedAuthorityBranchId: null,
         panelView: 'tree',
-        selectedBranchId: null,
+        selectedBranchId: task?.authority ?? task?.branchOrder.at(-1) ?? null,
         detailAnchor: null,
         treeGraph: graphFor(state, taskId, get().treeTuning, get().treeFoldByTask, activeRunId),
       })
@@ -610,10 +677,16 @@ export const useAppStore = create<AppStore>((set, get) => {
           : {
               panelOpen: false,
               panelView: 'tree',
-              selectedBranchId: null,
               detailAnchor: null,
             },
       )
+    },
+
+    selectBranch(branchId, anchor = null) {
+      set({
+        selectedBranchId: branchId,
+        detailAnchor: anchor,
+      })
     },
 
     openBranch(branchId, anchor = null) {
@@ -623,14 +696,13 @@ export const useAppStore = create<AppStore>((set, get) => {
       }
       set({
         selectedBranchId: branchId,
-        panelView: 'detail',
         panelOpen: true,
         detailAnchor: anchor,
       })
     },
 
     showTree() {
-      set({ panelView: 'tree', selectedBranchId: null, detailAnchor: null })
+      set({ panelView: 'tree', detailAnchor: null })
     },
 
     dismissError() {
