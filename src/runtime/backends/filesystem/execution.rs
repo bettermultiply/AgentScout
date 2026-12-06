@@ -321,12 +321,11 @@ impl FilesystemBackend {
                 .get("ASCOUT_ACTION_WRITES")
                 .is_some_and(|value| value == "1")
         });
-        let watcher =
-            if bpf.is_none() && matches!(operation, "exec" | "write_file" | "replace_text") {
-                launch.get(id).and_then(|(_, watch)| watch.clone())
-            } else {
-                None
-            };
+        let watcher = if bpf.is_none() && operation == "exec" {
+            launch.get(id).and_then(|(_, watch)| watch.clone())
+        } else {
+            None
+        };
         drop(launch);
         let (workspace, host, watch_scope) = {
             let state = self.lock()?;
@@ -340,12 +339,15 @@ impl FilesystemBackend {
                 let relative = workspace.strip_prefix(&mount.target).ok()?;
                 mount.base.as_ref().map(|base| base.join(relative))
             });
-            let watch_scope = watcher.as_ref().and_then(|_| {
-                let workspace = workspace.as_deref()?;
-                let mount = environment.mount_for_path(workspace)?;
-                let prefix = workspace.strip_prefix(&mount.target).ok()?;
-                Some((mount.upper.clone(), prefix.to_owned()))
-            });
+            let watch_scope = if watcher.is_some() {
+                environment
+                    .selected_mounts(&environment.scopes)?
+                    .into_iter()
+                    .map(|mount| (mount.upper, mount.target))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (workspace, host, watch_scope)
         };
         let mut socket = self.process.request(id)?;
@@ -381,6 +383,7 @@ impl FilesystemBackend {
             .ok_or_else(|| BackendError::new("invalid operation arguments"))?;
         fields.remove("_command_admission");
         fields.remove("_fs_intercept");
+        fields.insert("_record_writes".into(), Value::Bool(record));
         let deadline = request["timeout"]
             .as_f64()
             .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
@@ -412,7 +415,6 @@ impl FilesystemBackend {
                         cmd_id,
                         path,
                         bg,
-                        workspace.clone(),
                         record,
                         cancel.clone(),
                         deadline,
@@ -493,7 +495,7 @@ impl FilesystemBackend {
             result = command.finish(result, cancel);
             if result
                 .as_ref()
-                .is_ok_and(|message| message.meta.get("effect_blocked").is_none())
+                .is_ok_and(|message| message.meta.get("policy_deny").is_none())
             {
                 for event in buffered {
                     cancel.output_message(event)?;
@@ -518,6 +520,22 @@ impl FilesystemBackend {
                     path.display()
                 )));
             }
+        }
+        if let Ok(message) = &mut result
+            && let Some(epoch) = message
+                .meta
+                .as_object_mut()
+                .and_then(|fields| fields.remove("_first_write_epoch"))
+                .and_then(|epoch| epoch.as_u64())
+            && let Some(instance) = &self.process.intercept
+        {
+            instance.report_first_write(FirstWriteSignal {
+                environment_id: id.clone(),
+                identity: context.execution_identity.clone(),
+                cmd_id,
+                rule_epoch: epoch,
+                path: None,
+            });
         }
         if let Some(watcher) = watcher {
             let writes = watcher.lock().map_err(error)?.finish();

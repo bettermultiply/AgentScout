@@ -25,20 +25,18 @@
 - **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
 - **信号驱动后台清理与幂等持久化**：Discard 热路径通过 `O(1)` rename 至 trash，常驻后台线程信号驱动异步删除（启动时自动回收崩溃残留）；环境/快照元数据与操作记录经同文件系统临时文件原子发布，损坏的 `operations.json` 隔离为 `.corrupt-<pid>` 并失败关闭。
 
-### 按动作记录工作区写入
-- Policy 启用 `action_writes` 时，Linux 文件系统后端在沙箱外用 `inotify` 监听工作区所在 OverlayFS 挂载的 `upper`，不需要为监听增加 root 权限。关闭时不创建 `inotify` 实例或 watch。`exec`、`write_file` 和 `replace_text` 分别排空自己的事件窗口；新出现的目录补加 watch 并限量补扫。写入路径去重排序，原子写入同一动作中创建再重命名的临时源只报目标。
-- 监听限制为每个环境 1024 个目录，补扫和事件读取也有上限。队列溢出、目录来不及补扫、并行写入无法区分归属、或没有可用的 `upper` 时标为 `truncated`。不扫描 lower 或整个工作区，不包含其它挂载；动作之外的后台写入不是可靠的动作证据，动作内新目录中的瞬时文件也可能在补扫前消失。
+### 按动作记录已写文件路径
+
+- 启用 `action_writes` 后，结构化工具记录实际修改的路径。`exec` 在启用拦截时从 BPF 事件收集，回退时由沙箱外的 `inotify` 观察隔离挂载的 OverlayFS upper。两条路径均输出去重排序的沙箱内规范化绝对路径。
+- `inotify` 为每个被观察挂载最多监听 1024 个目录，补扫和事件读取也有上限。队列溢出、目录来不及补扫、并行写入无法归属或缺少可用 upper 时标为 `truncated`。新目录中的瞬时文件可能在补扫前消失。
 
 ### Authority 增量物化
 - 任务完成、取消或中止时排空受管写者并停止旧 holder，按 Authority 相对基准的增量最终视图（展开 `opaque`/`redirect`）经只读 overlay 内核视图导出受影响子树并逐路径写回宿主（通过 `O_PATH|O_NOFOLLOW` 固定目录 inode，不沿符号链接写越界）；首版属性变更支持权限位（保留普通文件既有 owner、xattr 与时间戳），失败保留已成功路径回执以支持幂等重试，成功后重建新 generation holder。
 
 ## 2. 已知偏差与未实现边界
 
-- **执行期文件拦截与观测**：`FilesystemBackend` 持有实例锁，按 cgroup、BPF pin、锁文件的顺序清理；启动时按同样顺序回收可取得旧锁的实例。全部 15 个钩子挂接、pin 和事件处理启动成功后才声明 `fs_intercept = true`；加载失败时保留原有执行路径及 `inotify` 写入记录。holder 装配或重建后，用新挂载 ID 发布 BPF 规则并同步 holder；结构化工具仍由 holder 执行规则。启用拦截时，`exec` 在进程凭据握手放行前登记命令状态，消费 BPF 事件并每 20 ms 兜底检查阻断，确认命令 cgroup 清空后才交付输出。`ASCOUT_ACTION_WRITES=1` 时，`exec` 的写入明细由 BPF 事件提供。[执行期规格](fs-intercept.md)
-- **Runtime 对接**：全局 `fs_intercept` 握手不再合并为跨后端的 OR；`BaseRuntime::fs_intercept_for` 可核验环境实际文件与 `exec` 路由的全部参与者。命令登记捕获规则绑定的分支及逻辑动作和尝试 ID，首次写经 Runtime 控制连接送达控制面，按环境与尝试去重并写入观测记录。`exec` 二进制输入单次请求上限为 32 MiB，终态输出仍由 Proxy 保留到 `Confirm`。
-- **执行期阻断与重跑**：启用文件拦截的 `exec` 在首次获准修改前命中 `block` 时，终止并清理旧尝试，丢弃其输出后报告阻断。Policy 可通过 `effect.fs_retry` 配置 `max_retries` 与 `timeout_ms`。全量晋升并完成规则绑定后，控制面按报告的路径或域全局上界复演。允许时登记新尝试，仍阻断时继续等待，拒绝、取消、淘汰或预算用尽时结束。Runtime 保留最多 32 MiB 的原始二进制 `stdin`，目标环境接管后仍可从偏移 0 通过只读描述符重放。普通退出可附 `policy_deny`。
-- **特权环境验证**：本机以 root 运行 `priv_fs_intercept_loads_and_enforces_production_hooks`，确认全部 15 个生产 eBPF LSM 钩子通过内核 verifier 并成功挂接，后端报告 `fs_intercept = true`。实测区外写入触发 `DENY`，隔离内受限写入触发 `BLOCK`。
-- **待验证的拦截路径**：命令 cgroup 清理和晋升重跑的完整链路仍需在特权环境验证。首次写事件已进入观测记录，Policy 直接消费该事件仍待接入。
+- **执行期文件拦截与观测**。全部 15 个钩子挂接、pin 和事件处理启动成功后，后端声明 `fs_intercept = true`。holder 装配或重建后，Runtime 按新挂载 ID 发布只读规则表并同步 holder。命令在进程凭据握手放行前登记，Runtime 消费写事件并每 20 ms 兜底检查是否需要清空命令 cgroup。首次写信号进入控制面观测记录。[执行期规格](fs-intercept.md)
+- **写结果暂存**。`fs_write: block` 允许命令在隔离层运行到结束，Instrumentation 暂存有写入的结果，直到分支全量晋升或淘汰。`fs_write: deny` 拒绝写入并杀掉命令。新版钩子的加载、cgroup 止损和晋升交付仍需特权验收。
 
 - **非原子重放**：live mount `accept` 与宿主物化均支持分步重放或回滚，但在写回窗口期并发读者可能观测到中间态；宿主物化失败保留已写部分供重试，不自动回滚宿主文件。
 - **非 cgroup 回退路径非原子**：无 cgroup v2 时，`freeze`/`thaw`/`stop` 回退到进程组信号并扫描该分支 mount namespace 内进程（可覆盖脱离进程组或新建 session 的后代），但 `/proc` 扫描本身非原子，极端竞态下不如 cgroup v2 `cgroup.freeze`/`cgroup.kill` 严格。

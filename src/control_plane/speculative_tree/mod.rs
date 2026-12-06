@@ -70,7 +70,7 @@ impl BranchStatus {
     pub fn is_decidable(self) -> bool {
         matches!(
             self,
-            Self::Running | Self::Finished | Self::Blocked(BlockedReason::EffectGate | BlockedReason::ExtentReached)
+            Self::Running | Self::Finished | Self::Blocked(BlockedReason::EffectGate | BlockedReason::EffectWriteHeld | BlockedReason::ExtentReached)
         )
     }
 
@@ -596,7 +596,7 @@ mod tests;
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum TreeEvent {
     Observation(ObservationContent),
-    FullPromotion { branch_id: String, previous_rule: Option<String> },
+    FullPromotion { branch_id: String },
     SessionInterrupted {
         branch_id: Option<String>,
         reason: &'static str,

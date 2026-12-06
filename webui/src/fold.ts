@@ -456,6 +456,7 @@ export function blockedReasonLabel(reason: BlockedReason): string {
       return '达到 extent'
     case 'rebalanced':
       return '被 rebalance 暂停'
+    case 'effect_write_held':
     case 'effect_gate':
       return 'effect 未放行'
   }

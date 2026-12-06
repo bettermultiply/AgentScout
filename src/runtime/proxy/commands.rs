@@ -23,12 +23,6 @@ enum Request {
         generation: u64,
         request_id: String,
         #[serde(default)]
-        attempt_id: Option<String>,
-        #[serde(default)]
-        retry_of: Option<String>,
-        #[serde(default)]
-        retry_environment: Option<String>,
-        #[serde(default)]
         action_id: Option<String>,
         operation_id: String,
         environment_id: String,
@@ -108,19 +102,6 @@ mod tests {
             action: BackendAction<'_>,
             cancel: &CancelHandle,
         ) -> Result<BackendActionResult, BackendError> {
-            if let BackendAction::EnvironmentOperation { operation: "exec", arguments } = &action {
-                use std::io::Read;
-                let mut input = Vec::new();
-                if let Some(body) = &arguments.body {
-                    body.reader().read_to_end(&mut input).unwrap();
-                }
-                let result = if arguments.meta["block"] == true {
-                    json!({"effect_blocked":{"retryable":true,"rule_epoch":1,"domain":"fs_write","path":"/x","match_kind":"path"}})
-                } else {
-                    json!({"exit_code":0,"input":input})
-                };
-                return Ok(BackendActionResult::Environment(result.into()));
-            }
             let BackendAction::InvokeTool { arguments, .. } = action else {
                 return Err(action.unsupported());
             };
@@ -158,32 +139,6 @@ mod tests {
             }
         }
     }
-    #[test]
-    fn blocked_retry_moves_retained_stdin_to_receiving_environment_once() {
-        let runtime = Arc::new(BaseRuntime::new("test", Arc::new(Fake::default())));
-        let source = runtime.create_environment(&BackendContext::default()).unwrap();
-        let target = runtime.create_environment(&BackendContext::default()).unwrap();
-        let commands = Commands::start(runtime).unwrap();
-        let initial = json!({"command":"execute","request_id":"req-1","operation_id":"action",
-            "attempt_id":"first","environment_id":source,"operation":"exec","arguments":{"block":true}});
-        let mut socket = UnixStream::connect(commands.access(&source).address).unwrap();
-        Message { meta: initial.clone(), body: Some(Body::bytes(vec![0, 255, 10])) }.write(&mut socket).unwrap();
-        let mut reader = BufReader::new(socket);
-        assert_eq!(wire::read(&mut reader, false).unwrap().meta["event"], "accepted");
-        let blocked = wire::read(&mut reader, false).unwrap().meta;
-        assert_eq!(blocked["effect_blocked"]["attempt_id"], "first");
-        let mut retry = json!({"command":"execute","request_id":"req-1","operation_id":"action",
-            "attempt_id":"second","retry_of":"first","retry_environment":source,
-            "environment_id":target,"operation":"exec","arguments":{}});
-        let events = call(&commands, &target, retry.clone());
-        assert_eq!(events.last().unwrap()["input"], json!([0, 255, 10]));
-        retry["request_id"] = json!("req-2");
-        retry["attempt_id"] = json!("third");
-        assert_eq!(call(&commands, &target, retry.clone())[0]["event"], "rejected");
-        retry["environment_id"] = json!(source);
-        assert_eq!(call(&commands, &source, retry)[0]["event"], "rejected");
-    }
-
     #[test]
     fn operation_identity_output_and_retirement_are_enforced() {
         let runtime = Arc::new(BaseRuntime::new("test", Arc::new(Fake::default())));
@@ -525,7 +480,6 @@ struct Entry {
     output: Mutex<Option<Replay>>,
     id: String,
     request: [u8; 32],
-    stdin: Mutex<Option<Body>>,
     cancel: CancelHandle,
     terminal: Mutex<Option<Message>>,
     ready: Condvar,
@@ -701,11 +655,6 @@ fn serve(
         );
     }
     let key = (environment.clone(), operation.clone());
-    if matches!(&request, Request::Execute { operation: Some(operation), .. } if operation == "exec")
-        && length.is_some_and(|length| length > 32 * 1024 * 1024)
-    {
-        return reject(&mut stream, &"exec stdin exceeds the 32 MiB limit");
-    }
     let body = match length
         .map(|length| wire::spool_body(&mut reader, length))
         .transpose()
@@ -715,19 +664,12 @@ fn serve(
     };
     let inbound = Message { meta, body };
     let fingerprint = inbound.fingerprint()?;
-    let mut body = inbound.body;
+    let body = inbound.body;
     if stopped.load(Ordering::Acquire) {
         return reject(&mut stream, &"Runtime is shutting down");
     }
     match request {
         Request::CancelEnvironment { .. } => {
-            for ((environment, _), entry) in &entries.lock().unwrap().entries {
-                if environment == &key.0 && entry.terminal.lock().unwrap().as_ref()
-                    .is_some_and(|terminal| terminal.meta["effect_blocked"]["retryable"] == true)
-                {
-                    entry.cancel.cancel();
-                }
-            }
             let context = BackendContext {
                 operation_id: key.1,
                 ..BackendContext::new(&key.0)
@@ -746,9 +688,6 @@ fn serve(
         Request::Execute {
             generation,
             request_id,
-            attempt_id,
-            retry_of,
-            retry_environment,
             action_id,
             tool,
             operation: environment_operation,
@@ -770,19 +709,15 @@ fn serve(
                     &json!({"event":"rejected","reason":"exactly one supported operation or declared tool is required"}),
                 );
             }
-            if action_id.as_ref().is_some_and(|id| id != &key.1)
-                || attempt_id.as_ref().is_some_and(String::is_empty)
-            {
-                return reject(&mut stream, &"invalid action or attempt identity");
+            if action_id.as_ref().is_some_and(|id| id != &key.1) {
+                return reject(&mut stream, &"invalid action identity");
             }
-            let attempt_id = attempt_id.unwrap_or_else(|| request_id.clone());
             let context = BackendContext {
                 environment_id: key.0.clone(),
                 operation_id: key.1.clone(),
                 execution_identity: Some(crate::protocol::contract::ExecutionIdentity {
                     branch_id: String::new(),
                     action_id: key.1.clone(),
-                    attempt_id: attempt_id.clone(),
                 }),
                 tool_call_id: context
                     .get("tool_call_id")
@@ -795,9 +730,6 @@ fn serve(
                     .map(str::to_owned),
                 ..Default::default()
             };
-            if retry_of.is_some() && !runtime.fs_intercept_for(&context) {
-                return reject(&mut stream, &"receiving Environment has no filesystem interception");
-            }
             let (entry, admission) = {
                 let mut table = entries.lock().unwrap();
                 if stopped.load(Ordering::Acquire) {
@@ -808,22 +740,9 @@ fn serve(
                 if let Some(entry) = duplicate {
                     (entry.clone(), None)
                 } else {
-                    let source_key = (retry_environment.unwrap_or_else(|| key.0.clone()), key.1.clone());
-                    let source = table.entries.get(&source_key);
-                    let retry = match (source, retry_of.as_deref()) {
-                        (None, None) if prior.is_none() && source_key == key => None,
-                        (Some(entry), Some(previous)) if (source_key == key || prior.is_none())
-                            && environment_operation.as_deref() == Some("exec")
-                            && previous != attempt_id && !entry.cancel.is_cancelled()
-                            && entry.terminal.lock().unwrap().as_ref().is_some_and(|terminal| {
-                                let blocked = &terminal.meta["effect_blocked"];
-                                blocked["attempt_id"] == previous && blocked["retryable"] == true
-                            }) => {
-                                body = entry.stdin.lock().unwrap().clone();
-                                Some(entry.clone())
-                            },
-                        _ => return reject(&mut stream, &"operation identity reused or attempt is not retryable"),
-                    };
+                    if prior.is_some() {
+                        return reject(&mut stream, &"operation identity reused with different content");
+                    }
                     let Table { entries, seen, .. } = &mut *table;
                     let seen = seen.entry(key.0.clone()).or_default();
                     if seen.get(&request_id).is_some() {
@@ -850,25 +769,16 @@ fn serve(
                         environment != &key.0 || seen.get(&entry.id).is_some()
                     });
                     seen.insert(request_id.clone(), (fingerprint, false));
-                    if let Some(previous) = retry {
-                        if let Some((_, complete)) = table.seen.get_mut(&source_key.0).and_then(|seen| seen.get_mut(&previous.id)) {
-                            *complete = true;
-                        }
-                        *previous.stdin.lock().unwrap() = None;
-                        *previous.terminal.lock().unwrap() = Some(json!({"event":"rejected","reason":"blocked attempt retired for retry"}).into());
-                    }
                     let entry = Arc::new(Entry {
                         output: Mutex::new(None),
                         id: request_id,
                         request: fingerprint,
-                        stdin: Mutex::new(if environment_operation.as_deref() == Some("exec") { body.clone() } else { None }),
                         cancel,
                         terminal: Mutex::new(None),
                         ready: Condvar::new(),
                     });
                     let action_id = key.1.clone();
                     let weak = Arc::downgrade(&entry);
-                    let output_attempt = attempt_id.clone();
                     entry.cancel.observe_output(move |message| {
                         if let Some(entry) = weak.upgrade() {
                             let _terminal = entry.terminal.lock().unwrap();
@@ -880,7 +790,7 @@ fn serve(
                                 });
                             }
                             let event = Message {
-                                meta: json!({"event":"output","attempt_id":output_attempt,"value":message.meta}),
+                                meta: json!({"event":"output","value":message.meta}),
                                 body: message.body,
                             };
                             output.as_mut().unwrap().append(&event)?;
@@ -933,13 +843,13 @@ fn serve(
                         json!({"event":"terminal","status":if error.cancelled { "cancelled" } else if error.error_category == "timed_out" { "timed_out" } else { "failed" },"error_category":error.error_category,"reason":error.to_string()}).into()
                     });
                     terminal.meta["action_id"] = json!(action_id);
-                    terminal.meta["attempt_id"] = json!(attempt_id);
-                    if let Some(block) = terminal.meta.get_mut("effect_blocked").filter(|block| block.is_object()) {
-                        block["action_id"] = json!(action_id);
-                        block["attempt_id"] = json!(attempt_id);
+                    if let Some(reason) = terminal.meta["policy_deny"]["message"].as_str() {
+                        terminal.meta["reason"] = json!(reason);
                         terminal.meta["status"] = json!("failed");
                         terminal.meta["error_category"] = json!("permission_denied");
-                        terminal.meta["reason"] = json!("Filesystem execution blocked by policy");
+                    } else if let Some(reason) = terminal.meta["error"].as_str() {
+                        terminal.meta["reason"] = json!(reason);
+                        terminal.meta["status"] = json!(if terminal.meta["error_category"] == "timed_out" { "timed_out" } else { "failed" });
                     }
                     if let Some(status @ ("succeeded" | "cancelled" | "timed_out" | "failed")) =
                         terminal.meta["status"].as_str()
@@ -948,9 +858,6 @@ fn serve(
                         if matches!(status, "timed_out" | "failed") {
                             crate::telemetry::finish(&span, &Err::<(), _>(()));
                         }
-                    }
-                    if terminal.meta["effect_blocked"]["retryable"] != true {
-                        *entry.stdin.lock().unwrap() = None;
                     }
                     *entry.terminal.lock().unwrap() = Some(terminal);
                     entry.ready.notify_all();
@@ -1020,6 +927,7 @@ fn serve(
                 "subcommands",
                 "subcommands_truncated",
                 "action_writes",
+                "effect_write_held",
             ] {
                 receipt.as_object_mut().unwrap().remove(field);
             }
@@ -1045,7 +953,6 @@ fn serve(
                     .into(),
             );
             *entry.output.lock().unwrap() = None;
-            *entry.stdin.lock().unwrap() = None;
             if let Some((_, complete)) = table
                 .seen
                 .get_mut(&key.0)

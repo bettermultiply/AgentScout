@@ -1,5 +1,4 @@
 mod controller;
-mod effect_retries;
 pub mod execution;
 pub(crate) mod interaction;
 pub mod resume;

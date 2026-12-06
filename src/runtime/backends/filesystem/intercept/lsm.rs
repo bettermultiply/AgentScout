@@ -104,10 +104,10 @@ impl Lsm {
         &self,
         slot: u32,
         epoch: u64,
-        snapshot: &super::rules::CompiledPolicy,
+        policy: &super::rules::CompiledPolicy,
     ) -> io::Result<()> {
         let outer = self.map_fd(c"env_policy_outer_map")?;
-        let value = snapshot.kernel_policy(epoch);
+        let value = policy.kernel_policy(epoch);
         let size = std::mem::size_of_val(&value) as u32;
         // BPF_MAP_TYPE_ARRAY. The inner template in the object uses this layout.
         let fd = check(unsafe { bpf_map_create(2, c"fs_policy".as_ptr(), 4, size, 1, null()) })?;

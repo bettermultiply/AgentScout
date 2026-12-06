@@ -6,10 +6,12 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{NonNull, null};
 
-pub(super) const EVT_BLOCKED: u32 = 1;
+pub(super) const EVT_DENY_KILL: u32 = 1;
 pub(super) const EVT_FIRST_WRITE: u32 = 2;
 pub(super) const EVT_FILE_WRITE: u32 = 3;
+pub(super) const EVT_OUTSIDE_DENIED: u32 = 4;
 const MAX_RECORDED_PATHS: usize = 4096;
+const PATH_BYTES_LIMIT: usize = 96 * 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -17,92 +19,47 @@ pub struct Event {
     pub cgroup_id: u64,
     pub epoch: u64,
     pub kind: u32,
-    pub domain: u32,
-    pub global: u16,
-    hook_id: u16,
     len: i32,
     path: [u8; 256],
 }
 
 impl Event {
-    pub fn path(&self) -> Option<&Path> {
-        if self.global != 0 {
-            return None;
-        }
-        self.event_path()
-    }
-
-    fn event_path(&self) -> Option<&Path> {
+    pub fn path(&self) -> Option<PathBuf> {
         let length = usize::try_from(self.len).ok()?;
         let bytes = self.path.get(..length)?;
-        Some(Path::new(std::ffi::OsStr::from_bytes(bytes)))
-    }
-
-    #[cfg(test)]
-    pub(super) fn hook_name(&self) -> &'static str {
-        match self.hook_id {
-            1 => "file_open",
-            2 => "path_mknod",
-            3 => "inode_setattr",
-            4 => "inode_setxattr",
-            5 => "inode_removexattr",
-            _ => "other",
+        let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+        if !path.is_absolute() || path.to_str().is_none() {
+            return None;
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn mknod_leaf(&self) -> Option<&Path> {
-        if self.hook_name() == "path_mknod" {
-            return self.event_path();
-        }
-        None
-    }
-
-    pub(super) fn domain_name(&self) -> &'static str {
-        if self.domain == 1 {
-            "fs_write"
-        } else {
-            "fs_read"
-        }
+        Some(path.components().collect())
     }
 }
 
-pub(super) struct AttemptEvents {
-    workspace: Option<PathBuf>,
+#[derive(Default)]
+pub(super) struct CommandWrites {
     paths: BTreeSet<PathBuf>,
+    bytes: usize,
     pub truncated: bool,
 }
 
-impl AttemptEvents {
-    pub fn new(workspace: Option<PathBuf>) -> Self {
-        Self {
-            workspace,
-            paths: BTreeSet::new(),
-            truncated: false,
-        }
-    }
-
+impl CommandWrites {
     pub fn paths(&self) -> impl Iterator<Item = &Path> {
         self.paths.iter().map(PathBuf::as_path)
     }
 
     pub fn record(&mut self, event: Event) {
-        let Some((path, workspace)) = event.path().zip(self.workspace.as_deref()) else {
-            self.truncated = true;
-            return;
-        };
-        if let Ok(relative) = path.strip_prefix(workspace) {
-            if relative.as_os_str().is_empty() {
+        if let Some(path) = event.path() {
+            if self.paths.contains(&path) {
                 return;
             }
-            if relative.to_str().is_none() {
-                self.truncated = true;
-            } else if self.paths.len() < MAX_RECORDED_PATHS {
-                self.paths.insert(relative.to_owned());
-            } else if !self.paths.contains(relative) {
-                self.truncated = true;
+            let bytes = path.as_os_str().len() + 1;
+            if self.paths.len() < MAX_RECORDED_PATHS && self.bytes + bytes <= PATH_BYTES_LIMIT {
+                self.bytes += bytes;
+                self.paths.insert(path);
+                return;
             }
         }
+        self.truncated = true;
     }
 }
 

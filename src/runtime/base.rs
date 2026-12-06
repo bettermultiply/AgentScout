@@ -771,11 +771,6 @@ impl BaseRuntime {
         }
     }
 
-    pub fn fs_intercept_for(&self, context: &BackendContext) -> bool {
-        self.selected_existing(context, BackendOperation::EnvironmentOperation)
-            .is_ok_and(|(connections, _)| super::capabilities::has_fs_intercept(connections))
-    }
-
     pub fn capabilities(&self) -> RuntimeCapabilities {
         let mut capabilities = super::capabilities::merged_capabilities(&self.connections);
         // The handshake is global; it may only promise interception if every

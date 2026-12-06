@@ -19,6 +19,7 @@ pub enum BlockedReason {
     ExtentReached,
     Rebalanced,
     EffectGate,
+    EffectWriteHeld,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,7 +124,7 @@ impl AgentCommand {
             | Self::Resume { branch_id }
             | Self::StartCandidate { branch_id, .. }
             | Self::ResolvePending { branch_id, .. }
-            | Self::ResolveEffectBlock { branch_id, .. }
+            | Self::ReleaseWriteResults { branch_id, .. }
             | Self::StartBranch { branch_id, .. }
             | Self::PrepareAcceptance { branch_id, .. }
             | Self::CancelAcceptance { branch_id, .. }
@@ -215,14 +216,9 @@ pub enum AgentCommand {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         history: Vec<Value>,
     },
-    ResolveEffectBlock {
+    ReleaseWriteResults {
         branch_id: String,
-        action_id: String,
-        blocked_attempt_id: String,
-        attempt_id: Option<String>,
-        expires_at_ms: Option<u64>,
-        status: Option<String>,
-        reason: Option<String>,
+        promotion: u64,
     },
     ResolvePending {
         branch_id: String,
@@ -318,17 +314,11 @@ pub struct UiPrompt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum AgentMessage {
-    EffectBlocked {
-        branch_id: String,
-        #[serde(flatten)]
-        block: crate::protocol::contract::EffectBlocked,
-        elapsed_ms: u64,
-        reported_at_ms: Option<u64>,
-        remaining_ms: Option<u64>,
-    },
-    EffectActionFinished {
+    EffectWriteHeld {
         branch_id: String,
         action_id: String,
+        rule_epoch: u64,
+        promotion: u64,
     },
     UiPromptRequested {
         branch_id: String,

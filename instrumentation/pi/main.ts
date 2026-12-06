@@ -377,7 +377,7 @@ const managedExecution = {
     operation: async (...args) => {
         const [branch, operation, name] = args;
         const run = () => toolContext(branch, operation, () => ascProxy.operation(...args));
-        if (process.env.ASCOUT_ACTION_WRITES !== '1' || !['exec','write_file','replace_text'].includes(name)) return run();
+        if (process.env.ASCOUT_ACTION_WRITES !== '1' || !['exec','write_file','replace_text','delete_file','move_file'].includes(name)) return run();
         const actionKey = key(branch, operation);
         let writes;
         try {

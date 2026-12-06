@@ -52,16 +52,13 @@ fn launch(backend: &FilesystemBackend, environment: &str, workspace: &Path) -> P
 fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     let root = temp();
     let workspace = root.path().join("workspace");
-    let probe = root.path().join("probe");
     fs::create_dir(&workspace).unwrap();
-    fs::create_dir(&probe).unwrap();
     fs::write(workspace.join("base.txt"), "base").unwrap();
     let mut config = FilesystemConfig::new(root.path().join("state"));
     config.force_overlay = true;
     config.allow_overlapping_state_directory = true;
     config.isolated_paths = Some(vec![workspace.clone()]);
     config.isolated_targets = vec![(workspace.clone(), PathBuf::from("/app"))];
-    config.passthrough_rw = vec![probe.clone()];
     let backend = Arc::new(FilesystemBackend::new(config).unwrap());
     assert!(backend.usable, "native overlay probe failed");
     backend.establish(&BackendContext::new("authority")).unwrap();
@@ -114,11 +111,14 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
         "independent connections must not serialize: fast={fast_at:?} slow={slow_at:?}"
     );
 
-    let pid_file = probe.join("background.pid");
     success(
         candidate.request("candidate").unwrap(),
-        &format!("sleep 10 & echo $! > '{}'", pid_file.display()),
+        "sleep 10 & echo $! > /app/background.pid",
     );
+    let state = backend.lock().unwrap();
+    let mount = state.environments["candidate"].mount_for_path(Path::new("/app")).unwrap();
+    let pid_file = mount.upper.join("background.pid");
+    drop(state);
     let pid: i32 = fs::read_to_string(&pid_file)
         .unwrap()
         .trim()

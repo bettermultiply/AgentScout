@@ -106,9 +106,9 @@ impl ActionWrites {
             for entry in entries {
                 if let Some(path) = entry.as_str().filter(|path| {
                     !path.contains('\0')
-                        && path
+                        && path.strip_prefix('/').is_some_and(|relative| relative.is_empty() || relative
                             .split('/')
-                            .all(|segment| !matches!(segment, "" | "." | ".."))
+                            .all(|segment| !matches!(segment, "" | "." | "..")))
                 }) {
                     paths.insert(path.to_owned());
                 } else {

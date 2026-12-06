@@ -1,4 +1,4 @@
-import { AscProxy, type EffectResolution, type ExecutionAccess } from './asc-proxy.ts';
+import { AscProxy, type ExecutionAccess } from './asc-proxy.ts';
 import { createInterposer } from './interposer.ts';
 import * as telemetry from './telemetry.ts';
 
@@ -93,7 +93,6 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
         void ascProxy.send({kind: 'message', payload: {...payload, message: 'phase_timing', task_id: taskId}});
     }
     ascProxy.phase = reportPhase;
-    ascProxy.effectReport = report;
 
     function report(payload: Record<string, unknown>): Promise<void> {
         const event = payload as Event;
@@ -131,6 +130,10 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
     }
 
     const access = createInterposer({taskId, report});
+    ascProxy.effectReport = event => {
+        access.gate.block(event.branch_id as string, 'effect_write_held');
+        return report(event);
+    };
 
     async function finishActions(branch: string, status: string) {
         for (const action of [...activeActions.values()]) {
@@ -275,8 +278,9 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                     if (previous !== undefined) continue;
                 }
 
-                if (command.command === 'resolve_effect_block') {
-                    ascProxy.resolveEffectBlock(command as unknown as EffectResolution);
+                if (command.command === 'release_write_results') {
+                    access.gate.release(command.branch_id, 'effect_write_held');
+                    ascProxy.releaseWriteResults(command.branch_id, Number(command.promotion));
                     continue;
                 }
                 const id = command.command_id;
@@ -296,6 +300,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 const resume = cancels ? ascProxy.cancelBinding(command.branch_id, command.command !== 'abort') : undefined;
                 if (cancels) {
                     ascProxy.cancelActions(command.branch_id);
+                    access.gate.release(command.branch_id, 'effect_write_held');
                     driver.cancelPending(command.branch_id, command.command !== 'abort');
                 }
                 const dispatch = async () => {

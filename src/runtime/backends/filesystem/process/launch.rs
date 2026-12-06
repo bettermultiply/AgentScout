@@ -29,28 +29,25 @@ impl Processes {
                 fs::create_dir_all(path.join("cmds")).map_err(error)?;
                 fs::create_dir_all(path.join("bg")).map_err(error)?;
             }
-            let (source, target) = fragment
-                .holder_bind
+            let spool = fragment
+                .holder_directory
                 .as_ref()
-                .ok_or_else(|| BackendError::new("namespace holder requires a socket bind"))?;
+                .ok_or_else(|| BackendError::new("namespace holder requires a spool directory"))?;
             let stage = tempfile::Builder::new()
                 .prefix(".mount-root-")
                 .tempdir_in(
-                    source
+                    spool
                         .parent()
                         .ok_or_else(|| BackendError::new("missing holder directory parent"))?,
                 )
                 .map_err(error)?;
             let mut entries = fragment.mounts.clone();
             entries.retain(|entry| !matches!(entry, MountEntry::RoBind { source, target } if source == target && target != std::path::Path::new("/")));
-            entries.push(MountEntry::Bind {
-                source: source.clone(),
-                target: target.clone(),
-            });
             let plan = serde_json::to_vec(&serde_json::json!({
                 "entries": entries,
                 "stage": stage.path(),
-                "spool_directory": target,
+                "spool_directory": spool,
+                "private_spool": self.intercept.as_ref().is_some_and(crate::runtime::backends::filesystem::intercept::Instance::enabled),
                 "control_fd": inherited_fd,
                 "chdir": fragment.chdir.as_deref().unwrap_or(std::path::Path::new("/")),
                 "parent": std::process::id(),

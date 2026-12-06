@@ -286,8 +286,7 @@ impl FilesystemBackend {
             .join("holder-sockets")
             .join(&environment.id);
         fs::create_dir_all(&holder_dir).map_err(error)?;
-        // `/run` is read-only in the sandbox's host-root view.
-        fragment.holder_bind = Some((holder_dir, PathBuf::from("/dev/ascout-holder")));
+        fragment.holder_directory = Some(holder_dir);
         fragment
             .mounts
             .extend(crate::runtime::launch_plan::base_mount_entries());
@@ -331,12 +330,23 @@ impl FilesystemBackend {
         if !native {
             self.append_unmanaged_mounts(&mut fragment, &covered);
         }
+        let intercept = self.process.intercept.as_ref().is_some_and(super::intercept::Instance::enabled);
         for path in &self.config.passthrough_rw {
             if path.exists() {
                 fragment.mounts.push(MountEntry::Bind {
                     source: path.clone(),
                     target: path.clone(),
                 });
+                if intercept {
+                    fragment.mounts.push(MountEntry::RemountRo { target: path.clone() });
+                }
+            }
+        }
+        if intercept {
+            // Inode hooks lack a mount pointer, so enforce the same write
+            // boundary at the VFS layer for non-overlay mounts.
+            for target in ["/dev", "/proc"] {
+                fragment.mounts.push(MountEntry::RemountRo { target: target.into() });
             }
         }
         self.append_state_masks(&mut fragment);

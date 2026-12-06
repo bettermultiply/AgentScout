@@ -262,7 +262,7 @@ pub(crate) fn operation_result_with_output(
                 BackendError::new(error.to_string())
             }
         })?;
-        if event.meta.get("effect_blocked").is_some() || event.meta.get("policy_deny").is_some() {
+        if event.meta.get("policy_deny").is_some() || event.meta.get("_first_write_epoch").is_some() {
             return if stopping { Err(BackendError::interrupted()) } else { Ok(event) };
         }
         if let Some(reason) = event.meta["error"].as_str() {

@@ -257,12 +257,12 @@ impl Holder {
             spool = Some(file);
         }
         let policy = self.policy.lock().unwrap().clone();
-        let snapshot = policy.as_ref().map(|(policy, epoch)| (policy.as_ref(), *epoch));
+        let rules = policy.as_ref().map(|(policy, epoch)| (policy.as_ref(), *epoch));
         match op {
             "bind_fs_policy" => {
-                let snapshot: CompiledPolicy = serde_json::from_value(request["policy"].clone())?;
+                let rules: CompiledPolicy = serde_json::from_value(request["policy"].clone())?;
                 let epoch = number(&request, "epoch", None)?;
-                *self.policy.lock().unwrap() = Some((Arc::new(snapshot), epoch));
+                *self.policy.lock().unwrap() = Some((Arc::new(rules), epoch));
                 header(socket, json!({"exit_code":0}))
             }
             "exec" => self.exec(socket, &request, spool),
@@ -270,11 +270,6 @@ impl Holder {
             "read_file" | "list_directory" => {
                 let path = Path::new(request["bound_cwd"].as_str().unwrap_or("/"))
                     .join(string(&request, "path")?);
-                if let Some((snapshot, epoch)) = snapshot {
-                    if let Some(result) = environment::file_policy(op, &request, &path, snapshot, epoch)? {
-                        return result.write(socket);
-                    }
-                }
                 if op == "read_file" {
                     self.read_file(socket, &request, &path)
                 } else {
@@ -286,7 +281,7 @@ impl Holder {
                 let body = spool
                     .zip(length)
                     .map(|(file, length)| Body::file(file, 0, length));
-                environment::file_operation_with_policy(op, &request, body.as_ref(), snapshot)?.write(socket)
+                environment::file_operation_with_policy(op, &request, body.as_ref(), rules)?.write(socket)
             }
             _ => Err(io::Error::other("unknown holder operation")),
         }

@@ -17,9 +17,6 @@ const MAX_CMDS: usize = 4096;
 const INTERVAL: Duration = Duration::from_millis(20);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 const PINS: &str = "/sys/fs/bpf/ascout";
-const PHASE_BLOCKED: u32 = 2;
-const PHASE_WRITTEN: u32 = 4;
-const AUX_READY: u32 = 2;
 
 pub type FirstWriteSink = Arc<dyn Fn(FirstWriteSignal) + Send + Sync>;
 
@@ -227,6 +224,12 @@ impl Instance {
         }
     }
 
+    pub fn report_first_write(&self, signal: FirstWriteSignal) {
+        if let Some(active) = &self.active {
+            let _ = active.tx.as_ref().unwrap().send(signal);
+        }
+    }
+
     pub fn reserve(&self, id: &str) -> io::Result<()> {
         if let Some(active) = &self.active {
             active.envs.lock().unwrap().reserve(id)?;
@@ -277,20 +280,20 @@ impl Instance {
         };
         let mut envs = active.envs.lock().unwrap();
         if let Some(entry) = envs.entries.get_mut(name) {
-            let mut attempts = active.attempts.lock().unwrap();
-            attempts.retain(|key, attempt| {
-                if attempt.environment != name {
+            let mut commands = active.commands.lock().unwrap();
+            commands.retain(|key, command| {
+                if command.environment != name {
                     return true;
                 }
                 // Keep failed entries so a subsequent cleanup can retry.
                 if let Ok(state) = active.maps.state(*key) {
-                    if state.phase == PHASE_WRITTEN {
-                        active.notify(attempt, state.first);
+                    if state.wrote != 0 {
+                        active.notify(command, state.first_epoch, None);
                     }
                 }
                 active.maps.remove_command(*key).is_err()
             });
-            if attempts.values().any(|attempt| attempt.environment == name) {
+            if commands.values().any(|command| command.environment == name) {
                 return Err(io::Error::other(
                     "could not remove environment command state",
                 ));
@@ -316,7 +319,6 @@ impl Instance {
         cmd_id: u64,
         path: PathBuf,
         bg: PathBuf,
-        workspace: Option<PathBuf>,
         record: bool,
         cancel: CancelHandle,
         deadline: Option<Instant>,
@@ -333,8 +335,8 @@ impl Instance {
                 .filter(|entry| entry.groups.is_some())
                 .ok_or_else(|| io::Error::other("filesystem environment policy not installed"))?;
             let key = cgroup::id(&path)?;
-            let mut attempts = active.attempts.lock().unwrap();
-            if attempts.len() >= MAX_CMDS {
+            let mut commands = active.commands.lock().unwrap();
+            if commands.len() >= MAX_CMDS {
                 return Err(io::Error::other(
                     "filesystem command capacity (4096) reached",
                 ));
@@ -343,15 +345,10 @@ impl Instance {
             state.cmd_id = cmd_id;
             state.slot = env.slot;
             state.record_writes = u32::from(record);
-            let deny: DenyState = unsafe { std::mem::zeroed() };
-            lsm::update(active.maps.deny, &key, &deny, 1)?;
-            if let Err(err) = lsm::update(active.maps.command, &key, &state, 1) {
-                lsm::delete(active.maps.deny, &key)?;
-                return Err(err);
-            }
-            attempts.insert(
+            lsm::update(active.maps.command, &key, &state, 1)?;
+            commands.insert(
                 key,
-                Attempt {
+                RunningCommand {
                     environment: environment.into(),
                     identity,
                     cmd_id,
@@ -361,7 +358,9 @@ impl Instance {
                     timed_out: false,
                     notified: false,
                     killed: false,
-                    writes: ringbuf::AttemptEvents::new(workspace),
+                    writes: Default::default(),
+                    outside_path: None,
+                    record,
                 },
             );
             Ok(Command {
@@ -420,24 +419,20 @@ impl Envs {
 
 #[repr(C)]
 struct CmdState {
-    phase: u32,
     slot: u32,
     record_writes: u32,
+    wrote: u32,
+    deny_killed: u32,
     dropped: u32,
+    outside_denied: u32,
     cmd_id: u64,
-    first: ringbuf::Event,
-}
-#[repr(C)]
-struct DenyState {
-    claimed: u32,
-    padding: u32,
-    first: ringbuf::Event,
+    first_epoch: u64,
+    block_epoch: u64,
 }
 
 #[derive(Clone, Copy)]
 struct Maps {
     command: i32,
-    deny: i32,
     holder: i32,
     bg: i32,
     managed: i32,
@@ -447,11 +442,7 @@ impl Maps {
     fn state(self, key: u64) -> io::Result<CmdState> {
         unsafe { lsm::lookup(self.command, &key) }
     }
-    fn denial(self, key: u64) -> io::Result<DenyState> {
-        unsafe { lsm::lookup(self.deny, &key) }
-    }
     fn remove_command(self, key: u64) -> io::Result<()> {
-        lsm::delete(self.deny, &key)?;
         lsm::delete(self.command, &key)
     }
     fn remove_groups(self, [env, holder, bg]: [u64; 3]) -> io::Result<()> {
@@ -461,7 +452,7 @@ impl Maps {
     }
 }
 
-struct Attempt {
+struct RunningCommand {
     environment: String,
     identity: Option<crate::protocol::contract::ExecutionIdentity>,
     cmd_id: u64,
@@ -471,34 +462,36 @@ struct Attempt {
     timed_out: bool,
     notified: bool,
     killed: bool,
-    writes: ringbuf::AttemptEvents,
+    writes: ringbuf::CommandWrites,
+    outside_path: Option<PathBuf>,
+    record: bool,
 }
-impl Attempt {
+impl RunningCommand {
     fn kill(&mut self) {
         if !self.killed {
             self.killed = cgroup::kill(&self.path).is_ok();
         }
     }
-    fn notify(&mut self, tx: &mpsc::Sender<FirstWriteSignal>, event: ringbuf::Event) {
+    fn notify(&mut self, tx: &mpsc::Sender<FirstWriteSignal>, epoch: u64, path: Option<PathBuf>) {
         if !self.notified {
             self.notified = true;
             let _ = tx.send(FirstWriteSignal {
                 environment_id: self.environment.clone(),
                 identity: self.identity.clone(),
                 cmd_id: self.cmd_id,
-                rule_epoch: event.epoch,
-                path: event.path().map(Path::to_owned),
+                rule_epoch: epoch,
+                path,
             });
         }
     }
 }
 
-type Attempts = Arc<Mutex<HashMap<u64, Attempt>>>;
+type RunningCommands = Arc<Mutex<HashMap<u64, RunningCommand>>>;
 struct Active {
     lsm: Mutex<lsm::Lsm>,
     maps: Maps,
     ring: Arc<Mutex<ringbuf::RingBuffer>>,
-    attempts: Attempts,
+    commands: RunningCommands,
     envs: Mutex<Envs>,
     sink: Arc<Mutex<Option<FirstWriteSink>>>,
     tx: Option<mpsc::Sender<FirstWriteSignal>>,
@@ -513,24 +506,29 @@ impl Active {
         let fd = |name| lsm.map_fd(name);
         let maps = Maps {
             command: fd(c"cmd_state_map")?,
-            deny: fd(c"policy_deny_state")?,
             holder: fd(c"trusted_holder_cgroups")?,
             bg: fd(c"bg_cgroup_map")?,
             managed: fd(c"managed_env_cgroups")?,
             outer: fd(c"env_policy_outer_map")?,
         };
-        let attempts: Attempts = Arc::default();
+        let commands: RunningCommands = Arc::default();
         let (tx, rx) = mpsc::channel::<FirstWriteSignal>();
         let ring = {
-            let attempts = attempts.clone();
+            let commands = commands.clone();
             let tx = tx.clone();
             let fd = unsafe { BorrowedFd::borrow_raw(fd(c"events_rb")?) }.try_clone_to_owned()?;
             ringbuf::RingBuffer::new(fd, move |event| {
-                if let Some(attempt) = attempts.lock().unwrap().get_mut(&event.cgroup_id) {
+                if let Some(command) = commands.lock().unwrap().get_mut(&event.cgroup_id) {
                     match event.kind {
-                        ringbuf::EVT_BLOCKED => attempt.kill(),
-                        ringbuf::EVT_FIRST_WRITE => attempt.notify(&tx, event),
-                        ringbuf::EVT_FILE_WRITE => attempt.writes.record(event),
+                        ringbuf::EVT_DENY_KILL => command.kill(),
+                        ringbuf::EVT_FIRST_WRITE => {
+                            command.notify(&tx, event.epoch, event.path());
+                            if command.record {
+                                command.writes.record(event);
+                            }
+                        }
+                        ringbuf::EVT_OUTSIDE_DENIED => command.outside_path = event.path(),
+                        ringbuf::EVT_FILE_WRITE => command.writes.record(event),
                         _ => (),
                     }
                 }
@@ -542,7 +540,7 @@ impl Active {
             lsm: Mutex::new(lsm),
             maps,
             ring: Arc::new(Mutex::new(ring)),
-            attempts,
+            commands,
             envs: Mutex::new(Envs {
                 used: [false; MAX_ENVS],
                 entries: HashMap::new(),
@@ -572,19 +570,17 @@ impl Active {
                 tracing::warn!(%err, "filesystem ring buffer read failed");
             }
         })?;
-        let attempts = active.attempts.clone();
+        let commands = active.commands.clone();
         active.worker("ascout-fs-monitor", move || {
-            for (key, attempt) in attempts.lock().unwrap().iter_mut() {
-                attempt.timed_out |= attempt
+            for (key, command) in commands.lock().unwrap().iter_mut() {
+                command.timed_out |= command
                     .deadline
                     .is_some_and(|deadline| Instant::now() >= deadline);
-                if attempt.timed_out
-                    || attempt.cancel.is_cancelled()
-                    || maps
-                        .state(*key)
-                        .is_ok_and(|state| state.phase == PHASE_BLOCKED)
+                if command.timed_out
+                    || command.cancel.is_cancelled()
+                    || maps.state(*key).is_ok_and(|state| state.deny_killed != 0)
                 {
-                    attempt.kill();
+                    command.kill();
                 }
             }
         })?;
@@ -604,8 +600,8 @@ impl Active {
         Ok(())
     }
 
-    fn notify(&self, attempt: &mut Attempt, event: ringbuf::Event) {
-        attempt.notify(self.tx.as_ref().unwrap(), event);
+    fn notify(&self, command: &mut RunningCommand, epoch: u64, path: Option<PathBuf>) {
+        command.notify(self.tx.as_ref().unwrap(), epoch, path);
     }
 }
 
@@ -657,18 +653,18 @@ impl Command<'_> {
         let maps = self.active.maps;
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
         let abort = {
-            let mut attempts = self.active.attempts.lock().unwrap();
-            let attempt = attempts
+            let mut commands = self.active.commands.lock().unwrap();
+            let command = commands
                 .get_mut(&self.key)
                 .ok_or_else(|| io::Error::other("filesystem command state disappeared"))?;
-            attempt.timed_out |= attempt
+            command.timed_out |= command
                 .deadline
                 .take()
                 .is_some_and(|deadline| Instant::now() >= deadline);
             result.is_err()
                 || cancel.is_cancelled()
-                || attempt.timed_out
-                || maps.state(self.key)?.phase == PHASE_BLOCKED
+                || command.timed_out
+                || maps.state(self.key)?.deny_killed != 0
         };
         if abort {
             cgroup::kill(&self.path)?;
@@ -677,52 +673,50 @@ impl Command<'_> {
             cgroup::move_residuals(&self.path, &self.bg, deadline)?;
         }
         let state = maps.state(self.key)?;
-        let denial = maps.denial(self.key)?;
         let drained = self.active.ring.lock().unwrap().consume().is_ok();
-        let mut attempts = self.active.attempts.lock().unwrap();
-        let attempt = attempts
+        let mut commands = self.active.commands.lock().unwrap();
+        let command = commands
             .get_mut(&self.key)
             .ok_or_else(|| io::Error::other("filesystem command state disappeared"))?;
-        if state.phase == PHASE_WRITTEN {
-            self.active.notify(attempt, state.first);
+        if state.wrote != 0 {
+            self.active.notify(command, state.first_epoch, None);
         }
         if cancel.is_cancelled() || result.as_ref().is_err_and(|err| err.cancelled) {
             result = Err(BackendError::interrupted());
-        } else if attempt.timed_out {
-            result = Err(BackendError::operation_error(
-                "command timed out",
-                "timed_out",
-            ));
-        } else if state.phase == PHASE_BLOCKED {
-            let global = state.first.global != 0;
-            let path = state.first.path();
-            let blocked = json!({"effect_blocked": {
-                "action_id": attempt.identity.as_ref().map(|identity| &identity.action_id),
-                "attempt_id": attempt.identity.as_ref().map(|identity| &identity.attempt_id),
-                "rule_epoch": state.first.epoch, "domain": state.first.domain_name(),
-                "path": path.map(Path::to_string_lossy), "match_kind": if global { "global" } else { "path" },
-                "retryable": attempt.identity.is_some() && (global || path.and_then(Path::to_str).is_some()),
-            }});
-            #[cfg(test)]
-            let blocked = {
-                let mut blocked = blocked;
-                blocked["effect_blocked"]["hook"] = json!(state.first.hook_name());
-                if let Some(leaf) = state.first.mknod_leaf() {
-                    blocked["effect_blocked"]["leaf"] = json!(leaf.to_string_lossy());
-                }
-                blocked
-            };
-            result = Ok(blocked.into());
-        } else if let Ok(message) = &mut result {
-            if denial.claimed == AUX_READY {
-                message.meta["policy_deny"] = json!({"domain": denial.first.domain_name(), "path": denial.first.path().map(Path::to_string_lossy)});
+        } else if state.deny_killed != 0 {
+            result = Ok(json!({"policy_deny": {
+                "domain": "fs_write", "message": "Command terminated because filesystem policy forbids writes"
+            }}).into());
+        } else {
+            if command.timed_out {
+                result = Err(BackendError::operation_error(
+                    "command timed out",
+                    "timed_out",
+                ));
+            }
+            if state.block_epoch != 0
+                && let Err(error) = &result
+            {
+                result = Ok(
+                    json!({"error": error.to_string(), "error_category": error.error_category})
+                        .into(),
+                );
+            }
+        }
+        if let Ok(message) = &mut result {
+            if state.outside_denied != 0 {
+                message.meta["filesystem_boundary"] = json!({"path": command.outside_path});
+            }
+            if state.block_epoch != 0 {
+                message.meta["effect_write_held"] =
+                    json!({"domain": "fs_write", "rule_epoch": state.block_epoch});
             }
             if self.record {
-                message.meta["action_writes"] = json!({"paths": attempt.writes.paths().collect::<Vec<_>>(), "truncated": attempt.writes.truncated || state.dropped != 0 || !drained});
+                message.meta["action_writes"] = json!({"paths": command.writes.paths().collect::<Vec<_>>(), "truncated": command.writes.truncated || state.dropped != 0 || !drained});
             }
         }
         maps.remove_command(self.key)?;
-        attempts.remove(&self.key);
+        commands.remove(&self.key);
         fs::remove_dir(&self.path)?;
         Ok(result)
     }

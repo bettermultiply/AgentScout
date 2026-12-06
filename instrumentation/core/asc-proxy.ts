@@ -1,5 +1,4 @@
 import {connect} from 'node:net';
-import {randomUUID} from 'node:crypto';
 import { carrier } from './telemetry.ts';
 import {executionMessages, operationBody, writeExecution} from './execution-wire.ts';
 export type ExecutionAccess = {transport:string;address:string;environment_id:string};
@@ -7,15 +6,6 @@ type Binding = {
     requested: boolean;
     cancelling: number;
     waiters: Set<(error?: unknown) => void>;
-};
-export type EffectResolution = {
-    branch_id: string;
-    action_id: string;
-    blocked_attempt_id: string;
-    attempt_id?: string | null;
-    expires_at_ms?: number | null;
-    status?: string | null;
-    reason?: string | null;
 };
 type ActiveExecution = {branch: string; abort: () => Promise<unknown>};
 export class ExecutionError extends Error {
@@ -70,12 +60,13 @@ export class AscProxy {
     private bindings = new Map<string, Binding>();
     private closing = false;
     private active = new Map<string, ActiveExecution>();
-    private blocked = new Map<string, (resolution: EffectResolution) => void>();
+    private promotions = new Map<string, number>();
+    private held = new Map<string, Set<() => void>>();
     effectReport?: (payload: {message: string; [field: string]: unknown}) => Promise<void>;
 
-    resolveEffectBlock(resolution: EffectResolution) {
-        const key = JSON.stringify([resolution.branch_id, resolution.action_id, resolution.blocked_attempt_id]);
-        this.blocked.get(key)?.(resolution);
+    releaseWriteResults(branch: string, promotion: number) {
+        this.promotions.set(branch, promotion);
+        for (const release of this.held.get(branch) ?? []) release();
     }
     private sequences=new Map<string,number>();
     private operationSequence=0;
@@ -100,6 +91,7 @@ export class AscProxy {
         this.cancelBinding(branch, true);
         this.cancelActions(branch);
         this.accesses.delete(branch);
+        this.promotions.delete(branch);
     }
     cancelActions(branch: string) {
         for (const active of this.active.values()) {
@@ -179,7 +171,6 @@ export class AscProxy {
         try {
             await writeExecution(socket, request, parts);
             for await (const { metadata: event, body } of executionMessages(socket)) {
-                if (extra.attempt_id !== undefined && event.attempt_id !== undefined && event.attempt_id !== extra.attempt_id) continue;
                 switch (event.event) {
                     case 'rejected': throw Error(event.reason);
                     case 'accepted': accepted?.(); break;
@@ -207,86 +198,66 @@ export class AscProxy {
         const identity=JSON.stringify([environment,operation]);
         if(this.active.has(identity))throw Error('Operation is already executing');
         const phaseStartedAt = Date.now();
-        const original = environmentOperation === 'exec' ? {...args as Record<string, unknown>} : undefined;
-        const timeout = typeof original?.timeout === 'number' && original.timeout > 0 ? original.timeout * 1000 : undefined;
-        const clock = performance.now();
-        let accepted = Promise.resolve();
+        const sequence = (this.sequences.get(environment) ?? 0) + 1;
+        this.sequences.set(environment, sequence);
+        const requestId = `req-${sequence}`;
+        const promotion = this.promotions.get(branch) ?? 0;
+        let accept!: () => void, reject!: (error: unknown) => void;
+        const accepted = new Promise<void>((resolve, fail) => { accept = resolve; reject = fail; });
+        void accepted.catch(() => {});
         let cancellation: Promise<unknown> | undefined;
-        let releaseBlocked: (() => void) | undefined;
-        let attemptAccess = access;
-        let terminalAccess: ExecutionAccess | undefined;
-        let reported = false;
-        let attempt = randomUUID() as string;
-        let previous: string | undefined;
-        let remaining: number | undefined;
-        let requestId = '';
+        let cancelHold: (() => void) | undefined;
+        let terminal = false;
+        let aborted = false;
         const abort = () => {
-            releaseBlocked?.();
-            const target = attemptAccess;
-            cancellation ??= accepted.then(() => this.request(target,operation,'cancel'));
+            aborted = true;
+            cancelHold?.();
+            if (terminal) return Promise.resolve();
+            cancellation ??= accepted.then(() => this.request(access,operation,'cancel'));
             void cancellation.catch(() => {});
             return cancellation;
         };
         this.active.set(identity, {branch, abort});
         signal?.addEventListener('abort',abort,{once:true});
         try {
-            let event: any, body: Buffer | undefined;
-            while (true) {
-                if (cancellation || signal?.aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
-                let accept!: () => void, reject!: (error: unknown) => void;
-                accepted = new Promise<void>((resolve, fail) => { accept = resolve; reject = fail; });
-                void accepted.catch(() => {});
-                const target = previous ? this.accesses.get(branch) : access;
-                if (!target || this.cancelling.has(target.environment_id)) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
-                const targetId = target.environment_id;
-                const sequence = (this.sequences.get(targetId) ?? 0) + 1;
-                this.sequences.set(targetId, sequence);
-                requestId = `req-${sequence}`;
-                // The Runtime retains the immutable input from the initial request.
-                const parameters = previous ? {...original, input: undefined, timeout: remaining! / 1000} : original ?? args;
-                const source = attemptAccess.environment_id;
-                attemptAccess = target;
-                const result = this.request(attemptAccess,operation,'execute',{
-                    request_id:requestId, action_id:operation, attempt_id:attempt, retry_of:previous,
-                    retry_environment: previous ? source : undefined,
-                    generation:this.generations.get(targetId)??0,
-                    ...(environmentOperation?{operation:environmentOperation}:{tool}), arguments:parameters,context,
-                }, () => { terminalAccess = undefined; accept(); }, output);
-                void result.catch(reject);
-                ({event, body} = await result);
-                terminalAccess = attemptAccess;
-                const block = event.effect_blocked;
-                if (block?.retryable !== true || !this.effectReport) break;
-                if (cancellation) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
-                const key = JSON.stringify([branch, operation, attempt]);
-                const elapsed = Math.ceil(performance.now() - clock);
-                const resolution = await new Promise<EffectResolution>((resolve, reject) => {
-                    const clear = () => { this.blocked.delete(key); releaseBlocked = undefined; };
-                    this.blocked.set(key, decision => { clear(); resolve(decision); });
-                    releaseBlocked = () => {
+            const buffered: unknown[] = [];
+            const onOutput = environmentOperation === 'exec' && output
+                ? (value: unknown) => buffered.push(value) : output;
+            const request = this.request(access,operation,'execute',{
+                request_id:requestId,
+                generation:this.generations.get(environment)??0,
+                ...(environmentOperation?{operation:environmentOperation}:{tool}), arguments:args,context,
+            }, accept, onOutput);
+            void request.catch(reject);
+            const {event, body} = await request;
+            terminal = true;
+            if (event.effect_write_held && (this.promotions.get(branch) ?? 0) === promotion) {
+                if (aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
+                if (!this.effectReport) throw Error('Filesystem write hold requires the Control Plane');
+                await new Promise<void>((resolve, reject) => {
+                    const releases = this.held.get(branch) ?? new Set<() => void>();
+                    const clear = () => {
+                        releases.delete(release);
+                        if (!releases.size) this.held.delete(branch);
+                        cancelHold = undefined;
+                    };
+                    const release = () => { clear(); resolve(); };
+                    cancelHold = () => {
                         clear();
                         reject(new ExecutionError('Filesystem action cancelled', 'cancelled'));
                     };
-                    reported = true;
-                    void this.effectReport!({message:'effect_blocked', branch_id:branch, ...block,
-                        elapsed_ms:elapsed, reported_at_ms:Date.now(),
-                        remaining_ms:timeout === undefined ? undefined : Math.max(0, Math.floor(timeout - elapsed)),
+                    releases.add(release);
+                    this.held.set(branch, releases);
+                    void this.effectReport!({message:'effect_write_held', branch_id:branch,
+                        action_id:operation, rule_epoch:event.effect_write_held.rule_epoch, promotion,
                     }).catch(error => { clear(); reject(error); });
                 });
-                if (!resolution.attempt_id) {
-                    throw new ExecutionError(resolution.reason ?? 'Filesystem action ended', resolution.status ?? 'failed',
-                        resolution.status === 'failed' ? 'permission_denied' : undefined);
-                }
-                previous = attempt;
-                attempt = resolution.attempt_id;
-                remaining = Math.min((resolution.expires_at_ms ?? 0) - Date.now(),
-                    timeout === undefined ? Infinity : timeout - (performance.now() - clock));
-                if (remaining <= 0) throw new ExecutionError('Filesystem retry deadline expired', 'timed_out');
             }
-            const decision = event.policy_deny ?? event.effect_blocked;
-            const restriction = decision && `Filesystem policy ${event.effect_blocked ? 'blocked' : 'denied'} ${decision.domain} at ${decision.path == null ? '(unknown path)' : JSON.stringify(decision.path)}`;
-            if(event.status!=='succeeded')throw new ExecutionError(restriction ?? event.reason ?? event.status,event.status,event.error_category);
-            if (restriction && event.exit_code === undefined) throw new ExecutionError(restriction, 'failed', 'permission_denied');
+            if (event.effect_write_held && aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
+            for (const value of buffered) output?.(value);
+            if(event.status!=='succeeded')throw new ExecutionError(event.reason ?? event.status,event.status,event.error_category);
+            const boundary = event.filesystem_boundary;
+            const restriction = boundary && `Filesystem write outside the isolated mounts${boundary.path ? ` at ${JSON.stringify(boundary.path)}` : ''}`;
             if (environmentOperation) {
                 const {value, exit_code, subcommands, subcommands_truncated, action_writes} = event;
                 const metrics = action_writes === undefined ? {} : {action_writes};
@@ -311,12 +282,11 @@ export class AscProxy {
             return value;
         } finally {
             try {
-                try { if (terminalAccess) await cancellation; }
-                finally { if (terminalAccess) await this.request(terminalAccess,operation,'confirm'); }
+                try { if (terminal) await cancellation; }
+                finally { if (terminal) await this.request(access,operation,'confirm'); }
             } finally {
                 signal?.removeEventListener('abort',abort);
                 this.active.delete(identity);
-                if (reported) await this.effectReport?.({message:'effect_action_finished', branch_id:branch, action_id:operation});
             }
             const identityContext = context as {tool_call_id?: string} | undefined;
             this.phase?.({branch_id: branch,

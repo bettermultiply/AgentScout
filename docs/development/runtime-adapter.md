@@ -41,16 +41,14 @@
 
 ## 4. 外部效果能力差距
 
-Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。文件系统后端只有在内核拦截加载成功后才支持 `fs_intercept`；全局握手保守核验可能的执行路由，`BaseRuntime::fs_intercept_for` 可核验环境实际文件工具和 `exec` 路由的参与者。网络实时拦截和效果模拟仍未接入。缺少相应能力时，由 `EffectGate` 门控受限调用。[效果管理设计](../design/effect-management.md)
+Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。文件系统后端只有在内核拦截加载成功后才支持 `fs_intercept`。全局握手保守核验所有可能的文件工具和 `exec` 路由。网络实时拦截和效果模拟仍未接入。缺少相应能力时，由 `EffectGate` 门控受限调用。[效果管理设计](../design/effect-management.md)
 
 ### 执行期文件拦截
 
-- `action_id` 对应逻辑操作，以现有 `operation_id` 执行取消和 `Confirm`。`attempt_id` 标记输出和终态；首次写事件携带命令登记时所属的环境、分支和双 ID，控制面按环境和尝试去重，在观测记录中可见。首次写表示获准修改，不证明文件变化成功或持久化，且独立于 `action_writes`。
-- `exec` 单次请求最多接受 32 MiB 二进制 `stdin`。已交付输出保留至 `Confirm`。`effect_blocked` 中加入双 ID 和原有的 `rule_epoch`、`domain`、`path`、`match_kind`、`retryable`；阻断尝试不交付输出。普通 `policy_deny` 保留退出状态和输出，并在工具结果中注明受限域和路径。
-- `effect.fs_retry` 接受 `max_retries` 和 `timeout_ms`。可在全局 Policy 配置，也可由分支的规则覆盖。省略配置或把 `max_retries` 设为 `0` 时，阻断作为工具失败结束。`timeout_ms` 从逻辑操作首次提交起计，包含等待晋升的时间，也受原 `exec` 超时约束。
-- 清理后的 `effect_blocked` 可由 Instrumentation 上报并挂起工具调用。全量晋升完成规则绑定后，控制面在同一轮事件处理内检查动作和预算，按接收位置规则复演报告的路径或域全局上界。`Allow` 登记新的 `attempt_id`，`Block` 继续等待，`Deny` 返回策略拒绝。取消或淘汰结束等待并作废逻辑动作。
-- 挂起期间暂缓 `Confirm`。运行时保留初次尝试的匿名二进制 `stdin` 暂存文件，接收位置更换环境时也沿用该文件内容。holder 为每次尝试独立打开只读描述符，从偏移 0 读取。逻辑动作终结时 `Confirm` 释放资源。
-- 特权 BPF 真机上的完整晋升重跑路径仍待验证。Policy 对首次写事件的直接消费仍待接入。[执行期规格](../fs-backend/fs-intercept.md)
+- `operation_id` 标识执行、取消和 `Confirm`。首次写事件附所属环境、分支和动作 ID，控制面按环境和动作去重。可选的 `action_writes` 记录已写文件路径，采用沙箱内规范化绝对路径。
+- `exec` 接受最多 32 MiB 的二进制 `stdin`，使用只读描述符。命令输出全量缓冲。Runtime Proxy 保留终态至 `Confirm`。
+- `effect_write_held` 携带 `domain` 和 `rule_epoch`。Instrumentation 暂存已经完成的工具结果并上报暂停。控制面确认全量晋升后通知 Instrumentation 直接交付，取消或淘汰时丢弃。
+- `policy_deny` 表示文件策略拒绝。Runtime Proxy 返回 `permission_denied`，说明命令因禁止写盘而被终止。区外拒写可附 `filesystem_boundary` 诊断，命令仍可自行处理失败。[执行期规格](../fs-backend/fs-intercept.md)
 
 ## 相关文档
 

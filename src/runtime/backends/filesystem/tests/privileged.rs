@@ -1,4 +1,3 @@
-
 use super::super::mounts::real_writable_mounts;
 use super::super::*;
 use super::support::*;
@@ -6,7 +5,9 @@ use super::support::*;
 #[test]
 #[ignore = "requires root, BPF LSM, cgroup v2 and a mount namespace"]
 fn priv_fs_intercept_loads_and_enforces_production_hooks() {
-    use crate::protocol::contract::{AgentLaunch, ConditionalEffect, DomainEffect, DomainEffectRules, EffectMode, ExecutionIdentity};
+    use crate::protocol::contract::{
+        AgentLaunch, DomainEffectRules, EffectMode, ExecutionIdentity,
+    };
     use crate::runtime::backend::{BackendAction, CancelHandle};
     use serde_json::json;
     use std::sync::{Arc, mpsc};
@@ -29,8 +30,10 @@ fn priv_fs_intercept_loads_and_enforces_production_hooks() {
     config.isolated_targets = vec![(workspace.clone(), PathBuf::from("/app"))];
     config.passthrough_rw = vec![outside];
     let backend = FilesystemBackend::new(config).unwrap();
-    assert!(backend.capabilities().effect_protection.fs_intercept,
-        "the backend must load and attach all production BPF LSM hooks");
+    assert!(
+        backend.capabilities().effect_protection.fs_intercept,
+        "the backend must load and attach all production BPF LSM hooks"
+    );
 
     let (sender, signals) = mpsc::channel::<FirstWriteSignal>();
     backend.set_first_write_sink(Some(Arc::new(move |signal| {
@@ -38,70 +41,125 @@ fn priv_fs_intercept_loads_and_enforces_production_hooks() {
     })));
     let mut context = BackendContext::new("priv-intercept");
     backend.establish(&context).unwrap();
-    backend.start_environment_execution(&context, &AgentLaunch {
-        command: "/bin/true".into(),
-        args: Vec::new(),
-        cwd: workspace.clone(),
-        log: root.path().join("holder.log"),
-        instance_id: None,
-        env: BTreeMap::from([("ASCOUT_ACTION_WRITES".into(), "1".into())]),
-    }).unwrap();
+    backend
+        .start_environment_execution(
+            &context,
+            &AgentLaunch {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+                cwd: workspace.clone(),
+                log: root.path().join("holder.log"),
+                instance_id: None,
+                env: BTreeMap::from([("ASCOUT_ACTION_WRITES".into(), "1".into())]),
+            },
+        )
+        .unwrap();
     context.execution_identity = Some(ExecutionIdentity {
         branch_id: "priv-intercept".into(),
         action_id: "write".into(),
-        attempt_id: "1".into(),
     });
 
-    let bind = |fs_write| backend.bind_effect_rules(&context, "priv-intercept", &DomainEffectRules {
-        fs_write: Some(fs_write),
-        ..Default::default()
-    }).unwrap();
-    let exec = |command: String| backend.execute(&context, BackendAction::EnvironmentOperation {
-        operation: "exec",
-        arguments: &json!({"command": command, "cwd": "/app", "timeout": 10}).into(),
-    }, &CancelHandle::default()).unwrap().into_environment().unwrap().meta;
+    let bind = |fs_write| {
+        backend
+            .bind_effect_rules(
+                &context,
+                "priv-intercept",
+                &DomainEffectRules {
+                    fs_write: Some(fs_write),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+    let exec = |command: String| {
+        backend
+            .execute(
+                &context,
+                BackendAction::EnvironmentOperation {
+                    operation: "exec",
+                    arguments: &json!({"command": command, "cwd": "/app", "timeout": 10}).into(),
+                },
+                &CancelHandle::default(),
+            )
+            .unwrap()
+            .into_environment()
+            .unwrap()
+            .meta
+    };
 
-    bind(DomainEffect::Mode(EffectMode::Allow));
+    bind(EffectMode::Allow);
     let escaped = outside_file.to_str().unwrap().replace('\'', "'\\''");
-    let denied = exec(format!("printf denied >> '{escaped}'"));
-    assert_ne!(denied["exit_code"], 0, "{denied}");
-    assert_eq!(denied["policy_deny"]["domain"], "fs_write", "{denied}");
+    let denied = exec(format!("(printf denied >> '{escaped}'); test $? -ne 0"));
+    assert_eq!(denied["exit_code"], 0, "{denied}");
+    assert!(denied.get("policy_deny").is_none(), "{denied}");
     assert_eq!(fs::read_to_string(&outside_file).unwrap(), "original");
 
-    bind(DomainEffect::Conditional(vec![
-        ConditionalEffect {
-            mode: EffectMode::Block,
-            path: Some("/app/effect.txt".into()),
-            domain: None,
-            method: None,
-        },
-        ConditionalEffect {
-            mode: EffectMode::Allow,
-            path: Some("/app/effect.txt.bak".into()),
-            domain: None,
-            method: None,
-        },
-    ]));
-    // nocreat reaches file_open even when the overlay dentry is cold.
-    let blocked = exec("printf blocked | dd of=/app/effect.txt oflag=append conv=nocreat,notrunc status=none".into());
-    assert_eq!(blocked["effect_blocked"]["domain"], "fs_write", "{blocked}");
-    assert_eq!(blocked["effect_blocked"]["match_kind"], "path", "{blocked}");
-    assert_eq!(blocked["effect_blocked"]["path"], "/app/effect.txt", "{blocked}");
-
-    let creation_blocked = exec("printf blocked >> /app/new.txt".into());
-    let creation_effect = &creation_blocked["effect_blocked"];
-    assert_eq!(creation_effect["domain"], "fs_write", "{creation_blocked}");
-    assert_eq!(creation_effect["match_kind"], "global", "{creation_blocked}");
-    assert_eq!(creation_effect.get("path"), Some(&json!(null)), "{creation_blocked}");
+    let outside_device = exec("printf ok > /dev/null".into());
+    assert_eq!(outside_device["exit_code"], 0, "{outside_device}");
+    assert!(outside_device.get("filesystem_boundary").is_none(), "{outside_device}");
     assert!(signals.try_recv().is_err());
+    assert_eq!(
+        outside_device["action_writes"],
+        json!({"paths": [], "truncated": false})
+    );
 
-    let allowed = exec("printf allowed | dd of=/app/effect.txt.bak oflag=append conv=nocreat,notrunc status=none".into());
-    assert_eq!(allowed["exit_code"], 0, "{allowed}");
+    bind(EffectMode::Deny);
+    let start = std::time::Instant::now();
+    let denied = exec("sleep 10 & (printf denied >> /app/effect.txt) || sleep 10; wait".into());
+    assert!(start.elapsed() < Duration::from_secs(5), "{denied}");
+    assert_eq!(denied["policy_deny"]["domain"], "fs_write", "{denied}");
+    assert!(
+        denied["policy_deny"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("terminated because filesystem policy forbids writes")
+    );
+    assert!(signals.try_recv().is_err());
+    assert_eq!(
+        exec("test \"$(cat /app/effect.txt)\" = original".into())["exit_code"],
+        0
+    );
+
+    bind(EffectMode::Block);
+    let read = exec("cat /app/effect.txt".into());
+    assert_eq!(read["exit_code"], 0, "{read}");
+    assert!(read.get("effect_write_held").is_none(), "{read}");
+    assert!(signals.try_recv().is_err());
+    let held = exec("printf held | dd of=/app/effect.txt oflag=append conv=nocreat,notrunc status=none; test \"$(cat /app/effect.txt)\" = originalheld".into());
+    assert_eq!(held["exit_code"], 0, "{held}");
+    assert_eq!(held["effect_write_held"]["domain"], "fs_write", "{held}");
     let signal = signals.recv_timeout(Duration::from_secs(2)).unwrap();
     assert_eq!(signal.environment_id, context.environment_id);
     assert_eq!(signal.identity, context.execution_identity);
-    assert_eq!(signal.path.as_deref(), Some(Path::new("/app/effect.txt.bak")));
-    assert_eq!(allowed["action_writes"], json!({"paths": ["effect.txt.bak"], "truncated": false}));
+    assert_eq!(
+        signal.rule_epoch,
+        held["effect_write_held"]["rule_epoch"].as_u64().unwrap()
+    );
+    assert_eq!(
+        held["action_writes"],
+        json!({"paths": ["/app/effect.txt"], "truncated": false})
+    );
+
+    bind(EffectMode::Allow);
+    let allowed = exec(
+        "printf allowed | dd of=/app/effect.txt.bak oflag=append conv=nocreat,notrunc status=none"
+            .into(),
+    );
+    assert_eq!(allowed["exit_code"], 0, "{allowed}");
+    assert!(allowed.get("effect_write_held").is_none(), "{allowed}");
+    let signal = signals.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert_eq!(
+        signal.path.as_deref(),
+        Some(Path::new("/app/effect.txt.bak"))
+    );
+    assert_eq!(
+        allowed["action_writes"],
+        json!({"paths": ["/app/effect.txt.bak"], "truncated": false})
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("effect.txt")).unwrap(),
+        "original"
+    );
 
     backend.terminate(&context).unwrap();
     backend.cleanup(&context).unwrap();
