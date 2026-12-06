@@ -1,32 +1,25 @@
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { useAppStore } from '../store'
-import { shortId } from '../format'
-import { BackIcon } from '../icons'
-import { BranchDetails } from './BranchDetails'
-import { Legend } from './Legend'
+import { BranchInspector } from './BranchInspector'
+import { SchematicTree } from './SchematicTree'
 import { SpeculationPanelHeader } from './SpeculationPanelHeader'
 import { SpeculationTree } from './SpeculationTree'
-import { StatsBar } from './StatsBar'
 
 export function SpeculationPanel() {
   const state = useAppStore((store) => store.state)
   const selectedTaskId = useAppStore((store) => store.selectedTaskId)
-  const panelView = useAppStore((store) => store.panelView)
   const selectedBranchId = useAppStore((store) => store.selectedBranchId)
   const detailAnchor = useAppStore((store) => store.detailAnchor)
-  const treeGraph = useAppStore((store) => store.treeGraph)
-  const showTree = useAppStore((store) => store.showTree)
+  const treeStyle = useAppStore((store) => store.treeStyle)
   const setPanelOpen = useAppStore((store) => store.setPanelOpen)
-  const foldFinishedSubtrees = useAppStore((store) => store.foldFinishedSubtrees)
-  const expandAllTreeBranches = useAppStore((store) => store.expandAllTreeBranches)
+  const [zoom, setZoom] = useState(1)
 
   const task = selectedTaskId ? state.tasks[selectedTaskId] ?? null : null
-  const branch = selectedBranchId ? task?.branches[selectedBranchId] ?? null : null
-  const detailBranch = panelView === 'detail' ? branch : null
-  const detailChance =
-    detailBranch?.chanceId ? task?.chances[detailBranch.chanceId] ?? null : null
+  const activeBranchId = selectedBranchId ?? task?.authority ?? task?.branchOrder.at(-1) ?? null
+  const activeBranch = activeBranchId && task ? task.branches[activeBranchId] ?? null : null
+  const activeChance =
+    activeBranch?.chanceId && task ? task.chances[activeBranch.chanceId] ?? null : null
   const totalBranches = task?.branchOrder.length ?? 0
-  const visibleBranches = treeGraph.nodes.length
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -40,82 +33,44 @@ export function SpeculationPanel() {
       ) {
         return
       }
-      if (panelView === 'detail') {
-        showTree()
-      } else {
-        setPanelOpen(false)
-      }
+      setPanelOpen(false)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [panelView, showTree, setPanelOpen])
+  }, [setPanelOpen])
 
   return (
     <aside className="speculation-panel" id="speculation-panel" aria-label="投机面板">
       <SpeculationPanelHeader
         onClose={() => setPanelOpen(false)}
-        taskId={selectedTaskId}
+        nodeCountText={totalBranches > 0 ? String(totalBranches) : ''}
+        zoom={zoom}
+        onZoomIn={() => setZoom((z) => Math.min(1.5, +(z + 0.1).toFixed(1)))}
+        onZoomOut={() => setZoom((z) => Math.max(0.6, +(z - 0.1).toFixed(1)))}
+        onZoomReset={() => setZoom(1)}
       />
-      <StatsBar task={task} />
-      <div className="panel-toolbar">
-        {detailBranch ? (
-          <>
-            <button type="button" className="icon-button" onClick={showTree}>
-              <BackIcon />
-              返回
-            </button>
-            <span className="panel-toolbar-title">
-              <code>{shortId(detailBranch.branchId)}</code>
-            </span>
-          </>
-        ) : (
-          <span className="panel-toolbar-title">
-            {task ? (
-              <span className="muted">
-                {treeGraph.hiddenBranchCount > 0
-                  ? `${visibleBranches} / ${totalBranches}`
-                  : totalBranches} 分支
-              </span>
-            ) : null}
-          </span>
-        )}
-        <span className="panel-toolbar-spacer" />
-        {!detailBranch && task && (treeGraph.foldableFinishedCount > 0 || treeGraph.hiddenBranchCount > 0) ? (
-          <div className="panel-toolbar-actions" role="group" aria-label="树图折叠控制">
-            {treeGraph.foldableFinishedCount > 0 ? (
-              <button
-                type="button"
-                className="toolbar-chip"
-                onClick={foldFinishedSubtrees}
-                title="折叠所有已结束的非权威旁支子树"
-              >
-                折叠已结束
-              </button>
-            ) : null}
-            {treeGraph.hiddenBranchCount > 0 ? (
-              <button
-                type="button"
-                className="toolbar-chip"
-                onClick={expandAllTreeBranches}
-                title="展开所有已折叠的子树"
-              >
-                全部展开 (+{treeGraph.hiddenBranchCount})
-              </button>
-            ) : null}
+
+      <div className="panel-split">
+        <div className={`panel-tree-pane${activeBranch ? '' : ' panel-tree-full'}`}>
+          {treeStyle === 'organic' ? (
+            <div className="panel-tree-stage">
+              <SpeculationTree task={task} />
+            </div>
+          ) : (
+            <SchematicTree task={task} zoom={zoom} />
+          )}
+        </div>
+
+        {task && activeBranch ? (
+          <div className="panel-inspector-pane">
+            <BranchInspector
+              task={task}
+              branch={activeBranch}
+              chance={activeChance}
+              anchor={detailAnchor}
+            />
           </div>
         ) : null}
-        <Legend />
-      </div>
-      <div className={detailBranch ? 'panel-content panel-content-detail' : 'panel-content'}>
-        {detailBranch ? (
-          <BranchDetails
-            branch={detailBranch}
-            chance={detailChance}
-            anchor={detailAnchor}
-          />
-        ) : (
-          <SpeculationTree task={task} />
-        )}
       </div>
     </aside>
   )

@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
-  ArrowUp,
   ChevronDown,
-  History,
+  CornerDownLeft,
+  Moon,
+  PanelLeft,
   PanelRight,
   Power,
   SlidersHorizontal,
   Square,
+  Sun,
 } from 'lucide-react'
 import { sendRunRequest } from '../api'
 import {
@@ -28,13 +30,13 @@ function connectionLabel(connection: string): string {
     case 'idle':
       return '未连接'
     case 'loading':
-      return '读取状态…'
+      return '读取中…'
     case 'connecting':
-      return '正在连接…'
+      return '连接中…'
     case 'open':
       return '已连接'
     case 'reconnecting':
-      return '正在重连…'
+      return '重连中…'
     case 'dormant':
       return '已休眠'
     case 'closed':
@@ -66,9 +68,16 @@ function isMatchingUserMessage(message: ConversationMessage, text: string): bool
 }
 
 function shortModelName(model: string | null): string {
-  if (!model) return '模型设置'
+  if (!model) return 'model'
   const parts = model.split('/')
   return parts.length > 1 ? parts[parts.length - 1] : model
+}
+
+function workspaceShort(path: string | null | undefined): string | null {
+  if (!path) return null
+  const parts = path.split(/[\\/]/).filter(Boolean)
+  if (parts.length <= 2) return path
+  return `…/${parts.slice(-2).join('/')}`
 }
 
 function BranchBadges({
@@ -81,7 +90,9 @@ function BranchBadges({
   return (
     <span className="badges">
       <span className={`badge badge-role-${role}`}>{roleLabel(role)}</span>
-      <span className={`badge badge-status-${status}`}>{statusLabel(status)}</span>
+      <span className={`badge badge-status-${typeof status === 'string' ? status : 'blocked'}`}>
+        {statusLabel(status)}
+      </span>
     </span>
   )
 }
@@ -94,6 +105,7 @@ export function ChatPane() {
   const activeRunId = useAppStore((store) => store.activeRunId)
   const activeRunLive = useAppStore((store) => store.activeRunLive)
   const activeRunResumable = useAppStore((store) => store.activeRunResumable)
+  const runs = useAppStore((store) => store.runs)
   const selectedTaskId = useAppStore((store) => store.selectedTaskId)
   const explicitAuthority = useAppStore((store) => store.selectedAuthorityBranchId)
   const connection = useAppStore((store) => store.connection)
@@ -102,11 +114,19 @@ export function ChatPane() {
   const attachActiveRunStream = useAppStore((store) => store.attachActiveRunStream)
   const panelOpen = useAppStore((store) => store.panelOpen)
   const setPanelOpen = useAppStore((store) => store.setPanelOpen)
+  const theme = useAppStore((store) => store.theme)
+  const toggleTheme = useAppStore((store) => store.toggleTheme)
   const selectTask = useAppStore((store) => store.selectTask)
   const selectAuthorityWindow = useAppStore((store) => store.selectAuthorityWindow)
   const error = useAppStore((store) => store.error)
   const dismissError = useAppStore((store) => store.dismissError)
   const resync = useAppStore((store) => store.resync)
+
+  const activeRunSummary = useMemo(
+    () => (activeRunId ? runs.find((r) => r.run_id === activeRunId) ?? null : null),
+    [runs, activeRunId],
+  )
+  const workspaceLabel = workspaceShort(activeRunSummary?.workspace_path)
 
   const task = selectedTaskId ? state.tasks[selectedTaskId] ?? null : null
   const current = currentAuthority(task)
@@ -184,7 +204,7 @@ export function ChatPane() {
     const el = textarea.current
     if (!el) return
     el.style.height = 'auto'
-    el.style.height = `${Math.min(el.scrollHeight, 200)}px`
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`
   }, [prompt])
 
   const activity = running
@@ -195,7 +215,7 @@ export function ChatPane() {
       : pendingAction?.action_kind === 'tool_execution'
         ? `正在运行 ${pendingAction.name} · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))}s`
         : pendingAction?.action_kind === 'model_inference'
-          ? `模型思考与生成中 · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))}s`
+          ? `模型推理中 · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))}s`
           : pendingAction
             ? `${pendingAction.name} · ${Math.max(0, Math.floor((nowMs - pendingAction.timestamp_ms) / 1000))}s`
             : 'Agent 正在执行…'
@@ -320,35 +340,51 @@ export function ChatPane() {
         <div className="chat-header-left">
           <button
             type="button"
-            className={`header-pill${historyOpen ? ' active' : ''}`}
+            className={`header-icon-btn${historyOpen ? ' active' : ''}`}
             aria-expanded={historyOpen}
             aria-controls="history-drawer"
             title={historyOpen ? '隐藏会话列表' : '打开会话列表'}
             onClick={() => setHistoryOpen(!historyOpen)}
           >
-            <History size={14} />
-            <span>会话</span>
+            <PanelLeft size={14} />
           </button>
 
           <div className="brand">
-            <span className="brand-mark" aria-hidden="true">
-              A
-            </span>
-            <strong className="brand-name">AScout</strong>
-            <span
-              className={`connection connection-${connection}`}
-              role="status"
-              title={connectionLabel(connection)}
-            >
-              <span className="connection-dot" aria-hidden="true" />
-              {connection !== 'open' ? (
-                <span className="connection-text">{connectionLabel(connection)}</span>
-              ) : null}
-            </span>
+            <span className="brand-name">ascout</span>
+            {activeRunId ? (
+              <>
+                <span className="brand-sep">/</span>
+                <span className="brand-run-id" title={activeRunId}>
+                  {shortId(activeRunId)}
+                </span>
+              </>
+            ) : null}
+            {workspaceLabel ? (
+              <>
+                <span className="brand-sep hide-sm">·</span>
+                <span
+                  className="brand-workspace hide-sm"
+                  title={activeRunSummary?.workspace_path ?? undefined}
+                >
+                  {workspaceLabel}
+                </span>
+              </>
+            ) : null}
           </div>
         </div>
 
         <div className="header-actions">
+          <span
+            className={`connection connection-${connection}`}
+            role="status"
+            title={connectionLabel(connection)}
+          >
+            <span className="connection-dot" aria-hidden="true" />
+            <span className="connection-text hide-sm">{connectionLabel(connection)}</span>
+          </span>
+
+          <span className="header-divider" aria-hidden="true" />
+
           {activeRunLive ? (
             <div className="settings-anchor" ref={popoverRef}>
               <button
@@ -358,9 +394,9 @@ export function ChatPane() {
                 onClick={() => setSettingsOpen((open) => !open)}
                 title={activeModel ? `当前模型：${activeModel}` : '模型与运行设置'}
               >
-                <SlidersHorizontal size={13} />
+                <SlidersHorizontal size={12} />
                 <span className="header-pill-label">{shortModelName(activeModel)}</span>
-                <ChevronDown size={12} />
+                <ChevronDown size={11} />
               </button>
 
               {settingsOpen ? (
@@ -408,7 +444,7 @@ export function ChatPane() {
                       onClick={() => void shutdown()}
                       disabled={!connected}
                     >
-                      <Power size={13} />
+                      <Power size={12} />
                       <span>停止此运行</span>
                     </button>
                   </div>
@@ -419,14 +455,25 @@ export function ChatPane() {
 
           <button
             type="button"
+            className="header-pill"
+            onClick={toggleTheme}
+            title={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+            aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
+          >
+            {theme === 'dark' ? <Sun size={12} /> : <Moon size={12} />}
+            <span className="hide-sm">{theme === 'dark' ? 'light' : 'dark'}</span>
+          </button>
+
+          <button
+            type="button"
             className={`header-pill${panelOpen ? ' active' : ''}`}
             aria-expanded={panelOpen}
             aria-controls="speculation-panel"
             title={panelOpen ? '隐藏投机树面板' : '显示投机树面板'}
             onClick={() => setPanelOpen(!panelOpen)}
           >
-            <PanelRight size={14} />
-            <span>投机树</span>
+            <PanelRight size={12} />
+            <span>inspector</span>
           </button>
         </div>
       </header>
@@ -435,7 +482,7 @@ export function ChatPane() {
         <div className="window-bar">
           {state.taskOrder.length > 1 ? (
             <label className="inline-field">
-              <span>任务</span>
+              <span>TASK</span>
               <select
                 value={selectedTaskId ?? ''}
                 onChange={(event) => selectTask(event.target.value)}
@@ -450,7 +497,7 @@ export function ChatPane() {
           ) : null}
 
           <label className="inline-field">
-            <span>窗口</span>
+            <span>WINDOW</span>
             <select
               value={explicitAuthority ?? ''}
               disabled={windows.length === 0}
@@ -472,7 +519,7 @@ export function ChatPane() {
           {selected && explicitAuthority ? (
             <div className="window-identity">
               <BranchBadges role={selected.role} status={selected.status} />
-              <span className="readonly-note">分支窗口只读</span>
+              <span className="readonly-note">只读</span>
             </div>
           ) : null}
         </div>
@@ -507,10 +554,8 @@ export function ChatPane() {
 
       {connection === 'loading' ? (
         <div className="empty-chat">
-          <div className="empty-chat-mark" aria-hidden="true">
-            A
-          </div>
-          <h2>正在加载会话…</h2>
+          <span className="empty-chat-code">ascout</span>
+          <p className="muted">loading session…</p>
         </div>
       ) : selected ? (
         <ConversationView
@@ -522,10 +567,8 @@ export function ChatPane() {
         />
       ) : (
         <div className="empty-chat">
-          <div className="empty-chat-mark" aria-hidden="true">
-            A
-          </div>
-          <h2>{isDormant ? '输入消息以继续对话' : '等待任务'}</h2>
+          <span className="empty-chat-code">ascout</span>
+          <p className="muted">{isDormant ? '输入消息以继续对话' : '等待任务'}</p>
         </div>
       )}
 
@@ -572,6 +615,7 @@ export function ChatPane() {
           ) : null}
 
           <div className="composer-box">
+            <span className="composer-prompt-chevron" aria-hidden="true">&gt;</span>
             <textarea
               ref={textarea}
               rows={1}
@@ -581,10 +625,10 @@ export function ChatPane() {
                 explicitAuthority
                   ? '分支窗口只读'
                   : isDormant && activeRunResumable
-                    ? '输入消息以继续此会话…'
+                    ? 'Resume session or steer execution…'
                     : isDormant
                       ? '只读'
-                      : '输入消息…'
+                      : 'Send prompt or steer execution…'
               }
               aria-label="消息"
               onChange={(event) => setPrompt(event.target.value)}
@@ -609,7 +653,7 @@ export function ChatPane() {
                   aria-label="中断当前执行"
                   title="中断当前执行"
                 >
-                  <Square size={13} fill="currentColor" />
+                  <Square size={11} fill="currentColor" />
                   <span>中断</span>
                 </button>
               ) : null}
@@ -622,7 +666,7 @@ export function ChatPane() {
                 aria-label="发送消息"
                 title="发送 (Enter)"
               >
-                <ArrowUp size={16} />
+                <CornerDownLeft size={13} />
               </button>
             </div>
           </div>

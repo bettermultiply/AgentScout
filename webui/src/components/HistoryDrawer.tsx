@@ -1,63 +1,35 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Folder, GitBranch, History, Plus, RefreshCw, Search, X } from 'lucide-react'
+import { Plus, RefreshCw } from 'lucide-react'
 import { shortId } from '../format'
 import { useAppStore } from '../store'
 import type { HistoryRunSummary } from '../types'
 
-function formatRunTime(ms: number | null): string {
-  if (ms === null || !Number.isFinite(ms)) return '时间未知'
+function formatRelativeTime(ms: number | null): string {
+  if (ms === null || !Number.isFinite(ms)) return '—'
+  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
+  if (diffSec < 60) return 'just now'
+  const diffMin = Math.floor(diffSec / 60)
+  if (diffMin < 60) return `${diffMin}m ago`
+  const diffHr = Math.floor(diffMin / 60)
+  if (diffHr < 24) return `${diffHr}h ago`
+  const diffDay = Math.floor(diffHr / 24)
+  if (diffDay < 30) return `${diffDay}d ago`
   const date = new Date(ms)
-  const now = new Date()
-  const hh = String(date.getHours()).padStart(2, '0')
-  const mm = String(date.getMinutes()).padStart(2, '0')
-  const sameYear = date.getFullYear() === now.getFullYear()
-  const sameDay =
-    sameYear &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  if (sameDay) return `今天 ${hh}:${mm}`
-  const month = String(date.getMonth() + 1).padStart(2, '0')
-  const day = String(date.getDate()).padStart(2, '0')
-  return sameYear
-    ? `${month}-${day} ${hh}:${mm}`
-    : `${date.getFullYear()}-${month}-${day}`
-}
-
-function workspaceName(path: string | null): string | null {
-  if (!path) return null
-  const parts = path.split(/[\\/]/).filter(Boolean)
-  return parts.at(-1) ?? path
-}
-
-function taskStatusLabel(status: string | null): string | null {
-  switch (status) {
-    case 'succeeded':
-      return '完成'
-    case 'failed':
-      return '失败'
-    case 'cancelled':
-      return '已取消'
-    case 'running':
-      return '运行中'
-    default:
-      return null
-  }
+  return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
 
 function runTitle(run: HistoryRunSummary): string {
   const titled = run.tasks.find((task) => task.title)?.title
   if (titled) return titled
-  return run.active ? '新对话' : shortId(run.run_id)
+  return run.active ? 'New session' : shortId(run.run_id)
 }
 
-function runCounts(run: HistoryRunSummary): { branches: number; hits: number } {
-  let branches = 0
-  let hits = 0
-  for (const task of run.tasks) {
-    branches += task.branch_count
-    hits += task.hit_count
-  }
-  return { branches, hits }
+function runStatusDotColor(run: HistoryRunSummary): string {
+  if (run.running) return 'var(--state-speculative)'
+  const lastStatus = run.tasks.at(-1)?.status
+  if (lastStatus === 'failed') return 'var(--state-denied)'
+  if (run.active || lastStatus === 'succeeded') return 'var(--state-committed)'
+  return 'var(--state-pruned)'
 }
 
 export function HistoryDrawer() {
@@ -105,7 +77,6 @@ export function HistoryDrawer() {
     return runs.filter((run) => {
       if (run.run_id.toLowerCase().includes(trimmed)) return true
       if (run.workspace_path?.toLowerCase().includes(trimmed)) return true
-      if (run.policy_name?.toLowerCase().includes(trimmed)) return true
       return run.tasks.some(
         (task) =>
           task.task_id.toLowerCase().includes(trimmed) ||
@@ -115,157 +86,98 @@ export function HistoryDrawer() {
   }, [runs, query])
 
   return (
-    <aside className="history-drawer" id="history-drawer" aria-label="会话列表">
-      <header className="history-drawer-header">
-        <div className="history-drawer-title">
-          <History size={15} />
-          <h2>会话</h2>
+    <aside className="runs-drawer" id="history-drawer" aria-label="会话列表">
+      <header className="runs-drawer-header">
+        <div className="runs-drawer-label">
+          <span>RUNS</span>
+          <span className="runs-count">{runs.length}</span>
         </div>
-        <div className="history-drawer-actions">
+        <div className="runs-drawer-actions">
           <button
             type="button"
-            className="history-new-btn"
+            className="runs-icon-btn"
             disabled={creatingRun}
             onClick={() => void createNewRun()}
-            title="新建对话"
+            aria-label="新建会话"
+            title="新建会话"
           >
             <Plus size={13} />
-            <span>{creatingRun ? '创建中…' : '新建'}</span>
           </button>
           <button
             type="button"
-            className="icon-button"
+            className="runs-icon-btn"
             onClick={() => void refreshRuns()}
             disabled={historyLoading}
             aria-label="刷新会话列表"
             title="刷新"
           >
-            <RefreshCw size={14} className={historyLoading ? 'spin' : undefined} />
-          </button>
-          <button
-            type="button"
-            className="icon-button"
-            onClick={() => setHistoryOpen(false)}
-            aria-label="关闭会话列表"
-            title="关闭 (Esc)"
-          >
-            <X size={15} />
+            <RefreshCw size={12} className={historyLoading ? 'spin' : undefined} />
           </button>
         </div>
       </header>
 
       {runs.length > 4 ? (
-        <div className="history-search">
-          <Search size={13} className="history-search-icon" aria-hidden="true" />
+        <div className="runs-search">
           <input
             type="search"
             value={query}
-            placeholder="筛选会话、任务或目录…"
+            placeholder="Filter runs…"
             aria-label="筛选会话"
             onChange={(event) => setQuery(event.target.value)}
           />
         </div>
       ) : null}
 
-      <div className="history-list" role="list">
+      <div className="runs-list" role="list">
         {historyError ? (
-          <div className="history-empty history-empty-error" role="alert">
+          <div className="runs-empty runs-empty-error" role="alert">
             <span>{historyError}</span>
-            <button
-              type="button"
-              className="toolbar-chip"
-              onClick={() => void refreshRuns()}
-            >
+            <button type="button" className="micro-btn" onClick={() => void refreshRuns()}>
               重试
             </button>
           </div>
         ) : historyLoading && runs.length === 0 ? (
-          <div className="history-empty">读取会话列表…</div>
+          <div className="runs-empty">loading…</div>
         ) : filtered.length === 0 ? (
-          <div className="history-empty">
-            {query.trim() ? '没有匹配的会话' : '暂无会话记录'}
-          </div>
+          <div className="runs-empty">{query.trim() ? 'no matches' : 'no runs'}</div>
         ) : (
           filtered.map((run) => {
             const isSelected = activeRunId === run.run_id
-            const workspace = workspaceName(run.workspace_path)
-            const counts = runCounts(run)
-            const singleStatus =
-              run.tasks.length === 1 ? taskStatusLabel(run.tasks[0].status) : null
-
             return (
-              <div
-                key={run.run_id}
-                className={`history-run-group${isSelected ? ' active' : ''}`}
-                role="listitem"
-              >
+              <div key={run.run_id} className="runs-group" role="listitem">
                 <button
                   type="button"
-                  className={`history-run-item${isSelected ? ' active' : ''}`}
+                  className={`runs-item${isSelected ? ' active' : ''}`}
                   onClick={() => void selectRun(run.run_id)}
                   title={`${run.run_id}${run.workspace_path ? `\n${run.workspace_path}` : ''}`}
                 >
-                  <div className="history-run-head">
-                    <span className="history-run-title">
-                      {run.running ? (
-                        <span className="history-live-dot running" aria-hidden="true" />
-                      ) : run.active ? (
-                        <span className="history-live-dot" aria-hidden="true" />
-                      ) : null}
-                      <span>{runTitle(run)}</span>
-                    </span>
-                    <span className="history-run-time">
-                      {formatRunTime(run.updated_at_ms)}
-                    </span>
+                  <div className="runs-item-row1">
+                    <span
+                      className="runs-dot"
+                      style={{ backgroundColor: runStatusDotColor(run) }}
+                    />
+                    <span className="runs-item-title">{runTitle(run)}</span>
                   </div>
-
-                  <div className="history-run-meta">
-                    {run.running ? (
-                      <span className="history-tag history-tag-running">运行中</span>
-                    ) : run.active ? (
-                      <span className="history-tag history-tag-live">活跃</span>
-                    ) : singleStatus ? (
-                      <span className="history-tag">{singleStatus}</span>
-                    ) : null}
-                    {workspace ? (
-                      <span className="history-meta-item" title={run.workspace_path ?? undefined}>
-                        <Folder size={11} />
-                        <span>{workspace}</span>
-                      </span>
-                    ) : null}
-                    {counts.branches > 0 ? (
-                      <span className="history-meta-item">
-                        <GitBranch size={11} />
-                        <span>
-                          {counts.branches} 分支
-                          {counts.hits > 0 ? ` · ${counts.hits} 命中` : ''}
-                        </span>
-                      </span>
-                    ) : null}
+                  <div className="runs-item-row2">
+                    <span>{shortId(run.run_id)}</span>
+                    <span>{formatRelativeTime(run.updated_at_ms)}</span>
                   </div>
                 </button>
 
                 {run.tasks.length > 1 ? (
-                  <div className="history-task-sublist">
+                  <div className="runs-subtasks">
                     {run.tasks.map((task) => {
-                      const isActiveTask =
-                        isSelected && selectedTaskId === task.task_id
-                      const statusText = taskStatusLabel(task.status)
+                      const isActiveTask = isSelected && selectedTaskId === task.task_id
                       return (
                         <button
                           key={task.task_id}
                           type="button"
-                          className={`history-task-item${isActiveTask ? ' active' : ''}`}
+                          className={`runs-subtask-item${isActiveTask ? ' active' : ''}`}
                           onClick={() => void selectRun(run.run_id, task.task_id)}
                           title={task.title ?? task.task_id}
                         >
-                          <span className="history-task-title">
-                            {task.title ?? shortId(task.task_id)}
-                          </span>
-                          <span className="history-task-meta">
-                            {statusText ? `${statusText} · ` : ''}
-                            {task.branch_count} 分支
-                          </span>
+                          <span className="truncate">{task.title ?? shortId(task.task_id)}</span>
+                          <span className="runs-subtask-count">{task.branch_count}</span>
                         </button>
                       )
                     })}

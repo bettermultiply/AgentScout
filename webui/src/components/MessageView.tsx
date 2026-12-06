@@ -17,15 +17,15 @@ import { MarkdownContent } from './MarkdownContent'
 function roleLabel(role: string): string {
   switch (role) {
     case 'user':
-      return '你'
+      return 'USER'
     case 'assistant':
-      return 'Agent'
+      return 'AGENT'
     case 'toolResult':
-      return '工具结果'
+      return 'TOOL'
     case 'system':
-      return '系统'
+      return 'SYSTEM'
     default:
-      return role || '消息'
+      return (role || 'MSG').toUpperCase()
   }
 }
 
@@ -93,7 +93,7 @@ function summarizeToolResult(content: unknown): { preview: string; lines: number
     raw = formatJson(content)
   }
   const trimmed = raw.trim()
-  if (!trimmed) return { preview: '（无输出）', lines: 0, raw: '' }
+  if (!trimmed) return { preview: '(no output)', lines: 0, raw: '' }
   const split = trimmed.split('\n')
   const firstLine = split[0].trim()
   const preview = firstLine.length > 84 ? `${firstLine.slice(0, 83)}…` : firstLine
@@ -103,12 +103,12 @@ function summarizeToolResult(content: unknown): { preview: string; lines: number
 function toolIconFor(name: string | null) {
   const lower = (name ?? '').toLowerCase()
   if (lower.includes('bash') || lower.includes('shell') || lower.includes('exec') || lower.includes('run')) {
-    return <Terminal size={13} />
+    return <Terminal size={12} />
   }
   if (lower.includes('read') || lower.includes('write') || lower.includes('edit') || lower.includes('file')) {
-    return <FileCode2 size={13} />
+    return <FileCode2 size={12} />
   }
-  return <Wrench size={13} />
+  return <Wrench size={12} />
 }
 
 function CopyTextButton({ text, label = '复制消息' }: { text: string; label?: string }) {
@@ -131,7 +131,7 @@ function CopyTextButton({ text, label = '复制消息' }: { text: string; label?
       aria-label={label}
       title={copied ? '已复制' : label}
     >
-      {copied ? <Check size={13} /> : <Copy size={13} />}
+      {copied ? <Check size={12} /> : <Copy size={12} />}
     </button>
   )
 }
@@ -148,15 +148,15 @@ function MessageParts({ content, isUser }: { content: unknown; isUser: boolean }
     return (
       <details className="part-disclosure">
         <summary>
-          <ChevronRight size={13} className="part-chevron" />
-          <span className="part-title">未展示的内容</span>
+          <ChevronRight size={12} className="part-chevron" />
+          <span className="part-title">raw payload</span>
         </summary>
         <pre className="part-pre">{formatJson(content)}</pre>
       </details>
     )
   }
   if (content.length === 0) {
-    return <div className="muted">（空内容）</div>
+    return <div className="muted">(empty)</div>
   }
   return (
     <div className="message-parts">
@@ -184,9 +184,9 @@ function MessageParts({ content, isUser }: { content: unknown; isUser: boolean }
           return (
             <details className="part-disclosure part-thinking" key={index}>
               <summary>
-                <ChevronRight size={13} className="part-chevron" />
-                <Brain size={13} className="part-icon" />
-                <span className="part-title">思考过程</span>
+                <ChevronRight size={12} className="part-chevron" />
+                <Brain size={12} className="part-icon" />
+                <span className="part-title">thinking</span>
               </summary>
               <div className="part-thinking-body">{thinking}</div>
             </details>
@@ -202,7 +202,7 @@ function MessageParts({ content, isUser }: { content: unknown; isUser: boolean }
           return (
             <details className="part-disclosure part-tool-call" key={index}>
               <summary>
-                <ChevronRight size={13} className="part-chevron" />
+                <ChevronRight size={12} className="part-chevron" />
                 <span className="part-icon">{toolIconFor(callName)}</span>
                 <code className="part-tool-name">{callName}</code>
                 {preview ? <span className="part-preview">{preview}</span> : null}
@@ -214,8 +214,8 @@ function MessageParts({ content, isUser }: { content: unknown; isUser: boolean }
         return (
           <details className="part-disclosure" key={index}>
             <summary>
-              <ChevronRight size={13} className="part-chevron" />
-              <span className="part-title">内容{type ? ` · ${type}` : ''}</span>
+              <ChevronRight size={12} className="part-chevron" />
+              <span className="part-title">part{type ? ` · ${type}` : ''}</span>
             </summary>
             <pre className="part-pre">{formatJson(part)}</pre>
           </details>
@@ -240,14 +240,14 @@ export const MessageView = memo(function MessageView({ message }: { message: Con
       <article className={`message message-toolResult${isError ? ' message-toolResult-error' : ''}`}>
         <details className="part-disclosure part-tool-result" open={isError}>
           <summary>
-            <ChevronRight size={13} className="part-chevron" />
+            <ChevronRight size={12} className="part-chevron" />
             <span className={`part-status-icon${isError ? ' is-error' : ' is-ok'}`}>
-              {isError ? <AlertCircle size={13} /> : <CheckCircle2 size={13} />}
+              {isError ? <AlertCircle size={12} /> : <CheckCircle2 size={12} />}
             </span>
             <code className="part-tool-name">{toolName || 'tool'}</code>
             <span className="part-preview">{errorMessage || summary.preview}</span>
             {summary.lines > 1 ? (
-              <span className="part-meta">{summary.lines} 行</span>
+              <span className="part-meta">{summary.lines} lines</span>
             ) : null}
           </summary>
           {summary.raw ? <pre className="part-pre">{summary.raw}</pre> : null}
@@ -261,13 +261,17 @@ export const MessageView = memo(function MessageView({ message }: { message: Con
     const plain = extractPlainText(message.content)
     return (
       <article className={`message message-user${pending ? ' message-pending' : ''}`}>
-        <div className="user-bubble-wrap">
-          <div className="user-bubble">
+        <div className="user-turn-card">
+          <header className="user-turn-head">
+            <span className="user-turn-badge">YOU</span>
+            {pending ? <span className="message-status-inline">sending…</span> : null}
+            <span className="message-head-spacer" />
+            <div className="message-actions">
+              <CopyTextButton text={plain} />
+            </div>
+          </header>
+          <div className="user-turn-body">
             <MessageParts content={message.content} isUser />
-            {pending ? <span className="message-status-inline">发送中…</span> : null}
-          </div>
-          <div className="message-actions">
-            <CopyTextButton text={plain} />
           </div>
         </div>
       </article>
@@ -286,9 +290,8 @@ export const MessageView = memo(function MessageView({ message }: { message: Con
   return (
     <article className={`message message-${role || 'assistant'}${pending ? ' message-pending' : ''}`}>
       <header className="message-head">
-        <span className="agent-dot" aria-hidden="true" />
-        <strong>{roleLabel(role)}</strong>
-        {pending ? <span className="message-status">发送中</span> : null}
+        <span className="agent-label">{roleLabel(role)}</span>
+        {pending ? <span className="message-status">sending</span> : null}
         {toolName ? <span className="message-tool">{toolName}</span> : null}
         <span className="message-head-spacer" />
         <div className="message-actions">
