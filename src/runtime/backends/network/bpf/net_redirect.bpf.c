@@ -47,6 +47,15 @@ MAP(resolvers, BPF_MAP_TYPE_HASH, 64, struct endpoint, __u8);
 MAP(holder_cgroups, BPF_MAP_TYPE_HASH, 1024, __u64, __u8);
 MAP(udp_owners, BPF_MAP_TYPE_LRU_HASH, 8192, __u64, __u64);
 
+/* The verifier requires separate 32-bit accesses to context IPv6 words. */
+static __always_inline void read_context_ip6(struct address *ip, const volatile __u32 *words)
+{
+    ip->words[0] = words[0];
+    ip->words[1] = words[1];
+    ip->words[2] = words[2];
+    ip->words[3] = words[3];
+}
+
 static __always_inline int mapped(const struct address *ip)
 {
     return !ip->words[0] && !ip->words[1] && ip->words[2] == bpf_htonl(0xffff);
@@ -79,7 +88,7 @@ static __always_inline int redirect(struct bpf_sock_addr *ctx, __u16 family, int
     if (family == AF_INET)
         original.destination.ip.words[0] = ctx->user_ip4;
     else
-        __builtin_memcpy(&original.destination.ip, ctx->user_ip6, sizeof(struct address));
+        read_context_ip6(&original.destination.ip, ctx->user_ip6);
     normalize(&original.destination);
 
     if (ctx->type == SOCK_DGRAM) {
@@ -107,10 +116,11 @@ static __always_inline int redirect(struct bpf_sock_addr *ctx, __u16 family, int
     if (family == AF_INET) {
         ctx->user_ip4 = IPV4_LOOPBACK;
     } else {
-        ctx->user_ip6[0] = 0;
-        ctx->user_ip6[1] = 0;
-        ctx->user_ip6[2] = index ? 0 : bpf_htonl(0xffff);
-        ctx->user_ip6[3] = index ? bpf_htonl(1) : IPV4_LOOPBACK;
+        volatile __u32 *words = ctx->user_ip6;
+        words[0] = 0;
+        words[1] = 0;
+        words[2] = index ? 0 : bpf_htonl(0xffff);
+        words[3] = index ? bpf_htonl(1) : IPV4_LOOPBACK;
     }
     return 1;
 }
@@ -189,8 +199,8 @@ SEC("sockops") int net_sockops(struct bpf_sock_ops *ctx)
         flow.source.words[0] = ctx->local_ip4;
         flow.destination.ip.words[0] = ctx->remote_ip4;
     } else if (ctx->family == AF_INET6) {
-        __builtin_memcpy(&flow.source, ctx->local_ip6, sizeof(struct address));
-        __builtin_memcpy(&flow.destination.ip, ctx->remote_ip6, sizeof(struct address));
+        read_context_ip6(&flow.source, ctx->local_ip6);
+        read_context_ip6(&flow.destination.ip, ctx->remote_ip6);
         normalize(&flow.destination);
         if (flow.destination.family == AF_INET) {
             __u32 ipv4 = flow.source.words[3];
