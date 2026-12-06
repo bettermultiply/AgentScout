@@ -18,7 +18,9 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::protocol::contract::{DomainEffect, EffectMode, EventPayload, ExecutionIdentity};
+use crate::protocol::contract::{
+    DomainEffect, EffectMode, EventPayload, ExecutionIdentity, RuntimeCapabilities,
+};
 
 pub type NetSignalSink = Arc<dyn Fn(String, EventPayload) + Send + Sync>;
 use crate::runtime::backends::filesystem::intercept::lsm::Lsm;
@@ -518,6 +520,12 @@ pub(crate) struct NetworkBackend(pub NetworkConfig);
 impl crate::runtime::backend::Backend for NetworkBackend {
     fn backend_id(&self) -> &str {
         "network"
+    }
+    fn capabilities(&self) -> RuntimeCapabilities {
+        RuntimeCapabilities {
+            branch_environment: true,
+            ..Default::default()
+        }
     }
     fn network_config(&self) -> Option<&NetworkConfig> {
         Some(&self.0)

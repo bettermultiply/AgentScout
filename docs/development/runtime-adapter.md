@@ -53,6 +53,7 @@ Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。全�
 ### 执行期网络拦截
 
 - `NetworkBackend` 与文件系统执行器共享 cgroup 所有权。代理以四元组关联原始目标与受管进程，并按环境规则执行 TCP 观测、放行、模拟或拒绝。
+- `NetworkBackend` 声明支持 `branch_environment`。当文件系统后端也支持环境分支时，两个后端组合后的 Runtime 握手会声明该能力。
 - 网络挂起或拒绝终态由 Runtime 记录。ASC-Proxy 按动作及执行代次等待 Policy 交付裁决。`action_net_accesses` 是可选 Policy 指标。详见[执行期网络拦截与观测](../net-backend/net-intercept.md)。
 
 ## 相关文档
