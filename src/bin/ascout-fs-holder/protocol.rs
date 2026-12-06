@@ -1,3 +1,4 @@
+use ascout::runtime::backends::filesystem::intercept::rules::CompiledPolicy;
 use ascout::runtime::{bash_observation::BashObservation, environment, execution_wire::Body};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -11,26 +12,63 @@ use std::os::unix::{
 };
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
 use std::thread;
 use std::time::{Duration, Instant};
 
 const HEADER_LIMIT: usize = 1024 * 1024;
 const FRAME_SIZE: usize = 64 * 1024;
 const MAX_LINE_BYTES: u64 = 32 * 1024 * 1024;
+const OUTPUT_QUOTA: usize = 256 * 1024 * 1024;
+const OUTPUT_LIMIT: usize = 32 * 1024 * 1024;
 const POLL: Duration = Duration::from_millis(10);
 const FLUSH: Duration = Duration::from_millis(500);
 
 #[derive(Default)]
 struct Holder {
     spool_directory: PathBuf,
-    writers: Mutex<HashSet<i32>>,
+    writers: Mutex<Writers>,
+    policy: Mutex<Option<(Arc<CompiledPolicy>, u64)>>,
+    output_used: AtomicUsize,
 }
 
-pub fn listen(socket: &Path) -> io::Result<UnixListener> {
+#[derive(Default)]
+struct Writers {
+    pids: HashSet<i32>,
+    spawning: usize,
+}
+
+struct OutputReservation<'a> {
+    used: &'a AtomicUsize,
+    bytes: usize,
+}
+
+impl OutputReservation<'_> {
+    fn grow(&mut self, bytes: usize) -> io::Result<()> {
+        #[allow(deprecated)] // Keep compatibility with Rust versions before try_update.
+        self.used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            (used + bytes <= OUTPUT_QUOTA).then_some(used + bytes)
+        }).map_err(|_| io::Error::other("holder output spool quota exceeded"))?;
+        self.bytes += bytes;
+        Ok(())
+    }
+}
+
+impl Drop for OutputReservation<'_> {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn set_subreaper() -> io::Result<()> {
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } < 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(())
+}
+
+pub fn listen(socket: &Path) -> io::Result<UnixListener> {
+    set_subreaper()?;
     match fs::remove_file(socket) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
@@ -48,6 +86,15 @@ pub fn serve(listener: UnixListener) -> io::Result<()> {
         .and_then(Path::parent)
         .ok_or_else(|| io::Error::other("missing socket directory"))?
         .to_owned();
+    serve_requests(spool_directory, || listener.accept().map(|(socket, _)| Some(socket)))
+}
+
+pub fn serve_control(control: UnixStream, spool_directory: PathBuf) -> io::Result<()> {
+    set_subreaper()?;
+    serve_requests(spool_directory, || ascout::runtime::holder_control::receive(&control))
+}
+
+fn serve_requests(spool_directory: PathBuf, mut receive: impl FnMut() -> io::Result<Option<UnixStream>>) -> io::Result<()> {
     let holder = Arc::new(Holder {
         spool_directory,
         ..Holder::default()
@@ -57,9 +104,10 @@ pub fn serve(listener: UnixListener) -> io::Result<()> {
         loop {
             thread::sleep(Duration::from_millis(100));
             let writers = reaper.writers.lock().unwrap();
+            if writers.spawning != 0 { continue; }
             let me = std::process::id() as i32;
             for (pid, (parent, state)) in processes() {
-                if parent == me && state == b'Z' && !writers.contains(&pid) {
+                if parent == me && state == b'Z' && !writers.pids.contains(&pid) {
                     unsafe {
                         libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
                     }
@@ -67,8 +115,7 @@ pub fn serve(listener: UnixListener) -> io::Result<()> {
             }
         }
     });
-    for incoming in listener.incoming() {
-        let mut socket = incoming?;
+    while let Some(mut socket) = receive()? {
         let holder = holder.clone();
         thread::spawn(move || {
             if let Err(error) = holder.request(&mut socket) {
@@ -209,7 +256,15 @@ impl Holder {
             file.rewind()?;
             spool = Some(file);
         }
+        let policy = self.policy.lock().unwrap().clone();
+        let rules = policy.as_ref().map(|(policy, epoch)| (policy.as_ref(), *epoch));
         match op {
+            "bind_fs_policy" => {
+                let rules: CompiledPolicy = serde_json::from_value(request["policy"].clone())?;
+                let epoch = number(&request, "epoch", None)?;
+                *self.policy.lock().unwrap() = Some((Arc::new(rules), epoch));
+                header(socket, json!({"exit_code":0}))
+            }
             "exec" => self.exec(socket, &request, spool),
             "drain" => self.drain(socket, enabled(&request, "cancel")),
             "read_file" | "list_directory" => {
@@ -226,7 +281,7 @@ impl Holder {
                 let body = spool
                     .zip(length)
                     .map(|(file, length)| Body::file(file, 0, length));
-                environment::file_operation(op, &request, body.as_ref())?.write(socket)
+                environment::file_operation_with_policy(op, &request, body.as_ref(), rules)?.write(socket)
             }
             _ => Err(io::Error::other("unknown holder operation")),
         }
@@ -376,7 +431,10 @@ impl Holder {
             loop {
                 let children = owned_writers();
                 if children.is_empty() {
-                    return header(socket, json!({"exit_code":0}));
+                    if writers.spawning == 0 {
+                        return header(socket, json!({"exit_code":0}));
+                    }
+                    break;
                 }
                 if !cancel {
                     break;
@@ -403,6 +461,8 @@ impl Holder {
         stdin: Option<File>,
     ) -> io::Result<()> {
         let source = string(request, "command")?;
+        let stdin = stdin.map(|file| File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))).transpose()?;
+        let mut spools = [tempfile::tempfile_in(&self.spool_directory)?, tempfile::tempfile_in(&self.spool_directory)?];
         let mut command = Command::new("/bin/bash");
         command
             .args(["--noprofile", "--norc"])
@@ -434,19 +494,35 @@ impl Holder {
                 }
             }
         }
+        let admission = if enabled(request, "_command_admission") {
+            socket.write_all(&[1])?;
+            Some(ascout::runtime::holder_control::receive(socket)?.ok_or_else(|| invalid("missing command admission channel"))?)
+        } else { None };
+        let admission_fd = admission.as_ref().map(AsRawFd::as_raw_fd);
+        let restrict_io_uring = enabled(request, "_fs_intercept");
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::setsid() < 0 {
                     return Err(io::Error::last_os_error());
+                }
+                if restrict_io_uring {
+                    deny_io_uring()?;
+                }
+                if let Some(fd) = admission_fd {
+                    ascout::runtime::backends::filesystem::intercept::handshake::await_admission(fd)?;
                 }
                 Ok(())
             });
         }
         let observation = BashObservation::attach(&mut command, source);
+        self.writers.lock().unwrap().spawning += 1;
+        let spawned = command.spawn();
+        drop(admission);
         let mut writers = self.writers.lock().unwrap();
-        let mut child = command.spawn()?;
+        writers.spawning -= 1;
+        let mut child = spawned?;
         let pid = child.id() as i32;
-        writers.insert(pid);
+        writers.pids.insert(pid);
         drop(writers);
         let output = child.stdout.take().unwrap();
         let errors = child.stderr.take().unwrap();
@@ -457,16 +533,17 @@ impl Holder {
             .filter(|time| !time.is_zero());
         let started = Instant::now();
         // Bound a blocked peer's send so the process and its pipes are always reaped.
-        let streamed = forward(socket, pipes, || child.try_wait(), started, timeout);
-        if streamed.is_err() {
+        let mut reservation = OutputReservation { used: &self.output_used, bytes: 0 };
+        let collected = collect_output(socket, pipes, &mut spools, &mut reservation, || child.try_wait(), started, timeout);
+        if collected.is_err() {
             unsafe {
                 libc::kill(-pid, libc::SIGKILL);
             }
         }
         let status = child.wait();
-        self.writers.lock().unwrap().remove(&pid);
+        self.writers.lock().unwrap().pids.remove(&pid);
         // Keep reading after foreground exit so detached writers do not get SIGPIPE.
-        if let Ok(open) = streamed.as_ref() {
+        if let Ok((open, _)) = collected.as_ref() {
             if open[0] {
                 thread::spawn(move || {
                     let _ = io::copy(&mut { output }, &mut io::sink());
@@ -478,10 +555,22 @@ impl Holder {
                 });
             }
         }
-        streamed?;
+        let (_, truncated) = collected?;
         let status = status?;
+        let mut buffer = [0; FRAME_SIZE];
+        for (spool, stream) in spools.iter_mut().zip(["stdout", "stderr"]) {
+            spool.rewind()?;
+            loop {
+                let size = spool.read(&mut buffer)?;
+                if size == 0 { break; }
+                stream_event(socket, stream, &buffer[..size], Instant::now() + Duration::from_secs(30))?;
+            }
+        }
         let mut event =
             json!({"exit_code":status.code().unwrap_or_else(|| -status.signal().unwrap_or(1))});
+        if truncated {
+            event["output_truncated"] = json!(true);
+        }
         if let Some(observation) = observation {
             observation.add_to(&mut event);
         }
@@ -619,19 +708,43 @@ fn stream_event(
     result
 }
 
-fn forward(
-    socket: &mut UnixStream,
+// Install before admission: commands must not move file operations to io-wq.
+fn deny_io_uring() -> io::Result<()> {
+    let ret = (libc::BPF_RET | libc::BPF_K) as u16;
+    let deny = libc::sock_filter { code: ret, jt: 0, jf: 0, k: libc::SECCOMP_RET_ERRNO | libc::ENOSYS as u32 };
+    let mut filter = [
+        libc::sock_filter { code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16, jt: 0, jf: 0, k: 0 },
+        libc::sock_filter { code: (libc::BPF_ALU | libc::BPF_AND | libc::BPF_K) as u16, jt: 0, jf: 0, k: !0x4000_0000 },
+        libc::sock_filter { code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16, jt: 0, jf: 1, k: libc::SYS_io_uring_setup as u32 },
+        deny,
+        libc::sock_filter { code: ret, jt: 0, jf: 0, k: libc::SECCOMP_RET_ALLOW },
+    ];
+    let program = libc::sock_fprog { len: filter.len() as u16, filter: filter.as_mut_ptr() };
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
+        || unsafe { libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &program) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn collect_output(
+    socket: &UnixStream,
     pipes: [RawFd; 2],
+    spools: &mut [File; 2],
+    reservation: &mut OutputReservation<'_>,
     mut status: impl FnMut() -> io::Result<Option<std::process::ExitStatus>>,
     started: Instant,
     timeout: Option<Duration>,
-) -> io::Result<[bool; 2]> {
+) -> io::Result<([bool; 2], bool)> {
     let mut fds = pipes.map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
     });
     let mut foreground_at = None;
+    let mut remaining = OUTPUT_LIMIT;
+    let mut truncated = false;
     let mut buffer = [0_u8; FRAME_SIZE];
     loop {
         if foreground_at.is_none() && status()?.is_some() {
@@ -657,7 +770,7 @@ fn forward(
         if foreground_at.is_some() && ready == 0 {
             break;
         }
-        for (fd, stream) in fds.iter_mut().zip(["stdout", "stderr"]) {
+        for (fd, spool) in fds.iter_mut().zip(spools.iter_mut()) {
             if fd.revents == 0 {
                 continue;
             }
@@ -673,17 +786,15 @@ fn forward(
                 }
                 return Err(error);
             }
-            let mut deadline = Instant::now() + Duration::from_secs(30);
-            if let Some(at) = foreground_at {
-                deadline = deadline.min(at + FLUSH);
-            } else if let Some(at) = timeout.and_then(|value| started.checked_add(value)) {
-                deadline = deadline.min(at);
-            }
-            stream_event(socket, stream, &buffer[..size as usize], deadline)?;
+            let keep = remaining.min(size as usize);
+            reservation.grow(keep)?;
+            spool.write_all(&buffer[..keep])?;
+            remaining -= keep;
+            truncated |= keep != size as usize;
         }
         if foreground_at.is_some_and(|at| at.elapsed() >= FLUSH) {
             break;
         }
     }
-    Ok(fds.map(|fd| fd.fd >= 0))
+    Ok((fds.map(|fd| fd.fd >= 0), truncated))
 }

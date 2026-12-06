@@ -51,8 +51,8 @@ impl Writes {
 }
 
 pub(super) struct Watch {
-    scope: Option<(PathBuf, PathBuf)>,
-    reader: Option<Reader>,
+    scopes: Vec<(PathBuf, PathBuf)>,
+    readers: Vec<Reader>,
     active: usize,
     overlap: bool,
 }
@@ -60,29 +60,30 @@ pub(super) struct Watch {
 impl Watch {
     pub(super) fn new() -> Self {
         Self {
-            scope: None,
-            reader: None,
+            scopes: Vec::new(),
+            readers: Vec::new(),
             active: 0,
             overlap: false,
         }
     }
 
-    pub(super) fn begin(&mut self, scope: Option<(PathBuf, PathBuf)>) {
+    pub(super) fn begin(&mut self, scopes: Vec<(PathBuf, PathBuf)>) {
         if self.active == 0 {
             self.overlap = false;
-            let root_changed = self.reader.as_ref().is_some_and(|reader| {
+            let root_changed = self.readers.iter().any(|reader| {
                 fs::metadata(&reader.path)
                     .ok()
                     .zip(reader.root.metadata().ok())
                     .is_none_or(|(path, fd)| (path.dev(), path.ino()) != (fd.dev(), fd.ino()))
             });
-            if self.scope != scope || root_changed {
-                self.reader = scope
-                    .as_ref()
-                    .and_then(|(path, prefix)| Reader::new(path, prefix).ok());
-                self.scope = scope;
+            if self.scopes != scopes || root_changed || self.readers.len() != scopes.len() {
+                self.readers = scopes
+                    .iter()
+                    .filter_map(|(upper, target)| Reader::new(upper, target).ok())
+                    .collect();
+                self.scopes = scopes;
             }
-            if let Some(reader) = &mut self.reader {
+            for reader in &mut self.readers {
                 // Idle events are useful for maintaining watches, not for attribution.
                 reader.drain();
             }
@@ -94,18 +95,25 @@ impl Watch {
 
     pub(super) fn finish(&mut self) -> Writes {
         self.active -= 1;
-        if self.overlap {
+        if self.overlap || self.readers.is_empty() {
             return Writes::incomplete();
         }
-        self.reader
-            .as_mut()
-            .map_or_else(Writes::incomplete, Reader::drain)
+        let mut result = Writes::default();
+        result.truncated = self.readers.len() != self.scopes.len();
+        for reader in &mut self.readers {
+            let writes = reader.drain();
+            result.truncated |= writes.truncated;
+            for path in writes.paths {
+                result.insert(Path::new(&path));
+            }
+        }
+        result
     }
 }
 
 struct Reader {
     path: PathBuf,
-    prefix: PathBuf,
+    target: PathBuf,
     root: File,
     queue: File,
     directories: HashMap<i32, PathBuf>,
@@ -113,7 +121,7 @@ struct Reader {
 }
 
 impl Reader {
-    fn new(path: &Path, prefix: &Path) -> io::Result<Self> {
+    fn new(path: &Path, target: &Path) -> io::Result<Self> {
         let root = File::open(path)?;
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
@@ -121,7 +129,7 @@ impl Reader {
         }
         let mut reader = Self {
             path: path.into(),
-            prefix: prefix.into(),
+            target: target.into(),
             root,
             queue: unsafe { File::from_raw_fd(fd) },
             directories: HashMap::new(),
@@ -214,11 +222,7 @@ impl Reader {
     }
 
     fn record(&self, path: &Path, output: &mut Writes) {
-        if let Ok(path) = path.strip_prefix(&self.prefix)
-            && !path.as_os_str().is_empty()
-        {
-            output.insert(path);
-        }
+        output.insert(&self.target.join(path));
     }
 
     fn drain(&mut self) -> Writes {
@@ -263,7 +267,7 @@ impl Reader {
                     let path = dir.join(OsStr::from_bytes(name));
                     if mask & libc::IN_ISDIR != 0 {
                         if mask & (libc::IN_DELETE | libc::IN_MOVED_FROM) != 0 {
-                            // Descendants can have moved outside the workspace or lost their names.
+                            // Descendants can have moved outside the mount or lost their names.
                             result.truncated = true;
                             self.directories.retain(|wd, dir| {
                                 if !dir.starts_with(&path) {
@@ -286,10 +290,10 @@ impl Reader {
                         }
                         if mask & libc::IN_MOVED_TO != 0
                             && let Some(old) = moved.remove(&cookie)
-                            && let Ok(old) = old.strip_prefix(&self.prefix)
-                            && let Some(old) = old.to_str()
                         {
-                            result.paths.remove(old);
+                            if let Some(old) = self.target.join(old).to_str() {
+                                result.paths.remove(old);
+                            }
                         }
                     }
                 }

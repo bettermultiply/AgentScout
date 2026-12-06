@@ -33,7 +33,7 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
 在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes]` 为单次运行开启指标，可只选一项；省略或写 `[]` 时，两项均不收集、不出现在 Decision 的 `state` 中。指标按当前 Decision 对应的分支统计，只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
 
 - `state.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
-- `state.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。路径相对于当前工作区。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
+- `state.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。已写文件路径使用沙箱内规范化绝对路径。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
 
 ## 2. 九类 Decision
 
@@ -104,18 +104,23 @@ Proposal = {
 
 ### 2.5 `effect` - 管理工具效果
 
-Policy 顶层的 `effect` 绑定权威分支，每条 `rule.effect` 绑定对应候选分支。省略时，权威工具默认 `allow`，候选工具默认 `block`，三个效果域默认 `allow`。简写 `effect: block` 等价于 `effect: {default: block}`。
+Policy 顶层的 `effect` 绑定权威分支，每条 `rule.effect` 绑定对应候选分支。省略时，权威工具默认 `allow`，候选工具默认 `block`，文件写入和网络访问默认 `allow`。简写 `effect: block` 等价于 `effect: {default: block}`。
 
 ```yaml
 effect:
   tools: {read: allow, tee: allow, send_email: deny}
   default: block
-  fs_read: allow
-  fs_write: [{path: /protected, mode: deny}]
+  fs_write: block
   net_access: [{domain: example.com, method: POST, mode: block}]
 ```
 
-工具名按精确名称匹配；未命中工具表时，可调用同一对象中 `file` 与 `function` 指定的 Python 函数，返回 `{mode, reason?}`，否则采用 `default`。工具许可不能覆盖域约束。配置 `requires.runtime_features: [net_isolation]` 时，没有网络拦截能力的 Runtime 不得启动任务。处置动作、能力不足时的降级和晋升顺序见[效果管理设计](effect-management.md)。
+工具名按精确名称匹配；未命中工具表时，可调用同一对象中 `file` 与 `function` 指定的 Python 函数，返回 `{mode, reason?}`，否则采用 `default`。工具许可不能覆盖域约束。配置 `requires.runtime_features: [net_isolation]` 时，没有网络拦截能力的 Runtime 不得启动任务。
+
+工具级 `block` 在执行前保留待执行调用。全局 `fs_write` 接受 `allow`、`block` 和 `deny`，`simulate` 按 `block` 执行。隔离挂载内的写操作在 `allow` 下正常执行和交付。在 `block` 下，纯只读命令正常交付，发生写入的命令跑完后暂停分支，全量晋升时直接交付暂存结果。在 `deny` 下，写操作被拒绝，命令立即终止。
+
+命令首次获准修改时上报首次写信号。文件变化是否成功或持久化须以其他结果判断。该信号独立于可选的 `action_writes` 已写文件路径。
+
+处置动作、能力不足时的降级和晋升顺序见[效果管理设计](effect-management.md)。
 
 ### 2.6 `match` - 判断兼容或可接受
 

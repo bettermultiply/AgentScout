@@ -182,7 +182,7 @@ impl SpeculativeTree {
                 // marks it Finished. Wait for its execution to stop before
                 // asking Policy to settle it without an authority outcome.
                 && (!needs_model_result || matches!(branch.status,
-                    BranchStatus::Blocked(BlockedReason::ExtentReached | BlockedReason::EffectGate))
+                    BranchStatus::Blocked(BlockedReason::ExtentReached | BlockedReason::EffectGate | BlockedReason::EffectWriteHeld))
                     || branch.status == BranchStatus::Finished && !branch.execution_state.turn_active)
                 && !self.work_operations().any(|work| {
                     matches!(work,

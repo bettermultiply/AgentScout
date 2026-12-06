@@ -7,6 +7,7 @@ type Binding = {
     cancelling: number;
     waiters: Set<(error?: unknown) => void>;
 };
+type ActiveExecution = {branch: string; abort: () => Promise<unknown>};
 export class ExecutionError extends Error {
     readonly error_category: string | undefined;
     readonly status: string;
@@ -58,7 +59,15 @@ export class AscProxy {
     private accesses=new Map<string,ExecutionAccess>();
     private bindings = new Map<string, Binding>();
     private closing = false;
-    private active=new Map<string,{accepted:Promise<void>;cancel?:Promise<unknown>}>();
+    private active = new Map<string, ActiveExecution>();
+    private promotions = new Map<string, number>();
+    private held = new Map<string, Set<() => void>>();
+    effectReport?: (payload: {message: string; [field: string]: unknown}) => Promise<void>;
+
+    releaseWriteResults(branch: string, promotion: number) {
+        this.promotions.set(branch, promotion);
+        for (const release of this.held.get(branch) ?? []) release();
+    }
     private sequences=new Map<string,number>();
     private operationSequence=0;
     private generations=new Map<string,number>();
@@ -80,7 +89,14 @@ export class AscProxy {
     }
     unbind(branch: string) {
         this.cancelBinding(branch, true);
+        this.cancelActions(branch);
         this.accesses.delete(branch);
+        this.promotions.delete(branch);
+    }
+    cancelActions(branch: string) {
+        for (const active of this.active.values()) {
+            if (active.branch === branch) void active.abort();
+        }
     }
     transfer(from:string,to:string){
         const access=this.accesses.get(from);
@@ -137,6 +153,7 @@ export class AscProxy {
     }
     stopBindings() {
         this.closing = true;
+        for (const active of this.active.values()) void active.abort();
         for (const branch of this.bindings.keys()) this.cancelBinding(branch, true);
     }
     private async request(access: ExecutionAccess, operation: string, command: string, extra: Record<string, unknown> = {}, accepted?: () => void, output?: (value: any) => void): Promise<any> {
@@ -180,24 +197,67 @@ export class AscProxy {
         if(this.cancelling.has(environment))throw Error('Environment cancellation in progress');
         const identity=JSON.stringify([environment,operation]);
         if(this.active.has(identity))throw Error('Operation is already executing');
-        let accept!:()=>void,failAcceptance!:(error:unknown)=>void;
-        const active={accepted:new Promise<void>((resolve,reject)=>{accept=resolve;failAcceptance=reject}),cancel:undefined as Promise<unknown>|undefined};
-        void active.accepted.catch(()=>{});
-        this.active.set(identity,active);
-        const sequence=(this.sequences.get(environment)??0)+1;
-        this.sequences.set(environment,sequence);
-        const requestId = `req-${sequence}`;
         const phaseStartedAt = Date.now();
-        const result=this.request(access,operation,'execute',{request_id:requestId,generation:this.generations.get(environment)??0,...(environmentOperation?{operation:environmentOperation}:{tool}),arguments:args,context},accept,output);
-        void result.catch(failAcceptance);
-        const abort=()=>{active.cancel??=active.accepted.then(()=>this.request(access,operation,'cancel'));void active.cancel.catch(()=>{})};
+        const sequence = (this.sequences.get(environment) ?? 0) + 1;
+        this.sequences.set(environment, sequence);
+        const requestId = `req-${sequence}`;
+        const promotion = this.promotions.get(branch) ?? 0;
+        let accept!: () => void, reject!: (error: unknown) => void;
+        const accepted = new Promise<void>((resolve, fail) => { accept = resolve; reject = fail; });
+        void accepted.catch(() => {});
+        let cancellation: Promise<unknown> | undefined;
+        let cancelHold: (() => void) | undefined;
+        let terminal = false;
+        let aborted = false;
+        const abort = () => {
+            aborted = true;
+            cancelHold?.();
+            if (terminal) return Promise.resolve();
+            cancellation ??= accepted.then(() => this.request(access,operation,'cancel'));
+            void cancellation.catch(() => {});
+            return cancellation;
+        };
+        this.active.set(identity, {branch, abort});
         signal?.addEventListener('abort',abort,{once:true});
-        if(signal?.aborted)abort();
         try {
-            const {event, body}=await result;
-            try { await active.cancel; }
-            finally { await this.request(access,operation,'confirm'); }
-            if(event.status!=='succeeded')throw new ExecutionError(event.reason??event.status,event.status,event.error_category);
+            const buffered: unknown[] = [];
+            const onOutput = environmentOperation === 'exec' && output
+                ? (value: unknown) => buffered.push(value) : output;
+            const request = this.request(access,operation,'execute',{
+                request_id:requestId,
+                generation:this.generations.get(environment)??0,
+                ...(environmentOperation?{operation:environmentOperation}:{tool}), arguments:args,context,
+            }, accept, onOutput);
+            void request.catch(reject);
+            const {event, body} = await request;
+            terminal = true;
+            if (event.effect_write_held && (this.promotions.get(branch) ?? 0) === promotion) {
+                if (aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
+                if (!this.effectReport) throw Error('Filesystem write hold requires the Control Plane');
+                await new Promise<void>((resolve, reject) => {
+                    const releases = this.held.get(branch) ?? new Set<() => void>();
+                    const clear = () => {
+                        releases.delete(release);
+                        if (!releases.size) this.held.delete(branch);
+                        cancelHold = undefined;
+                    };
+                    const release = () => { clear(); resolve(); };
+                    cancelHold = () => {
+                        clear();
+                        reject(new ExecutionError('Filesystem action cancelled', 'cancelled'));
+                    };
+                    releases.add(release);
+                    this.held.set(branch, releases);
+                    void this.effectReport!({message:'effect_write_held', branch_id:branch,
+                        action_id:operation, rule_epoch:event.effect_write_held.rule_epoch, promotion,
+                    }).catch(error => { clear(); reject(error); });
+                });
+            }
+            if (event.effect_write_held && aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
+            for (const value of buffered) output?.(value);
+            if(event.status!=='succeeded')throw new ExecutionError(event.reason ?? event.status,event.status,event.error_category);
+            const boundary = event.filesystem_boundary;
+            const restriction = boundary && `Filesystem write outside the isolated mounts${boundary.path ? ` at ${JSON.stringify(boundary.path)}` : ''}`;
             if (environmentOperation) {
                 const {value, exit_code, subcommands, subcommands_truncated, action_writes} = event;
                 const metrics = action_writes === undefined ? {} : {action_writes};
@@ -206,6 +266,7 @@ export class AscProxy {
                 if (event.body_kind !== undefined || body !== undefined) throw Error('Invalid environment result body');
                 if (exit_code !== undefined) return {
                     exit_code,
+                    ...(restriction ? {policy_denial: restriction} : {}),
                     ...(subcommands !== undefined ? {subcommands} : {}),
                     ...(subcommands_truncated ? {subcommands_truncated: true} : {}),
                     ...metrics,
@@ -220,7 +281,13 @@ export class AscProxy {
             if(value?.result===undefined)throw Error('Runtime result missing');
             return value;
         } finally {
-            signal?.removeEventListener('abort',abort);this.active.delete(identity);
+            try {
+                try { if (terminal) await cancellation; }
+                finally { if (terminal) await this.request(access,operation,'confirm'); }
+            } finally {
+                signal?.removeEventListener('abort',abort);
+                this.active.delete(identity);
+            }
             const identityContext = context as {tool_call_id?: string} | undefined;
             this.phase?.({branch_id: branch,
                 action_id: identityContext?.tool_call_id ?? operation, request_id: requestId, phase: 'runtime_request',
@@ -237,19 +304,16 @@ export class AscProxy {
         const environment=access.environment_id;
         const pending=this.cancelling.get(environment);
         if(pending)return pending;
-        const cancellation=this.cancelEnvironment(access);
+        const cancellation = this.cancelEnvironment(branch, access);
         this.cancelling.set(environment,cancellation);
         try{await cancellation}finally{this.cancelling.delete(environment)}
     }
-    private async cancelEnvironment(access:ExecutionAccess){
+    private async cancelEnvironment(branch: string, access: ExecutionAccess){
         const environment=access.environment_id;
         // Cancellation needs admission first. Environment drain covers interrupted cancels.
-        await Promise.allSettled([...this.active].map(async([identity,active])=>{
-            const [owner,operation]=JSON.parse(identity);
-            if(owner===environment){
-                active.cancel??=active.accepted.then(()=>this.request(access,operation,'cancel'));
-                await active.cancel;
-            }
+        await Promise.allSettled([...this.active].map(async ([identity, active]) => {
+            const [owner] = JSON.parse(identity);
+            if (owner === environment || active.branch === branch) await active.abort();
         }));
         const terminal=await this.request(access,'environment-cancellation','cancel_environment');
         this.generations.set(environment,terminal.event.generation);

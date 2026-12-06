@@ -29,6 +29,7 @@ export async function piAdapter(t, source, {execution, tools = [], env = {}} = {
     await writeFile(join(root, 'node_modules/typebox/index.js'), 'exports.Type={Unsafe:x=>x};');
     await writeFile(join(root, 'packages/coding-agent/src/index.ts'), `
 export {SessionManager} from '${join(piRoot, 'packages/coding-agent/src/core/session-manager.ts')}';
+export {convertToLlm} from '${join(piRoot, 'packages/coding-agent/src/core/messages.ts')}';
 import {SessionManager} from '${join(piRoot, 'packages/coding-agent/src/core/session-manager.ts')}';
 export const ModelRuntime = {create: async () => ({})}, resolveCliModel = () => ({});
 export const SettingsManager = {create: () => ({})}, getAgentDir = () => ${JSON.stringify(root)};

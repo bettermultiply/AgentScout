@@ -1,7 +1,7 @@
 
 export type BranchRole = 'authority' | 'candidate'
 
-export type BlockedReason = 'extent_reached' | 'rebalanced' | 'effect_gate'
+export type BlockedReason = 'extent_reached' | 'rebalanced' | 'effect_gate' | 'effect_write_held'
 
 export type BranchStatus =
   | 'running'

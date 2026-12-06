@@ -22,6 +22,8 @@ enum Request {
         #[serde(default)]
         generation: u64,
         request_id: String,
+        #[serde(default)]
+        action_id: Option<String>,
         operation_id: String,
         environment_id: String,
         #[serde(default)]
@@ -45,6 +47,7 @@ enum Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::contract::RuntimeCapabilities;
     use crate::runtime::backend::{Backend, BackendExecution};
     use crate::runtime::coordination::Control;
 
@@ -64,6 +67,11 @@ mod tests {
         }
     }
     impl Backend for Fake {
+        fn capabilities(&self) -> RuntimeCapabilities {
+            let mut capabilities = RuntimeCapabilities::default();
+            capabilities.effect_protection.fs_intercept = true;
+            capabilities
+        }
         fn environments(&self) -> Vec<String> {
             self.0.lock().unwrap().keys().cloned().collect()
         }
@@ -604,6 +612,11 @@ fn serve(
         Ok(request) => request,
         Err(error) => return reject(&mut stream, &error),
     };
+    if matches!(&request, Request::Execute { operation: Some(operation), .. } if operation == "exec")
+        && length.is_some_and(|length| length > 32 * 1024 * 1024)
+    {
+        return reject(&mut stream, &"exec stdin exceeds the 32 MiB limit");
+    }
     let validated = match &request {
         Request::Execute {
             operation: Some(operation),
@@ -675,6 +688,7 @@ fn serve(
         Request::Execute {
             generation,
             request_id,
+            action_id,
             tool,
             operation: environment_operation,
             arguments,
@@ -695,9 +709,16 @@ fn serve(
                     &json!({"event":"rejected","reason":"exactly one supported operation or declared tool is required"}),
                 );
             }
+            if action_id.as_ref().is_some_and(|id| id != &key.1) {
+                return reject(&mut stream, &"invalid action identity");
+            }
             let context = BackendContext {
                 environment_id: key.0.clone(),
                 operation_id: key.1.clone(),
+                execution_identity: Some(crate::protocol::contract::ExecutionIdentity {
+                    branch_id: String::new(),
+                    action_id: key.1.clone(),
+                }),
                 tool_call_id: context
                     .get("tool_call_id")
                     .and_then(Value::as_str)
@@ -714,15 +735,14 @@ fn serve(
                 if stopped.load(Ordering::Acquire) {
                     return reject(&mut stream, &"Runtime is shutting down");
                 }
-                if let Some(entry) = table.entries.get(&key) {
-                    if entry.request != fingerprint {
-                        return send(
-                            &mut stream,
-                            &json!({"event":"rejected","reason":"operation identity reused with different content"}),
-                        );
-                    }
+                let prior = table.entries.get(&key);
+                let duplicate = prior.filter(|entry| entry.request == fingerprint);
+                if let Some(entry) = duplicate {
                     (entry.clone(), None)
                 } else {
+                    if prior.is_some() {
+                        return reject(&mut stream, &"operation identity reused with different content");
+                    }
                     let Table { entries, seen, .. } = &mut *table;
                     let seen = seen.entry(key.0.clone()).or_default();
                     if seen.get(&request_id).is_some() {
@@ -757,6 +777,7 @@ fn serve(
                         terminal: Mutex::new(None),
                         ready: Condvar::new(),
                     });
+                    let action_id = key.1.clone();
                     let weak = Arc::downgrade(&entry);
                     entry.cancel.observe_output(move |message| {
                         if let Some(entry) = weak.upgrade() {
@@ -778,10 +799,10 @@ fn serve(
                         Ok(())
                     });
                     table.entries.insert(key.clone(), entry.clone());
-                    (entry, Some(admission))
+                    (entry, Some((admission, action_id)))
                 }
             };
-            if let Some(admission) = admission {
+            if let Some((admission, action_id)) = admission {
                 let entry = entry.clone();
                 let trace_context = crate::telemetry::current();
                 std::thread::spawn(move || {
@@ -818,9 +839,18 @@ fn serve(
                             }
                     }))
                     .unwrap_or_else(|_| Err(BackendError::new("backend panicked during execution")));
-                    let terminal = result.unwrap_or_else(|error| {
+                    let mut terminal = result.unwrap_or_else(|error| {
                         json!({"event":"terminal","status":if error.cancelled { "cancelled" } else if error.error_category == "timed_out" { "timed_out" } else { "failed" },"error_category":error.error_category,"reason":error.to_string()}).into()
                     });
+                    terminal.meta["action_id"] = json!(action_id);
+                    if let Some(reason) = terminal.meta["policy_deny"]["message"].as_str() {
+                        terminal.meta["reason"] = json!(reason);
+                        terminal.meta["status"] = json!("failed");
+                        terminal.meta["error_category"] = json!("permission_denied");
+                    } else if let Some(reason) = terminal.meta["error"].as_str() {
+                        terminal.meta["reason"] = json!(reason);
+                        terminal.meta["status"] = json!(if terminal.meta["error_category"] == "timed_out" { "timed_out" } else { "failed" });
+                    }
                     if let Some(status @ ("succeeded" | "cancelled" | "timed_out" | "failed")) =
                         terminal.meta["status"].as_str()
                     {
@@ -870,14 +900,19 @@ fn serve(
             }
         }
         Request::Cancel { .. } => {
-            let entry = entries.lock().unwrap().entries.get(&key).cloned();
+            let entry = {
+                let table = entries.lock().unwrap();
+                table.entries.get(&key).map(|entry| {
+                    entry.cancel.cancel();
+                    entry.clone()
+                })
+            };
             let Some(entry) = entry else {
                 return send(
                     &mut stream,
                     &json!({"event":"rejected","reason":"unknown operation"}),
                 );
             };
-            entry.cancel.cancel();
             let terminal = entry
                 .ready
                 .wait_while(entry.terminal.lock().unwrap(), |value| value.is_none())
@@ -892,6 +927,7 @@ fn serve(
                 "subcommands",
                 "subcommands_truncated",
                 "action_writes",
+                "effect_write_held",
             ] {
                 receipt.as_object_mut().unwrap().remove(field);
             }

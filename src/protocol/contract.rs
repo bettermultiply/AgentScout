@@ -104,7 +104,6 @@ pub enum DomainEffect {
 #[serde(deny_unknown_fields)]
 pub struct ConditionalEffect {
     pub mode: EffectMode,
-    pub path: Option<String>,
     pub domain: Option<String>,
     pub method: Option<String>,
 }
@@ -133,40 +132,13 @@ impl DomainEffect {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DomainEffectRules {
-    pub fs_read: Option<DomainEffect>,
-    pub fs_write: Option<DomainEffect>,
+    pub fs_write: Option<EffectMode>,
     pub net_access: Option<DomainEffect>,
 }
 
-pub enum EffectAccess<'a> {
-    FsRead(&'a str),
-    FsWrite(&'a str),
-    NetAccess { domain: &'a str, method: &'a str },
-}
-
 impl DomainEffectRules {
-    /// Resolve the least upper bound of all actions for the reported accesses.
-    /// Backends supply their normalized execution targets, not tool arguments.
-    pub fn resolve<'a>(&self, accesses: impl IntoIterator<Item = EffectAccess<'a>>) -> EffectMode {
-        accesses.into_iter().map(|access| {
-            let rules = match access {
-                EffectAccess::FsRead(_) => &self.fs_read,
-                EffectAccess::FsWrite(_) => &self.fs_write,
-                EffectAccess::NetAccess { .. } => &self.net_access,
-            };
-            rules.as_ref().map_or(EffectMode::Allow, |rules| rules.resolve(|rule| match access {
-                EffectAccess::FsRead(path) | EffectAccess::FsWrite(path) => {
-                    rule.path.as_ref().is_none_or(|prefix| std::path::Path::new(path).starts_with(prefix))
-                }
-                EffectAccess::NetAccess { domain, method } => {
-                    rule.domain.as_ref().is_none_or(|expected| domain.eq_ignore_ascii_case(expected))
-                        && rule.method.as_ref().is_none_or(|expected| method.eq_ignore_ascii_case(expected))
-                }
-            }))
-        }).max().unwrap_or(EffectMode::Allow)
-    }
     pub fn is_empty(&self) -> bool {
-        self.fs_read.is_none() && self.fs_write.is_none() && self.net_access.is_none()
+        self.fs_write.is_none() && self.net_access.is_none()
     }
 }
 
@@ -441,8 +413,21 @@ pub struct Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionIdentity {
+    pub branch_id: String,
+    pub action_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EventPayload {
+    FirstWrite {
+        #[serde(flatten)]
+        identity: ExecutionIdentity,
+        cmd_id: u64,
+        rule_epoch: u64,
+        path: Option<String>,
+    },
     OperationStarted {
         operation: Operation,
     },

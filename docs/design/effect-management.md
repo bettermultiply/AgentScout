@@ -6,9 +6,9 @@ Service Adapter 声明 `observation surface`（可观测的响应和状态）与
 
 ## 1. 效果与处置动作
 
-工具行为可涉及 `fs_read`、`fs_write`、`net_access` 的任意子集。文件规则可限定路径，网络规则可限定域名或方法。域规则依据实际访问匹配，不能从工具名推断黑盒工具只访问某一个域。
+工具可同时写入文件系统和访问网络。文件域只配置全局 `fs_write`。网络规则可限定域名或方法，命中多条规则时按 `allow ⊑ simulate ⊑ block ⊑ deny` 取最严格的动作。工具名本身不能确定黑盒工具实际访问的域。
 
-处置动作按 `allow ⊑ simulate ⊑ block ⊑ deny` 排列。多个命中的规则或效果取其中最严格的动作；例如同时读写时，读为 `deny`、写为 `allow`，合并为 `deny`。`allow` 允许在已声明的边界内真实执行；`simulate` 不执行真实效果，返回带来源标记的模拟结果并作为未验证假设处理；`block` 保留进展并等待；`deny` 拒绝本次调用。
+执行前，`allow` 放行，`block` 保留待执行调用，`deny` 拒绝调用。`simulate` 返回带来源标记的模拟结果，按未验证假设处理。文件域把 `simulate` 视为 `block`，执行期语义见第 3 节。
 
 ## 2. 预下发与能力门控
 
@@ -16,8 +16,18 @@ Service Adapter 声明 `observation surface`（可观测的响应和状态）与
 
 Runtime 声明文件系统 COW 隔离、文件系统实时拦截、网络实时拦截、效果模拟四项能力。缺少任一受限域所需能力时，Instrumentation 不得放行可能触及该域的黑盒工具，而是通过 `Suspend(EffectGate)` 说明降级原因；工具表显式 `deny` 仍直接拒绝。没有 COW 时，不允许候选工具在未隔离的环境执行。权威默认全 `allow` 不受候选 COW 要求限制。缺少模拟能力时，`simulate` 降为 `block`。
 
-## 3. 晋升与清理
+## 3. 执行期文件写入
 
-全量晋升先把 Runtime 和 Instrumentation 切换到接收位置的规则，再解除 `EffectGate` 并按新规则重新判断待执行调用。只有成为权威时才采用顶层 `effect`；部分接受不改变规则。淘汰会取消等待动作并清理受管环境。模拟结果不能静默当作真实响应，也不能绕过提交约束。
+Runtime 以挂载实例 ID 强制隔离写入。Policy 的 `fs_write` 只作用于隔离挂载内的写操作，读取正常进行。
+
+| 动作 | 执行与交付 |
+|---|---|
+| `allow` | 命令可写入本分支 OverlayFS，结束后正常交付输出。 |
+| `block` | 纯只读命令正常交付。写命令在分支 OverlayFS 中运行到结束。Instrumentation 暂存输出并上报暂停，分支等待全量晋升或淘汰。 |
+| `deny` | 内核拒绝落盘并立即发送 `SIGKILL`，Runtime 清空命令 cgroup。Agent 收到明确的文件策略拒绝结果。 |
+
+## 4. 晋升与清理
+
+全量晋升先合入分支状态并绑定接收位置的规则，再交付已暂存的工具结果。每条写命令只运行一次。原先因执行前门控而等待的调用仍按接收位置的规则裁决。只有成为权威时才采用顶层 `effect`。部分接受继续使用原规则，写结果仍暂存。淘汰会丢弃结果并清理受管环境。
 
 配置格式见 [Policy Decisions](policy-decisions.md)，后台实现状态见 [Runtime 接入指南](../development/runtime-adapter.md)。

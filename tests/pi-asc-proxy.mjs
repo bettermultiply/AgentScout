@@ -4,9 +4,59 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import {rm} from 'node:fs/promises';
 import {AscProxy} from '../instrumentation/core/asc-proxy.ts';
+import {createHost} from '../instrumentation/core/host.ts';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
 
 import {executionMessages, writeExecution} from '../instrumentation/core/execution-wire.ts';
+
+test('Agent host completes a Policy model request with a 128 KiB prompt', {timeout: 5000}, async t => {
+    const root = tempRoot('asc-host-');
+    const socketPath = root + '/control.sock';
+    const prompt = 'é'.repeat(65536);
+    const request = {request_id: 1, provider: 'fixture', model: 'policy', prompt, max_tokens: 1024, timeout_ms: 300000};
+    const body = Buffer.from(JSON.stringify({kind: 'model_complete', payload: request}));
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(body.length);
+    const replies = [];
+    let client;
+    const server = createServer(socket => {
+        client = socket;
+        let buffer = Buffer.alloc(0);
+        socket.on('data', chunk => {
+            buffer = Buffer.concat([buffer, chunk]);
+            while (buffer.length >= 4) {
+                const end = 4 + buffer.readUInt32BE(0);
+                if (buffer.length < end) break;
+                const reply = JSON.parse(buffer.subarray(4, end));
+                buffer = buffer.subarray(end);
+                if (reply.payload?.message === 'agent_ready') socket.write(Buffer.concat([header, body]));
+                if (reply.kind === 'model_result') {
+                    replies.push(reply.payload);
+                    socket.end();
+                }
+            }
+        });
+    });
+    await new Promise(resolve => server.listen(socketPath, resolve));
+    t.after(async () => {
+        client?.destroy();
+        await new Promise(resolve => server.close(resolve));
+        await rm(root, {recursive: true, force: true});
+    });
+    const host = createHost({socketPath, agentId: 'agent', taskId: 'task'});
+    const status = await host.run({
+        capabilities: {},
+        async models() { return ['fixture/policy']; },
+        async completeModel(received) { return received.prompt === prompt ? 'ok' : 'unexpected prompt'; },
+        sessionReference() {},
+        cancelPending() {},
+        async abortSessions() {},
+        branches() { return []; },
+        close() {},
+    });
+    assert.equal(status, 0);
+    assert.deepEqual(replies, [{request_id: 1, text: 'ok'}]);
+});
 
 async function receive(socket, callback){
     for await(const {metadata,body} of executionMessages(socket)) {
@@ -117,6 +167,56 @@ test('control framing and execution output use independent ASC-Proxy connections
     assert.deepEqual(received,{kind:'message',value:'ready'});assert.deepEqual(messages,[{kind:'command',value:'continue'}]);
     const output=[];assert.deepEqual(await proxy.execute('branch','operation','tool',{}, {},undefined,value=>output.push(value)),{result:'done'});
     assert.deepEqual(output,['partial']);await proxy.cancel('branch');assert.equal(cancelled,true);await proxy.close();
+});
+
+test('write result stays buffered until promotion and discard drops it', {timeout: 3000}, async t=>{
+    const root = tempRoot('asc-proxy-held-');
+    const address = root + '/execution.sock';
+    const requests = [];
+    const server = createServer(socket=>void receive(socket, async (request, body)=>{
+        requests.push({request, body});
+        if (request.command === 'confirm') {
+            await writeExecution(socket, {event:'confirmed'});
+        } else {
+            await writeExecution(socket, {event:'accepted'});
+            await writeExecution(socket, {event:'output', value:'done'});
+            await writeExecution(socket, {event:'terminal', status:'succeeded', exit_code:0,
+                effect_write_held:{rule_epoch:1, domain:'fs_write'}, action_writes:{paths:['/app/file'], truncated:false}});
+        }
+        socket.end();
+    }));
+    await new Promise(resolve=>server.listen(address, resolve));
+    t.after(async ()=>{
+        await new Promise(resolve=>server.close(resolve));
+        await rm(root, {recursive:true, force:true});
+    });
+    const proxy = new AscProxy();
+    for (const branch of ['winner', 'loser']) {
+        proxy.bind(branch, {transport:'unix-json-lines', address, environment_id:branch});
+        let output = [];
+        const reported = new Promise(resolve=>{ proxy.effectReport = async event=>resolve(event); });
+        const result = proxy.operation(branch, 'tool', 'exec', {command:'cat', input:Buffer.from([0,255,10])}, {},
+            undefined, value=>output.push(value));
+        const report = await reported;
+        assert.equal(report.message, 'effect_write_held');
+        assert.equal(report.rule_epoch, 1);
+        assert.deepEqual(output, []);
+        assert.equal(requests.at(-1).request.command, 'execute');
+        if (branch === 'winner') {
+            proxy.bind(branch, {transport:'unix-json-lines', address, environment_id:'receiving'});
+            proxy.releaseWriteResults(branch, 1);
+            assert.deepEqual(await result, {exit_code:0, action_writes:{paths:['/app/file'], truncated:false}});
+            assert.deepEqual(output, ['done']);
+        } else {
+            proxy.unbind(branch);
+            await assert.rejects(result, /cancelled/);
+            assert.deepEqual(output, []);
+        }
+    }
+    assert.deepEqual(requests.map(({request})=>[request.environment_id, request.command]), [
+        ['winner', 'execute'], ['winner', 'confirm'], ['loser', 'execute'], ['loser', 'confirm'],
+    ]);
+    assert.deepEqual(requests[0].body, Buffer.from([0,255,10]));
 });
 
 test('branch drain follows an active-operation cancel rejection',async t=>{

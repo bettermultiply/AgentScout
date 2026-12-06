@@ -56,8 +56,11 @@ def extent(data, *, policy_config, capabilities):
         if state['steps_completed'] == 0:
             assert counts['read'] == 0 and counts['write'] == 0 and writes['by_action'] == []
         if counts['write']:
-            assert writes == {'by_action': [{'action_id': 'candidate-write', 'paths': ['accepted.txt'], 'truncated': False}],
-                              'paths': ['accepted.txt'], 'truncated': False}
+            import posixpath
+            path, = writes['paths']
+            assert path.startswith('/') and path == posixpath.normpath(path) and path.endswith('/accepted.txt')
+            assert writes == {'by_action': [{'action_id': 'candidate-write', 'paths': [path], 'truncated': False}],
+                              'paths': [path], 'truncated': False}
     assert complete(capabilities, 'extent:' + str(state['steps_completed']) + ':' + facts['next_action_name']) == 'ok'
     return 'continue'
 

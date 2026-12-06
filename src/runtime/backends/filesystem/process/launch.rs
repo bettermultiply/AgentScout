@@ -21,35 +21,37 @@ impl Processes {
             .cgroup_root
             .as_ref()
             .map(|root| root.join(sanitize(id)));
+        let (control, inherited) = std::os::unix::net::UnixStream::pair().map_err(error)?;
+        let inherited_fd = inherited.as_raw_fd();
         let prepared = (|| {
             if let Some(path) = &cgroup_path {
-                fs::create_dir_all(path).map_err(error)?;
+                fs::create_dir_all(path.join("holder")).map_err(error)?;
+                fs::create_dir_all(path.join("cmds")).map_err(error)?;
+                fs::create_dir_all(path.join("bg")).map_err(error)?;
             }
-            let (source, target) = fragment
-                .holder_bind
+            let spool = fragment
+                .holder_directory
                 .as_ref()
-                .ok_or_else(|| BackendError::new("namespace holder requires a socket bind"))?;
+                .ok_or_else(|| BackendError::new("namespace holder requires a spool directory"))?;
             let stage = tempfile::Builder::new()
                 .prefix(".mount-root-")
                 .tempdir_in(
-                    source
+                    spool
                         .parent()
                         .ok_or_else(|| BackendError::new("missing holder directory parent"))?,
                 )
                 .map_err(error)?;
             let mut entries = fragment.mounts.clone();
             entries.retain(|entry| !matches!(entry, MountEntry::RoBind { source, target } if source == target && target != std::path::Path::new("/")));
-            entries.push(MountEntry::Bind {
-                source: source.clone(),
-                target: target.clone(),
-            });
             let plan = serde_json::to_vec(&serde_json::json!({
                 "entries": entries,
                 "stage": stage.path(),
-                "socket": target.join("cmd.sock"),
+                "spool_directory": spool,
+                "private_spool": self.intercept.as_ref().is_some_and(crate::runtime::backends::filesystem::intercept::Instance::enabled),
+                "control_fd": inherited_fd,
                 "chdir": fragment.chdir.as_deref().unwrap_or(std::path::Path::new("/")),
                 "parent": std::process::id(),
-                "cgroup": cgroup_path,
+                "cgroup": cgroup_path.as_ref().map(|path| path.join("holder")),
             }))
             .map_err(error)?;
             Ok((holder_executable()?, plan, stage))
@@ -69,10 +71,19 @@ impl Processes {
         {
             command.env("TMPDIR", "/tmp");
         }
+        unsafe {
+            command.pre_exec(move || {
+                if libc::fcntl(inherited_fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child = command
             .spawn()
             .map_err(error)
             .inspect_err(|_| remove_cgroup(&cgroup_path))?;
+        drop(inherited);
         let process_group = child.id() as libc::pid_t;
         let prepared = (|| -> Result<_, BackendError> {
             child
@@ -101,7 +112,7 @@ impl Processes {
             }
             let mut line = String::new();
             BufReader::new(stdout).read_line(&mut line).map_err(error)?;
-            let (pid, namespace) = parse_status(&line)?;
+            let (pid, namespace, mount_ids) = parse_status(&line)?;
             let init = rustix::process::pidfd_open(
                 rustix::process::Pid::from_raw(pid as i32)
                     .ok_or_else(|| BackendError::new("invalid holder PID"))?,
@@ -114,9 +125,9 @@ impl Processes {
                     "namespace holder reported a mismatched mount namespace",
                 ));
             }
-            Ok((pid, namespace, namespace_fd, init))
+            Ok((pid, namespace, namespace_fd, init, mount_ids))
         })();
-        let (inner_pid, mount_namespace, namespace_fd, init) = prepared.inspect_err(|_| {
+        let (inner_pid, mount_namespace, namespace_fd, init, mount_ids) = prepared.inspect_err(|_| {
             abort_launch(&mut child, process_group, &cgroup_path);
         })?;
         processes.insert(
@@ -129,6 +140,8 @@ impl Processes {
                 namespace_fd: Some(namespace_fd.into()),
                 init: Some(init),
                 cgroup_path,
+                control: Some(control),
+                mount_ids,
             },
         );
         Ok(())
@@ -164,7 +177,7 @@ pub(in super::super) fn holder_executable() -> Result<PathBuf, BackendError> {
     Ok(directory)
 }
 
-fn parse_status(line: &str) -> Result<(u32, u64), BackendError> {
+fn parse_status(line: &str) -> Result<(u32, u64, Vec<u64>), BackendError> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).map_err(|failure| {
         BackendError::new(format!("invalid sandbox readiness status: {failure}"))
     })?;
@@ -182,7 +195,8 @@ fn parse_status(line: &str) -> Result<(u32, u64), BackendError> {
             "sandbox child is still in the host mount namespace",
         ));
     }
-    Ok((child_pid, namespace))
+    let mount_ids = serde_json::from_value(value["isolated-mount-ids"].clone()).map_err(error)?;
+    Ok((child_pid, namespace, mount_ids))
 }
 
 fn abort_launch(
@@ -205,15 +219,9 @@ fn abort_launch(
 }
 
 fn remove_cgroup(path: &Option<PathBuf>) {
-    let Some(path) = path else {
-        return;
-    };
-    for _ in 0..200 {
-        match fs::remove_dir(path) {
-            Ok(()) => return,
-            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return,
-            Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
-        }
+    let Some(path) = path else { return };
+    for leaf in ["holder", "cmds", "bg"] {
+        let _ = fs::remove_dir(path.join(leaf));
     }
-    let _ = fs::remove_dir_all(path);
+    let _ = fs::remove_dir(path);
 }

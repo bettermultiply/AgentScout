@@ -14,7 +14,8 @@ impl FilesystemBackend {
             .ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
         if !from.contains(&current.state) {
             return Err(BackendError::new(format!(
-                "filesystem environment cannot transition from {:?} to {:?}", current.state, to
+                "filesystem environment cannot transition from {:?} to {:?}",
+                current.state, to
             )));
         }
         current.state = to;
@@ -23,6 +24,55 @@ impl FilesystemBackend {
 }
 
 impl Backend for FilesystemBackend {
+    fn set_first_write_sink(&self, sink: Option<super::FirstWriteSink>) {
+        FilesystemBackend::set_first_write_sink(self, sink);
+    }
+    fn bind_effect_rules(
+        &self,
+        context: &BackendContext,
+        _branch_id: &str,
+        rules: &crate::protocol::contract::DomainEffectRules,
+    ) -> Result<(), BackendError> {
+        let id = &context.environment_id;
+        self.wait_for_holder(id)?;
+        let environments = self.environment()?;
+        if !environments.environments.contains_key(id) {
+            return Err(BackendError::new("unknown filesystem environment"));
+        }
+        drop(environments);
+        let mut policies = self.intercept_policies.lock().map_err(error)?;
+        let epoch = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let policy = intercept::rules::CompiledPolicy::compile(rules, self.process.mount_ids(id)?)
+            .map_err(error)?;
+        self.process.publish_policy(id, epoch, &policy)?;
+        if self.state(id) != Some(EnvironmentState::Suspended)
+            && let Err(mut failure) = self.process.send_policy(id, epoch, &policy)
+        {
+            let (old_epoch, old_rules) = policies.get(id).cloned().unwrap_or_default();
+            let rollback =
+                intercept::rules::CompiledPolicy::compile(&old_rules, self.process.mount_ids(id)?)
+                    .map_err(error)
+                    .and_then(|old| {
+                        self.process.publish_policy(id, old_epoch, &old)?;
+                        self.process.send_policy(id, old_epoch, &old)
+                    });
+            if let Err(rollback) = rollback {
+                failure.add_cleanup_failure(
+                    "filesystem",
+                    format!("restore filesystem policy: {rollback}"),
+                );
+                if let Err(stop) = self.process.cleanup(id) {
+                    failure.add_cleanup_failure(
+                        "filesystem",
+                        format!("stop holder with unsynchronized policy: {stop}"),
+                    );
+                }
+            }
+            return Err(failure);
+        }
+        policies.insert(id.clone(), (epoch, rules.clone()));
+        Ok(())
+    }
     fn execute(
         &self,
         context: &BackendContext,
@@ -74,7 +124,11 @@ impl Backend for FilesystemBackend {
         RuntimeCapabilities {
             backends: vec![self.backend_id().to_string()],
             branch_environment: self.usable,
-            effect_protection: crate::protocol::contract::EffectProtection { fs_cow: self.usable, ..Default::default() },
+            effect_protection: crate::protocol::contract::EffectProtection {
+                fs_cow: self.usable,
+                fs_intercept: self.fs_intercept(),
+                ..Default::default()
+            },
             tools: Vec::new(),
             features: Vec::new(),
             filesystem_fast_delete: Some(self.fast_delete),
@@ -172,7 +226,18 @@ impl Backend for FilesystemBackend {
             marks: BTreeMap::new(),
             workspace_root: None,
         };
-        self.environment()?.environments.insert(id.to_string(), environment);
+        let mut state = self.environment()?;
+        if let Some(instance) = &self.process.intercept {
+            if let Err(failure) = instance.reserve(id) {
+                let _ = remove_path(
+                    &self.config.btrfs_path,
+                    &environment.root,
+                    self.uses_btrfs_storage(),
+                );
+                return Err(error(failure));
+            }
+        }
+        state.environments.insert(id.to_string(), environment);
         Ok(())
     }
 
@@ -259,7 +324,10 @@ impl Backend for FilesystemBackend {
         let id = &context.environment_id;
         let mut launches = self.launches.lock().map_err(error)?;
         let _ = self.wait_for_holder(id);
-        self.process.stop(id)?;
+        self.process.cleanup(id)?;
+        if let Some(instance) = &self.process.intercept {
+            instance.release(id, true).map_err(error)?;
+        }
         if self.state(id) != Some(EnvironmentState::Terminated) {
             self.transition_state(
                 id,
@@ -294,6 +362,7 @@ impl Backend for FilesystemBackend {
             (environment, garbage)
         };
         self.holder_starts.lock().map_err(error)?.remove(id);
+        self.intercept_policies.lock().map_err(error)?.remove(id);
         let _ = fs::remove_dir_all(
             self.config
                 .state_directory
@@ -341,12 +410,7 @@ impl Backend for FilesystemBackend {
         });
         match result {
             Ok(result) => {
-                if let Err(error) = self.remember(
-                    context,
-                    name,
-                    &result,
-                    None,
-                ) {
+                if let Err(error) = self.remember(context, name, &result, None) {
                     let mut error = BackendError::new(format!(
                         "filesystem operation {name} was applied but its operation record was not persisted: {error}"
                     ));

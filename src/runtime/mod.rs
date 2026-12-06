@@ -9,6 +9,8 @@ pub mod base;
 mod coordination;
 pub mod capabilities;
 pub mod environment;
+#[doc(hidden)]
+pub mod holder_control;
 mod executable_backend;
 pub mod execution_wire;
 mod identity;

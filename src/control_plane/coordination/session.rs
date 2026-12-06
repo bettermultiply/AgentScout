@@ -138,6 +138,7 @@ pub fn start(
     runtime: &dyn Runtime,
     launch: AgentLaunch,
     policy: &CompiledPolicy,
+    capabilities: &RuntimeCapabilities,
 ) -> Result<AgentCommand, Box<dyn std::error::Error>> {
     tree.set_agent_launch(launch.clone());
     let authority = tree.reopened_execution_scope().map_or_else(
@@ -154,7 +155,7 @@ pub fn start(
         return Err("Runtime failed to establish the authority Environment".into());
     }
     let rules = policy.domain_effect_rules(None);
-    if !rules.is_empty() {
+    if !rules.is_empty() || capabilities.effect_protection.fs_intercept {
         runtime.bind_effect_rules(&environment, &authority, rules)?;
     }
     let started = runtime_call(

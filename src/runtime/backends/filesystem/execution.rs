@@ -3,7 +3,6 @@ use crate::protocol::contract::AgentLaunch;
 use crate::runtime::backends::filesystem::process::FreezeMechanism;
 use serde_json::Value;
 use std::io::{BufRead, Write};
-use std::os::fd::AsRawFd;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
@@ -18,10 +17,13 @@ pub(super) struct HolderStart {
 
 impl HolderStart {
     pub(super) fn wait(&self) -> HolderResult {
-        self.result.get_or_init(|| {
-            self.ready.lock().map_err(error)?.recv()
-                .map_err(|_| BackendError::new("holder startup worker exited without reporting readiness"))?
-        }).clone()
+        self.result
+            .get_or_init(|| {
+                self.ready.lock().map_err(error)?.recv().map_err(|_| {
+                    BackendError::new("holder startup worker exited without reporting readiness")
+                })?
+            })
+            .clone()
     }
 }
 
@@ -53,29 +55,38 @@ impl FilesystemBackend {
         }
         let fragment = self.holder_fragment(context, launch)?;
         let process = Arc::clone(&self.process);
+        let policies = Arc::clone(&self.intercept_policies);
         let context = context.clone();
         let (sender, ready) = mpsc::channel();
         let (release, finished) = mpsc::channel();
-        let worker = std::thread::Builder::new().name("ascout-holder".into()).spawn(move || {
-            let result = Self::launch_holder(&process, &context, &fragment);
-            let running = result.is_ok();
-            let _ = sender.send(result);
-            // The spawning thread's exit triggers the holder's parent-death signal.
-            if running {
-                let _ = finished.recv();
-            }
-        }).map_err(error)?;
-        starts.insert(id.clone(), Arc::new(HolderStart {
-            ready: Mutex::new(ready),
-            result: Default::default(),
-            release: Some(release),
-            worker: Some(worker),
-        }));
+        let worker = std::thread::Builder::new()
+            .name("ascout-holder".into())
+            .spawn(move || {
+                let result = Self::launch_holder(&process, &policies, &context, &fragment);
+                let running = result.is_ok();
+                let _ = sender.send(result);
+                // The spawning thread's exit triggers the holder's parent-death signal.
+                if running {
+                    let _ = finished.recv();
+                }
+            })
+            .map_err(error)?;
+        starts.insert(
+            id.clone(),
+            Arc::new(HolderStart {
+                ready: Mutex::new(ready),
+                result: Default::default(),
+                release: Some(release),
+                worker: Some(worker),
+            }),
+        );
         launches.insert(id.clone(), Self::holder_launch(launch));
         Ok(())
     }
 
-    fn holder_launch(launch: &AgentLaunch) -> (AgentLaunch, Option<Arc<Mutex<action_writes::Watch>>>) {
+    fn holder_launch(
+        launch: &AgentLaunch,
+    ) -> (AgentLaunch, Option<Arc<Mutex<action_writes::Watch>>>) {
         let watch = (launch.env.get("ASCOUT_ACTION_WRITES").map(String::as_str) == Some("1"))
             .then(|| Arc::new(Mutex::new(action_writes::Watch::new())));
         (launch.clone(), watch)
@@ -83,10 +94,32 @@ impl FilesystemBackend {
 
     fn launch_holder(
         process: &crate::runtime::backends::filesystem::process::Processes,
+        policies: &Mutex<HashMap<String, (u64, crate::protocol::contract::DomainEffectRules)>>,
         context: &BackendContext,
         fragment: &LaunchFragment,
     ) -> HolderResult {
-        if let Err(mut failure) = process.launch_holder(context, fragment) {
+        let result = process.launch_holder(context, fragment).and_then(|()| {
+            let policies = policies.lock().map_err(error)?;
+            let (epoch, rules) = policies
+                .get(&context.environment_id)
+                .cloned()
+                .unwrap_or_default();
+            if process
+                .intercept
+                .as_ref()
+                .is_some_and(intercept::Instance::enabled)
+                || epoch != 0
+            {
+                let id = &context.environment_id;
+                let policy =
+                    intercept::rules::CompiledPolicy::compile(&rules, process.mount_ids(id)?)
+                        .map_err(error)?;
+                process.publish_policy(id, epoch, &policy)?;
+                process.send_policy(id, epoch, &policy)?;
+            }
+            Ok(())
+        });
+        if let Err(mut failure) = result {
             if let Err(cleanup) = process.cleanup(&context.environment_id) {
                 failure.add_cleanup_failure("filesystem", format!("stop failed holder: {cleanup}"));
             }
@@ -103,10 +136,10 @@ impl FilesystemBackend {
         let mut launches = self.launches.lock().map_err(error)?;
         let _ = self.wait_for_holder(id);
         if !self.process.is_running(id)? {
-            self.process.stop(id)?;
+            self.process.cleanup(id)?;
             self.holder_starts.lock().map_err(error)?.remove(id);
             let fragment = self.holder_fragment(context, launch)?;
-            Self::launch_holder(&self.process, context, &fragment)?;
+            Self::launch_holder(&self.process, &self.intercept_policies, context, &fragment)?;
         }
         launches.insert(id.clone(), Self::holder_launch(launch));
         Ok(())
@@ -117,13 +150,7 @@ impl FilesystemBackend {
         if !self.process.is_running(id)? {
             return Ok(());
         }
-        let directory = fs::File::open(self.config.state_directory.join("holder-sockets").join(id))
-            .map_err(error)?;
-        let mut socket = std::os::unix::net::UnixStream::connect(format!(
-            "/proc/self/fd/{}/cmd.sock",
-            directory.as_raw_fd()
-        ))
-        .map_err(error)?;
+        let mut socket = self.process.request(id)?;
         let request = if cancel {
             "{\"op\":\"drain\",\"cancel\":true}\n"
         } else {
@@ -149,7 +176,12 @@ impl FilesystemBackend {
     ) -> Result<FilesystemResult, BackendError> {
         let id = &context.environment_id;
         self.wait_for_holder(id)?;
-        let launch = self.launches.lock().map_err(error)?.get(id).map(|(launch, _)| launch.clone());
+        let launch = self
+            .launches
+            .lock()
+            .map_err(error)?
+            .get(id)
+            .map(|(launch, _)| launch.clone());
         if launch.is_some() {
             if self.state(id) != Some(EnvironmentState::Available) {
                 return Err(BackendError::new(
@@ -157,7 +189,7 @@ impl FilesystemBackend {
                 ));
             }
             self.drain_holder(id, false)?;
-            self.process.stop(id)?;
+            self.process.cleanup(id)?;
         }
         let result = self.materialize_authority(id);
         match (
@@ -187,7 +219,7 @@ impl FilesystemBackend {
         // holder launch resets its work directories after the prior mount exits.
         let restart = |environment: &Environment| {
             let fragment = self.fragment_for_environment(environment, launch, true)?;
-            Self::launch_holder(&self.process, &context, &fragment)?;
+            Self::launch_holder(&self.process, &self.intercept_policies, &context, &fragment)?;
             self.process.freeze(&old.id)
         };
         self.process.cleanup(&old.id).map_err(|mut failure| {
@@ -197,7 +229,10 @@ impl FilesystemBackend {
         self.holder_starts.lock().map_err(error)?.remove(&old.id);
         if let Err(mut failure) = restart(next) {
             if let Err(restore) = self.process.cleanup(&old.id).and_then(|()| restart(old)) {
-                failure.add_cleanup_failure("filesystem", format!("restore suspended namespace holder: {restore}"));
+                failure.add_cleanup_failure(
+                    "filesystem",
+                    format!("restore suspended namespace holder: {restore}"),
+                );
             }
             return Err(failure);
         }
@@ -218,6 +253,22 @@ impl FilesystemBackend {
             self.process.freeze(id)?;
         } else {
             self.process.thaw(id)?;
+            let synchronize = (|| -> HolderResult {
+                let policies = self.intercept_policies.lock().map_err(error)?;
+                if let Some((epoch, rules)) = policies.get(id) {
+                    self.process.bind_policy(id, *epoch, rules)?;
+                }
+                Ok(())
+            })();
+            if let Err(mut failure) = synchronize {
+                if let Err(rollback) = self.process.freeze(id) {
+                    failure.add_cleanup_failure(
+                        "filesystem",
+                        format!("refreeze after rule synchronization: {rollback}"),
+                    );
+                }
+                return Err(failure);
+            }
         }
         if let Err(mut error) = transition() {
             let rollback = if paused {
@@ -243,41 +294,66 @@ impl FilesystemBackend {
         arguments: &crate::runtime::execution_wire::Message,
         cancel: &CancelHandle,
     ) -> Result<crate::runtime::execution_wire::Message, BackendError> {
+        if !matches!(
+            operation,
+            "exec"
+                | "read_file"
+                | "list_directory"
+                | "stat_path"
+                | "resolve_path"
+                | "write_file"
+                | "replace_text"
+                | "delete_file"
+                | "move_file"
+        ) {
+            return Err(BackendError::new("unsupported filesystem operation"));
+        }
         let id = &context.environment_id;
-        let watcher = if matches!(operation, "exec" | "write_file" | "replace_text") {
-            self.launches.lock().map_err(error)?.get(id).and_then(|(_, watch)| watch.clone())
+        let bpf = self
+            .process
+            .intercept
+            .as_ref()
+            .filter(|instance| operation == "exec" && instance.enabled());
+        let launch = self.launches.lock().map_err(error)?;
+        let record = launch.get(id).is_some_and(|(launch, _)| {
+            launch
+                .env
+                .get("ASCOUT_ACTION_WRITES")
+                .is_some_and(|value| value == "1")
+        });
+        let watcher = if bpf.is_none() && operation == "exec" {
+            launch.get(id).and_then(|(_, watch)| watch.clone())
         } else {
             None
         };
+        drop(launch);
         let (workspace, host, watch_scope) = {
             let state = self.lock()?;
-            let environment = state.environments.get(id).ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
+            let environment = state
+                .environments
+                .get(id)
+                .ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
             let workspace = environment.workspace_root.clone();
             let host = workspace.as_deref().and_then(|workspace| {
                 let mount = environment.mount_for_path(workspace)?;
                 let relative = workspace.strip_prefix(&mount.target).ok()?;
                 mount.base.as_ref().map(|base| base.join(relative))
             });
-            let watch_scope = watcher.as_ref().and_then(|_| {
-                let workspace = workspace.as_deref()?;
-                let mount = environment.mount_for_path(workspace)?;
-                let prefix = workspace.strip_prefix(&mount.target).ok()?;
-                Some((mount.upper.clone(), prefix.to_owned()))
-            });
+            let watch_scope = if watcher.is_some() {
+                environment
+                    .selected_mounts(&environment.scopes)?
+                    .into_iter()
+                    .map(|mount| (mount.upper, mount.target))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             (workspace, host, watch_scope)
         };
-        let directory = fs::File::open(self.config.state_directory.join("holder-sockets").join(id)).map_err(error)?;
-        let mut socket = std::os::unix::net::UnixStream::connect(format!(
-            "/proc/self/fd/{}/cmd.sock",
-            directory.as_raw_fd()
-        ))
-        .map_err(|e| BackendError::new(e.to_string()))?;
+        let mut socket = self.process.request(id)?;
         let mut request = arguments.meta.clone();
         {
-            if let (Some(host), Some(target)) = (
-                host.as_deref(),
-                workspace.as_deref(),
-            ) {
+            if let (Some(host), Some(target)) = (host.as_deref(), workspace.as_deref()) {
                 for field in ["path", "source", "cwd"] {
                     if let Some(path) = request[field].as_str() {
                         if let Ok(relative) = std::path::Path::new(path).strip_prefix(host) {
@@ -301,9 +377,54 @@ impl FilesystemBackend {
         socket
             .set_write_timeout(Some(std::time::Duration::from_secs(30)))
             .map_err(io_error)?;
+        // Admission metadata is generated by the runtime, never by tool arguments.
+        let fields = request
+            .as_object_mut()
+            .ok_or_else(|| BackendError::new("invalid operation arguments"))?;
+        fields.remove("_command_admission");
+        fields.remove("_fs_intercept");
+        fields.insert("_record_writes".into(), Value::Bool(record));
+        let deadline = request["timeout"]
+            .as_f64()
+            .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
+            .filter(|timeout| !timeout.is_zero())
+            .and_then(|timeout| std::time::Instant::now().checked_add(timeout));
+        let cmd_id = self.next_token.fetch_add(1, Ordering::Relaxed);
+        let mut command_groups = if operation == "exec" {
+            self.process.command_cgroup(id, cmd_id)?
+        } else {
+            None
+        };
+        if command_groups.is_some() {
+            request["_command_admission"] = Value::Bool(true);
+        }
         if let Some(watcher) = &watcher {
             watcher.lock().map_err(error)?.begin(watch_scope);
         }
+        let command_path = command_groups.as_ref().map(|(path, _)| path.clone());
+        let command = if let Some(instance) = bpf {
+            let (path, bg) = command_groups
+                .take()
+                .ok_or_else(|| BackendError::new("filesystem command cgroup unavailable"))?;
+            request["_fs_intercept"] = Value::Bool(true);
+            Some(
+                instance
+                    .command(
+                        id,
+                        context.execution_identity.clone(),
+                        cmd_id,
+                        path,
+                        bg,
+                        record,
+                        cancel.clone(),
+                        deadline,
+                    )
+                    .map_err(io_error)?,
+            )
+        } else {
+            None
+        };
+        let mut buffered = Vec::new();
         let mut result = (|| {
             crate::runtime::execution_wire::Message {
                 meta: request,
@@ -311,11 +432,111 @@ impl FilesystemBackend {
             }
             .write(&mut socket)
             .map_err(io_error)?;
+            if let Some(path) = &command_path {
+                use crate::runtime::backends::filesystem::intercept::handshake;
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+                    .map_err(io_error)?;
+                let mut ready = [0];
+                std::io::Read::read_exact(&mut &socket, &mut ready).map_err(io_error)?;
+                if ready != [1] {
+                    return Err(BackendError::new("invalid command admission readiness"));
+                }
+                let (host, holder) = std::os::unix::net::UnixStream::pair().map_err(io_error)?;
+                handshake::enable(&host).map_err(io_error)?;
+                host.set_read_timeout(Some(std::time::Duration::from_millis(20)))
+                    .map_err(io_error)?;
+                crate::runtime::holder_control::send(&socket, &holder).map_err(io_error)?;
+                drop(holder);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let pid = loop {
+                    if cancel.is_cancelled() {
+                        return Err(BackendError::interrupted());
+                    }
+                    match handshake::pid(&host) {
+                        Ok(pid) => break pid,
+                        Err(failure)
+                            if matches!(
+                                failure.kind(),
+                                std::io::ErrorKind::TimedOut
+                                    | std::io::ErrorKind::WouldBlock
+                                    | std::io::ErrorKind::Interrupted
+                            ) && std::time::Instant::now() < deadline =>
+                        {
+                            continue;
+                        }
+                        Err(failure) => return Err(io_error(failure)),
+                    }
+                };
+                fs::write(path.join("cgroup.procs"), pid.to_string()).map_err(io_error)?;
+                if cancel.is_cancelled() {
+                    return Err(BackendError::interrupted());
+                }
+                (&host).write_all(&[1]).map_err(io_error)?;
+            }
             socket
                 .set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .map_err(io_error)?;
-            crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
+            if command.is_some() {
+                crate::runtime::execution_wire::operation_result_with_output(
+                    &socket,
+                    &socket,
+                    cancel,
+                    |event| {
+                        buffered.push(event);
+                        Ok(())
+                    },
+                )
+            } else {
+                crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
+            }
         })();
+        if let Some(command) = command {
+            result = command.finish(result, cancel);
+            if result
+                .as_ref()
+                .is_ok_and(|message| message.meta.get("policy_deny").is_none())
+            {
+                for event in buffered {
+                    cancel.output_message(event)?;
+                }
+            }
+        }
+        if let Some((path, background)) = command_groups {
+            use crate::runtime::backends::filesystem::intercept::cgroup;
+            let cleanup = if result.is_ok() {
+                cgroup::move_residuals(
+                    &path,
+                    &background,
+                    std::time::Instant::now() + std::time::Duration::from_secs(2),
+                )
+                .and_then(|()| fs::remove_dir(&path))
+            } else {
+                cgroup::remove_tree(&path)
+            };
+            if let Err(failure) = cleanup {
+                result = Err(BackendError::new(format!(
+                    "command cgroup {}: {failure}",
+                    path.display()
+                )));
+            }
+        }
+        if let Ok(message) = &mut result
+            && let Some(epoch) = message
+                .meta
+                .as_object_mut()
+                .and_then(|fields| fields.remove("_first_write_epoch"))
+                .and_then(|epoch| epoch.as_u64())
+            && let Some(instance) = &self.process.intercept
+        {
+            instance.report_first_write(FirstWriteSignal {
+                environment_id: id.clone(),
+                identity: context.execution_identity.clone(),
+                cmd_id,
+                rule_epoch: epoch,
+                path: None,
+            });
+        }
         if let Some(watcher) = watcher {
             let writes = watcher.lock().map_err(error)?.finish();
             if let Ok(message) = &mut result {

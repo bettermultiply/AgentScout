@@ -174,6 +174,19 @@ fn atomic_write(
 }
 
 pub fn file_operation(operation: &str, args: &Value, body: Option<&Body>) -> io::Result<Message> {
+    file_operation_with_policy(operation, args, body, None)
+}
+
+#[doc(hidden)]
+pub fn file_operation_with_policy(
+    operation: &str,
+    args: &Value,
+    body: Option<&Body>,
+    rules: Option<(
+        &crate::runtime::backends::filesystem::intercept::rules::CompiledPolicy,
+        u64,
+    )>,
+) -> io::Result<Message> {
     validate_body(operation, args, body.map(Body::len))?;
     let path = args["path"]
         .as_str()
@@ -275,57 +288,151 @@ pub fn file_operation(operation: &str, args: &Value, body: Option<&Body>) -> io:
             "expected a regular file",
         ));
     }
-    if operation == "delete_file" {
-        std::fs::remove_file(&path)?;
-        return Ok(json!({"value":{}}).into());
-    }
-    if matches!(operation, "write_file" | "move_file") {
-        let body = body.unwrap();
-        if args["create_parents"] == true {
-            std::fs::create_dir_all(path.parent().ok_or_else(|| invalid("path has no parent"))?)?;
-        }
-        let mode = source_info.as_ref().or(current.as_ref());
-        atomic_write(&path, body.reader(), body.len(), create_only, mode)?;
-        let mut value = json!({"bytes_written":body.len(),"created":current.is_none(),"version":version(&std::fs::metadata(&path)?)});
-        if let Some(source) = source {
-            if let Err(error) = std::fs::remove_file(source) {
-                value["source_failure"] =
-                    json!({"category":error_category(&error),"message":error.to_string()});
+    use crate::protocol::contract::EffectMode;
+    use crate::runtime::backends::filesystem::intercept::rules::mount_id;
+    let check_write = |target: &Path| -> io::Result<Option<Message>> {
+        let Some((policy, epoch)) = rules else {
+            return Ok(None);
+        };
+        for ancestor in target.ancestors() {
+            match mount_id(ancestor) {
+                Ok(id) if policy.isolated_mnt_ids.contains(&id) => break,
+                Ok(_) => {
+                    return Ok(Some(
+                        json!({
+                            "error": "Filesystem write outside the isolated mounts",
+                            "error_category": "permission_denied",
+                            "filesystem_boundary": {"path": target},
+                        })
+                        .into(),
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
             }
         }
-        return Ok(json!({"value":value}).into());
-    }
-    let original = std::fs::read_to_string(&path)?;
-    let mut text = original.clone();
-    let body = body.unwrap();
-    let mut contents = body.reader();
-    let mut counts = Vec::new();
-    for replacement in replacements(args, body.len())? {
-        let old = read_text(&mut contents, replacement.old_length)?;
-        let new = read_text(&mut contents, replacement.new_length)?;
-        let count = text.match_indices(&old).count();
-        if count == 0 {
-            return Err(invalid("Could not find exact old_text"));
+        Ok((policy.fs_write == EffectMode::Deny).then(|| {
+            json!({
+                "policy_deny": {"domain":"fs_write", "rule_epoch":epoch, "path":target,
+                    "message":"Filesystem policy forbids writes"}
+            })
+            .into()
+        }))
+    };
+    let mut writes = std::collections::BTreeSet::new();
+    let result: io::Result<Message> = (|| {
+        if operation == "delete_file" {
+            if let Some(denial) = check_write(&path)? {
+                return Ok(denial);
+            }
+            std::fs::remove_file(&path)?;
+            writes.insert(path.clone());
+            return Ok(json!({"value":{}}).into());
         }
-        if matches!(replacement.mode, Match::ExactlyOne) && count != 1 {
-            return Err(invalid(
-                "old_text is ambiguous; expected exactly one occurrence",
-            ));
+        if matches!(operation, "write_file" | "move_file") {
+            if let Some(denial) = check_write(&path)? {
+                return Ok(denial);
+            }
+            if let Some(source) = &source {
+                if let Some(denial) = check_write(source)? {
+                    return Ok(denial);
+                }
+            }
+            let body = body.unwrap();
+            if args["create_parents"] == true {
+                let mut missing = Vec::new();
+                for parent in path.ancestors().skip(1) {
+                    if parent.try_exists()? {
+                        break;
+                    }
+                    missing.push(parent);
+                }
+                for parent in missing.into_iter().rev() {
+                    match std::fs::create_dir(parent) {
+                        Ok(()) => {
+                            writes.insert(parent.to_owned());
+                        }
+                        Err(error)
+                            if error.kind() == io::ErrorKind::AlreadyExists && parent.is_dir() =>
+                        {
+                            ()
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            let mode = source_info.as_ref().or(current.as_ref());
+            atomic_write(&path, body.reader(), body.len(), create_only, mode)?;
+            writes.insert(path.clone());
+            let mut value = json!({"bytes_written":body.len(),"created":current.is_none(),"version":version(&std::fs::metadata(&path)?)});
+            if let Some(source) = source {
+                match std::fs::remove_file(&source) {
+                    Ok(()) => {
+                        writes.insert(source);
+                    }
+                    Err(error) => {
+                        value["source_failure"] =
+                            json!({"category":error_category(&error),"message":error.to_string()})
+                    }
+                }
+            }
+            return Ok(json!({"value":value}).into());
         }
-        text = text.replace(&old, &new);
-        counts.push(count);
+        let original = std::fs::read_to_string(&path)?;
+        let mut text = original.clone();
+        let body = body.unwrap();
+        let mut contents = body.reader();
+        let mut counts = Vec::new();
+        for replacement in replacements(args, body.len())? {
+            let old = read_text(&mut contents, replacement.old_length)?;
+            let new = read_text(&mut contents, replacement.new_length)?;
+            let count = text.match_indices(&old).count();
+            if count == 0 {
+                return Err(invalid("Could not find exact old_text"));
+            }
+            if matches!(replacement.mode, Match::ExactlyOne) && count != 1 {
+                return Err(invalid(
+                    "old_text is ambiguous; expected exactly one occurrence",
+                ));
+            }
+            text = text.replace(&old, &new);
+            counts.push(count);
+        }
+        let changed = text != original;
+        if changed {
+            if let Some(denial) = check_write(&path)? {
+                return Ok(denial);
+            }
+            atomic_write(
+                &path,
+                text.as_bytes(),
+                text.len() as u64,
+                false,
+                current.as_ref(),
+            )?;
+            writes.insert(path.clone());
+        }
+        Ok(json!({"value":{"counts":counts,"changed":changed,"bytes_written":if changed{text.len()}else{0},"version":version(&std::fs::metadata(&path)?)}}).into())
+    })();
+    let mut result = match result {
+        Err(error) if !writes.is_empty() => {
+            json!({"error":error.to_string(), "error_category":error_category(&error)}).into()
+        }
+        result => result?,
+    };
+    if let Some((policy, epoch)) = rules
+        && !writes.is_empty()
+    {
+        result.meta["_first_write_epoch"] = json!(epoch);
+        if policy.fs_write == EffectMode::Block {
+            result.meta["effect_write_held"] = json!({"domain":"fs_write", "rule_epoch":epoch});
+        }
     }
-    let changed = text != original;
-    if changed {
-        atomic_write(
-            &path,
-            text.as_bytes(),
-            text.len() as u64,
-            false,
-            current.as_ref(),
-        )?;
+    if args["_record_writes"] == true {
+        let truncated = writes.iter().any(|path| path.to_str().is_none());
+        result.meta["action_writes"] = json!({"paths":writes.iter().filter_map(|path| path.to_str()).collect::<Vec<_>>(),"truncated":truncated});
     }
-    Ok(json!({"value":{"counts":counts,"changed":changed,"bytes_written":if changed{text.len()}else{0},"version":version(&std::fs::metadata(&path)?)}}).into())
+    Ok(result)
 }
 
 fn read_text(source: &mut impl Read, length: u64) -> io::Result<String> {

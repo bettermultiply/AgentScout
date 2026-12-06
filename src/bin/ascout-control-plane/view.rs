@@ -15,6 +15,7 @@ pub fn status_label(status: BranchStatus) -> &'static str {
         BranchStatus::Running => "运行中",
         BranchStatus::Blocked(BlockedReason::ExtentReached) => "已阻塞：达到 extent",
         BranchStatus::Blocked(BlockedReason::Rebalanced) => "已阻塞：被 rebalance 暂停",
+        BranchStatus::Blocked(BlockedReason::EffectWriteHeld) => "已暂停：写入结果等待全量晋升",
         BranchStatus::Blocked(BlockedReason::EffectGate) => "已阻塞：effect 未放行",
         BranchStatus::Finished => "已跑完，等待裁决",
         BranchStatus::Promoting => "正在晋级",

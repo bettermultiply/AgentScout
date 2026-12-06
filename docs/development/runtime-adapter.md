@@ -41,7 +41,14 @@
 
 ## 4. 外部效果能力差距
 
-当前原型通过 Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules` 契约。filesystem 只声明 COW 隔离；文件系统实时拦截、网络实时拦截和效果模拟均未接入。没有相应能力时，受限域和模拟请求会在 `EffectGate` 挂起，不会通过空实现放行。目标语义见[效果管理设计](../design/effect-management.md)。
+Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。文件系统后端只有在内核拦截加载成功后才支持 `fs_intercept`。全局握手保守核验所有可能的文件工具和 `exec` 路由。网络实时拦截和效果模拟仍未接入。缺少相应能力时，由 `EffectGate` 门控受限调用。[效果管理设计](../design/effect-management.md)
+
+### 执行期文件拦截
+
+- `operation_id` 标识执行、取消和 `Confirm`。首次写事件附所属环境、分支和动作 ID，控制面按环境和动作去重。可选的 `action_writes` 记录已写文件路径，采用沙箱内规范化绝对路径。
+- `exec` 接受最多 32 MiB 的二进制 `stdin`，使用只读描述符。命令输出全量缓冲。Runtime Proxy 保留终态至 `Confirm`。
+- `effect_write_held` 携带 `domain` 和 `rule_epoch`。Instrumentation 暂存已经完成的工具结果并上报暂停。控制面确认全量晋升后通知 Instrumentation 直接交付，取消或淘汰时丢弃。
+- `policy_deny` 表示文件策略拒绝。Runtime Proxy 返回 `permission_denied`，说明命令因禁止写盘而被终止。区外拒写可附 `filesystem_boundary` 诊断，命令仍可自行处理失败。[执行期规格](../fs-backend/fs-intercept.md)
 
 ## 相关文档
 

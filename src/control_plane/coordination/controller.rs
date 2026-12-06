@@ -38,6 +38,7 @@ pub(super) enum DispatchedOperation {
         agent: Option<AgentLaunch>,
         base: EnvironmentBase,
         mark_id: Option<String>,
+        bind_interception: bool,
         effect: (String, crate::protocol::contract::DomainEffectRules),
     },
     Accept {
@@ -290,8 +291,9 @@ impl SpeculationCoordinator {
                 agent,
                 base,
                 mark_id,
+                bind_interception,
                 effect,
-            } => Self::perform_establish(runtime, &parent, agent, base, mark_id, effect),
+            } => Self::perform_establish(runtime, &parent, agent, base, mark_id, bind_interception, effect),
             Accept { target, transfer, effect } => Self::perform_accept(runtime, &target, transfer, effect),
             Evaluate(input) => self
                 .perform_evaluation(engine, policy, input)
@@ -539,6 +541,7 @@ impl SpeculationCoordinator {
             agent,
             base: environment_base,
             mark_id: base_mark_id,
+            bind_interception: capabilities.effect_protection.fs_intercept,
             effect: (branch_id.clone(), policy.domain_effect_rules(rule_name.as_deref())),
         })
     }
@@ -549,9 +552,10 @@ impl SpeculationCoordinator {
         agent: Option<AgentLaunch>,
         environment_base: EnvironmentBase,
         base_mark_id: Option<String>,
+        bind_interception: bool,
         (branch, rules): (String, crate::protocol::contract::DomainEffectRules),
     ) -> Result<ControlResult, String> {
-        let bind_before_launch = !rules.is_empty();
+        let bind_before_launch = bind_interception || !rules.is_empty();
         let launch = if bind_before_launch { None } else { agent.clone() };
         let result = if environment_base == EnvironmentBase::Parent && base_mark_id.is_none() {
             runtime.branch(parent, launch)

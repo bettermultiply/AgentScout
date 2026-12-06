@@ -15,7 +15,7 @@ import { Interaction } from './interaction.ts';
 const root = process.env.ASCOUT_PI_ROOT;
 if (!root) throw Error('ASCOUT_PI_ROOT is required');
 const require = createRequire(resolve(root, 'package.json'));
-const { createAgentSession: createNativeAgentSession, DefaultResourceLoader, SettingsManager, getAgentDir, SessionManager, ModelRuntime, resolveCliModel } = require(resolve(root, 'packages/coding-agent/src/index.ts'));
+const { createAgentSession: createNativeAgentSession, DefaultResourceLoader, SettingsManager, getAgentDir, SessionManager, ModelRuntime, resolveCliModel, convertToLlm } = require(resolve(root, 'packages/coding-agent/src/index.ts'));
 let markRuntimeStreamFunction;
 try { ({ markRuntimeStreamFunction } = require(resolve(root, 'packages/coding-agent/src/core/agent-session.ts'))); } catch {}
 async function continueSession(session) {
@@ -377,7 +377,7 @@ const managedExecution = {
     operation: async (...args) => {
         const [branch, operation, name] = args;
         const run = () => toolContext(branch, operation, () => ascProxy.operation(...args));
-        if (process.env.ASCOUT_ACTION_WRITES !== '1' || !['exec','write_file','replace_text'].includes(name)) return run();
+        if (process.env.ASCOUT_ACTION_WRITES !== '1' || !['exec','write_file','replace_text','delete_file','move_file'].includes(name)) return run();
         const actionKey = key(branch, operation);
         let writes;
         try {
@@ -539,9 +539,12 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     await executionBoundary(branch, signal, 'model');
     // Pi's running turn can hold a separate array captured before Promote.
     replacePredictedResults(branch, context.messages);
+    // Queued deliveries also contain native session messages. Compare them after Pi converts them.
     for (const input of acceptanceInputs.get(branch) ?? []) {
-        const message = typeof input === 'string' ? {role:'user', content:input, timestamp:Date.now()} : input;
-        if (!context.messages.some(existing => typeof input === 'string'
+        const [message] = convertToLlm([typeof input === 'string'
+            ? {role:'user', content:input, timestamp:Date.now()}
+            : input]);
+        if (message && !context.messages.some(existing => typeof input === 'string'
             ? existing.role === 'user' && existing.content === input
             : existing === message || JSON.stringify(existing) === JSON.stringify(message))) {
             context.messages.push(message);

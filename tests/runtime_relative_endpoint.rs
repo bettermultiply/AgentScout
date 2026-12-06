@@ -127,7 +127,7 @@ fn verify_endpoint(action_writes: bool) {
     };
     assert_eq!(
         written.meta["action_writes"],
-        expected_writes(&["relative-file"])
+        expected_writes(&["/app/relative-file"])
     );
     assert_eq!(bytes(call(&read(2), None)), original);
 
@@ -164,7 +164,7 @@ fn verify_endpoint(action_writes: bool) {
     assert_eq!(replaced.meta["value"]["counts"], json!([1]));
     assert_eq!(
         replaced.meta["action_writes"],
-        expected_writes(&["relative-file"])
+        expected_writes(&["/app/relative-file"])
     );
     let replay = request(3, "write_file", path.clone());
     assert_eq!(call(&replay, Some(b"ab")).meta["value"]["bytes_written"], 2);
@@ -203,11 +203,39 @@ fn verify_endpoint(action_writes: bool) {
     ] {
         assert_eq!(call(&request(id, "exec", args), None).meta["exit_code"], 0);
     }
-    let exec = request(
-        10,
-        "exec",
-        json!({"command": "printf '\\377\\000'; sleep 30"}),
-    );
+    let exec = request(10, "exec", json!({"command": "printf '\\377\\000'"}));
+    let read_binary_output = || {
+        let mut socket = UnixStream::connect(&access.address).unwrap();
+        wire::write_header(&mut socket, &exec).unwrap();
+        let mut execution = BufReader::new(socket);
+        assert_eq!(
+            wire::read(&mut execution, false).unwrap().meta["event"],
+            "accepted"
+        );
+        let output = wire::read(&mut execution, false).unwrap();
+        assert_eq!(output.meta["event"], "output");
+        assert_eq!(output.meta["value"]["stream"], "stdout");
+        let mut chunk = Vec::new();
+        output
+            .body
+            .unwrap()
+            .reader()
+            .read_to_end(&mut chunk)
+            .unwrap();
+        assert_eq!(chunk, [255, 0]);
+        assert_eq!(
+            wire::read(&mut execution, false).unwrap().meta["status"],
+            "succeeded"
+        );
+    };
+    read_binary_output();
+    read_binary_output();
+    let confirm = |id| json!({"command":"confirm","operation_id":format!("op-{id}"),"environment_id":environment});
+    assert_eq!(call(&confirm(10), None).meta["event"], "confirmed");
+    assert_eq!(call(&exec, None).meta["event"], "rejected");
+
+    // Cancellation can happen as soon as the operation is accepted.
+    let exec = request(11, "exec", json!({"command": "sleep 30"}));
     let mut socket = UnixStream::connect(&access.address).unwrap();
     wire::write_header(&mut socket, &exec).unwrap();
     let mut execution = BufReader::new(socket);
@@ -215,47 +243,13 @@ fn verify_endpoint(action_writes: bool) {
         wire::read(&mut execution, false).unwrap().meta["event"],
         "accepted"
     );
-    let output = wire::read(&mut execution, false).unwrap();
-    assert_eq!(output.meta["event"], "output");
-    assert_eq!(output.meta["value"]["stream"], "stdout");
-    let mut chunk = Vec::new();
-    output
-        .body
-        .unwrap()
-        .reader()
-        .read_to_end(&mut chunk)
-        .unwrap();
-    assert_eq!(chunk, [255, 0]);
-    let cancel = json!({"command":"cancel","operation_id":"op-10","environment_id":environment});
+    let cancel = json!({"command":"cancel","operation_id":"op-11","environment_id":environment});
     assert_eq!(call(&cancel, None).meta["status"], "cancelled");
     assert_eq!(
         wire::read(&mut execution, false).unwrap().meta["status"],
         "cancelled"
     );
-    let mut socket = UnixStream::connect(&access.address).unwrap();
-    wire::write_header(&mut socket, &exec).unwrap();
-    let mut retry = BufReader::new(socket);
-    assert_eq!(
-        wire::read(&mut retry, false).unwrap().meta["event"],
-        "accepted"
-    );
-    let output = wire::read(&mut retry, false).unwrap();
-    let mut replay = Vec::new();
-    output
-        .body
-        .unwrap()
-        .reader()
-        .read_to_end(&mut replay)
-        .unwrap();
-    assert_eq!(replay, chunk);
-    assert_eq!(
-        wire::read(&mut retry, false).unwrap().meta["status"],
-        "cancelled"
-    );
-    let mut confirmation = cancel;
-    confirmation["command"] = "confirm".into();
-    assert_eq!(call(&confirmation, None).meta["event"], "confirmed");
-    assert_eq!(call(&exec, None).meta["event"], "rejected");
+    assert_eq!(call(&confirm(11), None).meta["event"], "confirmed");
 
     let bash = call(
         &request(
@@ -268,14 +262,17 @@ fn verify_endpoint(action_writes: bool) {
     assert_eq!(bash.meta["exit_code"], 0);
     assert_eq!(
         bash.meta["action_writes"],
-        expected_writes(&["nested/by-bash"])
+        expected_writes(&["/app/nested/by-bash"])
     );
     let later = call(
         &request(21, "exec", json!({"command":"printf bye > second"})),
         None,
     );
     assert_eq!(later.meta["exit_code"], 0);
-    assert_eq!(later.meta["action_writes"], expected_writes(&["second"]));
+    assert_eq!(
+        later.meta["action_writes"],
+        expected_writes(&["/app/second"])
+    );
 
     assert!(!workspace.join("relative-file").exists());
     session.shutdown().unwrap();

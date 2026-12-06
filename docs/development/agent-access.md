@@ -87,6 +87,7 @@ Pi 作为宿主单一进程托管 Authority 与全部 Candidate session（不使
 
 - **运行期持久化与最终汇总**：各运行分支通过独立的 `SessionManager` 追加原生记录，保留 `compaction` 与 `custom`。候选晋升为全局权威时立即确保该分支文件已落盘。分支停止时归档新增条目和预测对应的真实结果位置，释放 `SessionManager`。`session-tree.ts` 在权威回合完成（含取消收尾）和进程退出时校验引用，将预测后首条后续记录的 `parentId` 改接真实结果 ID，再原子写入包含所有旁支的单一权威 session 文件。失败时保留源文件。续聊会话在收到新 prompt 前保持只读。命中并晋升时，Pi 按 `toolCallId` 将占位预测替换为 Authority 原生 `toolResult`。
 - **`Yield` 与 `notification`**：Pi Instrumentation 在 `agent.streamFunction` 外层运行 `beforeModelInference`，每次推理调用一次。工具批次完整配对后，该回调最多发送一次 `before_action_request`，将收到的 `Yield` 通知按控制面交付的原文持久化为原生 `custom_message` 并更新 checkpoint。`Promote` 附带非空白 `notification` 时使用 `sendCustomMessage(..., {triggerTurn:false})` 追加并核对落盘确认；通知 failures 在已 Promote 后通过 `adapter_capability_gap` 报告而不撤销 Promote。
+- 局部结果回收以通知交付时，会话和 checkpoint 保留 Pi 原生消息。已暂停的推理恢复时，适配器用 Pi 的 `convertToLlm` 转换待交付消息，并与已捕获的模型上下文去重。
 - **已结束会话的续聊**：`ascout runs` 列出 `runs_dir` 下所有有效 run id（含旧 `session-*` 目录）；`ascout --resume <run-id>` 获取 `run.lock`（单 run 独占），从 `events.jsonl` 定位最新成功 task 与权威原生会话引用后通过 `SessionManager.open` 先交付历史再开放输入，control plane 启动空 Tree 并基于当前工作区（支持 `--cwd` 覆盖）创建新根环境。默认沿用 `policy.json` 记录的策略名、参数与声明式模式并从策略目录重编译源码（显式 `--policy <name>` 覆盖）。
 
 ## 4. 已知限制与回归入口

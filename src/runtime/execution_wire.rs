@@ -235,6 +235,15 @@ pub fn operation_result(
     reader: impl Read,
     cancel: &super::backend::CancelHandle,
 ) -> Result<Message, super::backend::BackendError> {
+    operation_result_with_output(socket, reader, cancel, |event| cancel.output_message(event))
+}
+
+pub(crate) fn operation_result_with_output(
+    socket: &UnixStream,
+    reader: impl Read,
+    cancel: &super::backend::CancelHandle,
+    mut output: impl FnMut(Message) -> Result<(), super::backend::BackendError>,
+) -> Result<Message, super::backend::BackendError> {
     use super::backend::BackendError;
     let mut stopping = false;
     let mut reader = io::BufReader::new(PollRead {
@@ -253,6 +262,9 @@ pub fn operation_result(
                 BackendError::new(error.to_string())
             }
         })?;
+        if event.meta.get("policy_deny").is_some() || event.meta.get("_first_write_epoch").is_some() {
+            return if stopping { Err(BackendError::interrupted()) } else { Ok(event) };
+        }
         if let Some(reason) = event.meta["error"].as_str() {
             return Err(if stopping {
                 BackendError::interrupted()
@@ -275,7 +287,7 @@ pub fn operation_result(
         if matches!(event.meta["stream"].as_str(), Some("stdout" | "stderr"))
             && event.body.is_some()
         {
-            cancel.output_message(event)?;
+            output(event)?;
         } else {
             return Err(BackendError::new("unexpected environment output"));
         }

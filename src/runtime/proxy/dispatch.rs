@@ -6,6 +6,7 @@ use crate::runtime::backend::*;
 
 fn operation_context(environment_id: &str, request: &OperationRequest) -> BackendContext {
     BackendContext {
+        execution_identity: None,
         tool_call_id: None,
         operation_id: request.request_id.clone(),
         generation: request.generation,

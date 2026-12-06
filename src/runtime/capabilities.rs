@@ -4,6 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::selection::BackendConnection;
 use crate::protocol::contract::{RuntimeCapabilities, RuntimeTool};
 
+pub(super) fn has_fs_intercept<'a>(connections: impl IntoIterator<Item = &'a BackendConnection>) -> bool {
+    let mut connections = connections.into_iter().peekable();
+    connections.peek().is_some()
+        && connections.all(|connection| connection.backend.capabilities().effect_protection.fs_intercept)
+}
+
 pub(super) fn merged_capabilities(connections: &[BackendConnection]) -> RuntimeCapabilities {
     let mut tools = BTreeMap::<String, RuntimeTool>::new();
     let mut features = BTreeSet::new();
@@ -26,7 +32,6 @@ pub(super) fn merged_capabilities(connections: &[BackendConnection]) -> RuntimeC
         let capabilities = connection.backend.capabilities();
         branch_environment &= capabilities.branch_environment;
         effect_protection.fs_cow |= capabilities.effect_protection.fs_cow;
-        effect_protection.fs_intercept |= capabilities.effect_protection.fs_intercept;
         effect_protection.net_intercept |= capabilities.effect_protection.net_intercept;
         effect_protection.eec |= capabilities.effect_protection.eec;
         features.extend(capabilities.features);

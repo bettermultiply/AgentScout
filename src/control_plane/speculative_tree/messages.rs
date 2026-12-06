@@ -5,7 +5,8 @@ use crate::protocol::contract::Acceptance;
 impl SpeculativeTree {
     pub fn handle_message(&mut self, message: AgentMessage) -> io::Result<Vec<AgentCommand>> {
         match message {
-            AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. } => Ok(Vec::new()),
+            AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. }
+            | AgentMessage::EffectWriteHeld { .. } => Ok(Vec::new()),
             AgentMessage::UiPromptRequested { .. }
             | AgentMessage::UiPromptCancelled { .. }
             | AgentMessage::UiNotification { .. }
@@ -956,6 +957,24 @@ impl SpeculativeTree {
         }
     }
 
+    fn record_full_promotion(&mut self, branch_id: &str) {
+        self.pending_events.push(TreeEvent::FullPromotion { branch_id: branch_id.into() });
+    }
+
+    pub(crate) fn hold_write_result(&mut self, branch_id: &str) -> io::Result<()> {
+        let Some(branch) = self.branches.get(branch_id) else { return Ok(()) };
+        if branch.execution_state.turn_active
+            && matches!(branch.status, BranchStatus::Running | BranchStatus::Promoted)
+            && !self.is_stopping()
+            && !self.pending_commands.values().any(|command| {
+                command.branch_id == branch_id && command.operation == CommandOperation::Abort
+            })
+        {
+            self.change_status(branch_id, BranchStatus::Blocked(BlockedReason::EffectWriteHeld), "Filesystem write result held until full promotion")?;
+        }
+        Ok(())
+    }
+
     fn apply_local_full_acceptance(
         &mut self,
         winner: &str,
@@ -973,6 +992,7 @@ impl SpeculativeTree {
             .chance_id
             .clone()
             .ok_or_else(|| invalid_input("missing inner Chance"))?;
+        self.record_full_promotion(winner);
         self.record_accepted_chance(winner, "Full acceptance applied within speculative parent")?;
         self.queue_settlement(winner, true)?;
 
@@ -982,7 +1002,7 @@ impl SpeculativeTree {
         let branch = self.prediction_mut(winner)?;
         branch.chance_id = Some(outer_chance);
         branch.execution_position.operation_id = parent_operation;
-        let status = if matches!(previous_status, BranchStatus::Blocked(_)) {
+        let status = if matches!(previous_status, BranchStatus::Blocked(reason) if reason != BlockedReason::EffectWriteHeld) {
             previous_status
         } else if branch.execution_state.turn_active {
             BranchStatus::Running
@@ -1005,6 +1025,7 @@ impl SpeculativeTree {
         if old_authority == branch_id {
             return Ok(vec![]);
         }
+        self.record_full_promotion(branch_id);
         self.change_authority(branch_id)?;
         self.change_status(branch_id, BranchStatus::Promoted, "Agent promotion applied")?;
         let branch = self.branch_mut(branch_id)?;

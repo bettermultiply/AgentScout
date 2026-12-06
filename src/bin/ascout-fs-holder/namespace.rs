@@ -4,7 +4,8 @@ use serde::Deserialize;
 use serde_json::json;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -12,7 +13,11 @@ use std::path::{Path, PathBuf};
 struct Plan {
     entries: Vec<MountEntry>,
     stage: PathBuf,
-    socket: PathBuf,
+    spool_directory: Option<PathBuf>,
+    #[serde(default)]
+    private_spool: bool,
+    control_fd: Option<RawFd>,
+    socket: Option<PathBuf>,
     chdir: PathBuf,
     parent: u32,
     cgroup: Option<PathBuf>,
@@ -228,6 +233,7 @@ pub fn run() -> io::Result<()> {
     if unsafe { libc::getppid() } as u32 != plan.parent {
         return Err(io::Error::other("adapter exited"));
     }
+    let spool = plan.spool_directory.as_deref().map(File::open).transpose()?;
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
     let cgroup = plan.cgroup.as_ref().map(File::open).transpose()?;
@@ -289,12 +295,30 @@ pub fn run() -> io::Result<()> {
         .map_err(io::Error::other)?;
     let namespace = fs::metadata("/proc/self/ns/mnt")?.ino();
     setup(&plan)?;
-    let listener = super::protocol::listen(&plan.socket)?;
+    let control = plan.control_fd.map(|fd| {
+        check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
+        Ok::<_, io::Error>(unsafe { UnixStream::from_raw_fd(fd) })
+    }).transpose()?;
+    if plan.private_spool {
+        // Keep the host spool directory and anonymous control descriptor private
+        // to the holder. The directory descriptor is close-on-exec.
+        check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
+    }
+    let listener = if control.is_none() {
+        Some(super::protocol::listen(plan.socket.as_deref()
+            .ok_or_else(|| io::Error::other("missing holder control channel"))?)?)
+    } else {
+        None
+    };
+    let mount_ids = plan.entries.iter().filter_map(|entry| match entry {
+        MountEntry::Overlay { target, .. } => Some(ascout::runtime::backends::filesystem::intercept::rules::mount_id(target)),
+        _ => None,
+    }).collect::<io::Result<Vec<_>>>()?;
     let mut ready = io::stdout().lock();
     writeln!(
         ready,
         "{}",
-        json!({"child-pid": pid, "mnt-namespace": namespace})
+        json!({"child-pid": pid, "mnt-namespace": namespace, "isolated-mount-ids": mount_ids})
     )?;
     ready.flush()?;
     drop(ready);
@@ -305,5 +329,12 @@ pub fn run() -> io::Result<()> {
     if null.as_raw_fd() == libc::STDOUT_FILENO {
         std::mem::forget(null);
     }
-    super::protocol::serve(listener)
+    match (control, listener) {
+        (Some(control), _) => {
+            let spool = spool.ok_or_else(|| io::Error::other("missing holder spool directory"))?;
+            super::protocol::serve_control(control, PathBuf::from(format!("/proc/self/fd/{}", spool.as_raw_fd())))
+        }
+        (_, Some(listener)) => super::protocol::serve(listener),
+        _ => unreachable!(),
+    }
 }

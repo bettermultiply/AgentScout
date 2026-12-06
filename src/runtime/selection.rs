@@ -270,8 +270,8 @@ pub(super) fn merge_launch_fragment(
         target.chdir = source.chdir;
     }
     target.env.extend(source.env);
-    if target.holder_bind.is_none() {
-        target.holder_bind = source.holder_bind;
+    if target.holder_directory.is_none() {
+        target.holder_directory = source.holder_directory;
     }
     Ok(())
 }

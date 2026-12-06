@@ -130,6 +130,10 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
     }
 
     const access = createInterposer({taskId, report});
+    ascProxy.effectReport = event => {
+        access.gate.block(event.branch_id as string, 'effect_write_held');
+        return report(event);
+    };
 
     async function finishActions(branch: string, status: string) {
         for (const action of [...activeActions.values()]) {
@@ -244,7 +248,7 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 if (wire.kind === 'model_complete') {
                     const {request_id, provider, model, prompt, max_tokens, timeout_ms} = wire.payload;
                     if (!Number.isSafeInteger(request_id) || request_id <= 0 || typeof provider !== 'string'
-                        || typeof model !== 'string' || typeof prompt !== 'string' || Buffer.byteLength(prompt) > 16384
+                        || typeof model !== 'string' || typeof prompt !== 'string' || Buffer.byteLength(prompt) > 131072
                         || !Number.isSafeInteger(max_tokens) || max_tokens < 1 || max_tokens > 1024
                         || !Number.isSafeInteger(timeout_ms) || timeout_ms < 1 || timeout_ms > 300000) {
                         throw Error('Invalid Policy model request');
@@ -274,6 +278,11 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                     if (previous !== undefined) continue;
                 }
 
+                if (command.command === 'release_write_results') {
+                    access.gate.release(command.branch_id, 'effect_write_held');
+                    ascProxy.releaseWriteResults(command.branch_id, Number(command.promotion));
+                    continue;
+                }
                 const id = command.command_id;
                 const old = id ? commands.get(id) : undefined;
                 if (old && old.serialized !== serialized) {
@@ -289,7 +298,11 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 const cancels = !old && !stale(command) && cancellationCommands.has(command.command);
                 // Release waits before draining work which may itself be waiting for them.
                 const resume = cancels ? ascProxy.cancelBinding(command.branch_id, command.command !== 'abort') : undefined;
-                if (cancels) driver.cancelPending(command.branch_id, command.command !== 'abort');
+                if (cancels) {
+                    ascProxy.cancelActions(command.branch_id);
+                    access.gate.release(command.branch_id, 'effect_write_held');
+                    driver.cancelPending(command.branch_id, command.command !== 'abort');
+                }
                 const dispatch = async () => {
                     try {
                         return await telemetry.command(command.command, wire.payload.trace_context, () => apply(command));

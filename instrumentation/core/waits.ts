@@ -1,5 +1,5 @@
 export type GateReason = 'rebalanced' | 'acceptance' | 'extent_reached'
-    | 'effect_gate' | 'result_arbitration';
+    | 'effect_gate' | 'effect_write_held' | 'result_arbitration';
 
 type Block = [reason: GateReason, operation?: string, scope?: 'model' | 'tool'];
 type Scope = 'model' | 'tool';

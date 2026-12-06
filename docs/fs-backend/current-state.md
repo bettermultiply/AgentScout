@@ -1,6 +1,6 @@
 # 文件系统 Backend 当前实现状态
 
-本文记录 `FilesystemBackend` 与环境进程实现的当前工程现状、已知偏差及复跑入口；设计契约见 [Runtime 设计](../design/runtime.md) 与 [Authority 物化](materialize-proposal.md)。
+本文记录 `FilesystemBackend` 与环境进程实现的当前工程现状、已知偏差及复跑入口。设计契约见 [Runtime 设计](../design/runtime.md)、[Authority 物化](materialize-proposal.md)和[文件系统执行期拦截与观测](fs-intercept.md)。
 
 ## 1. 已实现能力
 
@@ -19,20 +19,24 @@
 - **btrfs 同子卷布局**：每个挂载采用 `mounts/<hash>/volume/{upper,work}` 结构确保 `work → upper` copy-up 原子 `rename` 不报 `EXDEV`；启动与恢复校验结构及 `st_dev`，不兼容布局保留旧数据并报错。
 
 ### 执行宿主、冻结与 Live Mount Accept
-- **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内原生完成 `O_PATH` 预打开、`mount(2)`/`pivot_root` 装配，并监听 `cmd.sock` 并发执行命令（启动时经管道回传宿主可见 PID 及 mntns 供校验）。
+- **常驻 `ascout-fs-holder`**：每个环境由专用 holder 在独立 user/mount/PID namespace 内原生完成 `O_PATH` 预打开、`mount(2)`/`pivot_root` 装配。宿主通过继承的匿名控制套接字传入独立请求描述符。启动状态包含宿主可见 PID、mount namespace inode 和可写 overlay 实例的挂载 ID。
 - **Freeze / Thaw**：优先使用 cgroup v2 `cgroup.freeze`（支持 `clone3(CLONE_INTO_CGROUP)`），不可用时回退进程组 `SIGSTOP`/`SIGCONT` 并扫描该分支 mount namespace 内进程；fork/mark/accept 操作窗口内冻结活跃写者并报告 `writers_quiesced`。
 - **增量 `diff` 与可回滚 `accept`**：Part 执行路径级三方冲突检查。Full 吸收候选相对分叉基线的增量，保留权威环境独有的改动。回放可直接写未挂载的 upper，或用 `/proc/<holder_pid>/root` 和 `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` 更新 live mount。`state/replay-journal/` 支持失败后逆序回滚。
 - **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
 - **信号驱动后台清理与幂等持久化**：Discard 热路径通过 `O(1)` rename 至 trash，常驻后台线程信号驱动异步删除（启动时自动回收崩溃残留）；环境/快照元数据与操作记录经同文件系统临时文件原子发布，损坏的 `operations.json` 隔离为 `.corrupt-<pid>` 并失败关闭。
 
-### 按动作记录工作区写入
-- Policy 启用 `action_writes` 时，Linux 文件系统后端在沙箱外用 `inotify` 监听工作区所在 OverlayFS 挂载的 `upper`，不需要为监听增加 root 权限。关闭时不创建 `inotify` 实例或 watch。`exec`、`write_file` 和 `replace_text` 分别排空自己的事件窗口；新出现的目录补加 watch 并限量补扫。写入路径去重排序，原子写入同一动作中创建再重命名的临时源只报目标。
-- 监听限制为每个环境 1024 个目录，补扫和事件读取也有上限。队列溢出、目录来不及补扫、并行写入无法区分归属、或没有可用的 `upper` 时标为 `truncated`。不扫描 lower 或整个工作区，不包含其它挂载；动作之外的后台写入不是可靠的动作证据，动作内新目录中的瞬时文件也可能在补扫前消失。
+### 按动作记录已写文件路径
+
+- 启用 `action_writes` 后，结构化工具记录实际修改的路径。`exec` 在启用拦截时从 BPF 事件收集，回退时由沙箱外的 `inotify` 观察隔离挂载的 OverlayFS upper。两条路径均输出去重排序的沙箱内规范化绝对路径。
+- `inotify` 为每个被观察挂载最多监听 1024 个目录，补扫和事件读取也有上限。队列溢出、目录来不及补扫、并行写入无法归属或缺少可用 upper 时标为 `truncated`。新目录中的瞬时文件可能在补扫前消失。
 
 ### Authority 增量物化
 - 任务完成、取消或中止时排空受管写者并停止旧 holder，按 Authority 相对基准的增量最终视图（展开 `opaque`/`redirect`）经只读 overlay 内核视图导出受影响子树并逐路径写回宿主（通过 `O_PATH|O_NOFOLLOW` 固定目录 inode，不沿符号链接写越界）；首版属性变更支持权限位（保留普通文件既有 owner、xattr 与时间戳），失败保留已成功路径回执以支持幂等重试，成功后重建新 generation holder。
 
 ## 2. 已知偏差与未实现边界
+
+- **执行期文件拦截与观测**。全部 15 个钩子挂接、pin 和事件处理启动成功后，后端声明 `fs_intercept = true`。holder 装配或重建后，Runtime 按新挂载 ID 发布只读规则表并同步 holder。命令在进程凭据握手放行前登记，Runtime 消费写事件并每 20 ms 兜底检查是否需要清空命令 cgroup。首次写信号进入控制面观测记录。[执行期规格](fs-intercept.md)
+- **写结果暂存**。`fs_write: block` 允许命令在隔离层运行到结束，Instrumentation 暂存有写入的结果，直到分支全量晋升或淘汰。`fs_write: deny` 拒绝写入并杀掉命令。新版钩子的加载、cgroup 止损和晋升交付仍需特权验收。
 
 - **非原子重放**：live mount `accept` 与宿主物化均支持分步重放或回滚，但在写回窗口期并发读者可能观测到中间态；宿主物化失败保留已写部分供重试，不自动回滚宿主文件。
 - **非 cgroup 回退路径非原子**：无 cgroup v2 时，`freeze`/`thaw`/`stop` 回退到进程组信号并扫描该分支 mount namespace 内进程（可覆盖脱离进程组或新建 session 的后代），但 `/proc` 扫描本身非原子，极端竞态下不如 cgroup v2 `cgroup.freeze`/`cgroup.kill` 严格。

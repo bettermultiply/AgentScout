@@ -187,8 +187,7 @@ pub(super) struct EffectOptions {
     #[serde(default)]
     pub(super) tools: BTreeMap<String, EffectMode>,
     pub(super) default: Option<EffectMode>,
-    pub(super) fs_read: Option<crate::protocol::contract::DomainEffect>,
-    pub(super) fs_write: Option<crate::protocol::contract::DomainEffect>,
+    pub(super) fs_write: Option<EffectMode>,
     pub(super) net_access: Option<crate::protocol::contract::DomainEffect>,
 }
 
@@ -203,19 +202,16 @@ pub(crate) struct ToolEffectRules {
 
 impl EffectOptions {
     fn domains(&self) -> DomainEffectRules {
-        DomainEffectRules { fs_read: self.fs_read.clone(), fs_write: self.fs_write.clone(), net_access: self.net_access.clone() }
+        DomainEffectRules { fs_write: self.fs_write, net_access: self.net_access.clone() }
     }
 
     fn tools(&self, custom: bool, fallback: EffectMode, isolated_writes: bool, protection: EffectProtection) -> ToolEffectRules {
-        let max = |rule: &Option<crate::protocol::contract::DomainEffect>| rule.as_ref().map_or(EffectMode::Allow, |rule| rule.upper_bound());
-        let read = max(&self.fs_read);
-        let write = max(&self.fs_write);
-        let net = max(&self.net_access);
-        let simulate = [&self.fs_read, &self.fs_write, &self.net_access].into_iter()
-            .flatten().any(|domain| domain.contains(EffectMode::Simulate));
+        let write = self.fs_write.unwrap_or(EffectMode::Allow);
+        let net = self.net_access.as_ref().map_or(EffectMode::Allow, |rule| rule.upper_bound());
+        let simulate = self.net_access.as_ref().is_some_and(|rule| rule.contains(EffectMode::Simulate));
         let block_detail = if !protection.eec && simulate {
             Some("simulate: Runtime effect simulation unavailable")
-        } else if !protection.fs_intercept && read.max(write) > EffectMode::Allow {
+        } else if !protection.fs_intercept && write > EffectMode::Allow {
             Some("Runtime filesystem interception unavailable")
         } else if !protection.net_intercept && net > EffectMode::Allow {
             Some("Runtime network interception unavailable")
@@ -1090,18 +1086,13 @@ impl CompiledPolicy {
             if decision != Decision::Effect { continue; }
             let (options, _) = effect_options(Some(binding));
             let domains = options.domains();
-            for (domain, fs) in [(&domains.fs_read, true), (&domains.fs_write, true), (&domains.net_access, false)] {
-                if let Some(crate::protocol::contract::DomainEffect::Conditional(rules)) = domain {
-                    require(rules.iter().all(|rule| if fs {
-                        rule.domain.is_none() && rule.method.is_none()
-                            && rule.path.as_ref().is_none_or(|path| Path::new(path).is_absolute())
-                    } else {
-                        rule.path.is_none() && [&rule.domain, &rule.method].into_iter().flatten().all(|value| !value.trim().is_empty())
-                    }), "effect conditions must use absolute paths for filesystem rules, or domain/method for network rules")?;
-                }
+            if let Some(crate::protocol::contract::DomainEffect::Conditional(rules)) = &domains.net_access {
+                require(rules.iter().all(|rule| [&rule.domain, &rule.method].into_iter().flatten().all(|value| !value.trim().is_empty())),
+                    "network effect conditions must use nonempty domain/method values")?;
             }
             if options.tools.values().any(|mode| *mode == EffectMode::Allow)
-                && [domains.fs_read, domains.fs_write, domains.net_access].iter().flatten().any(|domain| domain.upper_bound() > EffectMode::Allow)
+                && (domains.fs_write.is_some_and(|mode| mode > EffectMode::Allow)
+                    || domains.net_access.is_some_and(|rule| rule.upper_bound() > EffectMode::Allow))
             {
                 eprintln!("warning: effect for {} allows named tools but domain constraints still apply", rule.unwrap_or("authority"));
             }

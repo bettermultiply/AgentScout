@@ -265,7 +265,7 @@ impl<'a> Execution<'a> {
         policy: &CompiledPolicy,
         capabilities: &RuntimeCapabilities,
     ) -> Result<(agent::Connection, Vec<AgentCommand>), Box<dyn std::error::Error>> {
-        let command = session::start(tree, runtime, launch, policy)?;
+        let command = session::start(tree, runtime, launch, policy, capabilities)?;
         let connection = listener.accept("agent", Duration::from_secs(30), policy.has_speculation_rules())?;
         policy.confirm_models(&connection.models)?;
         let commands = session::connected(tree, policy, capabilities, command)?;
@@ -531,6 +531,9 @@ pub(crate) fn project_tree_events(tree: &mut SpeculativeTree, interaction: &mut 
                     interaction.reveal_prompts(&branch_id);
                 }
             }
+            TreeEvent::FullPromotion { branch_id } => {
+                interaction.full_promotions.push(branch_id);
+            }
             TreeEvent::SessionInterrupted { branch_id, reason } => {
                 interaction.cancel_ui_prompts(branch_id.as_deref(), reason);
             }
@@ -587,16 +590,16 @@ struct Task<'a, 'b> {
     draining: bool,
     delivery_failed: bool,
     control: Session,
+    promotions: std::collections::HashMap<String, u64>,
+    first_writes: std::collections::HashSet<(String, String)>,
 }
 
 impl<'a> Task<'a, '_> {
     fn next_event(&self, receiver: &mpsc::Receiver<Event>) -> io::Result<Event> {
         let disconnected = || io::Error::other("Control event channel disconnected");
-        let deadline = self.tree.next_deadline();
-        match deadline {
-            Some(deadline) => match receiver
-                .recv_timeout(Duration::from_millis(deadline.saturating_sub(now_ms())))
-            {
+        let tree_wait = self.tree.next_deadline().map(|deadline| Duration::from_millis(deadline.saturating_sub(now_ms())));
+        match tree_wait {
+            Some(wait) => match receiver.recv_timeout(wait) {
                 Ok(event) => Ok(event),
                 Err(mpsc::RecvTimeoutError::Timeout) => Ok(Event::Timer),
                 Err(mpsc::RecvTimeoutError::Disconnected) => Err(disconnected()),
@@ -615,6 +618,11 @@ impl<'a> Task<'a, '_> {
             )?;
         }
         for event in runtime.drain_events() {
+            if let crate::protocol::contract::EventPayload::FirstWrite { identity, .. } = &event.payload {
+                if !self.first_writes.insert((event.environment_id.clone(), identity.action_id.clone())) {
+                    continue;
+                }
+            }
             self.record(json!({"source":"runtime","message":"runtime_event","event":event}))?;
         }
         Ok(())
@@ -834,6 +842,12 @@ impl<'a> Task<'a, '_> {
                     }
                 };
                 let actions = match &message {
+                    AgentMessage::EffectWriteHeld { branch_id, promotion, .. } => {
+                        if self.promotions.get(branch_id).copied().unwrap_or(0) == *promotion {
+                            self.tree.hold_write_result(branch_id)?;
+                        }
+                        ControlActions::default()
+                    }
                     AgentMessage::UiPromptRequested { .. }
                     | AgentMessage::UiPromptCancelled { .. }
                     | AgentMessage::UiNotification { .. }
@@ -869,6 +883,11 @@ impl<'a> Task<'a, '_> {
             }
         };
         actions = self.progress(actions)?;
+        for branch_id in std::mem::take(&mut self.execution.interaction.full_promotions) {
+            let promotion = self.promotions.entry(branch_id.clone()).or_default();
+            *promotion += 1;
+            actions.commands.push(AgentCommand::ReleaseWriteResults { branch_id, promotion: *promotion });
+        }
         Ok(Some(actions))
     }
 
@@ -963,6 +982,8 @@ impl Execution<'_> {
             draining: false,
             delivery_failed: false,
             control: Session::new(),
+            promotions: Default::default(),
+            first_writes: Default::default(),
         };
         let result = thread::scope(|scope| {
             let completed = events.clone();
@@ -1144,6 +1165,7 @@ fn queue_deliveries(
                 | AgentCommand::StartBranch { .. }
                 | AgentCommand::Prompt { .. }
                 | AgentCommand::ResolvePending { .. }
+                | AgentCommand::ReleaseWriteResults { .. }
         ) {
             pending.push((branch.to_owned(), token.clone()));
         }

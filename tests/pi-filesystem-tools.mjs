@@ -164,7 +164,15 @@ test('exec streams, reports nonzero exits and supports timeout and process-group
  assert.equal(fs.readFileSync(join(root,'view','runs'),'utf8'),'x');
  await assert.rejects(tools.bash.execute('timeout',{command:'sleep 30',timeout:0.1}),/timed out/i);
  const controller=new AbortController();
- await assert.rejects(tools.bash.execute('cancel',{command:'printf ready; sleep 30'},controller.signal,()=>controller.abort()),/cancelled/);
+ const cancelled=assert.rejects(tools.bash.execute('cancel',{command:': > cancel-ready; sleep 30'},controller.signal),/cancelled/);
+ try {
+  const deadline=Date.now()+2000;
+  while(!fs.existsSync(join(root,'view','cancel-ready'))){
+   assert.ok(Date.now()<deadline,'command did not start');
+   await new Promise(resolve=>setTimeout(resolve,10));
+  }
+ } finally {controller.abort()}
+ await cancelled;
  const success=await bash.execute('next',{command:'printf alive'});
  assert.deepEqual(success.details,{exitCode:0});assert.equal(success.content[0].text,'alive');assert.notEqual(success.isError,true);
 });
