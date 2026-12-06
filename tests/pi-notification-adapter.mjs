@@ -4,6 +4,59 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {writeFile, readFile} from 'node:fs/promises';
 import { join } from 'node:path';
+import {piRoot} from './control-plane-fixture.mjs';
+
+test('partial delivery notification reaches a parked model as an LLM message', {timeout: 15000}, async t => {
+    const notification = 'Partial result from candidate';
+    const adapter = await piAdapter(t, () => `
+import assert from 'node:assert/strict';
+import {convertToLlm} from '${piRoot}/packages/coding-agent/src/core/messages.ts';
+import {estimateMessageTokens} from '${piRoot}/packages/ai/src/utils/estimate.ts';
+async function createFixtureSession({sessionManager}) {
+    const controller = new AbortController();
+    const agent = {state: {messages: sessionManager.buildSessionContext().messages}};
+    const session = {
+        agent, sessionManager,
+        get messages() { return agent.state.messages; },
+        async bindExtensions() {}, subscribe() {}, dispose() {},
+        async abort() { controller.abort(); },
+        async prompt(content) {
+            const user = {role: 'user', content, timestamp: Date.now()};
+            sessionManager.appendMessage(user);
+            agent.state.messages.push(user);
+            const context = {messages: convertToLlm(agent.state.messages), response: {stopReason: 'stop'}};
+            const stream = await agent.streamFunction({provider: 'fixture', id: 'fixture'}, context, {signal: controller.signal});
+            for (const message of context.messages) estimateMessageTokens(message);
+            const [notice] = agent.state.messages.filter(message => message.role === 'custom');
+            assert.equal(notice?.content, ${JSON.stringify(notification)});
+            assert.deepEqual(context.messages, convertToLlm(agent.state.messages));
+            await stream.result();
+        },
+    };
+    return {session};
+}
+`);
+    const {root, send, wait, end, exited} = adapter;
+    const branch = {branch_id: 'authority'};
+    await wait(m => m.message === 'agent_ready');
+    send({...branch, command: 'local_policy', policy_digest: 'fixture', rules: [{
+        name: 'model', admit: {include: [{kind: 'model_inference'}], exclude: []},
+        extent: {check_before_action: false, stop_at: null},
+    }]});
+    send({...branch, command: 'start_branch', role: 'authority', workspace: root, prompt: 'Run fixture'});
+    const request = await wait(m => m.message === 'before_action_request' && m.action_kind === 'model_inference');
+    send({...branch, command: 'resolve_pending', command_id: 'partial', generation: 1, operation_id: request.action_id,
+        outcome: {phase: 'notify', results: [{id: 'candidate-result', notification}]}});
+    await wait(m => m.message === 'transcript' && m.entry.role === 'custom' && m.entry.content === notification);
+    send({...branch, command: 'resolve_pending', command_id: 'execute', generation: 1, operation_id: request.action_id,
+        outcome: {phase: 'execute'}});
+    const outcome = await wait(m => ['turn_completed', 'branch_failed'].includes(m.message));
+    assert.equal(outcome.message, 'turn_completed', outcome.reason);
+    end();
+    assert.deepEqual(await exited, {code: 0, signal: null}, adapter.stderr());
+    const entries = (await readFile(join(root, 'session.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+    assert.deepEqual(entries.filter(entry => entry.type === 'custom_message').map(entry => entry.content), [notification]);
+});
 for(const mode of ['cleanup','eof','abort','turn_end','default','write_cleanup','write_eof','idle_write_cleanup','idle_write_eof']) {
 test(`notification through main.ts: ${mode}`,{timeout:15000},async t=>{
     const failed=mode.includes('write'),idle=mode==='default'||mode.startsWith('idle_');

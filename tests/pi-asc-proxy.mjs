@@ -4,9 +4,59 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import {rm} from 'node:fs/promises';
 import {AscProxy} from '../instrumentation/core/asc-proxy.ts';
+import {createHost} from '../instrumentation/core/host.ts';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
 
 import {executionMessages, writeExecution} from '../instrumentation/core/execution-wire.ts';
+
+test('Agent host completes a Policy model request with a 128 KiB prompt', {timeout: 5000}, async t => {
+    const root = tempRoot('asc-host-');
+    const socketPath = root + '/control.sock';
+    const prompt = 'é'.repeat(65536);
+    const request = {request_id: 1, provider: 'fixture', model: 'policy', prompt, max_tokens: 1024, timeout_ms: 300000};
+    const body = Buffer.from(JSON.stringify({kind: 'model_complete', payload: request}));
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(body.length);
+    const replies = [];
+    let client;
+    const server = createServer(socket => {
+        client = socket;
+        let buffer = Buffer.alloc(0);
+        socket.on('data', chunk => {
+            buffer = Buffer.concat([buffer, chunk]);
+            while (buffer.length >= 4) {
+                const end = 4 + buffer.readUInt32BE(0);
+                if (buffer.length < end) break;
+                const reply = JSON.parse(buffer.subarray(4, end));
+                buffer = buffer.subarray(end);
+                if (reply.payload?.message === 'agent_ready') socket.write(Buffer.concat([header, body]));
+                if (reply.kind === 'model_result') {
+                    replies.push(reply.payload);
+                    socket.end();
+                }
+            }
+        });
+    });
+    await new Promise(resolve => server.listen(socketPath, resolve));
+    t.after(async () => {
+        client?.destroy();
+        await new Promise(resolve => server.close(resolve));
+        await rm(root, {recursive: true, force: true});
+    });
+    const host = createHost({socketPath, agentId: 'agent', taskId: 'task'});
+    const status = await host.run({
+        capabilities: {},
+        async models() { return ['fixture/policy']; },
+        async completeModel(received) { return received.prompt === prompt ? 'ok' : 'unexpected prompt'; },
+        sessionReference() {},
+        cancelPending() {},
+        async abortSessions() {},
+        branches() { return []; },
+        close() {},
+    });
+    assert.equal(status, 0);
+    assert.deepEqual(replies, [{request_id: 1, text: 'ok'}]);
+});
 
 async function receive(socket, callback){
     for await(const {metadata,body} of executionMessages(socket)) {
