@@ -843,13 +843,15 @@ fn serve(
                         json!({"event":"terminal","status":if error.cancelled { "cancelled" } else if error.error_category == "timed_out" { "timed_out" } else { "failed" },"error_category":error.error_category,"reason":error.to_string()}).into()
                     });
                     terminal.meta["action_id"] = json!(action_id);
-                    if let Some(reason) = terminal.meta["policy_deny"]["message"].as_str() {
-                        terminal.meta["reason"] = json!(reason);
+                    if let Some(denial) = terminal.meta.get("policy_deny") {
+                        if let Some(reason) = denial["message"].as_str() {
+                            terminal.meta["reason"] = json!(reason);
+                        }
                         terminal.meta["status"] = json!("failed");
                         terminal.meta["error_category"] = json!("permission_denied");
                     } else if let Some(reason) = terminal.meta["error"].as_str() {
                         terminal.meta["reason"] = json!(reason);
-                        terminal.meta["status"] = json!(if terminal.meta["error_category"] == "timed_out" { "timed_out" } else { "failed" });
+                        terminal.meta["status"] = json!(if terminal.meta["cancelled"] == true { "cancelled" } else if terminal.meta["error_category"] == "timed_out" { "timed_out" } else { "failed" });
                     }
                     if let Some(status @ ("succeeded" | "cancelled" | "timed_out" | "failed")) =
                         terminal.meta["status"].as_str()
@@ -927,6 +929,9 @@ fn serve(
                 "subcommands",
                 "subcommands_truncated",
                 "action_writes",
+                "action_net_accesses",
+                "effect_net_blocked",
+                "policy_deny",
                 "effect_write_held",
             ] {
                 receipt.as_object_mut().unwrap().remove(field);

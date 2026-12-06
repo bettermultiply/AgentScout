@@ -128,6 +128,49 @@ impl ActionWrites {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetAccess {
+    host: String,
+    port: u16,
+    method: Option<String>,
+    simulated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(super) struct ActionNetAccesses {
+    by_action: Vec<NetAccessRecord>,
+    accesses: BTreeSet<NetAccess>,
+    truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct NetAccessRecord {
+    action_id: String,
+    accesses: BTreeSet<NetAccess>,
+    truncated: bool,
+}
+
+impl ActionNetAccesses {
+    pub(super) fn record(&mut self, action_id: &str, evidence: Option<&Value>) {
+        let mut truncated = evidence.and_then(|value| value["truncated"].as_bool()).unwrap_or(true);
+        let mut accesses = BTreeSet::new();
+        if let Some(entries) = evidence.and_then(|value| value["accesses"].as_array()) {
+            for entry in entries {
+                match NetAccess::deserialize(entry) {
+                    Ok(access) => { accesses.insert(access); }
+                    Err(_) => truncated = true,
+                }
+            }
+        } else {
+            truncated = true;
+        }
+        self.accesses.extend(accesses.iter().cloned());
+        self.truncated |= truncated;
+        self.by_action.push(NetAccessRecord { action_id: action_id.into(), accesses, truncated });
+    }
+}
+
 impl BranchProgress {
     pub(crate) fn project_metrics(&self, metrics: &[PolicyMetric], data: &mut Value) {
         if metrics.contains(&PolicyMetric::ActionCounts) {
@@ -136,6 +179,9 @@ impl BranchProgress {
                     .as_deref()
                     .unwrap_or(&ActionCounts::default())
             );
+        }
+        if metrics.contains(&PolicyMetric::ActionNetAccesses) {
+            data["state"]["action_net_accesses"] = json!(self.action_net_accesses.as_deref().unwrap_or(&ActionNetAccesses::default()));
         }
         if metrics.contains(&PolicyMetric::ActionWrites) {
             data["state"]["action_writes"] = json!(

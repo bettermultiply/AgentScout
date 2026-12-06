@@ -70,6 +70,9 @@ impl RuntimeProxy {
                 }));
             }
         })));
+        self.runtime.set_net_signal_sink(Some(Arc::new(move |environment_id, payload| {
+            let _ = out.send(AdapterMessage::Event(Event { environment_id, request_id: None, payload }));
+        })));
         shared.clone().start_state_watcher();
 
         loop {
@@ -92,6 +95,7 @@ impl RuntimeProxy {
             commands.stop();
         }
         self.runtime.set_first_write_sink(None);
+        self.runtime.set_net_signal_sink(None);
         Ok(())
     }
 }

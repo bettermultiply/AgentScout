@@ -61,6 +61,21 @@ impl BaseRuntime {
         policy: BackendPolicy,
     ) -> Result<Self, BackendError> {
         Self::validate_policy(&policy, connections.iter().map(|entry| entry.id.as_str()))?;
+        let mut networks = connections.iter().filter(|connection| connection.backend.network_config().is_some());
+        if let Some(network) = networks.next() {
+            if networks.next().is_some() {
+                return Err(BackendError::new("multiple network backends configured"));
+            }
+            if policy.default.contains(&network.id)
+                || policy.routes.iter().any(|route| route.backends.contains(&network.id))
+            {
+                return Err(BackendError::new("network backend cannot be an execution route"));
+            }
+            let config = network.backend.network_config().unwrap();
+            for connection in &connections {
+                connection.backend.configure_network(config);
+            }
+        }
         Ok(Self {
             id: id.into(),
             connections,
@@ -765,6 +780,12 @@ impl BaseRuntime {
         Ok(())
     }
 
+    pub(super) fn set_net_signal_sink(&self, sink: Option<super::backends::network::NetSignalSink>) {
+        for connection in &self.connections {
+            connection.backend.set_net_signal_sink(sink.clone());
+        }
+    }
+
     pub(super) fn set_first_write_sink(&self, sink: Option<super::backends::filesystem::FirstWriteSink>) {
         for connection in &self.connections {
             connection.backend.set_first_write_sink(sink.clone());
@@ -781,9 +802,19 @@ impl BaseRuntime {
                 .map(|route| &route.backends))
             .filter(|ids| !ids.is_empty())
             .collect();
-        capabilities.effect_protection.fs_intercept = !routes.is_empty()
-            && routes.iter().all(|ids| super::capabilities::has_fs_intercept(self.connections.iter()
-                .filter(|connection| ids.contains(&connection.id))));
+        let all_routes_support = |supports: fn(&BackendConnection) -> bool| {
+            !routes.is_empty() && routes.iter().all(|ids| {
+                super::capabilities::route_supports(ids, &self.connections, supports)
+            })
+        };
+        capabilities.effect_protection.fs_intercept = all_routes_support(|connection| {
+            connection.backend.capabilities().effect_protection.fs_intercept
+        });
+        capabilities.effect_protection.net_intercept = all_routes_support(|connection| {
+            connection.backend.capabilities().effect_protection.net_intercept
+        });
+        capabilities.effect_protection.eec = capabilities.effect_protection.net_intercept
+            && all_routes_support(|connection| connection.backend.capabilities().effect_protection.eec);
         capabilities
     }
 

@@ -199,7 +199,7 @@ impl FilesystemBackend {
         ));
         let backend = Self {
             _state_directory_lock: directory_lock,
-            process: Arc::new(process::Processes::with_instance(intercept::Instance::new(&config.state_directory, overlay_ok).map_err(error)?)),
+            process: Arc::new(process::Processes::with_instance(&config.state_directory, overlay_ok)?),
             holder_starts: Mutex::default(),
             launches: Mutex::default(),
             config,

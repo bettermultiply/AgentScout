@@ -177,6 +177,7 @@ pub(crate) struct BranchProgress {
     action_counts: Option<Box<metrics::ActionCounts>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     action_writes: Option<Box<metrics::ActionWrites>>,
+    action_net_accesses: Option<Box<metrics::ActionNetAccesses>>,
     pub steps_completed: usize,
     pub round_open: bool,
     pub hook_count: usize,

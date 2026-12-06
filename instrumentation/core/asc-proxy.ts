@@ -8,13 +8,18 @@ type Binding = {
     waiters: Set<(error?: unknown) => void>;
 };
 type ActiveExecution = {branch: string; abort: () => Promise<unknown>};
+export type ActionEffectResolution =
+    | { decision: 'discard' }
+    | { decision: 'deliver'; override_output?: unknown };
 export class ExecutionError extends Error {
     readonly error_category: string | undefined;
     readonly status: string;
-    constructor(message: string, status: string, category?: string) {
+    readonly action_net_accesses?: unknown;
+    constructor(message: string, status: string, category?: string, actionNetAccesses?: unknown) {
         super(message);
         this.status = status;
         this.error_category = category;
+        this.action_net_accesses = actionNetAccesses;
     }
 }
 export class AscProxy {
@@ -32,6 +37,11 @@ export class AscProxy {
         await new Promise<void>((resolve,reject)=>{socket.once('connect',resolve);socket.once('error',reject)});
     }
     destroy(){this.control?.destroy()}
+    requireControl() {
+        if (!this.control || this.control.destroyed || this.control.readableEnded) {
+            throw this.error ?? Error('Control connection closed');
+        }
+    }
     async send(wire:unknown){
         const socket=this.control;if(!socket||socket.destroyed)return;
         const bytes=Buffer.from(JSON.stringify(wire)),header=Buffer.alloc(4);header.writeUInt32BE(bytes.length);
@@ -62,7 +72,12 @@ export class AscProxy {
     private active = new Map<string, ActiveExecution>();
     private promotions = new Map<string, number>();
     private held = new Map<string, Set<() => void>>();
+    private actionEffects = new Map<string, (resolution: ActionEffectResolution) => void>();
     effectReport?: (payload: {message: string; [field: string]: unknown}) => Promise<void>;
+
+    resolveActionEffect(branch: string, action: string, generation: number, resolution: ActionEffectResolution) {
+        this.actionEffects.get(JSON.stringify([branch, action, generation]))?.(resolution);
+    }
 
     releaseWriteResults(branch: string, promotion: number) {
         this.promotions.set(branch, promotion);
@@ -202,6 +217,7 @@ export class AscProxy {
         this.sequences.set(environment, sequence);
         const requestId = `req-${sequence}`;
         const promotion = this.promotions.get(branch) ?? 0;
+        const generation = this.generations.get(environment) ?? 0;
         let accept!: () => void, reject!: (error: unknown) => void;
         const accepted = new Promise<void>((resolve, fail) => { accept = resolve; reject = fail; });
         void accepted.catch(() => {});
@@ -225,12 +241,36 @@ export class AscProxy {
                 ? (value: unknown) => buffered.push(value) : output;
             const request = this.request(access,operation,'execute',{
                 request_id:requestId,
-                generation:this.generations.get(environment)??0,
+                generation,
                 ...(environmentOperation?{operation:environmentOperation}:{tool}), arguments:args,context,
             }, accept, onOutput);
             void request.catch(reject);
             const {event, body} = await request;
             terminal = true;
+            const networkTerminal = event.effect_net_blocked ?? event.policy_deny;
+            if (environmentOperation === 'exec' && networkTerminal
+                && (event.effect_net_blocked || networkTerminal.domain === 'net_access')) {
+                if (aborted) throw new ExecutionError('Network action cancelled', 'cancelled');
+                if (!this.effectReport) throw Error('Network action requires a Control Plane decision');
+                const key = JSON.stringify([branch, operation, generation]);
+                const resolution = await new Promise<ActionEffectResolution>((resolve, reject) => {
+                    const clear = () => {
+                        this.actionEffects.delete(key);
+                        cancelHold = undefined;
+                    };
+                    const fail = (error: unknown) => { clear(); reject(error); };
+                    cancelHold = () => fail(new ExecutionError('Network action cancelled', 'cancelled'));
+                    this.actionEffects.set(key, decision => { clear(); resolve(decision); });
+                    void this.effectReport!({message: 'action_effect_held', branch_id: branch,
+                        action_id: operation, generation, effect: networkTerminal,
+                        action_net_accesses: event.action_net_accesses, action_writes: event.action_writes,
+                    }).catch(fail);
+                });
+                if (aborted || resolution.decision === 'discard') {
+                    throw new ExecutionError('Network action discarded', 'cancelled', undefined, event.action_net_accesses);
+                }
+                if (Object.hasOwn(resolution, 'override_output')) return resolution.override_output;
+            }
             if (event.effect_write_held && (this.promotions.get(branch) ?? 0) === promotion) {
                 if (aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
                 if (!this.effectReport) throw Error('Filesystem write hold requires the Control Plane');
@@ -255,12 +295,15 @@ export class AscProxy {
             }
             if (event.effect_write_held && aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
             for (const value of buffered) output?.(value);
-            if(event.status!=='succeeded')throw new ExecutionError(event.reason ?? event.status,event.status,event.error_category);
+            if(event.status!=='succeeded')throw new ExecutionError(event.reason ?? event.status,event.status,event.error_category,event.action_net_accesses);
             const boundary = event.filesystem_boundary;
             const restriction = boundary && `Filesystem write outside the isolated mounts${boundary.path ? ` at ${JSON.stringify(boundary.path)}` : ''}`;
             if (environmentOperation) {
-                const {value, exit_code, subcommands, subcommands_truncated, action_writes} = event;
-                const metrics = action_writes === undefined ? {} : {action_writes};
+                const {value, exit_code, subcommands, subcommands_truncated, action_writes, action_net_accesses} = event;
+                const metrics = {
+                    ...(action_writes === undefined ? {} : {action_writes}),
+                    ...(action_net_accesses === undefined ? {} : {action_net_accesses}),
+                };
                 if (event.body_kind === 'file_bytes' && body !== undefined) return {value: {...value, bytes: body}};
                 if (event.body_kind === 'json_value' && body !== undefined) return {value: JSON.parse(body.toString('utf8'))};
                 if (event.body_kind !== undefined || body !== undefined) throw Error('Invalid environment result body');

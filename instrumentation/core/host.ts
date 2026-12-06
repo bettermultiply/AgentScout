@@ -1,4 +1,4 @@
-import { AscProxy, type ExecutionAccess } from './asc-proxy.ts';
+import { AscProxy, type ActionEffectResolution, type ExecutionAccess } from './asc-proxy.ts';
 import { createInterposer } from './interposer.ts';
 import * as telemetry from './telemetry.ts';
 
@@ -130,9 +130,11 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
     }
 
     const access = createInterposer({taskId, report});
-    ascProxy.effectReport = event => {
-        access.gate.block(event.branch_id as string, 'effect_write_held');
-        return report(event);
+    ascProxy.effectReport = async event => {
+        if (event.message === 'effect_write_held') access.gate.block(event.branch_id as string, 'effect_write_held');
+        if (event.message === 'action_effect_held') ascProxy.requireControl();
+        await report(event);
+        if (event.message === 'action_effect_held') ascProxy.requireControl();
     };
 
     async function finishActions(branch: string, status: string) {
@@ -278,6 +280,16 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                     if (previous !== undefined) continue;
                 }
 
+                if (command.command === 'action_effect_resolution') {
+                    const {branch_id, action_id, generation, resolution} = command;
+                    const decision = resolution as ActionEffectResolution | undefined;
+                    if (typeof action_id !== 'string' || !Number.isSafeInteger(generation)
+                        || (decision?.decision !== 'discard' && decision?.decision !== 'deliver')) {
+                        throw Error('Invalid network action resolution');
+                    }
+                    ascProxy.resolveActionEffect(branch_id, action_id, generation!, decision);
+                    continue;
+                }
                 if (command.command === 'release_write_results') {
                     access.gate.release(command.branch_id, 'effect_write_held');
                     ascProxy.releaseWriteResults(command.branch_id, Number(command.promotion));

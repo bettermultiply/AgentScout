@@ -143,7 +143,14 @@ impl FilesystemBackend {
         launch: &crate::protocol::contract::AgentLaunch,
     ) -> Result<LaunchFragment, BackendError> {
         let environment = self.launch_environment(context, launch)?;
-        self.fragment_for_environment(&environment, launch, true)
+        let mut fragment = self.fragment_for_environment(&environment, launch, true)?;
+        if let Some(network) = self.process.network.get() {
+            let extension = network.holder_fragment();
+            fragment.mounts.extend(extension.mounts);
+            fragment.env.extend(extension.env);
+        }
+        sort_mount_entries(&mut fragment.mounts);
+        Ok(fragment)
     }
 
     fn launch_environment(

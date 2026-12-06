@@ -97,6 +97,7 @@ pub enum Event {
     Completed(u64, Result<ControlResult, String>, Vec<Value>),
     Materialized(Result<OperationResult, String>),
     Delivered(AgentCommand, io::Result<()>),
+    ActionEffectResolution(AgentCommand),
     Timer,
 }
 
@@ -826,6 +827,7 @@ impl<'a> Task<'a, '_> {
                 _ => ControlActions::default(),
             },
             Event::Timer => ControlActions::default(),
+            Event::ActionEffectResolution(command) => ControlActions { commands: vec![command], ..Default::default() },
             Event::Agent(message, _) => {
                 let message = match message {
                     Ok(Some(message)) => message,
@@ -1044,6 +1046,22 @@ impl Execution<'_> {
                         }
                         _ => None,
                     };
+                    if let Event::Agent(Ok(Some(AgentMessage::ActionEffectHeld {
+                        branch_id, action_id, generation, effect, action_net_accesses, action_writes,
+                    })), _) = event {
+                        let input = SpeculationCoordinator::held_action_input(task.tree, policy, &branch_id,
+                            json!({"kind":"action_effect_held","action_id":action_id,"generation":generation,
+                                "effect":effect,"action_net_accesses":action_net_accesses,"action_writes":action_writes}));
+                        let coordinator = coordinator.clone();
+                        let events = events.clone();
+                        scope.spawn(move || {
+                            let resolution = coordinator.resolve_held_action(policy, engine, input);
+                            let _ = events.send(Event::ActionEffectResolution(AgentCommand::ActionEffectResolution {
+                                branch_id, action_id, generation, resolution,
+                            }));
+                        });
+                        continue;
+                    }
                     let checkpoint = task.tree.dispatch_checkpoint();
                     let handled = if let Some(context) =
                         incoming.as_ref().filter(|cx| cx.has_active_span())
@@ -1166,6 +1184,7 @@ fn queue_deliveries(
                 | AgentCommand::Prompt { .. }
                 | AgentCommand::ResolvePending { .. }
                 | AgentCommand::ReleaseWriteResults { .. }
+                | AgentCommand::ActionEffectResolution { .. }
         ) {
             pending.push((branch.to_owned(), token.clone()));
         }

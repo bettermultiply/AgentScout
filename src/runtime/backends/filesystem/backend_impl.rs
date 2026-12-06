@@ -24,6 +24,17 @@ impl FilesystemBackend {
 }
 
 impl Backend for FilesystemBackend {
+    fn configure_network(&self, config: &crate::runtime::backends::network::NetworkConfig) {
+        if self.usable {
+            self.process.configure_network(config);
+        }
+    }
+
+    fn set_net_signal_sink(&self, sink: Option<crate::runtime::backends::network::NetSignalSink>) {
+        if let Some(network) = self.process.network.get() {
+            network.set_sink(sink);
+        }
+    }
     fn set_first_write_sink(&self, sink: Option<super::FirstWriteSink>) {
         FilesystemBackend::set_first_write_sink(self, sink);
     }
@@ -70,6 +81,7 @@ impl Backend for FilesystemBackend {
             }
             return Err(failure);
         }
+        self.process.bind_network(id, epoch, rules)?;
         policies.insert(id.clone(), (epoch, rules.clone()));
         Ok(())
     }
@@ -127,7 +139,8 @@ impl Backend for FilesystemBackend {
             effect_protection: crate::protocol::contract::EffectProtection {
                 fs_cow: self.usable,
                 fs_intercept: self.fs_intercept(),
-                ..Default::default()
+                net_intercept: self.process.network.get().is_some_and(crate::runtime::backends::network::Interceptor::ready),
+                eec: self.process.network.get().is_some_and(crate::runtime::backends::network::Interceptor::eec),
             },
             tools: Vec::new(),
             features: Vec::new(),

@@ -248,6 +248,11 @@ impl BackendActionResult {
 }
 
 pub trait Backend: Send + Sync {
+    #[doc(hidden)]
+    fn network_config(&self) -> Option<&super::backends::network::NetworkConfig> { None }
+    #[doc(hidden)]
+    fn configure_network(&self, _config: &super::backends::network::NetworkConfig) {}
+    fn set_net_signal_sink(&self, _sink: Option<super::backends::network::NetSignalSink>) {}
     fn set_first_write_sink(&self, _sink: Option<super::backends::filesystem::FirstWriteSink>) {}
     fn bind_effect_rules(&self, _context: &BackendContext, _branch_id: &str, _rules: &crate::protocol::contract::DomainEffectRules) -> Result<(), BackendError> {
         Ok(())

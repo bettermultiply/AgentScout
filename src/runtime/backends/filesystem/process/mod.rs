@@ -16,6 +16,8 @@ use std::sync::atomic::AtomicU64;
 
 use crate::runtime::backend::{BackendContext, BackendError};
 use crate::runtime::launch_plan::LaunchFragment;
+use crate::runtime::process::ProcessCgroupManager;
+use crate::runtime::backends::network::{Interceptor, NetworkConfig};
 
 struct HolderProcess {
     child: Child,
@@ -33,7 +35,11 @@ struct HolderProcess {
 static NEXT_PROCESS_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Processes {
+    // Drop the cgroup owner before detaching interception hooks.
+    manager: Mutex<Option<ProcessCgroupManager>>,
+    pub(super) network: std::sync::OnceLock<Interceptor>,
     pub(super) intercept: Option<super::intercept::Instance>,
+    state_directory: Option<PathBuf>,
     freeze: FreezeMechanism,
     cgroup_root: Option<PathBuf>,
     processes: Mutex<HashMap<String, HolderProcess>>,
@@ -52,30 +58,54 @@ impl Processes {
         Self::empty(freeze, cgroup_root)
     }
 
-    pub(super) fn with_instance(intercept: super::intercept::Instance) -> Self {
-        let root = intercept
-            .root()
-            .filter(|path| path.join("cgroup.freeze").exists());
+    pub(super) fn with_instance(state: &std::path::Path, usable: bool) -> Result<Self, BackendError> {
+        let mut manager = ProcessCgroupManager::new(state).map_err(error)?;
+        let root = manager.root.clone().filter(|path| path.join("cgroup.freeze").exists());
         let freeze = if root.is_some() {
             FreezeMechanism::Cgroup
         } else {
             FreezeMechanism::ProcessGroup
         };
-        Self {
-            intercept: Some(intercept),
-            freeze,
-            cgroup_root: root,
-            processes: Mutex::default(),
-        }
+        let mut processes = Self::empty(freeze, root);
+        processes.intercept = Some(super::intercept::Instance::new(&mut manager, usable));
+        processes.manager = Mutex::new(Some(manager));
+        processes.state_directory = Some(state.into());
+        Ok(processes)
     }
 
     fn empty(freeze: FreezeMechanism, cgroup_root: Option<PathBuf>) -> Self {
         Self {
+            manager: Mutex::new(None),
+            network: Default::default(),
             intercept: None,
+            state_directory: None,
             freeze,
             cgroup_root,
             processes: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn configure_network(&self, config: &NetworkConfig) {
+        let mut manager = self.manager.lock().unwrap();
+        if self.network.get().is_none()
+            && let Some(manager) = manager.as_mut().filter(|manager| manager.interception_ready())
+        {
+            match Interceptor::install(manager, config, self.state_directory.as_deref().unwrap()) {
+                Ok(network) => { let _ = self.network.set(network); }
+                Err(error) => tracing::debug!(%error, "network interception unavailable"),
+            }
+        }
+    }
+
+    pub(super) fn bind_network(
+        &self, id: &str, epoch: u64, rules: &crate::protocol::contract::DomainEffectRules,
+    ) -> Result<(), BackendError> {
+        if let Some(network) = self.network.get()
+            && let Some(group) = self.cgroup_path(id)?
+        {
+            network.bind(id, &group, epoch, rules.net_access.as_ref()).map_err(error)?;
+        }
+        Ok(())
     }
 
     pub fn is_running(&self, environment_id: &str) -> Result<bool, BackendError> {
@@ -106,12 +136,8 @@ impl Processes {
         let Some(environment) = processes.get(id).and_then(|p| p.cgroup_path.as_ref()) else {
             return Ok(None);
         };
-        if !environment.join("cgroup.kill").exists() {
-            return Ok(None);
-        }
-        let path = environment.join("cmds").join(format!("cmd-{command}"));
-        fs::create_dir(&path).map_err(error)?;
-        Ok(Some((path, environment.join("bg"))))
+        crate::runtime::process::ProcessCgroupManager::prepare_command(environment, command)
+            .map_err(error)
     }
 
     pub fn request(&self, id: &str) -> Result<std::os::unix::net::UnixStream, BackendError> {
@@ -261,7 +287,7 @@ impl Drop for Processes {
             }
         }
         self.stop_all();
-        if self.intercept.is_none()
+        if self.manager.get_mut().is_ok_and(|manager| manager.is_none())
             && let Some(root) = &self.cgroup_root
         {
             let _ = fs::remove_dir(root);

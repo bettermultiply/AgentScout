@@ -25,9 +25,7 @@ impl Processes {
         let inherited_fd = inherited.as_raw_fd();
         let prepared = (|| {
             if let Some(path) = &cgroup_path {
-                fs::create_dir_all(path.join("holder")).map_err(error)?;
-                fs::create_dir_all(path.join("cmds")).map_err(error)?;
-                fs::create_dir_all(path.join("bg")).map_err(error)?;
+                crate::runtime::process::ProcessCgroupManager::prepare_environment(path).map_err(error)?;
             }
             let spool = fragment
                 .holder_directory

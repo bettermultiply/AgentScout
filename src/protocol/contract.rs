@@ -428,6 +428,24 @@ pub enum EventPayload {
         rule_epoch: u64,
         path: Option<String>,
     },
+    FirstNetAccess {
+        #[serde(flatten)]
+        identity: ExecutionIdentity,
+        cmd_id: u64,
+        rule_epoch: u64,
+    },
+    NetBlock {
+        #[serde(flatten)]
+        identity: ExecutionIdentity,
+        cmd_id: u64,
+        rule_epoch: u64,
+    },
+    NetDeny {
+        #[serde(flatten)]
+        identity: ExecutionIdentity,
+        cmd_id: u64,
+        rule_epoch: u64,
+    },
     OperationStarted {
         operation: Operation,
     },

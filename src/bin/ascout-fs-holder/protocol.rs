@@ -509,7 +509,7 @@ impl Holder {
                     deny_io_uring()?;
                 }
                 if let Some(fd) = admission_fd {
-                    ascout::runtime::backends::filesystem::intercept::handshake::await_admission(fd)?;
+                    ascout::runtime::process::handshake::await_admission(fd)?;
                 }
                 Ok(())
             });

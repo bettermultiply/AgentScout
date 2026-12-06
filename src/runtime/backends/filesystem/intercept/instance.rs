@@ -1,12 +1,12 @@
-use super::{cgroup, lsm, ringbuf, rules::CompiledPolicy};
+use super::{lsm, ringbuf, rules::CompiledPolicy};
+use crate::runtime::process::{ProcessCgroupManager, cgroup};
 use crate::runtime::backend::{BackendError, CancelHandle};
 use crate::runtime::execution_wire::Message;
 use serde_json::json;
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
+use std::os::fd::BorrowedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -16,7 +16,6 @@ const MAX_ENVS: usize = 1024;
 const MAX_CMDS: usize = 4096;
 const INTERVAL: Duration = Duration::from_millis(20);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
-const PINS: &str = "/sys/fs/bpf/ascout";
 
 pub type FirstWriteSink = Arc<dyn Fn(FirstWriteSignal) + Send + Sync>;
 
@@ -30,191 +29,21 @@ pub struct FirstWriteSignal {
 }
 
 pub(in super::super) struct Instance {
-    owner: Owner,
     active: Option<Active>,
 }
 
-struct Owner {
-    _lock: File,
-    lock_path: PathBuf,
-    root: Option<PathBuf>,
-    pins: PathBuf,
-    pin_intent: bool,
-}
-
-fn locked(file: &File) -> io::Result<()> {
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-fn absent(result: io::Result<()>) -> io::Result<()> {
-    result.or_else(|err| {
-        if err.kind() == io::ErrorKind::NotFound {
-            Ok(())
-        } else {
-            Err(err)
-        }
-    })
-}
-
-fn unpin(path: &Path) -> io::Result<()> {
-    absent(fs::remove_dir_all(path))
-}
-
-impl Owner {
-    fn new(state: &Path) -> io::Result<Self> {
-        let directory = state.join("instances");
-        fs::create_dir_all(&directory)?;
-        if !fs::symlink_metadata(&directory)?.is_dir() {
-            return Err(io::Error::other(
-                "invalid filesystem instance lock directory",
-            ));
-        }
-        let delegated = cgroup::delegated_root();
-        for entry in fs::read_dir(&directory)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let Some(id) = name.to_str().and_then(|s| s.strip_suffix(".lock")) else {
-                continue;
-            };
-            if id.len() != 32
-                || !id.bytes().all(|b| b.is_ascii_hexdigit())
-                || !entry.file_type()?.is_file()
-            {
-                continue;
-            }
-            let recover = || -> io::Result<()> {
-                let mut lock = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                    .open(entry.path())?;
-                match locked(&lock) {
-                    Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-                    result => result?,
-                }
-                let mut recorded = String::new();
-                (&mut lock).take(4096).read_to_string(&mut recorded)?;
-                let (parent, pin_intent) = recorded.split_once('\n').unwrap_or((&recorded, ""));
-                if !parent.is_empty() {
-                    if let Some(parent) = cgroup::verified_root(Path::new(parent))? {
-                        let group = parent.join(format!("ascout-inst-{id}"));
-                        match cgroup::remove_tree(&group) {
-                            Err(err)
-                                if err.kind() == io::ErrorKind::NotFound
-                                    && pin_intent.is_empty() =>
-                            {
-                                absent(fs::remove_dir(group))?
-                            }
-                            result => result?,
-                        }
-                    }
-                }
-                if !pin_intent.is_empty() {
-                    unpin(&Path::new(PINS).join(format!("inst-{id}")))?;
-                }
-                absent(fs::remove_file(entry.path()))
-            };
-            if let Err(err) = recover() {
-                tracing::warn!(%id, %err, "filesystem instance recovery deferred");
-            }
-        }
-        let mut random = [0_u8; 16];
-        File::open("/dev/urandom")?.read_exact(&mut random)?;
-        let id: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let lock_path = directory.join(format!("{id}.lock"));
-        let mut lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&lock_path)?;
-        locked(&lock)?;
-        let mut owner = Self {
-            _lock: lock.try_clone()?,
-            lock_path,
-            root: None,
-            pins: Path::new(PINS).join(format!("inst-{id}")),
-            pin_intent: false,
-        };
-        if let Some(parent) = delegated {
-            let candidate = parent.join(format!("ascout-inst-{id}"));
-            lock.write_all(parent.as_os_str().as_encoded_bytes())?;
-            lock.sync_data()?;
-            if fs::create_dir(&candidate).is_ok() {
-                owner.root = Some(candidate);
-            } else {
-                lock.set_len(0)?;
-            }
-        }
-        Ok(owner)
-    }
-
-    fn prepare_pins(&mut self) -> io::Result<()> {
-        fs::create_dir_all(self.pins.parent().unwrap())?;
-        (&self._lock).write_all(b"\npins")?;
-        self._lock.sync_data()?;
-        self.pin_intent = true;
-        fs::create_dir(&self.pins)
-    }
-
-    fn quiesce(&self) -> io::Result<()> {
-        if let Some(root) = &self.root {
-            if root.join("cgroup.kill").exists() {
-                cgroup::remove_tree(root)?;
-            } else {
-                absent(fs::remove_dir(root))?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for Owner {
-    fn drop(&mut self) {
-        if let Err(err) = self
-            .quiesce()
-            .and_then(|()| {
-                if self.pin_intent {
-                    unpin(&self.pins)
-                } else {
-                    Ok(())
-                }
-            })
-            .and_then(|()| absent(fs::remove_file(&self.lock_path)))
-        {
-            tracing::warn!(%err, "filesystem instance cleanup deferred");
-        }
-    }
-}
-
 impl Instance {
-    pub fn new(state: &Path, usable: bool) -> io::Result<Self> {
-        let mut owner = Owner::new(state)?;
-        let active = if usable
-            && owner.root.as_ref().is_some_and(|path| {
-                path.join("cgroup.kill").exists()
-                    && path.join("cgroup.freeze").exists()
-                    && cgroup::id(path).is_ok()
-            }) {
-            Active::new(&mut owner)
-                .inspect_err(|err| {
-                    tracing::debug!(%err, "filesystem interception unavailable");
-                    if owner.pin_intent {
-                        let _ = unpin(&owner.pins);
-                    }
-                })
+    pub fn new(owner: &mut ProcessCgroupManager, usable: bool) -> Self {
+        let active = if usable && owner.interception_ready() {
+            Active::new(owner)
+                .inspect_err(|err| tracing::debug!(%err, "filesystem interception unavailable"))
                 .ok()
         } else {
             None
         };
-        Ok(Self { owner, active })
+        Self { active }
     }
 
-    pub fn root(&self) -> Option<PathBuf> {
-        self.owner.root.clone()
-    }
     pub fn enabled(&self) -> bool {
         self.active.is_some()
     }
@@ -378,16 +207,6 @@ impl Instance {
     }
 }
 
-impl Drop for Instance {
-    fn drop(&mut self) {
-        // Pinned links survive a failed cleanup, for crash recovery to retry.
-        if let Err(err) = self.owner.quiesce() {
-            tracing::warn!(%err, "could not quiesce filesystem instance");
-        }
-        self.active.take();
-    }
-}
-
 struct Env {
     slot: u32,
     groups: Option<[u64; 3]>,
@@ -501,7 +320,7 @@ struct Active {
 }
 
 impl Active {
-    fn new(owner: &mut Owner) -> io::Result<Self> {
+    fn new(owner: &mut ProcessCgroupManager) -> io::Result<Self> {
         let lsm = lsm::Lsm::attach()?;
         let fd = |name| lsm.map_fd(name);
         let maps = Maps {
@@ -534,8 +353,11 @@ impl Active {
                 }
             })?
         };
-        owner.prepare_pins()?;
-        lsm.pin(&owner.pins)?;
+        let pins = owner.prepare_pins("fs")?;
+        if let Err(error) = lsm.pin(&pins) {
+            let _ = fs::remove_dir_all(&pins);
+            return Err(error);
+        }
         let mut active = Self {
             lsm: Mutex::new(lsm),
             maps,
@@ -636,8 +458,9 @@ impl Command<'_> {
         self,
         result: Result<Message, BackendError>,
         cancel: &CancelHandle,
+        force_abort: bool,
     ) -> Result<Message, BackendError> {
-        self.finalize(result, cancel).unwrap_or_else(|err| {
+        self.finalize(result, cancel, force_abort).unwrap_or_else(|err| {
             Err(
                 BackendError::new(format!("command cgroup {}: {err}", self.path.display()))
                     .with_remaining(vec![self.path.display().to_string()]),
@@ -649,6 +472,7 @@ impl Command<'_> {
         &self,
         mut result: Result<Message, BackendError>,
         cancel: &CancelHandle,
+        force_abort: bool,
     ) -> io::Result<Result<Message, BackendError>> {
         let maps = self.active.maps;
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
@@ -661,7 +485,7 @@ impl Command<'_> {
                 .deadline
                 .take()
                 .is_some_and(|deadline| Instant::now() >= deadline);
-            result.is_err()
+            force_abort || result.is_err()
                 || cancel.is_cancelled()
                 || command.timed_out
                 || maps.state(self.key)?.deny_killed != 0

@@ -125,6 +125,7 @@ impl AgentCommand {
             | Self::StartCandidate { branch_id, .. }
             | Self::ResolvePending { branch_id, .. }
             | Self::ReleaseWriteResults { branch_id, .. }
+            | Self::ActionEffectResolution { branch_id, .. }
             | Self::StartBranch { branch_id, .. }
             | Self::PrepareAcceptance { branch_id, .. }
             | Self::CancelAcceptance { branch_id, .. }
@@ -143,6 +144,16 @@ fn deserialize_notification<'de, D: serde::Deserializer<'de>>(
         return Err(serde::de::Error::custom("notification must be nonblank"));
     }
     Ok(Some(text))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ActionEffectResolution {
+    Discard,
+    Deliver {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        override_output: Option<Value>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -219,6 +230,12 @@ pub enum AgentCommand {
     ReleaseWriteResults {
         branch_id: String,
         promotion: u64,
+    },
+    ActionEffectResolution {
+        branch_id: String,
+        action_id: String,
+        generation: u64,
+        resolution: ActionEffectResolution,
     },
     ResolvePending {
         branch_id: String,
@@ -314,6 +331,16 @@ pub struct UiPrompt {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "message", rename_all = "snake_case")]
 pub enum AgentMessage {
+    ActionEffectHeld {
+        branch_id: String,
+        action_id: String,
+        generation: u64,
+        effect: Value,
+        #[serde(default)]
+        action_net_accesses: Value,
+        #[serde(default)]
+        action_writes: Value,
+    },
     EffectWriteHeld {
         branch_id: String,
         action_id: String,

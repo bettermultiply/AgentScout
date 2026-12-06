@@ -1,5 +1,3 @@
-pub mod cgroup;
-pub mod handshake;
 pub mod lsm;
 pub mod ringbuf;
 pub mod rules;

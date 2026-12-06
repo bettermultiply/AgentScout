@@ -6,7 +6,7 @@
 
 ### 当前接入范围
 
-`BackendRegistry` 读取启动配置 JSON 登记可用 Backend 实现与入口，`BaseRuntime` 按登记项与路由策略管理实例、Environment 关联及生命周期，支持内置文件系统/Firecracker/NLE 与[独立可执行程序](executable-backend.md)。控制握手目前提供能力与 backend 身份供 Policy Engine 核对 `requires`；跨节点发现、热加载、Registry 主动环境验证与通用通信认证仍待实现。
+`BackendRegistry` 读取启动配置 JSON 登记可用 Backend 实现与入口，`BaseRuntime` 按登记项与路由策略管理实例、Environment 关联及生命周期，支持内置文件系统、网络拦截、Firecracker、NLE 与[独立可执行程序](executable-backend.md)。控制握手目前提供能力与 backend 身份供 Policy Engine 核对 `requires`；跨节点发现、热加载、Registry 主动环境验证与通用通信认证仍待实现。
 
 ### 能力声明（`AdapterDeclaration`）与可选强化语义
 
@@ -25,7 +25,7 @@
 
 ### 文件系统与进程宿主（`BaseRuntime` + `FilesystemBackend`）
 
-- **宿外 Agent 宿主**：Pi 与 Instrumentation 在可信宿主单进程运行，由 `agent supervisor` 管理；`src/runtime/process/` 提供 bubblewrap 启动、进程组、`--json-status-fd`、cgroup v2 冻结/解冻/kill（不可用时回退进程组信号，尚不覆盖逃逸进程组的后代）与内层 namespace 句柄。
+- **宿外 Agent 宿主**：Pi 与 Instrumentation 在可信宿主单进程运行，由 `agent supervisor` 管理。`src/runtime/process/` 管理 Runtime 的实例锁、cgroup v2、holder 准入握手和 bpffs 恢复。文件系统执行器通过 holder 启动命令，使用 cgroup v2 冻结和终止进程。缺少 cgroup 时可用进程组信号，不覆盖脱离进程组的后代。
 - **文件隔离数据面**：支持 overlay（按挂载点 Chain/Flatten 自适应）与 btrfs 增量/快照副本、`mark_environment`、live mount accept（通过 `openat2` 安全重放），实现与性能详见 [文件系统 Backend 当前实现状态](../fs-backend/current-state.md)。
 
 ### Firecracker 实现（`ascout-runtime-adapter` + `ascout-guest-agent`）
@@ -41,7 +41,7 @@
 
 ## 4. 外部效果能力差距
 
-Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。文件系统后端只有在内核拦截加载成功后才支持 `fs_intercept`。全局握手保守核验所有可能的文件工具和 `exec` 路由。网络实时拦截和效果模拟仍未接入。缺少相应能力时，由 `EffectGate` 门控受限调用。[效果管理设计](../design/effect-management.md)
+Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。全局握手保守核验所有可达执行路由的文件和网络拦截能力。执行期网络拦截覆盖接入 cgroup 准入的 holder `exec`。内置模拟注册表默认为空，`eec` 为 `false`。缺少相应能力时由 `EffectGate` 门控受限调用。[效果管理设计](../design/effect-management.md)
 
 ### 执行期文件拦截
 
@@ -49,6 +49,12 @@ Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。文�
 - `exec` 接受最多 32 MiB 的二进制 `stdin`，使用只读描述符。命令输出全量缓冲。Runtime Proxy 保留终态至 `Confirm`。
 - `effect_write_held` 携带 `domain` 和 `rule_epoch`。Instrumentation 暂存已经完成的工具结果并上报暂停。控制面确认全量晋升后通知 Instrumentation 直接交付，取消或淘汰时丢弃。
 - `policy_deny` 表示文件策略拒绝。Runtime Proxy 返回 `permission_denied`，说明命令因禁止写盘而被终止。区外拒写可附 `filesystem_boundary` 诊断，命令仍可自行处理失败。[执行期规格](../fs-backend/fs-intercept.md)
+
+### 执行期网络拦截
+
+- `NetworkBackend` 与文件系统执行器共享 cgroup 所有权。代理以四元组关联原始目标与受管进程，并按环境规则执行 TCP 观测、放行、模拟或拒绝。
+- `NetworkBackend` 声明支持 `branch_environment`。当文件系统后端也支持环境分支时，两个后端组合后的 Runtime 握手会声明该能力。
+- 网络挂起或拒绝终态由 Runtime 记录。ASC-Proxy 按动作及执行代次等待 Policy 交付裁决。`action_net_accesses` 是可选 Policy 指标。详见[执行期网络拦截与观测](../net-backend/net-intercept.md)。
 
 ## 相关文档
 
