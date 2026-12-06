@@ -32,11 +32,12 @@ TCP 使用独立 IPv4 和 IPv6 监听器。代理按已建立连接的规范化�
 
 ## HTTP 与 TLS
 
-- HTTP/1.1 在发送业务请求前解析并裁决规范化 `Host` 和 `method`。无法确定所需信息时取 `net_access` 规则集的最严上界。
-- TLS 的 SNI 透传按握手声明的域名对整条连接裁决，不检查加密载荷中的 HTTP `Host`。有方法条件或 SNI 命中可模拟注册项时启用 MITM。环境规则变化时关闭旧连接，新的连接使用新规则。
-- MITM 校验规范化的 SNI 和 HTTP `Host` 一致。上游 TLS 验证系统信任链和域名。ALPN 仅 `http/1.1`，每条连接处理一次请求，转发时设置 `Connection: close`。当前拒绝 `CONNECT`、协议升级、请求分块编码和 `Expect`。
-- Runtime 用同步 `rustls` 与 `ring` 处理 TLS，用 `httparse` 解析 HTTP。固定参数调用 `/usr/bin/openssl`，签发的域名叶子证书在内存中按最近使用顺序缓存，最多 64 项。CA 私钥权限为 `0600`，存于受管环境挂载遮盖的状态目录。holder 只读挂载合并公钥包，并以 `SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`、`NODE_EXTRA_CA_CERTS`、`CURL_CA_BUNDLE` 指向该包。
-- 并发代理连接上限为 128，TLS ClientHello 上限为 64 KiB，HTTP 请求头上限为 32 KiB，请求体上限为 8 MiB。握手和请求阶段有期限。
+- 明文 HTTP/1.1（含长连接）和明文 HTTP/2（连接前言，不经 Upgrade）逐请求裁决。HTTP/1.1 使用 `Host`，HTTP/2 使用 `:authority`；域名规范化后匹配，方法按 HTTP 规定区分大小写。无法判定时取 `net_access` 规则集的最严上界，不转发无法验证的 HTTP 请求。
+- TLS 的 SNI 透传按握手声明的域名对整条连接裁决，不检查加密载荷中的 HTTP 请求。有方法条件或 SNI 命中可模拟注册项时启用 MITM。环境退出或规则变化时关闭旧连接，新的连接使用新规则。
+- MITM 的客户端侧和上游 TLS 都支持 ALPN `h2` 与 `http/1.1`。MITM 逐 HTTP/1.1 请求或 HTTP/2 stream 校验规范化的请求域名与 SNI 一致；如果 HTTP/2 同时携带 `Host`，它必须与 `:authority` 一致。上游 TLS 验证系统信任链和域名。拦截 HTTP/1.1 时关闭连接，拦截 HTTP/2 时重置对应 stream；被拦截或模拟的请求不连接上游。当前拒绝 `CONNECT`、协议升级、HTTP/1.1 请求分块编码、请求 trailer 和 `Expect`。
+- `BaseRuntime` 保持同步。网络代理在独立的 Tokio 运行时中使用 Hyper、tokio-rustls 和 ring，连接不再各占一个线程。上游按请求建立连接，不复用。固定参数调用 `/usr/bin/openssl`，签发的域名叶子证书在内存中按最近使用顺序缓存，最多 64 项。CA 私钥权限为 `0600`，存于受管环境挂载遮盖的状态目录。holder 只读挂载合并公钥包，并以 `SSL_CERT_FILE`、`REQUESTS_CA_BUNDLE`、`NODE_EXTRA_CA_CERTS`、`CURL_CA_BUNDLE` 指向该包。
+- 并发代理连接上限为 128，每条 HTTP/2 连接最多 16 个并发 stream，整个代理最多同时接收和处理 32 个请求。TLS ClientHello 上限为 64 KiB，HTTP 请求头上限为 32 KiB，请求体上限为 8 MiB。握手和请求处理有期限。
+- 进程实例恢复只读取统一的锁记录格式：第一行是 cgroup 父路径（可空），第二行是可选的 `pins` 标记。不再按旧的单行格式恢复。
 
 ## 模拟与终态
 

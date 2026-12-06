@@ -1,5 +1,5 @@
-pub mod handshake;
 pub(crate) mod cgroup;
+pub mod handshake;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -43,9 +43,7 @@ impl ProcessCgroupManager {
         let directory = state.join("instances");
         fs::create_dir_all(&directory)?;
         if !fs::symlink_metadata(&directory)?.is_dir() {
-            return Err(io::Error::other(
-                "invalid process instance lock directory",
-            ));
+            return Err(io::Error::other("invalid process instance lock directory"));
         }
         let delegated = cgroup::delegated_root();
         for entry in fs::read_dir(&directory)? {
@@ -71,22 +69,21 @@ impl ProcessCgroupManager {
                 }
                 let mut recorded = String::new();
                 (&mut lock).take(4096).read_to_string(&mut recorded)?;
-                let (parent, pin_intent) = recorded.split_once('\n').unwrap_or((&recorded, ""));
-                if !parent.is_empty() {
-                    if let Some(parent) = cgroup::verified_root(Path::new(parent))? {
-                        let group = parent.join(format!("ascout-inst-{id}"));
-                        match cgroup::remove_tree(&group) {
-                            Err(err)
-                                if err.kind() == io::ErrorKind::NotFound
-                                    && pin_intent.is_empty() =>
-                            {
-                                absent(fs::remove_dir(group))?
-                            }
-                            result => result?,
-                        }
-                    }
+                let (parent, pins) = recorded.split_once('\n').ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid instance lock record")
+                })?;
+                if !matches!(pins, "" | "pins") {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid pin intent",
+                    ));
                 }
-                if !pin_intent.is_empty() {
+                if !parent.is_empty()
+                    && let Some(parent) = cgroup::verified_root(Path::new(parent))?
+                {
+                    quiesce(&parent.join(format!("ascout-inst-{id}")))?;
+                }
+                if pins == "pins" {
                     unpin(&Path::new(PINS).join(format!("inst-{id}")))?;
                 }
                 absent(fs::remove_file(entry.path()))
@@ -116,12 +113,20 @@ impl ProcessCgroupManager {
         if let Some(parent) = delegated {
             let candidate = parent.join(format!("ascout-inst-{id}"));
             lock.write_all(parent.as_os_str().as_encoded_bytes())?;
+            lock.write_all(b"\n")?;
             lock.sync_data()?;
             if fs::create_dir(&candidate).is_ok() {
                 owner.root = Some(candidate);
             } else {
                 lock.set_len(0)?;
+                use std::io::Seek;
+                lock.rewind()?;
+                lock.write_all(b"\n")?;
+                lock.sync_data()?;
             }
+        } else {
+            lock.write_all(b"\n")?;
+            lock.sync_data()?;
         }
         Ok(owner)
     }
@@ -137,7 +142,7 @@ impl ProcessCgroupManager {
     pub(crate) fn prepare_pins(&mut self, backend: &str) -> io::Result<PathBuf> {
         fs::create_dir_all(self.pins.parent().unwrap())?;
         if !self.pin_intent {
-            (&self._lock).write_all(b"\npins")?;
+            (&self._lock).write_all(b"pins")?;
             self._lock.sync_data()?;
             self.pin_intent = true;
         }
@@ -154,7 +159,10 @@ impl ProcessCgroupManager {
         Ok(())
     }
 
-    pub(crate) fn prepare_command(environment: &Path, command: u64) -> io::Result<Option<(PathBuf, PathBuf)>> {
+    pub(crate) fn prepare_command(
+        environment: &Path,
+        command: u64,
+    ) -> io::Result<Option<(PathBuf, PathBuf)>> {
         if !environment.join("cgroup.kill").exists() {
             return Ok(None);
         }
@@ -171,23 +179,22 @@ impl ProcessCgroupManager {
     ) -> Result<(), crate::runtime::backend::BackendError> {
         handshake::admit(socket, path, cancel, register)
     }
+}
 
-    fn quiesce(&self) -> io::Result<()> {
-        if let Some(root) = &self.root {
-            if root.join("cgroup.kill").exists() {
-                cgroup::remove_tree(root)?;
-            } else {
-                absent(fs::remove_dir(root))?;
-            }
-        }
-        Ok(())
+fn quiesce(root: &Path) -> io::Result<()> {
+    if root.join("cgroup.kill").exists() {
+        cgroup::remove_tree(root)
+    } else {
+        absent(fs::remove_dir(root))
     }
 }
 
 impl Drop for ProcessCgroupManager {
     fn drop(&mut self) {
         if let Err(err) = self
-            .quiesce()
+            .root
+            .as_deref()
+            .map_or(Ok(()), quiesce)
             .and_then(|()| {
                 if self.pin_intent {
                     unpin(&self.pins)

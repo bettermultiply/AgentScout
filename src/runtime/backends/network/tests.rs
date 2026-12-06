@@ -196,7 +196,7 @@ fn simulated_tls_request_uses_local_certificate_and_never_connects_upstream() {
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     target.set_nonblocking(true).unwrap();
     let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-    let client = TcpStream::connect(local.local_addr().unwrap()).unwrap();
+    let client = std::net::TcpStream::connect(local.local_addr().unwrap()).unwrap();
     client.set_read_timeout(Some(IO_TIMEOUT)).unwrap();
     client.set_write_timeout(Some(IO_TIMEOUT)).unwrap();
     let (server, _) = local.accept().unwrap();
@@ -223,35 +223,53 @@ fn simulated_tls_request_uses_local_certificate_and_never_connects_upstream() {
             truncated: false,
         },
     );
+    let (cancellation, closed) = watch::channel(false);
     state.connections.insert(
         1,
         Connection {
             environment: "env".into(),
             command: Some(1),
-            client: server.try_clone().unwrap(),
-            upstream: None,
-            closed: false,
+            cancellation,
         },
     );
-    let state = Mutex::new(state);
-    let target_address = target.local_addr().unwrap();
+    let state = Arc::new(Mutex::new(state));
+    let proxy = proxy::Proxy {
+        shared: state.clone(),
+        key: 1,
+        target: target.local_addr().unwrap(),
+        ca: Arc::new(ca),
+        registry: Arc::new(registry),
+        requests: Arc::new(Semaphore::new(32)),
+    };
+    server.set_nonblocking(true).unwrap();
     thread::scope(|scope| {
-        let worker =
-            scope.spawn(|| proxy::forward(&state, 1, server, target_address, &ca, &registry));
+        let worker = scope.spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    proxy
+                        .forward(tokio::net::TcpStream::from_std(server).unwrap(), closed)
+                        .await;
+                });
+        });
         let tls =
             rustls::ClientConnection::new(Arc::new(config), "simulation.test".try_into().unwrap())
                 .unwrap();
         let mut client = rustls::StreamOwned::new(tls, client);
-        client.write_all(b"POST /v1/check HTTP/1.1\r\nHost: Simulation.Test.\r\nContent-Length: 4\r\n\r\ndata").unwrap();
+        client.write_all(b"POST /v1/check HTTP/1.1\r\nHost: Simulation.Test.\r\nConnection: close\r\nContent-Length: 4\r\n\r\ndata").unwrap();
         let mut response = String::new();
         client.read_to_string(&mut response).unwrap();
         assert!(response.starts_with("HTTP/1.1 202"), "{response}");
         assert!(
-            response.contains("X-AScout-Source: simulator"),
+            response
+                .to_ascii_lowercase()
+                .contains("x-ascout-source: simulator"),
             "{response}"
         );
         assert!(response.ends_with("mock-result"), "{response}");
-        worker.join().unwrap().unwrap();
+        worker.join().unwrap();
     });
     assert_eq!(
         target.accept().unwrap_err().kind(),
@@ -262,30 +280,219 @@ fn simulated_tls_request_uses_local_certificate_and_never_connects_upstream() {
     assert!(command.terminal.is_none());
 }
 
+#[tokio::test]
+async fn multiplexed_h2_tls_only_sends_allowed_stream_upstream() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::body::{Bytes, Incoming};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use rustls::pki_types::pem::PemObject;
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    struct Mock;
+    impl NetSimulator for Mock {
+        fn simulate(&self, request: NetRequest<'_>) -> io::Result<SimulatedResponse> {
+            assert_eq!(request.body, b"private");
+            Ok(SimulatedResponse {
+                status: 202,
+                body: b"local".to_vec(),
+            })
+        }
+    }
+
+    tokio::time::timeout(IO_TIMEOUT * 2, async {
+        let directory = tempfile::tempdir().unwrap();
+        let mut ca = tls::Ca::new(directory.path()).unwrap();
+        let fragment = ca.holder_fragment();
+        let crate::runtime::launch_plan::MountEntry::RoBind { source, .. } = &fragment.mounts[0]
+        else {
+            panic!("expected CA bundle");
+        };
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add_parsable_certificates(
+            rustls::pki_types::CertificateDer::pem_file_iter(source)
+                .unwrap()
+                .flatten(),
+        );
+        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        config.alpn_protocols = vec![b"h2".to_vec()];
+        ca.client = Arc::new(config);
+        let client_config = ca.client.clone();
+        let upstream_config = ca.server("simulation.test").unwrap();
+        let mut registry = SimulatableRegistry::default();
+        registry
+            .register("simulation.test", "POST", "/simulate", Arc::new(Mock))
+            .unwrap();
+        let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let client = TcpStream::connect(local.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (server, _) = local.accept().await.unwrap();
+        let mut state = State::default();
+        state.environments.insert(
+            "env".into(),
+            Environment {
+                holder: 0,
+                background: 0,
+                epoch: 3,
+                rules: serde_json::from_value(json!([
+                    {"method": "POST", "mode": "simulate"},
+                    {"method": "DELETE", "mode": "block"}
+                ]))
+                .unwrap(),
+            },
+        );
+        let (cancellation, closed) = watch::channel(false);
+        state.connections.insert(
+            1,
+            Connection {
+                environment: "env".into(),
+                command: None,
+                cancellation,
+            },
+        );
+        let state = Arc::new(Mutex::new(state));
+        let proxy = proxy::Proxy {
+            shared: state.clone(),
+            key: 1,
+            target: target.local_addr().unwrap(),
+            ca: Arc::new(ca),
+            registry: Arc::new(registry),
+            requests: Arc::new(Semaphore::new(32)),
+        };
+        let proxy_task = tokio::spawn(proxy.forward(server, closed));
+        let (get_arrived, get_seen) = oneshot::channel();
+        let (release_get, hold_get) = oneshot::channel();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let upstream_observed = observed.clone();
+        let upstream_task = tokio::spawn(async move {
+            let (socket, _) = target.accept().await.unwrap();
+            let stream = TlsAcceptor::from(upstream_config)
+                .accept(socket)
+                .await
+                .unwrap();
+            assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+            let gate = Mutex::new(Some((get_arrived, hold_get)));
+            let service = hyper::service::service_fn(|request: hyper::Request<Incoming>| {
+                upstream_observed
+                    .lock()
+                    .unwrap()
+                    .push((request.method().clone(), request.uri().path().to_owned()));
+                let gate = gate.lock().unwrap().take();
+                async move {
+                    if let Some((get_arrived, hold_get)) = gate {
+                        get_arrived.send(()).unwrap();
+                        hold_get.await.unwrap();
+                    }
+                    Ok::<_, io::Error>(hyper::Response::new(Full::new(Bytes::from_static(
+                        b"upstream",
+                    ))))
+                }
+            });
+            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service)
+                .await;
+            target
+        });
+        let stream = TlsConnector::from(client_config)
+            .connect("simulation.test".try_into().unwrap(), client)
+            .await
+            .unwrap();
+        assert_eq!(stream.get_ref().1.alpn_protocol(), Some(b"h2".as_slice()));
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap();
+        let client_task = tokio::spawn(connection);
+        let request = |method: &str, path: &str, body| {
+            hyper::Request::builder()
+                .method(method)
+                .version(hyper::Version::HTTP_2)
+                .uri(format!("https://simulation.test{path}"))
+                .body(Full::new(Bytes::from_static(body)))
+                .unwrap()
+        };
+        let get = sender.send_request(request("GET", "/allowed", b""));
+        get_seen.await.unwrap();
+        let response = sender
+            .send_request(request("POST", "/simulate", b"private"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 202);
+        assert_eq!(response.headers()["x-ascout-source"], "simulator");
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            "local"
+        );
+        assert!(
+            sender
+                .send_request(request("DELETE", "/blocked", b"secret"))
+                .await
+                .is_err()
+        );
+        release_get.send(()).unwrap();
+        assert_eq!(
+            get.await
+                .unwrap()
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+            "upstream"
+        );
+        let target = upstream_task.await.unwrap();
+        assert_eq!(
+            *observed.lock().unwrap(),
+            [(hyper::Method::GET, "/allowed".into())]
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), target.accept())
+                .await
+                .is_err(),
+            "a simulated or blocked stream opened an upstream socket"
+        );
+        state
+            .lock()
+            .unwrap()
+            .connections
+            .get_mut(&1)
+            .unwrap()
+            .close();
+        proxy_task.await.unwrap();
+        let _ = client_task.await;
+    })
+    .await
+    .unwrap();
+}
+
 #[test]
 fn ambiguous_http_authorities_and_protocol_switches_cannot_be_forwarded() {
-    use super::http::{Inspection, Request};
-    let inspect = |payload: &[u8]| {
-        Request::read_head(
-            &mut io::empty(),
-            &mut payload.to_vec(),
-            std::time::Instant::now() + IO_TIMEOUT,
-        )
-    };
-    assert!(matches!(
-        inspect(b"GET / HTTP/1.1\r\nHost: a.test\r\nHost: b.test\r\n\r\n"),
-        Inspection::Unsupported
-    ));
-    assert!(matches!(
-        inspect(b"CONNECT a.test:443 HTTP/1.1\r\nHost: a.test\r\n\r\n"),
-        Inspection::Unsupported
-    ));
-    assert!(matches!(
-        inspect(b"GET / HTTP/1.1\r\nHost: a.test\r\nConnection: Upgrade\r\n\r\n"),
-        Inspection::Unsupported
-    ));
-    assert!(matches!(
-        inspect(b"GET / HTTP/1.1\r\n\r\n"),
-        Inspection::Unknown
-    ));
+    use super::http::Request;
+    let mut request = hyper::Request::builder()
+        .uri("/")
+        .header("host", "a.test")
+        .header("host", "b.test")
+        .body(())
+        .unwrap();
+    assert!(Request::inspect(&request, false).is_none());
+    request.headers_mut().remove("host");
+    assert!(Request::inspect(&request, false).is_none());
+    request
+        .headers_mut()
+        .insert("host", "a.test".parse().unwrap());
+    *request.method_mut() = hyper::Method::CONNECT;
+    assert!(Request::inspect(&request, false).is_none());
+    *request.method_mut() = hyper::Method::GET;
+    request
+        .headers_mut()
+        .insert("connection", "Upgrade".parse().unwrap());
+    assert!(Request::inspect(&request, false).is_none());
 }

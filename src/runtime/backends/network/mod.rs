@@ -8,12 +8,12 @@ pub use simulate::{NetRequest, NetSimulator, SimulatableRegistry, SimulatedRespo
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tokio::sync::{Semaphore, oneshot, watch};
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,7 +44,7 @@ pub(crate) struct Interceptor {
     _hooks: Mutex<Lsm>,
     maps: Maps,
     state: Arc<Mutex<State>>,
-    stop: Arc<AtomicBool>,
+    stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
     ca: Arc<tls::Ca>,
     registry: Arc<SimulatableRegistry>,
@@ -80,18 +80,12 @@ struct Command {
 struct Connection {
     environment: String,
     command: Option<u64>,
-    client: TcpStream,
-    upstream: Option<TcpStream>,
-    closed: bool,
+    cancellation: watch::Sender<bool>,
 }
 
 impl Connection {
     fn close(&mut self) {
-        self.closed = true;
-        let _ = self.client.shutdown(Shutdown::Both);
-        if let Some(upstream) = &self.upstream {
-            let _ = upstream.shutdown(Shutdown::Both);
-        }
+        self.cancellation.send_replace(true);
     }
 }
 
@@ -170,33 +164,44 @@ impl Interceptor {
         let registry = Arc::new(config.simulators.clone());
         let (hooks, maps, listeners) = Maps::install(manager, &config.resolvers)?;
         let state = Arc::new(Mutex::new(State::default()));
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, stopped) = oneshot::channel();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(2)
+            .build()?;
         let worker = {
             let state = state.clone();
-            let stop = stop.clone();
             let ca = ca.clone();
             let registry = registry.clone();
             thread::Builder::new()
                 .name("ascout-network".into())
-                .spawn(move || {
-                    while !stop.load(Ordering::Acquire) {
-                        for listener in &listeners {
-                            for _ in 0..MAX_CONNECTIONS {
-                                if accept(listener, maps, &state, &ca, &registry).is_err() {
-                                    break;
+                .spawn(move || runtime.block_on(async move {
+                    let requests = Arc::new(Semaphore::new(32));
+                    let mut tick = tokio::time::interval(Duration::from_millis(5));
+                    tokio::pin!(stopped);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = &mut stopped => break,
+                            _ = tick.tick() => {
+                                for listener in &listeners {
+                                    for _ in 0..MAX_CONNECTIONS {
+                                        if accept(listener, maps, &state, &ca, &registry, &requests).is_err() {
+                                            break;
+                                        }
+                                    }
                                 }
+                                poll_denied(maps, &mut state.lock().unwrap());
                             }
                         }
-                        poll_denied(maps, &mut state.lock().unwrap());
-                        thread::park_timeout(Duration::from_millis(5));
                     }
-                })?
+                }))?
         };
         Ok(Self {
             _hooks: Mutex::new(hooks),
             maps,
             state,
-            stop,
+            stop: Some(stop),
             worker: Some(worker),
             ca,
             registry,
@@ -368,13 +373,11 @@ impl Interceptor {
 
 impl Drop for Interceptor {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(worker) = self.worker.take() {
-            worker.thread().unpark();
-            let _ = worker.join();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
         }
-        for connection in self.state.lock().unwrap().connections.values_mut() {
-            connection.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -411,11 +414,15 @@ fn accept(
     shared: &Arc<Mutex<State>>,
     ca: &Arc<tls::Ca>,
     registry: &Arc<SimulatableRegistry>,
+    requests: &Arc<Semaphore>,
 ) -> io::Result<()> {
     let (client, _) = listener.accept()?;
     let Ok((group, target)) = maps.original(&client) else {
         return Ok(());
     };
+    client.set_nonblocking(true)?;
+    let client = tokio::net::TcpStream::from_std(client)?;
+    let (cancellation, closed) = watch::channel(false);
     let key = {
         let mut state = shared.lock().unwrap();
         let command = state.commands.get(&group);
@@ -445,26 +452,24 @@ fn accept(
             Connection {
                 environment,
                 command,
-                client: client.try_clone()?,
-                upstream: None,
-                closed: false,
+                cancellation,
             },
         );
         key
     };
     let state = shared.clone();
-    let ca = ca.clone();
-    let registry = registry.clone();
-    if let Err(error) = thread::Builder::new()
-        .name("ascout-network-connection".into())
-        .spawn(move || {
-            let _ = proxy::forward(&state, key, client, target, &ca, &registry);
-            state.lock().unwrap().connections.remove(&key);
-        })
-    {
-        shared.lock().unwrap().connections.remove(&key);
-        return Err(error);
-    }
+    let proxy = proxy::Proxy {
+        shared: state.clone(),
+        key,
+        target,
+        ca: ca.clone(),
+        registry: registry.clone(),
+        requests: requests.clone(),
+    };
+    tokio::spawn(async move {
+        proxy.forward(client, closed).await;
+        state.lock().unwrap().connections.remove(&key);
+    });
     Ok(())
 }
 
@@ -473,7 +478,14 @@ impl State {
         let connection = self
             .connections
             .get(&key)
-            .filter(|connection| !connection.closed)?;
+            .filter(|connection| !*connection.cancellation.borrow())?;
+        if connection
+            .command
+            .and_then(|group| self.commands.get(&group))
+            .is_some_and(|command| command.terminal.is_some())
+        {
+            return None;
+        }
         let environment = self.environments.get(&connection.environment)?;
         Some(read(&environment.rules))
     }
@@ -486,13 +498,16 @@ impl State {
         port: u16,
         method: Option<&str>,
         simulated: bool,
+        close: bool,
     ) {
-        let connection = self.connections.get_mut(&key).unwrap();
-        if connection.closed {
+        let Some(connection) = self.connections.get_mut(&key) else {
+            return;
+        };
+        if *connection.cancellation.borrow() {
             return;
         }
         let epoch = self.environments[&connection.environment].epoch;
-        if mode > EffectMode::Simulate {
+        if mode > EffectMode::Simulate && close {
             connection.close();
         }
         if let Some(command) = connection

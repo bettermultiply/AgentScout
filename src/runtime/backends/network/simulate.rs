@@ -1,4 +1,4 @@
-use std::io::{self, Write};
+use std::io;
 use std::sync::Arc;
 
 use super::http::{Request, dns_name, domain_matches, host_name};
@@ -13,22 +13,6 @@ pub struct NetRequest<'a> {
 pub struct SimulatedResponse {
     pub status: u16,
     pub body: Vec<u8>,
-}
-
-impl SimulatedResponse {
-    pub(super) fn write(self, output: &mut impl Write) -> io::Result<()> {
-        if !(200..=599).contains(&self.status) {
-            return Err(io::Error::other("invalid simulated HTTP status"));
-        }
-        write!(
-            output,
-            "HTTP/1.1 {} Simulated\r\nX-AScout-Source: simulator\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-            self.status,
-            self.body.len()
-        )?;
-        output.write_all(&self.body)?;
-        output.flush()
-    }
 }
 
 pub trait NetSimulator: Send + Sync {
@@ -116,7 +100,7 @@ impl SimulatableRegistry {
             .any(|entry| domain_matches(&entry.domain, host))
     }
 
-    pub(super) fn find(&self, request: &Request) -> Option<&dyn NetSimulator> {
+    pub(super) fn find(&self, request: &Request) -> Option<Arc<dyn NetSimulator>> {
         self.entries
             .iter()
             .find(|entry| {
@@ -124,6 +108,6 @@ impl SimulatableRegistry {
                     && domain_matches(&entry.domain, &request.host)
                     && request.path.starts_with(&entry.path)
             })
-            .map(|entry| entry.simulator.as_ref())
+            .map(|entry| entry.simulator.clone())
     }
 }

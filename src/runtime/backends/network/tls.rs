@@ -1,25 +1,26 @@
+use rustls::crypto::CryptoProvider;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::server::Acceptor;
+use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::net::TcpStream;
+use std::io::{self, Cursor, Read};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
-
-use rustls::crypto::CryptoProvider;
-use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
-use rustls::server::{Accepted, Acceptor};
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpStream;
 
 use crate::runtime::launch_plan::{LaunchFragment, MountEntry};
 
 const MAX_HELLO: usize = 64 * 1024;
 const MAX_CERTIFICATES: usize = 64;
-const HTTP11: &[u8] = b"http/1.1";
+fn alpn() -> Vec<Vec<u8>> {
+    vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+}
 
 pub(super) struct Ca {
     directory: tempfile::TempDir,
@@ -49,7 +50,7 @@ impl Ca {
             .map_err(io::Error::other)?
             .with_root_certificates(roots)
             .with_no_client_auth();
-        client.alpn_protocols = vec![HTTP11.to_vec()];
+        client.alpn_protocols = alpn();
 
         let directory = tempfile::Builder::new()
             .prefix("net-ca-")
@@ -198,7 +199,7 @@ impl Ca {
             .with_no_client_auth()
             .with_single_cert(vec![cert], key)
             .map_err(io::Error::other)?;
-        config.alpn_protocols = vec![HTTP11.to_vec()];
+        config.alpn_protocols = alpn();
         Ok(Arc::new(config))
     }
 }
@@ -239,56 +240,33 @@ fn openssl(directory: &Path, args: &[&str]) -> io::Result<()> {
     }
 }
 
-pub(super) fn hello(socket: &TcpStream, deadline: Instant) -> (io::Result<Accepted>, Vec<u8>) {
+pub(super) async fn hello(
+    socket: &mut TcpStream,
+    prefix: &mut Vec<u8>,
+) -> io::Result<Option<String>> {
     let mut acceptor = Acceptor::default();
-    let mut reader = RecordingReader {
-        socket,
-        bytes: Vec::new(),
-        deadline,
-    };
-    let accepted = loop {
-        match acceptor.accept() {
-            Ok(Some(hello)) => break Ok(hello),
-            Ok(None) => (),
-            Err((error, _)) => break Err(io::Error::other(error)),
-        }
-        match acceptor.read_tls(&mut reader) {
-            Ok(0) => {
-                break Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "incomplete TLS ClientHello",
-                ));
-            }
-            Ok(_) => (),
-            Err(error) => break Err(error),
-        }
-    };
-    (accepted, reader.bytes)
-}
-
-struct RecordingReader<'a> {
-    socket: &'a TcpStream,
-    bytes: Vec<u8>,
-    deadline: Instant,
-}
-
-impl Read for RecordingReader<'_> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let size = buf.len().min(MAX_HELLO - self.bytes.len());
+    let mut buffer = [0; 4096];
+    while prefix.len() < MAX_HELLO {
+        let limit = buffer.len().min(MAX_HELLO - prefix.len());
+        let size = socket.read(&mut buffer[..limit]).await?;
         if size == 0 {
-            return Err(io::Error::other("TLS ClientHello exceeds limit"));
+            break;
         }
-        let remaining = self.deadline.saturating_duration_since(Instant::now());
-        self.socket
-            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))?;
-        if remaining.is_zero() {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "TLS ClientHello timed out",
-            ));
+        prefix.extend_from_slice(&buffer[..size]);
+        let mut bytes = Cursor::new(&buffer[..size]);
+        while bytes.position() < size as u64 {
+            acceptor.read_tls(&mut bytes)?;
+            match acceptor.accept() {
+                Ok(Some(hello)) => {
+                    return Ok(hello
+                        .client_hello()
+                        .server_name()
+                        .and_then(super::http::dns_name));
+                }
+                Ok(None) => (),
+                Err((error, _)) => return Err(io::Error::other(error)),
+            }
         }
-        let count = self.socket.read(&mut buf[..size])?;
-        self.bytes.extend_from_slice(&buf[..count]);
-        Ok(count)
     }
+    Err(io::Error::other("incomplete or oversized TLS ClientHello"))
 }
