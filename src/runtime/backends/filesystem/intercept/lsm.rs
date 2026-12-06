@@ -13,6 +13,8 @@ unsafe extern "C" {
     fn bpf_object__close(object: *mut c_void);
     fn bpf_object__next_program(object: *const c_void, previous: *mut c_void) -> *mut c_void;
     fn bpf_program__attach_lsm(program: *const c_void) -> *mut c_void;
+    fn bpf_program__attach_cgroup(program: *const c_void, cgroup_fd: c_int) -> *mut c_void;
+    fn bpf_map_lookup_and_delete_elem(fd: c_int, key: *const c_void, value: *mut c_void) -> c_int;
     fn bpf_link__destroy(link: *mut c_void) -> c_int;
     fn libbpf_get_error(pointer: *const c_void) -> c_long;
     fn bpf_object__find_map_fd_by_name(object: *const c_void, name: *const c_char) -> c_int;
@@ -71,7 +73,18 @@ impl Lsm {
         Ok(())
     }
     pub fn attach() -> io::Result<Self> {
-        let bytes = super::LSM_OBJECT;
+        Self::attach_programs(super::LSM_OBJECT, 15, |program| unsafe {
+            bpf_program__attach_lsm(program)
+        })
+    }
+
+    pub(crate) fn attach_cgroup(bytes: &[u8], cgroup: &std::fs::File, programs: usize) -> io::Result<Self> {
+        Self::attach_programs(bytes, programs, |program| unsafe {
+            bpf_program__attach_cgroup(program, cgroup.as_raw_fd())
+        })
+    }
+
+    fn attach_programs(bytes: &[u8], programs: usize, attach: impl Fn(*const c_void) -> *mut c_void) -> io::Result<Self> {
         let object = checked_pointer(unsafe {
             bpf_object__open_mem(bytes.as_ptr().cast(), bytes.len(), null())
         })?;
@@ -86,15 +99,13 @@ impl Lsm {
             if program.is_null() {
                 break;
             }
-            lsm.links.push(checked_pointer(unsafe {
-                bpf_program__attach_lsm(program)
-            })?);
+            lsm.links.push(checked_pointer(attach(program))?);
             previous = program;
         }
-        if lsm.links.len() != 15 {
+        if lsm.links.len() != programs {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "incomplete filesystem LSM object",
+                "incomplete BPF object",
             ));
         }
         Ok(lsm)
@@ -133,7 +144,7 @@ impl Lsm {
     }
 }
 
-pub(super) fn update<K, V>(fd: c_int, key: &K, value: &V, flags: u64) -> io::Result<()> {
+pub(crate) fn update<K, V>(fd: c_int, key: &K, value: &V, flags: u64) -> io::Result<()> {
     check(unsafe {
         bpf_map_update_elem(
             fd,
@@ -146,13 +157,20 @@ pub(super) fn update<K, V>(fd: c_int, key: &K, value: &V, flags: u64) -> io::Res
 }
 
 // Callers supply the exact key and value ABI of the selected map.
-pub(super) unsafe fn lookup<K, V>(fd: c_int, key: &K) -> io::Result<V> {
+pub(crate) unsafe fn lookup<K, V>(fd: c_int, key: &K) -> io::Result<V> {
     let mut value = std::mem::MaybeUninit::<V>::uninit();
     check(unsafe { bpf_map_lookup_elem(fd, (key as *const K).cast(), value.as_mut_ptr().cast()) })?;
     Ok(unsafe { value.assume_init() })
 }
 
-pub(super) fn delete<K>(fd: c_int, key: &K) -> io::Result<()> {
+// The key and value must match the selected map's ABI.
+pub(crate) unsafe fn take<K, V>(fd: c_int, key: &K) -> io::Result<V> {
+    let mut value = std::mem::MaybeUninit::<V>::uninit();
+    check(unsafe { bpf_map_lookup_and_delete_elem(fd, (key as *const K).cast(), value.as_mut_ptr().cast()) })?;
+    Ok(unsafe { value.assume_init() })
+}
+
+pub(crate) fn delete<K>(fd: c_int, key: &K) -> io::Result<()> {
     match check(unsafe { bpf_map_delete_elem(fd, (key as *const K).cast()) }) {
         Ok(_) => Ok(()),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),

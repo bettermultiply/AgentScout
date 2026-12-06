@@ -490,6 +490,7 @@ pub(super) struct Definition {
 pub enum PolicyMetric {
     ActionCounts,
     ActionWrites,
+    ActionNetAccesses,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

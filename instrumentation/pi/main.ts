@@ -377,20 +377,37 @@ const managedExecution = {
     operation: async (...args) => {
         const [branch, operation, name] = args;
         const run = () => toolContext(branch, operation, () => ascProxy.operation(...args));
-        if (process.env.ASCOUT_ACTION_WRITES !== '1' || !['exec','write_file','replace_text','delete_file','move_file'].includes(name)) return run();
+        const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && ['exec','write_file','replace_text','delete_file','move_file'].includes(name);
+        if (!watchWrites && name !== 'exec') return run();
         const actionKey = key(branch, operation);
-        let writes;
+        let writes, accesses;
         try {
             const result = await run();
-            writes = result.action_writes;
+            writes = result?.action_writes;
+            accesses = result?.action_net_accesses;
             return result;
+        } catch (error) {
+            accesses = error?.action_net_accesses;
+            throw error;
         } finally {
             const previous = executionResults.get(actionKey);
-            const prior = previous?.evidence?.action_writes;
-            executionResults.set(actionKey, {...previous, evidence: {...previous?.evidence, action_writes: {
-                paths: [...new Set([...(prior?.paths ?? []), ...(writes?.paths ?? [])])].sort(),
-                truncated: Boolean(prior?.truncated || writes?.truncated !== false),
-            }}});
+            const evidence = {...previous?.evidence};
+            if (watchWrites) {
+                const prior = evidence.action_writes;
+                evidence.action_writes = {
+                    paths: [...new Set([...(prior?.paths ?? []), ...(writes?.paths ?? [])])].sort(),
+                    truncated: Boolean(prior?.truncated || writes?.truncated !== false),
+                };
+            }
+            if (accesses) {
+                const prior = evidence.action_net_accesses;
+                const merged = [...(prior?.accesses ?? []), ...accesses.accesses];
+                evidence.action_net_accesses = {
+                    accesses: [...new Map(merged.map(access => [JSON.stringify(access), access])).values()],
+                    truncated: Boolean(prior?.truncated || accesses.truncated),
+                };
+            }
+            if (watchWrites || accesses) executionResults.set(actionKey, {...previous, evidence});
         }
     },
 };

@@ -35,6 +35,11 @@ pub fn resolve(kind: &str, config: &Value) -> Result<BackendImplementation, Box<
                     Arc::new(move || Ok(Arc::new(FirecrackerBackend::new(config.clone())?) as _)),
                 )
             }
+            "network" => {
+                interfaces.clear();
+                let config: super::network::NetworkConfig = serde_json::from_value(config.clone())?;
+                (RuntimeCapabilities::default(), Arc::new(move || Ok(Arc::new(config.clone()) as _)))
+            }
             "filesystem" => {
                 interfaces.push(Filesystem);
                 let config = filesystem_config(config)?;

@@ -104,6 +104,7 @@ impl FilesystemBackend {
                 .get(&context.environment_id)
                 .cloned()
                 .unwrap_or_default();
+            process.bind_network(&context.environment_id, epoch, &rules)?;
             if process
                 .intercept
                 .as_ref()
@@ -409,6 +410,11 @@ impl FilesystemBackend {
             request["_fs_intercept"] = Value::Bool(true);
         }
         let mut command = None;
+        let mut net_command = None;
+        let network = self.process.network.get().filter(|_| operation == "exec");
+        if network.is_some() && command_path.is_none() {
+            return Err(BackendError::new("network command cgroup unavailable"));
+        }
         let mut buffered = Vec::new();
         let mut result = (|| {
             crate::runtime::execution_wire::Message {
@@ -419,6 +425,9 @@ impl FilesystemBackend {
             .map_err(io_error)?;
             if let Some(path) = &command_path {
                 crate::runtime::process::ProcessCgroupManager::admit(&socket, path, cancel, || {
+                    if let Some(network) = network {
+                        net_command = Some(network.register(id, path, cmd_id, context.execution_identity.clone())?);
+                    }
                     if let Some(instance) = bpf {
                         let (_, bg) = command_groups.as_ref().unwrap();
                         command = Some(instance.command(
@@ -439,7 +448,7 @@ impl FilesystemBackend {
             socket
                 .set_read_timeout(Some(std::time::Duration::from_millis(50)))
                 .map_err(io_error)?;
-            if command.is_some() {
+            if command.is_some() || network.is_some() {
                 crate::runtime::execution_wire::operation_result_with_output(
                     &socket,
                     &socket,
@@ -453,34 +462,42 @@ impl FilesystemBackend {
                 crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
             }
         })();
-        if let Some(command) = command {
-            result = command.finish(result, cancel);
-            if result
-                .as_ref()
-                .is_ok_and(|message| message.meta.get("policy_deny").is_none())
-            {
-                for event in buffered {
-                    cancel.output_message(event)?;
+        let finalize = |rejected| {
+            if let Some(command) = command {
+                result = command.finish(result, cancel, rejected);
+            }
+            if let Some((path, background)) = command_groups {
+                use crate::runtime::process::cgroup;
+                let cleanup = if result.is_ok() && !rejected && !cancel.is_cancelled() {
+                    cgroup::move_residuals(
+                        &path, &background,
+                        std::time::Instant::now() + std::time::Duration::from_secs(2),
+                    ).and_then(|()| fs::remove_dir(&path))
+                } else {
+                    cgroup::remove_tree(&path)
+                };
+                if let Err(failure) = cleanup {
+                    result = Err(BackendError::new(format!("command cgroup {}: {failure}", path.display())));
                 }
             }
-        }
-        if let Some((path, background)) = command_groups {
-            use crate::runtime::process::cgroup;
-            let cleanup = if result.is_ok() {
-                cgroup::move_residuals(
-                    &path,
-                    &background,
-                    std::time::Instant::now() + std::time::Duration::from_secs(2),
-                )
-                .and_then(|()| fs::remove_dir(&path))
-            } else {
-                cgroup::remove_tree(&path)
-            };
-            if let Err(failure) = cleanup {
-                result = Err(BackendError::new(format!(
-                    "command cgroup {}: {failure}",
-                    path.display()
-                )));
+            result
+        };
+        let mut result = if let (Some(network), Some(group)) = (network, net_command) {
+            Ok(network.finish(group, |rejected| {
+                let result = finalize(rejected);
+                let available = result.as_ref().is_ok_and(|message| message.meta.get("policy_deny").is_none());
+                let message = result.unwrap_or_else(|failure| {
+                    serde_json::json!({"error":failure.to_string(), "error_category":failure.error_category,
+                        "cancelled":failure.cancelled}).into()
+                });
+                (message, available)
+            }))
+        } else {
+            finalize(false)
+        };
+        if result.as_ref().is_ok_and(|message| message.meta.get("policy_deny").is_none_or(|deny| deny["domain"] == "net_access")) {
+            for event in buffered {
+                cancel.output_message(event)?;
             }
         }
         if let Ok(message) = &mut result

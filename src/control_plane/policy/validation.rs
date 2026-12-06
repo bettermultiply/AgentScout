@@ -307,7 +307,7 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
                 || (k == "policy_state" && map[k].is_object())
                 || (k == "state" && map[k].as_object().is_some_and(|state| {
                     !state.is_empty() && state.iter().all(|(name, value)| {
-                        matches!(name.as_str(), "action_counts" | "action_writes") && value.is_object()
+                        matches!(name.as_str(), "action_counts" | "action_writes" | "action_net_accesses") && value.is_object()
                     })
                 }))),
         "input is outside this Decision's declared data",
@@ -501,6 +501,9 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                 }))
         }
         Decision::Effect => {
+            if data["effect_descriptor"]["kind"] == "action_effect_held" {
+                return require(serde_json::from_value::<crate::control_plane::gateway::agent::protocol::ActionEffectResolution>(result.clone()).is_ok(), "invalid action effect resolution");
+            }
             result.as_object().is_some_and(|m| m.keys().all(|k| ["mode", "reason"].contains(&k.as_str())))
                 && result.get("reason").is_none_or(Value::is_string)
                 && result["mode"].as_str().is_some_and(|s| {

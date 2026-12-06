@@ -6,7 +6,8 @@ impl SpeculativeTree {
     pub fn handle_message(&mut self, message: AgentMessage) -> io::Result<Vec<AgentCommand>> {
         match message {
             AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. }
-            | AgentMessage::EffectWriteHeld { .. } => Ok(Vec::new()),
+            | AgentMessage::EffectWriteHeld { .. }
+            | AgentMessage::ActionEffectHeld { .. } => Ok(Vec::new()),
             AgentMessage::UiPromptRequested { .. }
             | AgentMessage::UiPromptCancelled { .. }
             | AgentMessage::UiNotification { .. }
@@ -289,6 +290,7 @@ impl SpeculativeTree {
         use crate::control_plane::policy::PolicyMetric;
         let count = self.metrics.contains(&PolicyMetric::ActionCounts);
         let writes = self.metrics.contains(&PolicyMetric::ActionWrites);
+        let net = self.metrics.contains(&PolicyMetric::ActionNetAccesses);
         let branch = self.branch_mut(&branch_id)?;
         branch.progress.pending_hooks.remove(&action_id);
         if let Some(action) = branch.active_actions.get(&action_id) {
@@ -301,6 +303,10 @@ impl SpeculativeTree {
             if writes && action_kind == ActionKind::ToolExecution {
                 progress.action_writes.get_or_insert_with(Default::default)
                     .record(&action_id, &action.name, evidence.as_ref());
+            }
+            if net && action_kind == ActionKind::ToolExecution && matches!(action.name.as_str(), "bash" | "exec") {
+                progress.action_net_accesses.get_or_insert_with(Default::default)
+                    .record(&action_id, evidence.as_ref().and_then(|v| v.get("action_net_accesses")));
             }
             let is_error = result["is_error"].as_bool().unwrap_or(status == ActionStatus::Failed);
             let summary = json!({"kind":action_kind, "name":action.name, "status":status, "is_error":is_error});

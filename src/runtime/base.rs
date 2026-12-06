@@ -58,8 +58,22 @@ impl BaseRuntime {
     pub fn with_policy(
         id: impl Into<String>,
         connections: Vec<BackendConnection>,
-        policy: BackendPolicy,
+        mut policy: BackendPolicy,
     ) -> Result<Self, BackendError> {
+        let network: Vec<_> = connections.iter().filter_map(|connection| {
+            connection.backend.network_config().map(|config| (&connection.id, config))
+        }).collect();
+        if let [(network_id, config)] = network.as_slice() {
+            for connection in &connections {
+                connection.backend.configure_network(config);
+            }
+            policy.default.retain(|id| id != *network_id);
+            for route in &mut policy.routes {
+                route.backends.retain(|id| id != *network_id);
+            }
+        } else if !network.is_empty() {
+            return Err(BackendError::new("multiple network backends configured"));
+        }
         Self::validate_policy(&policy, connections.iter().map(|entry| entry.id.as_str()))?;
         Ok(Self {
             id: id.into(),
@@ -763,6 +777,12 @@ impl BaseRuntime {
         }
         self.effect_branches.lock().unwrap().insert(context.environment_id.clone(), branch_id.to_owned());
         Ok(())
+    }
+
+    pub(super) fn set_net_signal_sink(&self, sink: Option<super::backends::network::NetSignalSink>) {
+        for connection in &self.connections {
+            connection.backend.set_net_signal_sink(sink.clone());
+        }
     }
 
     pub(super) fn set_first_write_sink(&self, sink: Option<super::backends::filesystem::FirstWriteSink>) {

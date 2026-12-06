@@ -237,3 +237,50 @@ test('branch drain follows an active-operation cancel rejection',async t=>{
     await rejected;
     assert.deepEqual(commands,['execute','cancel','cancel_environment']);
 });
+
+
+test('network terminal waits for a matching action resolution after promotion', {timeout: 5000}, async t => {
+    const root = tempRoot('asc-net-hold-');
+    const address = root + '/command.sock';
+    const reports = new Map();
+    const output = [];
+    const terminals = new Map();
+    const server = createServer(socket => receive(socket, async request => {
+        if (request.command === 'confirm') {
+            await writeExecution(socket, {event:'confirmed'});
+        } else {
+            await writeExecution(socket, {event:'accepted'});
+            await writeExecution(socket, {event:'output', value:request.operation_id});
+            await new Promise(resolve => terminals.set(request.operation_id, resolve));
+            await writeExecution(socket, {event:'terminal', status:'succeeded', exit_code:0,
+                effect_net_blocked:{domain:'net_access', rule_epoch:1}});
+        }
+        socket.end();
+    }));
+    await new Promise(resolve => server.listen(address, resolve));
+    t.after(async () => {
+        await new Promise(resolve => server.close(resolve));
+        await rm(root, {recursive:true, force:true});
+    });
+    const proxy = new AscProxy();
+    proxy.bind('branch', {transport:'unix-json-lines', address, environment_id:'env'});
+    const reported = Promise.withResolvers();
+    proxy.effectReport = async report => {
+        reports.set(report.action_id, report);
+        if (reports.size === 2) reported.resolve();
+    };
+    const run = id => proxy.execute('branch', id, '', {}, {}, undefined, value => output.push(value), 'exec');
+    const first = run('first');
+    const second = run('second');
+    while (terminals.size !== 2) await new Promise(resolve => setImmediate(resolve));
+    proxy.releaseWriteResults('branch', 1);
+    for (const finish of terminals.values()) finish();
+    await reported.promise;
+    proxy.resolveActionEffect('branch', 'first', 1, {decision:'deliver'});
+    proxy.resolveActionEffect('branch', 'second', 0, {decision:'deliver', override_output:{exit_code:7}});
+    assert.deepEqual(await second, {exit_code:7});
+    assert.deepEqual(output, []);
+    proxy.resolveActionEffect('branch', 'first', 0, {decision:'discard'});
+    await assert.rejects(first, /discarded/);
+    assert.deepEqual(output, []);
+});

@@ -401,6 +401,34 @@ impl SpeculationCoordinator {
         })))
     }
 
+    pub(super) fn held_action_input(
+        tree: &SpeculativeTree, policy: &CompiledPolicy, branch_id: &str, descriptor: Value,
+    ) -> Option<PolicyInput> {
+        let branch = tree.branches.get(branch_id)?;
+        let rule = branch.chance_id.as_deref().and_then(|id| tree.chance(id).ok())
+            .and_then(|chance| chance.rule_name.as_deref());
+        if !policy.effect_rules(rule, Default::default()).0.custom {
+            return None;
+        }
+        Some(PolicyInput::new(tree, Decision::Effect, Some(branch_id), rule,
+            json!({"effect_descriptor":descriptor,"context":{"branch_id":branch_id}})))
+    }
+
+    pub(super) fn resolve_held_action(
+        &self, policy: &CompiledPolicy, engine: &PolicyEngine, input: Option<PolicyInput>,
+    ) -> crate::control_plane::gateway::agent::protocol::ActionEffectResolution {
+        use crate::control_plane::gateway::agent::protocol::ActionEffectResolution;
+        let Some(mut input) = input else { return ActionEffectResolution::Discard };
+        match self.evaluate(engine, policy, &mut input)
+            .and_then(|output| serde_json::from_value(output).map_err(io::Error::other)) {
+            Ok(resolution) => resolution,
+            Err(error) => {
+                tracing::warn!(%error, "Policy did not resolve a held network action");
+                ActionEffectResolution::Discard
+            }
+        }
+    }
+
     fn perform_before_action(&self, policy: &CompiledPolicy, engine: &PolicyEngine, input: BeforeActionInput) -> io::Result<BeforeActionOutcome> {
         use BeforeActionOutcome::*;
         let BeforeActionInput { request, extent, extent_stop, admit, effect, depth, candidate } = input;

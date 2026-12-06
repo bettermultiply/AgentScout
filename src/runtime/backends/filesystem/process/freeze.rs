@@ -139,6 +139,9 @@ impl Processes {
 
     pub fn cleanup(&self, environment_id: &str) -> Result<(), BackendError> {
         self.stop(environment_id)?;
+        if let Some(network) = self.network.get() {
+            network.release(environment_id).map_err(error)?;
+        }
         if let Some(root) = &self.cgroup_root {
             let path = root.join(sanitize(environment_id));
             if path.join("cgroup.kill").exists() {

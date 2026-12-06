@@ -458,8 +458,9 @@ impl Command<'_> {
         self,
         result: Result<Message, BackendError>,
         cancel: &CancelHandle,
+        force_abort: bool,
     ) -> Result<Message, BackendError> {
-        self.finalize(result, cancel).unwrap_or_else(|err| {
+        self.finalize(result, cancel, force_abort).unwrap_or_else(|err| {
             Err(
                 BackendError::new(format!("command cgroup {}: {err}", self.path.display()))
                     .with_remaining(vec![self.path.display().to_string()]),
@@ -471,6 +472,7 @@ impl Command<'_> {
         &self,
         mut result: Result<Message, BackendError>,
         cancel: &CancelHandle,
+        force_abort: bool,
     ) -> io::Result<Result<Message, BackendError>> {
         let maps = self.active.maps;
         let deadline = Instant::now() + CLEANUP_TIMEOUT;
@@ -483,7 +485,7 @@ impl Command<'_> {
                 .deadline
                 .take()
                 .is_some_and(|deadline| Instant::now() >= deadline);
-            result.is_err()
+            force_abort || result.is_err()
                 || cancel.is_cancelled()
                 || command.timed_out
                 || maps.state(self.key)?.deny_killed != 0

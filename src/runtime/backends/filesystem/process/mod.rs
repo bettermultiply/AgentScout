@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicU64;
 use crate::runtime::backend::{BackendContext, BackendError};
 use crate::runtime::launch_plan::LaunchFragment;
 use crate::runtime::process::ProcessCgroupManager;
+use crate::runtime::backends::network::{NetworkBackend, NetworkConfig};
 
 struct HolderProcess {
     child: Child,
@@ -35,7 +36,8 @@ static NEXT_PROCESS_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Processes {
     // Drop the cgroup owner before detaching interception hooks.
-    manager: Option<ProcessCgroupManager>,
+    manager: Mutex<Option<ProcessCgroupManager>>,
+    pub(super) network: std::sync::OnceLock<NetworkBackend>,
     pub(super) intercept: Option<super::intercept::Instance>,
     pub(super) holder_extension: LaunchFragment,
     freeze: FreezeMechanism,
@@ -66,19 +68,43 @@ impl Processes {
         };
         let mut processes = Self::empty(freeze, root);
         processes.intercept = Some(super::intercept::Instance::new(&mut manager, usable));
-        processes.manager = Some(manager);
+        processes.manager = Mutex::new(Some(manager));
         Ok(processes)
     }
 
     fn empty(freeze: FreezeMechanism, cgroup_root: Option<PathBuf>) -> Self {
         Self {
-            manager: None,
+            manager: Mutex::new(None),
+            network: Default::default(),
             intercept: None,
             holder_extension: LaunchFragment::default(),
             freeze,
             cgroup_root,
             processes: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn configure_network(&self, config: &NetworkConfig) {
+        let mut manager = self.manager.lock().unwrap();
+        if self.network.get().is_none()
+            && let Some(manager) = manager.as_mut().filter(|manager| manager.interception_ready())
+        {
+            match NetworkBackend::install(manager, config) {
+                Ok(network) => { let _ = self.network.set(network); }
+                Err(error) => tracing::debug!(%error, "network interception unavailable"),
+            }
+        }
+    }
+
+    pub(super) fn bind_network(
+        &self, id: &str, epoch: u64, rules: &crate::protocol::contract::DomainEffectRules,
+    ) -> Result<(), BackendError> {
+        if let Some(network) = self.network.get()
+            && let Some(group) = self.cgroup_path(id)?
+        {
+            network.bind(id, &group, epoch, rules.net_access.as_ref()).map_err(error)?;
+        }
+        Ok(())
     }
 
     pub fn is_running(&self, environment_id: &str) -> Result<bool, BackendError> {
@@ -260,7 +286,7 @@ impl Drop for Processes {
             }
         }
         self.stop_all();
-        if self.manager.is_none()
+        if self.manager.get_mut().is_ok_and(|manager| manager.is_none())
             && let Some(root) = &self.cgroup_root
         {
             let _ = fs::remove_dir(root);

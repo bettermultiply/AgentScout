@@ -25,17 +25,21 @@ fn main() {
     let out = env::var_os("OUT_DIR").unwrap();
     let out = Path::new(&out);
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
-        let source = "src/runtime/backends/filesystem/intercept/bpf/fs_lsm.bpf.c";
-        println!("cargo:rerun-if-changed={source}");
         println!("cargo:rustc-link-lib=bpf");
-        let status = Command::new("/usr/bin/clang")
-            .args([
-                "-O2", "-g", "-target", "bpf", "-mcpu=v3", "-c", source, "-o",
-            ])
-            .arg(out.join("fs_lsm.bpf.o"))
-            .status()
-            .expect("run clang for filesystem LSM");
-        assert!(status.success(), "compile filesystem LSM");
+        for source in [
+            "src/runtime/backends/filesystem/intercept/bpf/fs_lsm.bpf.c",
+            "src/runtime/backends/network/bpf/net_redirect.bpf.c",
+        ] {
+            println!("cargo:rerun-if-changed={source}");
+            let name = Path::new(source).file_name().unwrap().to_string_lossy();
+            let object = name.strip_suffix(".c").unwrap();
+            let status = Command::new("/usr/bin/clang")
+                .args(["-O2", "-g", "-target", "bpf", "-mcpu=v3", "-c", source, "-o"])
+                .arg(out.join(format!("{object}.o")))
+                .status()
+                .expect("run clang for Runtime BPF programs");
+            assert!(status.success(), "compile {source}");
+        }
     }
     fs::write(
         out.join("policy_sources.rs"),
