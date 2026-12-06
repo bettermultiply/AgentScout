@@ -142,7 +142,7 @@ impl Processes {
         if let Some(root) = &self.cgroup_root {
             let path = root.join(sanitize(environment_id));
             if path.join("cgroup.kill").exists() {
-                super::super::intercept::cgroup::remove_tree(&path).map_err(error)?;
+                crate::runtime::process::cgroup::remove_tree(&path).map_err(error)?;
             } else {
                 for leaf in ["holder", "cmds", "bg", ""] {
                     match fs::remove_dir(path.join(leaf)) {

@@ -11,6 +11,7 @@ pub mod capabilities;
 pub mod environment;
 #[doc(hidden)]
 pub mod holder_control;
+pub mod process;
 mod executable_backend;
 pub mod execution_wire;
 mod identity;

@@ -4,10 +4,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::selection::BackendConnection;
 use crate::protocol::contract::{RuntimeCapabilities, RuntimeTool};
 
-pub(super) fn has_fs_intercept<'a>(connections: impl IntoIterator<Item = &'a BackendConnection>) -> bool {
-    let mut connections = connections.into_iter().peekable();
-    connections.peek().is_some()
-        && connections.all(|connection| connection.backend.capabilities().effect_protection.fs_intercept)
+pub(super) fn route_supports<'a>(
+    ids: &[String],
+    connections: &'a [BackendConnection],
+    supports: impl Fn(&'a BackendConnection) -> bool,
+) -> bool {
+    !ids.is_empty()
+        && ids.iter().all(|id| connections.iter().find(|connection| &connection.id == id)
+            .is_some_and(&supports))
 }
 
 pub(super) fn merged_capabilities(connections: &[BackendConnection]) -> RuntimeCapabilities {

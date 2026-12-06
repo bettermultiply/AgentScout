@@ -1,6 +1,48 @@
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::runtime::backend::{BackendError, CancelHandle};
+
+pub(super) fn admit(
+    socket: &UnixStream,
+    path: &Path,
+    cancel: &CancelHandle,
+    register: impl FnOnce() -> io::Result<()>,
+) -> Result<(), BackendError> {
+    let io_error = |error: io::Error| BackendError::new(error.to_string());
+    socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(io_error)?;
+    let mut ready = [0];
+    (&*socket).read_exact(&mut ready).map_err(io_error)?;
+    if ready != [1] {
+        return Err(BackendError::new("invalid command admission readiness"));
+    }
+    let (host, holder) = UnixStream::pair().map_err(io_error)?;
+    enable(&host).map_err(io_error)?;
+    host.set_read_timeout(Some(Duration::from_millis(20))).map_err(io_error)?;
+    crate::runtime::holder_control::send(socket, &holder).map_err(io_error)?;
+    drop(holder);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let child = loop {
+        if cancel.is_cancelled() {
+            return Err(BackendError::interrupted());
+        }
+        match pid(&host) {
+            Ok(pid) => break pid,
+            Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                && Instant::now() < deadline => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    };
+    std::fs::write(path.join("cgroup.procs"), child.to_string()).map_err(io_error)?;
+    register().map_err(io_error)?;
+    if cancel.is_cancelled() {
+        return Err(BackendError::interrupted());
+    }
+    (&host).write_all(&[1]).map_err(io_error)
+}
 
 pub fn enable(socket: &UnixStream) -> io::Result<()> {
     let enabled: libc::c_int = 1;

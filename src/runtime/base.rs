@@ -781,9 +781,17 @@ impl BaseRuntime {
                 .map(|route| &route.backends))
             .filter(|ids| !ids.is_empty())
             .collect();
-        capabilities.effect_protection.fs_intercept = !routes.is_empty()
-            && routes.iter().all(|ids| super::capabilities::has_fs_intercept(self.connections.iter()
-                .filter(|connection| ids.contains(&connection.id))));
+        let all_routes_support = |supports: fn(&BackendConnection) -> bool| {
+            !routes.is_empty() && routes.iter().all(|ids| {
+                super::capabilities::route_supports(ids, &self.connections, supports)
+            })
+        };
+        capabilities.effect_protection.fs_intercept = all_routes_support(|connection| {
+            connection.backend.capabilities().effect_protection.fs_intercept
+        });
+        capabilities.effect_protection.net_intercept = all_routes_support(|connection| {
+            connection.backend.capabilities().effect_protection.net_intercept
+        });
         capabilities
     }
 

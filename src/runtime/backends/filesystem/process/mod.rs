@@ -16,6 +16,7 @@ use std::sync::atomic::AtomicU64;
 
 use crate::runtime::backend::{BackendContext, BackendError};
 use crate::runtime::launch_plan::LaunchFragment;
+use crate::runtime::process::ProcessCgroupManager;
 
 struct HolderProcess {
     child: Child,
@@ -33,7 +34,10 @@ struct HolderProcess {
 static NEXT_PROCESS_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Processes {
+    // Drop the cgroup owner before detaching interception hooks.
+    manager: Option<ProcessCgroupManager>,
     pub(super) intercept: Option<super::intercept::Instance>,
+    pub(super) holder_extension: LaunchFragment,
     freeze: FreezeMechanism,
     cgroup_root: Option<PathBuf>,
     processes: Mutex<HashMap<String, HolderProcess>>,
@@ -52,26 +56,25 @@ impl Processes {
         Self::empty(freeze, cgroup_root)
     }
 
-    pub(super) fn with_instance(intercept: super::intercept::Instance) -> Self {
-        let root = intercept
-            .root()
-            .filter(|path| path.join("cgroup.freeze").exists());
+    pub(super) fn with_instance(state: &std::path::Path, usable: bool) -> Result<Self, BackendError> {
+        let mut manager = ProcessCgroupManager::new(state).map_err(error)?;
+        let root = manager.root.clone().filter(|path| path.join("cgroup.freeze").exists());
         let freeze = if root.is_some() {
             FreezeMechanism::Cgroup
         } else {
             FreezeMechanism::ProcessGroup
         };
-        Self {
-            intercept: Some(intercept),
-            freeze,
-            cgroup_root: root,
-            processes: Mutex::default(),
-        }
+        let mut processes = Self::empty(freeze, root);
+        processes.intercept = Some(super::intercept::Instance::new(&mut manager, usable));
+        processes.manager = Some(manager);
+        Ok(processes)
     }
 
     fn empty(freeze: FreezeMechanism, cgroup_root: Option<PathBuf>) -> Self {
         Self {
+            manager: None,
             intercept: None,
+            holder_extension: LaunchFragment::default(),
             freeze,
             cgroup_root,
             processes: Mutex::new(HashMap::new()),
@@ -106,12 +109,8 @@ impl Processes {
         let Some(environment) = processes.get(id).and_then(|p| p.cgroup_path.as_ref()) else {
             return Ok(None);
         };
-        if !environment.join("cgroup.kill").exists() {
-            return Ok(None);
-        }
-        let path = environment.join("cmds").join(format!("cmd-{command}"));
-        fs::create_dir(&path).map_err(error)?;
-        Ok(Some((path, environment.join("bg"))))
+        crate::runtime::process::ProcessCgroupManager::prepare_command(environment, command)
+            .map_err(error)
     }
 
     pub fn request(&self, id: &str) -> Result<std::os::unix::net::UnixStream, BackendError> {
@@ -261,7 +260,7 @@ impl Drop for Processes {
             }
         }
         self.stop_all();
-        if self.intercept.is_none()
+        if self.manager.is_none()
             && let Some(root) = &self.cgroup_root
         {
             let _ = fs::remove_dir(root);
