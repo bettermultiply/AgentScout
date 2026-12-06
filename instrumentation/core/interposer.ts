@@ -2,7 +2,9 @@ import { ActionHold, BranchGate } from './waits.ts';
 
 const allowed = {kind: 'allow'} as const;
 type Split = {kind: 'split_execute'; prefix: string; separator: string; verification: string};
-type Reply = Split | {kind: 'suspended'};
+type Reply = Split | {kind: 'suspended' | 'simulate'};
+type Simulation = {op_id: string; adapter_id: string; result: unknown};
+type Disposition = typeof allowed | Split | {kind: 'simulated'; simulation: Simulation};
 type Filter = {kind?: string; names?: string | readonly string[]};
 type Rule = {
     name: string;
@@ -32,9 +34,10 @@ type Options = {
     taskId: string;
     report: (message: Record<string, unknown>) => Promise<void>;
     now?: () => number;
+    simulate?: (point: ExecutionPoint) => Promise<Simulation>;
 };
 
-export function createInterposer({taskId, report, now = Date.now}: Options) {
+export function createInterposer({taskId, report, simulate, now = Date.now}: Options) {
     const tables = new Map<string, FilterTable>();
     // The control plane selects this binding in StartCandidate. It is not execution progress.
     const candidateRules = new Map<string, Rule | undefined>();
@@ -82,6 +85,9 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
                                 actions.release(branch, id, {kind: 'suspended'});
                             }
                             return;
+                        case 'simulate':
+                            actions.release(branch, id, {kind: 'simulate'});
+                            return;
                         case 'split_execute':
                             actions.release(branch, id, {kind: 'split_execute', prefix: outcome.prefix,
                                 separator: outcome.separator, verification: outcome.verification});
@@ -116,7 +122,7 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
             }
         },
 
-        async beforeAction(point: ExecutionPoint): Promise<typeof allowed | Split> {
+        async beforeAction(point: ExecutionPoint): Promise<Disposition> {
             return beforeAction(point);
         },
 
@@ -126,7 +132,7 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
         },
     };
 
-    async function beforeAction(point: ExecutionPoint): Promise<typeof allowed | Split> {
+    async function beforeAction(point: ExecutionPoint): Promise<Disposition> {
             const {branch, actionId, actionKind, signal, name} = point;
             const tool = actionKind === 'tool_execution';
             const scope = tool ? 'tool' : 'model';
@@ -148,6 +154,19 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
             const declared = rule && Object.hasOwn(rule.tools, name) ? rule.tools[name] : undefined;
             const effect = tool && rule !== undefined && Boolean(rule.block_detail || (declared ?? (rule.custom ? undefined : rule.default)) !== 'allow');
             const allowSplitPrefix = point.allowSplitPrefix === true && admit;
+            const simulateAction = async (): Promise<Disposition> => {
+                try {
+                    if (!simulate) throw Error('Runtime simulation unavailable');
+                    return {kind: 'simulated', simulation: await simulate(point)};
+                } catch (error) {
+                    signal?.throwIfAborted();
+                    gate.block(branch, 'effect_gate', undefined, 'tool');
+                    actions.remove(branch, actionId);
+                    await report({message: 'branch_suspended', branch_id: branch, reason: 'effect_gate', detail: String(error)});
+                    return beforeAction(point);
+                }
+            };
+            if (!previous && !extent && !rule?.block_detail && tool && declared === 'simulate') return simulateAction();
             if (!previous && !admit && !collectYield && !extent && !effect && !allowSplitPrefix) return allowed;
             const outcome = await actions.wait(branch, actionId, actionKind, signal, () => report({
                 message: 'before_action_request', task_id: taskId, policy_digest: table?.digest,
@@ -158,7 +177,8 @@ export function createInterposer({taskId, report, now = Date.now}: Options) {
                 timestamp_ms: now(),
             }));
             await gate.waitUntilClear(branch, signal, scope);
-            if (outcome?.kind === 'suspended') {
+            if (outcome?.kind === 'simulate') return simulateAction();
+            if (outcome && outcome.kind !== 'split_execute') {
                 actions.remove(branch, actionId);
                 return beforeAction(point);
             }

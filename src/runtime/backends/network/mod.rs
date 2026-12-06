@@ -1,10 +1,8 @@
 mod http;
 mod kernel;
 mod proxy;
-mod simulate;
 mod tls;
-
-pub use simulate::{NetRequest, NetSimulator, SimulatableRegistry, SimulatedResponse};
+use crate::runtime::eec::Coordinator;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -37,7 +35,7 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct NetworkConfig {
     resolvers: Vec<IpAddr>,
     #[serde(skip)]
-    pub simulators: SimulatableRegistry,
+    pub eec: Arc<Coordinator>,
 }
 
 pub(crate) struct Interceptor {
@@ -47,7 +45,6 @@ pub(crate) struct Interceptor {
     stop: Option<oneshot::Sender<()>>,
     worker: Option<JoinHandle<()>>,
     ca: Arc<tls::Ca>,
-    registry: Arc<SimulatableRegistry>,
 }
 
 #[derive(Default)]
@@ -161,7 +158,7 @@ impl Interceptor {
         state_directory: &Path,
     ) -> io::Result<Self> {
         let ca = Arc::new(tls::Ca::new(state_directory)?);
-        let registry = Arc::new(config.simulators.clone());
+        let registry = config.eec.clone();
         let (hooks, maps, listeners) = Maps::install(manager, &config.resolvers)?;
         let state = Arc::new(Mutex::new(State::default()));
         let (stop, stopped) = oneshot::channel();
@@ -204,7 +201,6 @@ impl Interceptor {
             stop: Some(stop),
             worker: Some(worker),
             ca,
-            registry,
         })
     }
 
@@ -216,10 +212,6 @@ impl Interceptor {
         self.worker
             .as_ref()
             .is_some_and(|worker| !worker.is_finished())
-    }
-
-    pub(crate) fn eec(&self) -> bool {
-        self.ready() && self.registry.entries().next().is_some()
     }
 
     pub(crate) fn bind(
@@ -413,7 +405,7 @@ fn accept(
     maps: Maps,
     shared: &Arc<Mutex<State>>,
     ca: &Arc<tls::Ca>,
-    registry: &Arc<SimulatableRegistry>,
+    registry: &Arc<Coordinator>,
     requests: &Arc<Semaphore>,
 ) -> io::Result<()> {
     let (client, _) = listener.accept()?;

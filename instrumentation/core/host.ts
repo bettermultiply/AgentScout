@@ -22,6 +22,7 @@ export type ModelCompleteRequest = { provider: string; model: string; prompt: st
 export interface ProductDriver {
     models(required: readonly string[]): Promise<string[]>;
     completeModel(request: ModelCompleteRequest, signal: AbortSignal): Promise<string>;
+    replayEffect?(branch: string, operation: string, tool: string, args: unknown, signal: AbortSignal): Promise<void>;
     capabilities: Record<string, boolean>;
     sessionReference(): SessionReference | undefined;
     handle(command: Command): Promise<void>;
@@ -129,7 +130,8 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
         return sent;
     }
 
-    const access = createInterposer({taskId, report});
+    const access = createInterposer({taskId, report, simulate: ({branch, actionId, name, arguments: args, signal}) =>
+        ascProxy.simulateTool(branch, actionId, name, args, signal)});
     ascProxy.effectReport = async event => {
         if (event.message === 'effect_write_held') access.gate.block(event.branch_id as string, 'effect_write_held');
         if (event.message === 'action_effect_held') ascProxy.requireControl();
@@ -247,6 +249,18 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
             await report({message: 'agent_ready', agent_id: agentId, session: driver.sessionReference()});
             // Keep the socket open for pending writes on clean EOF.
             for await (const wire of ascProxy.messages()) {
+                if (wire.kind === 'replay_effect') {
+                    const {request_id, branch_id, op_id, tool, arguments: args} = wire.payload;
+                    track((async () => {
+                        let error = null;
+                        try {
+                            if (!driver.replayEffect) throw Error('Host tool replay unsupported');
+                            await driver.replayEffect(branch_id, op_id, tool, args, AbortSignal.timeout(29_000));
+                        } catch (cause) { error = String(cause); }
+                        await ascProxy.send({kind: 'replay_effect_result', payload: {request_id, error}});
+                    })());
+                    continue;
+                }
                 if (wire.kind === 'model_complete') {
                     const {request_id, provider, model, prompt, max_tokens, timeout_ms} = wire.payload;
                     if (!Number.isSafeInteger(request_id) || request_id <= 0 || typeof provider !== 'string'

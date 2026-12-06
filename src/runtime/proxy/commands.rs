@@ -14,6 +14,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 enum Request {
+    SimulateTool {
+        operation_id: String,
+        environment_id: String,
+        tool: String,
+        arguments: Value,
+    },
     CancelEnvironment {
         operation_id: String,
         environment_id: String,
@@ -635,6 +641,7 @@ fn serve(
             environment_id,
             ..
         }
+        | Request::SimulateTool { operation_id, environment_id, .. }
         | Request::CancelEnvironment {
             operation_id,
             environment_id,
@@ -669,6 +676,21 @@ fn serve(
         return reject(&mut stream, &"Runtime is shutting down");
     }
     match request {
+        Request::SimulateTool { tool, arguments, .. } => {
+            let result = runtime.control([key.0.as_str()], crate::runtime::coordination::Control::Exclusive)
+                .map_err(std::io::Error::other).and_then(|_guard| {
+                    if runtime.state(&key.0) != Some(EnvironmentState::Available) {
+                        return Err(std::io::Error::other("Environment is not available"));
+                    }
+                    runtime.eec().simulate(&key.0, crate::runtime::eec::Invocation::Tool {
+                        action_id: key.1, tool, arguments,
+                    })
+                });
+            match result {
+                Ok(simulation) => send(&mut stream, &json!({"event":"terminal", "simulation":simulation})),
+                Err(error) => reject(&mut stream, &error),
+            }
+        }
         Request::CancelEnvironment { .. } => {
             let context = BackendContext {
                 operation_id: key.1,

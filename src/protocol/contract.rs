@@ -194,6 +194,7 @@ pub enum Operation {
     MaterializeAuthority,
     EstablishEnvironment,
     BindEffectRules { branch_id: String, rules: DomainEffectRules },
+    CommitEffects { receipt: Option<crate::runtime::eec::ReplayReceipt> },
     LaunchAgent {
         agent: AgentLaunch,
     },

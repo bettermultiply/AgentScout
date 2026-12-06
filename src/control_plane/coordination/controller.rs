@@ -28,7 +28,7 @@ pub(super) enum DispatchedOperation {
         environment: String,
         operation: Operation,
     },
-    LegacyPromote { environment: String, branch: String, effect: crate::protocol::contract::DomainEffectRules },
+    LegacyPromote { environment: String, branch: String, effect: crate::protocol::contract::DomainEffectRules, commit: bool },
     Mark {
         environment: String,
         mark_id: String,
@@ -44,6 +44,7 @@ pub(super) enum DispatchedOperation {
     Accept {
         target: String,
         transfer: Result<AcceptanceTransfer, String>,
+        commit: Option<String>,
         effect: Option<(String, crate::protocol::contract::DomainEffectRules)>,
     },
     Evaluate(PolicyInput),
@@ -202,7 +203,7 @@ impl SpeculationCoordinator {
                 call(parent, Operation::ResumeEnvironment)
             }
             ControlOperation::Promote(candidate, Promotion::Suspended(request)) => {
-                Self::prepare_accept(tree, policy, candidate, &request.kind)
+                Self::prepare_accept(tree, policy, candidate, &request.kind, capabilities.effect_protection.eec)
             }
             ControlOperation::Promote(candidate, Promotion::Legacy(_)) => {
                 let source_environment_id = Self::environment_for(tree, candidate)?.to_owned();
@@ -210,6 +211,7 @@ impl SpeculationCoordinator {
                     environment: source_environment_id,
                     branch: candidate.clone(),
                     effect: policy.domain_effect_rules(None),
+                    commit: capabilities.effect_protection.eec && Self::promotes_to_authority(tree, candidate),
                 })
             }
             ControlOperation::Cleanup(branch) => Ok(
@@ -261,10 +263,13 @@ impl SpeculationCoordinator {
             } => super::execution::runtime_call(runtime, &environment, operation)
                 .map(|_| ControlResult::Completed)
                 .map_err(|error| error.to_string()),
-            LegacyPromote { environment, branch, effect } => {
+            LegacyPromote { environment, branch, effect, commit } => {
                 super::execution::runtime_call(runtime, &environment, Operation::AcceptEnvironment {
                     source_environment_id: environment.clone(), full: true, part: None, target_suspended: false,
                 }).map_err(|error| error.to_string())?;
+                if commit && let Some(report) = self.commit_effects(runtime, &environment, &branch) {
+                    return Ok(ControlResult::EffectCommitFailed(report));
+                }
                 runtime.bind_effect_rules(&environment, &branch, effect).map_err(|error| error.to_string())?;
                 Ok(ControlResult::Completed)
             }
@@ -294,7 +299,7 @@ impl SpeculationCoordinator {
                 bind_interception,
                 effect,
             } => Self::perform_establish(runtime, &parent, agent, base, mark_id, bind_interception, effect),
-            Accept { target, transfer, effect } => Self::perform_accept(runtime, &target, transfer, effect),
+            Accept { target, transfer, effect, commit } => self.perform_accept(runtime, &target, transfer, effect, commit),
             Evaluate(input) => self
                 .perform_evaluation(engine, policy, input)
                 .map_err(|error| error.to_string()),
@@ -462,10 +467,10 @@ impl SpeculationCoordinator {
             match mode {
                 EffectMode::Deny => return Ok(Deny { reason: detail.unwrap_or_else(|| "Effect denied by Policy".into()) }),
                 EffectMode::Allow => {},
+                EffectMode::Simulate if rules.eec => return Ok(Simulate),
                 EffectMode::Simulate | EffectMode::Block => {
                     if mode == EffectMode::Simulate {
-                        let unavailable = if rules.eec { "tool simulation is not connected" } else { "Runtime effect simulation unavailable" };
-                        detail = Some(format!("simulate: {unavailable}{}", detail.map_or_else(String::new, |detail| format!(" ({detail})"))));
+                        detail = Some("Runtime has no Service Adapters".into());
                     }
                     return Ok(Suspend { reason: BlockedReason::EffectGate, detail });
                 }
@@ -621,11 +626,19 @@ impl SpeculationCoordinator {
         Ok(ControlResult::Environment(environment, access))
     }
 
+    fn promotes_to_authority(tree: &SpeculativeTree, candidate: &str) -> bool {
+        tree.branch(candidate).ok().is_some_and(|branch| {
+            tree.chance_parent(branch).is_some_and(|parent| tree.authority_branch_id.as_deref() == Some(parent))
+                && !tree.ancestor_assumptions_unresolved(branch)
+        })
+    }
+
     fn prepare_accept(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
         candidate: &str,
         kind: &AcceptanceKind,
+        eec: bool,
     ) -> Result<DispatchedOperation, String> {
         let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
         let parent = tree
@@ -658,6 +671,8 @@ impl SpeculationCoordinator {
         Ok(DispatchedOperation::Accept {
             target: target.into(),
             transfer: transfer(),
+            commit: (eec && matches!(kind, AcceptanceKind::Full) && Self::promotes_to_authority(tree, candidate))
+                .then(|| candidate.into()),
             effect: matches!(kind, AcceptanceKind::Full).then(|| {
                 let parent_rule = tree.branches.get(parent).filter(|branch| branch.role == BranchRole::Candidate)
                     .and_then(|branch| branch.chance_id.as_ref()).and_then(|id| tree.chances.get(id))
@@ -671,11 +686,36 @@ impl SpeculationCoordinator {
         })
     }
 
+    fn commit_effects(&self, runtime: &dyn Runtime, environment: &str, branch: &str) -> Option<crate::runtime::eec::CommitReport> {
+        use crate::runtime::eec::{CommitProgress, CommitReport, ReplayReceipt};
+        let mut receipt: Option<ReplayReceipt> = None;
+        let mut acknowledged_tools = Vec::new();
+        loop {
+            let progress = super::execution::runtime_call(runtime, environment, Operation::CommitEffects { receipt: receipt.take() })
+                .map_err(|error| error.to_string())
+                .and_then(|result| result.output.ok_or_else(|| "Runtime effect commit receipt missing".to_owned()))
+                .and_then(|output| serde_json::from_str::<CommitProgress>(&output.stdout).map_err(|error| error.to_string()));
+            match progress {
+                Err(error) => return Some(CommitReport { committed_ops: acknowledged_tools, failed_op: None, error: Some(error) }),
+                Ok(CommitProgress::Continue) => continue,
+                Ok(CommitProgress::Replay { op_id, tool, arguments }) => {
+                    let replay = self.provider.as_ref().ok_or_else(|| io::Error::other("Host tool replay unavailable"))
+                        .and_then(|channel| channel.replay_effect(branch.into(), op_id.clone(), tool, arguments));
+                    if replay.is_ok() { acknowledged_tools.push(op_id.clone()); }
+                    receipt = Some(ReplayReceipt { op_id, error: replay.err().map(|error| error.to_string()) });
+                }
+                Ok(CommitProgress::Finished { report }) => return report.error.is_some().then_some(report),
+            }
+        }
+    }
+
     fn perform_accept(
+        &self,
         runtime: &dyn Runtime,
         target: &str,
         transfer: Result<AcceptanceTransfer, String>,
         effect: Option<(String, crate::protocol::contract::DomainEffectRules)>,
+        commit: Option<String>,
     ) -> Result<ControlResult, String> {
         let (source, full, part) = match transfer {
             Ok(AcceptanceTransfer::Eligible { source, full, part }) => (source, full, part),
@@ -690,8 +730,9 @@ impl SpeculationCoordinator {
                 ));
             }
         };
-        let result = runtime
-            .accept_suspended(target, source.clone(), full, part.clone())
+        let result = if commit.is_some() {
+            runtime.call(target, Operation::AcceptEnvironment { source_environment_id: source.clone(), full, part: part.clone(), target_suspended: true })
+        } else { runtime.accept_suspended(target, source.clone(), full, part.clone()) }
             .map_err(|error| error.to_string())?;
         match result.status {
             ResultStatus::Completed => {
@@ -725,6 +766,13 @@ impl SpeculationCoordinator {
                 if filesystem.acceptance == Some(Acceptance::Full) && let Some((branch, rules)) = effect {
                     runtime.bind_effect_rules(&result.environment_id, &branch, rules).map_err(|error| error.to_string())?;
                 }
+                if let Some(branch) = &commit {
+                    if filesystem.acceptance == Some(Acceptance::Full)
+                        && let Some(report) = self.commit_effects(runtime, &result.environment_id, branch) {
+                        return Ok(ControlResult::EffectCommitFailed(report));
+                    }
+                    crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target).map_err(|error| error.to_string())?;
+                }
                 let reason = (!filesystem.conflicts.is_empty())
                     .then(|| format!("Filesystem conflicts: {:?}", filesystem.conflicts));
                 Ok(ControlResult::Acceptance(
@@ -736,6 +784,9 @@ impl SpeculationCoordinator {
             ResultStatus::Failed | ResultStatus::Unsupported | ResultStatus::NotApplicable => {
                 if result.filesystem.as_ref().is_some_and(|filesystem| filesystem.confirmation.published || filesystem.acceptance.is_some()) {
                     return Err("Runtime reported a failed acceptance with published state".into());
+                }
+                if commit.is_some() {
+                    crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target).map_err(|error| error.to_string())?;
                 }
                 Ok(ControlResult::Acceptance(None, None, result.reason))
             }

@@ -15,7 +15,7 @@ use tokio::time::{Instant, timeout_at};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use super::http::{MAX_BODY, MAX_HEADER, Request, domain_matches, strip_hop_headers};
-use super::simulate::{NetRequest, SimulatableRegistry};
+use crate::runtime::eec::{Coordinator, HttpResponse, Invocation};
 use super::tls::{self, Ca};
 use super::{DomainEffect, EffectMode, IO_TIMEOUT, State};
 
@@ -28,7 +28,7 @@ pub(super) struct Proxy {
     pub(super) key: u64,
     pub(super) target: SocketAddr,
     pub(super) ca: Arc<Ca>,
-    pub(super) registry: Arc<SimulatableRegistry>,
+    pub(super) registry: Arc<Coordinator>,
     pub(super) requests: Arc<Semaphore>,
 }
 
@@ -203,12 +203,12 @@ impl Proxy {
             self.decide(sni.unwrap_or(&ip), None, false, false, !h2);
             return Err(blocked());
         };
-        let simulator = self.registry.find(info);
+        let matches = self.registry.matches_network(&info.host, &info.method, &info.path);
         let mode = self.decide(
             &info.host,
             Some(&info.method),
             true,
-            simulator.is_some(),
+            matches,
             !h2,
         );
         if mode > EffectMode::Simulate {
@@ -231,20 +231,26 @@ impl Proxy {
             }
             let body = collected.to_bytes();
             if mode == EffectMode::Simulate {
-                let simulator = simulator.unwrap();
-                let (host, method, path) =
-                    (info.host.clone(), info.method.clone(), info.path.clone());
+                let environment = self.shared.lock().unwrap().connections.get(&self.key)
+                    .map(|connection| connection.environment.clone()).ok_or_else(blocked)?;
+                let mut headers: Vec<_> = parts.headers.iter().map(|(name, value)|
+                    (name.to_string(), value.as_bytes().to_vec())).collect();
+                if !parts.headers.contains_key(header::HOST) {
+                    headers.push(("host".into(), info.authority.as_bytes().to_vec()));
+                }
+                let invocation = Invocation::Http {
+                    scheme: if sni.is_some() { "https" } else { "http" },
+                    host: info.host.clone(), port: self.target.port(), target_ip: self.target.ip(), method: info.method.clone(),
+                    path: info.path.clone(), headers, body: body.to_vec(),
+                };
+                let registry = self.registry.clone();
                 let response = tokio::task::spawn_blocking(move || {
                     let _permit = permit;
-                    simulator.simulate(NetRequest {
-                        host: &host,
-                        method: &method,
-                        path: &path,
-                        body: &body,
-                    })
+                    registry.simulate(&environment, invocation)
                 })
                 .await
-                .map_err(io::Error::other)?;
+                .map_err(io::Error::other)?
+                .and_then(|simulation| serde_json::from_value::<HttpResponse>(simulation.result).map_err(io::Error::other));
                 let mut state = self.shared.lock().unwrap();
                 if state.rules(self.key, |_| ()).is_none() {
                     return Err(blocked());
@@ -261,10 +267,12 @@ impl Proxy {
                         true,
                         false,
                     );
-                    return Ok(Response::builder()
-                        .status(response.status)
-                        .header("x-ascout-source", "simulator")
-                        .body(
+                    let mut reply = Response::builder().status(response.status)
+                        .header("x-ascout-source", "simulator");
+                    for (name, value) in response.headers {
+                        reply = reply.header(name, value);
+                    }
+                    return Ok(reply.body(
                             Full::new(Bytes::from(response.body))
                                 .map_err(|never| match never {})
                                 .boxed_unsync(),

@@ -15,7 +15,8 @@ tokio = { version = "1", features = ["rt", "net", "io-util", "time", "macros", "
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustix = { version = "1.1", features = ["fs", "process"] }
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls-native-roots"] }
 serde_json = "1"
 serde_yaml = "0.9"
 yaml-rust2 = "0.10"

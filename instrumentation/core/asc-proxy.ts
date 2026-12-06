@@ -203,6 +203,18 @@ export class AscProxy {
             socket.destroy();
         }
     }
+    async simulateTool(branch: string, action: string, tool: string, args: unknown, signal?: AbortSignal) {
+        await this.ensureEnvironment(branch, signal);
+        const access = this.accesses.get(branch);
+        if (!access) throw Error('Branch execution access missing');
+        const {event} = await this.request(access, action, 'simulate_tool', {tool, arguments: args ?? {}});
+        signal?.throwIfAborted();
+        const value = event.simulation;
+        if (!value || typeof value.op_id !== 'string' || typeof value.adapter_id !== 'string' || !Object.hasOwn(value, 'result')) {
+            throw Error('Invalid Runtime simulation receipt');
+        }
+        return value as {op_id: string; adapter_id: string; result: unknown};
+    }
     async execute(branch:string,operation:string,tool:string,args:unknown,context:unknown,signal?:AbortSignal,output?:(value:any)=>void,environmentOperation?:string){
         if(signal?.aborted)throw Error('Tool cancelled before execution');
         if (!this.accesses.has(branch) || this.closing) await this.ensureEnvironment(branch, signal);

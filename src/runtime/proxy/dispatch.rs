@@ -135,6 +135,20 @@ impl Shared {
                     Err(error) => self.backend_error(request, environment_id, error),
                 }
             }
+            Operation::CommitEffects { receipt } => {
+                let outcome = self.runtime.control([environment_id], crate::runtime::coordination::Control::Drain)
+                    .and_then(|_guard| self.runtime.eec().commit(environment_id, receipt.clone())
+                        .map_err(|error| BackendError::new(error.to_string())));
+                match outcome {
+                    Ok(progress) => {
+                        let mut result = self.success(request, state, can_accept(state));
+                        result.output = Some(CommandOutput { exit_code: 0,
+                            stdout: serde_json::to_string(&progress).unwrap(), stderr: String::new() });
+                        result
+                    }
+                    Err(error) => self.backend_error(request, environment_id, error),
+                }
+            }
             Operation::LaunchAgent { agent } => {
                 self.execute_launch_agent(environment_id, request, state, &context, agent)
             }

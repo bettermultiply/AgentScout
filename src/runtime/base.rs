@@ -26,6 +26,7 @@ pub struct BaseRuntime {
     participants: Mutex<HashMap<String, Vec<String>>>,
     coordination: Arc<Coordination>,
     effect_branches: Mutex<HashMap<String, String>>,
+    eec: Arc<super::eec::Coordinator>,
 }
 
 pub(super) struct ExecutionAdmission {
@@ -52,7 +53,12 @@ impl BaseRuntime {
             agent_supervisor: AgentSupervisor::default(),
             participants: Mutex::new(HashMap::new()),
             effect_branches: Mutex::default(),
+            eec: Arc::default(),
         }
+    }
+
+    pub fn eec(&self) -> &super::eec::Coordinator {
+        &self.eec
     }
 
     pub fn with_policy(
@@ -61,6 +67,7 @@ impl BaseRuntime {
         policy: BackendPolicy,
     ) -> Result<Self, BackendError> {
         Self::validate_policy(&policy, connections.iter().map(|entry| entry.id.as_str()))?;
+        let eec = Arc::new(super::eec::Coordinator::default());
         let mut networks = connections.iter().filter(|connection| connection.backend.network_config().is_some());
         if let Some(network) = networks.next() {
             if networks.next().is_some() {
@@ -71,9 +78,10 @@ impl BaseRuntime {
             {
                 return Err(BackendError::new("network backend cannot be an execution route"));
             }
-            let config = network.backend.network_config().unwrap();
+            let mut config = network.backend.network_config().unwrap().clone();
+            config.eec = eec.clone();
             for connection in &connections {
-                connection.backend.configure_network(config);
+                connection.backend.configure_network(&config);
             }
         }
         Ok(Self {
@@ -86,6 +94,7 @@ impl BaseRuntime {
             agent_supervisor: AgentSupervisor::default(),
             participants: Mutex::new(HashMap::new()),
             effect_branches: Mutex::default(),
+            eec,
         })
     }
 
@@ -303,6 +312,9 @@ impl BaseRuntime {
                 ))
             }
         })();
+        if result.as_ref().is_ok_and(|receipt| receipt.acceptance == Some(Acceptance::Full)) {
+            self.eec.accept(source, &target.environment_id);
+        }
         if !target_suspended
             && let Err(resume) = self.execute_lifecycle_existing(target, BackendOperation::Resume)
         {
@@ -600,9 +612,12 @@ impl BaseRuntime {
                 ));
             }
         }
+        self.eec.fork(context.parent_environment_id.as_deref(), &context.environment_id)
+            .map_err(|error| BackendError::new(error.to_string()))?;
         let ids: Vec<_> = connections.iter().map(|c| c.id.clone()).collect();
         for (index, connection) in connections.iter().enumerate() {
             if let Err(mut error) = call(connection.backend.as_ref()) {
+                self.eec.discard(&context.environment_id);
                 let mut retained = Vec::new();
                 for attempted in connections[..=index].iter().rev() {
                     let state = attempted.backend.state(&context.environment_id);
@@ -649,6 +664,7 @@ impl BaseRuntime {
     pub fn cleanup_environment(&self, context: &BackendContext) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Cleanup)?;
         self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
+        self.eec.discard(&context.environment_id);
         self.cleanup_all(context)?;
         self.effect_branches.lock().unwrap().remove(&context.environment_id);
         Ok(())
@@ -813,8 +829,7 @@ impl BaseRuntime {
         capabilities.effect_protection.net_intercept = all_routes_support(|connection| {
             connection.backend.capabilities().effect_protection.net_intercept
         });
-        capabilities.effect_protection.eec = capabilities.effect_protection.net_intercept
-            && all_routes_support(|connection| connection.backend.capabilities().effect_protection.eec);
+        capabilities.effect_protection.eec = self.eec.available();
         capabilities
     }
 
@@ -1080,7 +1095,9 @@ impl BaseRuntime {
 
     pub fn terminate(&self, context: &BackendContext) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Cleanup)?;
-        self.execute_lifecycle_existing(context, BackendOperation::Terminate)
+        self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
+        self.eec.discard(&context.environment_id);
+        Ok(())
     }
 
     pub fn state(&self, environment_id: &str) -> Option<EnvironmentState> {
@@ -1109,6 +1126,7 @@ impl BaseRuntime {
         let host = self.agent_supervisor.stop();
         self.lifecycle.drain();
         let environments = self.shutdown_connections();
+        self.eec.shutdown();
         match (host, environments) {
             (Ok(()), result) | (result, Ok(())) => result,
             (Err(host), Err(mut environments)) => {

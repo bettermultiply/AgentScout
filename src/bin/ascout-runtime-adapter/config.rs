@@ -97,6 +97,13 @@ pub(super) fn assemble(path: &Path) -> Result<(RuntimeProxy, String), Box<dyn Er
     }
     let registry = Arc::new(registry);
     let runtime = Arc::new(BaseRuntime::from_registry(runtime_id, policy, registry.clone())?);
+    if let Some(adapters) = value.get("service_adapters") {
+        use ascout::runtime::eec::{ServiceAdapterConfig, StdioAdapter};
+        for config in serde_json::from_value::<Vec<ServiceAdapterConfig>>(adapters.clone())? {
+            let adapter = StdioAdapter::spawn(&config)?;
+            runtime.eec().register(config.id, Box::new(adapter))?;
+        }
+    }
     Ok((
         RuntimeProxy {
             adapter_instance,

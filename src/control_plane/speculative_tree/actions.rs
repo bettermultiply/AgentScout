@@ -5,6 +5,7 @@ use crate::control_plane::gateway::agent::protocol::BeforeActionRequest;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BeforeActionOutcome {
     Allow,
+    Simulate,
     Admit { rule_name: String },
     Suspend { reason: BlockedReason, detail: Option<String> },
     Deny { reason: String },
@@ -112,6 +113,7 @@ pub enum ControlResult {
         Option<crate::protocol::contract::ExecutionAccess>,
         Option<String>,
     ),
+    EffectCommitFailed(crate::runtime::eec::CommitReport),
     Rebalance(Vec<(String, String)>),
     Completed,
     Environment(String, Option<crate::protocol::contract::ExecutionAccess>),
@@ -379,6 +381,10 @@ impl SpeculativeTree {
             BeforeActionOutcome::Suspend { reason, detail } => {
                 self.handle_branch_suspended(&branch_id, reason, detail.as_deref())?;
                 json!({"phase":"suspend", "reason":reason, "detail":detail})
+            }
+            BeforeActionOutcome::Simulate => {
+                self.branch_mut(&branch_id)?.progress.pending_hooks.remove(&action_id);
+                json!({"phase":"simulate"})
             }
             BeforeActionOutcome::Deny { reason } => {
                 self.branch_mut(&branch_id)?.progress.pending_hooks.remove(&action_id);
@@ -1643,6 +1649,16 @@ impl SpeculativeTree {
         result: Result<ControlResult, String>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
+        let result = match result {
+            Ok(ControlResult::EffectCommitFailed(report)) => {
+                let reason = serde_json::to_string(&report)?;
+                actions.records.push(json!({"message":"effect_commit_failed", "branch_id":candidate, "report":report}));
+                self.pending_acceptance = None;
+                actions.commands.extend(self.discard_candidate_subtree(&candidate, DiscardedReason::Failed, &reason, true)?);
+                return Err(io::Error::other(reason));
+            }
+            result => result,
+        };
         let metadata = match promotion {
             Promotion::Legacy(record) => record,
             Promotion::Suspended(request) => {

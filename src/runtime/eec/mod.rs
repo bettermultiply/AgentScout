@@ -1,0 +1,565 @@
+//! Branch-local simulation and ordered publication of external effects.
+mod stdio;
+#[cfg(test)]
+mod tests;
+pub use stdio::{ServiceAdapterConfig, StdioAdapter};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    io,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Description {
+    pub tools: Vec<String>,
+    pub network: Vec<NetworkRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkRule {
+    pub domain: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+pub trait ServiceAdapter: Send {
+    fn describe(&mut self) -> io::Result<Description>;
+    fn fork(&mut self, parent: Option<&str>, child: &str) -> io::Result<()>;
+    fn simulate(&mut self, state: &str, op_id: &str, invocation: &Invocation) -> io::Result<Value>;
+    fn commit(&mut self, state: &str) -> io::Result<Vec<String>>;
+    fn discard(&mut self, state: &str) -> io::Result<()>;
+}
+
+#[derive(Clone, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Invocation {
+    Tool {
+        action_id: String,
+        tool: String,
+        arguments: Value,
+    },
+    Http {
+        scheme: &'static str,
+        host: String,
+        port: u16,
+        #[serde(skip)]
+        target_ip: std::net::IpAddr,
+        method: String,
+        path: String,
+        headers: Vec<(String, Vec<u8>)>,
+        body: Vec<u8>,
+    },
+}
+
+#[derive(Clone, Serialize)]
+pub struct Simulation {
+    pub adapter_id: Arc<str>,
+    pub op_id: String,
+    pub result: Value,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HttpResponse {
+    pub status: u16,
+    #[serde(default)]
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+struct Entry {
+    id: Arc<str>,
+    description: Description,
+    adapter: Box<dyn ServiceAdapter>,
+}
+
+#[derive(Clone)]
+struct Recorded {
+    adapter: usize,
+    invocation: Arc<Invocation>,
+    response: Simulation,
+}
+
+struct Branch {
+    id: String,
+    touched: Vec<usize>,
+    ops: Vec<Recorded>,
+    // Only the immediately preceding identical invocation can be reused. Do not
+    // infer purity from HTTP methods or restore cache entries after an error.
+    cached_read: bool,
+    publication: Publication,
+}
+
+#[derive(Default)]
+enum Publication {
+    #[default]
+    Open,
+    Releasing {
+        plans: Vec<usize>,
+        ops: std::collections::VecDeque<usize>,
+        report: CommitReport,
+        pending: Option<String>,
+    },
+    Finished(CommitReport),
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CommitReport {
+    pub committed_ops: Vec<String>,
+    pub failed_op: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum CommitProgress {
+    Continue,
+    Replay {
+        op_id: String,
+        tool: String,
+        arguments: Value,
+    },
+    Finished {
+        report: CommitReport,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReplayReceipt {
+    pub op_id: String,
+    pub error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct Coordinator(Mutex<Registry>);
+
+#[derive(Default)]
+struct Registry {
+    adapters: Vec<Entry>,
+    branches: HashMap<String, Branch>,
+    sequence: u64,
+}
+
+impl Coordinator {
+    pub fn register(&self, id: String, mut adapter: Box<dyn ServiceAdapter>) -> io::Result<()> {
+        let description = adapter.describe()?;
+        let mut registry = self.0.lock().unwrap();
+        if id.is_empty()
+            || registry
+                .adapters
+                .iter()
+                .any(|entry| entry.id.as_ref() == id)
+            || !registry.branches.is_empty()
+        {
+            return Err(io::Error::other(
+                "invalid or late Service Adapter registration",
+            ));
+        }
+        registry.adapters.push(Entry {
+            id: id.into(),
+            description,
+            adapter,
+        });
+        Ok(())
+    }
+
+    pub fn available(&self) -> bool {
+        !self.0.lock().unwrap().adapters.is_empty()
+    }
+
+    pub fn matches_host(&self, host: &str) -> bool {
+        self.0.lock().unwrap().adapters.iter().any(|entry| {
+            entry
+                .description
+                .network
+                .iter()
+                .any(|rule| domain_matches(&rule.domain, host))
+        })
+    }
+
+    pub fn matches_network(&self, host: &str, method: &str, path: &str) -> bool {
+        self.0.lock().unwrap().adapters.iter().any(|entry| {
+            entry
+                .description
+                .network
+                .iter()
+                .any(|rule| rule.matches(host, method, path))
+        })
+    }
+
+    pub fn fork(&self, parent: Option<&str>, env: &str) -> io::Result<()> {
+        let mut registry = self.0.lock().unwrap();
+        let Registry {
+            branches,
+            adapters,
+            sequence,
+        } = &mut *registry;
+        if adapters.is_empty() {
+            return Ok(());
+        }
+        let source = parent
+            .map(|parent| branches.get(parent).ok_or_else(unknown))
+            .transpose()?;
+        if source.is_some_and(|branch| matches!(branch.publication, Publication::Releasing { .. }))
+        {
+            return Err(io::Error::other("effect publication in progress"));
+        }
+        *sequence += 1;
+        let id = format!("state-{sequence}");
+        for index in 0..adapters.len() {
+            if let Err(error) = adapters[index]
+                .adapter
+                .fork(source.map(|branch| branch.id.as_str()), &id)
+            {
+                for entry in &mut adapters[..=index] {
+                    let _ = entry.adapter.discard(&id);
+                }
+                return Err(error);
+            }
+        }
+        let inherited = source.filter(|branch| matches!(branch.publication, Publication::Open));
+        branches.insert(
+            env.into(),
+            Branch {
+                id,
+                touched: inherited.map_or_else(Vec::new, |b| b.touched.clone()),
+                ops: inherited.map_or_else(Vec::new, |b| b.ops.clone()),
+                cached_read: inherited.is_some_and(|b| b.cached_read),
+                publication: Publication::Open,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn accept(&self, source: &str, target: &str) {
+        if source == target {
+            return;
+        }
+        let mut registry = self.0.lock().unwrap();
+        if let Some(winner) = registry.branches.remove(source) {
+            if let Some(previous) = registry.branches.insert(target.into(), winner) {
+                registry.discard_state(&previous.id);
+            }
+        }
+    }
+
+    pub fn discard(&self, env: &str) {
+        let mut registry = self.0.lock().unwrap();
+        if let Some(branch) = registry.branches.remove(env) {
+            registry.discard_state(&branch.id);
+        }
+    }
+
+    pub fn shutdown(&self) {
+        *self.0.lock().unwrap() = Registry::default();
+    }
+
+    pub fn simulate(&self, env: &str, invocation: Invocation) -> io::Result<Simulation> {
+        let mut registry = self.0.lock().unwrap();
+        let Registry {
+            branches,
+            adapters,
+            sequence,
+        } = &mut *registry;
+        let index = adapters
+            .iter()
+            .position(|entry| match &invocation {
+                Invocation::Tool { tool, .. } => entry.description.tools.contains(tool),
+                Invocation::Http {
+                    host, method, path, ..
+                } => entry
+                    .description
+                    .network
+                    .iter()
+                    .any(|rule| rule.matches(host, method, path)),
+            })
+            .ok_or_else(|| io::Error::other("no matching Service Adapter"))?;
+        let branch = branches.get_mut(env).ok_or_else(unknown)?;
+        if !matches!(branch.publication, Publication::Open) {
+            return Err(io::Error::other("effect state is sealed"));
+        }
+        if let Invocation::Tool { action_id, .. } = &invocation {
+            if let Some(op) = branch.ops.iter().rev().find(|op| matches!(op.invocation.as_ref(), Invocation::Tool { action_id: id, .. } if id == action_id)) {
+                return if *op.invocation == invocation { Ok(op.response.clone()) }
+                    else { Err(io::Error::other("conflicting simulated action identity")) };
+            }
+        }
+        let read = match &invocation {
+            Invocation::Http {
+                host, method, path, ..
+            } if method == "GET" || method == "HEAD" => adapters[index]
+                .description
+                .network
+                .iter()
+                .find(|rule| rule.matches(host, method, path))
+                .is_some_and(|rule| rule.read_only),
+            _ => false,
+        };
+        if read
+            && branch.cached_read
+            && let Some(op) = branch.ops.last()
+            && *op.invocation == invocation
+        {
+            return Ok(op.response.clone());
+        }
+        branch.cached_read = false;
+        *sequence += 1;
+        let op_id = format!("op-{sequence}");
+        let entry = &mut adapters[index];
+        if !branch.touched.contains(&index) {
+            branch.touched.push(index);
+        }
+        let result = entry.adapter.simulate(&branch.id, &op_id, &invocation)?;
+        if matches!(invocation, Invocation::Http { .. }) {
+            validate_http(&result)?;
+        }
+        let response = Simulation {
+            adapter_id: entry.id.clone(),
+            op_id,
+            result,
+        };
+        branch.ops.push(Recorded {
+            adapter: index,
+            invocation: Arc::new(invocation),
+            response: response.clone(),
+        });
+        branch.cached_read = read;
+        Ok(response)
+    }
+
+    pub fn commit(&self, env: &str, receipt: Option<ReplayReceipt>) -> io::Result<CommitProgress> {
+        let mut registry = self.0.lock().unwrap();
+        let Registry {
+            branches, adapters, ..
+        } = &mut *registry;
+        let Some(branch) = branches.get_mut(env) else {
+            return if adapters.is_empty() {
+                Ok(CommitProgress::Finished {
+                    report: CommitReport::default(),
+                })
+            } else {
+                Err(unknown())
+            };
+        };
+        branch.commit(adapters, receipt)
+    }
+}
+
+impl Branch {
+    fn commit(
+        &mut self,
+        adapters: &mut [Entry],
+        receipt: Option<ReplayReceipt>,
+    ) -> io::Result<CommitProgress> {
+        if let Publication::Finished(report) = &self.publication {
+            return Ok(CommitProgress::Finished {
+                report: report.clone(),
+            });
+        }
+        if matches!(self.publication, Publication::Open) && receipt.is_none() {
+            self.publication = Publication::Releasing {
+                plans: self.touched.iter().rev().copied().collect(),
+                ops: Default::default(),
+                report: Default::default(),
+                pending: None,
+            };
+        }
+        let Publication::Releasing {
+            plans,
+            ops,
+            report,
+            pending,
+        } = &mut self.publication
+        else {
+            return Err(io::Error::other("unexpected release receipt"));
+        };
+        match (pending.as_ref(), receipt) {
+            (Some(id), Some(receipt)) if *id == receipt.op_id => {
+                *pending = None;
+                if let Some(error) = receipt.error {
+                    report.failed_op = Some(receipt.op_id);
+                    report.error = Some(error);
+                } else {
+                    report.committed_ops.push(receipt.op_id);
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(io::Error::other(
+                    "release receipt does not match pending operation",
+                ));
+            }
+        }
+        while report.error.is_none() {
+            if let Some(index) = ops.pop_front() {
+                let op = &self.ops[index];
+                let op_id = op.response.op_id.clone();
+                match op.invocation.as_ref() {
+                    Invocation::Tool {
+                        tool, arguments, ..
+                    } => {
+                        *pending = Some(op_id.clone());
+                        return Ok(CommitProgress::Replay {
+                            op_id,
+                            tool: tool.clone(),
+                            arguments: arguments.clone(),
+                        });
+                    }
+                    invocation => match release_http(invocation) {
+                        Ok(()) => {
+                            report.committed_ops.push(op_id);
+                            return Ok(CommitProgress::Continue);
+                        }
+                        Err(error) => {
+                            report.failed_op = Some(op_id);
+                            report.error = Some(error.to_string());
+                        }
+                    },
+                }
+            } else if let Some(index) = plans.pop() {
+                let entry = &mut adapters[index];
+                let plan = entry.adapter.commit(&self.id).and_then(|ids| {
+                    let mut seen = std::collections::HashSet::new();
+                    ids.into_iter()
+                        .map(|id| {
+                            self.ops
+                                .iter()
+                                .position(|op| op.adapter == index && op.response.op_id == id)
+                                .filter(|op| seen.insert(*op))
+                                .ok_or_else(|| io::Error::other("invalid commit operation list"))
+                        })
+                        .collect::<io::Result<_>>()
+                });
+                match plan {
+                    Ok(plan) => *ops = plan,
+                    Err(error) => report.error = Some(format!("{}: {error}", entry.id)),
+                }
+            } else {
+                break;
+            }
+        }
+        let report = report.clone();
+        self.ops.clear();
+        self.publication = Publication::Finished(report.clone());
+        Ok(CommitProgress::Finished { report })
+    }
+}
+
+impl Registry {
+    fn discard_state(&mut self, id: &str) {
+        for entry in &mut self.adapters {
+            if let Err(error) = entry.adapter.discard(id) {
+                tracing::warn!(adapter = %entry.id, %error, "Service Adapter discard failed");
+            }
+        }
+    }
+}
+
+impl NetworkRule {
+    fn matches(&self, host: &str, method: &str, path: &str) -> bool {
+        domain_matches(&self.domain, host)
+            && self.method == method
+            && self.path == path.split('?').next().unwrap_or(path)
+    }
+}
+
+fn domain_matches(domain: &str, host: &str) -> bool {
+    domain == host
+        || domain.strip_prefix("*.").is_some_and(|suffix| {
+            host.strip_suffix(suffix)
+                .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+}
+
+fn unknown() -> io::Error {
+    io::Error::other("unknown effect Environment")
+}
+
+fn validate_http(value: &Value) -> io::Result<()> {
+    let result: HttpResponse = serde_json::from_value(value.clone()).map_err(io::Error::other)?;
+    if !(200..=599).contains(&result.status) || result.body.len() > 8 * 1024 * 1024 {
+        return Err(io::Error::other("invalid simulated HTTP status or body"));
+    }
+    for (name, value) in result.headers {
+        hyper::header::HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?;
+        hyper::header::HeaderValue::from_str(&value).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+fn release_http(invocation: &Invocation) -> io::Result<()> {
+    let Invocation::Http {
+        scheme,
+        host,
+        port,
+        target_ip,
+        method,
+        path,
+        headers,
+        body,
+    } = invocation
+    else {
+        unreachable!()
+    };
+    let destination = std::net::SocketAddr::new(*target_ip, *port);
+    if let Ok(literal) = host.parse::<std::net::IpAddr>()
+        && literal != *target_ip
+    {
+        return Err(io::Error::other(
+            "HTTP authority does not match original destination",
+        ));
+    }
+    let client = reqwest::blocking::Client::builder()
+        .resolve(host, destination)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .retry(reqwest::retry::never())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|_| io::Error::other("HTTP release client unavailable"))?;
+    let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(io::Error::other)?;
+    let authority = if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    let mut request = client
+        .request(method, format!("{scheme}://{authority}{path}"))
+        .body(body.clone());
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_slice());
+    }
+    let response = request
+        .send()
+        .map_err(|_| io::Error::other("HTTP release transport failed"))?;
+    if !response.status().is_success() {
+        return Err(io::Error::other(format!(
+            "HTTP release returned {}",
+            response.status()
+        )));
+    }
+    Ok(())
+}
+
+fn adapter_invocation(invocation: &Invocation) -> Value {
+    let mut value = json!(invocation);
+    if let Invocation::Http { headers, .. } = invocation {
+        value["headers"] = json!(
+            headers
+                .iter()
+                .filter(|(name, _)| !matches!(
+                    name.as_str(),
+                    "authorization" | "proxy-authorization" | "cookie"
+                ))
+                .collect::<Vec<_>>()
+        );
+    }
+    value
+}

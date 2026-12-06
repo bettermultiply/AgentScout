@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import {rm} from 'node:fs/promises';
 import {AscProxy} from '../instrumentation/core/asc-proxy.ts';
+import {createInterposer} from '../instrumentation/core/interposer.ts';
 import {createHost} from '../instrumentation/core/host.ts';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
 
@@ -56,6 +57,47 @@ test('Agent host completes a Policy model request with a 128 KiB prompt', {timeo
     });
     assert.equal(status, 0);
     assert.deepEqual(replies, [{request_id: 1, text: 'ok'}]);
+});
+
+test('static simulation binds on demand and adapter miss parks without executing the tool', {timeout: 5000}, async t => {
+    const root = tempRoot('asc-sim-');
+    const path = root + '/execution.sock';
+    const requests = [], events = [];
+    const server = createServer(socket => {
+        void receive(socket, async request => {
+            requests.push(request);
+            if (request.tool === 'missing') await writeExecution(socket, {event: 'rejected', reason: 'no adapter'});
+            else await writeExecution(socket, {event: 'terminal', simulation: {adapter_id: 'fixture', op_id: 'op-1', result: {value: 42}}});
+            socket.end();
+        });
+    });
+    await new Promise(resolve => server.listen(path, resolve));
+    t.after(async () => {
+        await new Promise(resolve => server.close(resolve));
+        await rm(root, {recursive: true, force: true});
+    });
+    let bindings = 0;
+    const proxy = new AscProxy(async branch => {
+        bindings++;
+        proxy.completeBinding(branch, {address: path, environment_id: 'env', transport: 'unix-json-lines'});
+    });
+    proxy.start('candidate', undefined, true);
+    const hook = createInterposer({taskId: 'task', report: async event => { events.push(event); },
+        simulate: p => proxy.simulateTool(p.branch, p.actionId, p.name, p.arguments, p.signal)});
+    await hook.control({command: 'local_policy', branch_id: 'candidate', policy_digest: 'fixture', rules: [],
+        effect: {tools: {get: 'simulate', missing: 'simulate'}, default: 'deny', custom: false}});
+    const point = {branch: 'candidate', actionKind: 'tool_execution', actionId: 'action', name: 'get', arguments: {id: 7}, admit: false};
+    assert.deepEqual(await hook.beforeAction(point), {kind: 'simulated', simulation: {adapter_id: 'fixture', op_id: 'op-1', result: {value: 42}}});
+    assert.equal(bindings, 1);
+    assert.equal(events.length, 0);
+    const controller = new AbortController();
+    const denied = hook.beforeAction({...point, name: 'missing', signal: controller.signal});
+    const rejection = assert.rejects(denied, /test complete/);
+    while (!hook.gate.has('candidate', 'effect_gate')) await new Promise(resolve => setImmediate(resolve));
+    assert.equal(events[0].reason, 'effect_gate');
+    assert.deepEqual(requests.map(request => request.command), ['simulate_tool', 'simulate_tool']);
+    controller.abort(Error('test complete'));
+    await rejection;
 });
 
 async function receive(socket, callback){
