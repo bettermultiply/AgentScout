@@ -135,6 +135,8 @@ const socketPath = args.shift();
 const agentId = args.shift() ?? 'agent';
 const taskId = process.env.ASCOUT_TASK_ID ?? '';
 const executionResults=new Map();
+const simulatedTools = new Map();
+const realToolExecutors = new WeakMap();
 type ToolReuse = {
     source_action_id: string;
     target_action_id: string;
@@ -258,7 +260,7 @@ async function stopSession(branch) {
     acceptanceInputs.delete(branch);
     partialDeliveries.delete(branch);
     tree.stop(branch);
-    for (const records of [checkpoints, reusedToolResults, executionResults]) {
+    for (const records of [checkpoints, reusedToolResults, executionResults, simulatedTools]) {
         for (const id of records.keys()) if (JSON.parse(id)[0] === branch) records.delete(id);
     }
 }
@@ -597,6 +599,22 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         parkedModels.delete(branch);
     }
 }
+function installSimulationResult(branch, tool) {
+    if (!tool || realToolExecutors.has(tool)) return;
+    const execute = tool.execute.bind(tool);
+    realToolExecutors.set(tool, execute);
+    tool.execute = async (operation, args, signal, ...rest) => {
+        const actionKey = key(branch, operation);
+        const simulation = simulatedTools.get(actionKey);
+        if (!simulation) return execute(operation, args, signal, ...rest);
+        simulatedTools.delete(actionKey);
+        signal?.throwIfAborted();
+        const {result, adapter_id, op_id} = simulation;
+        executionResults.set(actionKey, {result, evidence: {simulated: true, adapter_id, op_id}});
+        return Array.isArray(result?.content) ? result : {content: [{type: 'text', text: text(result)}], details: undefined, structuredContent: result};
+    };
+}
+
 function install(session,branch) {
     const before=session.agent.beforeToolCall, after=session.agent.afterToolCall;
     session.agent.beforeToolCall=async(context,signal)=>{
@@ -640,7 +658,7 @@ function install(session,branch) {
         const allowSplitPrefix = branch === authority && context.toolCall.name === 'bash' && !reusedToolResults.has(hookKey)
             && context.assistantMessage.content.filter(part => part.type === 'toolCall').length === 1
             && typeof args?.command === 'string' && /[;\n]|&&/.test(args.command);
-        const disposition = await access.beforeAction(point(args, allowSplitPrefix));
+        let disposition = await access.beforeAction(point(args, allowSplitPrefix));
         if (disposition.kind === 'split_execute') {
             actions.remove(branch, context.toolCall.id);
             const split = disposition;
@@ -666,9 +684,15 @@ function install(session,branch) {
                 bash = {terminal: bashResult(output + (error instanceof Error ? error.message : String(error)))};
             }
             checkpoints.get(hookKey).toolAdmitted = false;
-            if (!bash.terminal) await access.beforeAction(point(args));
+            if (!bash.terminal) disposition = await access.beforeAction(point(args));
         }
         await executionBoundary(branch, signal, 'tool');
+        if (disposition.kind === 'simulated') {
+            const tool = context.context.tools?.find(tool => tool.name === context.toolCall.name);
+            if (!tool) throw Error('Simulated tool is not present in the current tool loadout');
+            installSimulationResult(branch, tool);
+            simulatedTools.set(hookKey, disposition.simulation);
+        }
         const toolCheckpoint=prepareCheckpoint();
         checkpoints.get(hookKey).bash = bash;
         actions.remove(branch, context.toolCall.id);
@@ -677,11 +701,13 @@ function install(session,branch) {
         } catch(error) {
             actions.remove(branch, context.toolCall.id);
             executionResults.delete(hookKey);
+            simulatedTools.delete(hookKey);
             throw error;
         }
     };
     session.agent.afterToolCall=async(context,signal)=>{
         const resultKey = key(branch,context.toolCall.id);
+        simulatedTools.delete(resultKey);
         const previous=reusedToolResults.has(resultKey) ? undefined : await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
         const details=previous?.details??context.result.details;
@@ -1251,6 +1277,15 @@ const driver: ProductDriver = {
             const slash = id.indexOf('/');
             return modelRuntime.getModel(id.slice(0, slash), id.slice(slash + 1)) !== undefined;
         });
+    },
+    async replayEffect(branch, operation, name, args, signal) {
+        const tool = sessions.get(branch)?.agent.state.tools.find(tool => tool.name === name);
+        if (!tool || filesystemToolSelection.tools.includes(name)) throw Error('Replay requires a real host tool');
+        signal.throwIfAborted();
+        const execute = realToolExecutors.get(tool) ?? tool.execute.bind(tool);
+        const result = await execute(operation, args, signal);
+        signal.throwIfAborted();
+        if (result?.isError) throw Error('Host tool reported a replay error');
     },
     async completeModel(request, signal) {
         const model = modelRuntime.getModel(request.provider, request.model);

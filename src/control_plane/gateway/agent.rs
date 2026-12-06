@@ -75,6 +75,7 @@ impl Listener {
             channel: Arc::new(Channel {
                 writer: Mutex::new(stream.try_clone()?),
                 pending: Mutex::new(Some(HashMap::new())),
+                replays: Mutex::new(Some(HashMap::new())),
                 next_request: AtomicU64::new(1),
             }),
             stream,
@@ -215,11 +216,18 @@ impl Connection {
                         }
                         continue;
                     }
+                    Ok(Some(AgentWireMessage::ReplayEffectResult { request_id, error })) => {
+                        if let Some(sender) = channel.replays.lock().unwrap().as_mut().and_then(|p| p.remove(&request_id)) {
+                            let _ = sender.send(error);
+                        }
+                        continue;
+                    }
                     Ok(Some(
                         AgentWireMessage::Command(_)
                         | AgentWireMessage::Delivery { .. }
                         | AgentWireMessage::ModelComplete { .. }
-                        | AgentWireMessage::ModelCancel { .. },
+                        | AgentWireMessage::ModelCancel { .. }
+                        | AgentWireMessage::ReplayEffect { .. },
                     )) => Err(io::Error::other("Agent sent a control-plane command")),
                     Ok(None) => Ok(None),
                     Err(error) => Err(error),
@@ -230,6 +238,7 @@ impl Connection {
                 }
             }
             channel.pending.lock().unwrap().take();
+            channel.replays.lock().unwrap().take();
         }));
         Ok(())
     }
@@ -261,6 +270,7 @@ type PendingModels = HashMap<u64, mpsc::Sender<Option<String>>>;
 pub(crate) struct Channel {
     writer: Mutex<UnixStream>,
     pending: Mutex<Option<PendingModels>>,
+    replays: Mutex<Option<PendingModels>>,
     next_request: AtomicU64,
 }
 
@@ -270,6 +280,22 @@ impl Channel {
         transport::write_message(&mut *writer, message).inspect_err(|_| {
             let _ = writer.shutdown(std::net::Shutdown::Both);
         })
+    }
+
+    pub(crate) fn replay_effect(&self, branch_id: String, op_id: String, tool: String, arguments: serde_json::Value) -> io::Result<()> {
+        let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = mpsc::channel();
+        let disconnected = || io::Error::other("Host tool replay disconnected");
+        self.replays.lock().unwrap().as_mut().ok_or_else(disconnected)?.insert(request_id, sender);
+        let result = self.send(&AgentWireMessage::ReplayEffect { request_id, branch_id, op_id, tool, arguments })
+            .and_then(|()| match receiver.recv_timeout(Duration::from_secs(30)) {
+                Ok(None) => Ok(()),
+                Ok(Some(error)) => Err(io::Error::other(error)),
+                Err(mpsc::RecvTimeoutError::Timeout) => Err(io::Error::new(io::ErrorKind::TimedOut, "Host tool replay outcome unknown")),
+                Err(mpsc::RecvTimeoutError::Disconnected) => Err(disconnected()),
+            });
+        if let Some(pending) = self.replays.lock().unwrap().as_mut() { pending.remove(&request_id); }
+        result
     }
 
     pub(crate) fn complete(

@@ -105,8 +105,8 @@ ${source(root)}
     exited.catch(() => {});
     return {root, executionPath, child, exited, messages, stderr: () => stderr,
         end: () => client.end(),
-        send(payload) {
-            const body = Buffer.from(JSON.stringify({kind: 'command', payload}));
+        send(payload, kind = 'command') {
+            const body = Buffer.from(JSON.stringify({kind, payload}));
             const header = Buffer.alloc(4);
             header.writeUInt32BE(body.length);
             client.write(Buffer.concat([header, body]));

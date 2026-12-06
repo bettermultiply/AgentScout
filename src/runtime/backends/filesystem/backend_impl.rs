@@ -140,7 +140,7 @@ impl Backend for FilesystemBackend {
                 fs_cow: self.usable,
                 fs_intercept: self.fs_intercept(),
                 net_intercept: self.process.network.get().is_some_and(crate::runtime::backends::network::Interceptor::ready),
-                eec: self.process.network.get().is_some_and(crate::runtime::backends::network::Interceptor::eec),
+                eec: false,
             },
             tools: Vec::new(),
             features: Vec::new(),

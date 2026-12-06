@@ -41,7 +41,27 @@
 
 ## 4. 外部效果能力差距
 
-Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。全局握手保守核验所有可达执行路由的文件和网络拦截能力。执行期网络拦截覆盖接入 cgroup 准入的 holder `exec`。内置模拟注册表默认为空，`eec` 为 `false`。缺少相应能力时由 `EffectGate` 门控受限调用。[效果管理设计](../design/effect-management.md)
+Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。全局握手保守核验所有可达执行路由的文件和网络拦截能力。执行期网络拦截覆盖接入 cgroup 准入的 holder `exec`。注册 Service Adapter 后，Runtime 声明 `eec: true`；网络拦截仍需要独立的 `net_intercept` 能力。[效果管理设计](../design/effect-management.md)
+
+### Service Adapter 配置
+
+在 Runtime 配置的顶层设置 `service_adapters`，例如：
+
+```json
+{"service_adapters":[{"id":"orders","command":"python3","args":["/opt/ascout/orders.py"],"timeout_ms":1000}]}
+```
+
+每个进程使用标准输入和输出交换一行一个 JSON-RPC 2.0 请求及响应。Linux 进程以清空的环境（仅设置 `PATH`）启动，禁止创建 socket。配置的程序仍须是可信本地代码，不得读入或保存真实凭证。工具实参直接传给模拟器，不应包含凭证；使用宿主工具的认证配置。HTTP 常见认证头仅保存在 Runtime 内，不发给模拟器。
+
+| 方法 | `params` | `result` |
+|---|---|---|
+| `describe` | `{}` | `{tools: [...], network: [{domain, method, path, read_only?}]}` |
+| `fork` | `{parent_state, child_state}`，根环境的 `parent_state` 为 `null` | `null` |
+| `simulate` | `{state, op_id, invocation}` | 工具结果，或 HTTP `{status, headers, body}` |
+| `commit` | `{state}` | `{commit_ops: [...]}`，仅列出须真实执行的请求 |
+| `discard` | `{state}` | `null` |
+
+HTTP 路径规则匹配不含查询串的路径；请求仍保留查询串。HTTP 头是键值对数组；请求头的值及响应体用字节数组表示，响应头的值为字符串。只有声明 `read_only` 的 `GET`/`HEAD` 可以复用未变更状态上的相同模拟结果。超时、进程退出或无效响应使模拟失败，不自动重启 Adapter，不重试真实请求。
 
 ### 执行期文件拦截
 

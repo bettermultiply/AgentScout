@@ -131,25 +131,33 @@ with socket.socket(family, socket.SOCK_STREAM) as sock:
     command.status().unwrap()
 }
 
+fn mock_registry(path: &str, request: &'static [u8], response: &'static [u8]) -> Coordinator {
+    use crate::runtime::eec::{Description, Invocation, ServiceAdapter};
+    struct Mock { path: String, request: &'static [u8], response: &'static [u8] }
+    impl ServiceAdapter for Mock {
+        fn describe(&mut self) -> io::Result<Description> {
+            Ok(serde_json::from_value(json!({"network":[{"domain":"simulation.test","method":"POST","path":self.path}]}))?)
+        }
+        fn fork(&mut self, _: Option<&str>, _: &str) -> io::Result<()> { Ok(()) }
+        fn simulate(&mut self, _: &str, _: &str, invocation: &Invocation) -> io::Result<Value> {
+            let Invocation::Http { body, .. } = invocation else { panic!("expected HTTP") };
+            assert_eq!(body, self.request);
+            Ok(json!({"status":202,"body":self.response}))
+        }
+        fn commit(&mut self, _: &str) -> io::Result<Vec<String>> { Ok(Vec::new()) }
+        fn discard(&mut self, _: &str) -> io::Result<()> { Ok(()) }
+    }
+    let registry = Coordinator::default();
+    registry.register("fixture".into(), Box::new(Mock { path: path.into(), request, response })).unwrap();
+    registry.fork(None, "env").unwrap();
+    registry
+}
+
 #[test]
 fn simulated_tls_request_uses_local_certificate_and_never_connects_upstream() {
     use rustls::pki_types::pem::PemObject;
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
-
-    struct Mock;
-    impl NetSimulator for Mock {
-        fn simulate(&self, request: NetRequest<'_>) -> io::Result<SimulatedResponse> {
-            assert_eq!(
-                (request.host, request.method, request.path, request.body),
-                ("simulation.test", "POST", "/v1/check", b"data".as_slice())
-            );
-            Ok(SimulatedResponse {
-                status: 202,
-                body: b"mock-result".to_vec(),
-            })
-        }
-    }
 
     let state_dir = tempfile::tempdir().unwrap();
     let ca = tls::Ca::new(state_dir.path()).unwrap();
@@ -180,19 +188,7 @@ fn simulated_tls_request_uses_local_certificate_and_never_connects_upstream() {
     .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-    let mut registry = SimulatableRegistry::default();
-    registry
-        .register("*.TEST", "POST", "/v1", Arc::new(Mock))
-        .unwrap();
-    assert!(
-        registry
-            .register("simulation.test", "POST", "/v1/check", Arc::new(Mock))
-            .is_err()
-    );
-    assert_eq!(
-        registry.entries().collect::<Vec<_>>(),
-        [("*.test", "POST", "/v1")]
-    );
+    let registry = mock_registry("/v1/check", b"data", b"mock-result");
     let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     target.set_nonblocking(true).unwrap();
     let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
@@ -289,17 +285,6 @@ async fn multiplexed_h2_tls_only_sends_allowed_stream_upstream() {
     use tokio::net::{TcpListener, TcpStream};
     use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-    struct Mock;
-    impl NetSimulator for Mock {
-        fn simulate(&self, request: NetRequest<'_>) -> io::Result<SimulatedResponse> {
-            assert_eq!(request.body, b"private");
-            Ok(SimulatedResponse {
-                status: 202,
-                body: b"local".to_vec(),
-            })
-        }
-    }
-
     tokio::time::timeout(IO_TIMEOUT * 2, async {
         let directory = tempfile::tempdir().unwrap();
         let mut ca = tls::Ca::new(directory.path()).unwrap();
@@ -325,10 +310,7 @@ async fn multiplexed_h2_tls_only_sends_allowed_stream_upstream() {
         ca.client = Arc::new(config);
         let client_config = ca.client.clone();
         let upstream_config = ca.server("simulation.test").unwrap();
-        let mut registry = SimulatableRegistry::default();
-        registry
-            .register("simulation.test", "POST", "/simulate", Arc::new(Mock))
-            .unwrap();
+        let registry = mock_registry("/simulate", b"private", b"local");
         let target = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let client = TcpStream::connect(local.local_addr().unwrap())

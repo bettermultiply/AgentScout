@@ -563,6 +563,8 @@ pub enum AgentWireMessage {
         trace_context: Option<crate::telemetry::Carrier>,
     },
     ModelCancel { request_id: u64 },
+    ReplayEffect { request_id: u64, branch_id: String, op_id: String, tool: String, arguments: Value },
+    ReplayEffectResult { request_id: u64, error: Option<String> },
     ModelResult { request_id: u64, text: Option<String> },
     Message(AgentMessage),
 }
