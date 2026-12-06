@@ -58,23 +58,24 @@ impl BaseRuntime {
     pub fn with_policy(
         id: impl Into<String>,
         connections: Vec<BackendConnection>,
-        mut policy: BackendPolicy,
+        policy: BackendPolicy,
     ) -> Result<Self, BackendError> {
-        let network: Vec<_> = connections.iter().filter_map(|connection| {
-            connection.backend.network_config().map(|config| (&connection.id, config))
-        }).collect();
-        if let [(network_id, config)] = network.as_slice() {
+        Self::validate_policy(&policy, connections.iter().map(|entry| entry.id.as_str()))?;
+        let mut networks = connections.iter().filter(|connection| connection.backend.network_config().is_some());
+        if let Some(network) = networks.next() {
+            if networks.next().is_some() {
+                return Err(BackendError::new("multiple network backends configured"));
+            }
+            if policy.default.contains(&network.id)
+                || policy.routes.iter().any(|route| route.backends.contains(&network.id))
+            {
+                return Err(BackendError::new("network backend cannot be an execution route"));
+            }
+            let config = network.backend.network_config().unwrap();
             for connection in &connections {
                 connection.backend.configure_network(config);
             }
-            policy.default.retain(|id| id != *network_id);
-            for route in &mut policy.routes {
-                route.backends.retain(|id| id != *network_id);
-            }
-        } else if !network.is_empty() {
-            return Err(BackendError::new("multiple network backends configured"));
         }
-        Self::validate_policy(&policy, connections.iter().map(|entry| entry.id.as_str()))?;
         Ok(Self {
             id: id.into(),
             connections,
@@ -812,6 +813,8 @@ impl BaseRuntime {
         capabilities.effect_protection.net_intercept = all_routes_support(|connection| {
             connection.backend.capabilities().effect_protection.net_intercept
         });
+        capabilities.effect_protection.eec = capabilities.effect_protection.net_intercept
+            && all_routes_support(|connection| connection.backend.capabilities().effect_protection.eec);
         capabilities
     }
 

@@ -51,6 +51,7 @@ AScout 文档以 [心智模型](mental-model.md) 为唯一概念根文档，按�
 - [接入独立可执行的 backend](development/executable-backend.md)：独立可执行程序接口规范
 - [文件系统 Backend 当前实现状态](fs-backend/current-state.md)：Overlay/Btrfs 数据面、性能实测与复跑命令
 - [文件系统执行期拦截与观测](fs-backend/fs-intercept.md)：文件写入规则、写入观测与结果交付
+- [网络执行期拦截与观测](net-backend/net-intercept.md)：TCP 引流、UDP 策略、TLS、模拟与动作交付
 - [文件系统 Backend 部署建议](fs-backend/deployment.md)：状态目录挂载要求、布局选择与验证
 - [Authority 物化](fs-backend/materialize-proposal.md)：增量写回、路径安全与权限位支持边界
 - [高权限验证](fs-backend/priv-check.md)：`scripts/priv-check.sh` 特权检查说明

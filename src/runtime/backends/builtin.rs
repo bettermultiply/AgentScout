@@ -36,9 +36,9 @@ pub fn resolve(kind: &str, config: &Value) -> Result<BackendImplementation, Box<
                 )
             }
             "network" => {
-                interfaces.clear();
+                interfaces = vec![BackendInterface::Network];
                 let config: super::network::NetworkConfig = serde_json::from_value(config.clone())?;
-                (RuntimeCapabilities::default(), Arc::new(move || Ok(Arc::new(config.clone()) as _)))
+                (RuntimeCapabilities::default(), Arc::new(move || Ok(Arc::new(super::network::NetworkBackend(config.clone())) as _)))
             }
             "filesystem" => {
                 interfaces.push(Filesystem);

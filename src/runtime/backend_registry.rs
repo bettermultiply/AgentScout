@@ -10,6 +10,7 @@ use crate::protocol::contract::RuntimeCapabilities;
 pub enum BackendInterface {
     Environment,
     Filesystem,
+    Network,
 }
 
 /// An implementation declaration and an instance constructor. Resolving a

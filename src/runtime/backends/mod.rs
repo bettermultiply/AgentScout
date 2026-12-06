@@ -5,4 +5,4 @@ pub mod filesystem;
 pub mod firecracker;
 pub mod nle;
 
-pub(crate) mod network;
+pub mod network;

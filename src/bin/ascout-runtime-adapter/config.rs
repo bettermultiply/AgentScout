@@ -30,7 +30,7 @@ pub(super) fn assemble(path: &Path) -> Result<(RuntimeProxy, String), Box<dyn Er
         registry.register(id, implementation, required)?;
         Ok::<(), Box<dyn Error>>(())
     };
-    use BackendInterface::{Environment, Filesystem};
+    use BackendInterface::{Environment, Filesystem, Network};
     let legacy_filesystem_only =
         value.get("backends").is_none() && value["backend"].as_str() == Some("filesystem");
     let runtime_id = if value.get("backends").is_some() {
@@ -49,14 +49,16 @@ pub(super) fn assemble(path: &Path) -> Result<(RuntimeProxy, String), Box<dyn Er
             return Err("runtime config backends must not be empty".into());
         }
         for entry in entries {
+            let kind = required_string(entry, "type")?;
+            let interface = if kind == "network" { Network } else { Environment };
             register(
                 required_string(entry, "id")?,
-                required_string(entry, "type")?,
+                kind,
                 entry
                     .get("config")
                     .ok_or("runtime backend entry missing config")?,
                 Some(entry),
-                &[Environment],
+                &[interface],
             )?;
         }
         match value.get("policy") {

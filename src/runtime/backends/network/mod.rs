@@ -1,8 +1,14 @@
+mod http;
 mod kernel;
+mod proxy;
+mod simulate;
+mod tls;
+
+pub use simulate::{NetRequest, NetSimulator, SimulatableRegistry, SimulatedResponse};
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -28,14 +34,18 @@ const IO_TIMEOUT: Duration = Duration::from_secs(5);
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
     resolvers: Vec<IpAddr>,
+    #[serde(skip)]
+    pub simulators: SimulatableRegistry,
 }
 
-pub(crate) struct NetworkBackend {
+pub(crate) struct Interceptor {
     _hooks: Mutex<Lsm>,
     maps: Maps,
     state: Arc<Mutex<State>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
+    ca: Arc<tls::Ca>,
+    registry: Arc<SimulatableRegistry>,
 }
 
 #[derive(Default)]
@@ -148,24 +158,29 @@ impl Command {
     }
 }
 
-impl NetworkBackend {
+impl Interceptor {
     pub(crate) fn install(
         manager: &mut ProcessCgroupManager,
         config: &NetworkConfig,
+        state_directory: &Path,
     ) -> io::Result<Self> {
+        let ca = Arc::new(tls::Ca::new(state_directory)?);
+        let registry = Arc::new(config.simulators.clone());
         let (hooks, maps, listeners) = Maps::install(manager, &config.resolvers)?;
         let state = Arc::new(Mutex::new(State::default()));
         let stop = Arc::new(AtomicBool::new(false));
         let worker = {
             let state = state.clone();
             let stop = stop.clone();
+            let ca = ca.clone();
+            let registry = registry.clone();
             thread::Builder::new()
                 .name("ascout-network".into())
                 .spawn(move || {
                     while !stop.load(Ordering::Acquire) {
                         for listener in &listeners {
                             for _ in 0..MAX_CONNECTIONS {
-                                if accept(listener, maps, &state).is_err() {
+                                if accept(listener, maps, &state, &ca, &registry).is_err() {
                                     break;
                                 }
                             }
@@ -181,7 +196,23 @@ impl NetworkBackend {
             state,
             stop,
             worker: Some(worker),
+            ca,
+            registry,
         })
+    }
+
+    pub(crate) fn holder_fragment(&self) -> crate::runtime::launch_plan::LaunchFragment {
+        self.ca.holder_fragment()
+    }
+
+    pub(crate) fn ready(&self) -> bool {
+        self.worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+    }
+
+    pub(crate) fn eec(&self) -> bool {
+        self.ready() && self.registry.entries().next().is_some()
     }
 
     pub(crate) fn bind(
@@ -198,6 +229,13 @@ impl NetworkBackend {
         let background = cgroup::id(&group.join("bg"))?;
         let mode = match rules {
             DomainEffect::Mode(EffectMode::Deny) => 2,
+            DomainEffect::Conditional(ref rules)
+                if rules.iter().any(|rule| {
+                    rule.mode == EffectMode::Deny && rule.domain.is_none() && rule.method.is_none()
+                }) =>
+            {
+                2
+            }
             _ if rules.upper_bound() == EffectMode::Allow => 0,
             _ => 1,
         };
@@ -326,7 +364,7 @@ impl NetworkBackend {
     }
 }
 
-impl Drop for NetworkBackend {
+impl Drop for Interceptor {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
@@ -365,7 +403,13 @@ fn poll_denied(maps: Maps, state: &mut State) {
     }
 }
 
-fn accept(listener: &TcpListener, maps: Maps, shared: &Arc<Mutex<State>>) -> io::Result<()> {
+fn accept(
+    listener: &TcpListener,
+    maps: Maps,
+    shared: &Arc<Mutex<State>>,
+    ca: &Arc<tls::Ca>,
+    registry: &Arc<SimulatableRegistry>,
+) -> io::Result<()> {
     let (client, _) = listener.accept()?;
     let Ok((group, target)) = maps.original(&client) else {
         return Ok(());
@@ -407,10 +451,12 @@ fn accept(listener: &TcpListener, maps: Maps, shared: &Arc<Mutex<State>>) -> io:
         key
     };
     let state = shared.clone();
+    let ca = ca.clone();
+    let registry = registry.clone();
     if let Err(error) = thread::Builder::new()
         .name("ascout-network-connection".into())
         .spawn(move || {
-            let _ = forward(&state, key, client, target);
+            let _ = proxy::forward(&state, key, client, target, &ca, &registry);
             state.lock().unwrap().connections.remove(&key);
         })
     {
@@ -420,73 +466,61 @@ fn accept(listener: &TcpListener, maps: Maps, shared: &Arc<Mutex<State>>) -> io:
     Ok(())
 }
 
-fn forward(
-    shared: &Mutex<State>,
-    key: u64,
-    client: TcpStream,
-    target: SocketAddr,
-) -> io::Result<()> {
-    let host = target.ip().to_string();
-    {
-        let mut state = shared.lock().unwrap();
-        let connection = &state.connections[&key];
+impl State {
+    fn rules<T>(&self, key: u64, read: impl FnOnce(&DomainEffect) -> T) -> Option<T> {
+        let connection = self
+            .connections
+            .get(&key)
+            .filter(|connection| !connection.closed)?;
+        let environment = self.environments.get(&connection.environment)?;
+        Some(read(&environment.rules))
+    }
+
+    fn observe(
+        &mut self,
+        key: u64,
+        mode: EffectMode,
+        host: &str,
+        port: u16,
+        method: Option<&str>,
+        simulated: bool,
+    ) {
+        let connection = self.connections.get_mut(&key).unwrap();
         if connection.closed {
-            return Ok(());
+            return;
         }
-        let sink = state.sink.clone();
-        let environment = state
-            .environments
-            .get(&connection.environment)
-            .ok_or_else(|| io::Error::other("network environment released"))?;
-        let mode = environment.rules.upper_bound();
-        let epoch = environment.epoch;
-        let group = connection.command;
-        if mode != EffectMode::Allow {
-            state.connections.get_mut(&key).unwrap().close();
+        let epoch = self.environments[&connection.environment].epoch;
+        if mode > EffectMode::Simulate {
+            connection.close();
         }
-        if let Some(command) = group.and_then(|group| state.commands.get_mut(&group)) {
-            command.record(&host, target.port(), None, false);
-            command.observe(sink.as_ref(), epoch);
-            if mode != EffectMode::Allow {
+        if let Some(command) = connection
+            .command
+            .and_then(|group| self.commands.get_mut(&group))
+        {
+            command.record(host, port, method, simulated);
+            command.observe(self.sink.as_ref(), epoch);
+            if mode > EffectMode::Simulate {
                 command.terminate(
-                    sink.as_ref(),
+                    self.sink.as_ref(),
                     mode,
                     epoch,
-                    Some(&host),
-                    Some(target.port()),
-                    None,
+                    Some(host),
+                    Some(port),
+                    method,
                 );
             }
         }
-        if mode != EffectMode::Allow {
-            return Ok(());
-        }
     }
-    let upstream = TcpStream::connect_timeout(&target, IO_TIMEOUT)?;
-    let mut state = shared.lock().unwrap();
-    let connection = state.connections.get_mut(&key).unwrap();
-    if connection.closed {
-        return Ok(());
-    }
-    connection.upstream = Some(upstream.try_clone()?);
-    drop(state);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            let _ = io::copy(&mut &client, &mut &upstream);
-            let _ = upstream.shutdown(Shutdown::Write);
-        });
-        let result = io::copy(&mut &upstream, &mut &client);
-        let _ = client.shutdown(Shutdown::Both);
-        result.map(|_| ())
-    })
 }
 
-impl crate::runtime::backend::Backend for NetworkConfig {
+pub(crate) struct NetworkBackend(pub NetworkConfig);
+
+impl crate::runtime::backend::Backend for NetworkBackend {
     fn backend_id(&self) -> &str {
         "network"
     }
-    fn network_config(&self) -> Option<&Self> {
-        Some(self)
+    fn network_config(&self) -> Option<&NetworkConfig> {
+        Some(&self.0)
     }
     fn acceptance_state_is_shared(&self) -> bool {
         true

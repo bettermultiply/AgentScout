@@ -97,7 +97,7 @@ impl Maps {
         let hooks = Lsm::attach_cgroup(
             include_bytes!(concat!(env!("OUT_DIR"), "/net_redirect.bpf.o")),
             &root,
-            5,
+            6,
         )?;
         let ports = hooks.map_fd(c"proxy_ports")?;
         for (index, listener) in listeners.iter().enumerate() {

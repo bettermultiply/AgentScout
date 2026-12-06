@@ -17,7 +17,7 @@ use std::sync::atomic::AtomicU64;
 use crate::runtime::backend::{BackendContext, BackendError};
 use crate::runtime::launch_plan::LaunchFragment;
 use crate::runtime::process::ProcessCgroupManager;
-use crate::runtime::backends::network::{NetworkBackend, NetworkConfig};
+use crate::runtime::backends::network::{Interceptor, NetworkConfig};
 
 struct HolderProcess {
     child: Child,
@@ -37,9 +37,9 @@ static NEXT_PROCESS_ID: AtomicU64 = AtomicU64::new(1);
 pub struct Processes {
     // Drop the cgroup owner before detaching interception hooks.
     manager: Mutex<Option<ProcessCgroupManager>>,
-    pub(super) network: std::sync::OnceLock<NetworkBackend>,
+    pub(super) network: std::sync::OnceLock<Interceptor>,
     pub(super) intercept: Option<super::intercept::Instance>,
-    pub(super) holder_extension: LaunchFragment,
+    state_directory: Option<PathBuf>,
     freeze: FreezeMechanism,
     cgroup_root: Option<PathBuf>,
     processes: Mutex<HashMap<String, HolderProcess>>,
@@ -69,6 +69,7 @@ impl Processes {
         let mut processes = Self::empty(freeze, root);
         processes.intercept = Some(super::intercept::Instance::new(&mut manager, usable));
         processes.manager = Mutex::new(Some(manager));
+        processes.state_directory = Some(state.into());
         Ok(processes)
     }
 
@@ -77,7 +78,7 @@ impl Processes {
             manager: Mutex::new(None),
             network: Default::default(),
             intercept: None,
-            holder_extension: LaunchFragment::default(),
+            state_directory: None,
             freeze,
             cgroup_root,
             processes: Mutex::new(HashMap::new()),
@@ -89,7 +90,7 @@ impl Processes {
         if self.network.get().is_none()
             && let Some(manager) = manager.as_mut().filter(|manager| manager.interception_ready())
         {
-            match NetworkBackend::install(manager, config) {
+            match Interceptor::install(manager, config, self.state_directory.as_deref().unwrap()) {
                 Ok(network) => { let _ = self.network.set(network); }
                 Err(error) => tracing::debug!(%error, "network interception unavailable"),
             }

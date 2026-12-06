@@ -7,6 +7,7 @@
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
 #define TCP_CLOSE 7
+#define UDP 17
 #define IPV4_LOOPBACK bpf_htonl(0x7f000001)
 
 struct address { __u32 words[4]; };
@@ -44,6 +45,7 @@ MAP(cmd_net_state, BPF_MAP_TYPE_HASH, 4096, __u64, struct command_state);
 MAP(env_net_mode, BPF_MAP_TYPE_HASH, 1024, __u64, __u32);
 MAP(resolvers, BPF_MAP_TYPE_HASH, 64, struct endpoint, __u8);
 MAP(holder_cgroups, BPF_MAP_TYPE_HASH, 1024, __u64, __u8);
+MAP(udp_owners, BPF_MAP_TYPE_LRU_HASH, 8192, __u64, __u64);
 
 static __always_inline int mapped(const struct address *ip)
 {
@@ -86,8 +88,11 @@ static __always_inline int redirect(struct bpf_sock_addr *ctx, __u16 family, int
                 command->denied = 1;
             return 0;
         }
-        return *mode == ALLOW || (original.destination.port == bpf_htons(53)
-            && bpf_map_lookup_elem(&resolvers, &original.destination));
+        if (*mode != ALLOW && (original.destination.port != bpf_htons(53)
+            || !bpf_map_lookup_elem(&resolvers, &original.destination)))
+            return 0;
+        __u64 cookie = bpf_get_socket_cookie(ctx);
+        return cookie && !bpf_map_update_elem(&udp_owners, &cookie, &environment, BPF_ANY);
     }
     if (!connect || ctx->type != SOCK_STREAM)
         return 0;
@@ -114,6 +119,58 @@ SEC("cgroup/connect4") int net_connect4(struct bpf_sock_addr *ctx) { return redi
 SEC("cgroup/connect6") int net_connect6(struct bpf_sock_addr *ctx) { return redirect(ctx, AF_INET6, 1); }
 SEC("cgroup/sendmsg4") int net_sendmsg4(struct bpf_sock_addr *ctx) { return redirect(ctx, AF_INET, 0); }
 SEC("cgroup/sendmsg6") int net_sendmsg6(struct bpf_sock_addr *ctx) { return redirect(ctx, AF_INET6, 0); }
+
+/* Connected UDP sends can skip the socket-address SENDMSG hook. Recheck the
+ * current environment policy at packet egress, including after bg migration. */
+SEC("cgroup_skb/egress") int net_egress(struct __sk_buff *skb)
+{
+    struct bpf_sock *sk = skb->sk;
+    if (!sk)
+        return 1;
+    sk = bpf_sk_fullsock(sk);
+    if (!sk || sk->protocol != UDP)
+        return 1;
+    __u64 group = bpf_skb_cgroup_id(skb);
+    if (bpf_map_lookup_elem(&holder_cgroups, &group))
+        return 1;
+    __u64 cookie = bpf_get_socket_cookie(skb);
+    __u64 *owner = bpf_map_lookup_elem(&udp_owners, &cookie);
+    struct command_state *command = bpf_map_lookup_elem(&cmd_net_state, &group);
+    __u64 environment = command ? command->environment : (owner ? *owner : group);
+    __u32 *mode = bpf_map_lookup_elem(&env_net_mode, &environment);
+    if (!mode)
+        return 0;
+    if (*mode == ALLOW)
+        return 1;
+    if (*mode == DENY) {
+        if (command)
+            command->denied = 1;
+        return 0;
+    }
+    struct endpoint endpoint = {};
+    __u32 offset;
+    __u8 first;
+    if (bpf_skb_load_bytes(skb, 0, &first, 1))
+        return 0;
+    if (first >> 4 == 4) {
+        endpoint.family = AF_INET;
+        offset = (first & 15) * 4;
+        if (offset < 20 || bpf_skb_load_bytes(skb, 16, &endpoint.ip, 4))
+            return 0;
+    } else if (first >> 4 == 6) {
+        __u8 next;
+        endpoint.family = AF_INET6;
+        offset = 40;
+        if (bpf_skb_load_bytes(skb, 6, &next, 1) || next != UDP
+            || bpf_skb_load_bytes(skb, 24, &endpoint.ip, 16))
+            return 0;
+    } else {
+        return 0;
+    }
+    if (bpf_skb_load_bytes(skb, offset + 2, &endpoint.port, 2))
+        return 0;
+    return endpoint.port == bpf_htons(53) && bpf_map_lookup_elem(&resolvers, &endpoint);
+}
 
 SEC("sockops") int net_sockops(struct bpf_sock_ops *ctx)
 {

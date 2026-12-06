@@ -139,8 +139,8 @@ impl Backend for FilesystemBackend {
             effect_protection: crate::protocol::contract::EffectProtection {
                 fs_cow: self.usable,
                 fs_intercept: self.fs_intercept(),
-                net_intercept: self.process.network.get().is_some(),
-                ..Default::default()
+                net_intercept: self.process.network.get().is_some_and(crate::runtime::backends::network::Interceptor::ready),
+                eec: self.process.network.get().is_some_and(crate::runtime::backends::network::Interceptor::eec),
             },
             tools: Vec::new(),
             features: Vec::new(),
