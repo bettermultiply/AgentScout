@@ -1,4 +1,4 @@
-import {controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
+import {writeNleRuntime, controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -130,14 +130,14 @@ def dispose(data, *, policy_config, capabilities):
             else if(multistep&&!speculativeFirst) await delay(1600);
             return delta;
     },{models:['fixture']});
-    const [port,runtimePort]=await Promise.all([freePort(),freePort()]);
+    const port=await freePort();
     writeModels(root+'/models.json',fake.port,{models:['fixture']});
     const filesystem=speculativeFirst
-        ?{state_directory:root+'/fs-state',isolated_paths:[runPath(root,'workspace')],passthrough_rw:[root]}
+        ?{passthrough_rw:[root]}
         :undefined;
-    fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'predictor-fact',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,action_delay_seconds:1,env_id:'NetHackScore-v0',filesystem}));
+    writeNleRuntime(root+'/runtime.toml', {python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,action_delay_seconds:1,env_id:'NetHackScore-v0'}, filesystem);
     const argv=[root,piRoot,root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json','--thinking','off'];
-    const p=spawnControl(testBinary,argv,{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});
+    const p=spawnControl(testBinary,argv,{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.toml',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});
     const api=controlApi(port);
     const post=({action,...fields})=>api.post(action,fields);
     control=manageControl(p,api);

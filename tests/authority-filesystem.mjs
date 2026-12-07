@@ -1,4 +1,4 @@
-import {controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
+import {writeNleRuntime, controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
 import fs from 'node:fs';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
@@ -18,12 +18,12 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
   fs.appendFileSync(root+'/requests.jsonl',JSON.stringify(body)+'\n');const index=requests++,command=commands[index];
   return command?{tool_calls:[{index:0,id:'shell'+index,type:'function',function:{name:typeof command==='string'?'bash':command.name,arguments:JSON.stringify(typeof command==='string'?{command}:command.args)}}]}:{content:'done'};
  },{models:['fixture']});
- const [port,runtimePort]=await Promise.all([freePort(),freePort()]);
+ const port=await freePort();
  writeModels(root+'/models.json',fake.port,{models:['fixture']});
  const serialPolicy = new URL('../assets/policy/serial-baseline/', import.meta.url);
  for (const name of ['policy.yaml','decisions.py']) fs.copyFileSync(new URL(name, serialPolicy), root+'/policy/'+name);
- fs.writeFileSync(root+'/runtime.json',JSON.stringify({backend:'nle',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'fs',python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,filesystem:{state_directory:root+'/fs-state',isolated_paths:[runPath(root, 'workspace')],passthrough_rw:[root]}}));
- const p=spawnControl(testBinary,[root,piRoot,root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.json',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
+ writeNleRuntime(root+'/runtime.toml', {python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7}, {passthrough_rw:[root]});
+ const p=spawnControl(testBinary,[root,piRoot,root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.toml',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
  const api=controlApi(port);
  control=manageControl(p,api);
  const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').filter(Boolean).map(s=>JSON.parse(s)):[];

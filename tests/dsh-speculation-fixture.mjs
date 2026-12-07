@@ -7,7 +7,7 @@ import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
-import { controlApi, freePort, manageControl, runPath, spawnControl, testBinary, waitFor } from './control-plane-fixture.mjs';
+import {writeRuntime,  controlApi, freePort, manageControl, runPath, spawnControl, testBinary, waitFor } from './control-plane-fixture.mjs';
 import { executionMessages, writeExecution } from '../instrumentation/core/execution-wire.ts';
 
 const root = mkdtempSync(join(tmpdir(), 'as45-'));
@@ -95,9 +95,8 @@ def match(data, *, policy_config, capabilities):
 def dispose(data, *, policy_config, capabilities):
     return {'actions': [{'intent': 'Promote' if data['resolution'] == 'accepted' else 'Discard'}]}
 `);
-    const runtimePath = join(root, 'runtime.json');
-    writeFileSync(runtimePath, JSON.stringify({ backend: 'filesystem', control_address: `127.0.0.1:${await freePort()}`,
-        adapter_instance: 'dsh-fixture', filesystem: { state_directory: join(root, 'fs'), isolated_paths: [workspace] } }));
+    const runtimePath = join(root, 'runtime.toml');
+    writeRuntime(runtimePath, {backends: [{id: 'filesystem', type: 'filesystem'}]});
     const api = controlApi(await freePort());
     const server = spawnControl(testBinary, [root, undefined, policy, '--web', api.address, '--agent', 'dsh'], {
         env: { ...process.env, ASCOUT_RUNTIME_CONFIG: runtimePath, DSH_HOME: dshHome,

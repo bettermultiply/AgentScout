@@ -10,7 +10,6 @@ use ascout::control_plane::{
     ui_projection::UiProjection,
 };
 use ascout::protocol::contract::RuntimeCapabilities;
-use serde_json::Value;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -68,28 +67,13 @@ fn resolve_agent_entry(agent: Agent) -> Result<PathBuf, Box<dyn std::error::Erro
 }
 
 fn start_adapter(
-    config_path: &std::path::Path,
+    config_path: Option<&Path>,
     run_dir: &std::path::Path,
     adapter_override: Option<&Path>,
 ) -> Result<(std::process::Child, ControlSession, RuntimeCapabilities), Box<dyn std::error::Error>>
 {
-    let mut config: Value = serde_json::from_slice(&fs::read(config_path)?)?;
-    let address = config["control_address"]
-        .as_str()
-        .ok_or("runtime config missing control_address")?;
-    let server = ControlServer::bind(address)
-        .map_err(|e| format!("Cannot bind Runtime control address {address}: {e}"))?;
+    let server = ControlServer::bind("127.0.0.1:0")?;
     server.set_nonblocking(true)?;
-    if address.ends_with(":0") {
-        let actual = server.local_addr()?.to_string();
-        config["control_address"] = Value::String(actual);
-        fs::write(config_path, serde_json::to_vec_pretty(&config)?).map_err(|e| {
-            format!(
-                "Cannot update generated Runtime config {}: {e}",
-                config_path.display()
-            )
-        })?;
-    }
     let nearby = env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|dir| dir.join("ascout-runtime-adapter")));
@@ -118,11 +102,16 @@ fn start_adapter(
     let log = fs::File::create(&log_path)?;
     let mut adapter = Command::new(binary);
     ascout::process::configure_parent_death_signal(&mut adapter);
+    if let Some(path) = config_path {
+        adapter.arg("--config").arg(path);
+    }
     let mut adapter = adapter
         // A separate process group lets Ctrl-C use the tree's shutdown protocol.
         .process_group(0)
-        .arg("--config")
-        .arg(config_path)
+        .arg("--control-address")
+        .arg(server.local_addr()?.to_string())
+        .arg("--state-dir")
+        .arg(run_dir.join("fs-state"))
         .stdout(Stdio::from(log.try_clone()?))
         .stderr(Stdio::from(log))
         .spawn()?;

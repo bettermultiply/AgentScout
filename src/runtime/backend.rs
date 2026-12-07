@@ -22,6 +22,7 @@ pub struct BackendContext {
     pub target_mount_pid: Option<u32>,
     /// Match the recorded mount namespace before replay into `/proc/<pid>/root`.
     pub target_mount_namespace: Option<u64>,
+    pub isolated_paths: Vec<crate::protocol::contract::IsolatedPathSpec>,
 }
 
 impl BackendContext {

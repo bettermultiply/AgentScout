@@ -47,16 +47,28 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let mut arguments = std::env::args_os().skip(1);
-    if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--config")) {
-        return Err("usage: ascout-runtime-adapter --config <path>".into());
+    const USAGE: &str = "Usage: ascout-runtime-adapter --control-address <addr> [--config <path>] [--state-dir <dir>]";
+    let mut args = std::env::args_os().skip(1);
+    let (mut config_path, mut control_address, mut state_dir) = (None, None, None);
+    while let Some(arg) = args.next() {
+        let slot = match arg.to_str() {
+            Some("--help" | "-h") => { println!("{USAGE}"); return Ok(()); }
+            Some("--config") => &mut config_path,
+            Some("--control-address") => &mut control_address,
+            Some("--state-dir") => &mut state_dir,
+            _ => return Err(format!("unexpected option {arg:?}; {USAGE}").into()),
+        };
+        if slot.is_some() { return Err(format!("duplicate option {arg:?}").into()); }
+        *slot = Some(args.next().ok_or_else(|| format!("{arg:?} requires a value"))?);
     }
-    let path = PathBuf::from(arguments.next().ok_or("missing config path")?);
-    if arguments.next().is_some() {
-        return Err("unexpected command-line argument".into());
-    }
+    let control_address = control_address.as_deref().and_then(|s| s.to_str()).ok_or(USAGE)?;
+    let optional = config_path.is_none();
+    let path = match config_path {
+        Some(path) => PathBuf::from(path),
+        None => PathBuf::from(std::env::var_os("HOME").ok_or("HOME is not set")?).join(".config/ascout/runtime.toml"),
+    };
     let mut shutdown = install_shutdown_handler()?;
-    let (proxy, control_address) = config::assemble(&path)?;
+    let proxy = config::assemble(&path, optional, state_dir.map(PathBuf::from))?;
     proxy.run_with_stream(|| {
         let stream = TcpStream::connect(&control_address)?;
         let control = stream.try_clone()?;

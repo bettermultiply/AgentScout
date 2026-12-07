@@ -17,6 +17,7 @@ use crate::protocol::contract::{
 
 pub struct BaseRuntime {
     id: String,
+    allowed_roots: Vec<std::path::PathBuf>,
     connections: Vec<BackendConnection>,
     policy: BackendPolicy,
     registry: Arc<BackendRegistry>,
@@ -42,6 +43,7 @@ impl BaseRuntime {
         let backend_id = backend.backend_id().to_owned();
         Self {
             id: id.into(),
+            allowed_roots: Vec::new(),
             connections: vec![BackendConnection {
                 id: backend_id.clone(),
                 backend,
@@ -86,6 +88,7 @@ impl BaseRuntime {
         }
         Ok(Self {
             id: id.into(),
+            allowed_roots: Vec::new(),
             connections,
             policy,
             registry: Arc::new(BackendRegistry::default()),
@@ -919,13 +922,19 @@ impl BaseRuntime {
         Ok(())
     }
 
+    pub fn with_allowed_roots(mut self, roots: Vec<std::path::PathBuf>) -> Self {
+        self.allowed_roots = roots;
+        self
+    }
+
     pub fn create_environment(&self, context: &BackendContext) -> Result<String, BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
+        let mut context = context.clone();
+        for spec in &mut context.isolated_paths {
+            spec.path = validate_isolated_path(&spec.path, &self.allowed_roots)?;
+        }
         let id = super::identity::allocate(|id| self.state(id).is_some());
-        let context = BackendContext {
-            environment_id: id.clone(),
-            ..context.clone()
-        };
+        context.environment_id.clone_from(&id);
         self.create_participants(&context, BackendOperation::Establish, |backend| {
             backend.establish(&context)
         })?;
@@ -1142,5 +1151,42 @@ impl BaseRuntime {
             environments.extend(connection.backend.environments());
         }
         environments.into_iter().collect()
+    }
+}
+
+fn validate_isolated_path(path: &std::path::Path, roots: &[std::path::PathBuf]) -> Result<std::path::PathBuf, BackendError> {
+    let invalid = |detail: &str| BackendError::new(format!("isolated path {}: {detail}", path.display()));
+    if !path.is_absolute() {
+        return Err(invalid("must be absolute"));
+    }
+    let normalized = path.canonicalize().map_err(|error| invalid(&error.to_string()))?;
+    if normalized.parent().is_none() || !normalized.is_dir() {
+        return Err(invalid("must resolve to an existing non-root directory"));
+    }
+    if !roots.is_empty() && !roots.iter().any(|root| normalized.starts_with(root)) {
+        return Err(invalid(&format!("{} is outside allowed_roots", normalized.display())));
+    }
+    Ok(normalized)
+}
+
+#[cfg(test)]
+mod isolated_path_tests {
+    use super::*;
+    use std::{fs, os::unix::fs::symlink};
+
+    #[test]
+    fn allowed_roots_use_canonical_directory_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let outside = dir.path().join("allowed-other");
+        fs::create_dir(&allowed).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let escape = allowed.join("escape");
+        symlink(&outside, &escape).unwrap();
+        let roots = [allowed.canonicalize().unwrap()];
+        assert_eq!(validate_isolated_path(&allowed, &roots).unwrap(), roots[0]);
+        for path in [outside, escape, allowed.join("../allowed-other")] {
+            assert!(validate_isolated_path(&path, &roots).unwrap_err().message.contains("outside allowed_roots"));
+        }
     }
 }

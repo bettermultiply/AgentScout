@@ -9,6 +9,7 @@ pub mod base;
 pub mod eec;
 mod coordination;
 pub mod capabilities;
+mod config;
 pub mod environment;
 #[doc(hidden)]
 pub mod holder_control;
@@ -23,6 +24,7 @@ pub mod selection;
 
 
 pub use base::BaseRuntime;
+pub use config::RuntimeConfig;
 pub use selection::{
     BackendConnection, BackendOperation, BackendPolicy, BackendRoute, BackendSelection,
 };

@@ -122,17 +122,18 @@ impl AdapterHarness {
         let control_address = server.local_addr().unwrap().to_string();
         let state_directory = directory.join("state");
         fs::create_dir(&state_directory).unwrap();
-        let config_path = directory.join("adapter.json");
+        let config_path = directory.join("adapter.toml");
         fs::write(
             &config_path,
-            serde_json::to_vec_pretty(&json!({
-                "control_address": control_address,
+            toml::to_string(&json!({
                 "adapter_instance": ADAPTER_INSTANCE,
-                "firecracker_path": assets.firecracker,
-                "kernel_path": assets.kernel,
-                "rootfs_path": assets.rootfs,
-                "guest_access_path": guest_access_binary,
-                "state_directory": state_directory,
+                "backends": [{"id": "firecracker", "type": "firecracker", "config": {
+                    "firecracker_path": assets.firecracker,
+                    "kernel_path": assets.kernel,
+                    "rootfs_path": assets.rootfs,
+                    "guest_access_path": guest_access_binary,
+                    "state_directory": state_directory,
+                }}],
             }))
             .unwrap(),
         )
@@ -143,6 +144,8 @@ impl AdapterHarness {
         let adapter = Command::new(&adapter_binary)
             .arg("--config")
             .arg(&config_path)
+            .arg("--control-address")
+            .arg(control_address)
             .stdout(stdout)
             .stderr(stderr)
             .spawn()
@@ -285,13 +288,13 @@ fn pi_sdk_tools_cross_the_real_environment_boundary_without_a_model() {
     let harness = AdapterHarness::start();
     let created = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
     let second = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     let output = Command::new("node")
         .arg(workspace().join("tests/fixtures/pi-firecracker-tools.mjs"))
@@ -324,7 +327,7 @@ fn real_microvm_completes_the_full_lifecycle_over_vsock() {
     let harness = AdapterHarness::start();
     let created = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
@@ -422,13 +425,13 @@ fn retrying_an_establish_request_does_not_create_a_second_microvm() {
 
     let result = harness
         .session
-        .call_with_id(request_id, "", Operation::EstablishEnvironment)
+        .call_with_id(request_id, "", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&result, EnvironmentState::Available);
     let environment = result.environment_id.as_str();
     harness
         .session
-        .send(request_id, "", Operation::EstablishEnvironment)
+        .send(request_id, "", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     thread::sleep(Duration::from_millis(300));
 
@@ -449,7 +452,7 @@ fn cancelling_an_in_flight_guest_operation_allows_suspend() {
     let harness = AdapterHarness::start();
     let created = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
@@ -519,7 +522,7 @@ fn killing_firecracker_emits_an_environment_state_event() {
     let harness = AdapterHarness::start();
     let created = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
@@ -560,7 +563,7 @@ fn branch_restores_real_siblings_with_inherited_process_and_disk_state() {
     let harness = AdapterHarness::start();
     let created = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&created, EnvironmentState::Available);
     let parent = created.environment_id.as_str();
@@ -637,7 +640,7 @@ fn ssh_diagnostic_reaches_a_real_microvm() {
     let harness = AdapterHarness::start();
     let created = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();
@@ -672,7 +675,7 @@ fn codex_starts_and_reaches_the_model_service() {
     let harness = AdapterHarness::start();
     let created = harness
         .session
-        .call("", Operation::EstablishEnvironment)
+        .call("", Operation::EstablishEnvironment { isolated_paths: vec![] })
         .unwrap();
     assert_completed_in_state(&created, EnvironmentState::Available);
     let environment = created.environment_id.as_str();

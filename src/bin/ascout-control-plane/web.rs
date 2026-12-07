@@ -1,4 +1,4 @@
-use super::{config, execution, foreground, make_runtime_config, ui, validate_explicit_runtime_workspace};
+use super::{config, execution, foreground, ui};
 use ascout::control_plane::{
     coordination::{execution as coordinator, resume::EndedRun, session},
     gateway::ui::{Assets, CreateRunRequest, Request, RequestError, RunHost},
@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 use std::{
     collections::HashMap,
     fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
@@ -33,7 +33,6 @@ pub struct WebLaunchTemplate {
     pub pi_agent_dir: Option<PathBuf>,
     pub default_workspace: PathBuf,
     pub runtime_option: Option<PathBuf>,
-    pub backend: String,
     pub default_model: Option<String>,
     pub default_thinking: Option<String>,
     pub explicit_models: Option<PathBuf>,
@@ -143,36 +142,6 @@ impl WebRunManager {
         Ok(entry)
     }
 
-    fn resolve_runtime_config(
-        &self,
-        run_dir: &Path,
-        workspace: &Path,
-    ) -> Result<PathBuf, RequestError> {
-        if let Some(path) = &self.template.runtime_option {
-            let bytes = fs::read(path).map_err(|error| {
-                RequestError::BadRequest(format!(
-                    "Runtime config {} cannot be opened: {error}",
-                    path.display()
-                ))
-            })?;
-            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-                RequestError::BadRequest(format!(
-                    "Runtime config {} is not valid JSON: {error}",
-                    path.display()
-                ))
-            })?;
-            validate_explicit_runtime_workspace(path, &value, workspace)
-                .map_err(|error| RequestError::BadRequest(error.to_string()))?;
-            Ok(path.clone())
-        } else if self.template.backend == "filesystem" {
-            make_runtime_config(run_dir, workspace)
-                .map_err(|error| RequestError::Unavailable(error.to_string()))
-        } else {
-            Err(RequestError::BadRequest(
-                "No Runtime selected. Configure runtime_config or filesystem backend".into(),
-            ))
-        }
-    }
 
     fn resume_run(&self, run_id: &str) -> Result<LiveRunEntry, RequestError> {
         HistoryStore::validate_run_id(run_id)
@@ -221,14 +190,13 @@ impl WebRunManager {
             .map(|record| self.template.policy_dir.join(&record.name).join("policy.yaml"))
             .filter(|path| path.is_file())
             .unwrap_or_else(|| self.template.default_policy_path.clone());
-        let runtime = self.resolve_runtime_config(&run_dir, &workspace)?;
         let prepared = session::Prepared::new(
             run_id.to_owned(),
             run_dir,
             Some(ended),
             policy_path,
             saved_policy,
-            runtime,
+            self.template.runtime_option.clone(),
             session::AgentSettings {
                 model: self.template.default_model.clone(),
                 models: self.template.explicit_models.clone(),
@@ -353,14 +321,13 @@ impl RunHost for WebRunManager {
         }
         let run_lock = foreground::lock_run(&run_id, &run_dir)
             .map_err(|error| RequestError::Conflict(error.to_string()))?;
-        let runtime = self.resolve_runtime_config(&run_dir, &workspace)?;
         let prepared = session::Prepared::new(
             run_id.clone(),
             run_dir,
             None,
             policy_path,
             None,
-            runtime,
+            self.template.runtime_option.clone(),
             session::AgentSettings {
                 model: request.model.or_else(|| self.template.default_model.clone()),
                 models: self.template.explicit_models.clone(),

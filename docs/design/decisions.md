@@ -1,6 +1,6 @@
 # 设计决策记录
 
-本文件以简短结论定位设计选择，重点记录『为什么』，不重复展开规则。目标语义以对应正式主题文档为准；编号只在本文内唯一，跨文件引用须写文件名加编号。缺号表示已完全并入正式文档或已废弃，新增条目接续历史最大编号（D-050），不重排历史编号。
+本文件以简短结论定位设计选择，重点记录『为什么』，不重复展开规则。目标语义以对应正式主题文档为准；编号只在本文内唯一，跨文件引用须写文件名加编号。缺号表示已完全并入正式文档或已废弃，新增条目接续历史最大编号（D-051），不重排历史编号。
 
 ## D-004：Branch 覆盖完整 Agent 进程树
 
@@ -156,6 +156,11 @@
 
 结论：执行端点的访问方式由 Runtime 交给 control plane，再交给 Instrumentation；命令由 Instrumentation 发给该端点，control plane 不代为执行。
 为什么：Instrumentation 不应直接读取 Runtime 留下的地址文件，也不应由 control plane 充当工具执行代理；需要的结果由 Instrumentation 执行后上报。
+
+## D-051：节点配置与每次 run 的隔离路径分离
+
+结论：节点用 `runtime.toml` 及按文件名排序的 Backend、Service Adapter 登记文件配置能力，重复 ID 拒绝启动。workspace 与 Policy 附加路径由 `EstablishEnvironment` 下发；节点规范化源路径后检查 `allowed_roots` 并拒绝状态目录重叠。Runtime 监听并按 `ControlSession` 隔离并发会话。详见 [Runtime 设计](runtime.md)。
+为什么：节点独立管理可用能力和目录边界，控制面按 run 声明要隔离的路径，不需要生成或改写节点配置。
 
 ## 相关文档
 

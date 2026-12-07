@@ -167,6 +167,7 @@ impl Backend for FilesystemBackend {
     fn establish(&self, context: &BackendContext) -> Result<(), BackendError> {
         let id = context.environment_id.as_str();
         validate_component(id)?;
+        let mount_specs = self.establish_mounts(&context.isolated_paths)?;
         if !self.usable {
             return Err(BackendError::new(
                 "no usable filesystem data plane (native overlay probe failed)",
@@ -180,17 +181,9 @@ impl Backend for FilesystemBackend {
                 return Err(BackendError::new("filesystem environment already exists"));
             }
         }
-        self.ensure_state_directory_outside_isolated_mounts(self.overlayable_mounts())?;
         fs::create_dir_all(&root).map_err(error)?;
         let mut mounts = BTreeMap::new();
-        for target in self.overlayable_mounts() {
-            if !target.is_dir() {
-                continue;
-            }
-            let sandbox = self
-                .config
-                .sandbox_target(&target)
-                .unwrap_or_else(|| target.clone());
+        for (target, sandbox, publish) in mount_specs {
             let key = sandbox.display().to_string();
             let layer_key = if self.uses_btrfs_storage() {
                 format!("mounts/{}/volume", short_hash(&key))
@@ -202,6 +195,7 @@ impl Backend for FilesystemBackend {
                 MountUnit {
                     target: sandbox.clone(),
                     base: (sandbox != target).then_some(target),
+                    publish,
                     upper: root.join(&layer_key).join("upper"),
                     work: root.join(&layer_key).join("work"),
                     lower: Vec::new(),

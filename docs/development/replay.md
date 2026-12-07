@@ -4,7 +4,7 @@
 
 ## 1. 目标与系统外边界
 
-- **职责分离**：Replay 仅在独立验证运行中读取已有 `session.jsonl` 与 `events.jsonl`，在内存中构造本地 OpenAI SSE 模型服务（通过普通 `--models` 追加配置并由 `--policy NAME`、`--runtime` 显式启动正常 AScout），**不进入运行期代码或改变 control plane 机制**，也不生成额外的 recording 缓存文件。
+- **职责分离**：Replay 仅在独立验证运行中读取已有 `session.jsonl` 与 `events.jsonl`，在内存中构造本地 OpenAI SSE 模型服务（通过普通 `--models` 追加配置并由 `--policy NAME`、`--runtime-config` 显式启动正常 AScout），**不进入运行期代码或改变 control plane 机制**，也不生成额外的 recording 缓存文件。
 - **只读与交互接管**：源目录保持只读。回放结束、缺键或耗尽时系统不退出，可在工具终端执行 `pause` 后通过 WebUI 手动切换配置模型继续交互（`resume` / `status` / `quit` 正常协同 `Shutdown`）。
 - **非性能/非策略评价声明**：回放仅检验系统对固定序列刺激的响应行为，不证明真实模型质量或加速收益；“投机逻辑不变下的执行逻辑一致判定范围”及“顺序响应交付规则（尚未确定全局 FIFO）”仍待后续设计收敛。
 

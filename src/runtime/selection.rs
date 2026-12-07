@@ -55,9 +55,7 @@ pub struct BackendRoute {
     pub backends: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_backend: Option<String>,
-    /// Assembly-generated rules retain the precedence of their source selectors.
-    #[serde(skip)]
-    pub(crate) specificity_override: Option<usize>,
+
 }
 
 impl BackendRoute {
@@ -73,17 +71,10 @@ impl BackendRoute {
                 .is_none_or(|value| value == context.environment_id)
     }
 
-    pub fn with_specificity(mut self, specificity: usize) -> Self {
-        self.specificity_override = Some(specificity);
-        self
-    }
-
-    pub fn specificity(&self) -> usize {
-        self.specificity_override.unwrap_or_else(|| {
-            usize::from(self.operation.is_some())
-                + usize::from(self.task_id.is_some())
-                + usize::from(self.environment_id.is_some())
-        })
+    fn specificity(&self) -> usize {
+        usize::from(self.operation.is_some())
+            + usize::from(self.task_id.is_some())
+            + usize::from(self.environment_id.is_some())
     }
 }
 

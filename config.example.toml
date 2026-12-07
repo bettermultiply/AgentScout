@@ -10,8 +10,9 @@ log_path = "~/.local/share/ascout/ascout.log"
 # pi_root = "/path/to/pi"
 # 可选。未设置时自动查找已安装或构建的 Adapter。
 # runtime_adapter = "~/.local/bin/ascout-runtime-adapter"
-# 可选。高级 Runtime JSON 路径。filesystem 后端默认自动生成 run 内配置。
-# runtime_config = "/path/to/runtime.json"
+# 可选。覆盖默认配置 ~/.config/ascout/runtime.toml，也可用 --runtime-config 指定。
+# 在配置文件同级的 backends.d/ 和 service-adapters.d/ 中可添加 TOML 登记文件。
+# runtime_config = "/path/to/runtime.toml"
 default_backend = "filesystem"
 web_address = "127.0.0.1:8080"
 # default_model = "openai/gpt-6.2-sol"

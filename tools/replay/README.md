@@ -20,7 +20,7 @@ node tools/replay/serve.ts OUTPUT/recording.json 18080
 
 ```sh
 node tools/replay/run.ts /path/to/source-run ../pi \
-  --runtime /path/to/runtime.json --web 127.0.0.1:8080
+  --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
 ```
 
 Policy 必须用 `--policy <name>` 从配置目录选择。Runtime 配置及初始环境必须由调用方明确提供，不能从目录布局猜测。回放结束或缺键后 WebUI 保持运行，用户可切到正常配置的 `provider/model` 后继续。
