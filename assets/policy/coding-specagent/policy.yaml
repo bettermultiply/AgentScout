@@ -1,7 +1,6 @@
 version: 1
 language: python
 files: [decisions.py]
-fidelity: Best-effort
 requires:
   models: [deepseek/deepseek-flash]
 select:

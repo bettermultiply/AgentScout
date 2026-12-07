@@ -26,9 +26,14 @@
 
 ## 2. 首版 YAML 与调用约定
 
-顶层必需字段：`version: 1`、`language: python`、`files`、`fidelity: Best-effort`、`select`、`rebalance`、`rules`（`rules: []` 表示串行）。可选 `runtime`、`requires`、`policy_model_grant`。
+顶层必需字段：`version: 1`、`language: python`、`files`、`select`、`rebalance`、`rules`（`rules: []` 表示串行）。可选 `runtime`、`requires`、`policy_model_grant`。
 - **内置策略（`assets/policy/<name>/`）**：`coding`、`nle`、`pi-tool`、`policy`、`serial-baseline`。
 - **安全与解析约束**：严格遵循 YAML 1.2（拒绝重复键、锚点/别名、tag、`yes`/`on` 等非标准布尔），文件总数 ≤ 128、数据嵌套 ≤ 32 层；源码须为相对路径并经 `O_NOFOLLOW` 打开（拒绝符号链接与覆盖标准库）。
+- **编译期自洽校验**（编译与 `--resume` 恢复参数时统一执行）：
+  - `launch: absent` 不得搭配依赖权威结果的 `match.exact` 或 `match.outcome`。
+  - `admit.include` 仅含 `model_inference` 时不得使用 `match.exact: tool_output`；仅含非 `model_inference` 操作时不得使用 `match.exact: tool_calls`（空列表或含无 `kind` 通配项时不拦截）。
+  - 静态 `predict.draft` 设置 `allow_promote: false` 时不得搭配默认 `dispose: promote_or_discard`（不拦截自定义 Python `predict`）。
+  - 含无条件通配（无 `kind`/`names`/`max_depth`）、无 `exclude` 且无 `admit.check` 的兜底规则不得位于其他规则之前。
 - **规则组与快捷配置**：
   - `select`：支持 `{max_active_candidates, order: shallowest_first | fifo}` 或绑定 Python（可选附容量上限截断）。
   - `predict.draft` / `predict.defaults`：配置候选 `model`、`thinking`、`candidate_guidance`、`allow_promote`、`environment_base`（显式 `null` 清除默认并继承父设置）。
@@ -59,7 +64,7 @@
 
 - **Coding 策略流程**：`model_explore` 以快模型读取探索（支持 `Yield` 去重参考交付）→ 修改源码后由 `modify_early` / `modify_ready` 或初始基线预跑验证命令 → `bash_verification` 精准匹配，或按 `Salvage` 复用可确认文件依赖的工具结果。
 - **已知差距**：
-  - 缺乏自动化领域 JSON Schema 注册校验、`Compensate` 执行器、增量预测与完整 Fidelity 运行期审计。
+  - 缺乏自动化领域 JSON Schema 注册校验、`Compensate` 执行器与增量预测。
   - 外部效果协调器未接入时，`stage` / `simulate` 统一阻塞在 `EffectGate`。
   - 启动入口仍内嵌 Pi 启动参数，异步取消运行中的同步 Python 代码不可强制打断（仅撤销能力授权并等待或回收进程）。
 

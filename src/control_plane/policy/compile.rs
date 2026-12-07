@@ -470,7 +470,6 @@ pub(super) struct Definition {
     pub(super) version: u32,
     pub(super) language: String,
     pub(super) files: Vec<String>,
-    pub(super) fidelity: String,
     #[serde(default)]
     pub(super) runtime: Option<String>,
     #[serde(default)]
@@ -1058,7 +1057,7 @@ impl CompiledPolicy {
             require(self.builtin_files.contains_key("ascout_policy/__init__.py"), "missing built-in package initializer")?;
         }
         let mut names = BTreeSet::new();
-        for rule in &self.rules {
+        for (index, rule) in self.rules.iter().enumerate() {
             require(!rule.name.trim().is_empty() && names.insert(&rule.name),
                 "Policy rule names must be nonempty and unique")?;
             require(rule.include.iter().chain(&rule.exclude).all(AdmitFilter::valid),
@@ -1066,6 +1065,51 @@ impl CompiledPolicy {
             require(rule.decisions.keys().copied().filter(|decision| *decision != Decision::AdmitCheck)
                 .collect::<BTreeSet<_>>() == Decision::LOCAL.into(),
                 &format!("incomplete local Decision bindings in rule {}", rule.name))?;
+            if matches!(rule.decisions[&Decision::Launch], Binding::Launch(LaunchBinding::Mode(LaunchMode::Absent))) {
+                match &rule.decisions[&Decision::Match] {
+                    Binding::Match(MatchBinding::Exact { .. }) => return Err(invalid(format!(
+                        "rule {} uses launch: absent with exact match, which requires an authority outcome",
+                        rule.name
+                    ))),
+                    Binding::Match(MatchBinding::Python(binding)) if binding.options.outcome.is_some() => {
+                        return Err(invalid(format!(
+                            "rule {} uses launch: absent with match.outcome, which requires an authority outcome",
+                            rule.name
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+            if !rule.include.is_empty()
+                && let Binding::Match(MatchBinding::Exact { exact }) = &rule.decisions[&Decision::Match]
+            {
+                let only_model = rule.include.iter().all(|f| f.kind.as_deref() == Some("model_inference"));
+                let only_non_model = rule.include.iter().all(|f| matches!(f.kind.as_deref(), Some(k) if k != "model_inference"));
+                require(
+                    !(only_model && *exact == ExactMatch::ToolOutput),
+                    &format!("rule {} admits only model_inference but uses match.exact: tool_output", rule.name),
+                )?;
+                require(
+                    !(only_non_model && *exact == ExactMatch::ToolCalls),
+                    &format!("rule {} admits only non-model operations but uses match.exact: tool_calls", rule.name),
+                )?;
+            }
+            if let Binding::Predict(PredictBinding::Draft { draft }) = &rule.decisions[&Decision::Predict]
+                && draft.get("allow_promote") == Some(&Value::Bool(false))
+                && matches!(rule.decisions[&Decision::Dispose], Binding::Dispose(DisposeBinding::Mode(DisposeMode::PromoteOrDiscard)))
+            {
+                return Err(invalid(format!(
+                    "rule {} sets predict.draft.allow_promote: false with default dispose: promote_or_discard",
+                    rule.name
+                )));
+            }
+            let unconditional_catchall = rule.include.iter().any(|f| f.kind.is_none() && f.names.is_none() && f.max_depth.is_none())
+                && rule.exclude.is_empty()
+                && !rule.decisions.contains_key(&Decision::AdmitCheck);
+            require(
+                !(unconditional_catchall && index + 1 < self.rules.len()),
+                &format!("rule {} unconditionally matches all operations and shadows subsequent rules", rule.name),
+            )?;
         }
         for (_, decision, binding) in self.bindings() {
             validate_binding(decision, binding, &self.files)?;
@@ -1124,12 +1168,6 @@ impl PolicyEngine {
             definition.version == 1 && definition.language == "python",
             "only version 1 / python is supported",
         )?;
-        require(definition.fidelity == "Best-effort", if definition.fidelity == "Trajectory-equivalent"
-            && definition.rules.iter().any(|rule| matches!(rule.launch, LaunchBinding::Mode(LaunchMode::Absent))) {
-            "launch: absent is incompatible with Trajectory-equivalent fidelity"
-        } else {
-            "only Best-effort is supported; stronger guarantees are not implemented"
-        })?;
         require(
             definition
                 .runtime

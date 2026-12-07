@@ -50,7 +50,6 @@
 - **notification**：Policy 在 `Promote`/`Salvage`/`Yield` 中可选构造的非空白上下文通知文本，缺省零记录。（`agent-integration.md` §3.3）
 - **Equivalence `≈`**：判定命中的可插拔同余关系，分 L0 语法相等 / L1 语义等价 / L2 效果同余 / L3 结果可接受四层。
 - **效果域与处置动作**：效果域表示访问的对象（`fs_write`、`net_access`）；处置动作表示访问应如何处理（`allow`、`simulate`、`block`、`deny`）。命中多条规则时取最严格的动作。见[效果管理设计](effect-management.md)。
-- **Fidelity 契约**：由决策组合与 Runtime 能力导出的保真度承诺（Trajectory-equivalent / Outcome-equivalent / Bounded-degradation / Best-effort）。（`policy-decisions.md` §5）
 - **权威 session 文件**：汇总并整理为单一原生记录的权威执行历史（存在真实结果时预测后首条后续记录 `parentId` 改接真实结果 ID；无真实结果、仅由 validator 接受时保留候选原生历史）。（`agent-integration.md` §3.3）
 
 ## 操作与事件
