@@ -219,6 +219,20 @@ impl ContextBuilder {
                         );
                     }
                 }
+                ContextField::ToolLatency => {
+                    ctx.insert(field.as_str().into(), scope.tree.tool_latency_json());
+                }
+                ContextField::InferenceLoad => {
+                    let now_ms = scope.request.map(|r| r.timestamp_ms).unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map_or(0, |d| d.as_millis() as u64)
+                    });
+                    ctx.insert(
+                        field.as_str().into(),
+                        scope.tree.inference_load_json(now_ms),
+                    );
+                }
             }
         }
         ctx

@@ -806,3 +806,140 @@ fn late_or_duplicate_branch_started_is_ignored() {
         assert_eq!(tree.branches["candidate"].status, status);
     }
 }
+
+#[test]
+fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
+    use crate::control_plane::policy::PolicyMetric;
+
+    let mut tree = selection_tree();
+    tree.metrics = vec![PolicyMetric::ToolLatency, PolicyMetric::InferenceLoad];
+
+    // Tool execution with bash subcommands
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "tool-1".into(),
+        action_kind: ActionKind::ToolExecution,
+        parent_action_id: None,
+        name: "bash".into(),
+        arguments: json!({"command": "cargo test && git status"}),
+        checkpoint: None,
+        timestamp_ms: 1000,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "tool-1".into(),
+        action_kind: ActionKind::ToolExecution,
+        status: ActionStatus::Succeeded,
+        timestamp_ms: 2500,
+        result: json!({
+            "details": {
+                "subcommands": [
+                    {"command": "cargo test", "exit_code": 0, "pipestatus": [0], "duration_ms": 1450},
+                    {"command": "git status", "exit_code": 0, "pipestatus": [0], "duration_ms": 40}
+                ]
+            }
+        }),
+        evidence: None,
+    })
+    .unwrap();
+
+    // Model inference: one succeeded + usage, one synthetic 0-token usage (ignored), one failed, one in-flight
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "model-1".into(),
+        action_kind: ActionKind::ModelInference,
+        parent_action_id: None,
+        name: "model".into(),
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}),
+        checkpoint: None,
+        timestamp_ms: 3000,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "model-1".into(),
+        action_kind: ActionKind::ModelInference,
+        status: ActionStatus::Succeeded,
+        timestamp_ms: 4800,
+        result: json!({"model": "anthropic/claude-sonnet-4", "tool_calls": []}),
+        evidence: None,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::Usage {
+        branch_id: "authority".into(),
+        action_id: Some("model-1".into()),
+        model: "claude-sonnet-4".into(),
+        thinking_level: None,
+        usage: json!({"input": 100, "output": 50, "totalTokens": 150}),
+        started_at_ms: 3000,
+        finished_at_ms: 4800,
+    })
+    .unwrap();
+    // Synthetic 0-token usage with no action_id must be ignored
+    tree.handle_message(AgentMessage::Usage {
+        branch_id: "authority".into(),
+        action_id: None,
+        model: "claude-sonnet-4".into(),
+        thinking_level: None,
+        usage: json!({}),
+        started_at_ms: 4800,
+        finished_at_ms: 4800,
+    })
+    .unwrap();
+    // Failed model inference
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "model-2".into(),
+        action_kind: ActionKind::ModelInference,
+        parent_action_id: None,
+        name: "model".into(),
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}),
+        checkpoint: None,
+        timestamp_ms: 5000,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "model-2".into(),
+        action_kind: ActionKind::ModelInference,
+        status: ActionStatus::Failed,
+        timestamp_ms: 5200,
+        result: json!({"model": "anthropic/claude-sonnet-4"}),
+        evidence: None,
+    })
+    .unwrap();
+    // Active in-flight model inference
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "model-3".into(),
+        action_kind: ActionKind::ModelInference,
+        parent_action_id: None,
+        name: "model".into(),
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}),
+        checkpoint: None,
+        timestamp_ms: 6000,
+    })
+    .unwrap();
+
+    let tool_latency = tree.tool_latency_json();
+    assert_eq!(tool_latency["bash"]["last_ms"], 1500);
+    assert_eq!(tool_latency["bash:cargo"]["last_ms"], 1450);
+    assert_eq!(tool_latency["bash:git"]["last_ms"], 40);
+
+    let load = tree.inference_load_json(8500);
+    assert_eq!(load["total_in_flight"], 1);
+    let model = &load["by_model"]["anthropic/claude-sonnet-4"];
+    assert_eq!(model["in_flight"], 1);
+    assert_eq!(model["max_in_flight_ms"], 2500);
+    assert_eq!(model["recent_count"], 1);
+    assert_eq!(model["recent_failures"], 1);
+    assert_eq!(model["p50_ms"], 1800);
+}
