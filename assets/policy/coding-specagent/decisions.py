@@ -17,7 +17,7 @@ def _readonly_action(tool, arguments):
 
 
 def admit_readonly_handoff(data, *, policy_config, capabilities):
-    state = data['state']
+    state = data['context']['branch']
     if state.get('is_candidate') or state.get('steps_completed') != 1:
         return False
     tools = [(entry.get('tool_name') or entry.get('name'), entry.get('arguments') or {})
@@ -28,7 +28,7 @@ def admit_readonly_handoff(data, *, policy_config, capabilities):
 
 
 def readonly_effect(data, *, policy_config, capabilities):
-    action = data['effect_descriptor']
+    action = data['effect']
     if _readonly_action(action.get('tool'), action.get('arguments') or {}):
         return {'mode': 'allow'}
     return {'mode': 'block', 'reason': 'readonly_handoff'}
@@ -37,7 +37,7 @@ def readonly_effect(data, *, policy_config, capabilities):
 def match_readonly_handoff(data, *, policy_config, capabilities):
     from ascout_policy.info_match import is_readonly_action
 
-    context = data['match_context']
+    context = data['context']
     status = context['candidate']['branch']['status']
     results = context['candidate_results']
     stopped = status in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'})

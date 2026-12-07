@@ -1,5 +1,121 @@
-
 use serde::{Deserialize, Serialize};
+
+use super::compile::PolicyMetric;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextField {
+    UserTask,
+    Branch,
+    Workspace,
+    Runtime,
+    PolicyState,
+    History,
+    AuthoritySuffix,
+    AuthorityOutcome,
+    CandidateResults,
+    Scheduling,
+    HookCount,
+    ActiveTime,
+    ResourceCounters,
+    ResultFacts,
+    SemanticFacts,
+    ActionCounts,
+    ActionWrites,
+    ActionNetAccesses,
+}
+
+impl ContextField {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserTask => "user_task",
+            Self::Branch => "branch",
+            Self::Workspace => "workspace",
+            Self::Runtime => "runtime",
+            Self::PolicyState => "policy_state",
+            Self::History => "history",
+            Self::AuthoritySuffix => "authority_suffix",
+            Self::AuthorityOutcome => "authority_outcome",
+            Self::CandidateResults => "candidate_results",
+            Self::Scheduling => "scheduling",
+            Self::HookCount => "hook_count",
+            Self::ActiveTime => "active_time",
+            Self::ResourceCounters => "resource_counters",
+            Self::ResultFacts => "result_facts",
+            Self::SemanticFacts => "semantic_facts",
+            Self::ActionCounts => "action_counts",
+            Self::ActionWrites => "action_writes",
+            Self::ActionNetAccesses => "action_net_accesses",
+        }
+    }
+
+    pub const fn input_path(self) -> &'static str {
+        match self {
+            Self::UserTask => "context.user_task",
+            Self::Branch => "context.branch",
+            Self::Workspace => "context.workspace",
+            Self::Runtime => "context.runtime",
+            Self::PolicyState => "context.policy_state",
+            Self::History => "context.history",
+            Self::AuthoritySuffix => "context.authority_suffix",
+            Self::AuthorityOutcome => "context.authority_outcome",
+            Self::CandidateResults => "context.candidate_results",
+            Self::Scheduling => "context.scheduling",
+            Self::HookCount => "context.hook_count",
+            Self::ActiveTime => "context.active_time",
+            Self::ResourceCounters => "context.resource_counters",
+            Self::ResultFacts => "context.result_facts",
+            Self::SemanticFacts => "context.semantic_facts",
+            Self::ActionCounts => "context.action_counts",
+            Self::ActionWrites => "context.action_writes",
+            Self::ActionNetAccesses => "context.action_net_accesses",
+        }
+    }
+
+    pub fn parse_input(path: &str) -> Option<Self> {
+        let key = path.strip_prefix("context.")?;
+        Self::from_key(key)
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "user_task" => Some(Self::UserTask),
+            "branch" => Some(Self::Branch),
+            "workspace" => Some(Self::Workspace),
+            "runtime" => Some(Self::Runtime),
+            "policy_state" => Some(Self::PolicyState),
+            "history" => Some(Self::History),
+            "authority_suffix" => Some(Self::AuthoritySuffix),
+            "authority_outcome" => Some(Self::AuthorityOutcome),
+            "candidate_results" => Some(Self::CandidateResults),
+            "scheduling" => Some(Self::Scheduling),
+            "hook_count" => Some(Self::HookCount),
+            "active_time" => Some(Self::ActiveTime),
+            "resource_counters" => Some(Self::ResourceCounters),
+            "result_facts" => Some(Self::ResultFacts),
+            "semantic_facts" => Some(Self::SemanticFacts),
+            "action_counts" => Some(Self::ActionCounts),
+            "action_writes" => Some(Self::ActionWrites),
+            "action_net_accesses" => Some(Self::ActionNetAccesses),
+            _ => None,
+        }
+    }
+
+    pub const fn from_metric(metric: PolicyMetric) -> Self {
+        match metric {
+            PolicyMetric::ActionCounts => Self::ActionCounts,
+            PolicyMetric::ActionWrites => Self::ActionWrites,
+            PolicyMetric::ActionNetAccesses => Self::ActionNetAccesses,
+        }
+    }
+
+    pub const fn is_metric(self) -> bool {
+        matches!(
+            self,
+            Self::ActionCounts | Self::ActionWrites | Self::ActionNetAccesses
+        )
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Decision {
@@ -25,7 +141,14 @@ pub enum Decision {
 
 impl Decision {
     pub const GLOBAL: [Self; 2] = [Self::Select, Self::Rebalance];
-    pub const LOCAL: [Self; 6] = [Self::Launch, Self::Predict, Self::Extent, Self::Effect, Self::Match, Self::Dispose];
+    pub const LOCAL: [Self; 6] = [
+        Self::Launch,
+        Self::Predict,
+        Self::Extent,
+        Self::Effect,
+        Self::Match,
+        Self::Dispose,
+    ];
     pub const INSTRUMENTATION: [Self; 3] = [Self::AdmitCheck, Self::Extent, Self::Effect];
 
     pub(super) fn route(self, rule_name: Option<&str>) -> String {
@@ -49,28 +172,94 @@ impl Decision {
         }
     }
 
-    pub(super) fn fields(self) -> (&'static [&'static str], &'static [&'static str]) {
+    pub const fn required_subject_fields(self) -> &'static [&'static str] {
         match self {
-            Self::AdmitCheck => (&["op", "state", "contract_context"], &[]),
-            Self::Select => (&["frontier_view", "scheduling_context"], &[]),
-            Self::Rebalance => (&["active_view", "paused_view", "scheduling_context"], &[]),
-            Self::Extent => (&["process_state"], &[]),
-            Self::Predict => (
-                &[
-                    "chance_context",
-                    "process_context",
-                    "assumption_set",
-                    "capability_context",
-                ],
-                &["history"],
-            ),
-            Self::Launch => (
-                &["chance_context", "authority_state", "candidate_view"],
-                &["scheduling_context"],
-            ),
-            Self::Effect => (&["effect_descriptor", "context"], &[]),
-            Self::Match => (&["proposal", "evidence", "match_context"], &["outcome"]),
-            Self::Dispose => (&["branch", "resolution", "context"], &[]),
+            Self::AdmitCheck => &["op", "context"],
+            Self::Select => &["pending_chances", "context"],
+            Self::Rebalance => &["active", "paused", "context"],
+            Self::Extent => &["progress", "context"],
+            Self::Predict => &["chance", "assumption_set", "context"],
+            Self::Launch => &["chance", "authority", "candidates", "context"],
+            Self::Effect => &["effect", "context"],
+            Self::Match => &["proposal", "evidence", "context"],
+            Self::Dispose => &["branch", "resolution", "context"],
         }
+    }
+
+    pub const fn default_context_fields(self) -> &'static [ContextField] {
+        use ContextField::*;
+        match self {
+            Self::AdmitCheck => &[UserTask, Branch, Runtime, PolicyState],
+            Self::Select => &[Branch, Scheduling, PolicyState],
+            Self::Rebalance => &[Branch, Scheduling, PolicyState],
+            Self::Extent => &[Branch, PolicyState],
+            Self::Predict => &[UserTask, Branch, Workspace, Runtime, PolicyState],
+            Self::Launch => &[Branch, PolicyState],
+            Self::Effect => &[UserTask, Branch, Runtime, PolicyState],
+            Self::Match => &[UserTask, Branch, Workspace, PolicyState],
+            Self::Dispose => &[UserTask, Workspace, PolicyState],
+        }
+    }
+
+    pub const fn allowed_optional_context_fields(self) -> &'static [ContextField] {
+        use ContextField::*;
+        match self {
+            Self::AdmitCheck => &[History, ActionCounts, ActionWrites, ActionNetAccesses],
+            Self::Select => &[UserTask, ActionCounts, ActionWrites, ActionNetAccesses],
+            Self::Rebalance => &[UserTask, ActionCounts, ActionWrites, ActionNetAccesses],
+            Self::Extent => &[
+                UserTask,
+                HookCount,
+                ActiveTime,
+                ResourceCounters,
+                ResultFacts,
+                SemanticFacts,
+                ActionCounts,
+                ActionWrites,
+                ActionNetAccesses,
+            ],
+            Self::Predict => &[History, Scheduling, ActionCounts, ActionWrites, ActionNetAccesses],
+            Self::Launch => &[Scheduling, UserTask],
+            Self::Effect => &[History, ActionCounts, ActionWrites, ActionNetAccesses],
+            Self::Match => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],
+            Self::Dispose => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],
+        }
+    }
+
+    pub const fn scoped_context_fields(self) -> &'static [&'static str] {
+        match self {
+            Self::AdmitCheck => &["inspection"],
+            Self::Predict => &[
+                "observation",
+                "task_id",
+                "active_branches",
+                "authority_active_tools",
+                "is_authority",
+                "runtime_backends",
+                "task_branches",
+                "steps_completed",
+            ],
+            Self::Match => &[
+                "operation_id",
+                "authority",
+                "candidate",
+                "sibling_candidate_count",
+            ],
+            Self::Dispose => &[
+                "match",
+                "candidate",
+                "candidate_proposal",
+                "authority_observations",
+            ],
+            _ => &[],
+        }
+    }
+
+    pub fn allows_optional_field(self, field: ContextField) -> bool {
+        self.allowed_optional_context_fields().contains(&field)
+    }
+
+    pub fn has_default_field(self, field: ContextField) -> bool {
+        self.default_context_fields().contains(&field)
     }
 }

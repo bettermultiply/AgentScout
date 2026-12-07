@@ -20,7 +20,7 @@
 - **独立编译与求值工具**：
   ```sh
   cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
-  printf '%s\n' '{"process_state":{"steps_completed":12,"phase":"model_inference","result_facts":{},"semantic_facts":{}}}' \
+  printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
     | cargo run --example policy -- evaluate /tmp/opencode/policy.json model_explore/extent -
   ```
 
@@ -39,26 +39,26 @@
   - `predict.draft` / `predict.defaults`：配置候选 `model`、`thinking`、`candidate_guidance`、`allow_promote`、`environment_base`（显式 `null` 清除默认并继承父设置）。
   - `extent`：控制面先检查 `max_steps` 与 `stop_at`（`model_inference` / `tool_execution`），再按需调用自定义函数。
   - `effect`：支持单值简写或 `{tools, file, function, default}`。候选工具可在环境已隔离且求值为 `allow` 时继续，`deny` 拒绝执行，其他模式在效果边界挂起。
-  - `inputs`：显式声明可选输入（如 `process_state.active_time`、`history: {mode: transcript_tail, max_entries}`、`match.outcome: tool_output`）。
+  - `inputs`：按 Decision 白名单显式声明可选 `context.*` 输入（如 `context.authority_suffix`、`context.authority_outcome`、`context.candidate_results`、`context.history`、`context.semantic_facts`、`context.active_time` 等；`history: {mode: transcript_tail, max_entries}` 与 `match.outcome: tool_output` 作为快捷写法自动规范化为对应的 `context.*` 声明）。
 
 ## 3. 输入输出与分支策略便签
 
-| Decision | 必需顶层字段 | 可选输入 / 输出说明 |
-|---|---|---|
-| `admit.check` | `op`、`state`、`contract_context` | 返回布尔值；候选继承父 `tool_counts` 与最近 16 条 `recent_actions`，步数归零 |
-| `select` | `frontier_view`、`scheduling_context` | 返回输入 `chance_id` 的无重复有序子集 |
-| `rebalance` | `active_view`、`paused_view`、`scheduling_context` | 返回每 Branch 至多一次的 `pause`/`resume`/`preempt` |
-| `extent` | `process_state`（含 `steps_completed`, `phase`） | 可选 `hook_count`、`active_time`、`resource_counters`、`result_facts`、`semantic_facts`；输出 `stop`/`continue` |
-| `predict` | `chance_context`、`process_context`、`assumption_set`、`capability_context` | 可选 `history`；输出 `{abstain: true}` 或非空 `proposals`（可省 `payload` 由候选自推理） |
-| `launch` | `chance_context`、`authority_state`、`candidate_view` | 可选 `scheduling_context`（`independent: true` 可先于预测求值）；输出布尔值 |
-| `effect` | `effect_descriptor`、`context` | 输出 `allow`/`deny`/`block`/`default`/`stage`/`simulate` |
-| `match` | `proposal`、`evidence`、`match_context` | 可选 `outcome`；输出 `verdict` + 可选 `score`/`details` |
-| `dispose` | `branch`、`resolution`、`context` | 输出 `Promote`/`Salvage`/`Yield`/`Discard`（非接受 `Salvage` 须组合 `Discard`） |
+| Decision | 必需顶层字段 | 默认 `context.*` | 允许按需 `inputs`（`context.*`）与输出说明 |
+|---|---|---|---|
+| `admit.check` | `op`、`context` | `user_task`、`branch`、`runtime`、`policy_state` | 可选 `history`、`action_counts`/`writes`/`net_accesses`；返回布尔值（拆前缀检查返回分段对象） |
+| `select` | `pending_chances`、`context` | `branch`、`scheduling`、`policy_state` | 可选 `user_task`、`action_*`；返回输入 `chance_id` 的无重复有序子集 |
+| `rebalance` | `active`、`paused`、`context` | `branch`、`scheduling`、`policy_state` | 可选 `user_task`、`action_*`；返回每 Branch 至多一次的 `pause`/`resume`/`preempt` |
+| `extent` | `progress`、`context` | `branch`、`policy_state` | 可选 `user_task`、`hook_count`、`active_time`、`resource_counters`、`result_facts`、`semantic_facts`、`action_*`；输出 `stop`/`continue` |
+| `predict` | `chance`、`assumption_set`、`context` | `user_task`、`branch`、`workspace`、`runtime`、`policy_state` | 可选 `history`、`scheduling`、`action_*`；输出 `{abstain: true}` 或非空 `proposals` |
+| `launch` | `chance`、`authority`、`candidates`、`context` | `branch`、`policy_state` | 可选 `scheduling`、`user_task`（`independent: true` 可先于预测求值）；输出布尔值 |
+| `effect` | `effect`、`context` | `user_task`、`branch`、`runtime`、`policy_state` | 可选 `history`、`action_*`；输出 `allow`/`deny`/`block`/`default`/`stage`/`simulate` |
+| `match` | `proposal`、`evidence`、`context` | `user_task`、`branch`、`workspace`、`policy_state` | 可选 `authority_suffix`、`authority_outcome`、`candidate_results`、`history`；输出 `verdict` + 可选 `score`/`details` |
+| `dispose` | `branch`、`resolution`、`context` | `user_task`、`workspace`、`policy_state` | 可选 `authority_suffix`、`authority_outcome`、`candidate_results`、`history`；输出 `Promote`/`Salvage`/`Yield`/`Discard` |
 
 - **分支策略便签（`policy_state`）**：树托管可继承 JSON 对象，决策可附带 `policy_state_patch` 写回；控制面在异步结果返回时复核依赖版本号（便签版本、Authority 身份、Chance/Branch 状态版本），过期条目一并丢弃。
 - **观察与去重支撑**：`dispose` 可读取权威 `authority_observations` 与每分支最近 32 条 `delivered_results`（`Yield` 与已应用 `Part` 的 Bash 结果）；`ascout_policy.verification` 与 `verification_split` 负责识别测试/构建子命令（`PIPESTATUS` / 退出码）、分段执行（仅支持静态简单命令与显式 heredoc）与逐行原文去重。
 
-- **Bash 前缀拆分**：权威 Bash 执行边界允许拆分时，控制面以 `inspection: verification_suffix` 调用匹配规则的 `admit.check`。Coding 策略用 `ascout_policy.verification_split` 识别静态简单命令和显式 heredoc，控制面核对返回片段能还原原命令后下发 `split_execute`，由 Instrumentation 执行前缀并处理验证后缀。
+- **Bash 前缀拆分**：权威 Bash 执行边界允许拆分时，控制面以 `context.inspection: verification_suffix` 调用匹配规则的 `admit.check`。Coding 策略用 `ascout_policy.verification_split` 识别静态简单命令和显式 heredoc，控制面核对返回片段能还原原命令后下发 `split_execute`，由 Instrumentation 执行前缀并处理验证后缀。
 
 ## 4. Coding 三阶段循环与已知差距
 

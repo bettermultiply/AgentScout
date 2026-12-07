@@ -39,7 +39,7 @@ rules:
     extent:
       file: decisions.py
       function: extent
-      inputs: [process_state.result_facts, process_state.semantic_facts]
+      inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
     effect:
       file: decisions.py
@@ -48,9 +48,12 @@ rules:
       file: decisions.py
       function: match_proposal
       outcome: tool_output
+      inputs: [context.candidate_results, context.authority_suffix]
     dispose:
       file: decisions.py
       function: dispose
+      history: {mode: transcript_tail, max_entries: 30}
+      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix]
       policy_config:
         max_batch_chars: 24000
   - name: bash_verification
@@ -74,7 +77,7 @@ rules:
     extent:
       file: decisions.py
       function: extent
-      inputs: [process_state.result_facts, process_state.semantic_facts]
+      inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
     effect:
       file: decisions.py
@@ -83,8 +86,11 @@ rules:
       file: decisions.py
       function: match_proposal
       outcome: tool_output
+      inputs: [context.candidate_results, context.authority_suffix]
     dispose:
       file: decisions.py
       function: dispose
+      history: {mode: transcript_tail, max_entries: 30}
+      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix]
       policy_config:
         max_batch_chars: 24000

@@ -75,7 +75,7 @@ impl PolicyEngine {
     ) -> io::Result<Value> {
         let binding = policy.binding(decision, rule_name)
             .ok_or_else(|| invalid(format!("missing Policy Decision {}", decision.route(rule_name))))?;
-        validate_data(decision, binding, data)?;
+        validate_data(decision, binding, &policy.metrics, data)?;
         if let Some(result) = declarative_decision(binding, data) {
             return Ok(result);
         }
@@ -158,16 +158,16 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
     match binding {
         Binding::Rebalance(RebalanceBinding::Disabled(_)) => Some(json!([])),
         Binding::Match(MatchBinding::Exact { exact }) => {
-            let authority = &data["match_context"]["authority"];
-            let candidate = &data["match_context"]["candidate"];
-            let outcome = data.get("outcome").unwrap_or(&authority["result"]);
+            let authority = &data["context"]["authority"];
+            let candidate = &data["context"]["candidate"];
+            let outcome = data["context"].get("authority_outcome").unwrap_or(&authority["result"]);
             Some(exact.evaluate(&data["proposal"]["payload"], &candidate["tool_calls"],
                 outcome, &data["evidence"], &authority["tool_calls"],
                 authority["status"] == "failed" || (*exact == super::ExactMatch::ToolCalls
                     && data["proposal"]["payload"].is_null() && candidate["status"] == "failed")))
         }
         Binding::Effect(effect) => {
-            let tool = data["effect_descriptor"]["tool"].as_str();
+            let tool = data["effect"]["tool"].as_str();
             let mode = match effect {
                 EffectBinding::Mode(mode) => Some(*mode),
                 EffectBinding::Builtin(options) => Some(tool.and_then(|tool| options.tools.get(tool).copied())
@@ -196,7 +196,7 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
         }
         Binding::Extent(extent) => {
             let limits = extent.limits();
-            let state = &data["process_state"];
+            let state = &data["progress"];
             if limits.max_steps.is_some_and(|max| state["steps_completed"].as_u64().is_some_and(|steps| steps >= max))
                 || limits.stop_at.is_some_and(|phase| state["phase"] == json!(phase)) {
                 Some(json!("stop"))
@@ -205,8 +205,8 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
             }
         }
         Binding::Select(SelectBinding::Builtin { max_active_candidates, order }) => {
-            let active = nonnegative_usize(&data["scheduling_context"]["active_candidate_count"]).unwrap();
-            let frontier = data["frontier_view"].as_array().unwrap().iter().map(|chance| (
+            let active = nonnegative_usize(&data["context"]["scheduling"]["active_candidate_count"]).unwrap();
+            let frontier = data["pending_chances"].as_array().unwrap().iter().map(|chance| (
                 nonnegative_usize(&chance["assumption_depth"]).unwrap(), chance["chance_id"].clone(),
             )).collect();
             Some(Value::Array(order.unwrap_or_default().select(frontier, max_active_candidates.saturating_sub(active)).collect()))
@@ -242,7 +242,7 @@ fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, mut ou
             }
         }
         Binding::Select(select) if let Some(max) = select.max_active_candidates() => {
-            let active = nonnegative_usize(&data["scheduling_context"]["active_candidate_count"]).unwrap();
+            let active = nonnegative_usize(&data["context"]["scheduling"]["active_candidate_count"]).unwrap();
             result.as_array_mut().unwrap().truncate(max.saturating_sub(active));
         }
         _ => {}

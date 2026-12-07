@@ -30,7 +30,7 @@ def provider_test_effect(data, *, policy_config, capabilities):
     let policy = engine
         .compile(&directory.path().join("policy.yaml"))
         .unwrap();
-    let data = json!({"effect_descriptor":{},"context":{}});
+    let data = json!({"effect":{},"context":{}});
     let models = vec!["fake/small".into()];
     let evaluate_with_provider = |requests| {
         engine.evaluate(&policy, Decision::Effect, Some("model_explore"), &data, Some(ModelCapability {
@@ -55,13 +55,14 @@ def provider_test_effect(data, *, policy_config, capabilities):
             .is_err()
     );
     let predict = json!({
-        "chance_context": {"kind":"model_inference"}, "process_context": {},
-        "capability_context": {}, "assumption_set": [],
-        "history": [
-            {"tool_name":"bash", "arguments":{"command":"pytest tests"},
-                "status":"succeeded", "content":"1 passed", "timestamp_ms":1},
-            {"tool_name":"edit", "arguments":{"path":"src.py"}, "status":"succeeded", "timestamp_ms":2}
-        ]
+        "chance": {"kind":"model_inference"}, "assumption_set": [],
+        "context": {
+            "history": [
+                {"tool_name":"bash", "arguments":{"command":"pytest tests"},
+                    "status":"succeeded", "content":"1 passed", "timestamp_ms":1},
+                {"tool_name":"edit", "arguments":{"path":"src.py"}, "status":"succeeded", "timestamp_ms":2}
+            ]
+        }
     });
     let result = engine.evaluate(&policy, Decision::Predict, Some("model_explore"), &predict, Some(ModelCapability {
         models: &["deepseek/deepseek-flash".into()], requests: 1,
@@ -97,9 +98,9 @@ def blocked_predict(data, *, policy_config, capabilities):
     let policy = engine
         .compile(&directory.path().join("policy.yaml"))
         .unwrap();
-    let predict = json!({"chance_context": {}, "process_context": {}, "assumption_set": [], "capability_context": {}, "history": []});
-    let match_data = json!({"proposal": {}, "evidence": {}, "outcome": {}, "match_context": {"operation_id": "op", "authority": {}, "candidate": {}}});
-    let dispose = json!({"branch": {}, "resolution": "accepted", "context": {}});
+    let predict = json!({"chance": {}, "assumption_set": [], "context": {"history": []}});
+    let match_data = json!({"proposal": {}, "evidence": {}, "context": {"operation_id": "op", "authority": {}, "candidate": {}, "authority_outcome": {}, "candidate_results": [], "authority_suffix": {}}});
+    let dispose = json!({"branch": {}, "resolution": "accepted", "context": {"authority_outcome": {}, "candidate_results": [], "authority_suffix": {}, "history": []}});
     std::thread::scope(|scope| {
         let (started, waiting) = mpsc::channel();
         let (release, blocked) = mpsc::channel();

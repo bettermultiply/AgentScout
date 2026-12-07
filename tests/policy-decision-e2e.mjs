@@ -6,9 +6,10 @@ import {controlFixture, runPath} from './control-plane-fixture.mjs';
 
 const bindings = {
     admit: { include: [{kind: 'tool', name: 'bash', max_depth: 1}], check: {file: 'decisions.py', function: 'check_admission'} },
-    extent: { inputs: ['process_state.semantic_facts'] },
-    predict: { inputs: ['history'] }, launch: {}, effect: {},
-    match: { function: 'match_result', inputs: ['outcome'] }, dispose: {},
+    extent: { inputs: ['context.semantic_facts'] },
+    predict: { inputs: ['context.history'] }, launch: {}, effect: {},
+    match: { function: 'match_result', inputs: ['context.authority_outcome'] },
+    dispose: { inputs: ['context.candidate_results'] },
 };
 const entry = name => ({file: 'decisions.py', function: name});
 for (const [name, binding] of Object.entries(bindings)) {
@@ -21,39 +22,40 @@ def complete(capabilities, prompt):
     return capabilities.model_complete({'provider': 'fixture', 'model': 'policy', 'prompt': prompt, 'max_tokens': 16})['text']
 
 def check_admission(data, *, policy_config, capabilities):
-    state = data['state']
+    ctx = data['context']
+    state = ctx['branch']
     if METRICS:
-        counts = state['action_counts']
+        counts = ctx['action_counts']
         assert counts['read'] == 1 and counts['model_inference'] >= 2
-        assert state['action_writes']['paths'] == []
+        assert ctx['action_writes']['paths'] == []
     else:
-        assert 'action_counts' not in state and 'action_writes' not in state
+        assert 'action_counts' not in ctx and 'action_writes' not in ctx
     return (not state['is_candidate'] and state['assumption_depth'] == 0
             and state['tool_counts'].get('read', {}).get('succeeded') == 1
             and any(a['kind'] == 'tool_execution' and a['name'] == 'read' for a in state['recent_actions']))
 
 def select(data, *, policy_config, capabilities):
-    context = data['scheduling_context']
-    assert context['pending_chance_count'] >= len(data['frontier_view'])
+    context = data['context']['scheduling']
+    assert context['pending_chance_count'] >= len(data['pending_chances'])
     assert context['active_candidate_count'] == len(context['active_branches'])
     assert context['blocked_candidate_count'] <= context['active_candidate_count']
     for branch in context['active_branches']:
         assert set(branch) == {'branch_id', 'chance_id', 'assumption_depth', 'status'}
-    return [c['chance_id'] for c in data['frontier_view']]
+    return [c['chance_id'] for c in data['pending_chances']]
 
 def rebalance(data, *, policy_config, capabilities):
     return []
 
 def extent(data, *, policy_config, capabilities):
-    state = data['process_state']
-    assert set(state) == {'steps_completed', 'phase', 'semantic_facts'}
-    facts = state['semantic_facts']
-    assert facts['next_action_kind'] == state['phase']
+    progress = data['progress']
+    ctx = data['context']
+    assert set(progress) == {'steps_completed', 'phase'}
+    facts = ctx['semantic_facts']
+    assert facts['next_action_kind'] == progress['phase']
     if METRICS:
-        metrics = data['state']
-        counts = metrics['action_counts']
-        writes = metrics['action_writes']
-        if state['steps_completed'] == 0:
+        counts = ctx['action_counts']
+        writes = ctx['action_writes']
+        if progress['steps_completed'] == 0:
             assert counts['read'] == 0 and counts['write'] == 0 and writes['by_action'] == []
         if counts['write']:
             import posixpath
@@ -61,35 +63,37 @@ def extent(data, *, policy_config, capabilities):
             assert path.startswith('/') and path == posixpath.normpath(path) and path.endswith('/accepted.txt')
             assert writes == {'by_action': [{'action_id': 'candidate-write', 'paths': [path], 'truncated': False}],
                               'paths': [path], 'truncated': False}
-    assert complete(capabilities, 'extent:' + str(state['steps_completed']) + ':' + facts['next_action_name']) == 'ok'
+    assert complete(capabilities, 'extent:' + str(progress['steps_completed']) + ':' + facts['next_action_name']) == 'ok'
     return 'continue'
 
 def predict(data, *, policy_config, capabilities):
-    assert 0 < len(data['history']) <= 16
-    assert any(item.get('role') == 'user' for item in data['history'])
-    payload = complete(capabilities, 'predict:' + data['chance_context']['arguments']['command'])
+    history = data['context']['history']
+    assert 0 < len(history) <= 30
+    assert any(item.get('role') == 'user' for item in history)
+    payload = complete(capabilities, 'predict:' + data['chance']['arguments']['command'])
     return {'proposals': [{'payload': payload}], 'generation': 'batch'}
 
 def launch(data, *, policy_config, capabilities):
-    authority = data['authority_state']
+    authority = data['authority']
     assert set(authority) == {'branch_id', 'status', 'assumption_depth', 'turn_active', 'steps_completed'}
     assert authority['branch_id'] == 'authority' and authority['turn_active']
-    for branch in data['candidate_view']:
+    for branch in data['candidates']:
         assert set(branch) == {'branch_id', 'chance_id', 'status', 'assumption_depth',
                                'speculation_kind', 'proposal_provenance', 'allow_promote', 'active_tools'}
     return True
 
 def effect(data, *, policy_config, capabilities):
+    assert 'user_task' in data['context']
     return {'mode': 'allow'}
 
 def match_result(data, *, policy_config, capabilities):
-    outcome = data['outcome']
+    outcome = data['context']['authority_outcome']
     assert outcome['tool_name'] == 'bash' and 'details' in outcome
     assert 'command' in outcome['arguments']
     actual = outcome['content'][0]['text']
     # The second proposal is ready to accept after the candidate's next
     # inference sees its write result. Use reported progress as evidence.
-    if actual == 'actual-2' and len(data['match_context']['candidate']['usage'] or []) < 3:
+    if actual == 'actual-2' and len(data['context']['candidate']['usage'] or []) < 3:
         return {'verdict': 'indeterminate'}
     assert complete(capabilities, 'match:' + actual) == 'ok'
     return {'verdict': 'compatible' if actual == 'actual-2' else 'incompatible'}
@@ -133,7 +137,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     predicted = data['proposal']['payload']
     assert outcome['details']['exitCode'] == 1 and outcome['is_error']
     assert predicted['content'] == outcome['content']`)
-            .replace("actual == 'actual-2' and len(data['match_context']['candidate']['usage'] or []) < 3", "len(data['match_context']['candidate']['usage'] or []) < (3 if actual == 'actual-2' else 1)")
+            .replace("actual == 'actual-2' and len(data['context']['candidate']['usage'] or []) < 3", "len(data['context']['candidate']['usage'] or []) < (3 if actual == 'actual-2' else 1)")
             .replace("'compatible' if actual == 'actual-2' else 'incompatible'", "'compatible' if predicted['isError'] == outcome['is_error'] else 'incompatible'")
             : policy;
         fs.writeFileSync(join(root, 'policy/decisions.py'), source.replace("'provider': 'fixture'", `'provider': '${provider}'`)
