@@ -593,6 +593,7 @@ struct Task<'a, 'b> {
     control: Session,
     promotions: std::collections::HashMap<String, u64>,
     first_writes: std::collections::HashSet<(String, String)>,
+    task_start: Option<(u64, String)>,
 }
 
 impl<'a> Task<'a, '_> {
@@ -631,7 +632,11 @@ impl<'a> Task<'a, '_> {
 
     fn trace_prompts(&mut self, commands: &[AgentCommand]) -> io::Result<()> {
         for command in commands {
-            if let AgentCommand::Prompt { branch_id, .. } = command {
+            if let AgentCommand::Prompt { branch_id, prompt } = command {
+                if self.tree.task_end_trace.is_some() {
+                    self.tree.task_end_trace = Some(Default::default());
+                    self.task_start = Some((now_ms(), super::controller::summary(prompt).into()));
+                }
                 self.execution.start_trace();
                 let mut row = json!({"message":"task_started","task_id":self.tree.execution_id(),"branch_id":branch_id});
                 let span = self.execution.trace_context.span();
@@ -693,11 +698,35 @@ impl<'a> Task<'a, '_> {
         }
     }
 
+    fn dispatch_task_end<'scope>(
+        &mut self,
+        scope: &'scope thread::Scope<'scope, '_>,
+        policy: &'scope CompiledPolicy,
+        engine: &'scope PolicyEngine,
+        outcome: &str,
+        reason: Option<&str>,
+    ) {
+        let Some((started, prompt)) = self.task_start.take() else { return };
+        let decision = crate::control_plane::policy::Decision::OnTaskEnd;
+        if !policy.has_on_task_end() { return; }
+        let payload = super::context::task_end(self.tree, policy, started, prompt, outcome, reason);
+        let coordinator = SpeculationCoordinator::with_provider(self.connection.model_channel());
+        let log = self.execution.system_log.clone();
+        let run_id = self.tree.run_id().to_owned();
+        scope.spawn(move || {
+            if let Err(error) = coordinator.evaluate_inner(engine, policy, decision, None, &payload) {
+                let _ = log.write("ERROR", "policy", Some(&run_id), &format!("on_task_end: {error}"));
+            }
+        });
+    }
+
     fn settle<'scope>(
         &mut self,
         scope: &'scope thread::Scope<'scope, '_>,
         events: &mpsc::Sender<Event>,
         runtime: &'scope dyn Runtime,
+        policy: &'scope CompiledPolicy,
+        engine: &'scope PolicyEngine,
     ) -> io::Result<(Vec<AgentCommand>, bool, bool)> {
         if let Some(environment) = self.tree.start_materialization() {
             self.flush_records()?;
@@ -722,6 +751,15 @@ impl<'a> Task<'a, '_> {
             None => (Vec::new(), false, None),
         };
         self.flush_records()?;
+        match &result {
+            Some(Ok(())) => {
+                let reason = self.control.input_error().clone();
+                let outcome = if reason.is_some() { "failed" } else if terminating { "aborted" } else { "completed" };
+                self.dispatch_task_end(scope, policy, engine, outcome, reason.as_deref());
+            }
+            Some(Err(error)) => self.dispatch_task_end(scope, policy, engine, "failed", Some(error)),
+            None => {}
+        }
         self.control
             .update_task_notice(self.tree, result, terminating);
         let finish = !self.draining && self.tree.shutdown_ready()?;
@@ -975,6 +1013,7 @@ impl Execution<'_> {
         let mut writer = connection.delivery_writer()?;
         let (deliveries, delivery_queue) = mpsc::channel::<Delivery>();
         let mut pending_deliveries: Vec<(String, std::sync::Arc<AtomicBool>)> = Vec::new();
+        tree.task_end_trace = policy.has_on_task_end().then(Default::default);
         let mut task = Task {
             tree,
             connection,
@@ -986,6 +1025,7 @@ impl Execution<'_> {
             control: Session::new(),
             promotions: Default::default(),
             first_writes: Default::default(),
+            task_start: None,
         };
         let result = thread::scope(|scope| {
             let completed = events.clone();
@@ -1001,6 +1041,7 @@ impl Execution<'_> {
             let mut failure = None;
             let result = (|| -> io::Result<()> {
                 task.publish()?;
+                task.trace_prompts(&initial_commands)?;
                 let mut outstanding = initial_commands.len();
                 {
                     let _context = task.execution.trace_context.clone().attach();
@@ -1123,7 +1164,7 @@ impl Execution<'_> {
                         incoming.as_ref(),
                         actions.operations,
                     );
-                    let (commands, wake, finish) = task.settle(scope, &events, runtime)?;
+                    let (commands, wake, finish) = task.settle(scope, &events, runtime, policy, engine)?;
                     outstanding += commands.len();
                     queue_deliveries(&deliveries, &mut pending_deliveries, commands)?;
                     if wake {
@@ -1138,6 +1179,10 @@ impl Execution<'_> {
                 }
                 failure.map_or(Ok(()), Err)
             })();
+            if let Err(error) = &result {
+                task.dispatch_task_end(scope, policy, engine, "failed", Some(&error.to_string()));
+            }
+            let _ = task.execution.publish(task.tree.execution_id(), false, false, "Stopped");
             coordinator.cancel();
             drop(deliveries);
             for (_, token) in &pending_deliveries {

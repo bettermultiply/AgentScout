@@ -41,6 +41,12 @@
   - `effect`：支持单值简写或 `{tools, file, function, default}`。候选工具可在环境已隔离且求值为 `allow` 时继续，`deny` 拒绝执行，其他模式在效果边界挂起。
   - `inputs`：按 Decision 白名单显式声明可选 `context.*` 输入（如 `context.authority_suffix`、`context.authority_outcome`、`context.candidate_results`、`context.history`、`context.semantic_facts`、`context.active_time` 等；`history: {mode: transcript_tail, max_entries}` 与 `match.outcome: tool_output` 作为快捷写法自动规范化为对应的 `context.*` 声明）。
 
+### 跨任务能力
+
+- `record` 授权解析为 Policy 目录托管路径，记录采用单 JSON 文件、稳定锁文件与同目录原子替换；未授权的 record capability 由控制面拒绝。
+- `on_task_end` 是编译绑定，运行器复用 `load_binding` 与标准 Policy 签名；控制面在任务终态后异步触发。Embedding 辅助模块仅依赖 Python 标准库，OpenAI 兼容请求使用 `urllib`。
+- 回调 payload 含 `task`、`authority_actions`、`speculations`、`meta`；动作按开始时间（缺失时用完成时间）排序。长值按 UTF-8 安全截断，列表有上限；收益只报告已有的实测数据。物化失败即派发失败回调，同次物化重试不重复派发。
+
 ## 3. 输入输出与分支策略便签
 
 | Decision | 必需顶层字段 | 默认 `context.*` | 允许按需 `inputs`（`context.*`）与输出说明 |

@@ -225,6 +225,31 @@ impl ContextBuilder {
     }
 }
 
+pub(super) fn task_end(tree: &SpeculativeTree, policy: &CompiledPolicy, started: u64, prompt: String, outcome: &str, reason: Option<&str>) -> Value {
+    let mut speculations = BTreeMap::new();
+    let mut actions = Vec::new();
+    if let Some(trace) = &tree.task_end_trace {
+        actions.clone_from(&trace.actions);
+        speculations.clone_from(&trace.chances);
+        for (id, chance) in &tree.chances {
+            if speculations.len() >= 512 { break; }
+            speculations.insert(id.clone(), chance.task_end_summary());
+        }
+        for (id, row) in &mut speculations {
+            let settlements = trace.settlements.get(id).map(Vec::as_slice).unwrap_or_default();
+            row["disposition"] = settlements.iter().find(|entry| entry["disposition"] == "Promote")
+                .or_else(|| settlements.iter().find(|entry| entry["disposition"] == "Salvage"))
+                .or_else(|| settlements.last()).map(|entry| entry["disposition"].clone())
+                .unwrap_or_else(|| row["stage"].clone());
+            row["settlements"] = json!(settlements);
+        }
+    }
+    actions.sort_by(|(a, left), (b, right)| (a, left["action_id"].as_str()).cmp(&(b, right["action_id"].as_str())));
+    let actions: Vec<_> = actions.into_iter().map(|(_, row)| row).collect();
+    let speculations: Vec<_> = speculations.into_values().collect();
+    json!({"task":{"task_id":tree.execution_id(),"outcome":outcome,"reason":reason,"started_at_ms":started,"finished_at_ms":crate::control_plane::coordination::execution::now_ms(),"user_task":{"prompts":[prompt]}},"authority_actions":actions,"speculations":speculations,"meta":{"workspace":tree.workspace(),"runtime":tree.capability_view(),"policy_name":policy.source().parent().and_then(|p|p.file_name()).and_then(|n|n.to_str())}})
+}
+
 pub(super) fn extract_user_task(tree: &SpeculativeTree, branch_id: Option<&str>) -> Value {
     const MAX_PROMPT_CHARS: usize = 6000;
     let prompts: Vec<String> = branch_id

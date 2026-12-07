@@ -282,6 +282,10 @@ pub(super) fn validate_data(
     data: &Value,
 ) -> io::Result<()> {
     check_json(data, 0)?;
+    if decision == Decision::OnTaskEnd {
+        return require(data["task"].is_object() && data["authority_actions"].is_array()
+            && data["speculations"].is_array() && data["meta"].is_object(), "invalid on_task_end payload");
+    }
     let inputs = binding.inputs();
     let map = data
         .as_object()
@@ -473,6 +477,7 @@ pub(super) fn evaluation_result<'a>(data: &Value, output: &'a mut Value) -> io::
 
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
     let valid = match decision {
+        Decision::OnTaskEnd => result.is_null() || result.is_object(),
         Decision::AdmitCheck if data["context"]["inspection"] == "verification_suffix" => {
             result.is_null() || result.is_boolean() || result.as_object().is_some_and(|fields| {
                 fields.len() == 3 && ["prefix", "separator", "verification"].iter().all(|key| result[*key].is_string())

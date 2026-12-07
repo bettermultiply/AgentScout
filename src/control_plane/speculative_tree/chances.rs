@@ -401,7 +401,12 @@ impl SpeculativeTree {
             .map(|chance| chance.chance_id.clone())
             .collect();
         for id in removable {
-            self.chances.remove(&id);
+            let chance = self.chances.remove(&id).unwrap();
+            if let Some(trace) = &mut self.task_end_trace
+                && trace.chances.len() < 512
+            {
+                trace.chances.insert(id, chance.task_end_summary());
+            }
         }
         Ok(())
     }

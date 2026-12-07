@@ -64,6 +64,47 @@ fn observations(tree: &mut SpeculativeTree) -> Vec<crate::control_plane::observa
 }
 
 #[test]
+fn task_end_payload_orders_actions_and_bounds_large_facts() {
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
+    let (mut tree, dir) = task();
+    tree.task_end_trace = Some(Default::default());
+    let path = dir.path().join("policy.yaml");
+    std::fs::write(dir.path().join("entry.py"), "# fixture\n").unwrap();
+    std::fs::write(&path, "version: 1\nlanguage: python\nfiles: [entry.py]\nselect: {max_active_candidates: 1}\nrebalance: false\nrules: []\n").unwrap();
+    let policy = PolicyEngine::default().compile(&path).unwrap();
+    let long = "长".repeat(1000);
+    for (action_id, at) in [("a-late", 20), ("z-early", 10)] {
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: tree.execution_id().into(), branch_id: "authority".into(),
+            action_id: action_id.into(), action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded, timestamp_ms: at,
+            result: json!({"arguments": {"text": long}, "payload": long}), evidence: None,
+        }).unwrap();
+    }
+    let chance = tree.admit_chance("authority", "op", "tool", Some("example".into()), json!({}), None, None).unwrap();
+    tree.record_authority_outcome(&chance, json!(long), None).unwrap();
+    let archived = tree.chances.remove(&chance).unwrap();
+    let trace = tree.task_end_trace.as_mut().unwrap();
+    trace.chances.insert(chance.clone(), archived.task_end_summary());
+    trace.settlements.insert(chance.clone(), vec![json!({"disposition":"Salvage","time_saved_ms":-2,"cost_saved":0.01})]);
+    let payload = context::task_end(&tree, &policy, 5, "task prompt".into(), "failed", Some("materialization failed"));
+    assert_eq!(payload["task"]["outcome"], "failed");
+    assert_eq!(payload["task"]["reason"], "materialization failed");
+    assert_eq!(payload["task"]["user_task"]["prompts"][0], "task prompt");
+    assert_eq!(payload["authority_actions"][0]["action_id"], "z-early");
+    for field in ["arguments", "result"] {
+        let truncated = payload["authority_actions"][0][field].as_str().unwrap();
+        assert!(truncated.contains('长') && truncated.len() <= 1024);
+    }
+    let speculation = &payload["speculations"][0];
+    assert_eq!(speculation["chance_id"], chance);
+    assert_eq!(speculation["disposition"], "Salvage");
+    assert_eq!(speculation["settlements"][0]["time_saved_ms"], -2);
+    assert!(speculation["real_result"].as_str().unwrap().len() <= 1024);
+    assert!(payload["meta"]["workspace"].is_string());
+}
+
+#[test]
 fn declarative_select_runs_without_python_and_custom_select_is_capped() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("policy.yaml");

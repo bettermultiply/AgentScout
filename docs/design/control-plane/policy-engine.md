@@ -57,6 +57,14 @@ Instrumentation 的静态表只用于判断一次执行前往返是否必要。�
 
 每份 Policy 存放于配置 `policy_dir` 下的独立子目录，包含 `policy.yaml` 与关联源码（如 `decisions.py`）；具体配置路径、CLI 选策与续聊记录格式见 [README](../../../README.md) 与 [Policy Engine 原型](../../development/policy-engine.md)。
 
+## 跨任务记录与结束回调
+
+Policy 可通过顶层 `record: true`（或 `record: {dir: ...}`）授权受管跨任务 JSON 记录。记录默认位于 Policy 目录 `.state/records.json`；自定义 `dir` 的相对路径以 Policy 目录为基准，控制面以原子写回和锁串行化；Policy 只能经 `capabilities.record_read/write/delete/list` 访问，Branch 丢弃不影响记录。
+
+可选的 `on_task_end: {file, function, policy_config}` 在任务终态后异步求值，接收任务、权威动作、推测结算和场景元信息；它不参与 Speculative Tree 更新。`policy_model_grant.decisions` 可授权 `on_task_end` 使用模型能力。
+
+Python Policy 标准库 `ascout_policy.embedding` 提供本地确定性向量、OpenAI 兼容 embedding、余弦相似度与按后端隔离的 Top-K 检索。
+
 ## 边界与不变量
 
 - **职责正交**：Policy Engine 只编译与求值，不持有树状态、通信会话或执行裁决权。

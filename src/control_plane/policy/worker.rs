@@ -113,7 +113,7 @@ impl Worker {
         &self,
         mut request: Value,
         deadline: Instant,
-        complete: &mut dyn FnMut(&Value) -> io::Result<Value>,
+        complete: &mut dyn FnMut(&str, &Value) -> io::Result<Value>,
         cancelled: Option<&AtomicBool>,
     ) -> io::Result<Value> {
         let remaining = || {
@@ -178,10 +178,18 @@ impl Worker {
                                 .unwrap_or("Policy evaluation failed"),
                         ));
                     }
-                    Some("capability") if value["capability"] == "model_complete" => {
-                        let response = complete(&value["request"])?;
+                    Some("capability") => {
+                        let operation = value["capability"].as_str().ok_or_else(|| invalid("invalid Policy capability"))?;
+                        let reply = match complete(operation, &value["request"]) {
+                            Ok(response) => json!({"response":response}),
+                            Err(error) if operation.starts_with("record_") => json!({"error":error.to_string()}),
+                            Err(error) => return Err(error),
+                        };
                         remaining()?;
-                        self.send(&json!({"type":"capability_result", "request_id":id, "response":response}))?;
+                        let mut reply = reply;
+                        reply["type"] = json!("capability_result");
+                        reply["request_id"] = json!(id);
+                        self.send(&reply)?;
                     }
                     _ => return Err(invalid("invalid Policy response")),
                 }

@@ -339,3 +339,41 @@ impl SpeculativeTree {
         }
     }
 }
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct TaskEndTrace {
+    pub actions: Vec<(u64, Value)>,
+    pub chances: BTreeMap<String, Value>,
+    pub settlements: BTreeMap<String, Vec<Value>>,
+}
+
+pub(crate) fn task_end_summary(value: &Value) -> Value {
+    // Limit encoded bytes (including escaping) and nesting for the worker IPC.
+    let text = value.to_string();
+    Value::String(text[..text.floor_char_boundary(1024)].into())
+}
+
+impl ChanceRecord {
+    pub(crate) fn task_end_summary(&self) -> Value {
+        json!({
+            "chance_id": self.chance_id, "rule_name": self.rule_name,
+            "prediction": self.proposals.first().and_then(|p| p.payload.as_ref()).map(task_end_summary),
+            "real_result": self.authority_outcome.as_ref().map(task_end_summary),
+            "stage": self.stage,
+        })
+    }
+}
+
+impl ActionFinishedFact {
+    pub(crate) fn task_end_summary(&self, active: Option<&ActionRecord>) -> (u64, Value) {
+        let result = self.result.as_ref().unwrap_or(&Value::Null);
+        (self.started_at_ms.unwrap_or(self.timestamp_ms), json!({
+            "action_id": self.action_id, "kind": self.action_kind,
+            "name": active.map(|a| a.name.as_str()).or_else(|| result["tool_name"].as_str()),
+            "arguments": active.and_then(|a| a.arguments.as_ref()).or_else(|| result.get("arguments")).map(task_end_summary),
+            "result": self.result.as_ref().map(task_end_summary),
+            "duration_ms": self.started_at_ms.and_then(|start| self.timestamp_ms.checked_sub(start)),
+            "status": self.status,
+        }))
+    }
+}

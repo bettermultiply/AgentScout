@@ -137,6 +137,8 @@ pub enum Decision {
     Match,
     #[serde(rename = "dispose")]
     Dispose,
+    #[serde(rename = "on_task_end")]
+    OnTaskEnd,
 }
 
 impl Decision {
@@ -169,6 +171,7 @@ impl Decision {
             Self::Effect => "effect",
             Self::Match => "match",
             Self::Dispose => "dispose",
+            Self::OnTaskEnd => "on_task_end",
         }
     }
 
@@ -183,6 +186,7 @@ impl Decision {
             Self::Effect => &["effect", "context"],
             Self::Match => &["proposal", "evidence", "context"],
             Self::Dispose => &["branch", "resolution", "context"],
+            Self::OnTaskEnd => &["task", "authority_actions", "speculations", "meta"],
         }
     }
 
@@ -198,6 +202,7 @@ impl Decision {
             Self::Effect => &[UserTask, Branch, Runtime, PolicyState],
             Self::Match => &[UserTask, Branch, Workspace, PolicyState],
             Self::Dispose => &[UserTask, Workspace, PolicyState],
+            Self::OnTaskEnd => &[],
         }
     }
 
@@ -223,6 +228,7 @@ impl Decision {
             Self::Effect => &[History, ActionCounts, ActionWrites, ActionNetAccesses],
             Self::Match => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],
             Self::Dispose => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],
+            Self::OnTaskEnd => &[],
         }
     }
 

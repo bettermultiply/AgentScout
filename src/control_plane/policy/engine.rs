@@ -82,15 +82,17 @@ impl PolicyEngine {
         let deadline = Instant::now() + capability.as_ref().and_then(|grant| grant.timeout).unwrap_or(self.timeout);
         let cancelled = capability.as_ref().and_then(|grant| grant.cancelled);
         let route = decision.route(rule_name);
-        let request = if capability.is_some() {
-            json!({"decision": route, "data": data, "capabilities": true})
-        } else {
-            json!({"decision": route, "data": data})
-        };
+        let request = json!({"decision": route, "data": data, "capabilities": capability.is_some() || policy.record_dir.is_some()});
         let result = self.worker(policy)?.evaluate(
             request,
             deadline,
-            &mut |request| {
+            &mut |operation, request| {
+                match operation {
+                    "record_read" | "record_write" | "record_delete" | "record_list" =>
+                        return super::record::access(policy.record_dir.as_deref(), operation, request),
+                    "model_complete" => {},
+                    _ => return Err(invalid("unknown Policy capability")),
+                }
                 let grant = capability.as_mut().ok_or_else(|| invalid("Policy capability denied"))?;
                 let provider = request["provider"]
                     .as_str()
@@ -217,6 +219,10 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
 
 fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, mut output: Value) -> io::Result<Value> {
     check_json(&output, 0)?;
+    if decision == Decision::OnTaskEnd {
+        validate_result(decision, data, &output)?;
+        return Ok(output);
+    }
     let result = evaluation_result(data, &mut output)?;
     if let Binding::Predict(PredictBinding::Python(binding)) = binding
         && let Some(proposals) = result.get_mut("proposals").and_then(Value::as_array_mut) {
@@ -253,6 +259,61 @@ fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, mut ou
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn task_end_binding_and_record_capability_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let yaml = dir.path().join("policy.yaml");
+        fs::write(dir.path().join("entry.py"), r#"
+def finish(data, *, policy_config, capabilities):
+    for op in data['task'].get('ops', []):
+        if op == 'no_proxy':
+            assert capabilities is None
+        elif op == 'write':
+            capabilities.record_write(data['task']['key'], policy_config['value'])
+        elif op == 'read':
+            return {'value': capabilities.record_read(data['task']['key']), 'keys': capabilities.record_list('task/')}
+        elif op == 'delete':
+            key = data['task']['key']
+            return {'deleted': [capabilities.record_delete(key), capabilities.record_delete(key)]}
+"#).unwrap();
+        let engine = PolicyEngine::default();
+        let compile = |record: &str, function: &str| {
+            fs::write(&yaml, format!("version: 1\nlanguage: python\nfiles: [entry.py]\nselect: {{max_active_candidates: 1}}\nrebalance: false\nrules: []\n{record}\non_task_end: {{file: entry.py, function: {function}, policy_config: {{value: [1, true]}}}}\npolicy_model_grant: {{decisions: [on_task_end], models: [mock/test], max_requests: 1, timeout_ms: 1000}}\n")).unwrap();
+            engine.compile(&yaml)
+        };
+        let eval = |engine: &PolicyEngine, policy: &CompiledPolicy, op: &str, key: &str, model_proxy: bool| {
+            let mut complete = |_: &Value, _: Instant| panic!("unexpected model call");
+            let grant = model_proxy.then_some(ModelCapability { models: &[], requests: 0,
+                complete: &mut complete, cancelled: None, timeout: None });
+            engine.evaluate(policy, Decision::OnTaskEnd, None,
+                &json!({"task":{"ops":[op],"key":key},"authority_actions":[],"speculations":[],"meta":{}}), grant)
+        };
+        assert!(compile("record: true", "missing").unwrap_err().to_string().contains("on_task_end binding"));
+        let disabled = compile("record: false", "finish").unwrap();
+        assert_eq!(eval(&engine, &disabled, "no_proxy", "", false).unwrap(), Value::Null);
+        for op in ["read", "write"] {
+            assert!(eval(&engine, &disabled, op, "task/a", true).unwrap_err().to_string().contains("record capability denied"));
+        }
+        let enabled = compile("record: true", "finish").unwrap();
+        assert!(enabled.has_on_task_end());
+        assert_eq!(enabled.policy_model_grant().unwrap().decisions, [Decision::OnTaskEnd]);
+        for key in ["task/z", "outside", "task/a"] {
+            eval(&engine, &enabled, "write", key, false).unwrap();
+        }
+        let state = dir.path().join(".state");
+        let mut names = fs::read_dir(&state).unwrap().map(|e| e.unwrap().file_name()).collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["records.json", "records.lock"]);
+        let disk: Value = serde_json::from_reader(fs::File::open(state.join("records.json")).unwrap()).unwrap();
+        assert_eq!(disk["task/a"], json!([1, true]));
+        let fresh = PolicyEngine::default();
+        assert_eq!(eval(&fresh, &enabled, "read", "task/a", false).unwrap(),
+            json!({"value":[1,true],"keys":["task/a","task/z"]}));
+        assert_eq!(eval(&fresh, &enabled, "delete", "task/a", false).unwrap(), json!({"deleted":[true,false]}));
+        assert_eq!(eval(&engine, &enabled, "read", "task/a", false).unwrap(),
+            json!({"value":null,"keys":["task/z"]}));
+    }
 
     #[test]
     fn compile_rejects_inconsistent_rule_configurations() {
