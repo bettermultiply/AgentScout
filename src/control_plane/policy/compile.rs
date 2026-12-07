@@ -503,6 +503,8 @@ pub enum PolicyMetric {
     ActionCounts,
     ActionWrites,
     ActionNetAccesses,
+    ToolLatency,
+    InferenceLoad,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1311,6 +1313,8 @@ impl PolicyEngine {
                             Some(ContextField::ActionCounts) => Some(PolicyMetric::ActionCounts),
                             Some(ContextField::ActionWrites) => Some(PolicyMetric::ActionWrites),
                             Some(ContextField::ActionNetAccesses) => Some(PolicyMetric::ActionNetAccesses),
+                            Some(ContextField::ToolLatency) => Some(PolicyMetric::ToolLatency),
+                            Some(ContextField::InferenceLoad) => Some(PolicyMetric::InferenceLoad),
                             _ => None,
                         };
                         if let Some(m) = metric && !metrics.contains(&m) {

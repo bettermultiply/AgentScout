@@ -23,6 +23,8 @@ pub enum ContextField {
     ActionCounts,
     ActionWrites,
     ActionNetAccesses,
+    ToolLatency,
+    InferenceLoad,
 }
 
 impl ContextField {
@@ -46,6 +48,8 @@ impl ContextField {
             Self::ActionCounts => "action_counts",
             Self::ActionWrites => "action_writes",
             Self::ActionNetAccesses => "action_net_accesses",
+            Self::ToolLatency => "tool_latency",
+            Self::InferenceLoad => "inference_load",
         }
     }
 
@@ -69,6 +73,8 @@ impl ContextField {
             Self::ActionCounts => "context.action_counts",
             Self::ActionWrites => "context.action_writes",
             Self::ActionNetAccesses => "context.action_net_accesses",
+            Self::ToolLatency => "context.tool_latency",
+            Self::InferenceLoad => "context.inference_load",
         }
     }
 
@@ -97,6 +103,8 @@ impl ContextField {
             "action_counts" => Some(Self::ActionCounts),
             "action_writes" => Some(Self::ActionWrites),
             "action_net_accesses" => Some(Self::ActionNetAccesses),
+            "tool_latency" => Some(Self::ToolLatency),
+            "inference_load" => Some(Self::InferenceLoad),
             _ => None,
         }
     }
@@ -106,13 +114,19 @@ impl ContextField {
             PolicyMetric::ActionCounts => Self::ActionCounts,
             PolicyMetric::ActionWrites => Self::ActionWrites,
             PolicyMetric::ActionNetAccesses => Self::ActionNetAccesses,
+            PolicyMetric::ToolLatency => Self::ToolLatency,
+            PolicyMetric::InferenceLoad => Self::InferenceLoad,
         }
     }
 
     pub const fn is_metric(self) -> bool {
         matches!(
             self,
-            Self::ActionCounts | Self::ActionWrites | Self::ActionNetAccesses
+            Self::ActionCounts
+                | Self::ActionWrites
+                | Self::ActionNetAccesses
+                | Self::ToolLatency
+                | Self::InferenceLoad
         )
     }
 }
@@ -209,9 +223,30 @@ impl Decision {
     pub const fn allowed_optional_context_fields(self) -> &'static [ContextField] {
         use ContextField::*;
         match self {
-            Self::AdmitCheck => &[History, ActionCounts, ActionWrites, ActionNetAccesses],
-            Self::Select => &[UserTask, ActionCounts, ActionWrites, ActionNetAccesses],
-            Self::Rebalance => &[UserTask, ActionCounts, ActionWrites, ActionNetAccesses],
+            Self::AdmitCheck => &[
+                History,
+                ActionCounts,
+                ActionWrites,
+                ActionNetAccesses,
+                ToolLatency,
+                InferenceLoad,
+            ],
+            Self::Select => &[
+                UserTask,
+                ActionCounts,
+                ActionWrites,
+                ActionNetAccesses,
+                ToolLatency,
+                InferenceLoad,
+            ],
+            Self::Rebalance => &[
+                UserTask,
+                ActionCounts,
+                ActionWrites,
+                ActionNetAccesses,
+                ToolLatency,
+                InferenceLoad,
+            ],
             Self::Extent => &[
                 UserTask,
                 HookCount,
@@ -222,9 +257,19 @@ impl Decision {
                 ActionCounts,
                 ActionWrites,
                 ActionNetAccesses,
+                ToolLatency,
+                InferenceLoad,
             ],
-            Self::Predict => &[History, Scheduling, ActionCounts, ActionWrites, ActionNetAccesses],
-            Self::Launch => &[Scheduling, UserTask],
+            Self::Predict => &[
+                History,
+                Scheduling,
+                ActionCounts,
+                ActionWrites,
+                ActionNetAccesses,
+                ToolLatency,
+                InferenceLoad,
+            ],
+            Self::Launch => &[Scheduling, UserTask, ToolLatency, InferenceLoad],
             Self::Effect => &[History, ActionCounts, ActionWrites, ActionNetAccesses],
             Self::Match => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],
             Self::Dispose => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],

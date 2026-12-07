@@ -123,6 +123,44 @@ impl SpeculativeTree {
                 finished_at_ms,
                 ..
             } => {
+                let duration_ms = finished_at_ms.checked_sub(started_at_ms);
+                let tokens_used = usage["totalTokens"].as_u64().unwrap_or_default();
+                let has_tokens = tokens_used > 0
+                    || usage["input"].as_u64().unwrap_or_default() > 0
+                    || usage["output"].as_u64().unwrap_or_default() > 0;
+                let track_load = self
+                    .metrics
+                    .contains(&crate::control_plane::policy::PolicyMetric::InferenceLoad);
+                let load_sample = if track_load && has_tokens && let Some(ms) = duration_ms {
+                    let branch = self.branch(&branch_id)?;
+                    let failed_or_cancelled = action_id
+                        .as_deref()
+                        .and_then(|id| branch.action_facts.get(id))
+                        .is_some_and(|fact| fact.status != ActionStatus::Succeeded);
+                    if failed_or_cancelled {
+                        None
+                    } else {
+                        let canonical_model = action_id
+                            .as_deref()
+                            .and_then(|id| {
+                                branch
+                                    .action_facts
+                                    .get(id)
+                                    .and_then(|fact| fact.result.as_ref()?.get("model")?.as_str())
+                                    .or_else(|| {
+                                        branch
+                                            .active_actions
+                                            .get(id)
+                                            .and_then(|a| a.arguments.as_ref()?.get("model")?.as_str())
+                                    })
+                            })
+                            .unwrap_or(&model)
+                            .to_owned();
+                        Some((canonical_model, ms))
+                    }
+                } else {
+                    None
+                };
                 self.branch_mut(&branch_id)?
                     .model_usage
                     .push(ModelUsageFact {
@@ -130,10 +168,13 @@ impl SpeculativeTree {
                         model,
                         started_at_ms,
                         finished_at_ms,
-                        duration_ms: finished_at_ms.checked_sub(started_at_ms),
-                        tokens_used: usage["totalTokens"].as_u64().unwrap_or_default(),
+                        duration_ms,
+                        tokens_used,
                         cost: usage["cost"]["total"].as_f64(),
                     });
+                if let Some((canonical_model, ms)) = load_sample {
+                    self.runtime_metrics.inference_load.record_usage(&canonical_model, ms);
+                }
                 Ok(vec![])
             }
             AgentMessage::ActionStarted {
@@ -292,6 +333,48 @@ impl SpeculativeTree {
         let writes = self.metrics.contains(&PolicyMetric::ActionWrites);
         let net = self.metrics.contains(&PolicyMetric::ActionNetAccesses);
         let track_task_end = self.task_end_trace.is_some();
+        let track_tool_latency = self.metrics.contains(&PolicyMetric::ToolLatency);
+        let track_inference_load = self.metrics.contains(&PolicyMetric::InferenceLoad);
+        let tool_latency_sample = if track_tool_latency
+            && action_kind == ActionKind::ToolExecution
+            && status != ActionStatus::Cancelled
+        {
+            started_at_ms
+                .and_then(|start| timestamp_ms.checked_sub(start))
+                .and_then(|ms| {
+                    branch
+                        .active_actions
+                        .get(&action_id)
+                        .map(|action| (action.name.clone(), action.arguments.clone(), ms))
+                })
+        } else {
+            None
+        };
+        let failed_model = if track_inference_load
+            && action_kind == ActionKind::ModelInference
+            && matches!(status, ActionStatus::Failed | ActionStatus::TimedOut)
+        {
+            result
+                .get("model")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    branch
+                        .active_actions
+                        .get(&action_id)
+                        .and_then(|action| action.arguments.as_ref()?.get("model")?.as_str())
+                })
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some((tool_name, tool_args, ms)) = tool_latency_sample {
+            self.runtime_metrics
+                .tool_latency
+                .record_tool(&tool_name, tool_args.as_ref(), &result, ms);
+        }
+        if let Some(model) = failed_model {
+            self.runtime_metrics.inference_load.record_failure(&model);
+        }
         let branch = self.branch_mut(&branch_id)?;
         branch.progress.pending_hooks.remove(&action_id);
         if let Some(action) = branch.active_actions.get(&action_id) {

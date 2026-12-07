@@ -573,6 +573,8 @@ pub struct SpeculativeTree {
     transcripts: transcripts::Transcripts,
     #[serde(default)]
     pub(crate) agent_launch: Option<crate::protocol::contract::AgentLaunch>,
+    #[serde(default, skip_serializing_if = "metrics::RuntimeMetrics::is_empty")]
+    runtime_metrics: metrics::RuntimeMetrics,
 }
 
 impl SpeculativeTree {
@@ -616,7 +618,30 @@ impl SpeculativeTree {
             pending_records: Vec::new(),
             transcripts: Default::default(),
             agent_launch: None,
+            runtime_metrics: metrics::RuntimeMetrics::default(),
         }
+    }
+
+    pub(crate) fn tool_latency_json(&self) -> Value {
+        self.runtime_metrics.tool_latency.to_json()
+    }
+
+    pub(crate) fn inference_load_json(&self, now_ms: u64) -> Value {
+        let active = self.branches.values().flat_map(|branch| {
+            branch.active_actions.values().filter_map(|action| {
+                if action.action_kind != ActionKind::ModelInference || action.started_at_ms.is_none() {
+                    return None;
+                }
+                let model = action
+                    .arguments
+                    .as_ref()
+                    .and_then(|args| args.get("model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                Some((model, action.started_at_ms))
+            })
+        });
+        self.runtime_metrics.inference_load.to_json(active, now_ms)
     }
 
     pub fn bind_capabilities(&mut self, capabilities: Value) {

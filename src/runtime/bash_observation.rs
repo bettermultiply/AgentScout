@@ -13,7 +13,7 @@ pub struct BashObservation(File);
 
 impl BashObservation {
     pub fn attach(command: &mut Command, source: &str) -> Option<Self> {
-        if !source.contains([';', '|', '\n']) {
+        if !source.contains([';', '|', '\n']) && !source.contains("&&") {
             return None;
         }
         // Bash expands a caller's BASH_ENV itself. Preserve that startup path.
@@ -46,9 +46,9 @@ impl BashObservation {
 unset BASH_ENV
 exec {script_fd}<&-
 declare -a __ascout_previous __ascout_count=(0)
-trap '{{ builtin printf "%s\0" X "$?" "$BASH_COMMAND" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}" >&{records_fd} || :; }} 2>/dev/null' EXIT
+trap '{{ builtin printf "%s\0" X "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}" >&{records_fd} || :; }} 2>/dev/null' EXIT
 trap '{{
-    __ascout_previous=("$_" "$?" "$BASH_COMMAND" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}")
+    __ascout_previous=("$_" "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}")
     if (( BASH_SUBSHELL == 0 )); then
         if (( ++__ascout_count == {cutoff} )); then
             builtin printf "%s\0" T "${{__ascout_previous[@]:1}}" >&{records_fd} || :
@@ -119,11 +119,38 @@ fn file_from_fd(fd: i32) -> io::Result<File> {
     }
 }
 
-#[derive(PartialEq)]
 struct Snapshot<'a> {
     command: &'a str,
     exit_code: i32,
+    timestamp_ms: Option<u64>,
     pipestatus: Vec<i32>,
+}
+
+impl Snapshot<'_> {
+    fn same_event(&self, other: &Self) -> bool {
+        self.command == other.command
+            && self.exit_code == other.exit_code
+            && self.pipestatus == other.pipestatus
+    }
+}
+
+fn parse_epoch_ms(raw: &str) -> Option<u64> {
+    let (secs, frac) = raw.split_once(['.', ','])?;
+    let secs: u64 = secs.parse().ok()?;
+    let mut ms: u64 = 0;
+    let mut digits = 0u32;
+    for byte in frac.bytes().take(3) {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        ms = ms * 10 + u64::from(byte - b'0');
+        digits += 1;
+    }
+    while digits < 3 {
+        ms *= 10;
+        digits += 1;
+    }
+    secs.checked_mul(1000)?.checked_add(ms)
 }
 
 fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)> {
@@ -135,6 +162,7 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
     while let Some(kind) = fields.next() {
         let exit_code = fields.next()?.parse().ok()?;
         let command = fields.next()?;
+        let timestamp_ms = parse_epoch_ms(fields.next()?);
         let count: usize = fields.next()?.parse().ok()?;
         let pipestatus = fields
             .by_ref()
@@ -148,6 +176,7 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
         let snapshot = Snapshot {
             command,
             exit_code,
+            timestamp_ms,
             pipestatus,
         };
         match kind {
@@ -157,7 +186,9 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
                 final_snapshot = Some(snapshot);
             }
             "X" if !truncated => {
-                if snapshots.last() != Some(&snapshot)
+                if snapshots
+                    .last()
+                    .is_none_or(|last| !last.same_event(&snapshot))
                     || terminal_code != Some(i64::from(snapshot.exit_code))
                 {
                     return None;
@@ -192,10 +223,65 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
             }
             first = stage;
         }
-        records.push(json!({"command": first.command, "exit_code": completed.exit_code, "pipestatus": completed.pipestatus}));
+        let mut record = json!({
+            "command": first.command,
+            "exit_code": completed.exit_code,
+            "pipestatus": completed.pipestatus,
+        });
+        if let (Some(start), Some(end)) = (first.timestamp_ms, completed.timestamp_ms) {
+            record["duration_ms"] = json!(end.saturating_sub(start));
+        }
+        records.push(record);
         completed = first;
     }
     records.reverse();
     records.truncate(LIMIT);
     Some((records, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_epoch_ms_handles_dot_comma_and_empty() {
+        assert_eq!(parse_epoch_ms("1700000000.123456"), Some(1_700_000_000_123));
+        assert_eq!(parse_epoch_ms("1700000000,04"), Some(1_700_000_000_040));
+        assert_eq!(parse_epoch_ms(""), None);
+    }
+
+    #[test]
+    fn parse_deduplicates_exit_across_timestamp_delta_and_omits_missing_epoch() {
+        let raw = b"D\00\0echo hi\0100.100000\01\00\0D\00\0true\0100.250000\01\00\0D\00\0printf\0100.260000\01\00\0X\00\0printf\0100.262000\01\00\0";
+        let (records, truncated) = parse(raw, Some(0)).expect("parsed");
+        assert!(!truncated);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0]["command"], "echo hi");
+        assert_eq!(records[0]["duration_ms"], 150);
+        assert_eq!(records[1]["command"], "true");
+        assert_eq!(records[1]["duration_ms"], 12);
+
+        let no_epoch = b"D\00\0echo hi\0\01\00\0D\00\0printf\0\01\00\0X\00\0printf\0\01\00\0";
+        let (records, truncated) = parse(no_epoch, Some(0)).expect("parsed without epoch");
+        assert!(!truncated);
+        assert_eq!(records.len(), 1);
+        assert!(records[0].get("duration_ms").is_none());
+    }
+
+    #[test]
+    fn attach_observes_and_chained_commands_with_duration_ms() {
+        let source = "sleep 0.05 && true";
+        let mut command = Command::new("bash");
+        command.env_remove("BASH_ENV").arg("-c").arg(source);
+        let observation = BashObservation::attach(&mut command, source).expect("attached");
+        let output = command.output().expect("bash ran");
+        let mut event = json!({"exit_code": output.status.code().unwrap_or(-1)});
+        observation.add_to(&mut event);
+        let subcommands = event["subcommands"].as_array().expect("subcommands");
+        assert_eq!(subcommands.len(), 2);
+        assert_eq!(subcommands[0]["command"], "sleep 0.05");
+        assert!(subcommands[0]["duration_ms"].as_u64().is_some_and(|ms| ms >= 30));
+        assert_eq!(subcommands[1]["command"], "true");
+        assert!(subcommands[1]["duration_ms"].as_u64().is_some());
+    }
 }

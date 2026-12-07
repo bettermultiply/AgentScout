@@ -159,7 +159,9 @@ test('exec streams, reports nonzero exits and supports timeout and process-group
  assert.equal(result.isError,true);
  const pipeline=await bash.execute('status',{command:'false | true; : ascout-status; printf "%s\\n" "$_"; exit 42'});
  assert.equal(pipeline.content[0].text,'ascout-status\n\n\nCommand exited with code 42');
- assert.deepEqual(pipeline.details.subcommands[0],{command:'false',exit_code:0,pipestatus:[1,0]});
+ const {duration_ms,...firstSubcommand}=pipeline.details.subcommands[0];
+ assert.deepEqual(firstSubcommand,{command:'false',exit_code:0,pipestatus:[1,0]});
+ assert.ok(duration_ms===undefined||(Number.isInteger(duration_ms)&&duration_ms>=0));
  assert.equal(pipeline.details.subcommands.at(-1).exit_code,42);
  assert.equal(fs.readFileSync(join(root,'view','runs'),'utf8'),'x');
  await assert.rejects(tools.bash.execute('timeout',{command:'sleep 30',timeout:0.1}),/timed out/i);
