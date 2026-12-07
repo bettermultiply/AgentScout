@@ -260,6 +260,7 @@ export interface NlePublicObservation {
 export interface SettlementEvent extends EventBase {
   event: 'settlement'
   branch_id: string
+  disposition?: string | null
   hit: boolean
   time_ms: ObservationAmount
   money: ObservationAmount

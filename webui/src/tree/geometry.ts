@@ -1,4 +1,4 @@
-import type { BranchState, ChanceState, TaskState } from '../fold'
+import { isPromotionAccepted, type BranchState, type ChanceState, type TaskState } from '../fold'
 import { groupBranchCalls, pairCalls, requiredStart, type CallGroup, type CallUnit } from './calls'
 import { DEFAULT_TUNING, FIXED_GEOMETRY, ranged, type TreeTuning } from './tuning'
 import { placeForks } from './forkSide'
@@ -28,7 +28,7 @@ export interface TreeLayoutStats {
 
 export interface BranchSection {
   id: string
-  twig: CallGroup
+  twig: CallGroup | null
   leaves: CallGroup[]
   side: -1 | 1
   y: number
@@ -210,7 +210,7 @@ function stemGeometry(p: BranchSection, t: TreeTuning, tiltDeg: number, anchor: 
   const tilt = tiltDeg * Math.PI / 180
   const bend = ranged(t, 'stemBend', p.id)
   const angle = Math.atan2(p.side * p.ny * Math.cos(tilt) + p.ty * Math.sin(tilt), p.side * p.nx * Math.cos(tilt) + p.tx * Math.sin(tilt))
-  const length = stemLength(p.twig.durationMs, t)
+  const length = p.twig ? stemLength(p.twig.durationMs, t) : Math.max(4, t.stemWidth)
   const control = { x: length * t.stemControlX, y: -length * t.stemControlY * bend }
   const tip = { x: length, y: -length * t.stemTipY * bend }
   const leaves = p.leaves.map((tool, index): LeafGeometry => {
@@ -243,12 +243,13 @@ function contentOf(branch: BranchState, units: CallUnit[], distanceOfCall: Map<s
   const baseSide: -1 | 1 = hash(`${branch.branchId}/side`) < .5 ? -1 : 1
   return units.map((unit, index) => {
     const side: -1 | 1 = index % 2 === 0 ? baseSide : baseSide === 1 ? -1 : 1
+    const anchorCall = unit.model ?? unit.tools[0]
     return {
-      id: unit.model.id,
+      id: anchorCall.id,
       twig: unit.model,
       leaves: unit.tools,
       side,
-      y: distanceOfCall.get(unit.model.id) ?? 0,
+      y: distanceOfCall.get(anchorCall.id) ?? 0,
       x: 0, tx: 0, ty: 1, nx: 1, ny: 0, width: 0,
     }
   })
@@ -322,7 +323,7 @@ function withCalls(g: BranchGeometry, calls: CallGroup[]): BranchGeometry {
   if (g.calls.length === calls.length && g.calls.every((call, i) => call.events[0] === calls[i].events[0])) return g
   const byId = new Map(calls.map(call => [call.id, call]))
   return { ...g, calls, sections: g.sections.map(section => ({ ...section,
-    twig: byId.get(section.twig.id)!, leaves: section.leaves.map(call => byId.get(call.id)!),
+    twig: section.twig ? byId.get(section.twig.id)! : null, leaves: section.leaves.map(call => byId.get(call.id)!),
     shape: section.shape ? { ...section.shape, leaves: section.shape.leaves.map(leaf => ({ ...leaf, tool: byId.get(leaf.tool.id)! })) } : undefined,
   })) }
 }
@@ -379,7 +380,7 @@ function computeLayout(
   for (const ids of candidatesByChance.values()) ids.sort()
 
   const cutoff = (branch: BranchState): number | null => {
-    const accepted = chancesFor(branch.branchId).filter(c => typeof c.stage === 'object' && 'accepted' in c.stage)
+    const accepted = chancesFor(branch.branchId).filter(isPromotionAccepted)
     if (accepted.length > 1) throw new Error(`Branch ${branch.branchId} 有多个已接受的 Chance，无法确定截止点`)
     if (!accepted.length) return null
     const chance = accepted[0]
@@ -623,8 +624,9 @@ function computeLayout(
       return { child, distance, heading: headingAt(distance) }
     }), tuning.childAngleMin, tuning.childAngleMax)
     const sections = contentOf(branch, units, distanceOfCall).map(section => {
-      const finished = section.twig.events[0]?.finished_at_ms
-      const finish = typeof finished === 'number' && Number.isFinite(finished) ? finished : section.twig.startMs! + (section.twig.durationMs ?? 0)
+      const anchorCall = section.twig ?? section.leaves[0]
+      const finished = section.twig ? section.twig.events[0]?.finished_at_ms : anchorCall.startMs
+      const finish = typeof finished === 'number' && Number.isFinite(finished) ? finished : anchorCall.startMs! + (anchorCall.durationMs ?? 0)
       const stemDistance = distanceAtTime(finish)
       const point = at(stemDistance)
       const localHeading = headingAt(stemDistance)
@@ -643,7 +645,7 @@ function computeLayout(
     const placements = placeStems(sections.map(s => {
       const base = ranged(tuning, 'stemAngle', s.id)
       const min = Math.min(tuning.stemAngleMin, tuning.stemAngleMax), max = Math.max(tuning.stemAngleMin, tuning.stemAngleMax)
-      return { id: s.id, distance: s.y, range: stemLength(s.twig.durationMs, tuning), preferred: s.side, base,
+      return { id: s.id, distance: s.y, range: s.twig ? stemLength(s.twig.durationMs, tuning) : Math.max(4, tuning.stemWidth), preferred: s.side, base,
         angles: tuning.stemAngleRandom ? Array.from({ length: 8 }, (_, i) => min + (max - min) * i / 7) : [base] }
     }), childPlacements)
 

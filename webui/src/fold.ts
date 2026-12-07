@@ -42,6 +42,7 @@ export interface ChanceState {
   operationId: string
   toolName: string
   stage: ChanceStage
+  stageReason: string | null
   authorityState: AuthorityState
   proposalIds: string[]
   branchIds: string[]
@@ -170,6 +171,7 @@ function newChance(chanceId: string, sequence: number): ChanceState {
     operationId: '',
     toolName: '',
     stage: 'pending',
+    stageReason: null,
     authorityState: 'not_requested',
     proposalIds: [],
     branchIds: [],
@@ -255,6 +257,7 @@ export function applyEvent(state: RunState, event: ObservationEvent): RunState {
         break
       case 'chance_stage_changed':
         chance.stage = event.stage
+        chance.stageReason = event.reason ?? null
         chance.validationId = event.validation_id ?? null
         break
       case 'proposal_validated':
@@ -407,6 +410,26 @@ export function authorityWindows(task: TaskState | null): BranchState[] {
   return ids
     .map((id) => task.branches[id])
     .filter((branch): branch is BranchState => Boolean(branch))
+}
+
+export function isSalvageAccepted(chance: ChanceState): boolean {
+  return (
+    typeof chance.stage === 'object' &&
+    'accepted' in chance.stage &&
+    Boolean(chance.stageReason && /salvage/i.test(chance.stageReason))
+  )
+}
+
+export function isPromotionAccepted(chance: ChanceState): boolean {
+  return (
+    typeof chance.stage === 'object' &&
+    'accepted' in chance.stage &&
+    !isSalvageAccepted(chance)
+  )
+}
+
+export function isBranchSalvaged(branch: BranchState): boolean {
+  return branch.settlements.some((s) => s.disposition === 'Salvage' && s.hit)
 }
 
 export function isTerminalStatus(status: BranchStatus): boolean {
