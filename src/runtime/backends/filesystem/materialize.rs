@@ -15,7 +15,7 @@ impl FilesystemBackend {
         let mounts = environment
             .mounts
             .values()
-            .filter(|mount| !self.config.unpublished_targets.contains(&mount.target));
+            .filter(|mount| mount.publish);
         for mount in mounts.clone() {
             let package = environment.root.join(format!(
                 "publication-{}",

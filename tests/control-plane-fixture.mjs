@@ -158,10 +158,11 @@ export async function controlFixture(t, prepare, respond, {
   const policy = await prepare(root, write);
   fake = await fakeOpenAI((messages, body, onAbort) => respond(messages, body.model, root,
     responses ? body.reasoning?.effort : body.reasoning_effort, onAbort, observation), {models, responses});
-  const modelFile = path.join(root, ...(nativeModels ? ['pi'] : []), 'models.json'), runtimeFile = path.join(root, 'runtime.json');
+  const modelFile = path.join(root, ...(nativeModels ? ['pi'] : []), 'models.json'), runtimeFile = path.join(root, 'runtime.toml');
   writeModels(modelFile, fake.port, {models, responses, reasoning, provider});
-  fs.writeFileSync(runtimeFile, JSON.stringify({backend: 'filesystem', control_address: `127.0.0.1:${await freePort()}`,
-    adapter_instance: 'fixture', filesystem: {state_directory: path.join(root, 'fs'), isolated_paths: [workspace], passthrough_rw: [root]}, ...runtime}));
+  writeRuntime(runtimeFile, {adapter_instance: 'fixture', backends: [
+    {id: 'filesystem', type: 'filesystem', config: {passthrough_rw: [root]}},
+  ], ...runtime});
   const child = spawnControl(testBinary, [root, piRoot, policy, '--web', api.address, '--model', `${provider}/${authorityModel}`,
     ...(nativeModels ? [] : ['--models', modelFile]), '--thinking', reasoning ? 'medium' : 'off'], {
     env: {...process.env, PI_OFFLINE: '1', PI_CODING_AGENT_DIR: path.join(root, 'pi'), ASCOUT_RUNTIME_CONFIG: runtimeFile},
@@ -184,6 +185,27 @@ export async function controlFixture(t, prepare, respond, {
   return {root, api, observation, requests: fake.requests, ...control};
 }
 
+// Fixture values are limited to TOML strings, scalars, arrays and inline tables.
+export function writeRuntime(file, config) {
+  const value = data => Array.isArray(data) ? `[${data.map(value).join(', ')}]`
+    : data && typeof data === 'object' ? `{${Object.entries(data).map(([k, v]) => `${k} = ${value(v)}`).join(', ')}}`
+    : JSON.stringify(data);
+  fs.writeFileSync(file, Object.entries(config).map(([k, v]) => `${k} = ${value(v)}\n`).join(''));
+}
+
+export function writeNleRuntime(file, config, filesystem) {
+  const backends = [{id: 'nle', type: 'nle', config}];
+  if (!filesystem) return writeRuntime(file, {backends});
+  backends.push({id: 'filesystem', type: 'filesystem', config: filesystem});
+  writeRuntime(file, {backends, policy: {
+    default: ['nle', 'filesystem'],
+    routes: [
+      ...['establish', 'branch', 'suspend', 'resume', 'terminate'].map(operation => ({operation, backends: ['filesystem', 'nle']})),
+      ...['environment_operation', 'mark_environment', 'release_mark'].map(operation => ({operation, backends: ['filesystem']})),
+    ],
+  }});
+}
+
 export function runPath(root, file) {
   const runs = path.join(root, 'runs');
   const ids = fs.existsSync(runs) ? fs.readdirSync(runs).filter(id => fs.statSync(path.join(runs,id)).isDirectory()) : [];
@@ -198,19 +220,6 @@ export function spawnControl(binary, fixtureArgs, options) {
   fs.mkdirSync(path.join(home,'.config/ascout'), {recursive:true});
   fs.writeFileSync(path.join(home,'.config/ascout/config.toml'),
     `policy_dir = ${JSON.stringify(path.dirname(path.dirname(policy)))}\nruns_dir = ${JSON.stringify(path.join(root,'runs'))}\ndefault_policy = ${JSON.stringify(path.basename(path.dirname(policy)))}\n`);
-  const runtimePath = options.env.ASCOUT_RUNTIME_CONFIG;
-  if (runtimePath) {
-    const runtime = JSON.parse(fs.readFileSync(runtimePath, 'utf8'));
-    const runs = path.join(root,'runs');
-    fs.mkdirSync(runs,{recursive:true});
-    const configure = config => {
-      if (config.filesystem && !config.filesystem.isolated_paths.includes(runs))
-        config.filesystem.isolated_paths.push(runs);
-    };
-    configure(runtime);
-    for (const backend of runtime.backends ?? []) configure(backend.config);
-    fs.writeFileSync(runtimePath,JSON.stringify(runtime));
-  }
   // Seed synchronously in the adapter launcher, before Runtime can observe the workspace.
   const launcher = path.join(root, 'runtime-launcher.cjs');
   const adapter = options.env.ASCOUT_RUNTIME_ADAPTER ?? path.join(path.dirname(binary), 'ascout-runtime-adapter');

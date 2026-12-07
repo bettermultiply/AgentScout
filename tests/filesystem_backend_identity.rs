@@ -20,13 +20,13 @@ fn filesystem_hello_confirms_policy_runtime_backend_identity() {
         directory.path().join("policy.yaml"),
         format!(
             "{yaml}\nruntime: {}\n",
-            directory.path().join("runtime.json").display()
+            directory.path().join("runtime.toml").display()
         ),
     )
     .unwrap();
     std::fs::write(
-        directory.path().join("runtime.json"),
-        r#"{"backend":"filesystem"}"#,
+        directory.path().join("runtime.toml"),
+        "[[backends]]\nid = \"filesystem\"\ntype = \"filesystem\"\n",
     )
     .unwrap();
     let engine = PolicyEngine::default();
@@ -35,7 +35,7 @@ fn filesystem_hello_confirms_policy_runtime_backend_identity() {
         .unwrap();
     assert_eq!(
         policy.runtime_config_path(),
-        Some(directory.path().join("runtime.json").as_path())
+        Some(directory.path().join("runtime.toml").as_path())
     );
 
     let filesystem = Arc::new(

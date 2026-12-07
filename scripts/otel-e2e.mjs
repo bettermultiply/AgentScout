@@ -6,7 +6,7 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { runPath, spawnControl } from '../tests/control-plane-fixture.mjs';
+import { writeRuntime, runPath, spawnControl } from '../tests/control-plane-fixture.mjs';
 
 const endpoint = process.env.ASCOUT_E2E_OTLP ?? 'http://127.0.0.1:4318';
 const jaeger = process.env.ASCOUT_E2E_JAEGER ?? 'http://127.0.0.1:16686';
@@ -154,15 +154,14 @@ async function scenario(mode) {
     });
     const collector = http.createServer((req) => { collectorRequests++; req.resume(); });
     const modelPort = await listen(fake);
-    const [port,runtimePort] = await Promise.all([freePort(),freePort()]);
+    const port = await freePort();
     const localEndpoint = mode === 'stalled' || mode === 'disabled' || mode === 'stopped' ? `http://127.0.0.1:${await listen(collector)}` : endpoint;
     if (mode === 'stopped') await new Promise(done => collector.close(done));
     const address = `127.0.0.1:${port}`, url = `http://${address}`;
-    const models = join(root,'models.json'), runtime = join(root,'runtime.json');
+    const models = join(root,'models.json'), runtime = join(root,'runtime.toml');
     fs.writeFileSync(models, encode({providers:{fixture:{baseUrl:`http://127.0.0.1:${modelPort}/v1`,api:'openai-completions',apiKey:'fake',
         models:[{id:'agent',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256,cost:{input:2,output:5,cacheRead:1,cacheWrite:1}}]}}}));
-    fs.writeFileSync(runtime, encode({backend:'filesystem',control_address:`127.0.0.1:${runtimePort}`,adapter_instance:'otel-fixture',
-        filesystem:{state_directory:join(root,'fs'),isolated_paths:[join(root,'workspace')],passthrough_rw:[root]}}));
+    writeRuntime(runtime, {backends: [{id: 'filesystem', type: 'filesystem', config: {passthrough_rw: [root]}}]});
     const rows = () => {
         try { return fs.readFileSync(runPath(root,'events.jsonl'),'utf8').split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }); }
         catch (error) { if (error.code === 'ENOENT') return []; throw error; }

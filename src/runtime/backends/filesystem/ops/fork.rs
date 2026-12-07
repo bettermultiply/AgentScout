@@ -282,6 +282,7 @@ impl FilesystemBackend {
                 let unit = MountUnit {
                     target: mount.target.clone(),
                     base: mount.base.clone(),
+                    publish: mount.publish,
                     upper: child_root.join(&mount.layer_key).join("upper"),
                     work: child_root.join(&mount.layer_key).join("work"),
                     lower,

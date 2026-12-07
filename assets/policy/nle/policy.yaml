@@ -3,7 +3,7 @@ language: python
 files:
   - decisions.py
 fidelity: Best-effort
-runtime: nle-runtime.json
+runtime: nle-runtime.toml
 requires:
   runtime_features: [tool_context]
 select:

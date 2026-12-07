@@ -8,7 +8,7 @@ runtime proxy 负责把 control plane 经 Gateway 发来的环境操作映射到
 
 - **独立事实边界**：Runtime 的操作状态、环境资源与剩余责任归属 Runtime，按 `request_id` 与 `environment_id` 关联；control plane 不直接修改 Runtime 可变状态，Runtime 也不解释 Agent prompt、候选质量或 Speculative Tree 视图。
 - **身份隔离**：`ControlSession` 仅代表控制网络连接；`environment_id` 由 Runtime 在建立/派生时生成返回，control plane 持久化 Branch 绑定后引用该 ID，不向 Runtime 传 Branch 身份，也不以 workspace 路径推导权限或分支归属。
-- **部署解耦**：runtime proxy 只持有自身接入配置；环境与网络分配归 Runtime，不要求 runtime proxy 独立进程或固定配置文件组织。
+- **部署解耦**：节点持有静态 Backend、Service Adapter 与 `allowed_roots` 配置；每次 run 的隔离路径随初始请求发送，实际校验与环境分配归 Runtime。
 
 ## 2. 环境操作
 
@@ -18,12 +18,14 @@ runtime proxy 负责把 control plane 经 Gateway 发来的环境操作映射到
 
 | 操作 | 契约语义 |
 |---|---|
-| `establish_environment` | 按指定环境基础建立可用的初始隔离环境并返回 `environment_id`。 |
+| `establish_environment` | 按请求的 `isolated_paths` 建立可用的初始隔离环境并返回 `environment_id`。 |
 | `launch_agent` | 由 `agent supervisor` 在 Branch 隔离环境外的可信宿主启动、监视并回收 run 唯一的 Agent 与 Instrumentation 宿主（control plane 只指定产品与版本，不下发 shell 命令）。 |
 | `accept_environment` | 指定 `SpB` 来源环境与授权方式向直接父级移交：Runtime 暂停目标、等待来源写者并按能力合并；Full 允许直接接替来源环境并在回执标明后续身份与执行地址，Part 仅移交获准成果且保证文件级依赖完整。 |
 | `suspend_environment` | 阻止新操作，促使在飞操作完成或返回明确未完成状态（`preserved` 保持状态）。 |
 | `resume_environment` | 让静止环境恢复接受操作，原有状态与隔离边界保持不变。 |
 | `cleanup_environment` | 先停止环境内受管操作与进程，再回收环境资源、临时状态与租约；失败须如实报告残留并支持新请求 ID 重试。 |
+
+`isolated_paths` 条目可用字符串路径或 `{path, target?, publish?}`；`path` 是宿主源目录，`target` 默认为源路径，`publish` 默认为 `true`。节点规范化源路径，并在配置非空 `allowed_roots` 时拒绝不属于任何允许目录的请求。文件系统后端拒绝状态目录重叠；空清单回退到节点静态路径。旧请求 `{"operation":"establish_environment"}` 等同空清单。
 
 基础状态闭环：`established(可用) ⇄ suspended(静止) → cleanup(清理)`。部分完成或失败时必须返回环境实际停留状态。
 

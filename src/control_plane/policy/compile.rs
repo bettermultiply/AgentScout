@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
     borrow::Cow,
-    env, fs::{self, File}, io, path::{Path, PathBuf}, sync::Arc, time::Instant,
+    env, fs::File, io, path::{Path, PathBuf}, sync::Arc, time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
@@ -474,6 +474,8 @@ pub(super) struct Definition {
     #[serde(default)]
     pub(super) runtime: Option<String>,
     #[serde(default)]
+    isolated_paths: Option<Vec<crate::protocol::contract::IsolatedPathSpec>>,
+    #[serde(default)]
     pub(super) metrics: Vec<PolicyMetric>,
     pub(super) select: SelectBinding,
     pub(super) effect: Option<EffectBinding>,
@@ -701,6 +703,8 @@ pub struct CompiledPolicy {
     pub(super) builtin_files: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) runtime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) isolated_paths: Option<Vec<crate::protocol::contract::IsolatedPathSpec>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<PolicyMetric>,
     pub(super) decisions: BTreeMap<Decision, Binding>,
@@ -852,21 +856,8 @@ impl CompiledPolicy {
         let Some(path) = self.runtime_config_path() else {
             return Ok(());
         };
-        let config: Value = serde_json::from_slice(&fs::read(path)?).map_err(invalid)?;
-        let identities: Vec<&str> =
-            if let Some(backends) = config.get("backends").and_then(Value::as_array) {
-                backends
-                    .iter()
-                    .filter_map(|backend| backend.get("id").and_then(Value::as_str))
-                    .collect()
-            } else {
-                config
-                    .get("backend")
-                    .and_then(Value::as_str)
-                    .into_iter()
-                    .collect()
-            };
-        for backend in identities {
+        let config = crate::runtime::RuntimeConfig::load(path, false).map_err(|error| invalid(error.to_string()))?;
+        for backend in config.backends.iter().map(|entry| &entry.id) {
             require(
                 capabilities.backends.iter().any(|id| id == backend),
                 &format!("Policy requires unavailable backend: {backend}"),
@@ -1209,6 +1200,7 @@ impl PolicyEngine {
             files,
             builtin_files: builtin_sources(),
             runtime: definition.runtime,
+            isolated_paths: definition.isolated_paths.map(expand_isolated_paths).transpose()?,
             metrics: definition.metrics,
             decisions,
             rules,
@@ -1236,4 +1228,19 @@ impl PolicyEngine {
         *slot = worker.map(|worker| (policy.digest.clone(), Arc::new(worker)));
         Ok(policy)
     }
+}
+
+fn expand_isolated_paths(mut specs: Vec<crate::protocol::contract::IsolatedPathSpec>) -> io::Result<Vec<crate::protocol::contract::IsolatedPathSpec>> {
+    use std::path::Path;
+    for spec in &mut specs {
+        for path in std::iter::once(&mut spec.path).chain(spec.target.iter_mut()) {
+            if let Ok(tail) = path.strip_prefix(Path::new("~")).or_else(|_| path.strip_prefix(Path::new("$HOME"))) {
+                let home = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())
+                    .ok_or_else(|| invalid("isolated_paths requires an absolute HOME"))?;
+                *path = Path::new(&home).join(tail);
+            }
+            require(path.is_absolute(), "isolated_paths requires absolute paths")?;
+        }
+    }
+    Ok(specs)
 }

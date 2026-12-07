@@ -17,32 +17,80 @@ impl FilesystemBackend {
         {
             return targets.clone();
         }
-        let mut candidates = match &self.config.isolated_paths {
-            Some(paths) => {
-                let mut list = paths.clone();
-                // Include writable nested submounts strictly inside any configured isolated path.
-                for mount in real_writable_mounts() {
-                    if paths
-                        .iter()
-                        .any(|parent| mount != *parent && mount.starts_with(parent))
-                        && !list.contains(&mount)
-                    {
-                        list.push(mount);
-                    }
-                }
-                list
-            }
-            None => real_writable_mounts(),
-        };
-        candidates.retain(|target| target != Path::new("/") && target.is_dir());
-        candidates.sort_by_key(|target| (target.components().count(), target.clone()));
-        candidates.dedup();
-
+        let candidates = mount_candidates(self.config.isolated_paths.as_deref());
         let targets = self.probe_mount_targets_batch(&candidates);
         if let Ok(mut cache) = self.overlay_targets.lock() {
             *cache = Some(targets.clone());
         }
         targets
+    }
+
+    pub(super) fn establish_mounts(
+        &self,
+        requested: &[crate::protocol::contract::IsolatedPathSpec],
+    ) -> Result<Vec<(PathBuf, PathBuf, bool)>, BackendError> {
+        if requested.is_empty() {
+            let mounts = self.overlayable_mounts();
+            self.ensure_state_directory_outside_isolated_mounts(mounts.clone())?;
+            return Ok(mounts.into_iter().map(|path| {
+                let target = self.config.sandbox_target(&path).unwrap_or_else(|| path.clone());
+                let publish = !self.config.unpublished_targets.contains(&target);
+                (path, target, publish)
+            }).collect());
+        }
+        let mut roots = BTreeMap::new();
+        for spec in requested {
+            if !spec.path.is_absolute() {
+                return Err(BackendError::new(format!("isolated path {} must be absolute", spec.path.display())));
+            }
+            let source = fs::canonicalize(&spec.path).map_err(error)?;
+            if source.parent().is_none() || !source.is_dir() {
+                return Err(BackendError::new(format!("isolated path {} must be an existing non-root directory", source.display())));
+            }
+            let target = spec.target.as_deref().unwrap_or(&source);
+            if !target.is_absolute() || target.parent().is_none() || target.components().any(|part| part == std::path::Component::ParentDir) {
+                return Err(BackendError::new(format!("isolated target {} must be an absolute non-root path without '..'", target.display())));
+            }
+            let target: PathBuf = target.components().collect();
+            for ancestor in target.ancestors() {
+                match fs::symlink_metadata(ancestor) {
+                    Ok(metadata) if metadata.is_dir() => {
+                        if ancestor.canonicalize().map_err(error)? != ancestor {
+                            return Err(BackendError::new(format!("isolated target {} traverses a symlink", target.display())));
+                        }
+                        break;
+                    }
+                    Ok(_) => return Err(BackendError::new(format!("isolated target {} is not a directory path", target.display()))),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(failure) => return Err(error(failure)),
+                }
+            }
+            if roots.insert(source.clone(), (target, spec.publish)).is_some() {
+                return Err(BackendError::new(format!("duplicate isolated path {}", source.display())));
+            }
+        }
+        let paths: Vec<_> = roots.keys().cloned().collect();
+        let mut candidates = mount_candidates(Some(&paths));
+        self.ensure_state_directory_outside_isolated_mounts(paths.iter().cloned())?;
+        if self.usable {
+            candidates = self.probe_mount_targets_batch(&candidates);
+            if let Some(path) = paths.iter().find(|path| !candidates.contains(path)) {
+                return Err(BackendError::new(format!("isolated path {} is not overlayable", path.display())));
+            }
+        }
+        self.ensure_state_directory_outside_isolated_mounts(candidates.iter().cloned())?;
+        let mut targets = BTreeSet::new();
+        candidates.into_iter().map(|path| {
+            let (root, (target, publish)) = roots.iter().filter(|(root, _)| path.starts_with(root))
+                .max_by_key(|(root, _)| root.components().count()).unwrap();
+            let tail = path.strip_prefix(root).unwrap();
+            let sandbox = if tail.as_os_str().is_empty() { target.clone() } else { target.join(tail) };
+            self.ensure_state_directory_outside_isolated_mounts([sandbox.clone()])?;
+            if !targets.insert(sandbox.clone()) {
+                return Err(BackendError::new(format!("duplicate isolated target {}", sandbox.display())));
+            }
+            Ok((path, sandbox, *publish))
+        }).collect()
     }
 
     pub(super) fn probe_mount_targets_batch(&self, candidates: &[PathBuf]) -> Vec<PathBuf> {
@@ -102,7 +150,7 @@ impl FilesystemBackend {
     ) -> Result<(), BackendError> {
         let mut overlaps: Vec<PathBuf> = targets
             .into_iter()
-            .filter(|target| self.config.state_directory.starts_with(target))
+            .filter(|target| self.config.state_directory.starts_with(target) || target.starts_with(&self.config.state_directory))
             .collect();
         overlaps.sort();
         overlaps.dedup();
@@ -110,7 +158,7 @@ impl FilesystemBackend {
             return Ok(());
         }
         Err(BackendError::new(format!(
-            "filesystem state directory {} is inside isolated mount {}; snapshot layers stored there cannot be lowerdirs of that same mount (Overlay directories may not overlap). Move the state directory outside the isolated mounts, for example onto a separately mounted filesystem",
+            "filesystem state directory {} overlaps isolated mount {}; snapshot layers stored there cannot be lowerdirs of that same mount (Overlay directories may not overlap). Move the state directory outside the isolated mounts, for example onto a separately mounted filesystem",
             self.config.state_directory.display(),
             overlaps
                 .iter()
@@ -176,18 +224,7 @@ impl FilesystemBackend {
                 "filesystem environment is not launchable",
             ));
         }
-        let mut isolated = self.overlayable_mounts();
-        isolated.extend(
-            environment
-                .mounts
-                .values()
-                .map(|mount| mount.target.clone()),
-        );
-        self.ensure_state_directory_outside_isolated_mounts(isolated)?;
-        let workspace = self
-            .config
-            .sandbox_target(&launch.cwd)
-            .unwrap_or_else(|| launch.cwd.clone());
+        let workspace = environment.sandbox_path(&launch.cwd);
         if environment.workspace_root.as_deref() != Some(workspace.as_path()) {
             environment.workspace_root = Some(workspace.clone());
             let mut state = self.environment()?;
@@ -195,82 +232,13 @@ impl FilesystemBackend {
                 .environments
                 .insert(environment.id.clone(), environment.clone());
         }
-        let before = environment.mounts.len();
-        self.discover_mounts(&mut environment)?;
         if environment.mount_for_path(&workspace).is_none() {
             return Err(BackendError::new(format!(
                 "workspace {} is not on an overlayable mounted filesystem; configure a separate writable mount or allow passthrough_rw",
                 workspace.display()
             )));
         }
-        if environment.mounts.len() > before {
-            self.provision_discovered_mounts(&mut environment)?;
-        }
         Ok(environment)
-    }
-
-    fn discover_mounts(&self, environment: &mut Environment) -> Result<(), BackendError> {
-        for target in self.overlayable_mounts() {
-            if !target.is_dir() {
-                continue;
-            }
-            let sandbox = self
-                .config
-                .sandbox_target(&target)
-                .unwrap_or_else(|| target.clone());
-            let key = sandbox.display().to_string();
-            if environment.mounts.contains_key(&key) {
-                continue;
-            }
-            let layer_key = if self.uses_btrfs_storage() {
-                format!("mounts/{}/volume", short_hash(&key))
-            } else {
-                format!("mounts/{}", short_hash(&key))
-            };
-            environment.mounts.insert(
-                key,
-                MountUnit {
-                    target: sandbox.clone(),
-                    base: (sandbox != target).then_some(target),
-                    upper: environment.root.join(&layer_key).join("upper"),
-                    work: environment.root.join(&layer_key).join("work"),
-                    lower: Vec::new(),
-                    layer_key,
-                    volume_is_subvolume: self.uses_btrfs_storage(),
-                },
-            );
-        }
-        Ok(())
-    }
-
-    fn provision_discovered_mounts(
-        &self,
-        environment: &mut Environment,
-    ) -> Result<(), BackendError> {
-        if environment.mounts.is_empty() {
-            return Ok(());
-        }
-        let units: Vec<MountUnit> = environment.mounts.values().cloned().collect();
-        if self.uses_btrfs_storage() {
-            for mount in &units {
-                if !mount.volume_is_subvolume {
-                    continue;
-                }
-                let volume = mount.volume()?;
-                if !path_exists(volume) {
-                    if let Some(parent) = volume.parent() {
-                        fs::create_dir_all(parent).map_err(error)?;
-                    }
-                    self.btrfs_create(volume)?;
-                }
-            }
-        }
-        Self::prepare_mount_dirs(&units)?;
-        let mut state = self.environment()?;
-        state
-            .environments
-            .insert(environment.id.clone(), environment.clone());
-        Ok(())
     }
 
     pub(super) fn fragment_for_environment(
@@ -280,11 +248,7 @@ impl FilesystemBackend {
         native: bool,
     ) -> Result<LaunchFragment, BackendError> {
         let mut fragment = LaunchFragment {
-            chdir: Some(
-                self.config
-                    .sandbox_target(&launch.cwd)
-                    .unwrap_or_else(|| launch.cwd.clone()),
-            ),
+            chdir: Some(environment.sandbox_path(&launch.cwd)),
             ..LaunchFragment::default()
         };
         let holder_dir = self
@@ -321,10 +285,7 @@ impl FilesystemBackend {
         }
         // Re-expose read-only nested submounts that would otherwise be shadowed by a parent overlay.
         for submount in readonly_submounts_under(&host_covered) {
-            let sandbox_target = self
-                .config
-                .sandbox_target(&submount)
-                .unwrap_or_else(|| submount.clone());
+            let sandbox_target = environment.sandbox_path(&submount);
             if covered.contains(&sandbox_target) {
                 continue;
             }
@@ -537,4 +498,16 @@ pub(super) fn unescape_mount_path(value: &str) -> PathBuf {
         index += 1;
     }
     PathBuf::from(result)
+}
+
+fn mount_candidates(paths: Option<&[PathBuf]>) -> Vec<PathBuf> {
+    let mut candidates = real_writable_mounts();
+    if let Some(paths) = paths {
+        candidates.retain(|mount| paths.iter().any(|root| mount.starts_with(root)));
+        candidates.extend_from_slice(paths);
+    }
+    candidates.retain(|target| target != Path::new("/") && target.is_dir());
+    candidates.sort_by_key(|target| (target.components().count(), target.clone()));
+    candidates.dedup();
+    candidates
 }

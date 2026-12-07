@@ -2,11 +2,30 @@
 
 本文面向 Runtime 接入作者，说明能力声明、环境操作实现、Registry 验证与当前原型代码边界；正式线上契约见 [runtime proxy 契约设计](../design/runtime-adapter-contract.md)，整体目标语义见 [Runtime 设计](../design/runtime.md)。
 
+## 节点配置与启动
+
+`ascout-control-plane --runtime-config /path/to/runtime.toml` 选择托管 Runtime 的配置。省略时 Adapter 读取 `~/.config/ascout/runtime.toml`；若主文件不存在且没有 Backend 登记，使用内置 `filesystem`。Backend 可在主文件或同级 `backends.d/*.toml` 的 `[[backends]]` 中登记。`service-adapters.d/*.toml` 同理；各自按文件名排序，重复 ID 一律报错。内置参数写在 `[backends.config]`；多个执行 Backend 用 `[policy]` 指定路由。
+
+```toml
+allowed_roots = ["/srv/projects"] # 可选；必须是现有绝对目录
+
+[[backends]]
+id = "filesystem"
+type = "filesystem"
+
+[backends.config]
+state_directory = "/var/lib/ascout/fs-state"
+```
+
+PR 1 中控制面用 `--control-address` 传入本次运行的回环地址，并用 `--state-dir` 为托管 filesystem 提供缺省的 run 内 `fs-state`，不覆盖显式配置的 `state_directory`，也不改写 TOML。手动运行用 `ascout-runtime-adapter --control-address <控制面地址> [--config <path>] [--state-dir <dir>]`；两处都未提供状态目录时，单个 filesystem 实例默认使用主文件同级的 `fs-state`。Runtime 监听、控制面主动连接及多 `ControlSession` 并发隔离将在 PR 2 落地。
+
+Policy 的 `isolated_paths` 是顶层可选列表，支持字符串和 `{path, target?, publish?}`，`~/` 与 `$HOME` 会在控制面展开。显式 `isolated_paths: []` 只隔离 workspace；部署了 `allowed_roots` 的节点可借此免于请求默认的宿主附加目录。只有 `publish: true` 的挂载会写回宿主。
+
 ## 1. 接入边界与能力声明
 
 ### 当前接入范围
 
-`BackendRegistry` 读取启动配置 JSON 登记可用 Backend 实现与入口，`BaseRuntime` 按登记项与路由策略管理实例、Environment 关联及生命周期，支持内置文件系统、网络拦截、Firecracker、NLE 与[独立可执行程序](executable-backend.md)。控制握手目前提供能力与 backend 身份供 Policy Engine 核对 `requires`；跨节点发现、热加载、Registry 主动环境验证与通用通信认证仍待实现。
+Runtime 从 TOML 读取启动配置，由 `BackendRegistry` 登记可用 Backend 实现与入口，`BaseRuntime` 按登记项与路由策略管理实例、Environment 关联及生命周期，支持内置文件系统、网络拦截、Firecracker、NLE 与[独立可执行程序](executable-backend.md)。控制握手目前提供能力与 backend 身份供 Policy Engine 核对 `requires`；跨节点发现、热加载、Registry 主动环境验证与通用通信认证仍待实现。
 
 ### 能力声明（`AdapterDeclaration`）与可选强化语义
 
@@ -30,7 +49,7 @@
 
 ### Firecracker 实现（`ascout-runtime-adapter` + `ascout-guest-agent`）
 
-- **配置与执行**：主机通过 `--config <path>` 读取 `control_address`、`adapter_instance`、`firecracker_path`、`kernel_path`、`rootfs_path`、`guest_access_path` 与 `state_directory`。启动时复制 rootfs 副本并注入 `ascout-guest-agent`，执行通道固定走 vsock（SSH 仅用于诊断）。
+- **配置与执行**：在 `[[backends]]` 登记 `type = "firecracker"`，将 `firecracker_path`、`kernel_path`、`rootfs_path`、`guest_access_path` 与 `state_directory` 写到对应的 `[backends.config]`。启动时复制 rootfs 副本并注入 `ascout-guest-agent`，执行通道固定走 vsock（SSH 仅用于诊断）。
 - **网络与分支**：建立环境时经免密 sudo 创建独立 netns、网桥、TAP、veth 与双层 NAT；`branch` 短暂暂停父 VM 创建全量 snapshot 与独立磁盘/网络副本。完整测试见 `tests/firecracker_e2e.rs`（需 KVM、免密 `ip`/`iptables` 与 `--test-threads=1`）。
 
 ### 通用环境操作与双向二进制帧限制
@@ -45,10 +64,14 @@ Runtime 握手声明 `effect_protection`，并提供 `bind_effect_rules`。全�
 
 ### Service Adapter 配置
 
-在 Runtime 配置的顶层设置 `service_adapters`，例如：
+使用主配置的 `[[service_adapters]]`，或放在同级 `service-adapters.d/10-orders.toml`：
 
-```json
-{"service_adapters":[{"id":"orders","command":"python3","args":["/opt/ascout/orders.py"],"timeout_ms":1000}]}
+```toml
+[[service_adapters]]
+id = "orders"
+command = "python3"
+args = ["/opt/ascout/orders.py"]
+timeout_ms = 1000
 ```
 
 每个进程使用标准输入和输出交换一行一个 JSON-RPC 2.0 请求及响应。Linux 进程以清空的环境（仅设置 `PATH`）启动，禁止创建 socket。配置的程序仍须是可信本地代码，不得读入或保存真实凭证。工具实参直接传给模拟器，不应包含凭证；使用宿主工具的认证配置。HTTP 常见认证头仅保存在 Runtime 内，不发给模拟器。

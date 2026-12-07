@@ -189,10 +189,47 @@ pub enum EnvironmentBase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "IsolatedPathInput", deny_unknown_fields)]
+pub struct IsolatedPathSpec {
+    pub path: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<PathBuf>,
+    #[serde(default = "publish_by_default")]
+    pub publish: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum IsolatedPathInput {
+    Path(PathBuf),
+    Spec {
+        path: PathBuf,
+        #[serde(default)]
+        target: Option<PathBuf>,
+        #[serde(default = "publish_by_default")]
+        publish: bool,
+    },
+}
+
+fn publish_by_default() -> bool { true }
+
+impl From<IsolatedPathInput> for IsolatedPathSpec {
+    fn from(input: IsolatedPathInput) -> Self {
+        match input {
+            IsolatedPathInput::Path(path) => Self { path, target: None, publish: true },
+            IsolatedPathInput::Spec { path, target, publish } => Self { path, target, publish },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
     MaterializeAuthority,
-    EstablishEnvironment,
+    EstablishEnvironment {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        isolated_paths: Vec<IsolatedPathSpec>,
+    },
     BindEffectRules { branch_id: String, rules: DomainEffectRules },
     CommitEffects { receipt: Option<crate::runtime::eec::ReplayReceipt> },
     LaunchAgent {

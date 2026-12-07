@@ -9,7 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::protocol::contract::{
-    AdapterMessage, ControlMessage, Event, Operation, OperationRequest, OperationResult,
+    AdapterMessage, ControlMessage, Event, IsolatedPathSpec, Operation, OperationRequest, OperationResult,
     RuntimeCapabilities,
 };
 use crate::protocol::transport;
@@ -40,8 +40,8 @@ pub trait Runtime: Sync {
         resume_acceptance_target(self, target)?;
         accepted
     }
-    fn establish(&self) -> io::Result<OperationResult> {
-        self.call("", Operation::EstablishEnvironment)
+    fn establish(&self, isolated_paths: Vec<IsolatedPathSpec>) -> io::Result<OperationResult> {
+        self.call("", Operation::EstablishEnvironment { isolated_paths })
     }
     fn branch(
         &self,
@@ -98,10 +98,6 @@ impl Runtime for ControlSession {
     }
     fn call(&self, environment_id: &str, operation: Operation) -> io::Result<OperationResult> {
         ControlSession::call(self, environment_id, operation)
-    }
-
-    fn establish(&self) -> io::Result<OperationResult> {
-        ControlSession::call(self, "", Operation::EstablishEnvironment)
     }
 
     fn branch(

@@ -3,7 +3,7 @@ import {once} from 'node:events';
 import fs from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {piRoot, spawnControl, tempRoot, testBinary, writeModels} from './control-plane-fixture.mjs';
+import {writeRuntime, piRoot, spawnControl, tempRoot, testBinary, writeModels} from './control-plane-fixture.mjs';
 
 for (const [requirements, error] of [
     ['  models: [fixture/missing]', /Policy requires unavailable model: fixture\/missing/],
@@ -17,9 +17,8 @@ for (const [requirements, error] of [
         const serial = new URL('../assets/policy/serial-baseline/', import.meta.url);
         fs.copyFileSync(new URL('decisions.py', serial), join(root, 'policy/decisions.py'));
         fs.writeFileSync(policy, `${fs.readFileSync(new URL('policy.yaml', serial), 'utf8')}requires:\n${requirements}\n`);
-        const runtime = join(root, 'runtime.json');
-        fs.writeFileSync(runtime, JSON.stringify({backend: 'filesystem', control_address: '127.0.0.1:0',
-            adapter_instance: 'requirements', filesystem: {state_directory: join(root, 'fs'), isolated_paths: [join(root, 'workspace')]}}));
+        const runtime = join(root, 'runtime.toml');
+        writeRuntime(runtime, {backends: [{id: 'filesystem', type: 'filesystem'}]});
         const models = join(root, 'models.json');
         writeModels(models, 1);
         const child = spawnControl(testBinary,

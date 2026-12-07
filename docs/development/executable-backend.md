@@ -1,26 +1,21 @@
 # 接入独立可执行的 backend
 
-在运行节点上安装可执行文件，在 Runtime JSON 的 `backends` 数组登记它。每个登记项对应一个由 base runtime 启动的进程，进程可以为多个 Environment 提供服务。同一 Runtime 二进制可以通过配置更换程序或增加登记项，重启 Runtime 后生效。文件系统、Firecracker、NLE 继续由内置实现装配。
+在 `runtime.toml` 或同级 `backends.d/10-my-backend.toml` 登记可执行 Backend。同级的 `service-adapters.d/` 则用于 EEC Service Adapter，不用于执行 Backend。
 
-```json
-{
-  "control_address": "127.0.0.1:8180",
-  "adapter_instance": "local-runtime",
-  "backends": [
-    {
-      "id": "my-backend",
-      "type": "executable",
-      "executable": "./bin/my-backend",
-      "args": [],
-      "interfaces": ["environment"],
-      "capabilities": {"branch_environment": false},
-      "config": {}
-    }
-  ]
-}
+```toml
+[[backends]]
+id = "my-backend"
+type = "executable"
+executable = "./bin/my-backend"
+args = []
+interfaces = ["environment"]
+capabilities = { branch_environment = false }
+config = {}
 ```
 
-部署时用 `ascout-runtime-adapter --config /path/to/runtime.json` 启动，或使用 control plane 的 `--runtime /path/to/runtime.json`。程序路径相对于 JSON 所在目录，也可以使用绝对路径。程序直接运行，`args` 逐项传入，工作目录和环境变量继承 Runtime。`config` 是原样发送的 JSON 值。单项配置默认路由到该项，多项沿用 `policy` 配置。registry 在启动进程前检查标识唯一、入口是有执行权限位的文件、接口和能力声明符合当前版本。请为 Runtime 配置有信任关系的程序，程序使用 Runtime 的宿主权限。
+程序路径相对于登记项所在的 TOML 文件，也可以是绝对路径。程序直接运行并继承 Runtime 的工作目录和环境；`config` 转为 JSON 发送。只有一个执行 Backend 时默认路由到该项；多个执行 Backend 使用 `[policy]`。Registry 检查标识唯一、入口文件的执行权限及接口与能力声明。程序拥有 Runtime 的宿主权限，只登记可信程序。
+
+从控制面使用 `--runtime-config /path/to/runtime.toml`，或手动运行 `ascout-runtime-adapter --config /path/to/runtime.toml --control-address <addr>`。连接反转与多控制会话并发将在 PR 2 落地。
 
 ## 程序接口
 

@@ -1,4 +1,4 @@
-import {tempRoot} from './control-plane-fixture.mjs';
+import {tempRoot, writeRuntime} from './control-plane-fixture.mjs';
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
@@ -19,14 +19,13 @@ async function start(t) {
     const root = tempRoot('asc-program-cancel-');
     const server = createServer();
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
-    await writeFile(`${root}/config.json`, JSON.stringify({
-        control_address: `127.0.0.1:${server.address().port}`,
+    writeRuntime(`${root}/config.toml`, {
         adapter_instance: 'executable-cancellation-test',
         backends: [{id:'fixture', type:'executable', executable:fixture,
             interfaces:['environment'], capabilities:{branch_environment:false}, config:{root}}],
-    }));
+    });
     const connection = once(server, 'connection');
-    const child = spawn(binary, ['--config', `${root}/config.json`], {stdio:['ignore', 'ignore', 'pipe']});
+    const child = spawn(binary, ['--config', `${root}/config.toml`, '--control-address', `127.0.0.1:${server.address().port}`], {stdio:['ignore', 'ignore', 'pipe']});
     const exited = once(child, 'exit');
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });

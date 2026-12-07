@@ -25,6 +25,10 @@ fn operation_context(environment_id: &str, request: &OperationRequest) -> Backen
         },
         target_mount_pid: None,
         target_mount_namespace: None,
+        isolated_paths: match &request.operation {
+            Operation::EstablishEnvironment { isolated_paths } => isolated_paths.clone(),
+            _ => Vec::new(),
+        },
     }
 }
 
@@ -126,7 +130,7 @@ impl Shared {
                 }
                 Err(error) => self.backend_error(request, environment_id, error),
             },
-            Operation::EstablishEnvironment => {
+            Operation::EstablishEnvironment { .. } => {
                 self.execute_establish(environment_id, request, state, &context)
             }
             Operation::BindEffectRules { branch_id, rules } => {

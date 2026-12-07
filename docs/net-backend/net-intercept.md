@@ -4,16 +4,19 @@
 
 在 Runtime Adapter 的 `backends` 中登记一个 `type: "network"` 的实例。`config.resolvers` 是信任的 resolver IP 数组，缺省为空。执行路由使用提供 holder `exec` 的 `filesystem` 实例。`network` 配置用于向同一 Runtime 的文件系统执行器安装网络拦截。
 
-```json
-{
-  "control_address": "127.0.0.1:12345",
-  "adapter_instance": "local",
-  "backends": [
-    {"id":"fs", "type":"filesystem", "config":{"state_directory":"/var/lib/ascout"}},
-    {"id":"net", "type":"network", "config":{"resolvers":["127.0.0.53"]}}
-  ],
-  "policy": {"default":["fs"]}
-}
+```toml
+[policy]
+default = ["fs"]
+
+[[backends]]
+id = "fs"
+type = "filesystem"
+config = { state_directory = "/var/lib/ascout" }
+
+[[backends]]
+id = "net"
+type = "network"
+config = { resolvers = ["127.0.0.53"] }
 ```
 
 运行端需要可委派的 cgroup v2、bpffs、可附加 BPF 钩子的权限、双栈回环、系统根证书包和 `/usr/bin/openssl`。Runtime 仅在相关钩子和代理初始化成功、所有可达 `exec` 路由都经过受管 holder 时声明 `net_intercept`。缺少能力时沿用 Policy 执行前门控。`eec` 还要求存在实际登记的模拟器，内置配置缺省为空。

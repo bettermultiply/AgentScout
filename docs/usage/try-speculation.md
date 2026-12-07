@@ -32,7 +32,7 @@ ascout --policy nle --model deepseek/deepseek-flash --thinking low
 ascout ../pi --policy nle --web
 ```
 
-`--model` 指定 Pi 使用的模型，认证使用 Pi 默认配置。`--thinking` 可选。普通 filesystem 运行支持省略 Runtime JSON，NLE 仍需通过 Policy 或 `--runtime` 提供 NLE Runtime 配置。
+`--model` 指定 Pi 使用的模型，认证使用 Pi 默认配置。`--thinking` 可选。普通 filesystem 运行支持省略 Runtime TOML，NLE 仍需通过 Policy 或 `--runtime-config` 提供 NLE Runtime 配置。
 
 ## 3. 交互
 

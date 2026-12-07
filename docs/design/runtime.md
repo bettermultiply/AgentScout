@@ -4,6 +4,14 @@ Runtime 是 AScout 承载 Agent 一步动作（模型推理或工具调用）的
 
 默认 Runtime 面向可信 workload，优先高效 sibling isolation；对抗性 containment 由部署方选用 hardened Runtime 提供，不改变上层生命周期语义。
 
+## 部署与配置
+
+目标支持本机托管拉起、本机常驻及远程服务。Runtime 监听，control plane 主动连接；同一服务可以并发处理多个 `ControlSession`，各会话独立管理环境、Agent 与清理生命周期。
+
+节点主配置为 `~/.config/ascout/runtime.toml`，可用 `--config` 指定。同级 `backends.d/*.toml` 和 `service-adapters.d/*.toml` 分别登记 Backend 和 EEC Service Adapter，各自按文件名字典序加载；同类 ID 重复时拒绝启动。未显式指定配置且默认主文件与 Backend 登记均缺失时，使用内置 `filesystem`。
+
+初始 `EstablishEnvironment` 携带本次 run 的 workspace（可发布）及 Policy 的 `isolated_paths`；只有未声明该字段时才加入 `/tmp` 与安全的 HOME 子目录等不发布附加路径，并避开 run 目录。`filesystem` 将源、挂载目标和发布规则保存在 Environment；空清单兼容后端静态配置。节点可用 `allowed_roots` 限制请求的宿主源目录，Runtime 以规范化后的路径按目录边界检查；不匹配时明确拒绝。省略或空数组不增加限制，`filesystem` 仍拒绝与状态目录重叠。此护栏不是对抗性沙箱，也不限制可信节点静态配置的 `passthrough_rw`。
+
 ## Runtime 的组件职责
 
 - **`RuntimeProxy` 与工具 RPC** 是传输接入层。`RuntimeProxy` 经 Gateway 收发控制请求、能力、结果和事件，并按 Environment 排队。工具 RPC 维护请求去重与流式输出重放，收到 `Confirm` 后释放重放内容。环境清理完成后，接入层交付已接收请求的结果并退出该环境的队列线程。

@@ -2,7 +2,7 @@ use super::*;
 use super::{execution::runtime_call, resume::EndedRun};
 use crate::control_plane::gateway::ui::Request;
 use crate::control_plane::policy::{PolicyEngine, PolicyRecord};
-use crate::protocol::contract::{AgentLaunch, ResultStatus};
+use crate::protocol::contract::{AgentLaunch, IsolatedPathSpec, ResultStatus};
 use std::{
     collections::BTreeMap,
     fs,
@@ -22,7 +22,7 @@ pub struct Prepared {
     pub(super) engine: PolicyEngine,
     session: Option<Value>,
     pub(super) policy_record: PolicyRecord,
-    runtime_config: PathBuf,
+    runtime_config: Option<PathBuf>,
     settings: AgentSettings,
 }
 
@@ -33,7 +33,7 @@ impl Prepared {
         ended: Option<EndedRun>,
         selected_policy: PathBuf,
         saved_policy: Option<PolicyRecord>,
-        runtime_config: PathBuf,
+        runtime_config: Option<PathBuf>,
         mut settings: AgentSettings,
         workspace: PathBuf,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -48,6 +48,7 @@ impl Prepared {
         if let Some(saved_policy) = &saved_policy {
             policy.apply_parameters(saved_policy)?;
         }
+        let runtime_config = runtime_config.or_else(|| policy.runtime_config_path().map(Path::to_owned));
         let policy_record = policy.record(&selected_policy)?;
         tree.metrics.clone_from(&policy.metrics);
         let models = run_dir.join("models.json");
@@ -76,8 +77,8 @@ impl Prepared {
         &self.run_dir
     }
 
-    pub fn runtime_config(&self) -> &Path {
-        &self.runtime_config
+    pub fn runtime_config(&self) -> Option<&Path> {
+        self.runtime_config.as_deref()
     }
 
     pub fn agent_settings(&self) -> &AgentSettings {
@@ -133,6 +134,30 @@ impl Prepared {
     }
 }
 
+fn isolated_paths(workspace: &Path, run_dir: &Path, policy: &CompiledPolicy) -> io::Result<Vec<IsolatedPathSpec>> {
+    let mut paths = vec![IsolatedPathSpec { path: workspace.to_owned(), target: None, publish: true }];
+    if let Some(extra) = &policy.isolated_paths {
+        for spec in extra {
+            if spec.path == workspace || spec.path.canonicalize().is_ok_and(|path| path == workspace) {
+                return Err(io::Error::other("Policy isolated_paths must not redefine the run workspace"));
+            }
+            paths.push(spec.clone());
+        }
+        return Ok(paths);
+    }
+    let home = std::env::var_os("HOME").and_then(|path| fs::canonicalize(path).ok());
+    let tmp = PathBuf::from("/tmp");
+    let candidates = std::iter::once(tmp).chain(home.into_iter().filter(|home| home.parent().is_some())
+        .flat_map(|home| [".cache", ".config", ".local/state"].map(|name| home.join(name))));
+    for path in candidates {
+        if path != workspace && !run_dir.starts_with(&path) && !path.starts_with(run_dir)
+            && path.is_dir() && path.canonicalize().is_ok_and(|canonical| canonical == path) {
+            paths.push(IsolatedPathSpec { path, target: None, publish: false });
+        }
+    }
+    Ok(paths)
+}
+
 pub fn start(
     tree: &mut SpeculativeTree,
     runtime: &dyn Runtime,
@@ -146,13 +171,17 @@ pub fn start(
         |scope| format!("authority-{scope}"),
     );
     let mut command = tree.create_authority(&authority, "")?;
-    let established = runtime.establish()?;
+    let workspace = tree.workspace();
+    let run_dir = tree.workspace_root().canonicalize()?;
+    let paths = isolated_paths(&workspace, &run_dir, policy)?;
+    let established = runtime.establish(paths)?;
     let environment = established.environment_id;
     if !environment.is_empty() {
         tree.bind_environment(&authority, environment.clone())?;
     }
     if established.status != ResultStatus::Completed || environment.is_empty() {
-        return Err("Runtime failed to establish the authority Environment".into());
+        return Err(format!("Runtime failed to establish the authority Environment: {}",
+            established.reason.as_deref().unwrap_or("no environment returned")).into());
     }
     let rules = policy.domain_effect_rules(None);
     if !rules.is_empty() || capabilities.effect_protection.fs_intercept {

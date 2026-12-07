@@ -10,6 +10,7 @@ pub(crate) struct MountUnit {
     pub(crate) target: PathBuf,
     /// Host lower and publication target. None uses the mount target itself.
     pub(crate) base: Option<PathBuf>,
+    pub(crate) publish: bool,
     pub(crate) upper: PathBuf,
     pub(crate) work: PathBuf,
     /// Immutable lowers in bottom-to-top order, each containing `layer_key/upper`.
@@ -48,6 +49,14 @@ pub(crate) struct Environment {
 }
 
 impl Environment {
+    pub(crate) fn sandbox_path(&self, host: &Path) -> PathBuf {
+        self.mounts.values().filter_map(|mount| {
+            let source = mount.base.as_deref().unwrap_or(&mount.target);
+            host.strip_prefix(source).ok().map(|tail| (source, tail, &mount.target))
+        }).max_by_key(|(source, _, _)| source.components().count())
+            .map_or_else(|| host.to_owned(), |(_, tail, target)| if tail.as_os_str().is_empty() { target.clone() } else { target.join(tail) })
+    }
+
     pub(crate) fn mount_for_path(&self, path: &Path) -> Option<&MountUnit> {
         self.mounts
             .values()

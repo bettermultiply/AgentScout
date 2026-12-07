@@ -1,179 +1,93 @@
-
-use std::{error::Error, fs, path::Path, sync::Arc};
+use std::{error::Error, path::{Path, PathBuf}, sync::Arc};
 
 use ascout::runtime::{
-    BackendOperation, BackendPolicy, BackendRoute, BaseRuntime,
+    BackendPolicy, BaseRuntime, RuntimeConfig,
     backend_registry::{BackendInterface, BackendRegistry},
     backends::{builtin, resolve_executable},
+    eec::StdioAdapter,
     proxy::RuntimeProxy,
 };
 use serde_json::Value;
 
-pub(super) fn assemble(path: &Path) -> Result<(RuntimeProxy, String), Box<dyn Error>> {
-    let value: Value = serde_json::from_slice(&fs::read(path)?)?;
-    let control_address = required_string(&value, "control_address")?.to_owned();
-    let adapter_instance = required_string(&value, "adapter_instance")?.to_owned();
+pub(super) fn assemble(
+    path: &Path,
+    optional: bool,
+    state_dir: Option<PathBuf>,
+) -> Result<RuntimeProxy, Box<dyn Error>> {
+    let config = RuntimeConfig::load(path, optional)?;
+    let roots = config.allowed_roots.iter().map(|root| {
+        if !root.is_absolute() || !root.is_dir() {
+            return Err(format!("allowed_roots entry {} must be an existing absolute directory", root.display()).into());
+        }
+        root.canonicalize().map_err(Into::into)
+    }).collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let mut registry = BackendRegistry::default();
-    let mut register = |id: &str,
-                        kind: &str,
-                        config: &Value,
-                        executable_entry: Option<&Value>,
-                        required: &[BackendInterface]| {
-        let implementation = if kind == "executable" {
-            resolve_executable(
-                path,
-                executable_entry.ok_or("executable backend requires a backends entry")?,
-            )?
-        } else {
-            builtin::resolve(kind, config)?
-        };
-        registry.register(id, implementation, required)?;
-        Ok::<(), Box<dyn Error>>(())
-    };
     use BackendInterface::{Environment, Filesystem, Network};
-    let legacy_filesystem_only =
-        value.get("backends").is_none() && value["backend"].as_str() == Some("filesystem");
-    let runtime_id = if value.get("backends").is_some() {
-        value["base_runtime"]
-            .as_str()
-            .unwrap_or("runtime")
-            .to_owned()
-    } else {
-        "runtime".to_owned()
+    let default_state = || -> Result<PathBuf, Box<dyn Error>> {
+        Ok(path.parent().ok_or("Runtime config must have a parent directory")?.join("fs-state"))
     };
-    let mut policy = if let Some(entries) = value.get("backends") {
-        let entries = entries
-            .as_array()
-            .ok_or("runtime config backends must be an array")?;
-        if entries.is_empty() {
-            return Err("runtime config backends must not be empty".into());
+    let policy = match (config.policy, config.backends.as_slice()) {
+        (policy, []) if config.main_missing => {
+            let state = state_dir.unwrap_or(default_state()?);
+            let implementation = builtin::resolve("filesystem", &serde_json::json!({"state_directory": state}))?;
+            registry.register("filesystem", implementation, &[Environment, Filesystem])?;
+            policy.unwrap_or_else(|| BackendPolicy::single("filesystem"))
         }
-        for entry in entries {
-            let kind = required_string(entry, "type")?;
-            let interface = if kind == "network" { Network } else { Environment };
-            register(
-                required_string(entry, "id")?,
-                kind,
-                entry
-                    .get("config")
-                    .ok_or("runtime backend entry missing config")?,
-                Some(entry),
-                &[interface],
-            )?;
-        }
-        match value.get("policy") {
-            Some(policy) => serde_json::from_value(policy.clone())?,
-            None if entries.len() == 1 => {
-                BackendPolicy::single(required_string(&entries[0], "id")?)
+        (_, []) => return Err("Runtime config has no Backends".into()),
+        (policy, entries) => {
+            let filesystem_count = entries.iter().filter(|entry| entry.kind == "filesystem").count();
+            for entry in entries {
+                let mut backend_config = entry.config.clone();
+                let implementation = if entry.kind == "executable" {
+                    let mut declaration = entry.options.clone();
+                    declaration.insert("config".into(), backend_config);
+                    resolve_executable(&entry.source, &Value::Object(declaration))?
+                } else {
+                    if !entry.options.is_empty() {
+                        return Err(format!("Backend {:?} must put built-in options under config", entry.id).into());
+                    }
+                    if entry.kind == "filesystem" {
+                        let options = backend_config.as_object_mut().ok_or("filesystem config must be a table")?;
+                        if !options.contains_key("state_directory") {
+                            let state = match &state_dir {
+                                Some(state) if filesystem_count == 1 => state.clone(),
+                                Some(state) => {
+                                    // Validate the ID before using it as a directory name.
+                                    if entry.id.is_empty() || entry.id == "." || entry.id == ".." || entry.id.contains('/') {
+                                        return Err(format!("invalid filesystem Backend ID {:?}", entry.id).into());
+                                    }
+                                    state.join(&entry.id)
+                                }
+                                None if filesystem_count == 1 => default_state()?,
+                                None => return Err("multiple filesystem Backends require separate state_directory values or --state-dir".into()),
+                            };
+                            options.insert("state_directory".into(), serde_json::to_value(state)?);
+                        }
+                    }
+                    builtin::resolve(&entry.kind, &backend_config)?
+                };
+                let required: &[BackendInterface] = match entry.kind.as_str() {
+                    "filesystem" => &[Environment, Filesystem],
+                    "network" => &[Network],
+                    _ => &[Environment],
+                };
+                registry.register(&entry.id, implementation, required)?;
             }
-            None => BackendPolicy::default(),
+            policy.unwrap_or_else(|| {
+                let mut execution = entries.iter().filter(|entry| entry.kind != "network");
+                match (execution.next(), execution.next()) {
+                    (Some(entry), None) => BackendPolicy::single(&entry.id),
+                    _ => BackendPolicy::default(),
+                }
+            })
         }
-    } else if legacy_filesystem_only {
-        let config = value
-            .get("filesystem")
-            .ok_or("filesystem backend requires filesystem configuration")?;
-        register(
-            "filesystem",
-            "filesystem",
-            config,
-            None,
-            &[Environment, Filesystem],
-        )?;
-        BackendPolicy::single("filesystem")
-    } else {
-        let kind = value["backend"].as_str().unwrap_or("firecracker");
-        register(kind, kind, &value, None, &[Environment])?;
-        BackendPolicy::single(kind)
     };
-    if !legacy_filesystem_only && let Some(config) = value.get("filesystem") {
-        register(
-            "filesystem",
-            "filesystem",
-            config,
-            None,
-            &[Environment, Filesystem],
-        )?;
-        add_legacy_filesystem_routes(&mut policy);
-    }
     let registry = Arc::new(registry);
-    let runtime = Arc::new(BaseRuntime::from_registry(runtime_id, policy, registry.clone())?);
-    if let Some(adapters) = value.get("service_adapters") {
-        use ascout::runtime::eec::{ServiceAdapterConfig, StdioAdapter};
-        for config in serde_json::from_value::<Vec<ServiceAdapterConfig>>(adapters.clone())? {
-            let adapter = StdioAdapter::spawn(&config)?;
-            runtime.eec().register(config.id, Box::new(adapter))?;
-        }
+    let runtime = Arc::new(BaseRuntime::from_registry(config.base_runtime, policy, registry.clone())?
+        .with_allowed_roots(roots));
+    for adapter in config.service_adapters {
+        let process = StdioAdapter::spawn(&adapter)?;
+        runtime.eec().register(adapter.id, Box::new(process))?;
     }
-    Ok((
-        RuntimeProxy {
-            adapter_instance,
-            registry: registry.clone(),
-            runtime,
-        },
-        control_address,
-    ))
-}
-
-fn required_string<'a>(value: &'a Value, field: &str) -> Result<&'a str, Box<dyn Error>> {
-    value[field]
-        .as_str()
-        .ok_or_else(|| format!("runtime config missing {field}").into())
-}
-
-fn add_legacy_filesystem_routes(policy: &mut BackendPolicy) {
-    use BackendOperation::*;
-    let original = policy.routes.clone();
-    for operation in [
-        Establish,
-        Branch,
-        Promote,
-        Materialize,
-        Suspend,
-        Resume,
-        Terminate,
-        Launch,
-        EnvironmentOperation,
-        MarkEnvironment,
-        ReleaseMark,
-    ] {
-        policy
-            .routes
-            .retain(|route| route.operation != Some(operation));
-        if matches!(
-            operation,
-            EnvironmentOperation
-                | MarkEnvironment
-                | ReleaseMark
-        ) {
-            policy.routes.push({
-                let mut route = BackendRoute::default();
-                route.operation = Some(operation);
-                route.backends.push("filesystem".into());
-                route.with_specificity(4)
-            });
-            continue;
-        }
-        let routes = original
-            .iter()
-            .filter(|route| route.operation.is_none() || route.operation == Some(operation));
-        let fallback = {
-            let mut route = BackendRoute::default();
-            route.backends.clone_from(&policy.default);
-            route
-        };
-        for (route, score) in routes
-            .map(|route| (route, route.specificity() + 4))
-            .chain((!fallback.backends.is_empty()).then_some((&fallback, 1)))
-        {
-            let mut route = route.clone();
-            route.operation = Some(operation);
-            let mut route = route.with_specificity(score);
-            if matches!(operation, Establish | Branch | Suspend | Resume | Terminate) {
-                route.backends.insert(0, "filesystem".into());
-            } else {
-                route.backends.push("filesystem".into());
-            }
-            policy.routes.push(route);
-        }
-    }
+    Ok(RuntimeProxy { adapter_instance: config.adapter_instance, registry, runtime })
 }

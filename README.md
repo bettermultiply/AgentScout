@@ -47,14 +47,14 @@ ascout --web
 
 # 指定工作区、Web 地址、Policy 或手动 Runtime 配置
 ascout --cwd /path/to/project --web 127.0.0.1:8080 --policy coding
-ascout /path/to/pi --runtime /path/to/runtime.json --policy pi-tool
+ascout /path/to/pi --runtime-config /path/to/runtime.toml --policy pi-tool
 
 # 查看历史运行或续聊已结束的权威会话
 ascout runs
 ascout --resume <run-id>
 ```
 
-> 也可通过 `PI_ROOT`、`ASCOUT_PI_ROOT` 或 `ASCOUT_RUNTIME_CONFIG` 指定路径；日常使用普通 `filesystem` 后端时无需手写 `runtime.json`。
+> 也可通过 `PI_ROOT`、`ASCOUT_PI_ROOT` 或 `ASCOUT_RUNTIME_CONFIG` 指定路径；日常使用普通 `filesystem` 后端时无需手写 `runtime.toml`。
 
 - **WebUI**：左侧为主对话权威窗口，右侧为可隐藏的只读投机树与分支详情面板，详见 [control plane WebUI](docs/development/web-ui.md)。
 - **TUI 快捷键**：`/ascout` 查看当前 Tree 与分支详情，`/events` 查看事件记录，`Esc` 返回主对话，`↑/↓` 滚动；`Ctrl-C` 中断当前 task 并保留会话，`Ctrl-D` 请求收尾退出。
@@ -68,7 +68,7 @@ printf '%s\n' '{"process_state":{"steps_completed":12,"phase":"model_inference",
   | cargo run --example policy -- evaluate /tmp/opencode/policy.json model_explore/extent -
 
 # 从已有运行读取模型输出进行系统外回放（不调用真实模型）
-node tools/replay/run.ts /path/to/source-run ../pi --runtime /path/to/runtime.json --web 127.0.0.1:8080
+node tools/replay/run.ts /path/to/source-run ../pi --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
 node tools/replay/verify/b1.ts
 node tools/replay/verify/b1-pi.ts
 ```

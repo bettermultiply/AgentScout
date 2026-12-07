@@ -37,7 +37,7 @@ Options:
   --cwd <dir>             Set the workspace (default: current directory)
   --policy <name>         Select a Policy by name
   --backend <name>        Select the backend when no Runtime config is supplied (filesystem by default)
-  --runtime <file>        Use an explicit Runtime JSON config
+  --runtime-config <file> Use an explicit Runtime TOML config
   --resume <run-id>       Reopen an existing run
   --model <provider/model> Select the Agent model
   --models <file>         Load an additional models file
@@ -119,48 +119,6 @@ fn resolve_pi_agent_dir(
     Ok(Some(fs::canonicalize(directory)?))
 }
 
-fn make_runtime_config(
-    run_dir: &Path,
-    workspace: &Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let path = run_dir.join("runtime-config.json");
-    let run_dir = run_dir.canonicalize()?;
-    let mut isolated_paths = vec![serde_json::json!(workspace)];
-    let tmp = Path::new("/tmp");
-    if tmp.is_dir() && !run_dir.starts_with(tmp) && tmp != workspace {
-        isolated_paths.push(serde_json::json!({"path": tmp, "publish": false}));
-    }
-    if let Some(home) = env::var_os("HOME")
-        .and_then(|path| fs::canonicalize(path).ok())
-        .filter(|path| path.is_dir() && path.parent().is_some())
-    {
-        // Keep the overlay's upper and snapshot lowers outside its host lower.
-        // With the default run directory, isolate existing writable subdirectories instead.
-        if run_dir.starts_with(&home) {
-            for relative in [".cache", ".config", ".local/state"] {
-                let target = home.join(relative);
-                if target != workspace
-                    && !run_dir.starts_with(&target)
-                    && target.canonicalize().is_ok_and(|path| path == target)
-                    && target.is_dir()
-                {
-                    isolated_paths.push(serde_json::json!({"path": target, "publish": false}));
-                }
-            }
-        } else if home != workspace && home != tmp {
-            isolated_paths.push(serde_json::json!({"path": home, "publish": false}));
-        }
-    }
-    let value = serde_json::json!({"backend":"filesystem", "control_address":"127.0.0.1:0", "adapter_instance":"ascout-auto", "filesystem":{"state_directory":run_dir.join("fs-state"), "isolated_paths":isolated_paths}});
-    fs::write(&path, serde_json::to_vec_pretty(&value)?).map_err(|e| {
-        format!(
-            "Cannot write generated Runtime config {}: {e}",
-            path.display()
-        )
-    })?;
-    Ok(path)
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _telemetry = ascout::telemetry::init("ascout-control");
     let mut args: Vec<String> = env::args().skip(1).collect();
@@ -183,7 +141,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("Models file {value} cannot be opened: {e}"))
         })
         .transpose()?;
-    let runtime_option = take_option(&mut args, "--runtime", false)?;
+    let runtime_option = take_option(&mut args, "--runtime-config", false)?;
     let policy_name = take_option(&mut args, "--policy", false)?;
     let resume_id = take_option(&mut args, "--resume", false)?;
     let backend_option = take_option(&mut args, "--backend", false)?;
@@ -244,19 +202,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .or_else(|| env::var_os("ASCOUT_RUNTIME_CONFIG").map(PathBuf::from))
         .or_else(|| config.runtime_config.clone());
     let effective_backend = backend_option.unwrap_or(config.default_backend);
-    let runtime = if let Some(path) = runtime_option_resolved.clone() {
-        let value: serde_json::Value = serde_json::from_slice(
-            &fs::read(&path)
-                .map_err(|e| format!("Runtime config {} cannot be opened: {e}", path.display()))?,
-        )
-        .map_err(|e| format!("Runtime config {} is not valid JSON: {e}", path.display()))?;
-        validate_explicit_runtime_workspace(&path, &value, &workspace)?;
-        path
-    } else if effective_backend == "filesystem" {
-        make_runtime_config(&run_dir, &workspace)?
-    } else {
-        return Err("No Runtime selected. Configure runtime_config, use --runtime, or select filesystem backend".into());
-    };
+    if runtime_option_resolved.is_none() && effective_backend != "filesystem" {
+        return Err("No Runtime selected. Configure runtime_config, use --runtime-config, or select filesystem backend".into());
+    }
     let _run_notice = RunNotice::new(&run_id);
     let effective_model = model.or_else(|| pi_root.as_ref().and(config.default_model));
     let effective_thinking = thinking.or_else(|| pi_root.as_ref().and(config.default_thinking));
@@ -266,7 +214,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ended,
         selected_policy.clone(),
         saved_policy,
-        runtime,
+        runtime_option_resolved.clone(),
         session::AgentSettings {
             model: effective_model.clone(),
             models: explicit_models.clone(),
@@ -293,7 +241,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pi_agent_dir,
             default_workspace: workspace,
             runtime_option: runtime_option_resolved,
-            backend: effective_backend,
             default_model: effective_model,
             default_thinking: effective_thinking,
             explicit_models,
@@ -312,43 +259,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             config.runtime_adapter.as_deref(),
         )
     }
-}
-
-fn validate_explicit_runtime_workspace(
-    path: &Path,
-    config: &serde_json::Value,
-    workspace: &Path,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if config.get("filesystem").is_none() {
-        return Ok(());
-    }
-    let entries = config
-        .get("filesystem")
-        .and_then(|value| value.get("isolated_paths"))
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| {
-            format!(
-                "Runtime config {} must list workspace {} in filesystem.isolated_paths",
-                path.display(),
-                workspace.display()
-            )
-        })?;
-    let contains_workspace = entries.iter().any(|entry| {
-        let candidate = entry.as_str().map(PathBuf::from).or_else(|| {
-            entry
-                .get("path")
-                .and_then(serde_json::Value::as_str)
-                .map(PathBuf::from)
-        });
-        candidate.is_some_and(|candidate| candidate == workspace)
-    });
-    if !contains_workspace {
-        return Err(format!(
-            "Runtime config {} does not isolate workspace {}. Add that path to filesystem.isolated_paths so the Agent workspace is available.",
-            path.display(), workspace.display()
-        ).into());
-    }
-    Ok(())
 }
 
 struct RunNotice(String);
