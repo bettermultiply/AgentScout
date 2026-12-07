@@ -25,7 +25,7 @@ pub(super) fn request_promotion(tree: &mut SpeculativeTree, candidate: &str) -> 
     let actions = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
         compatible: true,
         verdict: "compatible".into(),
-        validated_at_ms: None,
+        validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::LegacyPromote { notification: None },
         audit: None,
     }))).unwrap();

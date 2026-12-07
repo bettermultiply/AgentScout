@@ -18,6 +18,9 @@ export interface RunStats {
   tokens: { value: number | null; completeness: Completeness }
   cost: { value: number | null; completeness: Completeness }
   time: SavingsValue
+  hitTime: SavingsValue
+  missTime: SavingsValue
+  validationDurationMs: number | null
   money: MoneySavings[]
 }
 
@@ -71,11 +74,18 @@ export function computeRunStats(task: TaskState | null): RunStats {
   }
 
   const time: SavingsValue = { measured: null, estimated: null }
+  const hitTime: SavingsValue = { measured: null, estimated: null }
+  const missTime: SavingsValue = { measured: null, estimated: null }
+  let validationDurationMs: number | null = null
   const money = new Map<string, SavingsValue>()
 
   for (const branch of all) {
     for (const settlement of branch.settlements) {
       addAmount(time, settlement.time_ms)
+      addAmount(settlement.hit ? hitTime : missTime, settlement.time_ms)
+      if (settlement.validation_duration_ms != null) {
+        validationDurationMs = (validationDurationMs ?? 0) + settlement.validation_duration_ms
+      }
 
       const hasMoney =
         settlement.money.measured !== null || settlement.money.estimated !== null
@@ -101,6 +111,9 @@ export function computeRunStats(task: TaskState | null): RunStats {
       completeness: !costKnown ? 'none' : costComplete ? 'complete' : 'partial',
     },
     time,
+    hitTime,
+    missTime,
+    validationDurationMs,
     money: [...money.entries()].map(([currency, value]) => ({ currency, ...value })),
   }
 }

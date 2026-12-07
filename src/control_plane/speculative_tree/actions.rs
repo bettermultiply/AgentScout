@@ -929,6 +929,11 @@ impl SpeculativeTree {
         chance: Option<&str>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
+        if let Some(id) = chance
+            && let Some(record) = self.chances.get_mut(id)
+        {
+            record.timing.finish_admit_wait(std::time::Instant::now());
+        }
         let outcome = if let Some(id) = chance.filter(|id| {
             self.chances.get(*id).is_some_and(|chance| !chance.stage.is_terminal())
         }) {
@@ -941,6 +946,9 @@ impl SpeculativeTree {
             json!({"phase":"execute", "speculation_skipped":true})
         };
         actions.commands.push(self.resolve_pending(parent, operation, outcome)?);
+        if let Some(id) = chance {
+            self.maybe_settle_not_selected(id)?;
+        }
         Ok(())
     }
 
@@ -1127,6 +1135,15 @@ impl SpeculativeTree {
     }
 
     pub(super) fn release_authority_continuation(&mut self, id: &str, actions: &mut ControlActions) -> io::Result<()> {
+        self.release_authority_continuation_for(id, None, actions)
+    }
+
+    pub(super) fn release_authority_continuation_for(
+        &mut self,
+        id: &str,
+        triggered_by: Option<&str>,
+        actions: &mut ControlActions,
+    ) -> io::Result<()> {
         let chance = self.chance(id)?;
         let model_pending = chance.speculation_kind == Some(ActionKind::ModelInference)
             && chance.authority == AuthorityState::Arrived
@@ -1142,6 +1159,7 @@ impl SpeculativeTree {
             || (chance.authority == AuthorityState::Arrived && !can_replace)
         {
             if !parent_retired {
+                self.chance_mut(id)?.timing.finish_resolve_wait(std::time::Instant::now(), triggered_by);
                 actions.commands.push(self.resolve_pending(
                     &parent,
                     &operation,
@@ -1210,12 +1228,16 @@ impl SpeculativeTree {
                 compatible: false,
                 verdict: "error".into(),
                 validated_at_ms: None,
+                validation_duration_ms: None,
                 intent: DispositionIntent::Discard,
                 audit: None,
             }, Some(error)),
             _ => return Err(io::Error::other("unexpected validation result")),
         };
-        let ValidationOutcome { compatible, verdict, validated_at_ms, mut intent, .. } = outcome;
+        let ValidationOutcome { compatible, verdict, validated_at_ms, validation_duration_ms, mut intent, .. } = outcome;
+        if let Some(speculation) = self.branches.get_mut(&candidate).and_then(|branch| branch.speculation.as_mut()) {
+            speculation.record_validation_duration(validation_duration_ms);
+        }
         let branch = self.branch(&candidate)?;
         if let DispositionIntent::Salvage(part) | DispositionIntent::Yield(part) = &mut intent {
             part.results.retain(|result| !branch.yielded_action_ids.contains(&result.id));
@@ -1476,6 +1498,12 @@ impl SpeculativeTree {
             actions.records.push(record);
             actions.commands.push(command);
         } else if let Some(kind) = kind {
+            if let AcceptanceKind::Part(part) = &kind {
+                self.record_reused_tool_durations(&candidate, part);
+            }
+            if let Some(speculation) = self.branches.get_mut(&candidate).and_then(|branch| branch.speculation.as_mut()) {
+                speculation.timing.begin_stall(std::time::Instant::now());
+            }
             self.pending_acceptance = Some(PendingAcceptance {
                 branch_id: candidate.clone(),
                 interrupted: false,
@@ -1516,7 +1544,7 @@ impl SpeculativeTree {
             actions,
         )?;
         if let Some(chance_id) = self.branch(candidate)?.chance_id.clone() {
-            self.release_authority_continuation(&chance_id, actions)?;
+            self.release_authority_continuation_for(&chance_id, Some(candidate), actions)?;
         }
         let mut record = json!(record);
         record["disposition"] = json!("Discard");
@@ -1588,8 +1616,10 @@ impl SpeculativeTree {
         if release_model {
             self.finish_chance_wait(chance_id)?;
         }
+        self.record_reused_tool_durations(candidate, part);
         if release_model || release_tool {
             let chance = self.chance_mut(chance_id)?;
+            chance.timing.finish_resolve_wait(std::time::Instant::now(), Some(candidate));
             chance.tool_continuation_pending = false;
             chance.continuation_released_by_yield = true;
         }

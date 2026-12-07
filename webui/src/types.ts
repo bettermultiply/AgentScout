@@ -265,6 +265,7 @@ export interface SettlementEvent extends EventBase {
   time_ms: ObservationAmount
   money: ObservationAmount
   currency: string | null
+  validation_duration_ms?: number | null
 }
 
 export interface RunStatusEvent extends EventBase {

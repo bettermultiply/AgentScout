@@ -347,6 +347,8 @@ pub struct ChanceRecord {
     pub(crate) base_mark_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wait: Option<ChanceWait>,
+    #[serde(skip)]
+    pub(crate) timing: ChanceTiming,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,11 +357,121 @@ pub(crate) struct ChanceWait {
     deadline_at: u64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ChanceTiming {
+    pub admitted_at: Option<std::time::Instant>,
+    pub admit_stall_ms: Option<u64>,
+    pub resolve_wait_started: Option<std::time::Instant>,
+    pub resolve_stall_ms: Option<u64>,
+    pub released_by_branch_id: Option<String>,
+    pub not_selected_settled: bool,
+}
+
+impl PartialEq for ChanceTiming {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ChanceTiming {}
+
+impl ChanceTiming {
+    pub(crate) fn admitted(now: std::time::Instant) -> Self {
+        Self {
+            admitted_at: Some(now),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn finish_admit_wait(&mut self, now: std::time::Instant) {
+        if self.admit_stall_ms.is_none()
+            && let Some(admitted_at) = self.admitted_at
+        {
+            self.admit_stall_ms = u64::try_from(now.saturating_duration_since(admitted_at).as_millis()).ok();
+        }
+    }
+
+    pub(crate) fn begin_resolve_wait(&mut self, now: std::time::Instant) {
+        if self.resolve_wait_started.is_none() && self.resolve_stall_ms.is_none() {
+            self.resolve_wait_started = Some(now);
+        }
+    }
+
+    pub(crate) fn finish_resolve_wait(&mut self, now: std::time::Instant, released_by: Option<&str>) {
+        if let Some(started) = self.resolve_wait_started.take()
+            && let Ok(elapsed) = u64::try_from(now.saturating_duration_since(started).as_millis())
+        {
+            self.resolve_stall_ms = Some(self.resolve_stall_ms.unwrap_or(0).saturating_add(elapsed));
+        }
+        if self.released_by_branch_id.is_none() {
+            self.released_by_branch_id = released_by.map(str::to_owned);
+        }
+    }
+
+    pub(crate) fn total_authority_overhead_ms(&self) -> Option<u64> {
+        match (self.admit_stall_ms, self.resolve_stall_ms) {
+            (Some(admit), Some(resolve)) => Some(admit.saturating_add(resolve)),
+            (Some(admit), None) => Some(admit),
+            (None, Some(resolve)) => Some(resolve),
+            (None, None) => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CandidateTiming {
+    pub first_action_startup_ms: Option<u64>,
+    pub stall_started: Option<std::time::Instant>,
+    pub stall_ms: u64,
+}
+
+impl PartialEq for CandidateTiming {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for CandidateTiming {}
+
+impl CandidateTiming {
+    pub(crate) fn begin_stall(&mut self, now: std::time::Instant) {
+        if self.stall_started.is_none() {
+            self.stall_started = Some(now);
+        }
+    }
+
+    pub(crate) fn end_stall(&mut self, now: std::time::Instant) {
+        if let Some(started) = self.stall_started.take()
+            && let Ok(elapsed) = u64::try_from(now.saturating_duration_since(started).as_millis())
+        {
+            self.stall_ms = self.stall_ms.saturating_add(elapsed);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SpeculationRecord {
     pub started_at_ms: u64,
     pub kind: Option<ActionKind>,
     pub settled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_tool_duration_ms: Option<u64>,
+    #[serde(skip)]
+    pub timing: CandidateTiming,
+}
+
+impl SpeculationRecord {
+    pub(crate) fn record_validation_duration(&mut self, duration_ms: Option<u64>) {
+        if let Some(ms) = duration_ms {
+            self.validation_duration_ms = Some(self.validation_duration_ms.unwrap_or(0).saturating_add(ms));
+        }
+    }
+
+    pub(crate) fn record_reused_tool_duration(&mut self, duration_ms: u64) {
+        self.reused_tool_duration_ms = Some(self.reused_tool_duration_ms.unwrap_or(0).saturating_add(duration_ms));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

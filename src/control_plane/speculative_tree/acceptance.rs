@@ -57,6 +57,7 @@ pub struct ValidationOutcome {
     pub compatible: bool,
     pub verdict: ValidationVerdict,
     pub validated_at_ms: Option<u64>,
+    pub validation_duration_ms: Option<u64>,
     pub intent: DispositionIntent,
     pub audit: Option<Value>,
 }

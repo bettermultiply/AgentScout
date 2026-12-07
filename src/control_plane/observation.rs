@@ -185,6 +185,8 @@ pub enum ObservationContent {
         time_ms: ObservationAmount,
         money: ObservationAmount,
         currency: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        validation_duration_ms: Option<u64>,
     },
     RunStatus {
         ready: bool,

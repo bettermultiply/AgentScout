@@ -168,6 +168,16 @@ impl SpeculativeTree {
         if clear_yield_boundary {
             branch.yield_boundary_results = None;
         }
+        if let Some(speculation) = branch.speculation.as_mut() {
+            let now = std::time::Instant::now();
+            if matches!(status, BranchStatus::Blocked(_))
+                || (status == BranchStatus::Finished && !branch.execution_state.turn_active)
+            {
+                speculation.timing.begin_stall(now);
+            } else if matches!(status, BranchStatus::Running | BranchStatus::Promoted) {
+                speculation.timing.end_stall(now);
+            }
+        }
         if status.is_discarded() {
             branch.startup_deadline = None;
             branch.policy_state.clear();
@@ -362,6 +372,9 @@ impl SpeculativeTree {
                     started_at_ms,
                     kind: speculation_kind,
                     settled: false,
+                    validation_duration_ms: None,
+                    reused_tool_duration_ms: None,
+                    timing: CandidateTiming::default(),
                 }),
                 model_usage: Default::default(),
                 tool_finished_at_ms: Default::default(),

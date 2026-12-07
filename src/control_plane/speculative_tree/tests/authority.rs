@@ -359,7 +359,7 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
             Ok(ControlResult::Validation(ValidationOutcome {
                 compatible: false,
                 verdict: "incompatible".into(),
-                validated_at_ms: None,
+                validated_at_ms: None, validation_duration_ms: None,
                 intent: DispositionIntent::Discard,
                 audit: None,
             })),
@@ -439,7 +439,7 @@ fn pure_discard_releases_wait_once_before_discard_receipt() {
             Ok(ControlResult::Validation(ValidationOutcome {
                 compatible: false,
                 verdict: "mismatch".into(),
-                validated_at_ms: Some(1),
+                validated_at_ms: Some(1), validation_duration_ms: None,
                 intent: DispositionIntent::Discard,
                 audit: None,
             })),
@@ -527,7 +527,7 @@ fn model_result_does_not_wait_for_notification_only_candidates() {
             commands.extend(tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
                 compatible: false,
                 verdict: "incompatible".into(),
-                validated_at_ms: None,
+                validated_at_ms: None, validation_duration_ms: None,
                 intent: DispositionIntent::Discard,
                 audit: None,
             }))).unwrap().commands);
@@ -556,7 +556,7 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
         let early = tree.complete_work(scheduled.operations[0].0, Ok(ControlResult::Validation(ValidationOutcome {
             compatible: false,
             verdict: "indeterminate".into(),
-            validated_at_ms: None,
+            validated_at_ms: None, validation_duration_ms: None,
             intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield","results":[]}))),
             audit: None,
         }))).unwrap();
@@ -573,7 +573,7 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
         let delivery = tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
             compatible: false,
             verdict: "indeterminate".into(),
-            validated_at_ms: None,
+            validated_at_ms: None, validation_duration_ms: None,
             intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage","results":[{"id":"check","files":[],"notification":"baseline passed"}]}))),
             audit: None,
         }))).unwrap();

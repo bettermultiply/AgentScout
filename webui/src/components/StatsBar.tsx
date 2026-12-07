@@ -2,6 +2,7 @@ import { useMemo } from 'react'
 import {
   formatCost,
   formatCount,
+  formatDuration,
   formatSignedDuration,
   formatSignedMoney,
   formatTokens,
@@ -49,6 +50,22 @@ export function StatsBar({ task }: { task: TaskState | null }) {
   const tokenPartial = stats.tokens.completeness === 'partial'
   const costPartial = stats.cost.completeness === 'partial'
 
+  const formatPair = (v: SavingsValue): string => {
+    const parts: string[] = []
+    if (v.measured !== null) parts.push(`精确 ${formatSignedDuration(v.measured)}`)
+    if (v.estimated !== null) parts.push(`估计 ~${formatSignedDuration(v.estimated)}`)
+    return parts.length > 0 ? parts.join(' / ') : '—'
+  }
+  const timeTooltipParts = [
+    '净时间收益（精确 / ~估计，严格分开累加）',
+    `命中: ${formatPair(stats.hitTime)}`,
+    `未命中/开销: ${formatPair(stats.missTime)}`,
+  ]
+  if (stats.validationDurationMs !== null) {
+    timeTooltipParts.push(`累计校验耗时: ${formatDuration(stats.validationDurationMs)}`)
+  }
+  const timeTooltip = timeTooltipParts.join('\n')
+
   return (
     <div className="stats-strip" aria-label="投机统计">
       <div className="stat-item" title="当前处于候选角色的 Branch 数量">
@@ -88,9 +105,9 @@ export function StatsBar({ task }: { task: TaskState | null }) {
 
       <div
         className="stat-item"
-        title="节约时间（实测 / ~估计，分开累加）"
+        title={timeTooltip}
       >
-        <span className="stat-k">省时</span>
+        <span className="stat-k">净省时</span>
         <InlineSavings value={stats.time} format={formatSignedDuration} />
       </div>
 

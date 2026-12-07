@@ -77,9 +77,7 @@ export function BranchInspector({
     return known ? sum : null
   }, [branch])
 
-  const timeSaved = runStats.time.measured ?? runStats.time.estimated
   const primaryMoney = runStats.money[0] ?? null
-  const moneyDelta = primaryMoney ? primaryMoney.measured ?? primaryMoney.estimated : null
 
   return (
     <div className="inspector-root">
@@ -93,13 +91,18 @@ export function BranchInspector({
           </span>
         </div>
 
-        <div className="inspector-kv-cell" title="本分支耗时 / 系统投机累计省时">
+        <div className="inspector-kv-cell" title="本分支耗时 / 投机累计净时间收益（精确与估计严格分开）">
           <span className="inspector-kv-k">LATENCY</span>
           <span className="inspector-kv-v">
             <span>{branchLatencyMs !== null ? formatDuration(branchLatencyMs) : '—'}</span>
-            {timeSaved !== null ? (
-              <span className={timeSaved >= 0 ? 'val-positive' : 'val-negative'}>
-                {runStats.time.measured === null ? '~' : ''}{formatSignedDuration(timeSaved)}
+            {runStats.time.measured !== null ? (
+              <span className={runStats.time.measured >= 0 ? 'val-positive' : 'val-negative'} title="精确净时间收益">
+                {formatSignedDuration(runStats.time.measured)}
+              </span>
+            ) : null}
+            {runStats.time.estimated !== null ? (
+              <span className={runStats.time.estimated >= 0 ? 'val-positive' : 'val-negative'} title="估计净时间收益">
+                ~{formatSignedDuration(runStats.time.estimated)}
               </span>
             ) : null}
           </span>
@@ -115,14 +118,22 @@ export function BranchInspector({
           </span>
         </div>
 
-        <div className="inspector-kv-cell" title="投机系统带来的成本变化（正值为节约，负值为额外开销）">
+        <div className="inspector-kv-cell" title="投机系统带来的成本变化（精确与估计严格分开）">
           <span className="inspector-kv-k">COST Δ</span>
           <span className="inspector-kv-v">
-            {primaryMoney && moneyDelta !== null ? (
-              <span className={moneyDelta >= 0 ? 'val-positive' : 'val-negative'}>
-                {primaryMoney.measured === null ? '~' : ''}
-                {formatSignedMoney(moneyDelta, primaryMoney.currency)}
-              </span>
+            {primaryMoney && (primaryMoney.measured !== null || primaryMoney.estimated !== null) ? (
+              <>
+                {primaryMoney.measured !== null ? (
+                  <span className={primaryMoney.measured >= 0 ? 'val-positive' : 'val-negative'} title="精确成本变化">
+                    {formatSignedMoney(primaryMoney.measured, primaryMoney.currency)}
+                  </span>
+                ) : null}
+                {primaryMoney.estimated !== null ? (
+                  <span className={primaryMoney.estimated >= 0 ? 'val-positive' : 'val-negative'} title="估计成本变化">
+                    ~{formatSignedMoney(primaryMoney.estimated, primaryMoney.currency)}
+                  </span>
+                ) : null}
+              </>
             ) : (
               <span className="muted">—</span>
             )}
@@ -159,25 +170,29 @@ export function BranchInspector({
       <div className="inspector-body" ref={bodyRef}>
         {tab === 'calls' ? (
           <div className="inspector-log">
-            {branch.settlements.map((s) => (
-              <div key={`settle-${s.sequence}`} className="log-line">
-                <span className={s.hit ? 'val-positive' : 'val-negative'}>
-                  {s.hit ? '[HIT]' : '[MISS]'}
-                </span>{' '}
-                <span className="text-secondary">
-                  time {s.time_ms.measured !== null
-                    ? formatSignedDuration(s.time_ms.measured)
-                    : s.time_ms.estimated !== null
-                      ? `~${formatSignedDuration(s.time_ms.estimated)}`
-                      : '—'}
-                  {'  '}cost {s.money.measured !== null
-                    ? formatSignedMoney(s.money.measured, s.currency ?? 'USD')
-                    : s.money.estimated !== null
-                      ? `~${formatSignedMoney(s.money.estimated, s.currency ?? 'USD')}`
-                      : '—'}
-                </span>
-              </div>
-            ))}
+            {branch.settlements.map((s) => {
+              const timeParts: string[] = []
+              if (s.time_ms.measured !== null) timeParts.push(formatSignedDuration(s.time_ms.measured))
+              if (s.time_ms.estimated !== null) timeParts.push(`~${formatSignedDuration(s.time_ms.estimated)}`)
+              const moneyParts: string[] = []
+              if (s.money.measured !== null) moneyParts.push(formatSignedMoney(s.money.measured, s.currency ?? 'USD'))
+              if (s.money.estimated !== null) moneyParts.push(`~${formatSignedMoney(s.money.estimated, s.currency ?? 'USD')}`)
+              return (
+                <div key={`settle-${s.sequence}`} className="log-line">
+                  <span className={s.hit ? 'val-positive' : 'val-negative'}>
+                    {s.hit ? '[HIT]' : '[MISS]'}
+                  </span>
+                  {s.disposition && s.disposition !== 'Promote' && s.disposition !== 'Discard' ? (
+                    <span className="text-muted"> {s.disposition}</span>
+                  ) : null}{' '}
+                  <span className="text-secondary">
+                    time {timeParts.length > 0 ? timeParts.join(' / ') : '—'}
+                    {'  '}cost {moneyParts.length > 0 ? moneyParts.join(' / ') : '—'}
+                    {s.validation_duration_ms != null ? `  val ${formatDuration(s.validation_duration_ms)}` : ''}
+                  </span>
+                </div>
+              )
+            })}
 
             {branch.modelUsages.map((u) => (
               <div

@@ -584,9 +584,25 @@ impl SpeculativeTree {
                 branch.progress.close_round();
             }
         }
-        self.register_action(branch_id, action_id, ActionRecord {
+        let result = self.register_action(branch_id, action_id, ActionRecord {
             action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms),
-        })
+        });
+        if result.is_ok() {
+            let chance_admitted = self
+                .branches
+                .get(branch_id)
+                .and_then(|branch| branch.chance_id.as_deref())
+                .and_then(|chance_id| self.chances.get(chance_id))
+                .and_then(|chance| chance.timing.admitted_at);
+            if let Some(admitted_at) = chance_admitted
+                && let Some(speculation) = self.branches.get_mut(branch_id).and_then(|b| b.speculation.as_mut())
+                && speculation.timing.first_action_startup_ms.is_none()
+            {
+                speculation.timing.first_action_startup_ms =
+                    u64::try_from(std::time::Instant::now().saturating_duration_since(admitted_at).as_millis()).ok();
+            }
+        }
+        result
     }
 
     pub(crate) fn register_action(
@@ -879,6 +895,11 @@ impl SpeculativeTree {
                 if part {
                     if accepted {
                         self.record_accepted_chance(branch_id, "Salvage applied")?;
+                        if let Some(chance_id) = self.branch(branch_id)?.chance_id.clone() {
+                            self.chance_mut(&chance_id)?
+                                .timing
+                                .finish_resolve_wait(std::time::Instant::now(), Some(branch_id));
+                        }
                     }
                     self.queue_disposition_settlement(branch_id, accepted, "Salvage")?;
                     // This Promote already applied the salvaged notification and files.
@@ -998,6 +1019,9 @@ impl SpeculativeTree {
             .chance_id
             .clone()
             .ok_or_else(|| invalid_input("missing inner Chance"))?;
+        if let Some(speculation) = self.branches.get_mut(winner).and_then(|branch| branch.speculation.as_mut()) {
+            speculation.timing.end_stall(std::time::Instant::now());
+        }
         self.record_full_promotion(winner);
         self.record_accepted_chance(winner, "Full acceptance applied within speculative parent")?;
         self.queue_settlement(winner, true)?;
