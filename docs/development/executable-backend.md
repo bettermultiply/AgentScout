@@ -15,7 +15,7 @@ config = {}
 
 程序路径相对于登记项所在的 TOML 文件，也可以是绝对路径。程序直接运行并继承 Runtime 的工作目录和环境；`config` 转为 JSON 发送。只有一个执行 Backend 时默认路由到该项；多个执行 Backend 使用 `[policy]`。Registry 检查标识唯一、入口文件的执行权限及接口与能力声明。程序拥有 Runtime 的宿主权限，只登记可信程序。
 
-从控制面使用 `--runtime-config /path/to/runtime.toml`，或手动运行 `ascout-runtime-adapter --config /path/to/runtime.toml --control-address <addr>`。连接反转与多控制会话并发将在 PR 2 落地。
+从控制面托管本机 Adapter 时使用 `--runtime-config /path/to/runtime.toml`；Adapter 以 `--listen <endpoint> --single-session` 监听并向 stdout 输出 `LISTENING <actual-endpoint>`。常驻或远程 Adapter 使用 `ascout-runtime-adapter --config /path/to/runtime.toml --listen <endpoint>`，控制面通过 `--runtime-endpoint`、`runtime_endpoint` 或 `ASCOUT_RUNTIME_ENDPOINT` 连接。
 
 ## 程序接口
 

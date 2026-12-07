@@ -37,7 +37,8 @@ Options:
   --cwd <dir>             Set the workspace (default: current directory)
   --policy <name>         Select a Policy by name
   --backend <name>        Select the backend when no Runtime config is supplied (filesystem by default)
-  --runtime-config <file> Use an explicit Runtime TOML config
+  --runtime-config <file> Use an explicit Runtime TOML config in managed mode
+  --runtime-endpoint <addr> Connect to an external Runtime (TCP or unix://)
   --resume <run-id>       Reopen an existing run
   --model <provider/model> Select the Agent model
   --models <file>         Load an additional models file
@@ -142,12 +143,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .transpose()?;
     let runtime_option = take_option(&mut args, "--runtime-config", false)?;
+    let endpoint_option = take_option(&mut args, "--runtime-endpoint", false)?;
     let policy_name = take_option(&mut args, "--policy", false)?;
     let resume_id = take_option(&mut args, "--resume", false)?;
     let backend_option = take_option(&mut args, "--backend", false)?;
     let cwd = take_option(&mut args, "--cwd", false)?;
     let resume = resume_id.is_some();
     let config = config::Config::load()?;
+    let (runtime_option_resolved, runtime_endpoint) = match (runtime_option, endpoint_option) {
+        (Some(_), Some(_)) => return Err("--runtime-endpoint conflicts with --runtime-config".into()),
+        (Some(path), None) => (Some(PathBuf::from(path)), None),
+        (None, Some(endpoint)) => (None, Some(endpoint)),
+        (None, None) => match (env::var_os("ASCOUT_RUNTIME_CONFIG"), env::var("ASCOUT_RUNTIME_ENDPOINT").ok()) {
+            (Some(_), Some(_)) => return Err("ASCOUT_RUNTIME_ENDPOINT conflicts with ASCOUT_RUNTIME_CONFIG".into()),
+            (Some(path), None) => (Some(PathBuf::from(path)), None),
+            (None, Some(endpoint)) => (None, Some(endpoint)),
+            (None, None) => (config.runtime_config.clone(), config.runtime_endpoint.clone()),
+        },
+    };
     let system_log = ascout::control_plane::system_log::SystemLog::open(&config.log_path)?;
     if args == ["runs"] {
         return config.list();
@@ -197,12 +210,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if run_dir.starts_with(&workspace) {
         return Err(format!("Workspace {} contains the run directory {}. Choose a project subdirectory or use --cwd so AScout's internal fs-state does not overlap the isolated workspace.", workspace.display(), run_dir.display()).into());
     }
-    let runtime_option_resolved = runtime_option
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("ASCOUT_RUNTIME_CONFIG").map(PathBuf::from))
-        .or_else(|| config.runtime_config.clone());
     let effective_backend = backend_option.unwrap_or(config.default_backend);
-    if runtime_option_resolved.is_none() && effective_backend != "filesystem" {
+    if runtime_endpoint.is_none()
+        && runtime_option_resolved.is_none()
+        && effective_backend != "filesystem"
+    {
         return Err("No Runtime selected. Configure runtime_config, use --runtime-config, or select filesystem backend".into());
     }
     let _run_notice = RunNotice::new(&run_id);
@@ -215,6 +227,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         selected_policy.clone(),
         saved_policy,
         runtime_option_resolved.clone(),
+        runtime_endpoint.clone(),
         session::AgentSettings {
             model: effective_model.clone(),
             models: explicit_models.clone(),
@@ -241,6 +254,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             pi_agent_dir,
             default_workspace: workspace,
             runtime_option: runtime_option_resolved,
+            runtime_endpoint,
             default_model: effective_model,
             default_thinking: effective_thinking,
             explicit_models,

@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {readFile, readdir, rm, writeFile} from 'node:fs/promises';
-import {createServer} from 'node:net';
+import {connect} from 'node:net';
+import {createInterface} from 'node:readline';
 import {setTimeout as delay} from 'node:timers/promises';
 import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
@@ -17,22 +18,27 @@ const binary = process.env.ASCOUT_RUNTIME_ADAPTER ?? fileURLToPath(
 
 async function start(t) {
     const root = tempRoot('asc-program-cancel-');
-    const server = createServer();
-    await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     writeRuntime(`${root}/config.toml`, {
         adapter_instance: 'executable-cancellation-test',
         backends: [{id:'fixture', type:'executable', executable:fixture,
             interfaces:['environment'], capabilities:{branch_environment:false}, config:{root}}],
     });
-    const connection = once(server, 'connection');
-    const child = spawn(binary, ['--config', `${root}/config.toml`, '--control-address', `127.0.0.1:${server.address().port}`], {stdio:['ignore', 'ignore', 'pipe']});
+    const child = spawn(binary, ['--config', `${root}/config.toml`, '--listen', '127.0.0.1:0', '--single-session'], {stdio:['ignore', 'pipe', 'pipe']});
+    const lines = createInterface({input: child.stdout});
+    const connection = once(lines, 'line', {signal: AbortSignal.timeout(5000)}).then(async ([line]) => {
+        lines.close();
+        const match = /^LISTENING 127\.0\.0\.1:(\d+)$/.exec(line);
+        assert.ok(match, line);
+        const socket = connect(Number(match[1]), '127.0.0.1');
+        await once(socket, 'connect');
+        return [socket];
+    });
     const exited = once(child, 'exit');
     let stderr = '';
     child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk; });
     let socket;
     t.after(async () => {
         socket?.destroy();
-        server.close();
         if (child.exitCode === null) {
             await Promise.race([exited, delay(2000, undefined, {ref:false})]);
             child.kill();

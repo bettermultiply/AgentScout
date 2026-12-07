@@ -23,6 +23,7 @@ pub struct Prepared {
     session: Option<Value>,
     pub(super) policy_record: PolicyRecord,
     runtime_config: Option<PathBuf>,
+    runtime_endpoint: Option<String>,
     settings: AgentSettings,
 }
 
@@ -34,6 +35,7 @@ impl Prepared {
         selected_policy: PathBuf,
         saved_policy: Option<PolicyRecord>,
         runtime_config: Option<PathBuf>,
+        runtime_endpoint: Option<String>,
         mut settings: AgentSettings,
         workspace: PathBuf,
     ) -> Result<Self, Box<dyn std::error::Error>> {
@@ -69,12 +71,17 @@ impl Prepared {
             session: ended.map(|ended| ended.session),
             policy_record,
             runtime_config,
+            runtime_endpoint,
             settings,
         })
     }
 
     pub fn run_dir(&self) -> &Path {
         &self.run_dir
+    }
+
+    pub fn runtime_endpoint(&self) -> Option<&str> {
+        self.runtime_endpoint.as_deref()
     }
 
     pub fn runtime_config(&self) -> Option<&Path> {
@@ -327,8 +334,13 @@ impl Session {
         }
         match message {
             AgentMessage::BeforeActionRequest(request) => tree.before_action(request.clone()),
-            AgentMessage::SpeculativeAdmissionRequest { .. } => tree.speculative_admission(message.clone()),
-            _ => Ok(ControlActions { commands: tree.handle_message(message.clone())?, ..Default::default() }),
+            AgentMessage::SpeculativeAdmissionRequest { .. } => {
+                tree.speculative_admission(message.clone())
+            }
+            _ => Ok(ControlActions {
+                commands: tree.handle_message(message.clone())?,
+                ..Default::default()
+            }),
         }
     }
 

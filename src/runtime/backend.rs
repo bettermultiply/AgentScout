@@ -9,6 +9,7 @@ use crate::runtime::launch_plan::LaunchFragment;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BackendContext {
+    pub session_id: Option<u64>,
     pub operation_id: String,
     pub execution_identity: Option<crate::protocol::contract::ExecutionIdentity>,
     /// Original product tool call when one tool performs multiple operations.

@@ -13,6 +13,8 @@ log_path = "~/.local/share/ascout/ascout.log"
 # 可选。覆盖默认配置 ~/.config/ascout/runtime.toml，也可用 --runtime-config 指定。
 # 在配置文件同级的 backends.d/ 和 service-adapters.d/ 中可添加 TOML 登记文件。
 # runtime_config = "/path/to/runtime.toml"
+# 常驻/远程 Runtime 二选一；CLI 参数可覆盖配置文件中的另一模式。
+# runtime_endpoint = "127.0.0.1:4321"
 default_backend = "filesystem"
 web_address = "127.0.0.1:8080"
 # default_model = "openai/gpt-6.2-sol"

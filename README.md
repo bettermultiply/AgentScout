@@ -49,10 +49,15 @@ ascout --web
 ascout --cwd /path/to/project --web 127.0.0.1:8080 --policy coding
 ascout /path/to/pi --runtime-config /path/to/runtime.toml --policy pi-tool
 
+# 连接已独立运行的本机或远程 Runtime
+ascout /path/to/pi --runtime-endpoint 127.0.0.1:4321 --policy pi-tool
+
 # 查看历史运行或续聊已结束的权威会话
 ascout runs
 ascout --resume <run-id>
 ```
+
+> Runtime 托管模式由 control plane 启动本机 Adapter；常驻或远程模式由 Adapter 监听 `--listen`（或 TOML 的 `listen`），control plane 使用 `--runtime-endpoint`、`runtime_endpoint` 或 `ASCOUT_RUNTIME_ENDPOINT` 主动连接。`--single-session` 仅用于托管的短生命周期 Adapter。
 
 > 也可通过 `PI_ROOT`、`ASCOUT_PI_ROOT` 或 `ASCOUT_RUNTIME_CONFIG` 指定路径；日常使用普通 `filesystem` 后端时无需手写 `runtime.toml`。
 

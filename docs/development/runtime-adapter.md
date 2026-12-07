@@ -4,7 +4,7 @@
 
 ## 节点配置与启动
 
-`ascout-control-plane --runtime-config /path/to/runtime.toml` 选择托管 Runtime 的配置。省略时 Adapter 读取 `~/.config/ascout/runtime.toml`；若主文件不存在且没有 Backend 登记，使用内置 `filesystem`。Backend 可在主文件或同级 `backends.d/*.toml` 的 `[[backends]]` 中登记。`service-adapters.d/*.toml` 同理；各自按文件名排序，重复 ID 一律报错。内置参数写在 `[backends.config]`；多个执行 Backend 用 `[policy]` 指定路由。
+`ascout-control-plane --runtime-config /path/to/runtime.toml` 选择托管 Runtime 的配置。 Runtime Adapter 默认监听 `127.0.0.1:0`，也可在 Runtime TOML 设置 `listen`。省略时 Adapter 读取 `~/.config/ascout/runtime.toml`；若主文件不存在且没有 Backend 登记，使用内置 `filesystem`。Backend 可在主文件或同级 `backends.d/*.toml` 的 `[[backends]]` 中登记。`service-adapters.d/*.toml` 同理；各自按文件名排序，重复 ID 一律报错。内置参数写在 `[backends.config]`；多个执行 Backend 用 `[policy]` 指定路由。
 
 ```toml
 allowed_roots = ["/srv/projects"] # 可选；必须是现有绝对目录
@@ -17,7 +17,7 @@ type = "filesystem"
 state_directory = "/var/lib/ascout/fs-state"
 ```
 
-PR 1 中控制面用 `--control-address` 传入本次运行的回环地址，并用 `--state-dir` 为托管 filesystem 提供缺省的 run 内 `fs-state`，不覆盖显式配置的 `state_directory`，也不改写 TOML。手动运行用 `ascout-runtime-adapter --control-address <控制面地址> [--config <path>] [--state-dir <dir>]`；两处都未提供状态目录时，单个 filesystem 实例默认使用主文件同级的 `fs-state`。Runtime 监听、控制面主动连接及多 `ControlSession` 并发隔离将在 PR 2 落地。
+Runtime Adapter 通过 `--listen <tcp-or-unix-endpoint>` 或主 TOML 的 `listen` 监听连接；`--single-session` 适合控制面托管的短生命周期子进程，Adapter 会先输出 `LISTENING <actual-endpoint>` 再等待连接。控制面托管模式使用 `--runtime-config` 启动本机 Adapter；常驻或远程部署时，Adapter 独立运行，控制面使用 `--runtime-endpoint`、`runtime_endpoint` 或 `ASCOUT_RUNTIME_ENDPOINT` 主动连接。一个进程可同时服务多个 `ControlSession`，每个会话独立拥有 Environment、事件和 Agent Supervisor。
 
 Policy 的 `isolated_paths` 是顶层可选列表，支持字符串和 `{path, target?, publish?}`，`~/` 与 `$HOME` 会在控制面展开。显式 `isolated_paths: []` 只隔离 workspace；部署了 `allowed_roots` 的节点可借此免于请求默认的宿主附加目录。只有 `publish: true` 的挂载会写回宿主。
 

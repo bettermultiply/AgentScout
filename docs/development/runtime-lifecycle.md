@@ -12,7 +12,7 @@
 
 ### 启动与异常退出
 
-控制面在等待 Runtime Adapter 建立连接和发送 `Hello` 时检查 `SIGINT` / `SIGTERM` 关闭标志。握手失败或取消时，控制面终止并回收已启动的 Adapter。策略提供者初始化及 coordinator 事件循环启动前也会检查关闭标志。
+Runtime Adapter 先装配 TOML 配置，再绑定 `--listen` 或 `listen` 指定的 TCP/Unix endpoint，并输出实际 endpoint。控制面托管短生命周期 Adapter 时使用 `--single-session`；常驻或远程 Adapter 由控制面通过 `--runtime-endpoint`、`runtime_endpoint` 或 `ASCOUT_RUNTIME_ENDPOINT` 主动连接。每条连接对应一个独立的 ControlSession，断开只取消并逆序清理该会话的环境和 Agent Supervisor。
 
 Linux 上，控制面主线程启动 Runtime Adapter 时设置 `PR_SET_PDEATHSIG=SIGTERM`，并在子进程中核对父 PID。控制面进程退出时，Adapter 收到 `SIGTERM` 后关闭控制连接，按上面的关闭顺序清理。控制连接收到 EOF 时也执行同一关闭流程。Agent host 和 namespace holder 由 Runtime 显式回收，策略提供者由策略请求的调用方回收。环境 worker 的退出不直接影响这些进程的生命周期。
 

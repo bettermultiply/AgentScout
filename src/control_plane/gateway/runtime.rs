@@ -1,7 +1,8 @@
-
+use crate::protocol::endpoint::Stream;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(test)]
+use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -59,9 +60,15 @@ pub trait Runtime: Sync {
     }
 }
 
-pub(crate) fn resume_acceptance_target(runtime: &(impl Runtime + ?Sized), target: &str) -> io::Result<()> {
-    let result = runtime.call(target, Operation::ResumeEnvironment)
-        .map_err(|error| io::Error::other(format!("Could not resume acceptance target: {error}")))?;
+pub(crate) fn resume_acceptance_target(
+    runtime: &(impl Runtime + ?Sized),
+    target: &str,
+) -> io::Result<()> {
+    let result = runtime
+        .call(target, Operation::ResumeEnvironment)
+        .map_err(|error| {
+            io::Error::other(format!("Could not resume acceptance target: {error}"))
+        })?;
     if result.status != crate::protocol::contract::ResultStatus::Completed {
         return Err(io::Error::other(format!("Could not resume acceptance target: {:?}", result.reason)));
     }
@@ -155,37 +162,6 @@ impl ResultStore {
     }
 }
 
-pub struct ControlServer {
-    listener: TcpListener,
-}
-
-impl ControlServer {
-    pub fn bind(address: &str) -> io::Result<Self> {
-        let address: SocketAddr = address.parse().map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid control address {address:?}: {error}"),
-            )
-        })?;
-        Ok(Self {
-            listener: TcpListener::bind(address)?,
-        })
-    }
-
-    pub fn accept(&self) -> io::Result<ControlSession> {
-        let (stream, _) = self.listener.accept()?;
-        ControlSession::start(stream)
-    }
-
-    pub fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.listener.local_addr()
-    }
-
-    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
-        self.listener.set_nonblocking(nonblocking)
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HelloInfo {
     pub protocol_version: u32,
@@ -195,7 +171,7 @@ pub struct HelloInfo {
 }
 
 pub struct ControlSession {
-    writer: Mutex<TcpStream>,
+    writer: Mutex<Stream>,
     next_request: AtomicU64,
     #[allow(clippy::type_complexity)]
     hello: Arc<(Mutex<Option<HelloInfo>>, Condvar)>,
@@ -232,10 +208,12 @@ impl ControlSession {
             result => result,
         }
     }
-    fn start(stream: TcpStream) -> io::Result<Self> {
-        // Send the separate header and body writes without waiting for a short-segment ACK.
-        stream.set_nodelay(true)?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    pub fn connect(endpoint: &str) -> io::Result<Self> {
+        Self::start(Stream::connect(endpoint)?)
+    }
+
+    fn start(stream: Stream) -> io::Result<Self> {
+        stream.prepare()?;
         let mut reader = stream.try_clone()?;
         let session = Self {
             writer: Mutex::new(stream),
@@ -520,7 +498,7 @@ mod tests {
         let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let (stream, _) = listener.accept().unwrap();
-        let session = ControlSession::start(stream).unwrap();
+        let session = ControlSession::start(Stream::Tcp(stream)).unwrap();
         thread::scope(|scope| {
             scope.spawn(move || {
                 let request = |peer: &mut TcpStream| {

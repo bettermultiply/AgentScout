@@ -1,5 +1,7 @@
+use crate::protocol::contract::{AdapterMessage, Event};
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Once};
 
 use super::agent_supervisor::AgentSupervisor;
 use super::backend::{
@@ -22,12 +24,33 @@ pub struct BaseRuntime {
     policy: BackendPolicy,
     registry: Arc<BackendRegistry>,
     lifecycle: Arc<Lifecycle>,
-    agent_supervisor: AgentSupervisor,
+    sessions: Mutex<Sessions>,
+    signal_routing: Once,
+    next_session: AtomicU64,
     /// 部分创建失败时仅保留仍持有资源的参与者。清理后保留记录以解释最终状态。
     participants: Mutex<HashMap<String, Vec<String>>>,
     coordination: Arc<Coordination>,
     effect_branches: Mutex<HashMap<String, String>>,
     eec: Arc<super::eec::Coordinator>,
+}
+
+struct Sessions {
+    owners: HashMap<String, u64>,
+    active: HashMap<u64, Session>,
+    hosts: HashMap<Option<u64>, Arc<AgentSupervisor>>,
+}
+struct Session {
+    environments: Vec<String>,
+    out: std::sync::mpsc::Sender<AdapterMessage>,
+}
+impl Default for Sessions {
+    fn default() -> Self {
+        Self {
+            owners: HashMap::new(),
+            active: HashMap::new(),
+            hosts: HashMap::from([(None, Arc::default())]),
+        }
+    }
 }
 
 pub(super) struct ExecutionAdmission {
@@ -52,10 +75,138 @@ impl BaseRuntime {
             registry: Arc::new(BackendRegistry::default()),
             coordination: Arc::default(),
             lifecycle: Arc::new(Lifecycle::default()),
-            agent_supervisor: AgentSupervisor::default(),
+            sessions: Mutex::default(),
+            signal_routing: Once::new(),
+            next_session: AtomicU64::new(1),
             participants: Mutex::new(HashMap::new()),
             effect_branches: Mutex::default(),
             eec: Arc::default(),
+        }
+    }
+
+    pub(super) fn open_session(
+        self: &Arc<Self>,
+        out: std::sync::mpsc::Sender<AdapterMessage>,
+    ) -> u64 {
+        self.signal_routing.call_once(|| {
+            let runtime = Arc::downgrade(self);
+            self.set_first_write_sink(Some(Arc::new(move |signal| {
+                if let (Some(runtime), Some(identity)) = (runtime.upgrade(), signal.identity) {
+                    runtime.route_event(Event {
+                        environment_id: signal.environment_id,
+                        request_id: None,
+                        payload: crate::protocol::contract::EventPayload::FirstWrite {
+                            identity,
+                            cmd_id: signal.cmd_id,
+                            rule_epoch: signal.rule_epoch,
+                            path: signal.path.map(|path| path.to_string_lossy().into_owned()),
+                        },
+                    });
+                }
+            })));
+            let runtime = Arc::downgrade(self);
+            self.set_net_signal_sink(Some(Arc::new(move |environment_id, payload| {
+                if let Some(runtime) = runtime.upgrade() {
+                    runtime.route_event(Event {
+                        environment_id,
+                        request_id: None,
+                        payload,
+                    });
+                }
+            })));
+        });
+        let id = self.next_session.fetch_add(1, Ordering::Relaxed);
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.active.insert(
+            id,
+            Session {
+                environments: Vec::new(),
+                out,
+            },
+        );
+        sessions.hosts.insert(Some(id), Arc::default());
+        id
+    }
+
+    fn route_event(&self, event: Event) {
+        let sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions
+            .owners
+            .get(&event.environment_id)
+            .and_then(|id| sessions.active.get(id))
+        {
+            let _ = session.out.send(AdapterMessage::Event(event));
+        }
+    }
+
+    pub(super) fn owns_environment(&self, session: Option<u64>, environment: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap()
+            .owners
+            .get(environment)
+            .copied()
+            == session
+    }
+
+    pub(super) fn session_environments(&self, session: u64) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap()
+            .active
+            .get(&session)
+            .map_or_else(Vec::new, |s| s.environments.clone())
+    }
+
+    fn claim_environment(&self, context: &BackendContext) {
+        if let Some(id) = context.session_id {
+            let mut sessions = self.sessions.lock().unwrap();
+            sessions.owners.insert(context.environment_id.clone(), id);
+            sessions
+                .active
+                .get_mut(&id)
+                .unwrap()
+                .environments
+                .push(context.environment_id.clone());
+        }
+    }
+
+    fn forget_environment(&self, environment: &str) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(id) = sessions.owners.remove(environment)
+            && let Some(session) = sessions.active.get_mut(&id)
+        {
+            session.environments.retain(|entry| entry != environment);
+        }
+    }
+
+    pub(super) fn close_session(&self, id: u64) -> Result<(), BackendError> {
+        let (session, host) = {
+            let mut sessions = self.sessions.lock().unwrap();
+            (
+                sessions.active.remove(&id),
+                sessions.hosts.remove(&Some(id)),
+            )
+        };
+        let mut failure = BackendError::new(format!("control session {id} cleanup incomplete"));
+        if let Some(host) = host
+            && let Err(error) = host.stop()
+        {
+            failure.add_cleanup_failure("Agent host", error.to_string());
+        }
+        for environment in session
+            .into_iter()
+            .flat_map(|s| s.environments.into_iter().rev())
+        {
+            if let Err(error) = self.cleanup_environment(&BackendContext::new(&environment)) {
+                // Keep ownership reserved until process shutdown, even though the owner has gone.
+                failure.add_cleanup_failure(&environment, error.to_string());
+            }
+        }
+        if failure.cleanup_failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failure)
         }
     }
 
@@ -94,7 +245,9 @@ impl BaseRuntime {
             registry: Arc::new(BackendRegistry::default()),
             coordination: Arc::default(),
             lifecycle: Arc::new(Lifecycle::default()),
-            agent_supervisor: AgentSupervisor::default(),
+            sessions: Mutex::default(),
+            signal_routing: Once::new(),
+            next_session: AtomicU64::new(1),
             participants: Mutex::new(HashMap::new()),
             effect_branches: Mutex::default(),
             eec,
@@ -165,7 +318,15 @@ impl BaseRuntime {
     ) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
         let fragment = self.launch_fragment(context, launch)?;
-        self.agent_supervisor.launch(launch, &fragment.env)?;
+        let host = self
+            .sessions
+            .lock()
+            .unwrap()
+            .hosts
+            .get(&context.session_id)
+            .cloned()
+            .ok_or_else(|| BackendError::new("control session has closed"))?;
+        host.launch(launch, &fragment.env)?;
         // Reserve startup under the admission lock so cleanup waits for it.
         let _startup = self.enter_operation().map_err(BackendError::new)?;
         self.start_environment_execution(context, launch)
@@ -343,7 +504,7 @@ impl BaseRuntime {
             parent_environment_id: Some(parent.clone()),
             ..context.clone()
         };
-        self.create_participants(&child_context, BackendOperation::Branch, |backend| {
+        self.establish_ownership(&child_context, BackendOperation::Branch, |backend| {
             backend.branch(&child_context, parent, &child)
         })?;
         if let Some(launch) = launch {
@@ -598,6 +759,23 @@ impl BaseRuntime {
         Err(error)
     }
 
+    fn establish_ownership(
+        &self,
+        context: &BackendContext,
+        operation: BackendOperation,
+        call: impl FnMut(&dyn Backend) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        self.claim_environment(context);
+        let result = self.create_participants(context, operation, call);
+        if result
+            .as_ref()
+            .is_err_and(|error| error.created_environment_id.is_none())
+        {
+            self.forget_environment(&context.environment_id);
+        }
+        result
+    }
+
     fn create_participants(
         &self,
         context: &BackendContext,
@@ -669,7 +847,11 @@ impl BaseRuntime {
         self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
         self.eec.discard(&context.environment_id);
         self.cleanup_all(context)?;
-        self.effect_branches.lock().unwrap().remove(&context.environment_id);
+        self.effect_branches
+            .lock()
+            .unwrap()
+            .remove(&context.environment_id);
+        self.forget_environment(&context.environment_id);
         Ok(())
     }
 
@@ -816,9 +998,21 @@ impl BaseRuntime {
         // The handshake is global; it may only promise interception if every
         // possible environment-operation route supports it.
         let routes: Vec<_> = std::iter::once(&self.policy.default)
-            .chain(self.policy.routes.iter().filter(|route| matches!(route.operation,
-                None | Some(BackendOperation::EnvironmentOperation | BackendOperation::ExecuteTool)))
-                .map(|route| &route.backends))
+            .chain(
+                self.policy
+                    .routes
+                    .iter()
+                    .filter(|route| {
+                        matches!(
+                            route.operation,
+                            None | Some(
+                                BackendOperation::EnvironmentOperation
+                                    | BackendOperation::ExecuteTool
+                            )
+                        )
+                    })
+                    .map(|route| &route.backends),
+            )
             .filter(|ids| !ids.is_empty())
             .collect();
         let all_routes_support = |supports: fn(&BackendConnection) -> bool| {
@@ -935,7 +1129,7 @@ impl BaseRuntime {
         }
         let id = super::identity::allocate(|id| self.state(id).is_some());
         context.environment_id.clone_from(&id);
-        self.create_participants(&context, BackendOperation::Establish, |backend| {
+        self.establish_ownership(&context, BackendOperation::Establish, |backend| {
             backend.establish(&context)
         })?;
         Ok(id)
@@ -1132,7 +1326,13 @@ impl BaseRuntime {
             return Ok(());
         }
         self.coordination.close();
-        let host = self.agent_supervisor.stop();
+        let hosts = std::mem::take(&mut self.sessions.lock().unwrap().hosts);
+        let mut host = Ok(());
+        for supervisor in hosts.values() {
+            if let Err(error) = supervisor.stop() {
+                host = Err(error);
+            }
+        }
         self.lifecycle.drain();
         let environments = self.shutdown_connections();
         self.eec.shutdown();

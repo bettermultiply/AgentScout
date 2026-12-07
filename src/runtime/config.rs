@@ -14,6 +14,7 @@ use super::{BackendPolicy, eec::ServiceAdapterConfig};
 pub struct RuntimeConfig {
     #[serde(skip)]
     pub main_missing: bool,
+    pub listen: Option<String>,
     pub adapter_instance: String,
     pub base_runtime: String,
     pub allowed_roots: Vec<PathBuf>,
@@ -26,6 +27,7 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             main_missing: false,
+            listen: None,
             adapter_instance: "ascout-runtime".into(),
             base_runtime: "runtime".into(),
             allowed_roots: Vec::new(),
@@ -69,8 +71,17 @@ impl RuntimeConfig {
     pub fn load(path: &Path, optional: bool) -> Result<Self, Box<dyn Error>> {
         let mut config: Self = match fs::read_to_string(path) {
             Ok(text) => parse(path, &text)?,
-            Err(error) if optional && error.kind() == io::ErrorKind::NotFound
-                && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) => Self { main_missing: true, ..Self::default() },
+            Err(error)
+                if optional
+                    && error.kind() == io::ErrorKind::NotFound
+                    && fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+            {
+                Self {
+                    main_missing: true,
+                    ..Self::default()
+                }
+            }
             Err(error) => return Err(format!("Runtime config {}: {error}", path.display()).into()),
         };
         let directory = path.parent().unwrap_or(Path::new("."));

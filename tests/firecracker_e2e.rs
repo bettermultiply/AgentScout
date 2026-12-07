@@ -5,12 +5,12 @@ use std::os::unix::net::UnixStream;
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ascout::control_plane::gateway::runtime::{ControlServer, ControlSession};
+use ascout::control_plane::gateway::runtime::ControlSession;
 use ascout::protocol::contract::{
     EnvironmentState, EventPayload, Operation, OperationResult, PROTOCOL_VERSION, ResultStatus,
 };
@@ -118,8 +118,6 @@ impl AdapterHarness {
 
         let scratch = tempfile::tempdir().unwrap();
         let directory = scratch.path();
-        let server = ControlServer::bind("127.0.0.1:0").unwrap();
-        let control_address = server.local_addr().unwrap().to_string();
         let state_directory = directory.join("state");
         fs::create_dir(&state_directory).unwrap();
         let config_path = directory.join("adapter.toml");
@@ -139,26 +137,37 @@ impl AdapterHarness {
         )
         .unwrap();
 
-        let stdout = File::create(directory.join("adapter.stdout.log")).unwrap();
         let stderr = File::create(directory.join("adapter.stderr.log")).unwrap();
-        let adapter = Command::new(&adapter_binary)
+        let mut adapter = Command::new(&adapter_binary)
             .arg("--config")
             .arg(&config_path)
-            .arg("--control-address")
-            .arg(control_address)
-            .stdout(stdout)
+            .args(["--listen", "127.0.0.1:0", "--single-session"])
+            .stdout(Stdio::piped())
             .stderr(stderr)
             .spawn()
             .unwrap();
 
         let (sender, receiver) = std::sync::mpsc::channel();
+        let stdout = adapter.stdout.take().unwrap();
         thread::spawn(move || {
-            let _ = sender.send(server.accept());
+            use std::io::BufRead;
+            let mut line = String::new();
+            let result = std::io::BufReader::new(stdout)
+                .read_line(&mut line)
+                .map(|_| line);
+            let _ = sender.send(result);
         });
-        let session = receiver
+        let ready = receiver
             .recv_timeout(Duration::from_secs(5))
-            .expect("Runtime Adapter did not connect to the control socket")
+            .expect("Runtime Adapter readiness timed out")
             .unwrap();
+        let session = ControlSession::connect(
+            ready
+                .trim_end()
+                .strip_prefix("LISTENING ")
+                .expect("Runtime readiness line"),
+        )
+        .unwrap();
         let hello = session
             .wait_for_hello(Duration::from_secs(5))
             .expect("Runtime Adapter did not send hello");

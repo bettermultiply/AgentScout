@@ -1,11 +1,11 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use ascout::control_plane::gateway::runtime::ControlServer;
+use ascout::control_plane::gateway::runtime::ControlSession;
 use ascout::control_plane::policy::PolicyEngine;
 use ascout::runtime::BaseRuntime;
-use ascout::runtime::proxy::RuntimeProxy;
 use ascout::runtime::backends::filesystem::{FilesystemBackend, FilesystemConfig};
+use ascout::runtime::proxy::RuntimeProxy;
 
 #[test]
 fn filesystem_hello_confirms_policy_runtime_backend_identity() {
@@ -42,18 +42,18 @@ fn filesystem_hello_confirms_policy_runtime_backend_identity() {
         FilesystemBackend::new(FilesystemConfig::new(directory.path().join("state"))).unwrap(),
     );
     let runtime = Arc::new(BaseRuntime::new("runtime", filesystem));
-    let server = ControlServer::bind("127.0.0.1:0").unwrap();
-    let address = server.local_addr().unwrap().to_string();
+    let server = ascout::protocol::endpoint::Listener::bind("127.0.0.1:0").unwrap();
+    let address = server.endpoint().unwrap();
     let adapter = std::thread::spawn(move || {
         RuntimeProxy {
             adapter_instance: "filesystem-regression".into(),
             registry: Arc::default(),
             runtime,
         }
-        .run(&address)
+        .serve(server.accept().unwrap())
         .unwrap()
     });
-    let session = server.accept().unwrap();
+    let session = ControlSession::connect(&address).unwrap();
     let hello = session.wait_for_hello(Duration::from_secs(5)).unwrap();
     session.shutdown().unwrap();
     adapter.join().unwrap();

@@ -151,7 +151,7 @@ mod tests {
         let environment = runtime
             .create_environment(&BackendContext::default())
             .unwrap();
-        let commands = Commands::start(runtime).unwrap();
+        let commands = Commands::start(runtime, None).unwrap();
         let request = |n| json!({"command":"execute","request_id":format!("req-{n}"),"operation_id":format!("op-{n}"),"environment_id":environment,"tool":"fake","arguments":{}});
         let mut wrong = request(1);
         wrong["operation_id"] = json!("other");
@@ -194,7 +194,8 @@ mod tests {
         runtime.suspend(&BackendContext::new(&target)).unwrap();
         let (out, _) = mpsc::channel();
         let shared = Arc::new(Shared {
-            commands: Some(Commands::start(runtime.clone()).unwrap()),
+            session_id: None,
+            commands: Some(Commands::start(runtime.clone(), None).unwrap()),
             runtime,
             out,
             queues: Mutex::default(),
@@ -418,7 +419,7 @@ mod tests {
         let environment = runtime
             .create_environment(&BackendContext::default())
             .unwrap();
-        let commands = Arc::new(Commands::start(runtime).unwrap());
+        let commands = Arc::new(Commands::start(runtime, None).unwrap());
         let active = std::thread::spawn({
             let commands = commands.clone();
             let environment = environment.clone();
@@ -516,11 +517,15 @@ pub struct Commands {
     directory: tempfile::TempDir,
     stopped: Arc<AtomicBool>,
     entries: Arc<Entries>,
-    listener: Option<std::thread::JoinHandle<()>>,
+    listener: Mutex<Option<std::thread::JoinHandle<()>>>,
+    connections: Arc<Mutex<Vec<(UnixStream, std::thread::JoinHandle<()>)>>>,
 }
 
 impl Commands {
-    pub(super) fn start(runtime: Arc<BaseRuntime>) -> std::io::Result<Self> {
+    pub(super) fn start(
+        runtime: Arc<BaseRuntime>,
+        session_id: Option<u64>,
+    ) -> std::io::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("ascout-commands-")
             .tempdir()?;
@@ -529,6 +534,10 @@ impl Commands {
         let stop = stopped.clone();
         let entries = Arc::new(Entries::default());
         let active = entries.clone();
+        let connections = Arc::new(Mutex::new(
+            Vec::<(UnixStream, std::thread::JoinHandle<()>)>::new(),
+        ));
+        let workers = connections.clone();
         let listener_thread = std::thread::spawn(move || {
             for connection in listener.incoming() {
                 if stop.load(Ordering::Acquire) {
@@ -538,16 +547,34 @@ impl Commands {
                 let runtime = runtime.clone();
                 let entries = entries.clone();
                 let stopped = stop.clone();
-                std::thread::spawn(move || {
-                    let _ = serve(connection, runtime, entries, stopped);
+                let Ok(control) = connection.try_clone() else {
+                    continue;
+                };
+                let mut workers = workers.lock().unwrap();
+                let mut i = 0;
+                while i < workers.len() {
+                    if workers[i].1.is_finished() {
+                        let (_, worker) = workers.swap_remove(i);
+                        let _ = worker.join();
+                    } else {
+                        i += 1;
+                    }
+                }
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let worker = std::thread::spawn(move || {
+                    let _ = serve(connection, runtime, entries, stopped, session_id);
                 });
+                workers.push((control, worker));
             }
         });
         Ok(Self {
             directory,
             stopped,
             entries: active,
-            listener: Some(listener_thread),
+            listener: Mutex::new(Some(listener_thread)),
+            connections,
         })
     }
     pub(super) fn access(&self, environment: &str) -> ExecutionAccess {
@@ -570,14 +597,24 @@ impl Commands {
         for entry in self.entries.lock().unwrap().entries.values() {
             entry.cancel.cancel();
         }
+        for (stream, _) in self.connections.lock().unwrap().iter() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    pub(super) fn join(&self) {
+        if let Some(listener) = self.listener.lock().unwrap().take() {
+            let _ = listener.join();
+        }
+        for (_, worker) in std::mem::take(&mut *self.connections.lock().unwrap()) {
+            let _ = worker.join();
+        }
     }
 }
 impl Drop for Commands {
     fn drop(&mut self) {
         self.stop();
-        if let Some(listener) = self.listener.take() {
-            let _ = listener.join();
-        }
+        self.join();
     }
 }
 
@@ -590,6 +627,7 @@ fn serve(
     runtime: Arc<BaseRuntime>,
     entries: Arc<Entries>,
     stopped: Arc<AtomicBool>,
+    session_id: Option<u64>,
 ) -> std::io::Result<()> {
     use std::time::Duration;
     stream.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -659,6 +697,12 @@ fn serve(
         return send(
             &mut stream,
             &json!({"event":"rejected","reason":"Operation and Environment are required"}),
+        );
+    }
+    if !runtime.owns_environment(session_id, environment) {
+        return reject(
+            &mut stream,
+            &"Environment does not belong to this control session",
         );
     }
     let key = (environment.clone(), operation.clone());
