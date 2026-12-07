@@ -10,7 +10,8 @@ use yaml_rust2::scanner::{Scanner, TokenType};
 
 use super::compile::{Binding, CANDIDATE_FIELDS, EffectBinding, ExtentBinding, MatchBinding, PredictBinding, SelectBinding};
 use crate::control_plane::gateway::agent::protocol::ActionKind;
-use super::decision::Decision;
+use super::compile::PolicyMetric;
+use super::decision::{ContextField, Decision};
 
 pub(super) fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
@@ -219,8 +220,6 @@ pub(super) fn validate_binding(
         }
         Binding::Predict(PredictBinding::Python(binding)) => {
             let options = &binding.options;
-            require(options.history.as_ref().is_none_or(|history| history.mode == "transcript_tail"
-                && (1..=64).contains(&history.max_entries)), "invalid history projection")?;
             require(options.defaults.keys().all(|key| CANDIDATE_FIELDS.contains(&key.as_str()))
                 && valid_candidate_fields(&serde_json::to_value(&options.defaults)?, false), "invalid predict.defaults")?;
         }
@@ -250,21 +249,19 @@ pub(super) fn validate_binding(
         identifier(&binding.function),
         "function must be a top-level identifier",
     )?;
-    let (_, optional) = decision.fields();
+    require(
+        binding.history.as_ref().is_none_or(|history| {
+            decision.allows_optional_field(ContextField::History)
+                && history.mode == "transcript_tail"
+                && (1..=64).contains(&history.max_entries)
+        }),
+        "invalid history projection",
+    )?;
     let mut seen = BTreeSet::new();
     for input in &binding.inputs {
+        let field = ContextField::parse_input(input);
         require(
-            (optional.contains(&input.as_str())
-                || (decision == Decision::Extent
-                    && [
-                        "process_state.hook_count",
-                        "process_state.active_time",
-                        "process_state.resource_counters",
-                        "process_state.result_facts",
-                        "process_state.semantic_facts",
-                    ]
-                    .contains(&input.as_str())))
-                && seen.insert(input),
+            field.is_some_and(|f| decision.allows_optional_field(f)) && seen.insert(input),
             "unknown or duplicate optional input",
         )?;
     }
@@ -278,88 +275,120 @@ pub(super) fn validate_binding(
     check_json(&serde_json::to_value(&binding.policy_config)?, 0)
 }
 
-pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value) -> io::Result<()> {
+pub(super) fn validate_data(
+    decision: Decision,
+    binding: &Binding,
+    metrics: &[PolicyMetric],
+    data: &Value,
+) -> io::Result<()> {
     check_json(data, 0)?;
     let inputs = binding.inputs();
     let map = data
         .as_object()
         .ok_or_else(|| invalid("Decision data must be an object"))?;
-    let (required, _) = decision.fields();
+    let required = decision.required_subject_fields();
     require(
-        required.iter().all(|k| map.contains_key(*k))
-            && inputs.iter().all(|k| {
-                let mut value = data;
-                for part in k.split('.') {
-                    if let Some(next) = value.get(part) {
-                        value = next;
-                    } else {
-                        return false;
-                    }
-                }
-                true
-            }),
+        required.iter().all(|k| map.contains_key(*k)),
         "missing Decision input",
     )?;
     require(
-        map.keys()
-            .all(|k| required.contains(&k.as_str()) || inputs.contains(k)
-                || (decision == Decision::AdmitCheck && k == "inspection" && map[k] == "verification_suffix")
-                || (k == "policy_state" && map[k].is_object())
-                || (k == "state" && map[k].as_object().is_some_and(|state| {
-                    !state.is_empty() && state.iter().all(|(name, value)| {
-                        matches!(name.as_str(), "action_counts" | "action_writes" | "action_net_accesses") && value.is_object()
-                    })
-                }))),
+        map.keys().all(|k| required.contains(&k.as_str())),
         "input is outside this Decision's declared data",
     )?;
-    if decision == Decision::Extent {
-        let state = data["process_state"]
-            .as_object()
-            .ok_or_else(|| invalid("process_state must be an object"))?;
-        require(
-            state.keys().all(|k| {
-                ["steps_completed", "phase"].contains(&k.as_str())
-                    || inputs.contains(&format!("process_state.{k}"))
-            }),
-            "undeclared process_state metric",
-        )?;
-        require(
-            data["process_state"]["steps_completed"]
-                .as_i64()
-                .is_some_and(|v| v >= 0)
-                && data["process_state"]["phase"].is_string(),
-            "invalid process progress",
-        )?;
-        if let Some(value) = state.get("active_time") {
+
+    let ctx = data["context"]
+        .as_object()
+        .ok_or_else(|| invalid("context must be an object"))?;
+
+    // Every declared optional input must be present under context.
+    for input in inputs {
+        let Some(field) = ContextField::parse_input(input) else {
+            return Err(invalid("invalid declared optional input"));
+        };
+        require(ctx.contains_key(field.as_str()), "missing Decision input")?;
+    }
+
+    // Every key present in context must be allowed by this Decision's contract.
+    let enabled_metrics: BTreeSet<ContextField> = metrics
+        .iter()
+        .copied()
+        .map(ContextField::from_metric)
+        .collect();
+    let scoped = decision.scoped_context_fields();
+    for (key, value) in ctx {
+        if scoped.contains(&key.as_str()) {
+            continue;
+        }
+        let Some(field) = ContextField::from_key(key) else {
+            return Err(invalid("input is outside this Decision's declared data"));
+        };
+        let allowed = decision.has_default_field(field)
+            || (decision.allows_optional_field(field)
+                && (inputs.iter().any(|i| i == field.input_path())
+                    || enabled_metrics.contains(&field)));
+        require(allowed, "input is outside this Decision's declared data")?;
+        if field == ContextField::ActiveTime {
             require(
                 value.as_f64().is_some_and(|n| n >= 0.0),
                 "active_time must be nonnegative seconds",
             )?;
         }
-        for key in ["resource_counters", "result_facts", "semantic_facts"] {
-            if let Some(value) = state.get(key) {
-                require(value.is_object(), "optional process facts must be objects")?;
-            }
+        if matches!(
+            field,
+            ContextField::ResourceCounters
+                | ContextField::ResultFacts
+                | ContextField::SemanticFacts
+                | ContextField::ActionCounts
+                | ContextField::ActionWrites
+                | ContextField::ActionNetAccesses
+                | ContextField::UserTask
+                | ContextField::PolicyState
+                | ContextField::AuthoritySuffix
+        ) {
+            require(value.is_object(), &format!("context.{key} must be an object"))?;
         }
     }
+
     match decision {
-        Decision::AdmitCheck => require(data["op"]["kind"].is_string(), "op must contain kind")?,
+        Decision::AdmitCheck => {
+            require(data["op"]["kind"].is_string(), "op must contain kind")?;
+            if let Some(insp) = ctx.get("inspection") {
+                require(insp == "verification_suffix", "invalid admit.check inspection")?;
+            }
+        }
+        Decision::Extent => {
+            let progress = data["progress"]
+                .as_object()
+                .ok_or_else(|| invalid("progress must be an object"))?;
+            require(
+                progress.get("steps_completed").and_then(Value::as_i64).is_some_and(|v| v >= 0)
+                    && progress.get("phase").is_some_and(Value::is_string),
+                "invalid process progress",
+            )?;
+        }
         Decision::Select => {
             let Binding::Select(select) = binding else { unreachable!("select binding") };
-            ids(&data["frontier_view"], "chance_id")?;
+            ids(&data["pending_chances"], "chance_id")?;
             if select.max_active_candidates().is_some() {
-                require(nonnegative_usize(&data["scheduling_context"]["active_candidate_count"]).is_some(),
-                    "select requires a nonnegative active_candidate_count")?;
+                require(
+                    nonnegative_usize(&data["context"]["scheduling"]["active_candidate_count"]).is_some(),
+                    "select requires a nonnegative active_candidate_count",
+                )?;
             }
             if matches!(select, SelectBinding::Builtin { .. }) {
-                require(data["frontier_view"].as_array().unwrap().iter()
-                    .all(|chance| nonnegative_usize(&chance["assumption_depth"]).is_some()),
-                    "declarative select requires a nonnegative assumption_depth")?;
+                require(
+                    data["pending_chances"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|chance| nonnegative_usize(&chance["assumption_depth"]).is_some()),
+                    "declarative select requires a nonnegative assumption_depth",
+                )?;
             }
         }
         Decision::Rebalance => {
-            let active = ids(&data["active_view"], "branch_id")?;
-            let paused = ids(&data["paused_view"], "branch_id")?;
+            let active = ids(&data["active"], "branch_id")?;
+            let paused = ids(&data["paused"], "branch_id")?;
             require(
                 active.is_disjoint(&paused),
                 "Branch cannot be both active and paused",
@@ -385,8 +414,8 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
             )?;
         }
         Decision::Launch => require(
-            data["candidate_view"].is_array(),
-            "candidate_view must be an array",
+            data["candidates"].is_array(),
+            "candidates must be an array",
         )?,
         Decision::Dispose => require(
             data["resolution"].as_str().is_some_and(|r| {
@@ -406,20 +435,14 @@ pub(super) fn validate_data(decision: Decision, binding: &Binding, data: &Value)
         )?,
         _ => {}
     }
-    for key in required.iter().copied().chain(
-        inputs.iter()
-            .map(String::as_str)
-            .filter(|k| !k.contains('.')),
-    ) {
+    for &key in required {
         if ![
-            "frontier_view",
-            "active_view",
-            "paused_view",
-            "candidate_view",
+            "pending_chances",
+            "active",
+            "paused",
+            "candidates",
             "assumption_set",
             "resolution",
-            "history",
-            "outcome",
         ]
         .contains(&key)
         {
@@ -438,7 +461,7 @@ pub(super) fn nonnegative_usize(value: &Value) -> Option<usize> {
 
 pub(super) fn evaluation_result<'a>(data: &Value, output: &'a mut Value) -> io::Result<&'a mut Value> {
     if let Some(patch) = output.get("policy_state_patch") {
-        require(data.get("policy_state").is_some_and(Value::is_object), "Decision has no Policy state")?;
+        require(data["context"].get("policy_state").is_some_and(Value::is_object), "Decision has no Policy state")?;
         require(patch.as_object().is_some_and(|patch| !patch.contains_key("delivered_results")),
             "policy_state_patch must be an object and cannot update delivered_results")?;
         require(output.as_object().is_some_and(|fields| fields.len() == 2), "invalid Policy result envelope")?;
@@ -450,7 +473,7 @@ pub(super) fn evaluation_result<'a>(data: &Value, output: &'a mut Value) -> io::
 
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
     let valid = match decision {
-        Decision::AdmitCheck if data["inspection"] == "verification_suffix" => {
+        Decision::AdmitCheck if data["context"]["inspection"] == "verification_suffix" => {
             result.is_null() || result.is_boolean() || result.as_object().is_some_and(|fields| {
                 fields.len() == 3 && ["prefix", "separator", "verification"].iter().all(|key| result[*key].is_string())
             })
@@ -460,7 +483,7 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
             .as_str()
             .is_some_and(|v| ["stop", "continue"].contains(&v)),
         Decision::Select => {
-            let candidates = ids(&data["frontier_view"], "chance_id")?;
+            let candidates = ids(&data["pending_chances"], "chance_id")?;
             let selected = result
                 .as_array()
                 .ok_or_else(|| invalid("select must return an array"))?;
@@ -471,8 +494,8 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
             })
         }
         Decision::Rebalance => {
-            let mut candidates = ids(&data["active_view"], "branch_id")?;
-            candidates.extend(ids(&data["paused_view"], "branch_id")?);
+            let mut candidates = ids(&data["active"], "branch_id")?;
+            candidates.extend(ids(&data["paused"], "branch_id")?);
             let actions = result
                 .as_array()
                 .ok_or_else(|| invalid("rebalance must return an array"))?;
@@ -501,7 +524,7 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                 }))
         }
         Decision::Effect => {
-            if data["effect_descriptor"]["kind"] == "action_effect_held" {
+            if data["effect"]["kind"] == "action_effect_held" {
                 return require(serde_json::from_value::<crate::control_plane::gateway::agent::protocol::ActionEffectResolution>(result.clone()).is_ok(), "invalid action effect resolution");
             }
             result.as_object().is_some_and(|m| m.keys().all(|k| ["mode", "reason"].contains(&k.as_str())))
@@ -511,7 +534,7 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                 })
         }
         Decision::Match => {
-            let facts_valid = data["match_context"].as_object().is_some_and(|context| {
+            let facts_valid = data["context"].as_object().is_some_and(|context| {
                 ["operation_id", "authority", "candidate"]
                     .iter()
                     .all(|key| context.get(*key).is_some())

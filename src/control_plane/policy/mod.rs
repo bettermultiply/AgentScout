@@ -7,7 +7,7 @@ mod worker;
 
 pub(crate) use compile::{EffectMode, ExactMatch, Launch, LaunchMode, ToolEffectRules};
 pub use compile::{CompiledPolicy, PolicyMetric, PolicyModelGrant, PolicyRecord};
-pub use decision::Decision;
+pub use decision::{ContextField, Decision};
 pub use engine::{ModelCapability, PolicyEngine};
 
 const MAX_BYTES: usize = 1024 * 1024;

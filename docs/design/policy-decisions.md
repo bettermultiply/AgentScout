@@ -30,10 +30,28 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
 
 ### 可选分支指标
 
-在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes]` 为单次运行开启指标，可只选一项；省略或写 `[]` 时，两项均不收集、不出现在 Decision 的 `state` 中。指标按当前 Decision 对应的分支统计，只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
+在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes, action_net_accesses]` 或在具体 Decision 的 `inputs` 中声明 `context.action_counts` / `context.action_writes` / `context.action_net_accesses` 按需开启指标；未启用时不收集、不注入对应 `context` 字段。指标按当前 Decision 对应的分支统计，只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
 
-- `state.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
-- `state.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。已写文件路径使用沙箱内规范化绝对路径。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
+- `context.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
+- `context.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。已写文件路径使用沙箱内规范化绝对路径。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
+
+### 统一决策输入与共享 `context` 模型
+
+九类 Decision 采用同构的两层只读输入结构：**各 Decision 专属的必需决策对象 + 共享只读 `context`**。`context` 中的字段按真实代价划分为两类，并由控制面按 Decision 白名单在编译期与运行期双重校验：
+
+- **默认轻量上下文**：零额外采集成本且体积小，由控制面 `ContextBuilder` 统一提取并按各 Decision 职责默认提供：
+  - `context.user_task`：小对象 `{"prompts": [...]}`，按轮次有序保存当前树中用户提交的任务描述，供 `effect`、`match`、`dispose`、`predict`、`admit.check` 等需要意图判断的决策点读取。
+  - `context.branch`：当前分支摘要（`branch_id`、`is_candidate`、`assumption_depth`、`steps_completed`、`tool_counts`、`recent_actions`）。
+  - `context.workspace`：当前工作区路径。
+  - `context.runtime`：只读运行时能力描述（`tools`、`features`、`models`），与 Python 函数第三个可调用代理参数 `capabilities`（如 `capabilities.model_complete`）分离。
+  - `context.policy_state`：树托管的可继承分支策略便签。
+- **按需声明上下文（`inputs: [context.<field>]`）**：仅当存在采集开销、较大传输体积或调度隔离语义时才通过各 Decision 独立的 `inputs` 白名单按需注入，互不跨 Decision 耦合：
+  - `context.authority_suffix`（开放给 `match` / `dispose`）：从分叉点起权威主线的完整后缀，包含 `fork_operation_id`、`completed_actions`、`active_actions` 与 `truncated`。其中每条动作统一采用 `{ action_id, kind, name, status, input, output }` 格式（覆盖 `model_inference` 与 `tool_execution`，`active_actions` 省略 `status` 与 `output`）。
+  - `context.authority_outcome`（开放给 `match` / `dispose`）：当前 Chance 对应权威操作的完整真实输出。
+  - `context.candidate_results`（开放给 `match` / `dispose`）：候选分支已产出的动作与结果列表。
+  - `context.history`（开放给 `admit.check` / `predict` / `effect` / `match` / `dispose`）：分支对话与动作尾部历史（支持独立配置 `history: {mode: transcript_tail, max_entries}`）。
+  - `context.scheduling`（`select` / `rebalance` 默认提供，`predict` / `launch` 按需开放）：全局调度视图。
+  - 细粒度进度与运行指标（`context.hook_count`、`context.active_time`、`context.resource_counters`、`context.result_facts`、`context.semantic_facts`、`context.action_counts`、`context.action_writes`、`context.action_net_accesses`）。
 
 ## 2. 九类 Decision
 
@@ -47,19 +65,19 @@ control plane 在待决边界按规则组声明顺序检查完整过滤条件：
 | `name` / `names` | 匹配 `op.name`（字符串或列表） |
 | `max_depth` | 匹配 `state.assumption_depth < max_depth`（`0` 禁止投机，`1` 仅限权威主线，`2` 允许嵌套一层） |
 
-完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`state`、`contract_context` 与 `policy_config` 返回布尔值（`false` 时继续尝试下一规则组）。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
+完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`context`（含 `user_task`、`branch`、`runtime`、`policy_state`）与 `policy_config` 返回布尔值（`false` 时继续尝试下一规则组）。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
 
 Instrumentation 使用 `kind` 和 `name` / `names` 保守筛选上报；`max_depth` 与首个通过的规则组由控制面根据树中事实判定。
 
 ### 2.2 `extent` - 单个过程推进幅度
 
 ```text
-extent(process_state) -> stop | continue
+extent(progress, context) -> stop | continue
 ```
 
 规则组可声明正整数 `max_steps`（已完成轮次硬上限）或 `stop_at`（指定动作前停止）。控制面以 Speculative Tree 维护的分支进度先校验声明边界，未命中且绑定自定义函数时再求值函数（无函数则 `continue`）。当运行已被 effect / rebalance 等阻塞时不再检查 `extent`。
 
-`process_state` 规范事实字段包括：
+`progress` 必需字段与 `context` 可选指标包括：
 - **必需**：`steps_completed`（从 0 起算轮次：一次模型推理及其工具批次为一轮，纯文本推理或 `predicted_tool_calls` 批次各计一轮）、`phase`（`reasoning` / `input-wait` / `tool-call` / `result-processing`）。
 - **可选**：`active_time`、`resource_counters`、`result_facts`、`semantic_facts`（支持领域扩展为可观察事实）。
 
@@ -71,7 +89,7 @@ extent(process_state) -> stop | continue
 predict(predict_input) -> ProposalSet
 ```
 
-- **必需输入**：`chance_context`、`process_context`、`assumption_set`、`policy_config`、`capability_context`；**可选**：`history`。
+- **必需输入**：`chance`、`assumption_set`、`context`（默认含 `user_task`、`branch`、`workspace`、`runtime`、`policy_state`）；**可选**：`context.history`、`context.scheduling`。
 - **声明式草稿（`predict.draft`）**：控制面直接生成不含 `payload` 的单条 Proposal（至少指定 `model`、`thinking` 或 `candidate_guidance` 之一，`provenance.source` 默认 `draft_model`）。
 - **输出（`ProposalSet`）**：`{ generation, proposals: [Proposal, ...] }` 或 `{ abstain: true, reason? }`（显式弃权使 Chance 收尾为 `Discarded(NotSelected)`；非弃权返回空列表视为 `policy_error`）。
 
@@ -127,7 +145,7 @@ effect:
 - **内建精确匹配（控制面内存计算）**：
   - `match: { exact: tool_calls }`：按顺序比较权威与候选调用列表的工具名与 JSON 参数（忽略 call ID 与对象键序）。
   - `match: { exact: tool_output }`：比对 `payload` 与真实 `evidence.payload` / `outcome`。有错判 `incompatible`，缺依据判 `indeterminate`。
-- **自定义函数**：`match(proposal, evidence, match_context) -> { verdict: compatible | incompatible | indeterminate | error, score?, details? }`。既可结合返回的真实结果比对兼容性，也可在无真实结果返回的跳过 / L3 路径（如 `launch: lazy` / `absent`）中作为 validator 直接裁决候选是否可接受。
+- **自定义函数**：`match(proposal, evidence, context) -> { verdict: compatible | incompatible | indeterminate | error, score?, details? }`。既可结合返回的真实结果比对兼容性，也可在无真实结果返回的跳过 / L3 路径（如 `launch: lazy` / `absent`）中作为 validator 直接裁决候选是否可接受。
 
 `score` 仅用于同一 Chance 相同匹配规则内的兼容/可接受阈值判定或排序，不得跨 matcher 比较；`indeterminate` 与 `error` 严禁静默当作 `compatible`。
 
@@ -146,12 +164,12 @@ effect:
 ### 2.8 `select` - 从待选集合中选择启动机会
 
 ```text
-select(frontier_view, scheduling_context) -> ordered subset[ChanceId]
+select(pending_chances, context) -> ordered subset[ChanceId]
 ```
 
 顶层 `select` 必选声明：
 - **声明式配置**：指定非负整数 `max_active_candidates` 与 `order`（默认 `shallowest_first` 按 `assumption_depth` 递增同层先到先选，或 `fifo`），控制面直接在内存计算可用名额。
-- **自定义函数**：读取 `frontier_view` 与 `scheduling_context` 返回有序无重复的 Chance 子集（若配 `max_active_candidates` 则截断为不超容量的前缀）。
+- **自定义函数**：读取 `pending_chances` 与 `context.scheduling` 返回有序无重复的 Chance 子集（若配 `max_active_candidates` 则截断为不超容量的前缀）。
 
 AScout 持有待选集合并在任务结束或前提失效时移除无效机会；Coordinator 仅复核硬约束并按需要延后启动，不用固定公式改写策略排序。
 
@@ -160,7 +178,7 @@ AScout 持有待选集合并在任务结束或前提失效时移除无效机会�
 `rebalance: false` 时跳过调度视图构造与求值；启用时须绑定自定义函数：
 
 ```text
-rebalance(active_view, paused_view, scheduling_context) -> ordered actions[(BranchId, pause | resume | preempt)]
+rebalance(active, paused, context) -> ordered actions[(BranchId, pause | resume | preempt)]
 ```
 
 面向同一 Session 中正在运行或已暂停的分支重新分配运行机会：`pause` / `resume` 须执行在安全边界；`preempt` 终止执行并将分支以 `resolution = preempted` 交由 `dispose` 清理。

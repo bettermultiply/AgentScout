@@ -13,7 +13,7 @@ const rule = {
         .map(name => [name, {...entry(name), ...(name === 'match' ? {inputs: ['outcome']} : {})}])),
 };
 const implementations = {
-    select: "return [chance['chance_id'] for chance in data['frontier_view']]",
+    select: "return [chance['chance_id'] for chance in data['pending_chances']]",
     launch: 'return True',
     predict: `return {'generation':'batch','proposals':[{'payload':${JSON.stringify(guess)}}]}`,
     extent: "return 'continue'",

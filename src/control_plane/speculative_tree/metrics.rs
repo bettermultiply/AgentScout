@@ -1,5 +1,4 @@
 use super::{ActionKind, BranchProgress, Value};
-use crate::control_plane::policy::PolicyMetric;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -172,23 +171,15 @@ impl ActionNetAccesses {
 }
 
 impl BranchProgress {
-    pub(crate) fn project_metrics(&self, metrics: &[PolicyMetric], data: &mut Value) {
-        if metrics.contains(&PolicyMetric::ActionCounts) {
-            data["state"]["action_counts"] = json!(
-                self.action_counts
-                    .as_deref()
-                    .unwrap_or(&ActionCounts::default())
-            );
-        }
-        if metrics.contains(&PolicyMetric::ActionNetAccesses) {
-            data["state"]["action_net_accesses"] = json!(self.action_net_accesses.as_deref().unwrap_or(&ActionNetAccesses::default()));
-        }
-        if metrics.contains(&PolicyMetric::ActionWrites) {
-            data["state"]["action_writes"] = json!(
-                self.action_writes
-                    .as_deref()
-                    .unwrap_or(&ActionWrites::default())
-            );
-        }
+    pub(crate) fn action_counts_json(&self) -> Value {
+        json!(self.action_counts.as_deref().unwrap_or(&ActionCounts::default()))
+    }
+
+    pub(crate) fn action_writes_json(&self) -> Value {
+        json!(self.action_writes.as_deref().unwrap_or(&ActionWrites::default()))
+    }
+
+    pub(crate) fn action_net_accesses_json(&self) -> Value {
+        json!(self.action_net_accesses.as_deref().unwrap_or(&ActionNetAccesses::default()))
     }
 }

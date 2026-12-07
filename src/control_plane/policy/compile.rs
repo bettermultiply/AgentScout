@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use super::decision::Decision;
+use super::decision::{ContextField, Decision};
 use super::engine::PolicyEngine;
 use super::validation::{
     invalid, open_source, parse_yaml, read_limited, require, source_path, validate_binding,
@@ -57,6 +57,8 @@ pub(super) struct PythonBinding {
     pub(super) policy_config: Parameters,
     #[serde(default)]
     pub(super) inputs: Vec<String>,
+    #[serde(default)]
+    pub(super) history: Option<HistoryInput>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,7 +143,6 @@ pub(super) enum PredictBinding {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PredictOptions {
-    pub(super) history: Option<HistoryInput>,
     #[serde(default)]
     pub(super) defaults: Parameters,
 }
@@ -877,16 +878,33 @@ impl CompiledPolicy {
         self.policy_model_grant.as_ref()
     }
 
-    pub(crate) fn history_max_entries(&self, rule_name: Option<&str>) -> usize {
-        match self.binding(Decision::Predict, rule_name) {
-            Some(Binding::Predict(PredictBinding::Python(binding))) => binding.options.history.as_ref()
-                .map_or(16, |history| history.max_entries),
-            _ => 16,
-        }
+    pub(crate) fn history_max_entries(&self, decision: Decision, rule_name: Option<&str>) -> usize {
+        self.binding(decision, rule_name)
+            .and_then(Binding::python)
+            .and_then(|binding| binding.history.as_ref())
+            .map_or(30, |history| history.max_entries)
     }
 
     pub fn decision_inputs(&self, decision: Decision, rule_name: Option<&str>) -> Option<&[String]> {
         self.binding(decision, rule_name).map(Binding::inputs)
+    }
+
+    pub(crate) fn active_context_fields(&self, decision: Decision, rule_name: Option<&str>) -> BTreeSet<ContextField> {
+        let mut fields: BTreeSet<ContextField> = decision.default_context_fields().iter().copied().collect();
+        if let Some(inputs) = self.decision_inputs(decision, rule_name) {
+            for input in inputs {
+                if let Some(field) = ContextField::parse_input(input) {
+                    fields.insert(field);
+                }
+            }
+        }
+        for &metric in &self.metrics {
+            let field = ContextField::from_metric(metric);
+            if decision.allows_optional_field(field) {
+                fields.insert(field);
+            }
+        }
+        fields
     }
 
     pub(crate) fn declarative_select(&self, active: usize) -> Option<(SelectOrder, usize)> {
@@ -946,10 +964,6 @@ impl CompiledPolicy {
         let stop = limits.max_steps.is_some_and(|max| steps as u64 >= max as u64)
             || limits.stop_at == Some(kind);
         Some((stop, matches!(extent, ExtentBinding::Python(_))))
-    }
-
-    pub(crate) fn extent_inputs(&self, rule: &str) -> &[String] {
-        self.binding(Decision::Extent, Some(rule)).map_or(&[], Binding::inputs)
     }
 
     pub(crate) fn domain_effect_rules(&self, rule: Option<&str>) -> DomainEffectRules {
@@ -1071,7 +1085,10 @@ impl CompiledPolicy {
                         "rule {} uses launch: absent with exact match, which requires an authority outcome",
                         rule.name
                     ))),
-                    Binding::Match(MatchBinding::Python(binding)) if binding.options.outcome.is_some() => {
+                    Binding::Match(MatchBinding::Python(binding))
+                        if binding.options.outcome.is_some()
+                            || binding.python.inputs.iter().any(|i| i == ContextField::AuthorityOutcome.input_path()) =>
+                    {
                         return Err(invalid(format!(
                             "rule {} uses launch: absent with match.outcome, which requires an authority outcome",
                             rule.name
@@ -1203,14 +1220,23 @@ impl PolicyEngine {
         if let Some(effect) = definition.effect {
             decisions.insert(Decision::Effect, Binding::Effect(effect));
         }
-        let rules = definition.rules.into_iter().map(|mut rule| {
-            if let PredictBinding::Python(binding) = &mut rule.predict
-                && binding.options.history.is_some() {
-                binding.python.inputs.push("history".into());
+        let normalize_python = |python: &mut PythonBinding| {
+            if python.history.is_some() && !python.inputs.iter().any(|i| i == ContextField::History.input_path()) {
+                python.inputs.push(ContextField::History.input_path().into());
             }
+        };
+        let mut decisions = decisions;
+        for binding in decisions.values_mut() {
+            if let Some(python) = binding.python_mut() {
+                normalize_python(python);
+            }
+        }
+        let rules: Vec<Rule> = definition.rules.into_iter().map(|mut rule| {
             if let MatchBinding::Python(binding) = &mut rule.r#match
-                && binding.options.outcome.is_some() {
-                binding.python.inputs.push("outcome".into());
+                && binding.options.outcome.is_some()
+                && !binding.python.inputs.iter().any(|i| i == ContextField::AuthorityOutcome.input_path())
+            {
+                binding.python.inputs.push(ContextField::AuthorityOutcome.input_path().into());
             }
             let mut decisions = BTreeMap::from([
                 (Decision::Launch, Binding::Launch(rule.launch)), (Decision::Predict, Binding::Predict(rule.predict)),
@@ -1219,6 +1245,11 @@ impl PolicyEngine {
             ]);
             if let Some(check) = rule.admit.check {
                 decisions.insert(Decision::AdmitCheck, Binding::AdmitCheck(check));
+            }
+            for binding in decisions.values_mut() {
+                if let Some(python) = binding.python_mut() {
+                    normalize_python(python);
+                }
             }
             Rule { name: rule.name, include: rule.admit.include, exclude: rule.admit.exclude, decisions }
         }).collect();
@@ -1239,7 +1270,23 @@ impl PolicyEngine {
             builtin_files: builtin_sources(),
             runtime: definition.runtime,
             isolated_paths: definition.isolated_paths.map(expand_isolated_paths).transpose()?,
-            metrics: definition.metrics,
+            metrics: {
+                let mut metrics = definition.metrics;
+                for binding in decisions.values().chain(rules.iter().flat_map(|r| r.decisions.values())) {
+                    for input in binding.inputs() {
+                        let metric = match ContextField::parse_input(input) {
+                            Some(ContextField::ActionCounts) => Some(PolicyMetric::ActionCounts),
+                            Some(ContextField::ActionWrites) => Some(PolicyMetric::ActionWrites),
+                            Some(ContextField::ActionNetAccesses) => Some(PolicyMetric::ActionNetAccesses),
+                            _ => None,
+                        };
+                        if let Some(m) = metric && !metrics.contains(&m) {
+                            metrics.push(m);
+                        }
+                    }
+                }
+                metrics
+            },
             decisions,
             rules,
             requires: definition.requires,

@@ -26,7 +26,8 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
     if (nested) definition = definition.replace('include: [{kind: nle_action}]',
         'include: [{kind: nle_action, max_depth: 1}, {kind: tool, name: read, max_depth: 2}]\n      check: {file: decisions.py, function: check_nested_admission}');
     if (speculativeFirst) definition = definition.replace('launch: eager', 'launch: lazy')
-        .replace('dispose: promote_or_discard', 'dispose: {file: decisions.py, function: dispose}');
+        .replace('dispose: promote_or_discard', 'dispose: {file: decisions.py, function: dispose, inputs: [context.candidate_results]}')
+        .replace('function: match_proposal', 'function: match_proposal\n      inputs: [context.candidate_results]');
     if (nested || selective) definition = definition.replace('effect: block', 'effect: allow');
     if (mode === 'part' || mode === 'full') {
         definition = definition.replace('effect: block', 'effect: {file: decisions.py, function: effect}');
@@ -45,16 +46,16 @@ def dispose(data, *, policy_config, capabilities):
         return {'actions': [{"intent": "Promote"}]}
     return {'actions': [{'intent': 'Discard'}]}
 `;
-            source=source.replace('if evidence is None:\n        return {"verdict": "indeterminate"}', 'if not evidence:\n        return {"verdict": "compatible" if data["match_context"]["operation_id"] == "first-tool" and data["proposal"]["payload"] == "moved" else "incompatible"}');
+            source=source.replace('if evidence is None:\n        return {"verdict": "indeterminate"}', 'if not evidence:\n        return {"verdict": "compatible" if data["context"]["operation_id"] == "first-tool" and data["proposal"]["payload"] == "moved" else "incompatible"}');
             if (mode==='part' || mode==='full') {
                 source += `
 
 def effect(data, *, policy_config, capabilities):
-    command = data['effect_descriptor'].get('arguments', {}).get('command')
+    command = data['effect'].get('arguments', {}).get('command')
     return {'mode': 'block' if command == 'echo after promote' else 'allow'}
 `;
-                source = source.replace('    evidence = data["evidence"]', `    if data['match_context']['operation_id'] == 'first-tool' and data['proposal']['payload'] == 'moved':
-        done = any(r['action_id'] == 'part-report' for r in data['match_context']['candidate_results'])
+                source = source.replace('    evidence = data["evidence"]', `    if data['context']['operation_id'] == 'first-tool' and data['proposal']['payload'] == 'moved':
+        done = any(r['action_id'] == 'part-report' for r in data['context']['candidate_results'])
         return {'verdict': 'compatible' if done else 'indeterminate'}
     evidence = data["evidence"]`);
                 if (mode==='part') source = source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "results": [{"id": "part-report", "files": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "part-report") + "/part-report.txt"], "notification": "moved"}]}`);
@@ -64,18 +65,18 @@ def effect(data, *, policy_config, capabilities):
                 source += `
 
 def check_nested_admission(data, *, policy_config, capabilities):
-    return data['op']['kind'] == 'nle_action' or data['state']['is_candidate']
+    return data['op']['kind'] == 'nle_action' or data['context']['branch']['is_candidate']
 
 def predict(data, *, policy_config, capabilities):
-    payload = 'nested guess' if data['chance_context']['tool_name'] == 'read' else 'moved'
+    payload = 'nested guess' if data['chance']['tool_name'] == 'read' else 'moved'
     return {'proposals': [{'payload': payload}], 'generation': 'batch'}
 
 def match_proposal(data, *, policy_config, capabilities):
-    if data['match_context']['operation_id'] == 'first-tool':
-        if data['match_context']['candidate']['branch']['execution_position']['transcript_index'] < 7:
+    if data['context']['operation_id'] == 'first-tool':
+        if data['context']['candidate']['branch']['execution_position']['transcript_index'] < 7:
             return {'verdict': 'indeterminate'}
         return {'verdict': '${outerAccepts ? 'compatible' : 'incompatible'}'}
-    if data['match_context']['candidate']['branch']['execution_position']['transcript_index'] < 9:
+    if data['context']['candidate']['branch']['execution_position']['transcript_index'] < 9:
         return {'verdict': 'indeterminate'}
     return {'verdict': 'compatible'}
 
@@ -89,7 +90,7 @@ def dispose(data, *, policy_config, capabilities):
 `;
             }
             if(selective) {
-                source=source.replace('    evidence = data["evidence"]', `    position = data["match_context"]["candidate"]["branch"]["execution_position"]\n    if position["transcript_index"] < 8:\n        return {"verdict": "indeterminate"}\n    evidence = data["evidence"]`);
+                source=source.replace('    evidence = data["evidence"]', `    position = data["context"]["candidate"]["branch"]["execution_position"]\n    if position["transcript_index"] < 8:\n        return {"verdict": "indeterminate"}\n    evidence = data["evidence"]`);
                 source=source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "results": [{"id": "candidate-files", "files": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "candidate-files") + "/report.txt"], "notification": "selected report"}]}`);
             }
         }

@@ -97,9 +97,9 @@ def _history_verifications(entry, workspace):
 
 def _with_delivered_results(history, data):
     delivered = [{**check, 'delivered_verification': True}
-                 for entry in (data.get('policy_state') or {}).get('delivered_results', [])
+                 for entry in ((data.get('context') or {}).get('policy_state') or {}).get('delivered_results', [])
                  if entry.get('started_at_ms') is not None
-                 for check in _history_verifications(entry, (data.get('process_context') or data).get('workspace'))]
+                 for check in _history_verifications(entry, (data.get('context') or data).get('workspace'))]
     if not delivered:
         return history
     return sorted([*history, *delivered], key=lambda entry: entry.get('timestamp_ms') or 0)
@@ -170,7 +170,7 @@ def verify_command(data, *, policy_config, capabilities):
     from ascout_policy.verification import is_verification_command
 
     command = data['op'].get('arguments', {}).get('command')
-    if data.get('inspection') == 'verification_suffix':
+    if (data.get('context') or {}).get('inspection') == 'verification_suffix':
         from ascout_policy.verification_split import split_verification
 
         return split_verification(command)
@@ -219,12 +219,12 @@ def _with_baseline(result, process, config, state):
 
 
 def predict(data, *, policy_config, capabilities):
-    chance = data['chance_context']
-    process = data.get('process_context') or {}
+    chance = data['chance']
+    process = data.get('context') or {}
     workspace = process.get('workspace')
     if not _workspace_verification(chance['arguments']['command'], workspace):
         return {'abstain': True, 'reason': 'non_workspace_verification'}
-    history = _with_delivered_results(data.get('history') or [], data)
+    history = _with_delivered_results((data.get('context') or {}).get('history') or [], data)
     checks = [list(_history_verifications(entry, workspace)) for entry in history]
     edits = next(_unverified_mutations(history, checks, workspace), None) is not None
     phase, failures = ('post_edit' if edits else 'pre_edit'), [False]
@@ -232,7 +232,7 @@ def predict(data, *, policy_config, capabilities):
         failures.append(True)
     proposals = [_verification_proposal(failure, phase, policy_config) for failure in failures]
     return _with_baseline({'generation': 'batch', 'proposals': proposals}, process,
-                          policy_config, data.get('policy_state'))
+                          policy_config, (data.get('context') or {}).get('policy_state'))
 
 
 def _verification_proposal(failure, phase, config):
@@ -256,7 +256,7 @@ def _verification_proposal(failure, phase, config):
 def extent(data, *, policy_config, capabilities):
     from ascout_policy.degradation import should_stop_degraded
 
-    state = data['process_state']
+    state = {**data['progress'], **(data.get('context') or {})}
     facts = state.get('semantic_facts', {})
     next_action = facts.get('next_action') or {}
     kind = next_action.get('kind') or state.get('phase')
@@ -407,7 +407,7 @@ def _workspace_shell_boundary(command):
 
 
 def effect(data, *, policy_config, capabilities):
-    action = data['effect_descriptor']
+    action = data['effect']
     tool, args = action.get('tool'), action.get('arguments') or {}
     path = args.get('path')
     if tool in ('read', 'edit', 'write') and isinstance(path, str) and '..' in path.split('/'):
@@ -636,7 +636,7 @@ def _deliverable_results(context, candidate, config, *, outcome=None, references
     workspace = context.get('workspace')
     observations = context.get('authority_observations')
     history = _with_delivered_results(
-        _authority_run_history(context.get('authority_history') or [], observations), context)
+        _authority_run_history(context.get('history') or [], observations), context)
     preserved = _unverified_edit_verifications(actions, history, workspace, outcome=outcome)
     yielded = set(candidate.get('yielded_action_ids') or [])
     experiment, experiment_ids = _fixture_experiment(actions, candidate, observations or [], workspace)
@@ -652,9 +652,9 @@ def _deliverable_results(context, candidate, config, *, outcome=None, references
 
 
 def match_proposal(data, *, policy_config, capabilities):
-    outcome = (data.get('evidence') or {}).get('outcome', data.get('outcome'))
+    context = data.get('context') or {}
+    outcome = (data.get('evidence') or {}).get('outcome', context.get('authority_outcome'))
     proposal = data['proposal']
-    context = data.get('match_context') or {}
     kind = (proposal.get('provenance') or {}).get('label')
     if outcome is None:
         return {'verdict': 'indeterminate'}
@@ -700,7 +700,7 @@ def _truncate_baseline_notification(text):
 
 def dispose(data, *, policy_config, capabilities):
     resolution = data['resolution']
-    context = {**data['context'], 'policy_state': data.get('policy_state')}
+    context = data['context']
     outcome = context.get('authority_outcome')
     candidate = context.get('candidate') or {}
     proposal = context.get('candidate_proposal') or {}

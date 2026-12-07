@@ -1,5 +1,6 @@
 
 use super::*;
+use super::context::{ContextBuilder, ContextScope};
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest, BlockedReason, BranchRole};
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
@@ -77,21 +78,11 @@ pub(super) struct PolicyInput {
 
 impl PolicyInput {
     fn new(
-        tree: &SpeculativeTree,
         decision: Decision,
         branch: Option<&str>,
         rule_name: Option<&str>,
-        mut data: Value,
+        data: Value,
     ) -> Self {
-        if let Some(record) = branch.and_then(|id| tree.branches.get(id)) {
-            record.progress.project_metrics(&tree.metrics, &mut data);
-        }
-        data["policy_state"] = Value::Object(
-            branch
-                .and_then(|id| tree.branches.get(id))
-                .map(|record| record.policy_state.clone())
-                .unwrap_or_default(),
-        );
         Self {
             decision,
             branch: branch.map(str::to_owned),
@@ -105,7 +96,7 @@ pub(super) struct BeforeActionInput {
     request: BeforeActionRequest,
     extent: Option<PolicyInput>,
     extent_stop: bool,
-    admit: Option<PolicyInput>,
+    admit: Option<BTreeMap<String, PolicyInput>>,
     effect: Option<(ToolEffectRules, PolicyInput)>,
     depth: usize,
     candidate: bool,
@@ -122,7 +113,7 @@ pub(super) struct DispositionInput {
 
 struct MatchInput {
     input: PolicyInput,
-    exact: Option<(ExactMatch, Value, bool)>,
+    exact: Option<(ExactMatch, Value, Value, bool)>,
 }
 
 struct ResultMetadata {
@@ -168,7 +159,7 @@ impl SpeculationCoordinator {
                     tool_context,
                 })
             }
-            ControlOperation::Launch(tool) => Self::prepare_launch(tree, tool)
+            ControlOperation::Launch(tool) => Self::prepare_launch(tree, policy, tool)
                 .map(Evaluate)
                 .map_err(|error| error.to_string()),
             ControlOperation::Mark(tool) if capabilities.branch_environment => Ok(Mark {
@@ -324,7 +315,7 @@ impl SpeculationCoordinator {
                     .ok()
                     .and_then(|result| result.output)
                     .and_then(|output| serde_json::from_str(&output.stdout).ok());
-                    input.data["process_context"]["observation"] =
+                    input.data["context"]["observation"] =
                         observation.unwrap_or(Value::Null);
                 }
                 self.perform_evaluation(engine, policy, input)
@@ -348,61 +339,104 @@ impl SpeculationCoordinator {
         let rule = chance.filter(|_| candidate).and_then(|chance| chance.rule_name.as_deref());
         let (extent_stop, custom) = rule.and_then(|rule| policy.before_action_extent(rule, progress.steps_completed, request.action_kind)).unwrap_or_default();
         let extent = if let Some(rule) = rule.filter(|_| custom && !extent_stop) {
-            let mut state = json!({"steps_completed":progress.steps_completed, "phase":request.action_kind});
-            for input in policy.extent_inputs(rule) {
-                match input.as_str() {
-                    "process_state.hook_count" => state["hook_count"] = json!(progress.hook_count),
-                    "process_state.active_time" => state["active_time"] = json!(request.timestamp_ms.saturating_sub(progress.started_at_ms) as f64 / 1000.0),
-                    "process_state.resource_counters" => state["resource_counters"] = json!({
-                        "model_inferences":progress.model_inferences, "tool_executions":progress.tool_executions, "failed_tools":progress.failed_tools,
-                    }),
-                    "process_state.result_facts" => state["result_facts"] = json!({
-                        "last_action":progress.last_action.clone().unwrap_or_else(|| json!({})), "completed_tools":progress.completed_tools,
-                    }),
-                    "process_state.semantic_facts" => {
-                        let proposal = tree.branch_proposal(id);
-                        state["semantic_facts"] = json!({
-                            "workspace":request.workspace, "speculation_kind":chance.and_then(|chance| chance.speculation_kind),
-                            "allow_promote":branch.allow_promote,
-                            "prediction_kind":proposal.and_then(|p| p.payload.as_ref()).map(|value| if value["kind"] == "predicted_tool_calls" { "predicted_tool_calls" } else { "tool_result" }),
-                            "proposal_provenance":proposal.and_then(|p| p.provenance.as_ref()), "environment_base":proposal.map(|p| p.environment_base),
-                            "parent_steps_completed":progress.parent_steps_completed,
-                            "next_action":{"kind":request.action_kind, "name":request.name, "arguments":request.arguments},
-                            "next_action_kind":request.action_kind, "next_action_name":request.name, "arguments":request.arguments,
-                        });
-                    }
-                    _ => {}
-                }
-            }
-            Some(PolicyInput::new(tree, Decision::Extent, Some(id), Some(rule), json!({"process_state":state})))
+            let ctx = ContextBuilder::build(&ContextScope {
+                tree,
+                policy,
+                decision: Decision::Extent,
+                rule_name: Some(rule),
+                branch_id: Some(id),
+                parent_branch_id: tree.chance_parent(branch),
+                chance_id: branch.chance_id.as_deref(),
+                operation_id: None,
+                request: Some(request),
+                runtime_capabilities: Some(capabilities),
+                authority_outcome: None,
+                candidate_id: None,
+            });
+            Some(PolicyInput::new(
+                Decision::Extent,
+                Some(id),
+                Some(rule),
+                json!({
+                    "progress": {"steps_completed": progress.steps_completed, "phase": request.action_kind},
+                    "context": ctx,
+                }),
+            ))
         } else { None };
         let tool = request.action_kind == ActionKind::ToolExecution;
         let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
         let depth = branch.assumption_set.len();
-        let mut context = if tool { json!({"arguments":request.arguments}) } else { request.arguments.clone() };
-        if !context.is_object() { context = json!({}); }
-        context["runtime_capabilities"] = json!(capabilities.tools);
         let admit = (request.policy_digest.is_some() && ((request.admit && branch.allow_promote) || (!candidate && request.allow_split_prefix))).then(|| {
-            let counts = progress.tool_counts.iter().map(|(name, (succeeded, failed))| (name, json!({"succeeded":succeeded,"failed":failed}))).collect::<BTreeMap<_,_>>();
-            PolicyInput::new(tree, Decision::AdmitCheck, Some(id), None, json!({
-                "op":{"kind":kind,"name":request.name,"arguments":request.arguments,"branch_id":id,"authority":!candidate,"predicting":!tool && !request.admit},
-                "state":{"is_candidate":candidate,"assumption_depth":depth,"steps_completed":progress.steps_completed,
-                    "tool_counts":counts,"recent_actions":progress.recent_actions},
-                "contract_context":context,
-            }))
+            let mut by_rule = BTreeMap::new();
+            for (rule_name, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
+                if !checked { continue; }
+                let ctx = ContextBuilder::build(&ContextScope {
+                    tree,
+                    policy,
+                    decision: Decision::AdmitCheck,
+                    rule_name: Some(rule_name),
+                    branch_id: Some(id),
+                    parent_branch_id: tree.chance_parent(branch),
+                    chance_id: branch.chance_id.as_deref(),
+                    operation_id: None,
+                    request: Some(request),
+                    runtime_capabilities: Some(capabilities),
+                    authority_outcome: None,
+                    candidate_id: None,
+                });
+                by_rule.insert(
+                    rule_name.to_owned(),
+                    PolicyInput::new(
+                        Decision::AdmitCheck,
+                        Some(id),
+                        Some(rule_name),
+                        json!({
+                            "op": {
+                                "kind": kind,
+                                "name": request.name,
+                                "arguments": request.arguments,
+                                "branch_id": id,
+                                "authority": !candidate,
+                                "predicting": !tool && !request.admit,
+                            },
+                            "context": ctx,
+                        }),
+                    ),
+                );
+            }
+            by_rule
         });
         let effect = tool.then(|| {
             let (mut rules, _) = policy.effect_rules(rule, capabilities.effect_protection);
             if candidate && rule.is_none() {
                 rules.block_detail = Some("Candidate has no bound effect rules");
             }
-            (rules, PolicyInput::new(tree, Decision::Effect, Some(id), rule, json!({
-                "effect_descriptor":{"kind":request.action_kind,"tool":request.name,"arguments":request.arguments},
-                "context":{"branch_id":id,"capabilities":context},
-            })))
+            let ctx = ContextBuilder::build(&ContextScope {
+                tree,
+                policy,
+                decision: Decision::Effect,
+                rule_name: rule,
+                branch_id: Some(id),
+                parent_branch_id: tree.chance_parent(branch),
+                chance_id: branch.chance_id.as_deref(),
+                operation_id: None,
+                request: Some(request),
+                runtime_capabilities: Some(capabilities),
+                authority_outcome: None,
+                candidate_id: None,
+            });
+            (rules, PolicyInput::new(
+                Decision::Effect,
+                Some(id),
+                rule,
+                json!({
+                    "effect": {"kind": request.action_kind, "tool": request.name, "arguments": request.arguments},
+                    "context": ctx,
+                }),
+            ))
         });
         Ok(DispatchedOperation::BeforeAction(Box::new(BeforeActionInput {
-            request:request.clone(), extent, extent_stop, admit, effect, depth, candidate,
+            request: request.clone(), extent, extent_stop, admit, effect, depth, candidate,
         })))
     }
 
@@ -415,8 +449,26 @@ impl SpeculationCoordinator {
         if !policy.effect_rules(rule, Default::default()).0.custom {
             return None;
         }
-        Some(PolicyInput::new(tree, Decision::Effect, Some(branch_id), rule,
-            json!({"effect_descriptor":descriptor,"context":{"branch_id":branch_id}})))
+        let ctx = ContextBuilder::build(&ContextScope {
+            tree,
+            policy,
+            decision: Decision::Effect,
+            rule_name: rule,
+            branch_id: Some(branch_id),
+            parent_branch_id: tree.chance_parent(branch),
+            chance_id: branch.chance_id.as_deref(),
+            operation_id: None,
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: None,
+            candidate_id: None,
+        });
+        Some(PolicyInput::new(
+            Decision::Effect,
+            Some(branch_id),
+            rule,
+            json!({"effect": descriptor, "context": ctx}),
+        ))
     }
 
     pub(super) fn resolve_held_action(
@@ -476,29 +528,33 @@ impl SpeculationCoordinator {
                 }
             }
         }
-        let Some(mut admit) = admit else { return Ok(Allow) };
+        let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
         let matching = || policy.matching_admit_rules(request.action_kind, &request.name, depth);
         if !candidate && request.allow_split_prefix && request.action_kind == ActionKind::ToolExecution && request.name == "bash"
             && let Some(command) = request.arguments["command"].as_str()
         {
-            admit.data["inspection"] = json!("verification_suffix");
             for (rule, checked) in matching() {
                 if !checked { continue; }
-                admit.rule_name = Some(rule.into());
-                let result = self.evaluate(engine, policy, &mut admit)?;
+                let Some(admit) = admit_by_rule.get_mut(rule) else { continue };
+                admit.data["context"]["inspection"] = json!("verification_suffix");
+                let result = self.evaluate(engine, policy, admit)?;
+                admit.data["context"].as_object_mut().unwrap().remove("inspection");
                 if let (Some(prefix), Some(separator @ ("&&" | ";" | "\n")), Some(verification)) = (
                     result["prefix"].as_str(), result["separator"].as_str(), result["verification"].as_str(),
                 ) && command.strip_prefix(prefix).and_then(|rest| rest.strip_prefix(separator)) == Some(verification) {
                     return Ok(SplitExecute { prefix:prefix.into(), separator:separator.into(), verification:verification.into() });
                 }
             }
-            admit.data.as_object_mut().unwrap().remove("inspection");
         }
         if request.admit {
             for (rule, checked) in matching() {
-                admit.rule_name = Some(rule.into());
-                if !checked || self.evaluate(engine, policy, &mut admit)? == true {
-                    return Ok(Admit { rule_name:rule.into() });
+                if !checked {
+                    return Ok(Admit { rule_name: rule.into() });
+                }
+                if let Some(admit) = admit_by_rule.get_mut(rule)
+                    && self.evaluate(engine, policy, admit)? == true
+                {
+                    return Ok(Admit { rule_name: rule.into() });
                 }
             }
         }
@@ -945,24 +1001,25 @@ impl SpeculationCoordinator {
                 })
             })
             .collect();
-        let blocked = active.iter().filter(|id| {
-            matches!(tree.branches[*id].status, BranchStatus::Blocked(_))
-        }).count();
-        let pending = tree.chances.values().filter(|chance| {
-            chance.stage == crate::control_plane::speculative_tree::ChanceStage::Pending
-        }).count();
-        let branches: Vec<_> = active.iter().map(|id| candidate_summary(tree, &tree.branches[id])).collect();
-        DispatchedOperation::Evaluate(PolicyInput::new(
+        let ctx = ContextBuilder::build(&ContextScope {
             tree,
+            policy,
+            decision: Decision::Select,
+            rule_name: None,
+            branch_id: tree.authority_branch_id.as_deref(),
+            parent_branch_id: None,
+            chance_id: None,
+            operation_id: None,
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: None,
+            candidate_id: None,
+        });
+        DispatchedOperation::Evaluate(PolicyInput::new(
             Decision::Select,
             tree.authority_branch_id.as_deref(),
             None,
-            json!({"frontier_view": frontier, "scheduling_context": {
-                "active_candidate_count": active.len(),
-                "blocked_candidate_count": blocked,
-                "pending_chance_count": pending,
-                "active_branches": branches,
-            }}),
+            json!({"pending_chances": frontier, "context": ctx}),
         ))
     }
 
@@ -983,43 +1040,51 @@ impl SpeculationCoordinator {
                 })
             })
             .collect();
-        let mut data = json!({
-                "chance_context": {
-                    "chance_id": tool.chance_id,
-                    "tool_name": tool.tool_name,
-                    "arguments": tool.arguments,
-                    "kind": tree
-                        .chances
-                        .get(&tool.chance_id)
-                        .and_then(|chance| chance.speculation_kind)
-                        .map(|kind| format!("{kind:?}").to_lowercase()),
-                },
-                "process_context": {
-                    "workspace": tree.workspace(),
-                    "task_id": tree.execution_id(),
-                    "observation": Value::Null,
-                    "active_branches": tree.pending_candidates().iter()
-                        .map(|id| candidate_summary(tree, &tree.branches[id])).collect::<Vec<_>>(),
-                    "authority_active_tools": active_tools(tree, tree.authority_branch_id.as_deref()),
-                    "is_authority": tree.authority_branch_id.as_deref() == Some(&tool.branch_id),
-                    "runtime_backends": tree.capability_view().and_then(|view| view.get("backends")),
-                    "task_branches": tree.task_branches.iter().cloned().chain(tree.branches.values().filter(|branch| branch.chance_id.is_some())
-                        .map(|branch| tree.candidate_summary(branch))).collect::<Vec<_>>(),
-                    "steps_completed": completed_rounds(tree, &tool.branch_id),
-                },
-                "assumption_set": assumptions,
-                "capability_context": {
-                    "tool": tool.tool_name,
-                    "runtime_capabilities": tree.capability_view(),
-                    "prediction_types": ["string", "boolean", "enum"],
-                },
-        });
         let rule_name = tree.chance(&tool.chance_id)?.rule_name.as_deref();
-        if declares_input(policy, Decision::Predict, rule_name, "history") {
-            data["history"] = json!(branch_history(tree, &tool.branch_id, &tool.operation_id, policy.history_max_entries(rule_name)));
-        }
-        Ok(PolicyInput::new(
+        let mut ctx = ContextBuilder::build(&ContextScope {
             tree,
+            policy,
+            decision: Decision::Predict,
+            rule_name,
+            branch_id: Some(&tool.branch_id),
+            parent_branch_id: None,
+            chance_id: Some(&tool.chance_id),
+            operation_id: Some(&tool.operation_id),
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: None,
+            candidate_id: None,
+        });
+        ctx.insert("task_id".into(), json!(tree.execution_id()));
+        ctx.insert("observation".into(), Value::Null);
+        ctx.insert(
+            "active_branches".into(),
+            json!(tree.pending_candidates().iter().map(|id| candidate_summary(tree, &tree.branches[id])).collect::<Vec<_>>()),
+        );
+        ctx.insert("authority_active_tools".into(), json!(active_tools(tree, tree.authority_branch_id.as_deref())));
+        ctx.insert("is_authority".into(), json!(tree.authority_branch_id.as_deref() == Some(&tool.branch_id)));
+        ctx.insert("runtime_backends".into(), json!(tree.capability_view().and_then(|view| view.get("backends"))));
+        ctx.insert(
+            "task_branches".into(),
+            json!(tree.task_branches.iter().cloned().chain(tree.branches.values().filter(|branch| branch.chance_id.is_some())
+                .map(|branch| tree.candidate_summary(branch))).collect::<Vec<_>>()),
+        );
+        ctx.insert("steps_completed".into(), json!(completed_rounds(tree, &tool.branch_id)));
+        let data = json!({
+            "chance": {
+                "chance_id": tool.chance_id,
+                "tool_name": tool.tool_name,
+                "arguments": tool.arguments,
+                "kind": tree
+                    .chances
+                    .get(&tool.chance_id)
+                    .and_then(|chance| chance.speculation_kind)
+                    .map(|kind| format!("{kind:?}").to_lowercase()),
+            },
+            "assumption_set": assumptions,
+            "context": ctx,
+        });
+        Ok(PolicyInput::new(
             Decision::Predict,
             Some(&tool.branch_id),
             rule_name,
@@ -1027,7 +1092,7 @@ impl SpeculationCoordinator {
         ))
     }
 
-    fn prepare_launch(tree: &SpeculativeTree, tool: &ToolPending) -> io::Result<PolicyInput> {
+    fn prepare_launch(tree: &SpeculativeTree, policy: &CompiledPolicy, tool: &ToolPending) -> io::Result<PolicyInput> {
         let authority = tree.branches.get(&tool.branch_id).map_or_else(|| json!({}), |branch| {
             json!({
                 "branch_id": branch.branch_id,
@@ -1042,20 +1107,35 @@ impl SpeculationCoordinator {
             .iter()
             .map(|id| candidate_summary(tree, &tree.branches[id]))
             .collect();
-        Ok(PolicyInput::new(
+        let rule_name = tree.chance(&tool.chance_id)?.rule_name.as_deref();
+        let ctx = ContextBuilder::build(&ContextScope {
             tree,
+            policy,
+            decision: Decision::Launch,
+            rule_name,
+            branch_id: Some(&tool.branch_id),
+            parent_branch_id: None,
+            chance_id: Some(&tool.chance_id),
+            operation_id: Some(&tool.operation_id),
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: None,
+            candidate_id: None,
+        });
+        Ok(PolicyInput::new(
             Decision::Launch,
             Some(&tool.branch_id),
-            tree.chance(&tool.chance_id)?.rule_name.as_deref(),
+            rule_name,
             json!({
-                "chance_context": {
+                "chance": {
                     "chance_id": tool.chance_id,
                     "tool_name": tool.tool_name,
                     "arguments": tool.arguments,
                     "kind": tree.chances.get(&tool.chance_id).and_then(|chance| chance.speculation_kind),
                 },
-                "authority_state": authority,
-                "candidate_view": candidates
+                "authority": authority,
+                "candidates": candidates,
+                "context": ctx,
             }),
         ))
     }
@@ -1109,18 +1189,25 @@ impl SpeculationCoordinator {
             .map(view)
             .collect();
         let authority = tree.authority_branch_id.as_deref();
-        let recent_actions = authority.map_or_else(Vec::new, |id| recent_completed_actions(tree, id, "", 30));
-        DispatchedOperation::Evaluate(PolicyInput::new(
+        let ctx = ContextBuilder::build(&ContextScope {
             tree,
+            policy,
+            decision: Decision::Rebalance,
+            rule_name: None,
+            branch_id: authority,
+            parent_branch_id: None,
+            chance_id: None,
+            operation_id: None,
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: None,
+            candidate_id: None,
+        });
+        DispatchedOperation::Evaluate(PolicyInput::new(
             Decision::Rebalance,
             authority,
             None,
-            json!({"active_view": active, "paused_view": paused,
-                "scheduling_context": {
-                    "waiting_chance": !tree.selectable_chances().is_empty(),
-                    "authority_recent_actions": recent_actions,
-                    "authority_active_tools": active_tools(tree, authority),
-                }}),
+            json!({"active": active, "paused": paused, "context": ctx}),
         ))
     }
 
@@ -1187,55 +1274,26 @@ impl SpeculationCoordinator {
             .and_then(|chance| chance.rule_name.as_deref());
         let proposal_view = json!({"id": proposal.proposal_id, "payload": proposal.payload, "provenance": proposal.provenance, "model_options": proposal.model_options, "allow_promote": proposal.allow_promote, "environment_base": proposal.environment_base});
         let candidate_fact = proposal.payload.is_none().then(|| tree.candidate_model_fact(candidate_id)).flatten();
-        let mut data = json!({
-                "proposal": proposal_view, "evidence": evidence,
-                "match_context": {
-                    "operation_id": operation_id,
-                    "authority": match_facts(tree, parent, operation_id, Some(outcome), None),
-                    "candidate": match_facts(tree, Some(candidate_id), operation_id, proposal.payload.as_ref(), candidate_fact),
-                }
-        });
-        data["match_context"]["candidate"]["full_acceptance_eligible"] =
-            json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
-        data["match_context"]["candidate"]["reattached"] = json!(branch.reattached);
-        data["match_context"]["candidate"]["tool_reuse_eligible"] =
-            json!(tree.tool_reuse_boundary(branch).is_some());
-        if let Some(chance) = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id)) {
-            data["match_context"]["authority"]["arguments"] = chance.arguments.clone();
+        let chance_id = branch.chance_id.as_deref();
+        let mut authority_facts = match_facts(tree, parent, operation_id, Some(outcome), None);
+        if let Some(chance) = chance_id.and_then(|id| tree.chances.get(id)) {
+            authority_facts["arguments"] = chance.arguments.clone();
             if let Some(start) = chance.speculation_started_at_ms {
-                let parent = &chance.parent_branch_id;
-                let tools: Vec<_> = tree.branches.get(parent).map(|branch| &branch.action_facts).into_iter().flat_map(|facts| facts.values())
+                let p = &chance.parent_branch_id;
+                let tools: Vec<_> = tree.branches.get(p).map(|b| &b.action_facts).into_iter().flat_map(|facts| facts.values())
                     .filter(|fact| fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start)
                     .map(|fact| json!({"tool_name": fact.result.as_ref().and_then(|result| result.get("tool_name")),
                         "status": fact.status, "action_id": fact.action_id})).collect();
-                data["match_context"]["authority"]["completed_tools_since_fork"] = json!(tools);
-                data["match_context"]["authority"]["active_tools"] = json!(active_tools(tree, Some(parent)));
+                authority_facts["completed_tools_since_fork"] = json!(tools);
+                authority_facts["active_tools"] = json!(active_tools(tree, Some(p)));
             }
         }
-        if declares_input(policy, Decision::Match, rule_name, "outcome") {
-            data["outcome"] = outcome.clone();
-        }
-        let task_prompt: String = parent
-            .into_iter()
-            .flat_map(|id| tree.transcript_history(id))
-            .find(|entry| entry["role"] == "user")
-            .map(|entry| {
-                let content = &entry["content"];
-                match content.as_array() {
-                    Some(parts) => parts
-                        .iter()
-                        .filter(|part| part["type"] == "text")
-                        .filter_map(|part| part["text"].as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    None => content.as_str().unwrap_or_default().to_owned(),
-                }
-            })
-            .unwrap_or_default()
-            .chars()
-            .take(6000)
-            .collect();
-        let chance_id = &branch.chance_id;
+        let mut candidate_facts = match_facts(tree, Some(candidate_id), operation_id, proposal.payload.as_ref(), candidate_fact);
+        candidate_facts["full_acceptance_eligible"] = json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
+        candidate_facts["reattached"] = json!(branch.reattached);
+        candidate_facts["tool_reuse_eligible"] = json!(tree.tool_reuse_boundary(branch).is_some());
+        candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
+
         let sibling_candidate_count = tree
             .pending_candidates()
             .iter()
@@ -1243,49 +1301,65 @@ impl SpeculationCoordinator {
                 id.as_str() != candidate_id
                     && tree
                         .branch(id)
-                        .is_ok_and(|sibling| &sibling.chance_id == chance_id)
+                        .is_ok_and(|sibling| sibling.chance_id.as_deref() == chance_id)
             })
             .count();
-        data["match_context"]["task_prompt"] = json!(task_prompt);
-        data["match_context"]["sibling_candidate_count"] = json!(sibling_candidate_count);
-        let candidate_execution = tree.transcript_delta(candidate_id, parent);
-        // Terminal disposal sees all results, including work completed after an Authority boundary.
-        let boundary = branch.yield_boundary_results.as_ref();
-        data["match_context"]["candidate"]["round_boundary"] = json!(boundary.is_some());
-        data["match_context"]["candidate_results"] = Value::Array(
-            candidate_results(tree, candidate_id, candidate_execution).into_iter().filter(|entry| {
-                boundary.is_none_or(|ids| entry["action_id"].as_str().is_some_and(|id| ids.contains(id)))
-            }).collect());
-        data["match_context"]["workspace"] = json!(tree.workspace());
-        // Dispositions read the run history. Match only decides the verdict, so
-        // the history stays out of its input and its payload.
-        let mut authority_history = Value::Null;
-        let mut authority_observations = Value::Null;
-        if declares_input(policy, Decision::Predict, rule_name, "history") && let Some(parent) = parent {
-            let (history, observations) = dispose_authority_history(tree, parent, policy.history_max_entries(rule_name));
-            authority_history = Value::Array(history);
-            authority_observations = Value::Array(observations);
-        }
-        let mut dispose = PolicyInput::new(
+
+        let mut match_ctx = ContextBuilder::build(&ContextScope {
             tree,
+            policy,
+            decision: Decision::Match,
+            rule_name,
+            branch_id: parent,
+            parent_branch_id: parent,
+            chance_id,
+            operation_id: Some(operation_id),
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: Some(outcome),
+            candidate_id: Some(candidate_id),
+        });
+        match_ctx.insert("operation_id".into(), json!(operation_id));
+        match_ctx.insert("authority".into(), authority_facts.clone());
+        match_ctx.insert("candidate".into(), candidate_facts.clone());
+        match_ctx.insert("sibling_candidate_count".into(), json!(sibling_candidate_count));
+
+        let match_data = json!({
+            "proposal": proposal_view,
+            "evidence": evidence,
+            "context": match_ctx,
+        });
+
+        let mut dispose_ctx = ContextBuilder::build(&ContextScope {
+            tree,
+            policy,
+            decision: Decision::Dispose,
+            rule_name,
+            branch_id: parent,
+            parent_branch_id: parent,
+            chance_id,
+            operation_id: Some(operation_id),
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: Some(outcome),
+            candidate_id: Some(candidate_id),
+        });
+        dispose_ctx.insert("candidate".into(), candidate_facts);
+        dispose_ctx.insert("candidate_proposal".into(), proposal_view.clone());
+
+        let dispose = PolicyInput::new(
             Decision::Dispose,
             parent,
             rule_name,
             json!({
                 "branch": {"operation_id": operation_id, "branch_id": candidate_id, "proposal": proposal_view},
                 "resolution": resolution,
-                "context": {
-                    "workspace": tree.workspace(),
-                    "authority_outcome": outcome,
-                    "candidate_proposal": proposal_view,
-                    "authority_history": authority_history,
-                    "authority_observations": authority_observations,
-                },
+                "context": dispose_ctx,
             }),
         );
         let matching = if resolution.is_none() {
             let exact = policy.exact_match(rule_name).map(|exact| {
-                let failed = data["match_context"]["authority"]["status"] == "failed"
+                let failed = authority_facts["status"] == "failed"
                     || (exact == ExactMatch::ToolCalls
                         && candidate_fact.is_some_and(|fact| fact.status == ActionStatus::Failed));
                 (
@@ -1293,17 +1367,15 @@ impl SpeculationCoordinator {
                     candidate_fact
                         .and_then(|fact| fact.tool_calls.clone())
                         .unwrap_or(Value::Null),
+                    outcome.clone(),
                     failed,
                 )
             });
             Some(MatchInput {
-                input: PolicyInput::new(tree, Decision::Match, parent, rule_name, data),
+                input: PolicyInput::new(Decision::Match, parent, rule_name, match_data),
                 exact,
             })
         } else {
-            dispose.data["context"]["candidate"] = data["match_context"]["candidate"].take();
-            dispose.data["context"]["candidate_results"] =
-                data["match_context"]["candidate_results"].take();
             None
         };
         let results = result_metadata(branch, &tree.workspace());
@@ -1354,21 +1426,17 @@ impl SpeculationCoordinator {
             .ok()
             .and_then(|duration| u64::try_from(duration.as_millis()).ok());
         let result = if let Some(MatchInput { mut input, exact }) = matching {
-            let result = match exact {
-                Some((exact, calls, failed)) => exact.evaluate(
+            match exact {
+                Some((exact, calls, authority_outcome, failed)) => exact.evaluate(
                     &input.data["proposal"]["payload"],
                     &calls,
-                    &dispose.data["context"]["authority_outcome"],
+                    &authority_outcome,
                     &input.data["evidence"],
-                    &input.data["match_context"]["authority"]["tool_calls"],
+                    &input.data["context"]["authority"]["tool_calls"],
                     failed,
                 ),
                 None => self.evaluate(engine, policy, &mut input)?,
-            };
-            dispose.data["context"]["candidate"] = input.data["match_context"]["candidate"].take();
-            dispose.data["context"]["candidate_results"] =
-                input.data["match_context"]["candidate_results"].take();
-            result
+            }
         } else {
             Value::Null
         };
@@ -1482,7 +1550,7 @@ fn completed_rounds(tree: &SpeculativeTree, branch: &str) -> usize {
     }).count()
 }
 
-fn candidate_results(
+pub(super) fn candidate_results(
     tree: &SpeculativeTree,
     candidate_id: &str,
     candidate_execution: &[Value],
@@ -1637,7 +1705,7 @@ fn resolve_partial_acceptance(
     Ok(PartialDisposition { results, reuse })
 }
 
-fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {
+pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {
     let chance = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id));
     json!({
         "branch_id": branch.branch_id,
@@ -1651,13 +1719,7 @@ fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::spec
     })
 }
 
-fn declares_input(policy: &CompiledPolicy, decision: Decision, rule_name: Option<&str>, input: &str) -> bool {
-    policy
-        .decision_inputs(decision, rule_name)
-        .is_some_and(|inputs| inputs.iter().any(|name| name == input))
-}
-
-fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: usize) -> (Vec<Value>, Vec<Value>) {
+pub(super) fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: usize) -> (Vec<Value>, Vec<Value>) {
     let mut history = branch_history(tree, parent, "", max_entries);
     let mut observations = candidate_results(tree, parent, &[]);
     observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
@@ -1680,7 +1742,7 @@ fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: 
     (history, observations)
 }
 
-fn branch_history(tree: &SpeculativeTree, branch: &str, operation: &str, max_entries: usize) -> Vec<Value> {
+pub(super) fn branch_history(tree: &SpeculativeTree, branch: &str, operation: &str, max_entries: usize) -> Vec<Value> {
     let transcript = tree.recent_transcript(branch, max_entries).map(|entry| (
         entry["timestamp"].as_u64().unwrap_or(0),
         json!({"role": entry["role"].as_str().map(summary), "custom_type": entry["customType"].as_str().map(summary),
@@ -1696,8 +1758,44 @@ fn branch_history(tree: &SpeculativeTree, branch: &str, operation: &str, max_ent
     }).collect()
 }
 
-fn summary(text: &str) -> &str {
+pub(super) fn summary(text: &str) -> &str {
     &text[..text.floor_char_boundary(1024)]
+}
+
+pub(super) fn content_with_truncated(value: &Value) -> (String, bool) {
+    const MAX_BYTES: usize = 8 * 1024;
+    if let Some(text) = value.as_str() {
+        let end = text.floor_char_boundary(MAX_BYTES);
+        return (text[..end].to_owned(), end < text.len());
+    }
+    let mut content = String::new();
+    let mut truncated = false;
+    let parts: Vec<&str> = value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    if parts.len() > 16 {
+        truncated = true;
+    }
+    for (index, text) in parts.into_iter().take(16).enumerate() {
+        if content.len() == MAX_BYTES {
+            truncated = true;
+            break;
+        }
+        if index > 0 {
+            content.push('\n');
+        }
+        let remaining = MAX_BYTES - content.len();
+        let end = text.floor_char_boundary(remaining);
+        content.push_str(&text[..end]);
+        if end < text.len() {
+            truncated = true;
+            break;
+        }
+    }
+    (content, truncated)
 }
 
 fn content(value: &Value) -> String {
@@ -1731,7 +1829,7 @@ fn content(value: &Value) -> String {
     content
 }
 
-fn recent_completed_actions(
+pub(super) fn recent_completed_actions(
     tree: &SpeculativeTree,
     branch: &str,
     operation: &str,
@@ -1758,7 +1856,7 @@ fn recent_completed_actions(
     }).collect()
 }
 
-fn active_tools(tree: &SpeculativeTree, branch: Option<&str>) -> Vec<Value> {
+pub(super) fn active_tools(tree: &SpeculativeTree, branch: Option<&str>) -> Vec<Value> {
     branch.and_then(|id| tree.branches.get(id).map(|branch| &branch.active_actions)).into_iter().flat_map(|actions| actions.iter())
         .filter(|(_, action)| action.action_kind == ActionKind::ToolExecution && action.arguments.is_some())
         .map(|(id, action)| json!({"action_id": id, "tool_name": action.name, "arguments": action.arguments, "started_at_ms": action.started_at_ms})).collect()

@@ -84,10 +84,10 @@ def predict_from_history(data, *, policy_config, capabilities):
 
 
 def _predict(data, policy_config, capabilities, *, use_history):
-    chance = data['chance_context']
-    process = data.get('process_context') or {}
+    chance = data['chance']
+    process = data.get('context') or {}
     branches = process.get('active_branches', [])
-    history = data.get('history') or []
+    history = (data.get('context') or {}).get('history') or []
     workspace = process.get('workspace')
     mutations = []
     history = _with_delivered_results(history, data)
@@ -102,7 +102,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
             failures.append(True)
         proposals = [_verification_proposal(failure, phase, policy_config) for failure in failures]
         result = {'generation': 'batch', 'proposals': proposals}
-        return _with_baseline(result, process, policy_config, data.get('policy_state'))
+        return _with_baseline(result, process, policy_config, (data.get('context') or {}).get('policy_state'))
 
     if chance.get('kind') not in ('model_inference', 'modelinference'):
         return {'abstain': True, 'reason': 'unrecognized_command'}
@@ -124,7 +124,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
                     command = predicted_command
             if test_enabled and command:
                 result = {'generation': 'batch', 'proposals': [verification_proposal(command)]}
-                return _with_baseline(result, process, policy_config, data.get('policy_state'))
+                return _with_baseline(result, process, policy_config, (data.get('context') or {}).get('policy_state'))
             if (simple_remaining and modify_enabled
                     and not any(branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
                                 for branch in branches)):
@@ -151,7 +151,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
 
 
 def extent(data, *, policy_config, capabilities):
-    state = data['process_state']
+    state = {**data['progress'], **(data.get('context') or {})}
     facts = state.get('semantic_facts', {})
     next_action = facts.get('next_action') or {}
     kind = next_action.get('kind') or state.get('phase')
@@ -166,8 +166,8 @@ def extent(data, *, policy_config, capabilities):
 
 
 def rebalance(data, *, policy_config, capabilities):
-    active, paused = data['active_view'], data['paused_view']
-    context = data['scheduling_context']
+    active, paused = data['active'], data['paused']
+    context = (data.get('context') or {}).get('scheduling') or {}
     last_edit = max((entry['timestamp_ms'] for entry in context.get('authority_recent_actions', [])
                      if _mutation(entry, None)), default=0)
     failed_limit = policy_config.get('preempt_failed_tools', 2)
@@ -303,8 +303,8 @@ def _match_model(proposal, outcome, context):
 
 
 def match_proposal(data, *, policy_config, capabilities):
-    outcome = (data.get('evidence') or {}).get('outcome', data.get('outcome'))
-    context = data.get('match_context') or {}
+    context = data.get('context') or {}
+    outcome = (data.get('evidence') or {}).get('outcome', context.get('authority_outcome'))
     if context.get('candidate', {}).get('speculation_kind') == 'model_inference':
         return _match_model(data['proposal'], outcome, context)
     return _base_match_proposal(data, policy_config=policy_config, capabilities=capabilities)
@@ -312,7 +312,7 @@ def match_proposal(data, *, policy_config, capabilities):
 
 def dispose(data, *, policy_config, capabilities):
     resolution = data['resolution']
-    context = {**data['context'], 'policy_state': data.get('policy_state')}
+    context = data['context']
     outcome = context.get('authority_outcome')
     candidate = context.get('candidate') or {}
     proposal = context.get('candidate_proposal') or {}

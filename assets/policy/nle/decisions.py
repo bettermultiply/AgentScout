@@ -24,12 +24,12 @@ def predict(data, *, policy_config, capabilities):
     action field itself.
     """
     values = policy_config["enum_values"]
-    context = data.get("process_context") or {}
+    context = data.get("context") or {}
     if "observation" not in context:
         return {"abstain": True}
     observation = context.get("observation") or {}
     try:
-        action = int((data["chance_context"]["arguments"]).get("action"))
+        action = int((data["chance"]["arguments"]).get("action"))
     except (TypeError, ValueError):
         return {"abstain": True}
     move = _MOVES.get(action)

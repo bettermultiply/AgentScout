@@ -1,0 +1,466 @@
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Value, json};
+
+use crate::control_plane::gateway::agent::protocol::{
+    ActionKind, ActionStatus, BeforeActionRequest, BranchRole,
+};
+use crate::control_plane::policy::{CompiledPolicy, ContextField, Decision};
+use crate::control_plane::speculative_tree::{BranchStatus, SpeculativeTree};
+use crate::protocol::contract::RuntimeCapabilities;
+
+use super::controller::{
+    active_tools, branch_history, candidate_results, candidate_summary, content_with_truncated,
+    dispose_authority_history, recent_completed_actions, summary,
+};
+
+pub(super) struct ContextScope<'a> {
+    pub tree: &'a SpeculativeTree,
+    pub policy: &'a CompiledPolicy,
+    pub decision: Decision,
+    pub rule_name: Option<&'a str>,
+    pub branch_id: Option<&'a str>,
+    pub parent_branch_id: Option<&'a str>,
+    pub chance_id: Option<&'a str>,
+    pub operation_id: Option<&'a str>,
+    pub request: Option<&'a BeforeActionRequest>,
+    pub runtime_capabilities: Option<&'a RuntimeCapabilities>,
+    pub authority_outcome: Option<&'a Value>,
+    pub candidate_id: Option<&'a str>,
+}
+
+pub(super) struct ContextBuilder;
+
+impl ContextBuilder {
+    pub(super) fn build(scope: &ContextScope<'_>) -> Map<String, Value> {
+        let fields = scope
+            .policy
+            .active_context_fields(scope.decision, scope.rule_name);
+        let mut ctx = Map::new();
+        for field in fields {
+            match field {
+                ContextField::UserTask => {
+                    let target = scope
+                        .parent_branch_id
+                        .or(scope.branch_id)
+                        .or(scope.tree.authority_branch_id.as_deref());
+                    ctx.insert(field.as_str().into(), extract_user_task(scope.tree, target));
+                }
+                ContextField::Branch => {
+                    ctx.insert(
+                        field.as_str().into(),
+                        extract_branch(scope.tree, scope.branch_id),
+                    );
+                }
+                ContextField::Workspace => {
+                    ctx.insert(field.as_str().into(), json!(scope.tree.workspace()));
+                }
+                ContextField::Runtime => {
+                    ctx.insert(
+                        field.as_str().into(),
+                        extract_runtime(scope.tree, scope.runtime_capabilities),
+                    );
+                }
+                ContextField::PolicyState => {
+                    let state = scope
+                        .branch_id
+                        .and_then(|id| scope.tree.branches.get(id))
+                        .map(|record| record.policy_state.clone())
+                        .unwrap_or_default();
+                    ctx.insert(field.as_str().into(), Value::Object(state));
+                }
+                ContextField::History => {
+                    let max_entries = scope
+                        .policy
+                        .history_max_entries(scope.decision, scope.rule_name);
+                    if scope.decision == Decision::Dispose {
+                        if let Some(parent) = scope.parent_branch_id {
+                            let (history, observations) =
+                                dispose_authority_history(scope.tree, parent, max_entries);
+                            ctx.insert(field.as_str().into(), Value::Array(history));
+                            ctx.insert(
+                                "authority_observations".into(),
+                                Value::Array(observations),
+                            );
+                        } else {
+                            ctx.insert(field.as_str().into(), Value::Array(Vec::new()));
+                        }
+                    } else if let Some(branch) = scope.branch_id.or(scope.parent_branch_id) {
+                        let op = scope.operation_id.unwrap_or("");
+                        ctx.insert(
+                            field.as_str().into(),
+                            Value::Array(branch_history(scope.tree, branch, op, max_entries)),
+                        );
+                    } else {
+                        ctx.insert(field.as_str().into(), Value::Array(Vec::new()));
+                    }
+                }
+                ContextField::AuthoritySuffix => {
+                    ctx.insert(
+                        field.as_str().into(),
+                        extract_authority_suffix(
+                            scope.tree,
+                            scope.chance_id,
+                            scope.parent_branch_id,
+                        ),
+                    );
+                }
+                ContextField::AuthorityOutcome => {
+                    ctx.insert(
+                        field.as_str().into(),
+                        scope.authority_outcome.cloned().unwrap_or(Value::Null),
+                    );
+                }
+                ContextField::CandidateResults => {
+                    let results = scope
+                        .candidate_id
+                        .map(|cid| {
+                            extract_candidate_results(scope.tree, cid, scope.parent_branch_id)
+                        })
+                        .unwrap_or_default();
+                    ctx.insert(field.as_str().into(), Value::Array(results));
+                }
+                ContextField::Scheduling => {
+                    ctx.insert(field.as_str().into(), extract_scheduling(scope.tree));
+                }
+                ContextField::HookCount => {
+                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    {
+                        ctx.insert(field.as_str().into(), json!(branch.progress.hook_count));
+                    }
+                }
+                ContextField::ActiveTime => {
+                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    {
+                        let now_ms = scope
+                            .request
+                            .map(|r| r.timestamp_ms)
+                            .unwrap_or(branch.progress.started_at_ms);
+                        let secs =
+                            now_ms.saturating_sub(branch.progress.started_at_ms) as f64 / 1000.0;
+                        ctx.insert(field.as_str().into(), json!(secs));
+                    }
+                }
+                ContextField::ResourceCounters => {
+                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    {
+                        let p = &branch.progress;
+                        ctx.insert(
+                            field.as_str().into(),
+                            json!({
+                                "model_inferences": p.model_inferences,
+                                "tool_executions": p.tool_executions,
+                                "failed_tools": p.failed_tools,
+                            }),
+                        );
+                    }
+                }
+                ContextField::ResultFacts => {
+                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    {
+                        let p = &branch.progress;
+                        ctx.insert(
+                            field.as_str().into(),
+                            json!({
+                                "last_action": p.last_action.clone().unwrap_or_else(|| json!({})),
+                                "completed_tools": p.completed_tools,
+                            }),
+                        );
+                    }
+                }
+                ContextField::SemanticFacts => {
+                    if let Some(id) = scope.branch_id
+                        && let Some(branch) = scope.tree.branches.get(id)
+                    {
+                        let chance = branch
+                            .chance_id
+                            .as_ref()
+                            .and_then(|cid| scope.tree.chances.get(cid));
+                        let proposal = scope.tree.branch_proposal(id);
+                        let req = scope.request;
+                        ctx.insert(
+                            field.as_str().into(),
+                            json!({
+                                "workspace": req.and_then(|r| r.workspace.clone()).unwrap_or_else(|| scope.tree.workspace()),
+                                "speculation_kind": chance.and_then(|c| c.speculation_kind),
+                                "allow_promote": branch.allow_promote,
+                                "prediction_kind": proposal.and_then(|p| p.payload.as_ref()).map(|value| {
+                                    if value["kind"] == "predicted_tool_calls" { "predicted_tool_calls" } else { "tool_result" }
+                                }),
+                                "proposal_provenance": proposal.and_then(|p| p.provenance.as_ref()),
+                                "environment_base": proposal.map(|p| p.environment_base),
+                                "parent_steps_completed": branch.progress.parent_steps_completed,
+                                "next_action": req.map(|r| json!({"kind": r.action_kind, "name": r.name, "arguments": r.arguments})),
+                                "next_action_kind": req.map(|r| r.action_kind),
+                                "next_action_name": req.map(|r| &r.name),
+                                "arguments": req.map(|r| &r.arguments),
+                            }),
+                        );
+                    }
+                }
+                ContextField::ActionCounts => {
+                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    {
+                        ctx.insert(field.as_str().into(), branch.progress.action_counts_json());
+                    }
+                }
+                ContextField::ActionWrites => {
+                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    {
+                        ctx.insert(field.as_str().into(), branch.progress.action_writes_json());
+                    }
+                }
+                ContextField::ActionNetAccesses => {
+                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    {
+                        ctx.insert(
+                            field.as_str().into(),
+                            branch.progress.action_net_accesses_json(),
+                        );
+                    }
+                }
+            }
+        }
+        ctx
+    }
+}
+
+pub(super) fn extract_user_task(tree: &SpeculativeTree, branch_id: Option<&str>) -> Value {
+    const MAX_PROMPT_CHARS: usize = 6000;
+    let prompts: Vec<String> = branch_id
+        .into_iter()
+        .flat_map(|id| tree.transcript_history(id))
+        .filter(|entry| entry["role"] == "user")
+        .map(|entry| {
+            let content = &entry["content"];
+            let raw = match content.as_array() {
+                Some(parts) => parts
+                    .iter()
+                    .filter(|part| part["type"] == "text")
+                    .filter_map(|part| part["text"].as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                None => content.as_str().unwrap_or_default().to_owned(),
+            };
+            raw.chars().take(MAX_PROMPT_CHARS).collect()
+        })
+        .collect();
+    json!({ "prompts": prompts })
+}
+
+pub(super) fn extract_branch(tree: &SpeculativeTree, branch_id: Option<&str>) -> Value {
+    let Some(id) = branch_id else {
+        return json!({});
+    };
+    let Some(branch) = tree.branches.get(id) else {
+        return json!({ "branch_id": id });
+    };
+    let progress = &branch.progress;
+    let counts: BTreeMap<_, _> = progress
+        .tool_counts
+        .iter()
+        .map(|(name, (succeeded, failed))| (name, json!({"succeeded": succeeded, "failed": failed})))
+        .collect();
+    json!({
+        "branch_id": id,
+        "is_candidate": branch.role == BranchRole::Candidate,
+        "assumption_depth": branch.assumption_set.len(),
+        "steps_completed": progress.steps_completed,
+        "tool_counts": counts,
+        "recent_actions": progress.recent_actions,
+    })
+}
+
+pub(super) fn extract_runtime(
+    tree: &SpeculativeTree,
+    capabilities: Option<&RuntimeCapabilities>,
+) -> Value {
+    let view = tree.capability_view();
+    let tools = capabilities
+        .map(|c| json!(c.tools))
+        .or_else(|| view.and_then(|v| v.get("tools").cloned()))
+        .unwrap_or_else(|| json!([]));
+    let features = view
+        .and_then(|v| v.get("features").cloned())
+        .unwrap_or_else(|| json!([]));
+    let models = view
+        .and_then(|v| v.get("models").cloned())
+        .unwrap_or_else(|| json!([]));
+    let mut runtime = json!({
+        "tools": tools,
+        "features": features,
+        "models": models,
+    });
+    if let Some(view) = view {
+        runtime["capabilities"] = view.clone();
+    }
+    runtime
+}
+
+pub(super) fn extract_authority_suffix(
+    tree: &SpeculativeTree,
+    chance_id: Option<&str>,
+    parent_branch_id: Option<&str>,
+) -> Value {
+    let chance = chance_id.and_then(|id| tree.chances.get(id));
+    let parent = chance
+        .map(|c| c.parent_branch_id.as_str())
+        .or(parent_branch_id);
+    let fork_operation_id = chance.map(|c| c.operation_id.as_str());
+    let start_ms = chance.and_then(|c| c.speculation_started_at_ms);
+
+    let mut completed_actions = Vec::new();
+    let mut active_actions = Vec::new();
+    let mut truncated = false;
+
+    if let Some(parent_id) = parent
+        && let Some(branch) = tree.branches.get(parent_id)
+    {
+        let mut facts: Vec<_> = branch
+            .action_facts
+            .values()
+            .filter(|fact| {
+                matches!(
+                    fact.action_kind,
+                    ActionKind::ModelInference | ActionKind::ToolExecution
+                ) && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                    && start_ms.is_none_or(|start| fact.timestamp_ms >= start)
+            })
+            .collect();
+        facts.sort_by(|a, b| (a.timestamp_ms, &a.action_id).cmp(&(b.timestamp_ms, &b.action_id)));
+
+        for fact in facts {
+            let result = fact.result.as_ref().unwrap_or(&Value::Null);
+            let (name, input, output) = match fact.action_kind {
+                ActionKind::ToolExecution => {
+                    let tool_name = result["tool_name"]
+                        .as_str()
+                        .map(summary)
+                        .unwrap_or("tool");
+                    let input = result.get("arguments").cloned().unwrap_or_else(|| json!({}));
+                    let (text, was_truncated) =
+                        content_with_truncated(result.get("content").unwrap_or(&result["payload"]));
+                    truncated |= was_truncated;
+                    let output = json!({
+                        "content": text,
+                        "is_error": result.get("is_error"),
+                        "exit_code": result["exit_code"]
+                            .as_i64()
+                            .or_else(|| result["details"]["exitCode"].as_i64()),
+                    });
+                    (tool_name.to_owned(), input, output)
+                }
+                ActionKind::ModelInference => {
+                    let model = branch
+                        .model_usage
+                        .iter()
+                        .find(|u| u.action_id.as_deref() == Some(fact.action_id.as_str()))
+                        .map(|u| u.model.as_str());
+                    let input = json!({ "model": model });
+                    let (text, was_truncated) =
+                        content_with_truncated(result.get("content").unwrap_or(&Value::Null));
+                    truncated |= was_truncated;
+                    let tool_calls = fact
+                        .tool_calls
+                        .clone()
+                        .or_else(|| result.get("tool_calls").cloned())
+                        .unwrap_or_else(|| json!([]));
+                    let output = json!({
+                        "content": text,
+                        "tool_calls": tool_calls,
+                    });
+                    ("model_inference".to_owned(), input, output)
+                }
+                _ => continue,
+            };
+            completed_actions.push(json!({
+                "action_id": summary(&fact.action_id),
+                "kind": fact.action_kind,
+                "name": name,
+                "status": fact.status,
+                "input": input,
+                "output": output,
+            }));
+        }
+
+        let mut active: Vec<_> = branch
+            .active_actions
+            .iter()
+            .filter(|(_, action)| {
+                matches!(
+                    action.action_kind,
+                    ActionKind::ModelInference | ActionKind::ToolExecution
+                )
+            })
+            .collect();
+        active.sort_by(|(a_id, a), (b_id, b)| (a.started_at_ms, a_id).cmp(&(b.started_at_ms, b_id)));
+        for (action_id, action) in active {
+            active_actions.push(json!({
+                "action_id": summary(action_id),
+                "kind": action.action_kind,
+                "name": action.name,
+                "input": action.arguments.clone().unwrap_or_else(|| json!({})),
+            }));
+        }
+    }
+
+    json!({
+        "fork_operation_id": fork_operation_id,
+        "completed_actions": completed_actions,
+        "active_actions": active_actions,
+        "truncated": truncated,
+    })
+}
+
+pub(super) fn extract_candidate_results(
+    tree: &SpeculativeTree,
+    candidate_id: &str,
+    parent: Option<&str>,
+) -> Vec<Value> {
+    let Some(branch) = tree.branches.get(candidate_id) else {
+        return Vec::new();
+    };
+    let candidate_execution = tree.transcript_delta(candidate_id, parent);
+    let boundary = branch.yield_boundary_results.as_ref();
+    candidate_results(tree, candidate_id, candidate_execution)
+        .into_iter()
+        .filter(|entry| {
+            boundary.is_none_or(|ids| {
+                entry["action_id"]
+                    .as_str()
+                    .is_some_and(|id| ids.contains(id))
+            })
+        })
+        .collect()
+}
+
+pub(super) fn extract_scheduling(tree: &SpeculativeTree) -> Value {
+    let active = tree.pending_candidates();
+    let blocked = active
+        .iter()
+        .filter(|id| matches!(tree.branches[*id].status, BranchStatus::Blocked(_)))
+        .count();
+    let pending = tree
+        .chances
+        .values()
+        .filter(|chance| {
+            chance.stage == crate::control_plane::speculative_tree::ChanceStage::Pending
+        })
+        .count();
+    let branches: Vec<_> = active
+        .iter()
+        .map(|id| candidate_summary(tree, &tree.branches[id]))
+        .collect();
+    let authority = tree.authority_branch_id.as_deref();
+    let recent_actions =
+        authority.map_or_else(Vec::new, |id| recent_completed_actions(tree, id, "", 30));
+    json!({
+        "active_candidate_count": active.len(),
+        "blocked_candidate_count": blocked,
+        "pending_chance_count": pending,
+        "active_branches": branches,
+        "waiting_chance": !tree.selectable_chances().is_empty(),
+        "authority_recent_actions": recent_actions,
+        "authority_active_tools": active_tools(tree, authority),
+    })
+}

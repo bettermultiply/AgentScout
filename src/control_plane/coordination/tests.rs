@@ -72,9 +72,9 @@ def rebalance(data, *, policy_config, capabilities):
     return []
 
 def select(data, *, policy_config, capabilities):
-    assert [c['rule_name'] for c in data['frontier_view']] == ['default', 'other', 'default']
-    assert data['scheduling_context']['active_candidate_count'] == 1
-    return [c['chance_id'] for c in reversed(data['frontier_view'])]
+    assert [c['rule_name'] for c in data['pending_chances']] == ['default', 'other', 'default']
+    assert data['context']['scheduling']['active_candidate_count'] == 1
+    return [c['chance_id'] for c in reversed(data['pending_chances'])]
 "#).unwrap();
     let (mut tree, _workspace) = task();
     tree.speculative_admission(waiting()).unwrap();
@@ -1068,7 +1068,7 @@ rules:
     launch: {file: decisions.py, function: unused}
     effect: {file: decisions.py, function: unused}
     match: {file: decisions.py, function: match_proposal, outcome: tool_output}
-    dispose: {file: decisions.py, function: dispose}
+    dispose: {file: decisions.py, function: dispose, inputs: [context.authority_outcome]}
 "#,
     )
     .unwrap();
@@ -1138,7 +1138,7 @@ rules:
     launch: {file: decisions.py, function: unused}
     effect: {file: decisions.py, function: unused}
     match: {file: decisions.py, function: match_proposal, outcome: tool_output}
-    dispose: {file: decisions.py, function: dispose}
+    dispose: {file: decisions.py, function: dispose, history: {mode: transcript_tail, max_entries: 30}}
 "#,
     )
     .unwrap();
@@ -1148,12 +1148,12 @@ rules:
 def unused(data, *, policy_config, capabilities):
     raise AssertionError("unexpected policy decision")
 def match_proposal(data, *, policy_config, capabilities):
-    assert "authority_history" not in data["match_context"]
-    assert "authority_observations" not in data["match_context"]
+    assert "history" not in data["context"]
+    assert "authority_observations" not in data["context"]
     return {"verdict": "compatible"}
 def dispose(data, *, policy_config, capabilities):
-    assert "authority_history" in data["context"]
-    assert "authority_observations" in data["context"]
+    assert "history" in data["context"], list(data["context"].keys())
+    assert "authority_observations" in data["context"], list(data["context"].keys())
     assert "candidate_execution" not in data["context"]
     return {"actions": [{"intent": "Promote"}]}
 "#,
@@ -1528,4 +1528,326 @@ fn text_prompts_wait_for_authority_and_cached_commands_survive_authority_change(
         interaction.answer_ui_prompt(&tree, "cancel".into(), json!("late"), false)
             .is_err()
     );
+}
+
+
+#[test]
+fn effect_receives_user_task_and_runtime_in_both_before_action_and_held_action() {
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, BeforeActionRequest};
+    use crate::control_plane::speculative_tree::BeforeActionOutcome;
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("policy.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 2}
+rebalance: false
+effect: {file: decisions.py, function: check_effect}
+rules:
+  - name: default
+    admit: {include: [{kind: tool}]}
+    extent: {max_steps: 2}
+    predict: {draft: {thinking: low}}
+    launch: eager
+    effect: {file: decisions.py, function: check_effect}
+    match: {exact: tool_output}
+    dispose: promote_or_discard
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def check_effect(data, *, policy_config, capabilities):
+    prompts = data["context"]["user_task"]["prompts"]
+    assert prompts == ["Refactor auth module", "Do not touch migrations"], prompts
+    assert "tools" in data["context"]["runtime"]
+    assert "branch_id" in data["context"]["branch"]
+    if data["effect"].get("kind") == "action_effect_held":
+        return {"action": "discard"}
+    return {"mode": "allow"}
+"#,
+    )
+    .unwrap();
+    let engine = PolicyEngine::default();
+    let policy = engine.compile(&root.path().join("policy.yaml")).unwrap();
+    let (mut tree, workspace) = task();
+    for entry in [
+        json!({"role": "user", "content": "Refactor auth module"}),
+        json!({"role": "user", "content": [{"type": "text", "text": "Do not touch migrations"}]}),
+    ] {
+        tree.handle_message(AgentMessage::Transcript {
+            branch_id: "authority".into(),
+            entry,
+            session_entry_id: None,
+        })
+        .unwrap();
+    }
+
+    let req = BeforeActionRequest {
+        task_id: String::new(),
+        policy_digest: None,
+        branch_id: "authority".into(),
+        action_id: "act-1".into(),
+        action_kind: ActionKind::ToolExecution,
+        name: "bash".into(),
+        arguments: json!({"command": "pytest"}),
+        checkpoint: None,
+        workspace: Some(workspace.path().to_path_buf()),
+        allow_split_prefix: false,
+        collect_yield: false,
+        admit: false,
+        timestamp_ms: 100,
+    };
+    let op = SpeculationCoordinator::prepare(
+        &tree,
+        &policy,
+        &RuntimeCapabilities::default(),
+        &ControlOperation::EvaluateBeforeAction(req),
+    )
+    .unwrap();
+    let res = SpeculationCoordinator::default()
+        .perform(&policy, &engine, &NoRuntime, op)
+        .unwrap();
+    assert!(matches!(res, ControlResult::BeforeAction(BeforeActionOutcome::Allow)));
+
+    let held = SpeculationCoordinator::held_action_input(
+        &tree,
+        &policy,
+        "authority",
+        json!({"kind": "action_effect_held", "tool": "http"}),
+    );
+    let resolved = SpeculationCoordinator::default().resolve_held_action(&policy, &engine, held);
+    assert_eq!(
+        resolved,
+        crate::control_plane::gateway::agent::protocol::ActionEffectResolution::Discard
+    );
+}
+
+#[test]
+fn match_and_dispose_receive_full_authority_suffix_only_when_declared() {
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("policy.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 2}
+rebalance: false
+rules:
+  - name: default
+    admit: {include: []}
+    extent: {max_steps: 2}
+    predict: {draft: {thinking: low}}
+    launch: eager
+    effect: allow
+    match: {file: decisions.py, function: match_with_suffix, inputs: [context.authority_suffix]}
+    dispose: {file: decisions.py, function: dispose_without_suffix}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def match_with_suffix(data, *, policy_config, capabilities):
+    suffix = data["context"]["authority_suffix"]
+    assert suffix["fork_operation_id"] == "op", suffix
+    assert suffix["truncated"] is False
+    completed = suffix["completed_actions"]
+    assert len(completed) == 2, completed
+    assert completed[0]["kind"] == "model_inference", completed[0]
+    assert completed[0]["output"]["tool_calls"] == [{"name": "read", "arguments": {"path": "a.rs"}}], completed[0]
+    assert completed[1]["kind"] == "tool_execution"
+    assert completed[1]["name"] == "read"
+    assert completed[1]["input"] == {"path": "a.rs"}
+    assert completed[1]["output"]["content"] == "fn main() {}"
+    assert any(a["action_id"] == "t2" and a["name"] == "bash" and a["input"] == {"command": "cargo test"} for a in suffix["active_actions"]), suffix
+    return {"verdict": "compatible"}
+
+def dispose_without_suffix(data, *, policy_config, capabilities):
+    assert "authority_suffix" not in data["context"]
+    assert "user_task" in data["context"]
+    return {"actions": [{"intent": "Promote"}]}
+"#,
+    )
+    .unwrap();
+    let engine = PolicyEngine::default();
+    let policy = engine.compile(&root.path().join("policy.yaml")).unwrap();
+    let (mut tree, _workspace) = task();
+    tree.speculative_admission(waiting()).unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } =
+        tree.start_candidate("chance-1", json!("guess")).unwrap()
+    else {
+        unreachable!()
+    };
+    tree.chances.get_mut("chance-1").unwrap().speculation_started_at_ms = Some(100);
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "m1".into(),
+        action_kind: ActionKind::ModelInference,
+        parent_action_id: None,
+        name: "model_inference".into(),
+        arguments: json!({}),
+        checkpoint: None,
+        timestamp_ms: 105,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "m1".into(),
+        action_kind: ActionKind::ModelInference,
+        status: ActionStatus::Succeeded,
+        result: json!({"content": "inspecting", "tool_calls": [{"name": "read", "arguments": {"path": "a.rs"}}]}),
+        evidence: None,
+        timestamp_ms: 110,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "t1".into(),
+        action_kind: ActionKind::ToolExecution,
+        parent_action_id: Some("m1".into()),
+        name: "read".into(),
+        arguments: json!({"path": "a.rs"}),
+        checkpoint: None,
+        timestamp_ms: 115,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "t1".into(),
+        action_kind: ActionKind::ToolExecution,
+        status: ActionStatus::Succeeded,
+        result: json!({
+            "tool_name": "read",
+            "arguments": {"path": "a.rs"},
+            "content": "fn main() {}",
+            "is_error": false,
+            "exit_code": 0,
+        }),
+        evidence: None,
+        timestamp_ms: 120,
+    })
+    .unwrap();
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "t2".into(),
+        action_kind: ActionKind::ToolExecution,
+        parent_action_id: Some("m1".into()),
+        name: "bash".into(),
+        arguments: json!({"command": "cargo test"}),
+        checkpoint: None,
+        timestamp_ms: 125,
+    })
+    .unwrap();
+
+    let input = SpeculationCoordinator::prepare_disposition(
+        &policy,
+        &tree,
+        &branch_id,
+        tree.branch_proposal(&branch_id).unwrap(),
+        "op",
+        &json!({}),
+        &json!({}),
+        None,
+    )
+    .unwrap();
+    let result = SpeculationCoordinator::default()
+        .perform_disposition(&policy, &engine, input)
+        .unwrap();
+    assert!(result.compatible);
+}
+
+#[test]
+fn context_whitelist_rejects_disallowed_inputs_and_decouples_dispose_from_predict() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def decide(data, *, policy_config, capabilities):
+    return {"mode": "allow"}
+def dispose(data, *, policy_config, capabilities):
+    assert isinstance(data["context"]["history"], list)
+    return {"actions": [{"intent": "Promote"}]}
+"#,
+    )
+    .unwrap();
+    let engine = PolicyEngine::default();
+
+    // Disallowed optional input on effect must fail at compile time.
+    std::fs::write(
+        root.path().join("bad.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 2}
+rebalance: false
+rules:
+  - name: default
+    admit: {include: []}
+    extent: {max_steps: 1}
+    predict: {draft: {thinking: low}}
+    effect: {file: decisions.py, function: decide, inputs: [context.authority_suffix]}
+    match: {exact: tool_output}
+    dispose: promote_or_discard
+"#,
+    )
+    .unwrap();
+    assert!(engine.compile(&root.path().join("bad.yaml")).is_err());
+
+    // Dispose declaring context.history works even when predict is declarative draft.
+    std::fs::write(
+        root.path().join("good.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 2}
+rebalance: false
+rules:
+  - name: default
+    admit: {include: []}
+    extent: {max_steps: 1}
+    predict: {draft: {thinking: low}}
+    effect: allow
+    match: {exact: tool_output}
+    dispose: {file: decisions.py, function: dispose, inputs: [context.history]}
+"#,
+    )
+    .unwrap();
+    let policy = engine.compile(&root.path().join("good.yaml")).unwrap();
+    let (mut tree, _workspace) = task();
+    tree.speculative_admission(waiting()).unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } =
+        tree.start_candidate("chance-1", json!("guess")).unwrap()
+    else {
+        unreachable!()
+    };
+    let input = SpeculationCoordinator::prepare_disposition(
+        &policy,
+        &tree,
+        &branch_id,
+        tree.branch_proposal(&branch_id).unwrap(),
+        "op",
+        &json!({}),
+        &json!({}),
+        Some("accepted"),
+    )
+    .unwrap();
+    let result = SpeculationCoordinator::default()
+        .perform_disposition(&policy, &engine, input)
+        .unwrap();
+    assert_eq!(result.intent, DispositionIntent::Promote { notification: None });
 }

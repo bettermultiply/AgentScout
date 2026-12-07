@@ -7,7 +7,7 @@ def check_example_tool(data, *, policy_config, capabilities):
         op = data["op"]
         if op["kind"] in ("read", "ls", "find", "grep"):
             return True
-        command = data["contract_context"].get("arguments", {}).get("command", "")
+        command = (op.get("arguments") or {}).get("command", "")
         return op["kind"] == "bash" and (
             re.fullmatch(r"sleep [0-9]{1,2}(?:\.[0-9]+)?; printf '(?:example|true|false|different)'", command) is not None
             or command == "sleep 6; python3 -c 'import secrets; print(secrets.choice([\"example\", \"true\", \"false\"]), end=\"\")'"

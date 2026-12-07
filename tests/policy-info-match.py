@@ -121,20 +121,22 @@ class CodingPolicyTests(unittest.TestCase):
         return self.decisions[entry](data, policy_config=config or {}, capabilities=capabilities or {})
 
     def predict(self, history=(), chance=MODEL, *, process=None, config=None, reply=None, state=None):
-        return self.decide('predict', {'history': history, 'chance_context': chance,
-                                      'process_context': process or {}, 'policy_state': state or {}},
+        return self.decide('predict', {'chance': chance, 'assumption_set': [],
+                                      'context': {**(process or {}), 'history': history, 'policy_state': state or {}}},
                            config=config, capabilities=FakeModel(reply) if reply is not None else None)
 
     def extent(self, *, next_action=MODEL, completed=(), steps=1, **facts):
-        return self.decide('extent', {'process_state': {
-            'steps_completed': steps, 'phase': next_action['kind'],
-            'semantic_facts': {'next_action': next_action, **facts},
-            'result_facts': {'completed_tools': completed},
-        }})
+        return self.decide('extent', {
+            'progress': {'steps_completed': steps, 'phase': next_action['kind']},
+            'context': {
+                'semantic_facts': {'next_action': next_action, **facts},
+                'result_facts': {'completed_tools': completed},
+            },
+        })
 
     def match(self, proposal, outcome, *, capabilities=None, **context):
         return self.decide('match_proposal', {'proposal': proposal, 'evidence': {'outcome': outcome},
-                                              'match_context': context}, capabilities=capabilities)
+                                              'context': context}, capabilities=capabilities)
 
     def dispose(self, resolution, *, config=None, **context):
         return self.decide('dispose', {'resolution': resolution, 'context': context}, config=config)['actions']
@@ -150,7 +152,7 @@ class CodingPolicyTests(unittest.TestCase):
             ('bash', {'command': 'git push'}, 'block'),
         ):
             with self.subTest(tool=tool, arguments=arguments):
-                result = self.decide('effect', {'effect_descriptor': {'tool': tool, 'arguments': arguments}})
+                result = self.decide('effect', {'effect': {'tool': tool, 'arguments': arguments}, 'context': {}})
                 self.assertEqual(result['mode'], mode)
 
     def test_verification_admission(self):
@@ -271,7 +273,7 @@ class CodingPolicyTests(unittest.TestCase):
                                     ([wide_baseline, focused_baseline], [])):
             with self.subTest(baselines=baselines):
                 plan, = self.dispose('rejected', candidate=CANDIDATE, candidate_results=[report],
-                                     authority_history=[*baselines, EDIT, focused_run])
+                                     history=[*baselines, EDIT, focused_run])
                 self.assertEqual([r['id'] for r in plan['results']], expected)
 
     def test_baseline_runs_in_initial_filesystem_without_inheriting_the_command(self):
@@ -457,8 +459,8 @@ class CodingPolicyTests(unittest.TestCase):
             ([failed], [], {}, ['recent']),
         ):
             with self.subTest(active=active, paused=paused, context=context):
-                result = self.decide('rebalance', {'active_view': active, 'paused_view': paused,
-                                                     'scheduling_context': context},
+                result = self.decide('rebalance', {'active': active, 'paused': paused,
+                                                     'context': {'scheduling': context}},
                                      config={'max_active_candidates': 2})
                 self.assertEqual(result, [{'branch_id': branch, 'action': 'preempt'} for branch in expected])
 
@@ -493,7 +495,7 @@ class ReadonlyHandoffTests(unittest.TestCase):
             ({'blocked': 'effect_gate'}, 'compatible', 'Promote'),
         ):
             with self.subTest(status=status):
-                matched = decisions['match_readonly_handoff']({'match_context': {
+                matched = decisions['match_readonly_handoff']({'context': {
                     'candidate': {'branch': {'status': status}}, 'candidate_results': results,
                 }}, policy_config={}, capabilities={})
                 self.assertEqual(matched['verdict'], verdict)
