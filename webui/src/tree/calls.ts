@@ -17,7 +17,8 @@ export interface CallGroup {
 }
 
 export interface CallUnit {
-  model: CallGroup
+  /** Null when a model-speculation branch executes predicted tool(s) before any local model_usage. */
+  model: CallGroup | null
   tools: CallGroup[]
 }
 
@@ -70,10 +71,12 @@ export function pairCalls(calls: CallGroup[]): CallUnit[] {
     if (call.kind === 'model') {
       current = { model: call, tools: [] }
       units.push(current)
-    } else if (current) {
-      current.tools.push(call)
     } else {
-      throw new Error(`工具调用 #${call.firstSequence} 之前没有模型调用，无法配对`)
+      if (!current) {
+        current = { model: null, tools: [] }
+        units.push(current)
+      }
+      current.tools.push(call)
     }
   }
   return units

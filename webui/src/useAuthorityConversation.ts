@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { fetchRunConversation } from './api'
-import { authorityWindows, currentAuthority, type TaskState } from './fold'
+import { currentAuthority, type TaskState } from './fold'
 import type { ConversationMessage } from './types'
 import type { ConversationEntry } from './useConversation'
 import { useAppStore } from './store'
@@ -24,8 +24,9 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
   const activeRunId = useAppStore((state) => state.activeRunId)
   const activeRunLive = useAppStore((state) => state.activeRunLive)
   const versions = useAppStore((state) => state.conversationVersions)
-  const ids = authorityWindows(task).map((branch) => branch.branchId)
   const current = currentAuthority(task)
+  const currentId = current?.branchId ?? null
+  const currentVersion = activeRunLive && currentId ? versions[currentId] ?? 0 : 0
   const [data, setData] = useState<ConversationEntry['data']>(null)
   const [status, setStatus] = useState<ConversationEntry['status']>('idle')
   const [error, setError] = useState<string | null>(null)
@@ -38,28 +39,24 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
       previous.current = null
       setData(null)
     }
-    if (!activeRunId || !current || ids.length === 0) {
+    if (!activeRunId || !current || !currentId) {
       setData(null)
       setStatus('idle')
       return
     }
     let cancelled = false
     setStatus(previous.current ? 'refreshing' : 'loading')
-    Promise.all(ids.map((id) => fetchRunConversation(activeRunId, id))).then((conversations) => {
+    // The backend already reconstructs the exact fork_len-sliced ancestor chain in
+    // `inherited + messages` for the current authority branch. Fetching and concatenating
+    // retired authority branches leaks their post-fork aborted/superseded messages.
+    fetchRunConversation(activeRunId, currentId).then((conversation) => {
       if (cancelled) return
-      const inherited: ConversationMessage[] = []
-      const messages: ConversationMessage[] = []
-      let streaming = ''
-      conversations.forEach((conversation, branchIndex) => {
-        if (branchIndex === 0) inherited.push(...conversation.inherited)
-        messages.push(...conversation.messages)
-        if (branchIndex === conversations.length - 1) streaming = conversation.streaming
-      })
+      const combined = [...conversation.inherited, ...conversation.messages]
       const stablePrevious = previous.current
       const next = {
-        inherited: appendStable(stablePrevious?.inherited ?? [], inherited),
-        messages: appendStable(stablePrevious?.messages ?? [], messages),
-        streaming,
+        inherited: [],
+        messages: appendStable(stablePrevious?.messages ?? [], combined),
+        streaming: conversation.streaming,
         role: 'authority' as const,
         status: current.status,
       }
@@ -74,9 +71,9 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
       }
     })
     return () => { cancelled = true }
-    // Only observation versions and activeRunId invalidate the transcript.
+    // Only observation version of the current authority and activeRunId invalidate the transcript.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRunId, ids.join('|'), current?.branchId, activeRunLive ? ids.map((id) => versions[id] ?? 0).join('|') : ''])
+  }, [activeRunId, currentId, currentVersion])
 
-  return { branchId: current?.branchId ?? null, status, data, error }
+  return { branchId: currentId, status, data, error }
 }

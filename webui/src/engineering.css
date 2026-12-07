@@ -1015,6 +1015,18 @@ pre {
   fill: var(--bg-hover);
 }
 
+.schematic-lane-row {
+  cursor: pointer;
+}
+
+.schematic-lane-row:hover .schematic-lane-bg {
+  fill: var(--bg-hover);
+}
+
+.schematic-call {
+  cursor: pointer;
+}
+
 .schematic-toggle {
   cursor: pointer;
 }

@@ -80,13 +80,15 @@ function BranchNodeView({ data }: NodeProps<BranchFlowNode>) {
           const shape = p.shape!
           return <g key={section.id} className="tree-twig-group" data-anchor-x={shape.anchor.x} data-anchor-y={shape.anchor.y}
             data-center-x={p.x} data-center-y={p.y} data-half-width={p.width / 2}>
-            <g className="tree-twig-target" {...callTarget(section.twig)}>
-              <path className="tree-twig-visual" data-length={shape.length} d={shape.outline!.d} />
-              <circle className="tree-twig-visual" cx={shape.cap!.cx} cy={shape.cap!.cy} r={shape.cap!.r} />
-              {section.leaves.length === 0 && <g transform={shape.transform}>
-                <circle className="tree-model-tip" cx={shape.tip.x} cy={shape.tip.y} r={shape.tipRadius} />
-              </g>}
-            </g>
+            {section.twig ? (
+              <g className="tree-twig-target" {...callTarget(section.twig)}>
+                <path className="tree-twig-visual" data-length={shape.length} d={shape.outline!.d} />
+                <circle className="tree-twig-visual" cx={shape.cap!.cx} cy={shape.cap!.cy} r={shape.cap!.r} />
+                {section.leaves.length === 0 && <g transform={shape.transform}>
+                  <circle className="tree-model-tip" cx={shape.tip.x} cy={shape.tip.y} r={shape.tipRadius} />
+                </g>}
+              </g>
+            ) : null}
             {shape.leaves.length > 0 && <g transform={shape.transform}>
               {shape.leaves.map(leaf => {
                 const tool = leaf.tool
