@@ -119,7 +119,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
         fs.mkdirSync(join(root, 'policy'));
         write('input.txt', 'fixture input');
         const config = {
-            version: 1, language: 'python', files: ['decisions.py'], fidelity: 'Best-effort', select: entry('select'), rebalance: entry('rebalance'), rules: [{name: 'bash', ...bindings}],
+            version: 1, language: 'python', files: ['decisions.py'], select: entry('select'), rebalance: entry('rebalance'), rules: [{name: 'bash', ...bindings}],
             ...(nativeModels ? {metrics: ['action_counts', 'action_writes']} : {}),
             policy_model_grant: { decisions: ['predict', 'match', 'extent'], models: [`${provider}/policy`], max_requests: 1, timeout_ms: 10000 },
         };

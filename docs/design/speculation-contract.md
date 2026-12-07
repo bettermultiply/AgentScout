@@ -17,7 +17,7 @@ Contract 围绕三个核心约束建立跨层语义对齐：
 
 Contract 通过受限入口而非文档自律发挥约束力，运行过程分为**启动/创建期静态校验**与**运行期操作闭环**：
 
-1. **静态准入校验（一次性）**：Policy 加载及任务创建时，Policy Engine 联合 Runtime 能力声明校验决策表达、组合规则及 Fidelity 上界。通过后方建立受管状态；不兼容则拒绝或按声明降级。
+1. **静态准入校验（一次性）**：Policy 加载及任务创建时，Policy Engine 联合 Runtime 能力声明校验决策表达与组合规则。通过后方建立受管状态；不兼容则拒绝或按声明降级。
 2. **运行期闭环（每次操作）**：
    - Policy 产出推进或处置决策 → control plane 校验树状态合法性并形成语义操作；
    - Runtime 经 runtime proxy 接收并落实环境或效果约束，返回真实结果与异步事件；
@@ -29,6 +29,6 @@ Contract 通过受限入口而非文档自律发挥约束力，运行过程分�
 
 - [control plane 设计](control-plane.md)：control plane 如何落实契约校验与编排
 - [runtime proxy 契约设计](runtime-adapter-contract.md)：能力声明、操作契约与隔离验证细则
-- [Policy Decisions 设计](policy-decisions.md)：九类决策面与 Fidelity 导出契约
+- [Policy Decisions 设计](policy-decisions.md)：九类决策面
 - [Branch 语义设计](branch-semantics.md)：Branch 生命周期与失败收敛语义
 - [效果管理设计](effect-management.md)：状态域分类与效果纪律

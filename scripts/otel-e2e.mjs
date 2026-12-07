@@ -50,7 +50,7 @@ function writePolicy(root, speculation) {
     };
     fs.writeFileSync(join(root,'policy/decisions.py'), Object.entries(expressions).map(([name,expr]) => `def ${name}(data, *, policy_config, capabilities):\n    return ${expr}\n`).join(''));
     const policy = join(root,'policy/policy.yaml');
-    fs.writeFileSync(policy, encode({version:1, language:'python', files:['decisions.py'], fidelity:'Best-effort', select:entry('select'), rebalance:entry('rebalance'), rules:[{name:'edit', ...bindings}]}));
+    fs.writeFileSync(policy, encode({version:1, language:'python', files:['decisions.py'], select:entry('select'), rebalance:entry('rebalance'), rules:[{name:'edit', ...bindings}]}));
     return policy;
 }
 async function readSse(url, runId, count, lastId) {

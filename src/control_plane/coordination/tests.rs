@@ -104,7 +104,7 @@ def select(data, *, policy_config, capabilities):
         ("{max_active_candidates: 3, order: fifo}", vec!["chance-session-2", "chance-session-3"]),
         ("{file: decisions.py, function: select, max_active_candidates: 2}", vec!["chance-session-10"]),
     ] {
-        std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nfidelity: Best-effort\nselect: {select}\nrebalance: {{file: decisions.py, function: rebalance}}\nrules: []\n")).unwrap();
+        std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nselect: {select}\nrebalance: {{file: decisions.py, function: rebalance}}\nrules: []\n")).unwrap();
         let policy = compiler.compile(&path).unwrap();
         let engine = if select.contains("function") {
             &compiler
@@ -1058,7 +1058,6 @@ fn dispose_receives_authority_outcome_without_replacing_match_evidence() {
 version: 1
 language: python
 files: [decisions.py]
-fidelity: Best-effort
 select: {file: decisions.py, function: unused}
 rebalance: {file: decisions.py, function: unused}
 rules:
@@ -1129,7 +1128,6 @@ fn match_decides_without_the_run_history_that_only_dispose_reads() {
 version: 1
 language: python
 files: [decisions.py]
-fidelity: Best-effort
 select: {file: decisions.py, function: unused}
 rebalance: {file: decisions.py, function: unused}
 rules:

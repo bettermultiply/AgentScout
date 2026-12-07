@@ -98,7 +98,7 @@ Proposal = {
 |---|---|
 | `launch: eager`（默认） | 选中后立即放行真实调用，不等待 `predict` |
 | `launch: lazy` | 候选先行；无候选或候选全部淘汰后放行原真实调用一次 |
-| `launch: absent` | 始终不放行原调用（无法满足 `Trajectory-equivalent`，加载时拒绝该组合） |
+| `launch: absent` | 始终不放行原调用 |
 
 自定义 `launch(input) -> bool` 返回 `false` 表示暂不放行，不等同于 `absent`。当真实来源为系统外输入（用户/环境）时，`eager`/`lazy` 语义对应“照常等待”或“必要时才等待”。
 
@@ -129,7 +129,7 @@ effect:
   - `match: { exact: tool_output }`：比对 `payload` 与真实 `evidence.payload` / `outcome`。有错判 `incompatible`，缺依据判 `indeterminate`。
 - **自定义函数**：`match(proposal, evidence, match_context) -> { verdict: compatible | incompatible | indeterminate | error, score?, details? }`。既可结合返回的真实结果比对兼容性，也可在无真实结果返回的跳过 / L3 路径（如 `launch: lazy` / `absent`）中作为 validator 直接裁决候选是否可接受。
 
-`score` 仅用于同一 Chance 相同匹配规则内的兼容/可接受阈值判定或排序，不得跨 matcher 比较；`indeterminate` 与 `error` 严禁静默当作 `compatible`；放宽匹配规则或仅由 validator 裁决不能静默应用于声明为 `Trajectory-equivalent` 的策略。
+`score` 仅用于同一 Chance 相同匹配规则内的兼容/可接受阈值判定或排序，不得跨 matcher 比较；`indeterminate` 与 `error` 严禁静默当作 `compatible`。
 
 ### 2.7 `dispose` - 处置投机工作
 
@@ -186,19 +186,15 @@ rebalance(active_view, paused_view, scheduling_context) -> ordered actions[(Bran
   - 任一祖先 Proposal 被否定或因用户输入前提变更（如中止原操作）而失效时，所有依赖它的后续分支及其子树立即剪枝清理。
 - **用户输入传播**：普通输入与用户中断沿当前权威主线广播至全部活跃后代；输入传播不赋予候选输出或交互通道，未受前提变化影响的分支不受影响。
 
-## 5. Fidelity 是导出契约
-
-Fidelity 不是独立 Decision，而是由 `launch`、真实结果权威性、`match` 宽松度、`effect` 提前释放、`dispose` 有损处置及预测退化共同导出的系统承诺，按强弱分为 **Trajectory-equivalent**、**Outcome-equivalent**、**Bounded-degradation** 与 **Best-effort**。control plane 在加载期校核策略组合的 Fidelity 上界（超出声明即拒绝或降级），运行期通过 shadow 等审计验证实际达成（见 [runtime proxy 契约设计](runtime-adapter-contract.md)）。
-
-## 6. Policy 与 Mechanism 的边界（不变量）
+## 5. Policy 与 Mechanism 的边界（不变量）
 
 - **数据隔离**：每类 Decision 只能读取规范输入的只读投影与授权模型能力，不可访问控制面可变状态。
 - **由 Mechanism 强制落实（Policy 不可自定义或绕过）**：
   1. Branch 生命周期转换、`AssumptionSet` 传播及“非空假设数据不得进入权威上下文”；
   2. single-winner、分支隔离、受控信息流、效果阻塞、commit barrier 与 obligation 边界；
   3. 待选集合维护、硬约束复核、预算限额、抢占清理与成本记账；
-  4. Speculation Contract 与 Fidelity 的加载期检查和运行期兑现。
+  4. Speculation Contract 的加载期检查和运行期兑现。
 
-## 7. 扩展规则
+## 6. 扩展规则
 
-九类 Decision 构成当前完整基础决策面。新增 Decision 必须证明其解决了独立策略问题、明确输入输出与阶段归属，且不破坏 Branch 生命周期、single-winner、`AssumptionSet` 与清理契约；否则应归为既有决策的参数、实现或优化（如 `breadth`、嵌套 `depth` 与 Fidelity）。
+九类 Decision 构成当前完整基础决策面。新增 Decision 必须证明其解决了独立策略问题、明确输入输出与阶段归属，且不破坏 Branch 生命周期、single-winner、`AssumptionSet` 与清理契约；否则应归为既有决策的参数、实现或优化（如 `breadth`、嵌套 `depth`）。

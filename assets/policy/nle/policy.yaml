@@ -2,7 +2,6 @@ version: 1
 language: python
 files:
   - decisions.py
-fidelity: Best-effort
 runtime: nle-runtime.toml
 requires:
   runtime_features: [tool_context]

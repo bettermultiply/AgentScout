@@ -33,7 +33,7 @@ for (const scenario of ['hit', 'miss', 'bind']) test('candidate environment ' + 
         fs.writeFileSync(join(dir, 'decisions.py'), Object.entries(implementations)
             .map(([name, body]) => 'def ' + name + '(data, *, policy_config, capabilities):\n    ' + body.replace('VERDICT', hit ? 'compatible' : 'incompatible') + '\n').join('\n'));
         const policy = join(dir, 'policy.yaml');
-        fs.writeFileSync(policy, JSON.stringify({version:1, language:'python', files:['decisions.py'], fidelity:'Best-effort', select:entry('select'), rebalance:entry('rebalance'), rules:[rule]}));
+        fs.writeFileSync(policy, JSON.stringify({version:1, language:'python', files:['decisions.py'], select:entry('select'), rebalance:entry('rebalance'), rules:[rule]}));
         return policy;
     }, async (messages, _model, root, _thinking, _onAbort, observe) => {
         const result = messages.findLast(message => message.role === 'tool');
