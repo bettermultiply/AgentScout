@@ -450,29 +450,6 @@ export function latestModel(branch: BranchState): string | null {
   return branch.modelUsages.at(-1)?.model ?? null
 }
 
-export function branchTokenTotal(branch: BranchState): {
-  value: number
-  complete: boolean
-  known: boolean
-} {
-  let value = 0
-  let complete = true
-  let known = false
-  for (const usage of branch.modelUsages) {
-    if (usage.total_tokens !== null) {
-      value += usage.total_tokens
-      known = true
-    } else if (usage.input_tokens !== null || usage.output_tokens !== null) {
-      value += (usage.input_tokens ?? 0) + (usage.output_tokens ?? 0)
-      known = true
-      complete = false
-    } else {
-      complete = false
-    }
-  }
-  return { value, complete: complete && known, known }
-}
-
 export function blockedReasonLabel(reason: BlockedReason): string {
   switch (reason) {
     case 'extent_reached':
@@ -593,23 +570,3 @@ export function runtimeStateLabel(state: RuntimeExecutionState): string {
   }
 }
 
-export function speculationKindLabel(kind: ActionKind | null): string {
-  switch (kind) {
-    case 'tool_execution':
-      return '工具执行'
-    case 'model_inference':
-      return '模型推理'
-    case 'start_subagent':
-      return '启动 sub-agent'
-    case 'send_message':
-      return '发送消息'
-    case 'wait':
-      return '等待'
-    case 'finish':
-      return '结束'
-    case 'other':
-      return '其他'
-    default:
-      return '未上报'
-  }
-}

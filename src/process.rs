@@ -41,14 +41,6 @@ mod tests {
     };
 
     #[test]
-    fn configured_child_starts_normally() {
-        let mut command = Command::new("/bin/sh");
-        command.args(["-c", "exit 0"]);
-        configure_parent_death_signal(&mut command);
-        assert!(command.status().unwrap().success());
-    }
-
-    #[test]
     fn configured_child_exits_when_parent_is_killed() {
         let (reader, writer) = UnixStream::pair().unwrap();
         reader

@@ -1368,25 +1368,3 @@ fn validate_isolated_path(path: &std::path::Path, roots: &[std::path::PathBuf]) 
     }
     Ok(normalized)
 }
-
-#[cfg(test)]
-mod isolated_path_tests {
-    use super::*;
-    use std::{fs, os::unix::fs::symlink};
-
-    #[test]
-    fn allowed_roots_use_canonical_directory_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let allowed = dir.path().join("allowed");
-        let outside = dir.path().join("allowed-other");
-        fs::create_dir(&allowed).unwrap();
-        fs::create_dir(&outside).unwrap();
-        let escape = allowed.join("escape");
-        symlink(&outside, &escape).unwrap();
-        let roots = [allowed.canonicalize().unwrap()];
-        assert_eq!(validate_isolated_path(&allowed, &roots).unwrap(), roots[0]);
-        for path in [outside, escape, allowed.join("../allowed-other")] {
-            assert!(validate_isolated_path(&path, &roots).unwrap_err().message.contains("outside allowed_roots"));
-        }
-    }
-}

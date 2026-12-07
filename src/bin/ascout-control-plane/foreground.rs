@@ -237,9 +237,105 @@ pub fn lock_run(run_id: &str, run_dir: &Path) -> Result<fs::File, Box<dyn std::e
     Ok(run_lock)
 }
 
+fn build_agent_launch(
+    prepared: &mut Prepared,
+    capabilities: &RuntimeCapabilities,
+    socket: &Path,
+    agent: Agent,
+    pi_root: Option<&Path>,
+    pi_agent_dir: Option<&Path>,
+) -> Result<ascout::protocol::contract::AgentLaunch, Box<dyn std::error::Error>> {
+    let agent_entry = resolve_agent_entry(agent)?;
+    let mut agent_args = Vec::new();
+    if let Some(root) = pi_root {
+        agent_args.push(format!(
+            "--import={}",
+            root.join("packages/coding-agent/src/experimental/source-resolver.ts")
+                .display()
+        ));
+    }
+    agent_args.extend([
+        "--experimental-strip-types".into(),
+        agent_entry.display().to_string(),
+        socket.display().to_string(),
+        "agent".into(),
+    ]);
+    let settings = prepared.agent_settings();
+    if let Some(model) = &settings.model {
+        agent_args.extend(["--model".into(), model.clone()]);
+    }
+    if let Some(models) = &settings.models {
+        agent_args.extend(["--models".into(), models.display().to_string()]);
+    }
+    if let Some(thinking) = &settings.thinking {
+        agent_args.extend(["--thinking".into(), thinking.clone()]);
+    }
+    let node = resolve_node()?;
+    let mut env = std::collections::BTreeMap::new();
+    if let Some(pi_root) = pi_root {
+        env.insert("ASCOUT_PI_ROOT".into(), pi_root.display().to_string());
+        if let Some(directory) = pi_agent_dir {
+            let directory = directory
+                .to_str()
+                .ok_or("Pi agent directory must be UTF-8")?;
+            env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
+        }
+    }
+    prepared.bind_runtime(capabilities)?;
+    Ok(prepared.agent_launch(capabilities, node.display().to_string(), agent_args, env)?)
+}
+
+fn run_with<F>(
+    mut prepared: Prepared,
+    agent: Agent,
+    pi_root: Option<&Path>,
+    pi_agent_dir: Option<&Path>,
+    adapter_override: Option<&Path>,
+    on_handshake_shutdown: impl FnOnce(),
+    execute_fn: F,
+) -> Result<(), Box<dyn std::error::Error>>
+where
+    F: FnOnce(
+        Prepared,
+        agent::Listener,
+        &ControlSession,
+        &RuntimeCapabilities,
+        ascout::protocol::contract::AgentLaunch,
+    ) -> Result<(), Box<dyn std::error::Error>>,
+{
+    let socket = prepared.run_dir().join("agent.sock");
+    let listener = agent::Listener::bind(&socket)?;
+    let (adapter, session, capabilities) = start_adapter(
+        prepared.runtime_endpoint(),
+        prepared.runtime_config(),
+        prepared.run_dir(),
+        adapter_override,
+    )?;
+    if execution::shutdown_requested() {
+        on_handshake_shutdown();
+        return finish_adapter(
+            adapter,
+            session,
+            Err("shutdown requested during startup handshake".into()),
+        );
+    }
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        let launch = build_agent_launch(
+            &mut prepared,
+            &capabilities,
+            &socket,
+            agent,
+            pi_root,
+            pi_agent_dir,
+        )?;
+        execute_fn(prepared, listener, &session, &capabilities, launch)
+    })();
+    finish_adapter(adapter, session, result)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run_headless(
-    mut prepared: Prepared,
+    prepared: Prepared,
     ledger: Ledger,
     interface: ui::Interface,
     channel: (mpsc::Sender<coordinator::Event>, mpsc::Receiver<coordinator::Event>),
@@ -249,199 +345,78 @@ pub fn run_headless(
     system_log: &SystemLog,
     adapter_override: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let socket = prepared.run_dir().join("agent.sock");
-    let listener = agent::Listener::bind(&socket)?;
-    let (adapter, session, capabilities) = start_adapter(
-        prepared.runtime_endpoint(),
-        prepared.runtime_config(),
-        prepared.run_dir(),
+    let disconnect_ledger = ledger.clone();
+    run_with(
+        prepared,
+        agent,
+        pi_root,
+        pi_agent_dir,
         adapter_override,
-    )?;
-    if execution::shutdown_requested() {
-        ledger.disconnect_readers();
-        return finish_adapter(
-            adapter,
-            session,
-            Err("shutdown requested during startup handshake".into()),
-        );
-    }
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let agent_entry = resolve_agent_entry(agent)?;
-        let mut node_args = Vec::new();
-        if let Some(root) = pi_root {
-            node_args.push(format!(
-                "--import={}",
-                root.join("packages/coding-agent/src/experimental/source-resolver.ts")
-                    .display()
-            ));
-        }
-        node_args.push("--experimental-strip-types".into());
-        let mut agent_args = node_args;
-        agent_args.extend([
-            agent_entry.display().to_string(),
-            socket.display().to_string(),
-            "agent".into(),
-        ]);
-        let settings = prepared.agent_settings();
-        if let Some(model) = &settings.model {
-            agent_args.extend(["--model".into(), model.clone()]);
-        }
-        if let Some(models) = &settings.models {
-            agent_args.extend(["--models".into(), models.display().to_string()]);
-        }
-        if let Some(thinking) = &settings.thinking {
-            agent_args.extend(["--thinking".into(), thinking.clone()]);
-        }
-        let node = resolve_node()?;
-        let mut env = std::collections::BTreeMap::new();
-        if let Some(pi_root) = pi_root {
-            env.insert("ASCOUT_PI_ROOT".into(), pi_root.display().to_string());
-            if let Some(directory) = pi_agent_dir {
-                let directory = directory
-                    .to_str()
-                    .ok_or("Pi agent directory must be UTF-8")?;
-                env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
+        move || disconnect_ledger.disconnect_readers(),
+        move |prepared, listener, session, capabilities, launch| {
+            let (events, receiver) = channel;
+            let runtime_events = events.clone();
+            session.set_event_waker(move || {
+                let _ = runtime_events.send(coordinator::Event::Timer);
+            });
+            if execution::shutdown_requested() {
+                ledger.disconnect_readers();
+                return Err("shutdown requested before coordinator startup".into());
             }
-        }
-        prepared.bind_runtime(&capabilities)?;
-        let launch =
-            prepared.agent_launch(&capabilities, node.display().to_string(), agent_args, env)?;
-        let (events, receiver) = channel;
-        let runtime_events = events.clone();
-        session.set_event_waker(move || {
-            let _ = runtime_events.send(coordinator::Event::Timer);
-        });
-        if execution::shutdown_requested() {
-            ledger.disconnect_readers();
-            return Err("shutdown requested before coordinator startup".into());
-        }
-        let errors = coordinator::execute(
-            prepared,
-            ledger,
-            system_log,
-            &interface,
-            &session,
-            &capabilities,
-            launch,
-            &listener,
-            (events, receiver),
-            || Ok(()),
-        );
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; ").into())
-        }
-    })();
-    finish_adapter(adapter, session, result)
+            let errors = coordinator::execute(
+                prepared, ledger, system_log, &interface, session, capabilities, launch, &listener,
+                (events, receiver), || Ok(()),
+            );
+            if errors.is_empty() { Ok(()) } else { Err(errors.join("; ").into()) }
+        },
+    )
 }
 
 pub fn run(
-    mut prepared: Prepared,
+    prepared: Prepared,
     agent: Agent,
     pi_root: Option<&Path>,
     pi_agent_dir: Option<&Path>,
     system_log: &SystemLog,
     adapter_override: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let socket = prepared.run_dir().join("agent.sock");
-    let listener = agent::Listener::bind(&socket)?;
-    let (adapter, session, capabilities) = start_adapter(
-        prepared.runtime_endpoint(),
-        prepared.runtime_config(),
-        prepared.run_dir(),
+    run_with(
+        prepared,
+        agent,
+        pi_root,
+        pi_agent_dir,
         adapter_override,
-    )?;
-    if execution::shutdown_requested() {
-        return finish_adapter(
-            adapter,
-            session,
-            Err("shutdown requested during startup handshake".into()),
-        );
-    }
-    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let agent_entry = resolve_agent_entry(agent)?;
-        let mut node_args = Vec::new();
-        if let Some(root) = pi_root {
-            node_args.push(format!(
-                "--import={}",
-                root.join("packages/coding-agent/src/experimental/source-resolver.ts")
-                    .display()
-            ));
-        }
-        node_args.push("--experimental-strip-types".into());
-        let mut agent_args = node_args;
-        agent_args.extend([
-            agent_entry.display().to_string(),
-            socket.display().to_string(),
-            "agent".into(),
-        ]);
-        let settings = prepared.agent_settings();
-        if let Some(model) = &settings.model {
-            agent_args.extend(["--model".into(), model.clone()]);
-        }
-        if let Some(models) = &settings.models {
-            agent_args.extend(["--models".into(), models.display().to_string()]);
-        }
-        if let Some(thinking) = &settings.thinking {
-            agent_args.extend(["--thinking".into(), thinking.clone()]);
-        }
-        let node = resolve_node()?;
-        let mut env = std::collections::BTreeMap::new();
-        if let Some(pi_root) = pi_root {
-            env.insert("ASCOUT_PI_ROOT".into(), pi_root.display().to_string());
-            if let Some(directory) = pi_agent_dir {
-                let directory = directory
-                    .to_str()
-                    .ok_or("Pi agent directory must be UTF-8")?;
-                env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
+        || {},
+        move |prepared, listener, session, capabilities, launch| {
+            let (events, receiver) = mpsc::channel();
+            let runtime_events = events.clone();
+            session.set_event_waker(move || {
+                let _ = runtime_events.send(coordinator::Event::Timer);
+            });
+            let ledger = Ledger::open(&prepared.run_dir().join("events.jsonl"))?;
+            let projection = UiProjection::new(ledger.reader()).with_log(system_log.clone());
+            let interface = ui::Interface::new(projection.clone());
+            let ui_connection = coordinator::ui_connection(projection.clone(), events.clone());
+            let mut tui_thread = None;
+            let signals = events.clone();
+            if execution::shutdown_requested() {
+                return Err("shutdown requested before coordinator startup".into());
             }
-        }
-        prepared.bind_runtime(&capabilities)?;
-        let launch =
-            prepared.agent_launch(&capabilities, node.display().to_string(), agent_args, env)?;
-        let (events, receiver) = mpsc::channel();
-        let runtime_events = events.clone();
-        session.set_event_waker(move || {
-            let _ = runtime_events.send(coordinator::Event::Timer);
-        });
-        let run_dir = prepared.run_dir().to_path_buf();
-        let ledger = Ledger::open(&run_dir.join("events.jsonl"))?;
-        let projection = UiProjection::new(ledger.reader()).with_log(system_log.clone());
-        let interface = ui::Interface::new(projection.clone());
-        let ui_connection = coordinator::ui_connection(projection.clone(), events.clone());
-        let mut tui_thread = None;
-        let signals = events.clone();
-        if execution::shutdown_requested() {
-            return Err("shutdown requested before coordinator startup".into());
-        }
-        let errors = coordinator::execute(
-            prepared,
-            ledger,
-            system_log,
-            &interface,
-            &session,
-            &capabilities,
-            launch,
-            &listener,
-            (events, receiver),
-            || {
-                tui_thread = Some(tui::start(interface.clone(), ui_connection, projection)?);
-                Ok(execution::forward(signals)?)
-            },
-        );
-        if let Some(thread) = tui_thread {
-            let _ = thread.join();
-        }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; ").into())
-        }
-    })();
-    finish_adapter(adapter, session, result)
+            let errors = coordinator::execute(
+                prepared, ledger, system_log, &interface, session, capabilities, launch, &listener,
+                (events, receiver),
+                || {
+                    tui_thread = Some(tui::start(interface.clone(), ui_connection, projection)?);
+                    Ok(execution::forward(signals)?)
+                },
+            );
+            if let Some(thread) = tui_thread {
+                let _ = thread.join();
+            }
+            if errors.is_empty() { Ok(()) } else { Err(errors.join("; ").into()) }
+        },
+    )
 }
-
 fn finish_adapter(
     adapter: Option<std::process::Child>,
     session: ControlSession,

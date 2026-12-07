@@ -1,6 +1,6 @@
 # 文件系统 Backend 当前实现状态
 
-本文记录 `FilesystemBackend` 与环境进程实现的当前工程现状、已知偏差及复跑入口。设计契约见 [Runtime 设计](../design/runtime.md)、[Authority 物化](materialize-proposal.md)和[文件系统执行期拦截与观测](fs-intercept.md)。
+本文记录 `FilesystemBackend` 与环境进程实现的当前工程现状、已知偏差及复跑入口。设计契约见 [Runtime 设计](../design/runtime.md) 和 [文件系统执行期拦截与观测](fs-intercept.md)。
 
 ## 1. 已实现能力
 
@@ -70,8 +70,8 @@ TMPDIR=/var/tmp ASCOUT_BENCH_CASES=reflink-lower \
   ASCOUT_BENCH_ITERS=1 ASCOUT_BENCH_SIZES=100 \
   cargo run --offline --release --example fs_bench
 
-# 3. 完整特权 btrfs + 冻结回归（详见 priv-check.md）
+# 3. 完整特权 btrfs + 冻结回归（普通用户运行，脚本内部按需 sudo；支持 ASCOUT_PRIV_STATE_DIR / ASCOUT_PRIV_WORKSPACE_DIR）
 ./scripts/priv-check.sh
 ```
 
-> 注：并发执行涉及额外挂载或 btrfs 快照的测试偶尔出现 `Device or resource busy`，建议保留 `--test-threads=1`。部署挂载规划见 [部署建议](deployment.md)。
+> **部署与运行注意**：状态目录（`filesystem.state_directory`，如 `/var/lib/ascout/fs-state`）必须位于被隔离挂载点之外（启动核查 `state_directory_overlaps_mount == []`）；若 `/tmp` 为 `noexec`，请将 `TMPDIR` 设在可执行挂载且同样远离 `state_directory`。并发执行涉及额外挂载或 btrfs 快照的测试建议保留 `--test-threads=1`。

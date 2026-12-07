@@ -48,7 +48,7 @@
 - **OutcomeSlot**：真实 outcome 的投递槽位。（`branch-semantics.md` §4.1）
 - **Disposition**：`dispose` 返回的处置意图，包括 `Promote`、`Salvage`、`Yield`、`Discard`、`Compensate`。（`policy-decisions.md` §2.7）
 - **notification**：Policy 在 `Promote`/`Salvage`/`Yield` 中可选构造的非空白上下文通知文本，缺省零记录。（`agent-integration.md` §3.3）
-- **Equivalence `≈`**：判定命中的可插拔同余关系，分 L0 语法相等 / L1 语义等价 / L2 效果同余 / L3 结果可接受四层。（`../development/spec-exec-abstraction.md`）
+- **Equivalence `≈`**：判定命中的可插拔同余关系，分 L0 语法相等 / L1 语义等价 / L2 效果同余 / L3 结果可接受四层。
 - **效果域与处置动作**：效果域表示访问的对象（`fs_write`、`net_access`）；处置动作表示访问应如何处理（`allow`、`simulate`、`block`、`deny`）。命中多条规则时取最严格的动作。见[效果管理设计](effect-management.md)。
 - **Fidelity 契约**：由决策组合与 Runtime 能力导出的保真度承诺（Trajectory-equivalent / Outcome-equivalent / Bounded-degradation / Best-effort）。（`policy-decisions.md` §5）
 - **权威 session 文件**：汇总并整理为单一原生记录的权威执行历史（存在真实结果时预测后首条后续记录 `parentId` 改接真实结果 ID；无真实结果、仅由 validator 接受时保留候选原生历史）。（`agent-integration.md` §3.3）
@@ -84,7 +84,7 @@
 - **ChanceStage / AuthorityState**：前者刻画 Chance 阶段（5 态），后者刻画真实结果取得进度（4 态）。（`branch-semantics.md` §2.2）
 - **`role` / `obligation` / `capability`**：分别指 `Authority`/`Candidate` 角色、未验证前提随子树保留的提交义务，以及宿主授予的受限权限。（`branch-semantics.md` §2、§4.3、§6）
 - **Policy Decision / commit barrier / 伪装执行（`simulate`）**：分别为 9 类策略决策、效果释放屏障，以及在暂存真实请求上返回带标记模拟结果的执行方式。（`policy-decisions.md`；`effect-management.md` §2）
-- **规范化资源记账**：按“无论如何都要花 / 纯浪费 / 部分成本”三分口径记账，涵盖 token 之外的资源。（`../development/spec-exec-abstraction.md`）
-- **Shadow / Replay**：前者为投机与串行同跑用于审计校准的影子模式；后者为在独立运行中用录制输出检验系统反应的外部验证工具。（`../development/replay.md`）
+- **规范化资源记账**：按“无论如何都要花 / 纯浪费 / 部分成本”三分口径记账，涵盖 token 之外的资源。
+- **Shadow / Replay**：前者为投机与串行同跑用于审计校准的影子模式；后者为在独立运行中用录制输出检验系统反应的外部验证工具。（`../../tools/replay/README.md`）
 - **透明嵌套 / 反射 gating / Speculation Contract**：分别为实例同构无感知嵌套、Policy 读取客观成本事实自主门控，以及三侧语义对齐契约。（`speculation-contract.md`）
 - **范围决策（engine plane 排除）**：仅强制要求 Agent Boundary 与 Isolation Boundary；推理引擎内部 KV cache / partial-token 调度不在当前范围。（`speculation-decisions.md` D-013/D-024）

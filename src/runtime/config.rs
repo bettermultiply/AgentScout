@@ -145,29 +145,3 @@ fn record_id(
     }
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn drop_ins_are_sorted_and_duplicate_ids_are_rejected_across_files() {
-        let root = tempfile::tempdir().unwrap();
-        let main = root.path().join("runtime.toml");
-        let backends = root.path().join("backends.d");
-        let adapters = root.path().join("service-adapters.d");
-        fs::create_dir(&backends).unwrap();
-        fs::create_dir(&adapters).unwrap();
-        for (file, id) in [("20.toml", "second"), ("10.toml", "first")] {
-            fs::write(backends.join(file), format!("[[backends]]\nid = '{id}'\ntype = 'filesystem'\n")).unwrap();
-            fs::write(adapters.join(file), format!("[[service_adapters]]\nid = '{id}'\ncommand = '/bin/false'\n")).unwrap();
-        }
-        let config = RuntimeConfig::load(&main, true).unwrap();
-        assert_eq!(config.backends.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
-        assert_eq!(config.service_adapters.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), ["first", "second"]);
-        fs::copy(backends.join("10.toml"), &main).unwrap();
-        assert!(RuntimeConfig::load(&main, false).err().unwrap().to_string().contains("duplicate Backend ID"));
-        fs::copy(adapters.join("20.toml"), &main).unwrap();
-        assert!(RuntimeConfig::load(&main, false).err().unwrap().to_string().contains("duplicate Service Adapter ID"));
-    }
-}

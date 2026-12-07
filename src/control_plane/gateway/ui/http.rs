@@ -180,15 +180,7 @@ fn serve<H: RunHost>(
             reply(stream, "200 OK", "text/css; charset=utf-8", assets.app_css)
         }
         ["GET", "/favicon.svg", _] => reply(stream, "200 OK", "image/svg+xml", assets.favicon_svg),
-        ["GET", "/api/runs", _] => match run_host.list_runs() {
-            Ok(runs) => reply(
-                stream,
-                "200 OK",
-                "application/json",
-                &serde_json::to_vec(&runs)?,
-            ),
-            Err(error) => reply_history_error(stream, error),
-        },
+        ["GET", "/api/runs", _] => reply_json_result(stream, run_host.list_runs()),
         ["POST", "/api/runs", _] => {
             serve_create_run(stream, run_host, http_host, get, bytes, header_end)
         }
@@ -204,12 +196,7 @@ fn serve<H: RunHost>(
         ),
         ["POST", path, _] if path.starts_with("/api/runs/") && path.ends_with("/request") => {
             let segment = &path["/api/runs/".len()..path.len() - "/request".len()];
-            let Some(run_id) = decode_segment(segment) else {
-                return reply(stream, "400 Bad Request", "text/plain", b"Invalid run id");
-            };
-            if let Err(error) = HistoryStore::validate_run_id(&run_id) {
-                return reply_history_error(stream, error);
-            }
+            let Some(run_id) = parse_run_id(stream, segment)? else { return Ok(()); };
             serve_api_request(
                 stream,
                 run_host,
@@ -224,6 +211,28 @@ fn serve<H: RunHost>(
     }
 }
 
+fn parse_run_id(stream: &mut TcpStream, segment: &str) -> io::Result<Option<String>> {
+    let Some(run_id) = decode_segment(segment) else {
+        reply(stream, "400 Bad Request", "text/plain", b"Invalid run id")?;
+        return Ok(None);
+    };
+    if let Err(error) = HistoryStore::validate_run_id(&run_id) {
+        reply_history_error(stream, error)?;
+        return Ok(None);
+    }
+    Ok(Some(run_id))
+}
+
+fn reply_json_result<T: serde::Serialize>(
+    stream: &mut TcpStream,
+    result: Result<T, HistoryError>,
+) -> io::Result<()> {
+    match result {
+        Ok(value) => reply(stream, "200 OK", "application/json", &serde_json::to_vec(&value)?),
+        Err(error) => reply_history_error(stream, error),
+    }
+}
+
 fn serve_run_get<H: RunHost>(
     stream: &mut TcpStream,
     run_host: &H,
@@ -231,17 +240,10 @@ fn serve_run_get<H: RunHost>(
     rest_with_query: &str,
     last_event_id: Option<&str>,
 ) -> io::Result<()> {
-    let (rest, query) = rest_with_query
-        .split_once('?')
-        .unwrap_or((rest_with_query, ""));
+    let (rest, query) = rest_with_query.split_once('?').unwrap_or((rest_with_query, ""));
 
     if let Some(run_segment) = rest.strip_suffix("/state-event-set") {
-        let Some(run_id) = decode_segment(run_segment) else {
-            return reply(stream, "400 Bad Request", "text/plain", b"Invalid run id");
-        };
-        if let Err(error) = HistoryStore::validate_run_id(&run_id) {
-            return reply_history_error(stream, error);
-        }
+        let Some(run_id) = parse_run_id(stream, run_segment)? else { return Ok(()); };
         let task_id = if query.is_empty() {
             None
         } else if let Some(raw_task) = query.strip_prefix("task_id=") {
@@ -250,31 +252,13 @@ fn serve_run_get<H: RunHost>(
             };
             Some(decoded)
         } else {
-            return reply(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                b"Unsupported query parameter",
-            );
+            return reply(stream, "400 Bad Request", "text/plain", b"Unsupported query parameter");
         };
-        return match run_host.state_event_set(&run_id, task_id.as_deref()) {
-            Ok(set) => reply(
-                stream,
-                "200 OK",
-                "application/json",
-                &serde_json::to_vec(&set)?,
-            ),
-            Err(error) => reply_history_error(stream, error),
-        };
+        return reply_json_result(stream, run_host.state_event_set(&run_id, task_id.as_deref()));
     }
 
     if let Some(run_segment) = rest.strip_suffix("/events") {
-        let Some(run_id) = decode_segment(run_segment) else {
-            return reply(stream, "400 Bad Request", "text/plain", b"Invalid run id");
-        };
-        if let Err(error) = HistoryStore::validate_run_id(&run_id) {
-            return reply_history_error(stream, error);
-        }
+        let Some(run_id) = parse_run_id(stream, run_segment)? else { return Ok(()); };
         let Some(reader) = run_host.live_projection(&run_id) else {
             return reply(stream, "409 Conflict", "text/plain", b"Run is not active");
         };
@@ -285,21 +269,8 @@ fn serve_run_get<H: RunHost>(
         if !query.is_empty() {
             return reply(stream, "400 Bad Request", "text/plain", b"Unexpected query");
         }
-        let Some(run_id) = decode_segment(run_segment) else {
-            return reply(stream, "400 Bad Request", "text/plain", b"Invalid run id");
-        };
-        if let Err(error) = HistoryStore::validate_run_id(&run_id) {
-            return reply_history_error(stream, error);
-        }
-        return match run_host.input_status(&run_id) {
-            Ok(status) => reply(
-                stream,
-                "200 OK",
-                "application/json",
-                &serde_json::to_vec(&status)?,
-            ),
-            Err(error) => reply_history_error(stream, error),
-        };
+        let Some(run_id) = parse_run_id(stream, run_segment)? else { return Ok(()); };
+        return reply_json_result(stream, run_host.input_status(&run_id));
     }
 
     if let Some(without_tail) = rest.strip_suffix("/conversation")
@@ -308,34 +279,15 @@ fn serve_run_get<H: RunHost>(
         if !query.is_empty() {
             return reply(stream, "400 Bad Request", "text/plain", b"Unexpected query");
         }
-        let Some(run_id) = decode_segment(run_segment) else {
-            return reply(stream, "400 Bad Request", "text/plain", b"Invalid run id");
-        };
-        if let Err(error) = HistoryStore::validate_run_id(&run_id) {
-            return reply_history_error(stream, error);
-        }
+        let Some(run_id) = parse_run_id(stream, run_segment)? else { return Ok(()); };
         let Some(branch_id) = decode_segment(branch_segment) else {
-            return reply(
-                stream,
-                "400 Bad Request",
-                "text/plain",
-                b"Invalid Branch id",
-            );
+            return reply(stream, "400 Bad Request", "text/plain", b"Invalid Branch id");
         };
-        return match run_host.conversation(&run_id, &branch_id) {
-            Ok(conversation) => reply(
-                stream,
-                "200 OK",
-                "application/json",
-                &serde_json::to_vec(&conversation)?,
-            ),
-            Err(error) => reply_history_error(stream, error),
-        };
+        return reply_json_result(stream, run_host.conversation(&run_id, &branch_id));
     }
 
     reply(stream, "404 Not Found", "text/plain", b"Not found")
 }
-
 fn serve_observation_events(
     stream: &mut TcpStream,
     reader: &UiProjection,

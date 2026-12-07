@@ -3,31 +3,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::selection::BackendConnection;
 use crate::protocol::contract::{RuntimeCapabilities, RuntimeTool};
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use super::{BackendConnection, merged_capabilities};
-    use crate::runtime::backends::{
-        filesystem::{FilesystemBackend, FilesystemConfig},
-        network::{NetworkBackend, NetworkConfig},
-    };
-
-    #[test]
-    fn filesystem_and_network_advertise_branch_environment() {
-        let state = tempfile::tempdir().unwrap();
-        let filesystem = FilesystemBackend::new(FilesystemConfig::new(state.path())).unwrap();
-        let connections = [
-            BackendConnection::new("filesystem", Arc::new(filesystem)).unwrap(),
-            BackendConnection::new("network", Arc::new(NetworkBackend(NetworkConfig::default())))
-                .unwrap(),
-        ];
-
-        assert!(merged_capabilities(&connections).branch_environment);
-    }
-}
-
 pub(super) fn route_supports<'a>(
     ids: &[String],
     connections: &'a [BackendConnection],

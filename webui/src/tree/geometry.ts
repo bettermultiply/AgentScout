@@ -317,8 +317,6 @@ export function cachedLayoutTree(task: TaskState, tuning: TreeTuning = DEFAULT_T
   return activeTreeLayouts.layout(task, tuning, options)
 }
 export function clearCachedTreeLayout() { activeTreeLayouts.clear() }
-export function treeLayoutStats(): TreeLayoutStats { return { ...activeTreeLayouts.stats } }
-
 function withCalls(g: BranchGeometry, calls: CallGroup[]): BranchGeometry {
   if (g.calls.length === calls.length && g.calls.every((call, i) => call.events[0] === calls[i].events[0])) return g
   const byId = new Map(calls.map(call => [call.id, call]))
