@@ -344,7 +344,7 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                                 "incompatible"
                             }
                             .into(),
-                            validated_at_ms: Some(3),
+                            validated_at_ms: Some(3), validation_duration_ms: None,
                             intent: DispositionIntent::LegacyPromote { notification: None },
                             audit: None,
                         })),
@@ -858,7 +858,7 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
             Ok(ControlResult::Validation(ValidationOutcome {
                 compatible: true,
                 verdict: "compatible".into(),
-                validated_at_ms: Some(123),
+                validated_at_ms: Some(123), validation_duration_ms: None,
                 intent: DispositionIntent::LegacyPromote { notification: None },
                 audit: None,
             })),
@@ -901,7 +901,7 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
                 Ok(ControlResult::Validation(ValidationOutcome {
                     compatible: true,
                     verdict: "compatible".into(),
-                    validated_at_ms: Some(123),
+                    validated_at_ms: Some(123), validation_duration_ms: None,
                     intent: DispositionIntent::LegacyPromote { notification: Some("Policy text".into()) },
                     audit: None,
                 })),

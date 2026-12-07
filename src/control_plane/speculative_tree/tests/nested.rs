@@ -188,7 +188,7 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
             Ok(ControlResult::Validation(ValidationOutcome {
                 compatible: true,
                 verdict: "compatible".into(),
-                validated_at_ms: Some(123),
+                validated_at_ms: Some(123), validation_duration_ms: None,
                 intent: DispositionIntent::LegacyPromote { notification: None },
                 audit: None,
             })),
@@ -307,7 +307,7 @@ fn park_transfer(
             Ok(ControlResult::Validation(ValidationOutcome {
                 compatible: true,
                 verdict: "compatible".into(),
-                validated_at_ms: Some(cutoff),
+                validated_at_ms: Some(cutoff), validation_duration_ms: None,
                 intent,
                 audit: None,
             })),
@@ -460,7 +460,7 @@ fn yielded_candidate_reattaches_twice_and_discards_on_mismatch() {
             json!({"id":id,"files":[],"notification":id})
         }).collect::<Vec<_>>();
         let delivery = tree.complete_work(validate, Ok(ControlResult::Validation(ValidationOutcome {
-            compatible:false, verdict:"incompatible".into(), validated_at_ms:None, audit:None,
+            compatible:false, verdict:"incompatible".into(), validated_at_ms:None, validation_duration_ms: None, audit:None,
             intent:DispositionIntent::Yield(partial_disposition(json!({"results":results}))),
         }))).unwrap();
         assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::ResolvePending { outcome:Some(outcome), .. }
@@ -476,7 +476,7 @@ fn yielded_candidate_reattaches_twice_and_discards_on_mismatch() {
     tree.change_authority_state(&current, AuthorityState::Arrived).unwrap();
     let validate = work_matching(&mut tree, |op| matches!(op, ControlOperation::Validate(branch) if branch == &candidate));
     tree.complete_work(validate, Ok(ControlResult::Validation(ValidationOutcome {
-        compatible:false, verdict:"discard".into(), validated_at_ms:None, audit:None, intent:DispositionIntent::Discard,
+        compatible:false, verdict:"discard".into(), validated_at_ms:None, validation_duration_ms: None, audit:None, intent:DispositionIntent::Discard,
     }))).unwrap();
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
     assert_eq!(tree.branches[&child].status, BranchStatus::Discarded);
@@ -683,7 +683,7 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
     let delivery = tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
-        validated_at_ms: None,
+        validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield", "results":[]}))),
         audit: None,
     }))).unwrap();
@@ -724,7 +724,7 @@ fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
-        validated_at_ms: None,
+        validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Yield(partial_disposition(json!({"intent": "Yield", "results": []}))),
         audit: None,
     }))).unwrap();
@@ -784,7 +784,7 @@ fn check_stopped_yield_batch(finishing: bool) {
     let delivery = tree.complete_work(actions.operations[0].0, Ok(ControlResult::Validation(ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
-        validated_at_ms: None,
+        validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage", "results":[{"id":"first", "files":[], "notification":"first output"}]}))),
         audit: None,
     }))).unwrap();
@@ -801,7 +801,7 @@ fn check_stopped_yield_batch(finishing: bool) {
     let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
-        validated_at_ms: None,
+        validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage", "results":[
             {"id":"first", "files":[], "notification":"Tool reference\nfirst\noutput"},
             {"id":"second", "files":[], "notification":"Tool reference\nsecond…"},
@@ -857,7 +857,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
-        validated_at_ms: None,
+        validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield", "results":[{"id":"read", "files":[], "notification":"new output"}]}))),
         audit: None,
     }))).unwrap();

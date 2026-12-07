@@ -524,6 +524,7 @@ impl SpeculationCoordinator {
                 compatible: false,
                 verdict: "incompatible".into(),
                 validated_at_ms: None,
+                validation_duration_ms: None,
                 intent: DispositionIntent::Discard,
                 audit: None,
             })));
@@ -1346,7 +1347,8 @@ impl SpeculationCoordinator {
             results,
             tool_reuse,
         } = input;
-        // Capture the validation timestamp before Match or Dispose is invoked.
+        // Capture the validation timestamp and monotonic start before Match or Dispose is invoked.
+        let validation_started = Instant::now();
         let validated_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -1432,10 +1434,12 @@ impl SpeculationCoordinator {
                 "reply_chars": result["details"]["audit_reply_chars"],
             })
         });
+        let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
         Ok(ValidationOutcome {
             compatible: accepted && (full || partial.is_some()),
             verdict,
             validated_at_ms,
+            validation_duration_ms,
             intent,
             audit,
         })

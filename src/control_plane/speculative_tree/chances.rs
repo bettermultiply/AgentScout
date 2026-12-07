@@ -78,6 +78,7 @@ impl SpeculativeTree {
                     requested_at,
                     deadline_at: requested_at + COMMAND_TIMEOUT_MS,
                 }),
+                timing: ChanceTiming::admitted(std::time::Instant::now()),
             },
         );
         self.epoch += 1;
@@ -159,6 +160,7 @@ impl SpeculativeTree {
                 reason: Some(reason.into()),
                 validation_id,
             });
+        self.maybe_settle_not_selected(chance_id)?;
         Ok(())
     }
 
@@ -172,6 +174,9 @@ impl SpeculativeTree {
         }
         let chance = self.chance_mut(chance_id)?;
         chance.authority = state;
+        if state == AuthorityState::Arrived {
+            chance.timing.begin_resolve_wait(std::time::Instant::now());
+        }
         self.epoch += 1;
         self.observe(ObservationContent::AuthorityStateChanged {
                 chance_id: chance_id.into(),
