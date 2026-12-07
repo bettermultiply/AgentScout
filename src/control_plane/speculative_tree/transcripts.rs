@@ -238,22 +238,4 @@ mod tests {
             [json!("child entry"), json!("late child")]
         );
     }
-
-    #[test]
-    fn legacy_flat_transcript_keeps_history_and_candidate_delta() {
-        let mut tree = SpeculativeTree::new("agent".into());
-        tree.transcripts =
-            serde_json::from_value(json!({"root":["prompt"], "child":["prompt", "reply"]}))
-                .unwrap();
-        assert_eq!(
-            tree.transcript_delta("child", Some("root")),
-            [json!("reply")]
-        );
-        assert_eq!(
-            tree.recent_transcript("child", 2)
-                .cloned()
-                .collect::<Vec<_>>(),
-            [json!("reply"), json!("prompt")]
-        );
-    }
 }

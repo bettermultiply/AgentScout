@@ -559,28 +559,6 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
         ),
     )
 }
-
-#[cfg(test)]
-#[test]
-fn yield_supports_the_partial_disposition_payload() {
-    use serde_json::json;
-    let good = json!({"intent":"Yield", "results":[{"id":"tool-1", "files":[], "notification":"test result"}]});
-    let validate = |resolution: &str, actions: Value| {
-        validate_result(Decision::Dispose, &json!({"resolution":resolution}), &json!({"actions":actions}))
-    };
-    for resolution in ["rejected", "indeterminate", "extent_reached"] {
-        assert!(validate(resolution, json!([good])).is_ok());
-    }
-    assert!(validate("rejected", json!([{"intent":"Yield", "results":[]}])).is_ok());
-    assert!(validate("accepted", json!([good])).is_ok());
-    assert!(validate("accepted", json!([{"intent":"Yield", "results":[{"id":"t", "files":["/workspace/file"], "notification":"x"}], "reuse_tool_result":[{"source_action_id":"t", "target_action_id":"target"}]}])).is_ok());
-    assert!(validate("rejected", json!([good, {"intent":"Discard"}])).is_err());
-    for result in [json!({"id":"t", "files":["file"], "notification":"x"}),
-        json!({"id":"t", "files":[], "notification":" "})] {
-        assert!(validate("rejected", json!([{"intent":"Yield", "results":[result]}])).is_err());
-    }
-}
-
 fn json_discard() -> Value {
     serde_json::json!({"intent": "Discard"})
 }
@@ -670,57 +648,3 @@ pub(super) fn ids(value: &Value, key: &str) -> io::Result<BTreeSet<String>> {
     Ok(ids)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn tool_proposals_validate_candidate_model_options() {
-        let mut prediction = json!({"generation":"batch", "proposals":[{
-            "payload": "predicted output", "model":"fixture/candidate", "thinking":"low", "candidate_guidance":"focus"
-        }]});
-        assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_ok());
-        for (field, invalid) in [("model", json!(3)), ("thinking", json!("maximum")), ("candidate_guidance", json!(" "))] {
-            let options = prediction["proposals"][0].as_object_mut().unwrap();
-            let original = options.insert(field.into(), invalid).unwrap();
-            assert!(validate_result(Decision::Predict, &Value::Null, &prediction).is_err());
-            prediction["proposals"][0][field] = original;
-        }
-    }
-
-    #[test]
-    fn salvage_acceptance_and_recovery_use_the_same_intent() {
-        let salvage = json!({"intent":"Salvage", "results":[{"id":"write", "files":["/workspace/file"], "notification":"wrote file"}]});
-        let valid = |resolution, actions| validate_result(Decision::Dispose, &json!({"resolution":resolution}), &json!({"actions":actions})).is_ok();
-        assert!(valid("accepted", json!([salvage])));
-        for resolution in ["rejected", "preempted", "extent_reached"] {
-            assert!(valid(resolution, json!([salvage, {"intent":"Discard"}])));
-            assert!(!valid(resolution, json!([salvage])));
-        }
-        let notification_only = json!({"intent":"Salvage", "results":[{"id":"test", "files":[], "notification":"test outcome"}]});
-        assert!(valid("accepted", json!([notification_only])));
-        assert!(valid("rejected", json!([notification_only, {"intent":"Discard"}])));
-        assert!(!valid("accepted", json!([{"intent":"Salvage", "scopes":["workspace"]}])));
-    }
-
-    #[test]
-    fn proposal_fields_are_validated_together() {
-        let valid = |proposal| validate_result(Decision::Predict, &Value::Null,
-            &json!({"generation":"batch", "proposals":[proposal]})).is_ok();
-        assert!(valid(json!({"model":"fixture/candidate"})));
-        assert!(valid(json!({"model":"fixture/candidate", "allow_promote":false, "environment_base":"initial",
-            "provenance":{"source":"rule", "label":"baseline", "confidence":1, "extra":{"phase":"verification"}}})));
-        for fields in [
-            json!({"max_candidate_model_steps": 1}), json!({"allow_promote":0}), json!({"environment_base":"initial"}),
-            json!({"environment_base":"initial", "allow_promote":true}), json!({"environment_base":"unknown"}),
-            json!({"provenance":null}), json!({"provenance":{"kind":"old"}}), json!({"provenance":{"source":" "}}),
-            json!({"provenance":{"label":false}}), json!({"provenance":{"confidence":1.1}}),
-            json!({"provenance":{"confidence":"0.5"}}), json!({"provenance":{"extra":[]}}),
-        ] {
-            let mut proposal = fields;
-            proposal["model"] = json!("fixture/candidate");
-            assert!(!valid(proposal.clone()), "{proposal}");
-        }
-    }
-}

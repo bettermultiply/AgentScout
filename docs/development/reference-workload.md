@@ -16,13 +16,13 @@
   ```sh
   ascout --cwd /path/to/repo --policy coding --web
   ```
-- **真实模型短任务基线**：已验证纯 FS 正常装配路径下真实模型短任务执行（Authority 读算写回 + 隔离只读候选、天然不匹配 Discard、增量物化与清理）；多步与策略消融研究见 [Policy ablation runs](policy-ablation.md) 与 [测试筛选与复跑](test-discussion.md)。
+- **真实模型短任务基线**：已验证纯 FS 正常装配路径下真实模型短任务执行（Authority 读算写回 + 隔离只读候选、天然不匹配 Discard、增量物化与清理）。
 
 ### 2.2 NLE 游戏验证 Workload（外部共享世界适配）
 
 - **定位**：NLE（NetHack Learning Environment）是外部多步迷雾地图测试载体，不属于 AScout 核心。`examples/nle-runtime-bridge.py` 通过 `NleBackend` 声明 `nle_action`（带可控 `action_delay_seconds` 延迟）与 `nethack_guide` 工具。
 - **隔离模型**：NLE 不修改或 `fork()` 游戏进程；多个 Branch 在控制面保持独占 `environment_id`，在 Bridge 内共享单一游戏世界，`Candidate` 工具调用在 `effect` 闸门阻塞直到 `Promote` 才真正作用。环境准备与交互步骤见 [试一次 AScout 投机执行（NLE）](../usage/try-speculation.md) 与 [NLE 任务说明](../../examples/nle-task.md)。
-- **地图投影**：WebUI `/map` 读取 `nle_map_action` 公开观测重构权威窗口历史（详见 [NLE Runtime 地图可视化](nle-map.md)）。
+- **地图投影**：WebUI `/map` 读取 `nle_map_action` 公开观测重构权威窗口历史。
 
 ### 2.3 本地脚本与伪模型回归场景
 

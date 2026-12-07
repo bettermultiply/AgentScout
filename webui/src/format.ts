@@ -58,19 +58,6 @@ export function formatSignedMoney(value: number, currency: string): string {
   return `${value >= 0 ? '+' : '−'}${formatMoney(Math.abs(value), currency)}`
 }
 
-export function formatTimestamp(ms: number | null): string {
-  if (ms === null) return '未上报'
-  const date = new Date(ms)
-  const now = new Date()
-  const sameDay =
-    date.getFullYear() === now.getFullYear() &&
-    date.getMonth() === now.getMonth() &&
-    date.getDate() === now.getDate()
-  const time = date.toLocaleTimeString('zh-CN', { hour12: false })
-  if (sameDay) return time
-  return `${date.toLocaleDateString('zh-CN')} ${time}`
-}
-
 export function shortId(id: string): string {
   return id.length <= 18 ? id : `${id.slice(0, 8)}…${id.slice(-6)}`
 }

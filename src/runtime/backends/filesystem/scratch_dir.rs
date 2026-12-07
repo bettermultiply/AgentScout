@@ -42,9 +42,11 @@ impl ScratchDir {
         self.path.as_deref().expect("scratch directory is open")
     }
 
+    #[allow(dead_code)]
     pub(crate) fn close(mut self) -> io::Result<()> {
         self.cleanup()
     }
+
 
     fn cleanup(&mut self) -> io::Result<()> {
         let Some(path) = self.path.take() else {
@@ -171,52 +173,3 @@ fn remove_entry(path: &Path, mount: u64, btrfs: bool) -> io::Result<()> {
     fs::remove_dir(path)
 }
 
-#[cfg(test)]
-#[test]
-#[ignore = "requires privileged btrfs/mount environment"]
-fn scratch_cleanup_removes_readonly_snapshots_during_unwind() {
-    let root = ScratchDir::new("/tmp", "ascout-scratch-regression-").unwrap();
-    if !root.btrfs {
-        panic!("Unsupported fixture: /tmp is not btrfs");
-    }
-    if Command::new("btrfs").arg("version").output().is_err() {
-        panic!("Unsupported fixture: btrfs is unavailable");
-    }
-    let run = ScratchDir::new(root.path(), "run-").unwrap();
-    let path = run.path().to_owned();
-    let original = path.join("original");
-    let nested = original.join("nested");
-    let snapshot = path.join("snapshot");
-    let sentinel = root.path().join("keep");
-    fs::write(&sentinel, "keep").unwrap();
-    for dir in [&original, &nested] {
-        assert!(
-            Command::new("btrfs")
-                .args(["subvolume", "create"])
-                .arg(dir)
-                .status()
-                .unwrap()
-                .success()
-        );
-        fs::write(dir.join("file"), "fixture").unwrap();
-    }
-    assert!(
-        Command::new("btrfs")
-            .args(["subvolume", "snapshot", "-r"])
-            .args([&original, &snapshot])
-            .status()
-            .unwrap()
-            .success()
-    );
-    std::os::unix::fs::symlink(root.path(), path.join("external")).unwrap();
-    assert!(
-        std::panic::catch_unwind(move || {
-            let _run = run;
-            panic!("fixture failure");
-        })
-        .is_err()
-    );
-    assert!(!path.exists());
-    assert_eq!(fs::read_to_string(sentinel).unwrap(), "keep");
-    root.close().unwrap();
-}

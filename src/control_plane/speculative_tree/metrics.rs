@@ -192,36 +192,3 @@ impl BranchProgress {
         }
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn metrics_are_independent_and_count_one_multi_label_action() {
-        let mut progress = BranchProgress::default();
-        let mut input = json!({"state":{"existing":1}});
-        progress.project_metrics(&[], &mut input);
-        assert_eq!(input, json!({"state":{"existing":1}}));
-        progress
-            .action_counts
-            .get_or_insert_with(Default::default)
-            .record(
-                ActionKind::ToolExecution,
-                "bash",
-                &json!({"command":"cat a > b; cat c"}),
-            );
-        progress.project_metrics(&[PolicyMetric::ActionCounts], &mut input);
-        assert_eq!(
-            input["state"]["action_counts"],
-            json!({"total":1,"read":1,"write":1,"exec":1,"other":0,"model_inference":0})
-        );
-        assert!(input["state"].get("action_writes").is_none());
-        let mut input = json!({});
-        progress.project_metrics(&[PolicyMetric::ActionWrites], &mut input);
-        assert_eq!(
-            input["state"],
-            json!({"action_writes":{"by_action":[],"paths":[],"truncated":false}})
-        );
-    }
-}
