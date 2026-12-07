@@ -120,15 +120,33 @@ class Capabilities:
         self.active = True
         self.owner = threading.get_ident()
 
-    def model_complete(self, request):
+    def _call(self, capability, request):
         if not self.active or self.owner != threading.get_ident():
             raise PermissionError('Policy capability expired')
         send({'type': 'capability', 'request_id': self.request_id,
-              'capability': 'model_complete', 'request': request})
+              'capability': capability, 'request': request})
         reply = self.replies.get()
         if reply['type'] == 'cancel':
             raise RuntimeError('Policy evaluation cancelled')
+        if 'error' in reply:
+            raise RuntimeError(reply['error'])
         return reply['response']
+
+    def model_complete(self, request):
+        return self._call('model_complete', request)
+
+    def record_read(self, key):
+        return self._call('record_read', {'key': key})
+
+    def record_write(self, key, value):
+        json_value(value)
+        return self._call('record_write', {'key': key, 'value': value})
+
+    def record_delete(self, key):
+        return self._call('record_delete', {'key': key})
+
+    def record_list(self, prefix=None):
+        return self._call('record_list', {'prefix': prefix})
 
 
 def main():

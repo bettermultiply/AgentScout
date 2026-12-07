@@ -77,6 +77,10 @@
 - **Interposer**：Instrumentation 中承担拦截、静态过滤、执行前请求与等待点管理的实体。（`agent-integration.md` §2.3）
 - **External Effect Coordinator**：Runtime 内负责跨网络外部 API 请求暂存、受控模拟、释放与取消的组件。（`effect-management.md` §4）
 
+- **record**：Policy 显式授权、由控制面管理且跨任务持久化的 JSON 键值记录。
+- **on_task_end**：任务终态落定后异步执行的 Policy 回调。
+- **embed**：将文本映射为带向量空间标识的归一化向量。
+
 ## 状态、机制与范围边界
 
 - **BranchStatus / CleanupState**：前者合并 Branch 生命周期与运行状态（6 态），后者独立跟踪会话与环境释放（4 态）。（`branch-semantics.md` §2.2）

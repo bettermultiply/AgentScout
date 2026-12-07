@@ -2,6 +2,7 @@
 mod compile;
 mod decision;
 mod engine;
+mod record;
 mod validation;
 mod worker;
 

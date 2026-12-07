@@ -1,4 +1,5 @@
 /target/
+assets/policy/**/.state/
 node_modules/
 /webui/dist/
 /assets/*

@@ -291,6 +291,7 @@ impl SpeculativeTree {
         let count = self.metrics.contains(&PolicyMetric::ActionCounts);
         let writes = self.metrics.contains(&PolicyMetric::ActionWrites);
         let net = self.metrics.contains(&PolicyMetric::ActionNetAccesses);
+        let track_task_end = self.task_end_trace.is_some();
         let branch = self.branch_mut(&branch_id)?;
         branch.progress.pending_hooks.remove(&action_id);
         if let Some(action) = branch.active_actions.get(&action_id) {
@@ -337,20 +338,19 @@ impl SpeculativeTree {
                 }
             }
         }
-        branch.action_facts.insert(
-            action_id.clone(),
-            ActionFinishedFact {
-                action_id: action_id.clone(),
-                action_kind,
-                status,
-                timestamp_ms,
-                started_at_ms,
-                result: Some(result.clone()),
-                evidence: evidence.clone(),
-                tool_calls,
-            },
-        );
-        if !branch.active_actions.contains_key(&action_id) {
+        let fact = ActionFinishedFact {
+            action_id: action_id.clone(), action_kind, status, timestamp_ms, started_at_ms,
+            result: Some(result.clone()), evidence: evidence.clone(), tool_calls,
+        };
+        let authority_summary = (branch.role == BranchRole::Authority && track_task_end)
+            .then(|| fact.task_end_summary(branch.active_actions.get(&action_id)));
+        branch.action_facts.insert(action_id.clone(), fact);
+        let active = branch.active_actions.contains_key(&action_id);
+        if let Some(summary) = authority_summary {
+            let trace = self.task_end_trace.as_mut().unwrap();
+            if trace.actions.len() < 512 { trace.actions.push(summary); }
+        }
+        if !active {
             return Ok(vec![]);
         }
         let mut pending_commands = Vec::new();

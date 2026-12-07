@@ -38,6 +38,7 @@ type Parameters = BTreeMap<String, Value>;
 #[serde(rename_all = "snake_case")]
 pub(super) enum Binding {
     AdmitCheck(PythonBinding),
+    OnTaskEnd(PythonBinding),
     Select(SelectBinding),
     Rebalance(RebalanceBinding),
     Launch(LaunchBinding),
@@ -347,7 +348,7 @@ impl SelectOrder {
 impl Binding {
     pub(super) fn python(&self) -> Option<&PythonBinding> {
         match self {
-            Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
+            Self::OnTaskEnd(python) | Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
             | Self::Dispose(DisposeBinding::Python(python)) => Some(python),
             Self::Select(SelectBinding::Python(binding)) => Some(&binding.python),
             Self::Launch(LaunchBinding::Python(binding)) => Some(&binding.python),
@@ -361,7 +362,7 @@ impl Binding {
 
     fn python_mut(&mut self) -> Option<&mut PythonBinding> {
         match self {
-            Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
+            Self::OnTaskEnd(python) | Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
             | Self::Dispose(DisposeBinding::Python(python)) => Some(python),
             Self::Select(SelectBinding::Python(binding)) => Some(&mut binding.python),
             Self::Launch(LaunchBinding::Python(binding)) => Some(&mut binding.python),
@@ -466,6 +467,13 @@ pub(super) struct HistoryInput {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum RecordGrant {
+    Enabled(bool),
+    Directory { dir: PathBuf },
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Definition {
     pub(super) version: u32,
@@ -477,6 +485,8 @@ pub(super) struct Definition {
     isolated_paths: Option<Vec<crate::protocol::contract::IsolatedPathSpec>>,
     #[serde(default)]
     pub(super) metrics: Vec<PolicyMetric>,
+    record: Option<RecordGrant>,
+    on_task_end: Option<PythonBinding>,
     pub(super) select: SelectBinding,
     pub(super) effect: Option<EffectBinding>,
     pub(super) rebalance: RebalanceBinding,
@@ -610,6 +620,8 @@ pub struct PolicyRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<std::path::PathBuf>,
     parameters: BTreeMap<String, BTreeMap<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    record_dir: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     launch_modes: BTreeMap<String, LaunchMode>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -662,6 +674,7 @@ impl PolicyRecord {
         Ok(Some(Self {
             name: policy_name(&source)?,
             source: Some(source),
+            record_dir: record.get("record_dir").map(|value| serde_json::from_value(value.clone())).transpose()?,
             parameters: decisions.into_iter().map(|(decision, binding)| (decision, binding.policy_config)).collect(),
             launch_modes: BTreeMap::new(),
             rebalance_disabled: false,
@@ -712,6 +725,8 @@ pub struct CompiledPolicy {
     pub(super) requires: Requirements,
     pub(super) digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) record_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) policy_model_grant: Option<PolicyModelGrant>,
 }
 
@@ -720,6 +735,7 @@ impl CompiledPolicy {
         Ok(PolicyRecord {
             name: policy_name(selected)?,
             source: Some(self.source.clone()),
+            record_dir: self.record_dir.clone(),
             parameters: self.bindings().map(|(name, decision, binding)|
                 (decision.route(name), binding.parameters())).collect(),
             launch_modes: self.rules.iter().filter_map(|rule| match &rule.decisions[&Decision::Launch] {
@@ -752,6 +768,7 @@ impl CompiledPolicy {
     }
 
     pub(crate) fn apply_parameters(&mut self, record: &PolicyRecord) -> io::Result<()> {
+        self.record_dir.clone_from(&record.record_dir);
         for (&decision, binding) in &mut self.decisions {
             if let Some(parameters) = record.parameters.get(decision.as_str()) {
                 binding.apply_parameters(parameters)?;
@@ -1002,6 +1019,10 @@ impl CompiledPolicy {
         }).collect()
     }
 
+    pub fn has_on_task_end(&self) -> bool {
+        self.decisions.contains_key(&Decision::OnTaskEnd)
+    }
+
     pub fn runtime(&self) -> Option<&str> {
         self.runtime.as_deref()
     }
@@ -1044,9 +1065,10 @@ impl CompiledPolicy {
     }
 
     fn validate(&self) -> io::Result<()> {
+        require(self.record_dir.as_ref().is_none_or(|dir| dir.is_absolute()), "record directory must be absolute")?;
         require(self.version == 1, "unsupported compiled Policy version")?;
         require(
-            self.decisions.keys().copied().filter(|decision| *decision != Decision::Effect).collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
+            self.decisions.keys().copied().filter(|decision| !matches!(decision, Decision::Effect | Decision::OnTaskEnd)).collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
             "incomplete global Decision bindings",
         )?;
         require(
@@ -1220,6 +1242,17 @@ impl PolicyEngine {
         if let Some(effect) = definition.effect {
             decisions.insert(Decision::Effect, Binding::Effect(effect));
         }
+        if let Some(callback) = definition.on_task_end {
+            decisions.insert(Decision::OnTaskEnd, Binding::OnTaskEnd(callback));
+        }
+        let record_dir = match definition.record {
+            Some(RecordGrant::Enabled(true)) => Some(".state".into()),
+            Some(RecordGrant::Directory { dir }) => {
+                require(!dir.as_os_str().is_empty(), "record.dir must not be empty")?;
+                Some(dir)
+            }
+            _ => None,
+        }.map(|dir: PathBuf| source_path_absolute.parent().unwrap().join(dir));
         let normalize_python = |python: &mut PythonBinding| {
             if python.history.is_some() && !python.inputs.iter().any(|i| i == ContextField::History.input_path()) {
                 python.inputs.push(ContextField::History.input_path().into());
@@ -1291,6 +1324,7 @@ impl PolicyEngine {
             rules,
             requires: definition.requires,
             digest: String::new(),
+            record_dir,
             policy_model_grant: definition.policy_model_grant,
         };
         policy.validate()?;
@@ -1301,7 +1335,7 @@ impl PolicyEngine {
             let version = worker.evaluate(
                 json!({"check": true}),
                 Instant::now() + self.timeout,
-                &mut |_| Err(invalid("Policy capability denied")),
+                &mut |_, _| Err(invalid("Policy capability denied")),
                 None,
             )?;
             policy.python = version.as_str().ok_or_else(|| invalid("invalid Python identity"))?.into();

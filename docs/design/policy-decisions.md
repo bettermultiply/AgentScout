@@ -183,6 +183,10 @@ rebalance(active, paused, context) -> ordered actions[(BranchId, pause | resume 
 
 面向同一 Session 中正在运行或已暂停的分支重新分配运行机会：`pause` / `resume` 须执行在安全边界；`preempt` 终止执行并将分支以 `resolution = preempted` 交由 `dispose` 清理。
 
+### 任务结束回调（不属于投机决策）
+
+Policy 可用顶层 `record` 授权跨任务持久记录，及 `on_task_end` 绑定任务终态回调。两者通过控制面 capabilities 协作，不改变树的状态语义；回调可在 `policy_model_grant` 明确授权时调用模型。
+
 ## 3. 阶段映射与决策依赖
 
 | 阶段 | 代表性 Decision | 说明 |

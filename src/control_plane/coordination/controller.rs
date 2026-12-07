@@ -946,7 +946,7 @@ impl SpeculationCoordinator {
         result
     }
 
-    fn evaluate_inner(
+    pub(super) fn evaluate_inner(
         &self, engine: &PolicyEngine, policy: &CompiledPolicy,
         decision: Decision, rule_name: Option<&str>, data: &Value,
     ) -> io::Result<Value> {

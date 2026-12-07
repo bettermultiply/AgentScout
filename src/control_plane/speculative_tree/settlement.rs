@@ -1,4 +1,5 @@
 use super::*;
+use serde_json::json;
 use crate::control_plane::observation::{ObservationAmount, ObservationContent};
 
 impl SpeculativeTree {
@@ -96,6 +97,7 @@ impl SpeculativeTree {
             )
         };
         let branch = self.branch(branch_id)?;
+        let chance_id = branch.chance_id.clone();
         let (time_ms, money, currency) = if disposition == "Salvage" {
             self.salvage_settlement(branch, hit, reused_tool_duration_ms)
         } else if hit {
@@ -110,6 +112,15 @@ impl SpeculativeTree {
             .as_mut()
             .expect("speculation exists")
             .settled = true;
+        if let Some((trace, chance_id)) = self.task_end_trace.as_mut().zip(chance_id) {
+            if trace.settlements.len() < 512 || trace.settlements.contains_key(&chance_id) {
+                let settlements = trace.settlements.entry(chance_id).or_default();
+                if settlements.len() < 8 {
+                    settlements.push(json!({"branch_id": branch_id, "disposition": disposition,
+                        "time_saved_ms": time_ms.measured, "cost_saved": money.measured, "currency": currency}));
+                }
+            }
+        }
         self.observe(ObservationContent::Settlement {
             branch_id: branch_id.into(),
             hit,

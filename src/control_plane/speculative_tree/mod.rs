@@ -499,6 +499,8 @@ pub struct BranchExecutionState {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeculativeTree {
+    #[serde(skip)]
+    pub(crate) task_end_trace: Option<task::TaskEndTrace>,
     agent_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) metrics: Vec<crate::control_plane::policy::PolicyMetric>,
@@ -577,6 +579,7 @@ impl SpeculativeTree {
     pub fn new(agent_id: String) -> Self {
         Self {
             agent_id,
+            task_end_trace: None,
             metrics: Vec::new(),
             execution_id: String::new(),
             run_id: None,
