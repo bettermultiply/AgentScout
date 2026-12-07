@@ -20,6 +20,7 @@ use crate::protocol::contract::{AdapterMessage, EnvironmentState};
 use queue::Queue;
 
 pub(super) struct Shared {
+    session_id: Option<u64>,
     pub(super) commands: Option<commands::Commands>,
     pub(super) runtime: Arc<BaseRuntime>,
     pub(super) out: Sender<AdapterMessage>,

@@ -3,14 +3,14 @@ use super::*;
 
 use crate::control_plane::gateway::agent::protocol::{BlockedReason, BranchRole, CommandOperation, CommandStatus};
 use crate::control_plane::speculative_tree::{AuthorityState, ChanceStage, DispositionIntent, ValidationOutcome};
-use crate::control_plane::gateway::runtime::ControlServer;
+use crate::control_plane::gateway::runtime::ControlSession;
 use crate::control_plane::policy::CompiledPolicy;
 use crate::protocol::contract::{
     AdapterMessage, ControlMessage, EnvironmentState, OperationResult, ResultStatus,
     RuntimeCapabilities,
 };
 use crate::protocol::transport;
-use std::net::TcpStream;
+use std::net::TcpListener;
 use std::time::Duration;
 
 struct NoRuntime;
@@ -1381,12 +1381,12 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
     }))
     .unwrap();
 
-    let server = ControlServer::bind("127.0.0.1:0").unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = server.local_addr().unwrap();
     let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let client_recorded = recorded.clone();
     let client = std::thread::spawn(move || {
-        let mut stream = TcpStream::connect(address).unwrap();
+        let (mut stream, _) = server.accept().unwrap();
         loop {
             match transport::read_message::<_, ControlMessage>(&mut stream).unwrap() {
                 Some(ControlMessage::Request(request)) => {
@@ -1420,7 +1420,7 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
             }
         }
     });
-    let session = server.accept().unwrap();
+    let session = ControlSession::connect(&address.to_string()).unwrap();
     let capabilities = RuntimeCapabilities {
         branch_environment: true,
         ..RuntimeCapabilities::default()

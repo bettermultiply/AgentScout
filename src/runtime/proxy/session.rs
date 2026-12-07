@@ -1,8 +1,8 @@
 use super::*;
 use crate::protocol::contract::*;
+use crate::protocol::endpoint::Stream;
 use crate::protocol::transport;
 use std::io;
-use std::net::TcpStream;
 use std::sync::mpsc;
 use std::thread;
 
@@ -13,30 +13,23 @@ pub struct RuntimeProxy {
 }
 
 impl RuntimeProxy {
-    pub fn run(self, address: &str) -> io::Result<()> {
-        self.run_with_stream(|| TcpStream::connect(address))
-    }
-
-    pub fn run_with_stream(
-        self,
-        connect: impl FnOnce() -> io::Result<TcpStream>,
-    ) -> io::Result<()> {
-        let result = connect().and_then(|stream| self.serve(stream));
-        if let Err(error) = self.runtime.shutdown() {
-            eprintln!("runtime proxy: Runtime shutdown incomplete: {error}");
-        }
-        result
-    }
-
-    fn serve(&self, stream: TcpStream) -> io::Result<()> {
-        stream.set_nodelay(true)?;
+    pub fn serve(&self, stream: Stream) -> io::Result<()> {
+        stream.prepare()?;
         let mut reader = stream.try_clone()?;
         let (out, out_rx) = mpsc::channel::<AdapterMessage>();
-
+        let id = self.runtime.open_session(out.clone());
+        let commands = match commands::Commands::start(self.runtime.clone(), Some(id)) {
+            Ok(commands) => commands,
+            Err(error) => {
+                let _ = self.runtime.close_session(id);
+                return Err(error);
+            }
+        };
         let mut writer = stream;
-        thread::spawn(move || {
+        let write = thread::spawn(move || {
             for message in out_rx {
                 if transport::write_message(&mut writer, &message).is_err() {
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
                     break;
                 }
             }
@@ -50,52 +43,40 @@ impl RuntimeProxy {
         });
 
         let shared = Arc::new(Shared {
-            commands: Some(commands::Commands::start(self.runtime.clone())?),
+            session_id: Some(id),
+            commands: Some(commands),
             runtime: self.runtime.clone(),
-            out: out.clone(),
-            queues: Mutex::new(HashMap::new()),
-            seen: Mutex::new(Default::default()),
-            known: Mutex::new(HashMap::new()),
+            out,
+            queues: Mutex::default(),
+            seen: Mutex::default(),
+            known: Mutex::default(),
         });
-        let first_write_out = out.clone();
-        self.runtime.set_first_write_sink(Some(Arc::new(move |signal| {
-            if let Some(identity) = signal.identity {
-                let _ = first_write_out.send(AdapterMessage::Event(Event {
-                    environment_id: signal.environment_id,
-                    request_id: None,
-                    payload: EventPayload::FirstWrite {
-                        identity, cmd_id: signal.cmd_id, rule_epoch: signal.rule_epoch,
-                        path: signal.path.map(|path| path.to_string_lossy().into_owned()),
-                    },
-                }));
-            }
-        })));
-        self.runtime.set_net_signal_sink(Some(Arc::new(move |environment_id, payload| {
-            let _ = out.send(AdapterMessage::Event(Event { environment_id, request_id: None, payload }));
-        })));
-        shared.clone().start_state_watcher();
-
-        loop {
+        let watcher = shared.clone().start_state_watcher();
+        let result = loop {
             match transport::read_message::<_, ControlMessage>(&mut reader) {
                 Ok(Some(ControlMessage::Request(request))) => shared.dispatch(request),
-                Ok(None) => {
-                    eprintln!("adapter: control plane disconnected");
-                    break;
-                }
-                Err(error) => {
-                    eprintln!("adapter: read failed: {error}");
-                    break;
-                }
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(error),
             }
-        }
-        for queue in shared.queues.lock().unwrap().values() {
+        };
+        let _ = reader.shutdown(std::net::Shutdown::Both);
+        let queues: Vec<_> = shared.queues.lock().unwrap().values().cloned().collect();
+        for queue in &queues {
             queue.close();
         }
         if let Some(commands) = &shared.commands {
             commands.stop();
         }
-        self.runtime.set_first_write_sink(None);
-        self.runtime.set_net_signal_sink(None);
-        Ok(())
+        for queue in &queues {
+            queue.join();
+        }
+        let cleanup = self.runtime.close_session(id).map_err(io::Error::other);
+        if let Some(commands) = &shared.commands {
+            commands.join();
+        }
+        drop(shared);
+        let _ = watcher.join();
+        let _ = write.join();
+        cleanup.and(result)
     }
 }

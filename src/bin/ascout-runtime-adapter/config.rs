@@ -11,16 +11,23 @@ use serde_json::Value;
 
 pub(super) fn assemble(
     path: &Path,
-    optional: bool,
+    config: RuntimeConfig,
     state_dir: Option<PathBuf>,
 ) -> Result<RuntimeProxy, Box<dyn Error>> {
-    let config = RuntimeConfig::load(path, optional)?;
-    let roots = config.allowed_roots.iter().map(|root| {
-        if !root.is_absolute() || !root.is_dir() {
-            return Err(format!("allowed_roots entry {} must be an existing absolute directory", root.display()).into());
-        }
-        root.canonicalize().map_err(Into::into)
-    }).collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    let roots = config
+        .allowed_roots
+        .iter()
+        .map(|root| {
+            if !root.is_absolute() || !root.is_dir() {
+                return Err(format!(
+                    "allowed_roots entry {} must be an existing absolute directory",
+                    root.display()
+                )
+                .into());
+            }
+            root.canonicalize().map_err(Into::into)
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let mut registry = BackendRegistry::default();
     use BackendInterface::{Environment, Filesystem, Network};
     let default_state = || -> Result<PathBuf, Box<dyn Error>> {

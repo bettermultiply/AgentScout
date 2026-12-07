@@ -1,10 +1,7 @@
 use super::{execution, tui, ui};
 use ascout::control_plane::{
     coordination::{execution as coordinator, session::Prepared},
-    gateway::{
-        agent,
-        runtime::{ControlServer, ControlSession},
-    },
+    gateway::{agent, runtime::ControlSession},
     ledger::Ledger,
     system_log::SystemLog,
     ui_projection::UiProjection,
@@ -67,13 +64,22 @@ fn resolve_agent_entry(agent: Agent) -> Result<PathBuf, Box<dyn std::error::Erro
 }
 
 fn start_adapter(
+    endpoint: Option<&str>,
     config_path: Option<&Path>,
     run_dir: &std::path::Path,
     adapter_override: Option<&Path>,
-) -> Result<(std::process::Child, ControlSession, RuntimeCapabilities), Box<dyn std::error::Error>>
-{
-    let server = ControlServer::bind("127.0.0.1:0")?;
-    server.set_nonblocking(true)?;
+) -> Result<
+    (
+        Option<std::process::Child>,
+        ControlSession,
+        RuntimeCapabilities,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    if let Some(endpoint) = endpoint {
+        let (session, capabilities) = connect_runtime(endpoint)?;
+        return Ok((None, session, capabilities));
+    }
     let nearby = env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|dir| dir.join("ascout-runtime-adapter")));
@@ -108,73 +114,99 @@ fn start_adapter(
     let mut adapter = adapter
         // A separate process group lets Ctrl-C use the tree's shutdown protocol.
         .process_group(0)
-        .arg("--control-address")
-        .arg(server.local_addr()?.to_string())
+        .args(["--listen", "127.0.0.1:0", "--single-session"])
         .arg("--state-dir")
         .arg(run_dir.join("fs-state"))
-        .stdout(Stdio::from(log.try_clone()?))
+        .stdout(Stdio::piped())
         .stderr(Stdio::from(log))
         .spawn()?;
+    use std::io::{BufRead, Read};
+    let stdout = adapter.stdout.take().unwrap();
+    let (sender, ready) = mpsc::sync_channel(1);
+    let reader = thread::spawn(move || {
+        let mut line = String::new();
+        let result = io::BufReader::new(stdout.take(4096))
+            .read_line(&mut line)
+            .and_then(|_| {
+                line.strip_suffix('\n')
+                    .and_then(|line| line.strip_prefix("LISTENING "))
+                    .filter(|address| {
+                        address
+                            .parse::<std::net::SocketAddr>()
+                            .is_ok_and(|addr| addr.ip().is_loopback())
+                    })
+                    .map(str::to_owned)
+                    .ok_or_else(|| io::Error::other("invalid Runtime Adapter readiness line"))
+            });
+        let _ = sender.send(result);
+    });
     let deadline = Instant::now() + Duration::from_secs(10);
     let handshake = (|| -> io::Result<_> {
-        let session = loop {
-            check_handshake_shutdown()?;
-            match server.accept() {
-                Ok(session) => break session,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                    if let Some(status) = adapter.try_wait()? {
-                        let detail = fs::read_to_string(&log_path)
-                            .unwrap_or_default()
-                            .trim()
-                            .replace('\n', " | ");
-                        return Err(io::Error::other(format!(
-                            "Runtime Adapter exited before connecting ({status}); see {}: {detail}",
-                            log_path.display()
-                        )));
-                    }
-                    if Instant::now() >= deadline {
-                        let detail = fs::read_to_string(&log_path)
-                            .unwrap_or_default()
-                            .trim()
-                            .replace('\n', " | ");
-                        return Err(io::Error::other(format!(
-                            "Runtime Adapter did not connect within 10s; see {}: {detail}",
-                            log_path.display()
-                        )));
-                    }
-                    thread::sleep(Duration::from_millis(30));
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             check_handshake_shutdown()?;
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if let Some(hello) = session.wait_for_hello(remaining.min(Duration::from_millis(30))) {
-                check_handshake_shutdown()?;
-                return Ok((session, hello.capabilities));
-            }
-            if session.is_disconnected() {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Runtime Adapter disconnected during the handshake",
-                ));
-            }
-            if remaining.is_zero() {
+            if Instant::now() >= deadline {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
-                    "Runtime Adapter handshake timed out",
+                    "Runtime Adapter readiness timed out",
                 ));
+            }
+            match ready.recv_timeout(Duration::from_millis(30)) {
+                Ok(endpoint) => break connect_runtime(&endpoint?),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Some(status) = adapter.try_wait()? {
+                        return Err(io::Error::other(format!(
+                            "Runtime Adapter exited before readiness ({status})"
+                        )));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(io::Error::other("Runtime Adapter readiness channel closed"));
+                }
             }
         }
     })();
     match handshake {
-        Ok((session, capabilities)) => Ok((adapter, session, capabilities)),
+        Ok((session, capabilities)) => {
+            let _ = reader.join();
+            Ok((Some(adapter), session, capabilities))
+        }
         Err(error) => {
             let _ = adapter.kill();
             let _ = adapter.wait();
-            Err(error.into())
+            let detail = fs::read_to_string(&log_path).unwrap_or_default();
+            Err(format!("{error}; see {}: {}", log_path.display(), detail.trim()).into())
+        }
+    }
+}
+
+fn connect_runtime(endpoint: &str) -> io::Result<(ControlSession, RuntimeCapabilities)> {
+    check_handshake_shutdown()?;
+    let session = ControlSession::connect(endpoint)?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        check_handshake_shutdown()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if let Some(hello) = session.wait_for_hello(remaining.min(Duration::from_millis(30))) {
+            check_handshake_shutdown()?;
+            if hello.protocol_version != ascout::protocol::contract::PROTOCOL_VERSION {
+                return Err(io::Error::other(format!(
+                    "unsupported Runtime protocol version {}",
+                    hello.protocol_version
+                )));
+            }
+            return Ok((session, hello.capabilities));
+        }
+        if session.is_disconnected() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "Runtime disconnected during handshake",
+            ));
+        }
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Runtime handshake timed out",
+            ));
         }
     }
 }
@@ -219,17 +251,19 @@ pub fn run_headless(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let socket = prepared.run_dir().join("agent.sock");
     let listener = agent::Listener::bind(&socket)?;
-    let (mut adapter, session, capabilities) = start_adapter(
+    let (adapter, session, capabilities) = start_adapter(
+        prepared.runtime_endpoint(),
         prepared.runtime_config(),
         prepared.run_dir(),
         adapter_override,
     )?;
     if execution::shutdown_requested() {
-        let _ = session.shutdown();
-        let _ = adapter.kill();
-        let _ = adapter.wait();
         ledger.disconnect_readers();
-        return Err("shutdown requested during startup handshake".into());
+        return finish_adapter(
+            adapter,
+            session,
+            Err("shutdown requested during startup handshake".into()),
+        );
     }
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let agent_entry = resolve_agent_entry(agent)?;
@@ -312,16 +346,18 @@ pub fn run(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let socket = prepared.run_dir().join("agent.sock");
     let listener = agent::Listener::bind(&socket)?;
-    let (mut adapter, session, capabilities) = start_adapter(
+    let (adapter, session, capabilities) = start_adapter(
+        prepared.runtime_endpoint(),
         prepared.runtime_config(),
         prepared.run_dir(),
         adapter_override,
     )?;
     if execution::shutdown_requested() {
-        let _ = session.shutdown();
-        let _ = adapter.kill();
-        let _ = adapter.wait();
-        return Err("shutdown requested during startup handshake".into());
+        return finish_adapter(
+            adapter,
+            session,
+            Err("shutdown requested during startup handshake".into()),
+        );
     }
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
         let agent_entry = resolve_agent_entry(agent)?;
@@ -407,7 +443,7 @@ pub fn run(
 }
 
 fn finish_adapter(
-    mut adapter: std::process::Child,
+    adapter: Option<std::process::Child>,
     session: ControlSession,
     result: Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -419,18 +455,20 @@ fn finish_adapter(
         errors.push(format!("Runtime connection shutdown: {error}"));
     }
     drop(session);
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while adapter.try_wait()?.is_none() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(50));
-    }
-    if let Some(status) = adapter.try_wait()? {
-        if !status.success() {
-            errors.push(format!("Runtime Adapter exited with {status}"));
+    if let Some(mut adapter) = adapter {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while adapter.try_wait()?.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
         }
-    } else {
-        adapter.kill()?;
-        adapter.wait()?;
-        errors.push("Runtime Adapter shutdown timed out; forced termination required".into());
+        if let Some(status) = adapter.try_wait()? {
+            if !status.success() {
+                errors.push(format!("Runtime Adapter exited with {status}"));
+            }
+        } else {
+            adapter.kill()?;
+            adapter.wait()?;
+            errors.push("Runtime Adapter shutdown timed out; forced termination required".into());
+        }
     }
     if errors.is_empty() {
         Ok(())

@@ -1,5 +1,5 @@
 use ascout::{
-    control_plane::gateway::runtime::ControlServer,
+    control_plane::gateway::runtime::ControlSession,
     protocol::contract::{AgentLaunch, Operation},
     runtime::{
         BaseRuntime,
@@ -54,18 +54,18 @@ fn verify_endpoint(action_writes: bool) {
             BTreeMap::new()
         },
     };
-    let server = ControlServer::bind("127.0.0.1:0").unwrap();
-    let address = server.local_addr().unwrap().to_string();
+    let server = ascout::protocol::endpoint::Listener::bind("127.0.0.1:0").unwrap();
+    let address = server.endpoint().unwrap();
     let worker = std::thread::spawn(move || {
         RuntimeProxy {
             adapter_instance: "relative".into(),
             registry: Arc::default(),
             runtime,
         }
-        .run(&address)
+        .serve(server.accept().unwrap())
         .unwrap()
     });
-    let session = server.accept().unwrap();
+    let session = ControlSession::connect(&address).unwrap();
     session.wait_for_hello(Duration::from_secs(5)).unwrap();
     let started = session
         .call(&environment, Operation::LaunchAgent { agent: launch })

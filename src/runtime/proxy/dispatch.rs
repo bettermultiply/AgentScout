@@ -6,6 +6,7 @@ use crate::runtime::backend::*;
 
 fn operation_context(environment_id: &str, request: &OperationRequest) -> BackendContext {
     BackendContext {
+        session_id: None,
         execution_identity: None,
         tool_call_id: None,
         operation_id: request.request_id.clone(),
@@ -102,6 +103,16 @@ impl Shared {
         request: &OperationRequest,
         cancel: &CancelHandle,
     ) -> OperationResult {
+        let establishing = matches!(request.operation, Operation::EstablishEnvironment { .. })
+            && environment_id.is_empty();
+        let owns = |id: &str| self.runtime.owns_environment(self.session_id, id);
+        if (!establishing && !owns(environment_id) && !self.is_cleaned(environment_id))
+            || matches!(&request.operation, Operation::AcceptEnvironment { source_environment_id, .. } if !owns(source_environment_id))
+        {
+            let mut result = make_result(request, ResultStatus::Failed, None, false);
+            result.reason = Some("Environment does not belong to this control session".into());
+            return result;
+        }
         if self.is_cleaned(environment_id) {
             let state = Some(EnvironmentState::Cleaned);
             return if matches!(request.operation, Operation::CleanupEnvironment) {
@@ -114,7 +125,8 @@ impl Shared {
             Ok(operation) => operation,
             Err(reason) => return self.reasoned_failure(request, None, reason),
         };
-        let context = operation_context(environment_id, request);
+        let mut context = operation_context(environment_id, request);
+        context.session_id = self.session_id;
         // Cleanup must cancel writers before querying a Backend's state.
         let state = if matches!(request.operation, Operation::CleanupEnvironment) {
             None
@@ -140,9 +152,18 @@ impl Shared {
                 }
             }
             Operation::CommitEffects { receipt } => {
-                let outcome = self.runtime.control([environment_id], crate::runtime::coordination::Control::Drain)
-                    .and_then(|_guard| self.runtime.eec().commit(environment_id, receipt.clone())
-                        .map_err(|error| BackendError::new(error.to_string())));
+                let outcome = self
+                    .runtime
+                    .control(
+                        [environment_id],
+                        crate::runtime::coordination::Control::Drain,
+                    )
+                    .and_then(|_guard| {
+                        self.runtime
+                            .eec()
+                            .commit(environment_id, receipt.clone())
+                            .map_err(|error| BackendError::new(error.to_string()))
+                    });
                 match outcome {
                     Ok(progress) => {
                         let mut result = self.success(request, state, can_accept(state));

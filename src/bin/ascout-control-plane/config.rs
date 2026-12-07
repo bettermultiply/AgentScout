@@ -15,6 +15,7 @@ struct FileConfig {
     pi_root: Option<String>,
     runtime_adapter: Option<String>,
     runtime_config: Option<String>,
+    runtime_endpoint: Option<String>,
     default_backend: Option<String>,
     web_address: Option<String>,
     default_model: Option<String>,
@@ -31,6 +32,7 @@ pub struct Config {
     pub pi_root: Option<PathBuf>,
     pub runtime_adapter: Option<PathBuf>,
     pub runtime_config: Option<PathBuf>,
+    pub runtime_endpoint: Option<String>,
     pub default_backend: String,
     pub web_address: String,
     pub default_model: Option<String>,
@@ -62,6 +64,9 @@ impl Config {
             Err(e) if e.kind() == io::ErrorKind::NotFound => FileConfig::default(),
             Err(e) => return Err(format!("Cannot read {}: {e}", path.display()).into()),
         };
+        if file.runtime_config.is_some() && file.runtime_endpoint.is_some() {
+            return Err(format!("runtime_endpoint conflicts with runtime_config in {}", path.display()).into());
+        }
         let default_policy_configured = file.default_policy.is_some();
         let result = Self {
             log_path: expand(
@@ -91,6 +96,7 @@ impl Config {
             pi_root: file.pi_root.map(|value| expand(&value, &home)),
             runtime_adapter: file.runtime_adapter.map(|value| expand(&value, &home)),
             runtime_config: file.runtime_config.map(|value| expand(&value, &home)),
+            runtime_endpoint: file.runtime_endpoint,
             default_backend: file.default_backend.unwrap_or_else(|| "filesystem".into()),
             web_address: file.web_address.unwrap_or_else(|| "127.0.0.1:8080".into()),
             default_model: file.default_model,

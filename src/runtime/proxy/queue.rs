@@ -3,7 +3,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 
 use crate::protocol::contract::{
-    AdapterMessage, Event, EventPayload, OperationRequest, ResultStatus,
+    AdapterMessage, EnvironmentState, Event, EventPayload, OperationRequest, ResultStatus,
 };
 use crate::runtime::backend::CancelHandle;
 
@@ -21,6 +21,7 @@ pub(crate) struct Queue {
     pending: Mutex<Pending>,
     signal: Condvar,
     cancel: CancelHandle,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 impl Queue {
@@ -29,9 +30,11 @@ impl Queue {
             pending: Mutex::new(Pending::default()),
             signal: Condvar::new(),
             cancel: CancelHandle::default(),
+            worker: Mutex::default(),
         });
         let worker = queue.clone();
-        thread::spawn(move || worker.run(shared, environment_id));
+        *queue.worker.lock().unwrap() =
+            Some(thread::spawn(move || worker.run(shared, environment_id)));
         queue
     }
 
@@ -58,6 +61,12 @@ impl Queue {
         pending.normal.clear();
         self.cancel.cancel();
         self.signal.notify_one();
+    }
+
+    pub(super) fn join(&self) {
+        if let Some(worker) = self.worker.lock().unwrap().take() {
+            let _ = worker.join();
+        }
     }
 
     pub(super) fn run(self: Arc<Self>, shared: Arc<Shared>, environment_id: String) {
@@ -140,7 +149,12 @@ impl Queue {
         if let Some((_, completed)) = shared.seen.lock().unwrap().get_mut(&request.request_id) {
             *completed = true;
         }
-        if let Some(state) = result.environment_state {
+        if let Some(state) = result.environment_state
+            && (state == EnvironmentState::Cleaned
+                || shared
+                    .runtime
+                    .owns_environment(shared.session_id, &result.environment_id))
+        {
             shared.set_known(&result.environment_id, state);
         }
         if let Err(error) = shared.out.send(AdapterMessage::Event(Event {

@@ -33,6 +33,7 @@ pub struct WebLaunchTemplate {
     pub pi_agent_dir: Option<PathBuf>,
     pub default_workspace: PathBuf,
     pub runtime_option: Option<PathBuf>,
+    pub runtime_endpoint: Option<String>,
     pub default_model: Option<String>,
     pub default_thinking: Option<String>,
     pub explicit_models: Option<PathBuf>,
@@ -187,7 +188,12 @@ impl WebRunManager {
             .map_err(|error| RequestError::Unavailable(error.to_string()))?;
         let policy_path = saved_policy
             .as_ref()
-            .map(|record| self.template.policy_dir.join(&record.name).join("policy.yaml"))
+            .map(|record| {
+                self.template
+                    .policy_dir
+                    .join(&record.name)
+                    .join("policy.yaml")
+            })
             .filter(|path| path.is_file())
             .unwrap_or_else(|| self.template.default_policy_path.clone());
         let prepared = session::Prepared::new(
@@ -197,6 +203,7 @@ impl WebRunManager {
             policy_path,
             saved_policy,
             self.template.runtime_option.clone(),
+            self.template.runtime_endpoint.clone(),
             session::AgentSettings {
                 model: self.template.default_model.clone(),
                 models: self.template.explicit_models.clone(),
@@ -328,6 +335,7 @@ impl RunHost for WebRunManager {
             policy_path,
             None,
             self.template.runtime_option.clone(),
+            self.template.runtime_endpoint.clone(),
             session::AgentSettings {
                 model: request.model.or_else(|| self.template.default_model.clone()),
                 models: self.template.explicit_models.clone(),

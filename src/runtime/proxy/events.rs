@@ -5,7 +5,7 @@ use std::thread;
 use std::time::Duration;
 
 impl Shared {
-    pub(super) fn start_state_watcher(self: Arc<Self>) {
+    pub(super) fn start_state_watcher(self: Arc<Self>) -> thread::JoinHandle<()> {
         let shared = Arc::downgrade(&self);
         thread::spawn(move || {
             loop {
@@ -16,11 +16,21 @@ impl Shared {
                 if adapter.runtime.is_closing() {
                     break;
                 }
-                for environment_id in adapter.runtime.environments() {
+                for environment_id in adapter
+                    .session_id
+                    .into_iter()
+                    .flat_map(|id| adapter.runtime.session_environments(id))
+                {
                     let Some(current) = adapter.runtime.state(&environment_id) else {
                         continue;
                     };
                     let mut known = adapter.known.lock().unwrap();
+                    if !adapter
+                        .runtime
+                        .owns_environment(adapter.session_id, &environment_id)
+                    {
+                        continue;
+                    }
                     let previous = known.get(&environment_id).copied();
                     match previous {
                         None => {
@@ -48,6 +58,6 @@ impl Shared {
                     }
                 }
             }
-        });
+        })
     }
 }
