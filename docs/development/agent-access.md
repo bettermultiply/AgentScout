@@ -96,4 +96,4 @@ Pi 作为宿主单一进程托管 Authority 与全部 Candidate session（不使
   - 无统一 sub-agent 启动前 Hook；工具 checkpoint 仅覆盖进入 transcript 的顶层调用（`ctx.executeTool()` 嵌套调用无独立投机 checkpoint）。
   - `pi-code-rollback` 已打通同仓库快照关联（`targetId`、`ref`、`repoRoot`），但跨仓库 Git 对象迁移与 NLE 外部资源迁移仍不在范围；在飞推理停止先于历史整理、compaction 原文以外的任意 custom payload 外部引用仍待补全验证。
   - `custom` 交互提示直接 reject；挂起提示与进程内通知去重表均不跨崩溃恢复。
-- **核心回归入口**：`make test-fast` 覆盖宿主、代理、通知、历史和 Policy 协议，`make test` 另覆盖工具执行、取消和投机端到端场景。独立入口包括 `node --test tests/pi-filesystem-tools.mjs tests/resume-ended.mjs tests/predictor-fact-e2e.mjs`，以及在安装 dsh 和构建 Rust 二进制后运行的 `node tests/dsh-speculation-fixture.mjs`。这些回归使用伪造 SDK 或本地伪模型。
+- **核心回归入口**：`make test-fast` 覆盖宿主、代理、通知、历史和 Policy 协议，`make test` 另覆盖工具执行、取消、投机端到端场景，以及完整 AScout 退出后移交原生 Pi 续跑（`tests/pi-post-ascout-handoff.mjs`）。独立入口包括 `node --test tests/pi-filesystem-tools.mjs tests/resume-ended.mjs tests/predictor-fact-e2e.mjs`，以及在安装 dsh 和构建 Rust 二进制后运行的 `node tests/dsh-speculation-fixture.mjs`。这些回归使用伪造 SDK 或本地伪模型。

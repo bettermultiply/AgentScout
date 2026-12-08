@@ -153,6 +153,13 @@ impl SpeculativeTree {
         } else {
             None
         };
+        if let ChanceStage::Accepted(accepted_id) = &stage {
+            for branch in self.branches.values_mut() {
+                branch.assumption_set.retain(|assumption| {
+                    !(assumption.chance_id == chance_id && assumption.proposal_id == *accepted_id)
+                });
+            }
+        }
         self.epoch += 1;
         self.observe(ObservationContent::ChanceStageChanged {
                 chance_id: chance_id.into(),
@@ -266,12 +273,16 @@ impl SpeculativeTree {
 
     pub fn branch_proposal(&self, branch_id: &str) -> Option<&ProposalRecord> {
         let branch = self.branches.get(branch_id)?;
-        let assumption = self.own_assumption(branch)?;
+        let chance_id = branch.chance_id.as_deref()?;
+        let proposal_id = branch
+            .proposal_id
+            .as_deref()
+            .or_else(|| self.own_assumption(branch).map(|assumption| assumption.proposal_id.as_str()))?;
         self.chances
-            .get(&assumption.chance_id)?
+            .get(chance_id)?
             .proposals
             .iter()
-            .find(|proposal| proposal.proposal_id == assumption.proposal_id)
+            .find(|proposal| proposal.proposal_id == proposal_id)
     }
 
     pub(super) fn settle_discarded_chance(

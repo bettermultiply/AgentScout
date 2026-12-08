@@ -82,6 +82,7 @@ impl SpeculativeTree {
             operation_id: Some(chance.operation_id.clone()),
             transcript_index,
         };
+        branch.proposal_id = Some(proposal_id.clone());
         branch.assumption_set = parent_assumptions;
         branch.assumption_set.push(Assumption {
             chance_id: chance_id.to_string(),
