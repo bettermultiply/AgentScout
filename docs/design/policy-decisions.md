@@ -30,10 +30,11 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
 
 ### 可选分支指标
 
-在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes, action_net_accesses]` 或在具体 Decision 的 `inputs` 中声明 `context.action_counts` / `context.action_writes` / `context.action_net_accesses` 按需开启指标；未启用时不收集、不注入对应 `context` 字段。指标按当前 Decision 对应的分支统计，只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
+在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes, action_reads, action_net_accesses]` 或在具体 Decision 的 `inputs` 中声明 `context.action_counts` / `context.action_writes` / `context.action_reads` / `context.action_net_accesses` 按需开启指标；未启用时不收集、不注入对应 `context` 字段。指标按当前 Decision 对应的分支统计（`match` / `dispose` 中 `context.action_writes` 与 `context.action_reads` 指向候选分支），只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
 
 - `context.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
 - `context.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。已写文件路径使用沙箱内规范化绝对路径。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
+- `context.action_reads` 结构与 `context.action_writes` 对称，包含 `by_action`、`paths` 和 `truncated`。文件路径使用沙箱内规范化绝对路径，目录读取与自动折叠后的目录前缀以单个 `/` 结尾（根目录为 `"/"`）。无内核拦截能力或事件丢失/超限时标记 `truncated: true`。
 
 ### 统一决策输入与共享 `context` 模型
 
@@ -46,12 +47,12 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
   - `context.runtime`：只读运行时能力描述（`tools`、`features`、`models`），与 Python 函数第三个可调用代理参数 `capabilities`（如 `capabilities.model_complete`）分离。
   - `context.policy_state`：树托管的可继承分支策略便签。
 - **按需声明上下文（`inputs: [context.<field>]`）**：仅当存在采集开销、较大传输体积或调度隔离语义时才通过各 Decision 独立的 `inputs` 白名单按需注入，互不跨 Decision 耦合：
-  - `context.authority_suffix`（开放给 `match` / `dispose`）：从分叉点起权威主线的完整后缀，包含 `fork_operation_id`、`completed_actions`、`active_actions` 与 `truncated`。其中每条动作统一采用 `{ action_id, kind, name, status, input, output }` 格式（覆盖 `model_inference` 与 `tool_execution`，`active_actions` 省略 `status` 与 `output`）。
+  - `context.authority_suffix`（开放给 `match` / `dispose`）：从分叉点起权威主线的完整后缀，包含 `fork_operation_id`、`completed_actions`、`active_actions`、`truncated`，以及启用 `action_writes` 时按后缀已完成动作切片的 `action_writes`。其中每条动作统一采用 `{ action_id, kind, name, status, input, output }` 格式（覆盖 `model_inference` 与 `tool_execution`，`active_actions` 省略 `status` 与 `output`）。
   - `context.authority_outcome`（开放给 `match` / `dispose`）：当前 Chance 对应权威操作的完整真实输出。
   - `context.candidate_results`（开放给 `match` / `dispose`）：候选分支已产出的动作与结果列表。
   - `context.history`（开放给 `admit.check` / `predict` / `effect` / `match` / `dispose`）：分支对话与动作尾部历史（支持独立配置 `history: {mode: transcript_tail, max_entries}`）。
   - `context.scheduling`（`select` / `rebalance` 默认提供，`predict` / `launch` 按需开放）：全局调度视图。
-  - 细粒度进度与运行指标（`context.hook_count`、`context.active_time`、`context.resource_counters`、`context.result_facts`、`context.semantic_facts`、`context.action_counts`、`context.action_writes`、`context.action_net_accesses`）。
+  - 细粒度进度与运行指标（`context.hook_count`、`context.active_time`、`context.resource_counters`、`context.result_facts`、`context.semantic_facts`、`context.action_counts`、`context.action_writes`、`context.action_reads`、`context.action_net_accesses`；其中 `context.action_writes` 与 `context.action_reads` 亦开放给 `match` / `dispose` 读取候选分支数据）。
 
 ## 2. 九类 Decision
 

@@ -188,23 +188,35 @@ pub fn file_operation_with_policy(
     )>,
 ) -> io::Result<Message> {
     validate_body(operation, args, body.map(Body::len))?;
+    let record_reads = args["_record_reads"] == true;
     let path = args["path"]
         .as_str()
         .ok_or_else(|| invalid("path is required"))?;
     let path = Path::new(args["bound_cwd"].as_str().unwrap_or("/")).join(path);
     if operation == "resolve_path" {
-        return Ok(json!({"value":{"path":canonical_target(&path)?}}).into());
+        let resolved = canonical_target(&path)?;
+        let mut message: Message = json!({"value":{"path":&resolved}}).into();
+        if record_reads {
+            attach_action_read(&mut message, Ok(resolved), false);
+        }
+        return Ok(message);
     }
     if operation == "stat_path" {
-        let info = metadata(&path, args["follow"] != false)?.map(|info| {
+        let raw = metadata(&path, args["follow"] != false)?;
+        let is_dir = raw.as_ref().is_some_and(|info| info.is_dir());
+        let info = raw.map(|info| {
             let kind = info.file_type();
             json!({"type":if kind.is_symlink(){"symlink"}else if kind.is_dir(){"directory"}else if kind.is_file(){"file"}else{"other"},"size":info.len(),"version":version(&info)})
         });
-        return Ok(json!({"value":info}).into());
+        let mut message: Message = json!({"value":info}).into();
+        if record_reads {
+            attach_action_read(&mut message, canonical_target(&path), is_dir);
+        }
+        return Ok(message);
     }
     if operation == "list_directory" {
         let mut entries = Vec::new();
-        for entry in std::fs::read_dir(path)? {
+        for entry in std::fs::read_dir(&path)? {
             let entry = entry?;
             let kind = entry.file_type()?;
             entries.push(json!({"name":entry.file_name().to_string_lossy(),"type":if kind.is_symlink(){"symlink"}else if kind.is_dir(){"directory"}else if kind.is_file(){"file"}else{"other"}}));
@@ -214,13 +226,21 @@ pub fn file_operation_with_policy(
         let mut spool = tempfile::tempfile()?;
         serde_json::to_writer(&mut spool, &json!({"entries": entries}))?;
         let length = spool.metadata()?.len();
-        return Ok(Message {
+        let mut message = Message {
             meta: json!({"value": {}, "body_kind": "json_value"}),
             body: Some(Body::file(spool, 0, length)),
-        });
+        };
+        if record_reads {
+            attach_action_read(&mut message, canonical_target(&path), true);
+        }
+        return Ok(message);
     }
     if operation == "read_file" {
-        return read_file(&path, args);
+        let mut message = read_file(&path, args)?;
+        if record_reads {
+            attach_action_read(&mut message, canonical_target(&path), false);
+        }
+        return Ok(message);
     }
     if !matches!(
         operation,
@@ -365,10 +385,10 @@ pub fn file_operation_with_policy(
             atomic_write(&path, body.reader(), body.len(), create_only, mode)?;
             writes.insert(path.clone());
             let mut value = json!({"bytes_written":body.len(),"created":current.is_none(),"version":version(&std::fs::metadata(&path)?)});
-            if let Some(source) = source {
-                match std::fs::remove_file(&source) {
+            if let Some(source) = &source {
+                match std::fs::remove_file(source) {
                     Ok(()) => {
-                        writes.insert(source);
+                        writes.insert(source.clone());
                     }
                     Err(error) => {
                         value["source_failure"] =
@@ -433,6 +453,20 @@ pub fn file_operation_with_policy(
         result.meta["action_writes"] = json!({"paths":writes.iter().filter_map(|path| path.to_str()).collect::<Vec<_>>(),"truncated":truncated});
     }
     Ok(result)
+}
+
+fn attach_action_read(message: &mut Message, target: io::Result<PathBuf>, is_dir: bool) {
+    let mut path = target
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok());
+    if let Some(dir) = &mut path
+        && is_dir
+        && dir != "/"
+    {
+        dir.push('/');
+    }
+    let truncated = path.is_none();
+    message.meta["action_reads"] = json!({"paths": path.into_iter().collect::<Vec<_>>(), "truncated": truncated});
 }
 
 fn read_text(source: &mut impl Read, length: u64) -> io::Result<String> {

@@ -1,8 +1,10 @@
 export type ActionWrites = { paths: string[]; truncated: boolean };
+export type ActionReads = { paths: string[]; truncated: boolean };
 export type ActionNetAccesses = { accesses: unknown[]; truncated: boolean };
 
 export type ToolEvidence = {
     action_writes?: ActionWrites;
+    action_reads?: ActionReads;
     action_net_accesses?: ActionNetAccesses;
     reused_tool_result?: boolean;
     simulated?: boolean;
@@ -31,6 +33,7 @@ export type BashSplit = {
 };
 
 export const WRITE_OPERATIONS = new Set(['exec', 'write_file', 'replace_text', 'delete_file', 'move_file']);
+export const READ_OPERATIONS = new Set(['exec', 'read_file', 'list_directory', 'stat_path', 'resolve_path']);
 
 export function validateBashSplit(command: string, split: BashSplit): void {
     if (![';', '\n', '&&'].includes(split.separator)
@@ -111,8 +114,10 @@ export function createToolEvidenceTracker() {
             watchWrites: boolean,
             writes?: Partial<ActionWrites>,
             accesses?: ActionNetAccesses,
+            watchReads = false,
+            reads?: Partial<ActionReads>,
         ): void {
-            if (!watchWrites && !accesses) return;
+            if (!watchWrites && !watchReads && !accesses) return;
             const key = id(branch, actionId);
             const previous = records.get(key);
             const evidence: ToolEvidence = { ...previous?.evidence };
@@ -121,6 +126,13 @@ export function createToolEvidenceTracker() {
                 evidence.action_writes = {
                     paths: [...new Set([...(prior?.paths ?? []), ...(writes?.paths ?? [])])].sort(),
                     truncated: Boolean(prior?.truncated || writes?.truncated !== false),
+                };
+            }
+            if (watchReads) {
+                const prior = evidence.action_reads;
+                evidence.action_reads = {
+                    paths: [...new Set([...(prior?.paths ?? []), ...(reads?.paths ?? [])])].sort(),
+                    truncated: Boolean(prior?.truncated || reads?.truncated !== false),
                 };
             }
             if (accesses) {

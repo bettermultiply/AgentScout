@@ -16,6 +16,8 @@ pub struct FilesystemConfig {
     /// Tests and diagnostics only. Allow overlap by falling back to Flatten.
     pub allow_overlapping_state_directory: bool,
     pub fork_flatten_entry_limit: usize,
+    #[doc(hidden)]
+    pub action_reads_no_dedup: bool,
 }
 
 impl FilesystemConfig {
@@ -31,6 +33,7 @@ impl FilesystemConfig {
             isolate_unmanaged_mounts: true,
             allow_overlapping_state_directory: false,
             fork_flatten_entry_limit: super::DEFAULT_FORK_FLATTEN_ENTRY_LIMIT,
+            action_reads_no_dedup: false,
         }
     }
 

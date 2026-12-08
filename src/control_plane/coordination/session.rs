@@ -114,6 +114,10 @@ impl Prepared {
         if self.policy.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionWrites) {
             env.insert("ASCOUT_ACTION_WRITES".into(), "1".into());
         }
+        env.remove("ASCOUT_ACTION_READS");
+        if self.policy.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionReads) {
+            env.insert("ASCOUT_ACTION_READS".into(), "1".into());
+        }
         env.insert(
             "ASCOUT_RUNTIME_TOOLS".into(),
             serde_json::to_string(&capabilities.tools)?,

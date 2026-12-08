@@ -322,6 +322,12 @@ impl FilesystemBackend {
                 .get("ASCOUT_ACTION_WRITES")
                 .is_some_and(|value| value == "1")
         });
+        let record_reads = launch.get(id).is_some_and(|(launch, _)| {
+            launch
+                .env
+                .get("ASCOUT_ACTION_READS")
+                .is_some_and(|value| value == "1")
+        });
         let watcher = if bpf.is_none() && operation == "exec" {
             launch.get(id).and_then(|(_, watch)| watch.clone())
         } else {
@@ -385,6 +391,7 @@ impl FilesystemBackend {
         fields.remove("_command_admission");
         fields.remove("_fs_intercept");
         fields.insert("_record_writes".into(), Value::Bool(record));
+        fields.insert("_record_reads".into(), Value::Bool(record_reads));
         let deadline = request["timeout"]
             .as_f64()
             .and_then(|seconds| std::time::Duration::try_from_secs_f64(seconds).ok())
@@ -430,6 +437,13 @@ impl FilesystemBackend {
                     }
                     if let Some(instance) = bpf {
                         let (_, bg) = command_groups.as_ref().unwrap();
+                        let record_reads_mode = if !record_reads {
+                            0
+                        } else if self.config.action_reads_no_dedup {
+                            2
+                        } else {
+                            1
+                        };
                         command = Some(instance.command(
                             id,
                             context.execution_identity.clone(),
@@ -437,6 +451,7 @@ impl FilesystemBackend {
                             path.clone(),
                             bg.clone(),
                             record,
+                            record_reads_mode,
                             cancel.clone(),
                             deadline,
                         )?);
@@ -520,6 +535,11 @@ impl FilesystemBackend {
             let writes = watcher.lock().map_err(error)?.finish();
             if let Ok(message) = &mut result {
                 message.meta["action_writes"] = serde_json::json!(writes);
+            }
+        }
+        if bpf.is_none() && operation == "exec" && record_reads {
+            if let Ok(message) = &mut result {
+                message.meta["action_reads"] = serde_json::json!({"paths": [], "truncated": true});
             }
         }
         result

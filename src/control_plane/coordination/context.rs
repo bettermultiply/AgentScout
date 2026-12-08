@@ -205,9 +205,21 @@ impl ContextBuilder {
                     }
                 }
                 ContextField::ActionWrites => {
-                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                    if let Some(branch) = scope
+                        .candidate_id
+                        .or(scope.branch_id)
+                        .and_then(|id| scope.tree.branches.get(id))
                     {
                         ctx.insert(field.as_str().into(), branch.progress.action_writes_json());
+                    }
+                }
+                ContextField::ActionReads => {
+                    if let Some(branch) = scope
+                        .candidate_id
+                        .or(scope.branch_id)
+                        .and_then(|id| scope.tree.branches.get(id))
+                    {
+                        ctx.insert(field.as_str().into(), branch.progress.action_reads_json());
                     }
                 }
                 ContextField::ActionNetAccesses => {
@@ -351,10 +363,12 @@ pub(super) fn extract_authority_suffix(
     let mut completed_actions = Vec::new();
     let mut active_actions = Vec::new();
     let mut truncated = false;
+    let mut authority_action_writes = None;
 
     if let Some(parent_id) = parent
         && let Some(branch) = tree.branches.get(parent_id)
     {
+        let mut suffix_action_ids = std::collections::HashSet::new();
         let mut facts: Vec<_> = branch
             .action_facts
             .values()
@@ -412,6 +426,7 @@ pub(super) fn extract_authority_suffix(
                 }
                 _ => continue,
             };
+            suffix_action_ids.insert(fact.action_id.as_str());
             completed_actions.push(json!({
                 "action_id": summary(&fact.action_id),
                 "kind": fact.action_kind,
@@ -421,6 +436,14 @@ pub(super) fn extract_authority_suffix(
                 "output": output,
             }));
         }
+        authority_action_writes = branch
+            .progress
+            .action_writes_for_actions(&suffix_action_ids)
+            .or_else(|| {
+                tree.metrics
+                    .contains(&crate::control_plane::policy::PolicyMetric::ActionWrites)
+                    .then(|| json!({"by_action": [], "paths": [], "truncated": false}))
+            });
 
         let mut active: Vec<_> = branch
             .active_actions
@@ -443,12 +466,16 @@ pub(super) fn extract_authority_suffix(
         }
     }
 
-    json!({
+    let mut suffix = json!({
         "fork_operation_id": fork_operation_id,
         "completed_actions": completed_actions,
         "active_actions": active_actions,
         "truncated": truncated,
-    })
+    });
+    if let Some(action_writes) = authority_action_writes {
+        suffix["action_writes"] = action_writes;
+    }
+    suffix
 }
 
 pub(super) fn extract_candidate_results(

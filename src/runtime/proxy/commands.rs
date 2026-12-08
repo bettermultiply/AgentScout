@@ -995,6 +995,7 @@ fn serve(
                 "subcommands",
                 "subcommands_truncated",
                 "action_writes",
+                "action_reads",
                 "action_net_accesses",
                 "effect_net_blocked",
                 "policy_deny",

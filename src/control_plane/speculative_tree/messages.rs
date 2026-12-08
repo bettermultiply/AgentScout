@@ -331,6 +331,7 @@ impl SpeculativeTree {
         use crate::control_plane::policy::PolicyMetric;
         let count = self.metrics.contains(&PolicyMetric::ActionCounts);
         let writes = self.metrics.contains(&PolicyMetric::ActionWrites);
+        let reads = self.metrics.contains(&PolicyMetric::ActionReads);
         let net = self.metrics.contains(&PolicyMetric::ActionNetAccesses);
         let track_task_end = self.task_end_trace.is_some();
         let track_tool_latency = self.metrics.contains(&PolicyMetric::ToolLatency);
@@ -386,6 +387,10 @@ impl SpeculativeTree {
             }
             if writes && action_kind == ActionKind::ToolExecution {
                 progress.action_writes.get_or_insert_with(Default::default)
+                    .record(&action_id, &action.name, evidence.as_ref());
+            }
+            if reads && action_kind == ActionKind::ToolExecution {
+                progress.action_reads.get_or_insert_with(Default::default)
                     .record(&action_id, &action.name, evidence.as_ref());
             }
             if net && action_kind == ActionKind::ToolExecution && matches!(action.name.as_str(), "bash" | "exec") {

@@ -22,6 +22,7 @@ pub enum ContextField {
     SemanticFacts,
     ActionCounts,
     ActionWrites,
+    ActionReads,
     ActionNetAccesses,
     ToolLatency,
     InferenceLoad,
@@ -47,6 +48,7 @@ impl ContextField {
             Self::SemanticFacts => "semantic_facts",
             Self::ActionCounts => "action_counts",
             Self::ActionWrites => "action_writes",
+            Self::ActionReads => "action_reads",
             Self::ActionNetAccesses => "action_net_accesses",
             Self::ToolLatency => "tool_latency",
             Self::InferenceLoad => "inference_load",
@@ -72,6 +74,7 @@ impl ContextField {
             Self::SemanticFacts => "context.semantic_facts",
             Self::ActionCounts => "context.action_counts",
             Self::ActionWrites => "context.action_writes",
+            Self::ActionReads => "context.action_reads",
             Self::ActionNetAccesses => "context.action_net_accesses",
             Self::ToolLatency => "context.tool_latency",
             Self::InferenceLoad => "context.inference_load",
@@ -102,6 +105,7 @@ impl ContextField {
             "semantic_facts" => Some(Self::SemanticFacts),
             "action_counts" => Some(Self::ActionCounts),
             "action_writes" => Some(Self::ActionWrites),
+            "action_reads" => Some(Self::ActionReads),
             "action_net_accesses" => Some(Self::ActionNetAccesses),
             "tool_latency" => Some(Self::ToolLatency),
             "inference_load" => Some(Self::InferenceLoad),
@@ -113,6 +117,7 @@ impl ContextField {
         match metric {
             PolicyMetric::ActionCounts => Self::ActionCounts,
             PolicyMetric::ActionWrites => Self::ActionWrites,
+            PolicyMetric::ActionReads => Self::ActionReads,
             PolicyMetric::ActionNetAccesses => Self::ActionNetAccesses,
             PolicyMetric::ToolLatency => Self::ToolLatency,
             PolicyMetric::InferenceLoad => Self::InferenceLoad,
@@ -124,6 +129,7 @@ impl ContextField {
             self,
             Self::ActionCounts
                 | Self::ActionWrites
+                | Self::ActionReads
                 | Self::ActionNetAccesses
                 | Self::ToolLatency
                 | Self::InferenceLoad
@@ -227,6 +233,7 @@ impl Decision {
                 History,
                 ActionCounts,
                 ActionWrites,
+                ActionReads,
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
@@ -235,6 +242,7 @@ impl Decision {
                 UserTask,
                 ActionCounts,
                 ActionWrites,
+                ActionReads,
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
@@ -243,6 +251,7 @@ impl Decision {
                 UserTask,
                 ActionCounts,
                 ActionWrites,
+                ActionReads,
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
@@ -256,6 +265,7 @@ impl Decision {
                 SemanticFacts,
                 ActionCounts,
                 ActionWrites,
+                ActionReads,
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
@@ -265,14 +275,35 @@ impl Decision {
                 Scheduling,
                 ActionCounts,
                 ActionWrites,
+                ActionReads,
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
             ],
             Self::Launch => &[Scheduling, UserTask, ToolLatency, InferenceLoad],
-            Self::Effect => &[History, ActionCounts, ActionWrites, ActionNetAccesses],
-            Self::Match => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],
-            Self::Dispose => &[AuthoritySuffix, AuthorityOutcome, CandidateResults, History],
+            Self::Effect => &[
+                History,
+                ActionCounts,
+                ActionWrites,
+                ActionReads,
+                ActionNetAccesses,
+            ],
+            Self::Match => &[
+                AuthoritySuffix,
+                AuthorityOutcome,
+                CandidateResults,
+                History,
+                ActionWrites,
+                ActionReads,
+            ],
+            Self::Dispose => &[
+                AuthoritySuffix,
+                AuthorityOutcome,
+                CandidateResults,
+                History,
+                ActionWrites,
+                ActionReads,
+            ],
             Self::OnTaskEnd => &[],
         }
     }

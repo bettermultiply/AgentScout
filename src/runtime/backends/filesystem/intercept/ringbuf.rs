@@ -1,6 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{c_int, c_void};
 use std::io;
+use std::ops::Bound;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -10,8 +11,11 @@ pub(super) const EVT_DENY_KILL: u32 = 1;
 pub(super) const EVT_FIRST_WRITE: u32 = 2;
 pub(super) const EVT_FILE_WRITE: u32 = 3;
 pub(super) const EVT_OUTSIDE_DENIED: u32 = 4;
+pub(super) const EVT_FILE_READ: u32 = 5;
+pub(super) const EVT_DIR_READ: u32 = 6;
 const MAX_RECORDED_PATHS: usize = 4096;
 const PATH_BYTES_LIMIT: usize = 96 * 1024;
+const READ_FOLD_THRESHOLD: usize = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -60,6 +64,100 @@ impl CommandWrites {
             }
         }
         self.truncated = true;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CommandReads {
+    paths: BTreeSet<String>,
+    bytes: usize,
+    pub truncated: bool,
+}
+
+fn prefix_end(dir: &str) -> String {
+    format!("{}0", dir.strip_suffix('/').unwrap())
+}
+
+fn parents(path: &str) -> impl DoubleEndedIterator<Item = &str> {
+    path.trim_end_matches('/')
+        .rmatch_indices('/')
+        .map(|(i, _)| &path[..=i])
+}
+
+impl CommandReads {
+    pub fn paths(&self) -> impl Iterator<Item = &str> {
+        self.paths.iter().map(String::as_str)
+    }
+
+    pub fn record(&mut self, event: Event) {
+        let Some(mut entry) = event
+            .path()
+            .and_then(|path| path.into_os_string().into_string().ok())
+        else {
+            self.truncated = true;
+            return;
+        };
+        if event.kind == EVT_DIR_READ && entry != "/" {
+            entry.push('/');
+        }
+        if self.paths.contains(&entry) || parents(&entry).any(|dir| self.paths.contains(dir)) {
+            return;
+        }
+        if entry.ends_with('/') {
+            self.fold_dir(&entry);
+        } else {
+            self.bytes += entry.len() + 1;
+            self.paths.insert(entry.clone());
+        }
+        for dir in parents(&entry).take_while(|dir| *dir != "/") {
+            if self.descendants(dir).take(READ_FOLD_THRESHOLD).count() < READ_FOLD_THRESHOLD {
+                break;
+            }
+            self.fold_dir(dir);
+        }
+        while self.paths.len() > MAX_RECORDED_PATHS || self.bytes > PATH_BYTES_LIMIT {
+            if !self.fold_for_capacity() {
+                if self.paths.remove(&entry) {
+                    self.bytes -= entry.len() + 1;
+                }
+                self.truncated = true;
+                break;
+            }
+        }
+    }
+
+    fn descendants(&self, dir: &str) -> impl Iterator<Item = &String> {
+        self.paths.range::<str, _>((
+            Bound::Excluded(dir),
+            Bound::Excluded(prefix_end(dir).as_str()),
+        ))
+    }
+
+    fn fold_dir(&mut self, dir: &str) {
+        for path in self.descendants(dir).cloned().collect::<Vec<_>>() {
+            self.bytes -= path.len() + 1;
+            self.paths.remove(&path);
+        }
+        self.bytes += dir.len() + 1;
+        self.paths.insert(dir.to_owned());
+    }
+
+    fn fold_for_capacity(&mut self) -> bool {
+        let mut counts = HashMap::new();
+        for path in &self.paths {
+            for (depth, dir) in parents(path).rev().skip(1).enumerate() {
+                counts.entry(dir).or_insert((depth, 0)).1 += 1;
+            }
+        }
+        let candidate = counts
+            .into_iter()
+            .filter(|(_, (_, count))| *count >= READ_FOLD_THRESHOLD)
+            .max_by_key(|&(dir, (depth, count))| (depth, count, dir));
+        let Some((dir, _)) = candidate else {
+            return false;
+        };
+        self.fold_dir(&dir.to_owned());
+        true
     }
 }
 

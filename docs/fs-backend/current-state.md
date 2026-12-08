@@ -25,10 +25,11 @@
 - **Full 的层选择**：支持 reflink 或 Btrfs 快照的存储上，普通文件增量达到 16 MiB 或 256 个文件时，用 reflink 准备新 upper，并将旧 upper 保留为 lower。当前挂载已有 4 个 lower 时，将可合并的层和本次增量写入一个新 upper，保留分叉基线所需的前缀。仍在使用旧层的分支继续持有相应引用。小写入、copy 存储、有活跃后代进程的 holder、复杂 overlay 增量或 reflink 失败时走原目标回放。可切换的 live holder 在暂停状态下重挂载。
 - **信号驱动后台清理与幂等持久化**：Discard 热路径通过 `O(1)` rename 至 trash，常驻后台线程信号驱动异步删除（启动时自动回收崩溃残留）；环境/快照元数据与操作记录经同文件系统临时文件原子发布，损坏的 `operations.json` 隔离为 `.corrupt-<pid>` 并失败关闭。
 
-### 按动作记录已写文件路径
+### 按动作记录已读写文件路径
 
 - 启用 `action_writes` 后，结构化工具记录实际修改的路径。`exec` 在启用拦截时从 BPF 事件收集，回退时由沙箱外的 `inotify` 观察隔离挂载的 OverlayFS upper。两条路径均输出去重排序的沙箱内规范化绝对路径。
 - `inotify` 为每个被观察挂载最多监听 1024 个目录，补扫和事件读取也有上限。队列溢出、目录来不及补扫、并行写入无法归属或缺少可用 upper 时标为 `truncated`。新目录中的瞬时文件可能在补扫前消失。
+- 启用 `action_reads` 后，`read_file`、`list_directory`、`stat_path`、`resolve_path` 直接记录规范化路径（目录附尾部 `/`）；`exec` 在启用 BPF 拦截时于 `file_open` 只读分支经 `isolated()` 过滤与内核 `LRU_HASH` 去重后经 4 MiB ringbuf 上报，用户态按目录前缀折叠。无 BPF 时 `exec` 保守返回 `{"paths": [], "truncated": true}`。读写风暴与消融基准见 `examples/fs_read_storm_bench.rs`。
 
 ### Authority 增量物化
 - 任务完成、取消或中止时排空受管写者并停止旧 holder，按 Authority 相对基准的增量最终视图（展开 `opaque`/`redirect`）经只读 overlay 内核视图导出受影响子树并逐路径写回宿主（通过 `O_PATH|O_NOFOLLOW` 固定目录 inode，不沿符号链接写越界）；首版属性变更支持权限位（保留普通文件既有 owner、xattr 与时间戳），失败保留已成功路径回执以支持幂等重试，成功后重建新 generation holder。
@@ -70,7 +71,10 @@ TMPDIR=/var/tmp ASCOUT_BENCH_CASES=reflink-lower \
   ASCOUT_BENCH_ITERS=1 ASCOUT_BENCH_SIZES=100 \
   cargo run --offline --release --example fs_bench
 
-# 3. 完整特权 btrfs + 冻结回归（普通用户运行，脚本内部按需 sudo；支持 ASCOUT_PRIV_STATE_DIR / ASCOUT_PRIV_WORKSPACE_DIR）
+# 3. 读写风暴与 action_reads 消融基准（需要 root + BPF LSM + cgroup v2）
+sudo cargo run --offline --release --example fs_read_storm_bench
+
+# 4. 完整特权 btrfs + 冻结回归（普通用户运行，脚本内部按需 sudo；支持 ASCOUT_PRIV_STATE_DIR / ASCOUT_PRIV_WORKSPACE_DIR）
 ./scripts/priv-check.sh
 ```
 
