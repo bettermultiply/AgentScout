@@ -384,7 +384,7 @@ impl SpeculativeTree {
                     return Ok(());
                 }
                 self.register_action(&branch_id, action_id.clone(), ActionRecord {
-                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, started_at_ms: None, progress: None,
+                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, semantics: Vec::new(), started_at_ms: None, progress: None,
                 })?;
                 self.admit_chance(&branch_id, &action_id, &name, Some(rule_name), arguments, checkpoint, Some(timestamp_ms))?;
                 return Ok(());
@@ -395,7 +395,7 @@ impl SpeculativeTree {
                     && !self.chances.values().any(|chance| chance.parent_branch_id == branch_id && chance.operation_id == action_id)
                 {
                     self.register_action(&branch_id, action_id.clone(), ActionRecord {
-                        action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), started_at_ms: None, progress: None,
+                        action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), semantics: Vec::new(), started_at_ms: None, progress: None,
                     })?;
                     self.deferred_admits.insert(
                         (branch_id.clone(), action_id.clone()),
@@ -619,7 +619,7 @@ impl SpeculativeTree {
             checkpoint, action_kind, parent_action_id, timestamp_ms, ..
         } = message else { unreachable!() };
         self.register_action(&branch_id, operation_id.clone(), ActionRecord {
-            action_kind, name: tool_name.clone(), parent_action_id, arguments: None, started_at_ms: None, progress: None,
+            action_kind, name: tool_name.clone(), parent_action_id, arguments: None, semantics: Vec::new(), started_at_ms: None, progress: None,
         })?;
         let branch = self.branch(&branch_id)?;
         // Admission can cross the acceptance pause in transit. The Agent
@@ -1773,8 +1773,7 @@ impl SpeculativeTree {
                 Some(json!({"tool_name":tool_name, "arguments":{"command":command},
                     "action_id":result["action_id"], "status":result["status"],
                     "timestamp_ms":result["timestamp_ms"], "started_at_ms":result["started_at_ms"],
-                    "exit_code":result["result"]["exit_code"].as_i64()
-                        .or_else(|| result["result"]["details"]["exitCode"].as_i64())}))
+                    "exit_code": crate::control_plane::action_exit_code(&result["result"])}))
             })
             .collect();
         if deliveries.is_empty() {

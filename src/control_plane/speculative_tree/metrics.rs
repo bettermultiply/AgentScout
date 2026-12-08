@@ -1,4 +1,4 @@
-use super::{ActionKind, BranchProgress, Value};
+use super::{ActionKind, ActionSemantic, BranchProgress, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::cell::RefCell;
@@ -7,15 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const RING_CAP: usize = 32;
 const MAX_TOOL_BUCKETS: usize = 32;
 const MAX_MODEL_BUCKETS: usize = 16;
-
-#[derive(Clone, Copy)]
-enum ActionSemantic {
-    Read,
-    Write,
-    Exec,
-    Other,
-    ModelInference,
-}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct ActionCounts {
@@ -28,7 +19,7 @@ pub(super) struct ActionCounts {
 }
 
 impl ActionCounts {
-    pub(super) fn record(&mut self, kind: ActionKind, name: &str, args: &Value) {
+    pub(super) fn record(&mut self, kind: ActionKind, semantics: &[ActionSemantic]) {
         use ActionSemantic::*;
         self.total += 1;
         let mut add = |category| {
@@ -40,39 +31,14 @@ impl ActionCounts {
                 ModelInference => &mut self.model_inference,
             } += 1;
         };
-        match (kind, name) {
-            (ActionKind::ModelInference, _) => add(ModelInference),
-            (ActionKind::ToolExecution, "read" | "read_file" | "list_directory") => add(Read),
-            (ActionKind::ToolExecution, "write" | "write_file") => add(Write),
-            (ActionKind::ToolExecution, "edit" | "replace_text") => {
-                add(Read);
-                add(Write);
+        if kind == ActionKind::ModelInference {
+            add(ModelInference);
+        } else if semantics.is_empty() {
+            add(Other);
+        } else {
+            for &category in semantics {
+                add(category);
             }
-            (ActionKind::ToolExecution, "bash" | "exec") => {
-                add(Exec);
-                let source = args["command"].as_str().unwrap_or_default();
-                // This is a heuristic, not a shell parser or an authorization decision.
-                if source.contains('<')
-                    || source
-                        .split(|c: char| c.is_whitespace() || ";|&()".contains(c))
-                        .any(|word| {
-                            matches!(
-                                word,
-                                "cat" | "head" | "tail" | "grep" | "rg" | "ls" | "find"
-                            )
-                        })
-                {
-                    add(Read);
-                }
-                if source.contains('>')
-                    || source
-                        .split(|c: char| c.is_whitespace() || ";|&()".contains(c))
-                        .any(|word| matches!(word, "touch" | "cp" | "mv" | "rm" | "mkdir" | "tee"))
-                {
-                    add(Write);
-                }
-            }
-            _ => add(Other),
         }
     }
 }
@@ -157,16 +123,19 @@ fn valid_path(path: &str, allow_trailing_slash: bool) -> bool {
 pub(super) struct ActionWrites(ActionPaths);
 
 impl ActionWrites {
-    pub(super) fn record(&mut self, action_id: &str, name: &str, evidence: Option<&Value>) {
+    pub(super) fn record(&mut self, action_id: &str, semantics: &[ActionSemantic], evidence: Option<&Value>) {
         let writes = evidence.and_then(|e| e.get("action_writes"));
-        if writes.is_some()
-            || matches!(
-                name,
-                "bash" | "exec" | "write" | "write_file" | "edit" | "replace_text"
-            )
-        {
+        if writes.is_some() || semantics.contains(&ActionSemantic::Write) || semantics.contains(&ActionSemantic::Exec) {
             self.0.record(action_id, writes, false);
         }
+    }
+
+    pub(crate) fn untruncated_paths(&self, action_id: &str) -> Option<&BTreeSet<String>> {
+        self.0
+            .by_action
+            .iter()
+            .find(|entry| entry.action_id == action_id && !entry.truncated)
+            .map(|entry| &entry.paths)
     }
 
     pub(crate) fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>) -> Value {
@@ -179,20 +148,9 @@ impl ActionWrites {
 pub(super) struct ActionReads(ActionPaths);
 
 impl ActionReads {
-    pub(super) fn record(&mut self, action_id: &str, name: &str, evidence: Option<&Value>) {
+    pub(super) fn record(&mut self, action_id: &str, semantics: &[ActionSemantic], evidence: Option<&Value>) {
         let reads = evidence.and_then(|e| e.get("action_reads"));
-        if reads.is_some()
-            || matches!(
-                name,
-                "bash"
-                    | "exec"
-                    | "read"
-                    | "read_file"
-                    | "list_directory"
-                    | "stat_path"
-                    | "resolve_path"
-            )
-        {
+        if reads.is_some() || semantics.contains(&ActionSemantic::Read) || semantics.contains(&ActionSemantic::Exec) {
             self.0.record(action_id, reads, true);
         }
     }
@@ -583,6 +541,13 @@ impl BranchProgress {
 
     pub(crate) fn action_writes_json(&self) -> Value {
         json!(self.action_writes.as_deref().unwrap_or(&ActionWrites::default()))
+    }
+
+    pub(crate) fn action_write_paths(
+        &self,
+        action_id: &str,
+    ) -> Option<&std::collections::BTreeSet<String>> {
+        self.action_writes.as_deref()?.untruncated_paths(action_id)
     }
 
     pub(crate) fn action_writes_for_actions(

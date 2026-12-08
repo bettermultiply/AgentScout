@@ -21,7 +21,7 @@ use serde_json::Value;
 use super::observation::ObservationContent;
 
 use crate::control_plane::gateway::agent::protocol::{
-    ActionKind, ActionStatus, AgentCommand, AgentMessage, BlockedReason, BranchRole,
+    ActionKind, ActionSemantic, ActionStatus, AgentCommand, AgentMessage, BlockedReason, BranchRole,
     CommandOperation, CommandStatus,
 };
 
@@ -136,6 +136,8 @@ pub struct ActionRecord {
     pub name: String,
     #[serde(default)]
     pub arguments: Option<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantics: Vec<ActionSemantic>,
     pub parent_action_id: Option<String>,
     #[serde(default)]
     pub started_at_ms: Option<u64>,

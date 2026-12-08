@@ -144,17 +144,37 @@ impl ParsedRequest {
 
 fn read_request(stream: &mut TcpStream) -> io::Result<Option<ParsedRequest>> {
     let mut bytes = Vec::new();
-    let header_end = loop {
+    loop {
         let mut buffer = [0; 4096];
         let count = stream.read(&mut buffer)?;
         if count == 0 {
             return Ok(None);
         }
         bytes.extend_from_slice(&buffer[..count]);
-        let mut headers = [httparse::EMPTY_HEADER; 64];
-        let mut req = httparse::Request::new(&mut headers);
+        let mut header_buf = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut header_buf);
         match req.parse(&bytes) {
-            Ok(httparse::Status::Complete(end)) => break end,
+            Ok(httparse::Status::Complete(header_end)) => {
+                let (Some(method), Some(path)) = (req.method, req.path) else {
+                    reply(stream, "400 Bad Request", "text/plain", b"Malformed HTTP request")?;
+                    return Ok(None);
+                };
+                let mut headers = Vec::with_capacity(req.headers.len());
+                for h in req.headers {
+                    let Ok(value) = std::str::from_utf8(h.value) else {
+                        reply(stream, "400 Bad Request", "text/plain", b"Invalid header encoding")?;
+                        return Ok(None);
+                    };
+                    headers.push((h.name.to_ascii_lowercase(), value.trim().to_owned()));
+                }
+                return Ok(Some(ParsedRequest {
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                    headers,
+                    bytes,
+                    header_end,
+                }));
+            }
             Ok(httparse::Status::Partial) => {
                 if bytes.len() > 16384 {
                     reply(
@@ -171,32 +191,7 @@ fn read_request(stream: &mut TcpStream) -> io::Result<Option<ParsedRequest>> {
                 return Ok(None);
             }
         }
-    };
-    let mut header_buf = [httparse::EMPTY_HEADER; 64];
-    let mut req = httparse::Request::new(&mut header_buf);
-    let Ok(httparse::Status::Complete(_)) = req.parse(&bytes[..header_end]) else {
-        reply(stream, "400 Bad Request", "text/plain", b"Malformed HTTP request")?;
-        return Ok(None);
-    };
-    let (Some(method), Some(path)) = (req.method, req.path) else {
-        reply(stream, "400 Bad Request", "text/plain", b"Malformed HTTP request")?;
-        return Ok(None);
-    };
-    let mut headers = Vec::with_capacity(req.headers.len());
-    for h in req.headers {
-        let Ok(value) = std::str::from_utf8(h.value) else {
-            reply(stream, "400 Bad Request", "text/plain", b"Invalid header encoding")?;
-            return Ok(None);
-        };
-        headers.push((h.name.to_ascii_lowercase(), value.trim().to_owned()));
     }
-    Ok(Some(ParsedRequest {
-        method: method.to_owned(),
-        path: path.to_owned(),
-        headers,
-        bytes,
-        header_end,
-    }))
 }
 
 fn serve<H: RunHost>(

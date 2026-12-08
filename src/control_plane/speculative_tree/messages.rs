@@ -59,6 +59,7 @@ impl SpeculativeTree {
                 name,
                 parent_action_id,
                 arguments,
+                semantics,
                 timestamp_ms,
                 ..
             } => self.handle_action_started(
@@ -69,6 +70,7 @@ impl SpeculativeTree {
                 name,
                 parent_action_id,
                 arguments,
+                semantics,
                 timestamp_ms,
             ),
             AgentMessage::ActionProgress {
@@ -419,15 +421,15 @@ impl SpeculativeTree {
             let progress = &mut branch.progress;
             if count {
                 progress.action_counts.get_or_insert_with(Default::default)
-                    .record(action_kind, &action.name, action.arguments.as_ref().unwrap_or(&Value::Null));
+                    .record(action_kind, &action.semantics);
             }
             if writes && action_kind == ActionKind::ToolExecution {
                 progress.action_writes.get_or_insert_with(Default::default)
-                    .record(&action_id, &action.name, evidence.as_ref());
+                    .record(&action_id, &action.semantics, evidence.as_ref());
             }
             if reads && action_kind == ActionKind::ToolExecution {
                 progress.action_reads.get_or_insert_with(Default::default)
-                    .record(&action_id, &action.name, evidence.as_ref());
+                    .record(&action_id, &action.semantics, evidence.as_ref());
             }
             if net && action_kind == ActionKind::ToolExecution
                 && let Some(net_evidence) = evidence.as_ref().and_then(|v| v.get("action_net_accesses"))
@@ -742,6 +744,7 @@ impl SpeculativeTree {
         name: String,
         parent_action_id: Option<String>,
         arguments: Value,
+        semantics: Vec<ActionSemantic>,
         timestamp_ms: u64,
     ) -> io::Result<Vec<AgentCommand>> {
         if task_id != self.execution_id {
@@ -756,7 +759,7 @@ impl SpeculativeTree {
             }
         }
         let result = self.register_action(branch_id, action_id, ActionRecord {
-            action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms), progress: None,
+            action_kind, name, parent_action_id, arguments: Some(arguments), semantics, started_at_ms: Some(timestamp_ms), progress: None,
         });
         if result.is_ok() {
             let chance_admitted = self

@@ -1707,40 +1707,26 @@ fn result_metadata(
     branch: &crate::control_plane::speculative_tree::BranchRecord,
     workspace: &std::path::Path,
 ) -> BTreeMap<String, ResultMetadata> {
-    let tracked_writes = branch
-        .progress
-        .action_writes_json();
-    let by_action = tracked_writes["by_action"].as_array();
     branch
         .action_facts
         .iter()
         .map(|(id, fact)| {
-            let tracked = by_action
-                .and_then(|entries| entries.iter().find(|entry| entry["action_id"].as_str() == Some(id)))
-                .filter(|entry| entry["truncated"].as_bool() == Some(false))
-                .and_then(|entry| entry["paths"].as_array())
-                .map(|paths| {
-                    paths
+            let files = fact.result.as_ref().ok_or("missing tool result").and_then(|result| {
+                if let Some(paths) = branch.progress.action_write_paths(id) {
+                    return Ok(paths
                         .iter()
-                        .filter_map(|p| p.as_str())
                         .map(|path| workspace.join(path.strip_prefix("./").unwrap_or(path)))
-                        .collect::<Vec<_>>()
-                });
-            let files = match tracked {
-                Some(paths) if fact.result.is_some() => Ok(paths),
-                _ => fact
-                    .result
-                    .as_ref()
-                    .ok_or("missing tool result")
-                    .and_then(|result| match result["tool_name"].as_str() {
-                        Some("edit" | "write") => result["arguments"]["path"]
-                            .as_str()
-                            .ok_or("missing result file")
-                            .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
-                        Some("read") => Ok(Vec::new()),
-                        _ => Err("cannot determine the file dependencies of the selected result"),
-                    }),
-            };
+                        .collect());
+                }
+                match result["tool_name"].as_str() {
+                    Some("edit" | "write") => result["arguments"]["path"]
+                        .as_str()
+                        .ok_or("missing result file")
+                        .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
+                    Some("read") => Ok(Vec::new()),
+                    _ => Err("cannot determine the file dependencies of the selected result"),
+                }
+            });
             (
                 id.clone(),
                 ResultMetadata {
@@ -1979,7 +1965,7 @@ pub(super) fn recent_completed_actions(
             "timestamp_ms": fact.timestamp_ms, "started_at_ms": fact.started_at_ms, "status": fact.status,
             "tool_name": result["tool_name"].as_str().map(summary),
             "arguments": result.get("arguments"), "is_error": result.get("is_error"),
-            "exit_code": result["exit_code"].as_i64().or_else(|| result["details"]["exitCode"].as_i64()),
+            "exit_code": crate::control_plane::action_exit_code(result),
             "content": content(result.get("content").unwrap_or(&result["payload"]))})
     }).collect()
 }

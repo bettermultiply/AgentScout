@@ -81,15 +81,59 @@ export function formatToolActionResult({
     const resultFields = runtimeResult && typeof runtimeResult === 'object' && !Array.isArray(runtimeResult)
         ? runtimeResult as Record<string, unknown>
         : {};
+    const detailExitCode = details && typeof details === 'object' && !Array.isArray(details)
+        && typeof (details as Record<string, unknown>).exitCode === 'number'
+        ? (details as Record<string, unknown>).exitCode
+        : undefined;
     return {
         payload: runtimeResult ?? null,
         ...resultFields,
+        ...(resultFields.exit_code === undefined && detailExitCode !== undefined
+            ? { exit_code: detailExitCode }
+            : {}),
         content,
         is_error: isError,
         tool_name: toolName,
         arguments: args ?? {},
         details: details ?? null,
     };
+}
+
+export type ActionSemantic = 'read' | 'write' | 'exec' | 'other';
+
+export function inferToolSemantics(toolName: string, args: unknown): ActionSemantic[] {
+    switch (toolName) {
+        case 'read':
+        case 'read_file':
+        case 'list_directory':
+        case 'stat_path':
+        case 'resolve_path':
+            return ['read'];
+        case 'write':
+        case 'write_file':
+            return ['write'];
+        case 'edit':
+        case 'replace_text':
+            return ['read', 'write'];
+        case 'bash':
+        case 'exec': {
+            const semantics: ActionSemantic[] = ['exec'];
+            const command = args && typeof args === 'object' && !Array.isArray(args)
+                ? (args as Record<string, unknown>).command
+                : undefined;
+            const source = typeof command === 'string' ? command : '';
+            const words = source.split(/[\s;|&()]+/);
+            if (source.includes('<') || words.some(w => ['cat', 'head', 'tail', 'grep', 'rg', 'ls', 'find'].includes(w))) {
+                semantics.push('read');
+            }
+            if (source.includes('>') || words.some(w => ['touch', 'cp', 'mv', 'rm', 'mkdir', 'tee'].includes(w))) {
+                semantics.push('write');
+            }
+            return semantics;
+        }
+        default:
+            return ['other'];
+    }
 }
 
 export function createToolEvidenceTracker() {

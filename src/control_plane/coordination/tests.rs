@@ -261,7 +261,7 @@ fn held_authority_candidate_can_be_validated_without_parent_result() {
                 action_kind: kind,
                 parent_action_id: None,
                 name: "model".into(),
-                arguments: json!({}),
+                arguments: json!({}), semantics: Vec::new(),
                 checkpoint: None,
                 timestamp_ms: 1,
             })
@@ -332,7 +332,7 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                         action_kind: kind,
                         parent_action_id: None,
                         name: "model".into(),
-                        arguments: json!({}),
+                        arguments: json!({}), semantics: Vec::new(),
                         checkpoint: None,
                         timestamp_ms: 1,
                     })
@@ -1735,7 +1735,7 @@ def dispose_without_suffix(data, *, policy_config, capabilities):
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model_inference".into(),
-        arguments: json!({}),
+        arguments: json!({}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 105,
     })
@@ -1758,7 +1758,7 @@ def dispose_without_suffix(data, *, policy_config, capabilities):
         action_kind: ActionKind::ToolExecution,
         parent_action_id: Some("m1".into()),
         name: "read".into(),
-        arguments: json!({"path": "a.rs"}),
+        arguments: json!({"path": "a.rs"}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 115,
     })
@@ -1787,7 +1787,7 @@ def dispose_without_suffix(data, *, policy_config, capabilities):
         action_kind: ActionKind::ToolExecution,
         parent_action_id: Some("m1".into()),
         name: "bash".into(),
-        arguments: json!({"command": "cargo test"}),
+        arguments: json!({"command": "cargo test"}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 125,
     })
@@ -2000,7 +2000,7 @@ def predict_mid(data, *, policy_config, capabilities):
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "test/model"}),
+        arguments: json!({"model": "test/model"}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 100,
     }).unwrap();

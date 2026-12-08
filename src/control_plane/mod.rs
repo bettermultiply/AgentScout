@@ -9,3 +9,9 @@ pub mod policy;
 
 pub mod system_log;
 pub mod ui_projection;
+
+pub(crate) fn action_exit_code(result: &serde_json::Value) -> Option<i64> {
+    result["exit_code"]
+        .as_i64()
+        .or_else(|| result["details"]["exitCode"].as_i64())
+}
