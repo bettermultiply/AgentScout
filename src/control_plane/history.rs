@@ -3,7 +3,7 @@ use super::observation::{ObservationContent, ObservationEvent, StateEventSet};
 use super::speculative_tree::BranchStatus;
 use serde::Serialize;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
@@ -89,11 +89,49 @@ struct CachedRunSummary {
     summary: HistoryRunSummary,
 }
 
+const CONVERSATION_CACHE_CAPACITY: usize = 8;
+
+struct CachedRunConversation {
+    events_stamp: FileStamp,
+    session_path: Option<PathBuf>,
+    session_stamp: Option<FileStamp>,
+    parsed: Arc<ParsedRunConversations>,
+    session: Arc<SessionIndex>,
+}
+
+#[derive(Default)]
+struct ConversationCache {
+    entries: HashMap<String, CachedRunConversation>,
+    order: VecDeque<String>,
+}
+
+impl ConversationCache {
+    fn touch(&mut self, run_id: &str) {
+        if let Some(pos) = self.order.iter().position(|id| id == run_id) {
+            self.order.remove(pos);
+        }
+        self.order.push_back(run_id.to_owned());
+    }
+
+    fn insert(&mut self, run_id: String, entry: CachedRunConversation) {
+        self.touch(&run_id);
+        self.entries.insert(run_id, entry);
+        while self.entries.len() > CONVERSATION_CACHE_CAPACITY {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct HistoryStore {
     runs_dir: PathBuf,
     current_run_id: String,
     cache: Arc<Mutex<HashMap<String, CachedRunSummary>>>,
+    conversation_cache: Arc<Mutex<ConversationCache>>,
 }
 
 impl HistoryStore {
@@ -102,6 +140,7 @@ impl HistoryStore {
             runs_dir,
             current_run_id,
             cache: Default::default(),
+            conversation_cache: Default::default(),
         }
     }
 
@@ -241,24 +280,79 @@ impl HistoryStore {
         Ok(StateEventSet::new(sequence, events))
     }
 
+    fn load_cached_conversation_state(
+        &self,
+        run_id: &str,
+        dir: &Path,
+    ) -> Result<(Arc<ParsedRunConversations>, Arc<SessionIndex>), HistoryError> {
+        let events_stamp = file_stamp(&dir.join("events.jsonl"))?;
+
+        let cached_parsed = {
+            let mut cache = self.conversation_cache.lock().unwrap();
+            if let Some(entry) = cache.entries.get(run_id)
+                && entry.events_stamp == events_stamp
+            {
+                let session_path = entry.session_path.clone();
+                let session_stamp = session_path
+                    .as_deref()
+                    .and_then(|path| file_stamp(path).ok());
+                if session_stamp == entry.session_stamp {
+                    let parsed = Arc::clone(&entry.parsed);
+                    let session = Arc::clone(&entry.session);
+                    cache.touch(run_id);
+                    return Ok((parsed, session));
+                }
+                Some((Arc::clone(&entry.parsed), session_path, session_stamp))
+            } else {
+                None
+            }
+        };
+
+        let (parsed, session_path, session_stamp) = match cached_parsed {
+            Some((parsed, session_path, session_stamp)) => (parsed, session_path, session_stamp),
+            None => {
+                let parsed = Arc::new(parse_run_conversations(dir)?);
+                let session_path = resolve_session_path(dir, parsed.session_file.as_deref());
+                let session_stamp = session_path
+                    .as_deref()
+                    .and_then(|path| file_stamp(path).ok());
+                (parsed, session_path, session_stamp)
+            }
+        };
+
+        let session = Arc::new(
+            session_path
+                .as_deref()
+                .and_then(|path| load_session_index(path).ok())
+                .unwrap_or_default(),
+        );
+
+        let mut cache = self.conversation_cache.lock().unwrap();
+        cache.insert(
+            run_id.to_owned(),
+            CachedRunConversation {
+                events_stamp,
+                session_path,
+                session_stamp,
+                parsed: Arc::clone(&parsed),
+                session: Arc::clone(&session),
+            },
+        );
+        Ok((parsed, session))
+    }
+
     pub fn conversation(
         &self,
         run_id: &str,
         branch_id: &str,
     ) -> Result<HistoryConversation, HistoryError> {
         let dir = self.run_dir(run_id)?;
-        let parsed = parse_run_conversations(&dir)?;
+        let (parsed, session) = self.load_cached_conversation_state(run_id, &dir)?;
         let Some(branch) = parsed.branches.get(branch_id) else {
             return Err(HistoryError::NotFound(format!(
                 "Unknown Branch {branch_id} in run {run_id}"
             )));
         };
-
-        let session_path = resolve_session_path(&dir, parsed.session_file.as_deref());
-        let session = session_path
-            .as_deref()
-            .and_then(|path| load_session_index(path).ok())
-            .unwrap_or_default();
 
         let (inherited, messages) = reconstruct_branch_messages(
             branch_id,
@@ -870,4 +964,180 @@ fn collect_final_tree_entries(
     let remaining = limit.saturating_sub(result.len());
     result.extend(own.iter().take(remaining).cloned());
     Some(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn write_sample_run(dir: &Path, num_entries: usize) {
+        fs::create_dir_all(dir).unwrap();
+        let mut events = File::create(dir.join("events.jsonl")).unwrap();
+        let mut session = File::create(dir.join("session.jsonl")).unwrap();
+        let start = json!({
+            "message": "observation",
+            "observation": ObservationEvent {
+                sequence: 1,
+                timestamp_ms: 1000,
+                task_id: "t1".into(),
+                content: ObservationContent::BranchCreated {
+                    branch_id: "b1".into(),
+                    parent_branch_id: None,
+                    role: BranchRole::Authority,
+                    chance_id: None,
+                    speculation_kind: None,
+                    speculation_started_at_ms: None,
+                },
+            }
+        });
+        writeln!(events, "{start}").unwrap();
+        for i in 1..=num_entries {
+            let entry_id = format!("e{i}");
+            let tr = json!({
+                "message": "transcript",
+                "branch_id": "b1",
+                "session_entry_id": entry_id,
+            });
+            writeln!(events, "{tr}").unwrap();
+            let sess = json!({
+                "id": entry_id,
+                "type": "message",
+                "parentId": if i == 1 { Value::Null } else { json!(format!("e{}", i - 1)) },
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "hello world payload"}]
+                }
+            });
+            writeln!(session, "{sess}").unwrap();
+        }
+    }
+
+    #[test]
+    fn conversation_cache_hits_and_invalidates_on_change() {
+        let temp = TempDir::new().unwrap();
+        let run_dir = temp.path().join("run-1");
+        write_sample_run(&run_dir, 49);
+
+        let store = HistoryStore::new(temp.path().to_path_buf(), "run-other".into());
+        let first = store.conversation("run-1", "b1").unwrap();
+        assert_eq!(first.messages.len(), 49);
+
+        let second = store.conversation("run-1", "b1").unwrap();
+        assert_eq!(second.messages.len(), 49);
+
+        // Append one more transcript entry and ensure cache invalidates.
+        let mut events = fs::OpenOptions::new()
+            .append(true)
+            .open(run_dir.join("events.jsonl"))
+            .unwrap();
+        writeln!(events, "{}", json!({
+            "message": "transcript",
+            "branch_id": "b1",
+            "session_entry_id": "e50"
+        })).unwrap();
+        drop(events);
+
+        let mut session = fs::OpenOptions::new()
+            .append(true)
+            .open(run_dir.join("session.jsonl"))
+            .unwrap();
+        writeln!(session, "{}", json!({
+            "id": "e50",
+            "type": "message",
+            "parentId": "e49",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": "updated"}]}
+        })).unwrap();
+        drop(session);
+
+        let third = store.conversation("run-1", "b1").unwrap();
+        assert_eq!(third.messages.len(), 50);
+    }
+
+    #[test]
+    fn conversation_cache_respects_lru_capacity() {
+        let temp = TempDir::new().unwrap();
+        for i in 0..10 {
+            write_sample_run(&temp.path().join(format!("run-{i}")), 5);
+        }
+        let store = HistoryStore::new(temp.path().to_path_buf(), "run-live".into());
+        for i in 0..10 {
+            store.conversation(&format!("run-{i}"), "b1").unwrap();
+        }
+        let cache = store.conversation_cache.lock().unwrap();
+        assert_eq!(cache.entries.len(), CONVERSATION_CACHE_CAPACITY);
+        assert!(!cache.entries.contains_key("run-0"));
+        assert!(!cache.entries.contains_key("run-1"));
+        assert!(cache.entries.contains_key("run-9"));
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_conversation_cache_speedup() {
+        let temp = TempDir::new().unwrap();
+        let run_dir = temp.path().join("run-bench");
+        fs::create_dir_all(&run_dir).unwrap();
+        let mut events = File::create(run_dir.join("events.jsonl")).unwrap();
+        let mut session = File::create(run_dir.join("session.jsonl")).unwrap();
+        // 50 branches x 100 transcript entries = 5,000 total entries.
+        for b in 0..50 {
+            let branch_id = format!("b{b}");
+            let start = json!({
+                "message": "observation",
+                "observation": ObservationEvent {
+                    sequence: (b + 1) as u64,
+                    timestamp_ms: 1000,
+                    task_id: "t1".into(),
+                    content: ObservationContent::BranchCreated {
+                        branch_id: branch_id.clone(),
+                        parent_branch_id: None,
+                        role: BranchRole::Candidate,
+                        chance_id: None,
+                        speculation_kind: None,
+                        speculation_started_at_ms: None,
+                    },
+                }
+            });
+            writeln!(events, "{start}").unwrap();
+            for i in 1..=100 {
+                let entry_id = format!("{branch_id}-e{i}");
+                writeln!(events, "{}", json!({
+                    "message": "transcript",
+                    "branch_id": branch_id,
+                    "session_entry_id": entry_id,
+                })).unwrap();
+                writeln!(session, "{}", json!({
+                    "id": entry_id,
+                    "type": "message",
+                    "parentId": if i == 1 { Value::Null } else { json!(format!("{branch_id}-e{}", i - 1)) },
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": "hello world payload"}]}
+                })).unwrap();
+            }
+        }
+        drop(events);
+        drop(session);
+
+        let store = HistoryStore::new(temp.path().to_path_buf(), "run-other".into());
+        let t0 = std::time::Instant::now();
+        let first = store.conversation("run-bench", "b0").unwrap();
+        let cold_us = t0.elapsed().as_micros();
+        assert_eq!(first.messages.len(), 100);
+
+        let iterations = 100u128;
+        let t1 = std::time::Instant::now();
+        for i in 0..iterations {
+            let bid = format!("b{}", i % 50);
+            let cached = store.conversation("run-bench", &bid).unwrap();
+            assert_eq!(cached.messages.len(), 100);
+        }
+        let warm_us = t1.elapsed().as_micros() / iterations;
+        println!(
+            "history::conversation (50 branches, 5000 entries) cold={} us, warm={} us, speedup={:.1}x",
+            cold_us,
+            warm_us,
+            cold_us as f64 / warm_us.max(1) as f64
+        );
+    }
 }
