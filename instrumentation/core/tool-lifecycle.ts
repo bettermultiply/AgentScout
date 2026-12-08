@@ -1,0 +1,152 @@
+export type ActionWrites = { paths: string[]; truncated: boolean };
+export type ActionNetAccesses = { accesses: unknown[]; truncated: boolean };
+
+export type ToolEvidence = {
+    action_writes?: ActionWrites;
+    action_net_accesses?: ActionNetAccesses;
+    reused_tool_result?: boolean;
+    simulated?: boolean;
+    adapter_id?: string;
+    op_id?: string;
+    [field: string]: unknown;
+};
+
+export type ToolExecutionRecord = {
+    result?: unknown;
+    evidence?: ToolEvidence;
+};
+
+export type ToolReuseMapping = {
+    source_action_id: string;
+    target_action_id: string;
+    model_action_id?: string;
+    arguments?: unknown;
+    output_position?: 'before' | 'after';
+};
+
+export type BashSplit = {
+    prefix: string;
+    separator: string;
+    verification: string;
+};
+
+export const WRITE_OPERATIONS = new Set(['exec', 'write_file', 'replace_text', 'delete_file', 'move_file']);
+
+export function validateBashSplit(command: string, split: BashSplit): void {
+    if (![';', '\n', '&&'].includes(split.separator)
+        || !split.prefix.trim() || !split.verification.trim()
+        || `${split.prefix}${split.separator}${split.verification}` !== command) {
+        throw Error('Invalid bash prefix split');
+    }
+}
+
+export function mergeReusedContent<T extends { type: string; text?: string }>(
+    sourceContent: readonly T[],
+    remainderContent: readonly T[],
+    outputPosition: 'before' | 'after' | undefined,
+): T[] {
+    const before = outputPosition === 'before';
+    const parts = before ? [...sourceContent, ...remainderContent] : [...remainderContent, ...sourceContent];
+    const content: T[] = [];
+    for (const part of parts) {
+        const previous = content.at(-1);
+        if (part.type === 'text' && previous?.type === 'text'
+            && typeof part.text === 'string' && typeof previous.text === 'string') {
+            previous.text += part.text;
+        } else {
+            content.push({ ...part });
+        }
+    }
+    return content;
+}
+
+export function formatToolActionResult({
+    toolName,
+    args,
+    content,
+    isError,
+    details,
+    runtimeResult,
+}: {
+    toolName: string;
+    args: unknown;
+    content: unknown;
+    isError: boolean;
+    details?: unknown;
+    runtimeResult?: unknown;
+}): Record<string, unknown> {
+    const resultFields = runtimeResult && typeof runtimeResult === 'object' && !Array.isArray(runtimeResult)
+        ? runtimeResult as Record<string, unknown>
+        : {};
+    return {
+        payload: runtimeResult ?? null,
+        ...resultFields,
+        content,
+        is_error: isError,
+        tool_name: toolName,
+        arguments: args ?? {},
+        details: details ?? null,
+    };
+}
+
+export function createToolEvidenceTracker() {
+    const records = new Map<string, ToolExecutionRecord>();
+    const id = (branch: string, actionId: string) => `${branch}:${actionId}`;
+
+    return {
+        get(branch: string, actionId: string): ToolExecutionRecord | undefined {
+            return records.get(id(branch, actionId));
+        },
+        set(branch: string, actionId: string, record: ToolExecutionRecord): void {
+            records.set(id(branch, actionId), record);
+        },
+        mergeEvidence(branch: string, actionId: string, patch: ToolEvidence): void {
+            const key = id(branch, actionId);
+            const previous = records.get(key);
+            records.set(key, { ...previous, evidence: { ...previous?.evidence, ...patch } });
+        },
+        recordOperation(
+            branch: string,
+            actionId: string,
+            watchWrites: boolean,
+            writes?: Partial<ActionWrites>,
+            accesses?: ActionNetAccesses,
+        ): void {
+            if (!watchWrites && !accesses) return;
+            const key = id(branch, actionId);
+            const previous = records.get(key);
+            const evidence: ToolEvidence = { ...previous?.evidence };
+            if (watchWrites) {
+                const prior = evidence.action_writes;
+                evidence.action_writes = {
+                    paths: [...new Set([...(prior?.paths ?? []), ...(writes?.paths ?? [])])].sort(),
+                    truncated: Boolean(prior?.truncated || writes?.truncated !== false),
+                };
+            }
+            if (accesses) {
+                const prior = evidence.action_net_accesses;
+                const merged = [...(prior?.accesses ?? []), ...accesses.accesses];
+                evidence.action_net_accesses = {
+                    accesses: [...new Map(merged.map(access => [JSON.stringify(access), access])).values()],
+                    truncated: Boolean(prior?.truncated || accesses.truncated),
+                };
+            }
+            records.set(key, { ...previous, evidence });
+        },
+        take(branch: string, actionId: string): ToolExecutionRecord | undefined {
+            const key = id(branch, actionId);
+            const record = records.get(key);
+            records.delete(key);
+            return record;
+        },
+        delete(branch: string, actionId: string): void {
+            records.delete(id(branch, actionId));
+        },
+        clearBranch(branch: string): void {
+            const prefix = `${branch}:`;
+            for (const key of records.keys()) {
+                if (key.startsWith(prefix)) records.delete(key);
+            }
+        },
+    };
+}

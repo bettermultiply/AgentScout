@@ -9,11 +9,12 @@ import type {} from '@deepseek-ai/dsh-agent-loop';
 import type { CommandDescriptor } from '@deepseek-ai/dsh-commands';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import type {} from '@deepseek-ai/dsh-session-persistence';
-import { createHost, type ProductDriver } from '../core/index.ts';
+import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
+import { createHost, type ProductDriver, type ToolReuseMapping } from '../core/index.ts';
 import { recordPolicyModelUsage } from '../core/telemetry.ts';
 import type { ExecutionAccess } from '../core/asc-proxy.ts';
 import { dshModules } from './installation.ts';
-import { executionProfile, registerBranch } from './execution.ts';
+import { executionEvidence, executionProfile, registerBranch } from './execution.ts';
 import { installBoundaries, toolCalls, type Branch } from './boundaries.ts';
 import { interaction } from './interaction.ts';
 
@@ -24,6 +25,12 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 type ToolResult = Extract<SessionEvent, { type: 'tool/result' }>;
+type AssistantEvent = Extract<SessionEvent, { type: 'assistant/message' }>;
+type PartialDelivery = {
+    id: string;
+    notification?: unknown;
+    pair?: { assistant: AssistantEvent['data']; tool?: ToolResult['data'] };
+};
 type LiveBranch = Branch & { sessionId: string; handle: AgentHandle; unregister(): void };
 type Command = Parameters<ProductDriver['handle']>[0];
 
@@ -64,6 +71,7 @@ const bySession = new Map<string, LiveBranch>();
 const setups = new Map<string, AbortController>();
 const cancelled = new Set<string>();
 const yieldCandidates = new Map<string, string>();
+const partialDeliveries = new Map<string, PartialDelivery[]>();
 let authority: LiveBranch | undefined;
 let commandCatalog: readonly CommandDescriptor[] | undefined;
 let reference: (NonNullable<ReturnType<ProductDriver['sessionReference']>> & { driver: 'dsh' }) | undefined;
@@ -87,7 +95,7 @@ ctx.on('user-questions/request', async (request, next) => {
     return answer;
 }, { prepend: true });
 
-installBoundaries(ctx, host, taskId, agent => bySession.get(agent.session.id), id => bySession.get(id),
+const boundaries = installBoundaries(ctx, host, taskId, agent => bySession.get(agent.session.id), id => bySession.get(id),
     branch => branch === authority, branch => branch === authority && [...yieldCandidates.values()].includes(branch.id), placeholder);
 
 function appendNotification(branch: LiveBranch, notification: unknown) {
@@ -95,6 +103,98 @@ function appendNotification(branch: LiveBranch, notification: unknown) {
     const message = createUserMessage({ content: [{ type: 'text', text: notification }],
         source: { kind: 'plugin:ascout-notification' } });
     branch.handle.agent.session.append('user/message', message, { surfaceOp: 'append' });
+    if (branch.parkedModel) branch.pendingInputs.push(message);
+}
+
+function reusedToolResult(sourceBranch: LiveBranch, parentBranch: LiveBranch, mapping: ToolReuseMapping): ToolExecutionResult {
+    const { source_action_id, target_action_id, model_action_id } = mapping;
+    const source = sourceBranch.handle.agent.session.snapshotEvents().findLast(
+        (event): event is ToolResult => event.type === 'tool/result' && event.data.message.source.callId === source_action_id);
+    const lastAssistant = parentBranch.handle.agent.session.snapshotEvents().findLast(
+        (event): event is AssistantEvent => event.type === 'assistant/message');
+    const target = lastAssistant && toolCalls(lastAssistant.data.message.content).find(call => call.id === target_action_id);
+    if (!access.gate.has(parentBranch.id, 'result_arbitration', model_action_id)
+        || !source || !target || (mapping.output_position === 'before' && source.data.message.isError)) {
+        throw Error('Accepted tool result pairing unavailable');
+    }
+    return { content: structuredClone(source.data.message.content), isError: source.data.message.isError, value: undefined };
+}
+
+function partialPair(source: LiveBranch, actionId: string): PartialDelivery['pair'] {
+    const events = source.handle.agent.session.snapshotEvents();
+    const tool = events.findLast(
+        (event): event is ToolResult => event.type === 'tool/result' && event.data.message.source.callId === actionId);
+    if (tool) {
+        const assistant = events.findLast((event): event is AssistantEvent => event.type === 'assistant/message'
+            && toolCalls(event.data.message.content).some(call => call.id === actionId));
+        const call = assistant && toolCalls(assistant.data.message.content).find(part => part.id === actionId);
+        if (assistant && call) {
+            return {
+                assistant: structuredClone({ ...assistant.data, message: { ...assistant.data.message, content: [call] } }),
+                tool: structuredClone(tool.data),
+            };
+        }
+    }
+    const assistant = events.findLast((event): event is AssistantEvent => event.type === 'assistant/message');
+    const textParts = assistant?.data.message.content.filter(part => part.type === 'text' && part.text.trim());
+    if (assistant && textParts?.length) {
+        return { assistant: structuredClone({ ...assistant.data, message: { ...assistant.data.message, content: textParts } }) };
+    }
+    return undefined;
+}
+
+function appendPartialResults(parent: LiveBranch, command?: Command, source?: LiveBranch) {
+    const queue = partialDeliveries.get(parent.id) ?? [];
+    if (command && source) {
+        const mappings = (command.reuse_tool_result as ToolReuseMapping[] | undefined) ?? [];
+        const reused = new Set(mappings.map(mapping => mapping.source_action_id));
+        const items = (command.results as { id: string; notification?: unknown }[] | undefined) ?? [];
+        for (const item of items) {
+            if (!reused.has(item.id)) {
+                queue.push({ id: item.id, notification: item.notification, pair: partialPair(source, item.id) });
+            }
+        }
+    }
+    if (!queue.length) return;
+    const events = parent.handle.agent.session.snapshotEvents();
+    const calls = new Set<string>(), completed = new Set<string>();
+    for (const event of events) {
+        if (event.type === 'assistant/message') {
+            for (const call of toolCalls(event.data.message.content)) calls.add(call.id);
+        } else if (event.type === 'tool/result') {
+            completed.add(event.data.message.source.callId);
+        }
+    }
+    if ([...calls].some(id => !completed.has(id))) {
+        partialDeliveries.set(parent.id, queue);
+        return;
+    }
+    partialDeliveries.delete(parent.id);
+    for (const item of queue) {
+        if (item.pair) {
+            const { assistant, tool } = item.pair;
+            if (tool) {
+                const call = assistant.message.content[0] as ToolCallBlock;
+                if (calls.has(call.id)) {
+                    let nextId = `ascout-${item.id}-${call.id}`;
+                    while (calls.has(nextId)) nextId += '-';
+                    call.id = nextId as ToolCallBlock['id'];
+                    tool.message = createToolResultMessage({
+                        callId: call.id, content: tool.message.content, isError: tool.message.isError,
+                    });
+                }
+                calls.add(call.id);
+            }
+            parent.handle.agent.session.append('assistant/message', assistant, { surfaceOp: 'append' });
+            if (parent.parkedModel) parent.pendingInputs.push(assistant.message);
+            if (tool) {
+                parent.handle.agent.session.append('tool/result', tool, { surfaceOp: 'append' });
+                if (parent.parkedModel) parent.pendingInputs.push(tool.message);
+            }
+        } else if (typeof item.notification === 'string' && item.notification.trim()) {
+            appendNotification(parent, item.notification);
+        }
+    }
 }
 
 ctx.on('session/event', (session, event) => {
@@ -104,8 +204,10 @@ ctx.on('session/event', (session, event) => {
         host.track(emit(branch.id, 'transcript', { entry: event.data, session_entry_id: String(event.seq) }));
     } else if (event.type === 'assistant/message' || event.type === 'tool/result') {
         host.track(emit(branch.id, 'transcript', { entry: event.data.message, session_entry_id: String(event.seq) }));
+        if (event.type === 'tool/result') appendPartialResults(branch);
     } else if (event.type === 'turn/end') {
         const { reason } = event.data;
+        appendPartialResults(branch);
         branch.checkpoints.clear();
         host.track((async () => {
             // Runtime can suspend a workspace while dsh is still preparing its next step.
@@ -148,7 +250,7 @@ async function createBranch(command: Command, options: Omit<CreateAgentOptions, 
             throw Error('Branch creation cancelled');
         }
         const branch: LiveBranch = { id, sessionId, cwd, handle, unregister,
-            checkpoints: new Map(), continueStep: false, ...state };
+            checkpoints: new Map(), continueStep: false, pendingInputs: [], parkedModel: false, ...state };
         branches.set(id, branch);
         bySession.set(sessionId, branch);
         return branch;
@@ -270,6 +372,9 @@ async function closeBranch(id: string) {
         branch.unregister();
         bySession.delete(branch.sessionId);
         branches.delete(id);
+        partialDeliveries.delete(id);
+        boundaries.clearBranch(id);
+        executionEvidence.clearBranch(id);
     }
 }
 
@@ -289,6 +394,23 @@ async function resolveModelRoute(provider: string, model: string, signal?: Abort
 }
 
 const driver: ProductDriver = {
+    async replayEffect(branchId, operation, toolName, args, signal) {
+        const branch = branches.get(branchId);
+        if (!branch) throw Error('Replay branch unavailable');
+        signal.throwIfAborted();
+        boundaries.bypassCalls.add(operation);
+        try {
+            const batch = await ctx.get('tools')!.execute({
+                agent: branch.handle.agent,
+                signal,
+                calls: [{ id: operation as ToolCallBlock['id'], type: 'tool-call', name: toolName, arguments: JSON.stringify(args ?? {}) }],
+            } as Parameters<NonNullable<ReturnType<Context['get']<'tools'>>>['execute']>[0]);
+            signal.throwIfAborted();
+            if (batch.results[0]?.result?.isError) throw Error('Host tool reported a replay error');
+        } finally {
+            boundaries.bypassCalls.delete(operation);
+        }
+    },
     async models(required) {
         const checks = await Promise.all(required.map(async id => {
             const {provider, model} = modelSelection(id);
@@ -342,8 +464,12 @@ const driver: ProductDriver = {
             case 'prompt': if (!host.closing) prompt(id, command.prompt); return;
             case 'pause': case 'resume': case 'local_policy': return;
             case 'resolve_pending': {
-                const outcome = command.outcome as { phase: string; notification?: unknown; yield_candidate?: string } | undefined;
-                if (outcome?.phase === 'execute' && command.operation_id) access.actions.release(id, command.operation_id);
+                const outcome = command.outcome as { phase: string; notification?: unknown; yield_candidate?: string; speculation_skipped?: boolean } | undefined;
+                if (outcome?.phase === 'execute' && command.operation_id) {
+                    const cp = branch?.checkpoints.get(command.operation_id);
+                    if (cp && outcome.speculation_skipped) cp.speculationSkipped = true;
+                    access.actions.release(id, command.operation_id);
+                }
                 if (branch && (outcome?.phase === 'continue' || outcome?.phase === 'notify')) {
                     if (outcome.yield_candidate) yieldCandidates.set(outcome.yield_candidate, id);
                     if (outcome.notification !== undefined) appendNotification(branch, outcome.notification);
@@ -353,10 +479,18 @@ const driver: ProductDriver = {
             }
             case 'prepare_acceptance': {
                 const parent = command.authority_branch_id as string;
-                if (!branch || id === parent || !branches.has(parent) || cancelled.has(id) || cancelled.has(parent)) throw Error('Acceptance sessions unavailable');
-                if (command.part || command.reuse_tool_result) throw Error('dsh requires full acceptance');
+                const parentBranch = branches.get(parent);
+                if (!branch || id === parent || !parentBranch || cancelled.has(id) || cancelled.has(parent)) throw Error('Acceptance sessions unavailable');
+                if (command.reuse_tool_result) {
+                    for (const mapping of command.reuse_tool_result as ToolReuseMapping[]) {
+                        reusedToolResult(branch, parentBranch, mapping);
+                    }
+                }
                 if (command.target_suspended) {
                     if (![parent, id].every(owner => access.gate.has(owner, 'acceptance'))) throw Error('Acceptance pause missing');
+                    if (command.part && !command.keep_candidate && host.hasActiveAction(id, 'model_inference')) {
+                        branch.handle.agent.cancel({ kind: 'user' });
+                    }
                 } else {
                     if ([parent, id].some(owner => access.gate.has(owner, 'acceptance'))) throw Error('Acceptance already pending');
                     for (const owner of [parent, id]) access.gate.block(owner, 'acceptance');
@@ -366,8 +500,25 @@ const driver: ProductDriver = {
             case 'cancel_acceptance': access.gate.release(id, 'acceptance'); return;
             case 'promote': {
                 const parent = branches.get(command.parent_branch_id ?? authority?.id ?? '');
-                if (!branch || !parent || branch === parent || cancelled.has(id) || cancelled.has(parent.id)
-                    || yieldCandidates.has(id) || command.part) throw Error('Promotion sessions unavailable');
+                if (!branch || !parent || branch === parent || cancelled.has(id) || cancelled.has(parent.id)) {
+                    throw Error('Promotion sessions unavailable');
+                }
+                if (command.part) {
+                    if (!access.gate.has(parent.id, 'acceptance')) throw Error('Target acceptance pause missing');
+                    const mappings = (command.reuse_tool_result as ToolReuseMapping[] | undefined) ?? [];
+                    const reused = mappings.map(mapping => [
+                        `${parent.id}:${mapping.target_action_id}`,
+                        { source: reusedToolResult(branch, parent, mapping), remainder: mapping.arguments ? mapping : undefined },
+                    ] as const);
+                    for (const [key, entry] of reused) boundaries.reusedToolResults.set(key, entry);
+                    appendPartialResults(parent, command, branch);
+                    if (command.notification !== undefined) {
+                        try { appendNotification(parent, command.notification); }
+                        catch (error) { await emit(parent.id, 'adapter_capability_gap', { capability: 'notification', status: 'failed', reason: String(error) }); }
+                    }
+                    return;
+                }
+                if (yieldCandidates.has(id)) throw Error('Promotion sessions unavailable');
                 if (command.reuse_parent_environment) {
                     if (parent !== authority) throw Error('Parent environment handoff unavailable');
                     ascProxy.transfer(parent.id, id);
@@ -395,6 +546,7 @@ const driver: ProductDriver = {
             }
             case 'abort':
                 cancelPending(id);
+                access.gate.clear(id, 'result_arbitration');
                 await Promise.all([ascProxy.cancel(id), branch?.handle.agent.whenIdle()]);
                 await host.finishActions(id, 'cancelled');
                 return;

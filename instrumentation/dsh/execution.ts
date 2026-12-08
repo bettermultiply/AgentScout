@@ -6,6 +6,7 @@ import { join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-agent';
+import { WRITE_OPERATIONS, createToolEvidenceTracker, type ActionNetAccesses, type ActionWrites } from '../core/tool-lifecycle.ts';
 import type { AscProxy } from '../core/asc-proxy.ts';
 import type { dshModules } from './installation.ts';
 
@@ -14,6 +15,8 @@ const branches = new Map<string, Branch>();
 let proxy: Pick<AscProxy, 'operation'>;
 let toolContext: <T>(branch: string, action: string, operation: () => T) => T;
 const actionScope = new AsyncLocalStorage<{ branch: string; action: string }>();
+
+export const executionEvidence = createToolEvidenceTracker();
 
 export function withAction<T>(branch: string, action: string, operation: () => Promise<T>): Promise<T> {
     return actionScope.run({ branch, action }, operation);
@@ -41,13 +44,28 @@ export function runtimePath(branch: Branch, path: string) {
     return relative === '' || (relative !== '..' && !relative.startsWith('../')) ? relative || '.' : path;
 }
 
-export function operation(branch: Branch, name: string, args: unknown, signal?: AbortSignal,
+export async function operation(branch: Branch, name: string, args: unknown, signal?: AbortSignal,
     output?: (value: { stream: 'stdout' | 'stderr'; bytes: Buffer }) => void) {
     const scope = actionScope.getStore();
     const run = () => proxy.operation(branch.id, randomUUID(), name, args, {
         task_id: taskId, ...(scope?.branch === branch.id ? { tool_call_id: scope.action } : {}),
     }, signal, output);
-    return scope?.branch === branch.id ? toolContext(branch.id, scope.action, run) : run();
+    const execute = () => scope?.branch === branch.id ? toolContext(branch.id, scope.action, run) : run();
+    const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
+    if (scope?.branch !== branch.id || (!watchWrites && name !== 'exec')) return execute();
+    let writes: Partial<ActionWrites> | undefined;
+    let accesses: ActionNetAccesses | undefined;
+    try {
+        const result = await execute() as { action_writes?: Partial<ActionWrites>; action_net_accesses?: ActionNetAccesses } | undefined;
+        writes = result?.action_writes;
+        accesses = result?.action_net_accesses;
+        return result;
+    } catch (error) {
+        accesses = (error as { action_net_accesses?: ActionNetAccesses } | undefined)?.action_net_accesses;
+        throw error;
+    } finally {
+        executionEvidence.recordOperation(branch.id, scope.action, watchWrites, writes, accesses);
+    }
 }
 
 export function executionProfile(runtime: Pick<AscProxy, 'operation'>, task: string, installation: ReturnType<typeof dshModules>,
