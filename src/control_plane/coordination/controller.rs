@@ -5,7 +5,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, B
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, DispositionIntent, NotifiedResult, PartialDisposition,
+    AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     Promotion, ToolReuse, ValidationOutcome, ValidationVerdict,
 };
 use crate::protocol::contract::{
@@ -24,6 +24,7 @@ use std::{
 
 pub(super) enum DispatchedOperation {
     BeforeAction(Box<BeforeActionInput>),
+    MidInferenceAdmit(Box<MidInferenceAdmitInput>),
     Ready(ControlResult),
     Runtime {
         environment: String,
@@ -102,6 +103,12 @@ pub(super) struct BeforeActionInput {
     candidate: bool,
 }
 
+pub(super) struct MidInferenceAdmitInput {
+    request: BeforeActionRequest,
+    admit: BTreeMap<String, PolicyInput>,
+    depth: usize,
+}
+
 pub(super) struct DispositionInput {
     matching: Option<MatchInput>,
     dispose: PolicyInput,
@@ -139,6 +146,7 @@ impl SpeculationCoordinator {
         };
         match work {
             ControlOperation::EvaluateBeforeAction(request) => Self::prepare_before_action(tree, policy, capabilities, request),
+            ControlOperation::EvaluateMidInferenceAdmit(request) => Self::prepare_mid_inference_admit(tree, policy, capabilities, request),
             ControlOperation::Select(ids) => Ok(Self::prepare_select(tree, policy, ids)),
             ControlOperation::Predict(tool) => {
                 let tool_context = capabilities
@@ -247,6 +255,8 @@ impl SpeculationCoordinator {
         match work {
             BeforeAction(input) => self.perform_before_action(policy, engine, *input)
                 .map(ControlResult::BeforeAction).map_err(|error| error.to_string()),
+            MidInferenceAdmit(input) => self.perform_mid_inference_admit(policy, engine, *input)
+                .map(ControlResult::MidInferenceAdmit).map_err(|error| error.to_string()),
             Ready(result) => Ok(result),
             Runtime {
                 environment,
@@ -547,18 +557,119 @@ impl SpeculationCoordinator {
             }
         }
         if request.admit {
+            let mut min_recheck: Option<u64> = None;
             for (rule, checked) in matching() {
                 if !checked {
                     return Ok(Admit { rule_name: rule.into() });
                 }
-                if let Some(admit) = admit_by_rule.get_mut(rule)
-                    && self.evaluate(engine, policy, admit)? == true
-                {
-                    return Ok(Admit { rule_name: rule.into() });
+                if let Some(admit) = admit_by_rule.get_mut(rule) {
+                    let result = self.evaluate(engine, policy, admit)?;
+                    let (admitted, recheck_after_ms) = parse_admit_result(&result);
+                    if admitted {
+                        return Ok(Admit { rule_name: rule.into() });
+                    }
+                    if request.action_kind == ActionKind::ModelInference
+                        && let Some(delay) = recheck_after_ms
+                    {
+                        min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
+                    }
                 }
+            }
+            if let Some(recheck_after_ms) = min_recheck {
+                return Ok(Defer { recheck_after_ms });
             }
         }
         Ok(Allow)
+    }
+
+    fn prepare_mid_inference_admit(
+        tree: &SpeculativeTree,
+        policy: &CompiledPolicy,
+        capabilities: &RuntimeCapabilities,
+        request: &BeforeActionRequest,
+    ) -> Result<DispatchedOperation, String> {
+        let id = request.branch_id.as_str();
+        let branch = tree.branch(id).map_err(|error| error.to_string())?;
+        let candidate = branch.role == BranchRole::Candidate;
+        let depth = branch.assumption_set.len();
+        let kind = if request.action_kind == ActionKind::ToolExecution {
+            json!(request.name)
+        } else {
+            json!(request.action_kind)
+        };
+        let mut admit = BTreeMap::new();
+        for (rule_name, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
+            if !checked {
+                continue;
+            }
+            let ctx = ContextBuilder::build(&ContextScope {
+                tree,
+                policy,
+                decision: Decision::AdmitCheck,
+                rule_name: Some(rule_name),
+                branch_id: Some(id),
+                parent_branch_id: tree.chance_parent(branch),
+                chance_id: branch.chance_id.as_deref(),
+                operation_id: Some(&request.action_id),
+                request: Some(request),
+                runtime_capabilities: Some(capabilities),
+                authority_outcome: None,
+                candidate_id: None,
+            });
+            admit.insert(
+                rule_name.to_owned(),
+                PolicyInput::new(
+                    Decision::AdmitCheck,
+                    Some(id),
+                    Some(rule_name),
+                    json!({
+                        "op": {
+                            "kind": kind,
+                            "name": request.name,
+                            "arguments": request.arguments,
+                            "branch_id": id,
+                            "authority": !candidate,
+                            "predicting": false,
+                        },
+                        "context": ctx,
+                    }),
+                ),
+            );
+        }
+        Ok(DispatchedOperation::MidInferenceAdmit(Box::new(MidInferenceAdmitInput {
+            request: request.clone(),
+            admit,
+            depth,
+        })))
+    }
+
+    fn perform_mid_inference_admit(
+        &self,
+        policy: &CompiledPolicy,
+        engine: &PolicyEngine,
+        input: MidInferenceAdmitInput,
+    ) -> io::Result<MidInferenceAdmitOutcome> {
+        let MidInferenceAdmitInput { request, mut admit, depth } = input;
+        let mut min_recheck: Option<u64> = None;
+        for (rule, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
+            if !checked {
+                continue;
+            }
+            if let Some(input) = admit.get_mut(rule) {
+                let result = self.evaluate(engine, policy, input)?;
+                let (admitted, recheck_after_ms) = parse_admit_result(&result);
+                if admitted {
+                    return Ok(MidInferenceAdmitOutcome::Admit { rule_name: rule.into() });
+                }
+                if let Some(delay) = recheck_after_ms {
+                    min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
+                }
+            }
+        }
+        Ok(match min_recheck {
+            Some(recheck_after_ms) => MidInferenceAdmitOutcome::Defer { recheck_after_ms },
+            None => MidInferenceAdmitOutcome::GiveUp,
+        })
     }
 
     fn environment_for<'a>(tree: &'a SpeculativeTree, branch: &str) -> Result<&'a str, String> {
@@ -1917,4 +2028,14 @@ fn match_facts(
         "tool_calls": selected_tool_calls,
         "pairing": {"operation_id": operation_id, "action_id": selected_action_id, "branch_id": branch_id},
     })
+}
+
+
+fn parse_admit_result(result: &Value) -> (bool, Option<u64>) {
+    if let Some(admitted) = result.as_bool() {
+        return (admitted, None);
+    }
+    let admitted = result["admit"].as_bool().unwrap_or(false);
+    let recheck_after_ms = result.get("recheck_after_ms").and_then(Value::as_u64);
+    (admitted, recheck_after_ms)
 }

@@ -905,7 +905,7 @@ impl<'a> Task<'a, '_> {
                     .agent_observation(self.tree.execution_id(), &message);
                 if !matches!(
                     message,
-                    AgentMessage::Output { .. } | AgentMessage::SessionHistory { .. }
+                    AgentMessage::Output { .. } | AgentMessage::SessionHistory { .. } | AgentMessage::ActionProgress { .. }
                 ) {
                     let mut fact = serde_json::to_value(&message)?;
                     if let AgentMessage::Transcript { entry, .. } = &message {

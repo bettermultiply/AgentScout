@@ -26,6 +26,8 @@ pub enum ContextField {
     ActionNetAccesses,
     ToolLatency,
     InferenceLoad,
+    InFlightInference,
+    InFlightContent,
 }
 
 impl ContextField {
@@ -52,6 +54,8 @@ impl ContextField {
             Self::ActionNetAccesses => "action_net_accesses",
             Self::ToolLatency => "tool_latency",
             Self::InferenceLoad => "inference_load",
+            Self::InFlightInference => "in_flight_inference",
+            Self::InFlightContent => "in_flight_content",
         }
     }
 
@@ -78,6 +82,8 @@ impl ContextField {
             Self::ActionNetAccesses => "context.action_net_accesses",
             Self::ToolLatency => "context.tool_latency",
             Self::InferenceLoad => "context.inference_load",
+            Self::InFlightInference => "context.in_flight_inference",
+            Self::InFlightContent => "context.in_flight_content",
         }
     }
 
@@ -109,6 +115,8 @@ impl ContextField {
             "action_net_accesses" => Some(Self::ActionNetAccesses),
             "tool_latency" => Some(Self::ToolLatency),
             "inference_load" => Some(Self::InferenceLoad),
+            "in_flight_inference" => Some(Self::InFlightInference),
+            "in_flight_content" => Some(Self::InFlightContent),
             _ => None,
         }
     }
@@ -237,6 +245,8 @@ impl Decision {
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
+                InFlightInference,
+                InFlightContent,
             ],
             Self::Select => &[
                 UserTask,
@@ -279,6 +289,8 @@ impl Decision {
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
+                InFlightInference,
+                InFlightContent,
             ],
             Self::Launch => &[Scheduling, UserTask, ToolLatency, InferenceLoad],
             Self::Effect => &[

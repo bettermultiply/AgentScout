@@ -53,6 +53,7 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
   - `context.history`（开放给 `admit.check` / `predict` / `effect` / `match` / `dispose`）：分支对话与动作尾部历史（支持独立配置 `history: {mode: transcript_tail, max_entries}`）。
   - `context.scheduling`（`select` / `rebalance` 默认提供，`predict` / `launch` 按需开放）：全局调度视图。
   - 细粒度进度与运行指标（`context.hook_count`、`context.active_time`、`context.resource_counters`、`context.result_facts`、`context.semantic_facts`、`context.action_counts`、`context.action_writes`、`context.action_reads`、`context.action_net_accesses`；其中 `context.action_writes` 与 `context.action_reads` 亦开放给 `match` / `dispose` 读取候选分支数据）。
+  - 在途模型推理观测（开放给 `admit.check` / `predict`）：`context.in_flight_inference`（轻量指标：`action_id`、`elapsed_ms`、`output_chars`、`output_tokens`、`approx_tokens`）与 `context.in_flight_content`（带 `truncated` 标记的在途流式内容）；在推理尚未启动的 `BeforeAction` 边界（$t=0$）返回 `null`，推理途中唤醒与 `predict` 时返回同一时刻快照。
 
 ## 2. 九类 Decision
 
@@ -66,7 +67,7 @@ control plane 在待决边界按规则组声明顺序检查完整过滤条件：
 | `name` / `names` | 匹配 `op.name`（字符串或列表） |
 | `max_depth` | 匹配 `state.assumption_depth < max_depth`（`0` 禁止投机，`1` 仅限权威主线，`2` 允许嵌套一层） |
 
-完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`context`（含 `user_task`、`branch`、`runtime`、`policy_state`）与 `policy_config` 返回布尔值（`false` 时继续尝试下一规则组）。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
+完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`context`（含 `user_task`、`branch`、`runtime`、`policy_state` 及声明的可选字段）与 `policy_config` 返回布尔值，或针对 `model_inference` 返回 `{"admit": false, "recheck_after_ms": <int>}` 请求在推理途中单次续约复查（`admit: false` 且无续约时继续尝试下一规则组）。机制不暂停权威推理、仅按实际事件循环/定时粒度尽力唤醒，并如实上报触发时刻的 `elapsed_ms`；首次中途准入创建 `Chance` 后本轮不再续约，若异步决策返回时权威动作已结束则直接丢弃。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
 
 Instrumentation 使用 `kind` 和 `name` / `names` 保守筛选上报；`max_depth` 与首个通过的规则组由控制面根据树中事实判定。
 

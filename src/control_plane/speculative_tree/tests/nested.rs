@@ -45,6 +45,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
             arguments: Some(args.clone()),
             parent_action_id: None,
             started_at_ms: Some(3),
+            progress: None,
         },
     )
     .unwrap();
@@ -77,7 +78,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &[ToolReuse { target_action_id: "unknown".into(), ..mappings[0].clone() }]));
     tree.register_action("authority", "authority-write".into(), ActionRecord {
         action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args),
-        parent_action_id: None, started_at_ms: Some(5),
+        parent_action_id: None, started_at_ms: Some(5), progress: None,
     }).unwrap();
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &mappings));
 }

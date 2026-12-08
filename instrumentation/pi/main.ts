@@ -88,6 +88,7 @@ async function createAgentSession({beforeModelInference, ...options}) {
                     };
                     stream[Symbol.asyncIterator] = async function* () {
                         for await (const event of { [Symbol.asyncIterator]: iterate }) {
+                            finishModelInference.onStreamEvent?.(event);
                             if (event.type === 'done' || event.type === 'error') await finished;
                             yield event;
                         }
@@ -559,12 +560,51 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     if (fork && branch !== authority && modelForks.get(branch) === fork && fork.candidateGuidance) {
         context.messages = [...context.messages, {role:'user', content:fork.candidateGuidance, timestamp:0}];
     }
-    return async status=>{
+    let streamEnded = false;
+    const finish = async status=>{
+        streamEnded = true;
         if(status==='succeeded')return;
         // Stream completion precedes message_end, which still needs the action ID.
         // Pi can emit a synthetic assistant message even if no stream event arrived.
         action.terminalStatus=status??(signal?.aborted?'cancelled':'failed');
     };
+    let partialContent = '';
+    let outputChars = 0;
+    let lastReportAt = 0;
+    let lastReportedChars = 0;
+    const MAX_PARTIAL_CHARS = 32768;
+    const MIN_INTERVAL_MS = 200;
+    const MIN_CHAR_DELTA = 128;
+    finish.onStreamEvent = event => {
+        if (streamEnded || host.closing || cancelled.has(branch) || !event) return;
+        let delta = '';
+        if ((event.type === 'thinking_delta' || event.type === 'text_delta' || event.type === 'toolcall_delta')
+            && typeof event.delta === 'string') {
+            delta = event.delta;
+        }
+        if (!delta) return;
+        outputChars += delta.length;
+        if (partialContent.length < MAX_PARTIAL_CHARS) {
+            partialContent += delta.slice(0, MAX_PARTIAL_CHARS - partialContent.length);
+        }
+        const now = Date.now();
+        if (now - lastReportAt >= MIN_INTERVAL_MS || outputChars - lastReportedChars >= MIN_CHAR_DELTA) {
+            lastReportAt = now;
+            lastReportedChars = outputChars;
+            void report({
+                message: 'action_progress',
+                task_id: taskId,
+                branch_id: branch,
+                action_id: actionId,
+                action_kind: 'model_inference',
+                output_chars: outputChars,
+                approx_tokens: Math.ceil(outputChars / 4),
+                partial_content: partialContent,
+                timestamp_ms: now,
+            });
+        }
+    };
+    return finish;
     } finally {
         if (actionId !== undefined) actions.remove(branch, actionId);
         parkedModels.delete(branch);
@@ -972,6 +1012,7 @@ async function handle(command) {
             if (command.allow_promote === false) yieldCandidates.set(branch,command.parent_branch_id);
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
             if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its parent and registered checkpoint');
+            checkpoint.speculationSkipped = false;
             const source = tree.branches.get(command.parent_branch_id).manager;
             const modelPrediction = command.prediction == null;
             const options = command.model_options;

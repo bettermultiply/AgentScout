@@ -78,6 +78,27 @@ impl SpeculativeTree {
                 result,
                 evidence,
             ),
+            AgentMessage::ActionProgress {
+                task_id,
+                branch_id,
+                action_id,
+                action_kind,
+                output_chars,
+                output_tokens,
+                approx_tokens,
+                partial_content,
+                timestamp_ms,
+            } => self.handle_action_progress(
+                &task_id,
+                &branch_id,
+                &action_id,
+                action_kind,
+                output_chars,
+                output_tokens,
+                approx_tokens,
+                partial_content,
+                timestamp_ms,
+            ),
             AgentMessage::TurnCompleted { branch_id } => {
                 let branch = self.branch_mut(&branch_id)?;
                 let active = branch.execution_state.turn_active;
@@ -615,6 +636,7 @@ impl SpeculativeTree {
             return Err(invalid_input("action kind does not match start"));
         }
         actions.remove(operation_id);
+        self.deferred_admits.remove(&(branch_id.to_owned(), operation_id.to_owned()));
         self.branch_mut(branch_id)?;
         if action_kind != ActionKind::ToolExecution {
             let branch = self.branch(branch_id)?;
@@ -650,6 +672,50 @@ impl SpeculativeTree {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn handle_action_progress(
+        &mut self,
+        task_id: &str,
+        branch_id: &str,
+        action_id: &str,
+        action_kind: ActionKind,
+        output_chars: usize,
+        output_tokens: Option<u64>,
+        approx_tokens: u64,
+        partial_content: Option<String>,
+        timestamp_ms: u64,
+    ) -> io::Result<Vec<AgentCommand>> {
+        if task_id != self.execution_id {
+            return Err(invalid_input("action task does not match tree"));
+        }
+        const MAX_PARTIAL_BYTES: usize = 32 * 1024;
+        let branch = self.branch(branch_id)?;
+        if branch.status.is_discarded() {
+            return Ok(vec![]);
+        }
+        if let Some(action) = self
+            .branches
+            .get_mut(branch_id)
+            .and_then(|b| b.active_actions.get_mut(action_id))
+        {
+            if action.action_kind != action_kind {
+                return Err(invalid_input("action progress kind does not match start"));
+            }
+            let capped = partial_content.map(|text| {
+                let end = text.floor_char_boundary(MAX_PARTIAL_BYTES);
+                if end < text.len() { text[..end].to_owned() } else { text }
+            });
+            action.progress = Some(InFlightProgress {
+                output_chars,
+                output_tokens,
+                approx_tokens,
+                partial_content: capped,
+                updated_at_ms: timestamp_ms,
+            });
+        }
+        Ok(vec![])
+    }
+
     fn handle_action_started(
         &mut self,
         task_id: &str,
@@ -673,7 +739,7 @@ impl SpeculativeTree {
             }
         }
         let result = self.register_action(branch_id, action_id, ActionRecord {
-            action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms),
+            action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms), progress: None,
         });
         if result.is_ok() {
             let chance_admitted = self
@@ -724,6 +790,7 @@ impl SpeculativeTree {
 
     fn handle_branch_released(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         self.record_session_interruption(Some(branch_id), "Branch released");
+        self.deferred_admits.retain(|(b, _), _| b != branch_id);
         let branch = self.branch_mut(branch_id)?;
         branch.active_actions.clear();
         branch.startup_deadline = None;
@@ -736,6 +803,7 @@ impl SpeculativeTree {
 
     fn handle_agent_session_released(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         self.record_session_interruption(Some(branch_id), "Agent session released");
+        self.deferred_admits.retain(|(b, _), _| b != branch_id);
         let branch = self.branch_mut(branch_id)?;
         branch.active_actions.clear();
         branch.startup_deadline = None;

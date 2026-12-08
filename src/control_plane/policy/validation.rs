@@ -486,7 +486,21 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                 fields.len() == 3 && ["prefix", "separator", "verification"].iter().all(|key| result[*key].is_string())
             })
         }
-        Decision::AdmitCheck | Decision::Launch => result.is_boolean(),
+        Decision::AdmitCheck => {
+            result.is_boolean()
+                || result.as_object().is_some_and(|fields| {
+                    let Some(admitted) = fields.get("admit").and_then(Value::as_bool) else {
+                        return false;
+                    };
+                    let recheck_ok = match fields.get("recheck_after_ms") {
+                        None | Some(Value::Null) => true,
+                        Some(v) => !admitted && v.as_u64().is_some(),
+                    };
+                    let allowed_len = 1 + usize::from(fields.contains_key("recheck_after_ms"));
+                    recheck_ok && fields.len() == allowed_len
+                })
+        }
+        Decision::Launch => result.is_boolean(),
         Decision::Extent => result
             .as_str()
             .is_some_and(|v| ["stop", "continue"].contains(&v)),

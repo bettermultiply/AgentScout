@@ -245,6 +245,53 @@ impl ContextBuilder {
                         scope.tree.inference_load_json(now_ms),
                     );
                 }
+                ContextField::InFlightInference => {
+                    let value = scope
+                        .branch_id
+                        .and_then(|id| scope.tree.branches.get(id))
+                        .and_then(|branch| scope.operation_id.and_then(|op| branch.active_actions.get(op)))
+                        .map(|action| {
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_millis() as u64);
+                            let elapsed_ms = action
+                                .started_at_ms
+                                .map_or(0, |start| now_ms.saturating_sub(start));
+                            let (output_chars, output_tokens, approx_tokens) = action
+                                .progress
+                                .as_ref()
+                                .map_or((0, None, 0), |p| (p.output_chars, p.output_tokens, p.approx_tokens));
+                            json!({
+                                "action_id": scope.operation_id.unwrap_or_default(),
+                                "elapsed_ms": elapsed_ms,
+                                "output_chars": output_chars,
+                                "output_tokens": output_tokens,
+                                "approx_tokens": approx_tokens,
+                            })
+                        })
+                        .unwrap_or(Value::Null);
+                    ctx.insert(field.as_str().into(), value);
+                }
+                ContextField::InFlightContent => {
+                    let value = scope
+                        .branch_id
+                        .and_then(|id| scope.tree.branches.get(id))
+                        .and_then(|branch| scope.operation_id.and_then(|op| branch.active_actions.get(op)))
+                        .map(|action| {
+                            let text = action
+                                .progress
+                                .as_ref()
+                                .and_then(|p| p.partial_content.as_deref())
+                                .unwrap_or("");
+                            let (content, truncated) = content_with_truncated(&Value::String(text.to_owned()));
+                            json!({
+                                "content": content,
+                                "truncated": truncated,
+                            })
+                        })
+                        .unwrap_or(Value::Null);
+                    ctx.insert(field.as_str().into(), value);
+                }
             }
         }
         ctx

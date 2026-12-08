@@ -34,7 +34,7 @@ pub use acceptance::{
     ValidationOutcome, ValidationVerdict,
 };
 
-pub use actions::{BeforeActionOutcome, ControlActions, ControlOperation, ControlResult, ToolPending};
+pub use actions::{BeforeActionOutcome, ControlActions, ControlOperation, ControlResult, MidInferenceAdmitOutcome, ToolPending};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -119,6 +119,17 @@ pub enum AuthorityState {
     Unavailable,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InFlightProgress {
+    pub output_chars: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    pub approx_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partial_content: Option<String>,
+    pub updated_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActionRecord {
     pub action_kind: ActionKind,
@@ -128,6 +139,14 @@ pub struct ActionRecord {
     pub parent_action_id: Option<String>,
     #[serde(default)]
     pub started_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<InFlightProgress>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct DeferredAdmit {
+    pub request: crate::control_plane::gateway::agent::protocol::BeforeActionRequest,
+    pub recheck_at_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -578,6 +597,8 @@ pub struct SpeculativeTree {
     pub(crate) agent_launch: Option<crate::protocol::contract::AgentLaunch>,
     #[serde(default, skip_serializing_if = "metrics::RuntimeMetrics::is_empty")]
     runtime_metrics: metrics::RuntimeMetrics,
+    #[serde(skip)]
+    pub(super) deferred_admits: BTreeMap<(String, String), DeferredAdmit>,
 }
 
 impl SpeculativeTree {
@@ -622,6 +643,7 @@ impl SpeculativeTree {
             transcripts: Default::default(),
             agent_launch: None,
             runtime_metrics: metrics::RuntimeMetrics::default(),
+            deferred_admits: BTreeMap::new(),
         }
     }
 

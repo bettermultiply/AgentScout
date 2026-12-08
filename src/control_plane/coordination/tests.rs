@@ -1892,3 +1892,301 @@ rules:
         .unwrap();
     assert_eq!(result.intent, DispositionIntent::Promote { notification: None });
 }
+
+
+#[test]
+fn mid_inference_admit_defers_renews_and_admits_once_with_in_flight_context() {
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, BeforeActionRequest};
+    use crate::control_plane::speculative_tree::{AuthorityState, BeforeActionOutcome, MidInferenceAdmitOutcome};
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("policy.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 2}
+rebalance: false
+rules:
+  - name: model_explore
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      check:
+        file: decisions.py
+        function: check_mid
+        inputs: [context.in_flight_inference, context.in_flight_content]
+    extent: {max_steps: 2}
+    predict:
+      file: decisions.py
+      function: predict_mid
+      inputs: [context.in_flight_inference, context.in_flight_content]
+    launch: eager
+    effect: allow
+    match: {exact: tool_calls}
+    dispose: promote_or_discard
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def check_mid(data, *, policy_config, capabilities):
+    info = data["context"]["in_flight_inference"]
+    content = data["context"]["in_flight_content"]
+    if info is None:
+        assert content is None
+        return {"admit": False, "recheck_after_ms": 0}
+    if info["output_chars"] < 100:
+        assert content["content"] == "thinking..."
+        assert content["truncated"] is False
+        return {"admit": False, "recheck_after_ms": 0}
+    assert "src/tree.rs" in content["content"]
+    assert info["approx_tokens"] == 30
+    return {"admit": True}
+
+def predict_mid(data, *, policy_config, capabilities):
+    info = data["context"]["in_flight_inference"]
+    content = data["context"]["in_flight_content"]
+    assert info["output_chars"] == 120
+    assert "src/tree.rs" in content["content"]
+    return {"generation": "batch", "proposals": [{"payload": {"kind": "predicted_tool_calls", "tool_calls": [{"name": "read", "arguments": {"path": "src/tree.rs"}}]}}]}
+"#,
+    )
+    .unwrap();
+
+    let engine = PolicyEngine::default();
+    let policy = engine.compile(&root.path().join("policy.yaml")).unwrap();
+    let (mut tree, workspace) = task();
+    let caps = RuntimeCapabilities::default();
+    tree.bind_local_policy(policy.digest(), policy.launch_modes());
+
+    let req = BeforeActionRequest {
+        task_id: String::new(),
+        policy_digest: Some(policy.digest().to_owned()),
+        branch_id: "authority".into(),
+        action_id: "model-1".into(),
+        action_kind: ActionKind::ModelInference,
+        name: "model".into(),
+        arguments: json!({"model": "test/model"}),
+        checkpoint: Some(json!({"kind": "checkpoint"})),
+        workspace: Some(workspace.path().to_path_buf()),
+        allow_split_prefix: false,
+        collect_yield: false,
+        admit: true,
+        timestamp_ms: 100,
+    };
+
+    // 1. t=0 before_action defers with recheck_after_ms = 0 and releases authority immediately.
+    let actions = tree.before_action(req.clone()).unwrap();
+    let (work_id, op) = actions.operations.into_iter().next().unwrap();
+    let prepared = SpeculationCoordinator::prepare(&tree, &policy, &caps, &op).unwrap();
+    let res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared);
+    assert!(matches!(res, Ok(ControlResult::BeforeAction(BeforeActionOutcome::Defer { recheck_after_ms: 0 }))));
+    let done = tree.complete_work(work_id, res).unwrap();
+    assert!(done.commands.iter().any(|cmd| matches!(
+        cmd,
+        AgentCommand::ResolvePending { operation_id, outcome, .. }
+            if operation_id == "model-1" && outcome.as_ref() == Some(&json!({"phase": "execute", "speculation_skipped": true}))
+    )));
+    assert!(tree.chances().is_empty());
+    assert!(tree.next_deadline().is_some());
+
+    // 2. Authority starts and emits first progress chunk (< 100 chars) -> Policy renews once.
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "model-1".into(),
+        action_kind: ActionKind::ModelInference,
+        parent_action_id: None,
+        name: "model".into(),
+        arguments: json!({"model": "test/model"}),
+        checkpoint: None,
+        timestamp_ms: 100,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionProgress {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "model-1".into(),
+        action_kind: ActionKind::ModelInference,
+        output_chars: 40,
+        output_tokens: None,
+        approx_tokens: 10,
+        partial_content: Some("thinking...".into()),
+        timestamp_ms: 200,
+    }).unwrap();
+
+    let prog1 = tree.progress(&caps).unwrap();
+    let (work_id, op) = prog1.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))).unwrap();
+    let prepared = SpeculationCoordinator::prepare(&tree, &policy, &caps, &op).unwrap();
+    let res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared);
+    assert!(matches!(res, Ok(ControlResult::MidInferenceAdmit(MidInferenceAdmitOutcome::Defer { recheck_after_ms: 0 }))));
+    tree.complete_work(work_id, res).unwrap();
+    assert!(tree.chances().is_empty());
+
+    // 3. Second progress chunk (>= 100 chars) -> Policy admits mid-inference!
+    tree.handle_message(AgentMessage::ActionProgress {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "model-1".into(),
+        action_kind: ActionKind::ModelInference,
+        output_chars: 120,
+        output_tokens: None,
+        approx_tokens: 30,
+        partial_content: Some("Let me inspect src/tree.rs next".into()),
+        timestamp_ms: 350,
+    }).unwrap();
+
+    let prog2 = tree.progress(&caps).unwrap();
+    let (work_id, op) = prog2.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))).unwrap();
+    let prepared = SpeculationCoordinator::prepare(&tree, &policy, &caps, &op).unwrap();
+    let res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared);
+    assert!(matches!(res, Ok(ControlResult::MidInferenceAdmit(MidInferenceAdmitOutcome::Admit { ref rule_name })) if rule_name == "model_explore"));
+    let admitted = tree.complete_work(work_id, res).unwrap();
+    // Authority was already released at t=0, so no duplicate ResolvePending is sent.
+    assert!(admitted.commands.is_empty());
+    assert_eq!(tree.chances().len(), 1);
+    let chance = tree.chances().values().next().unwrap();
+    assert_eq!(chance.authority, AuthorityState::Fetching);
+
+    // 4. Subsequent progress() selects the chance and runs Predict with in_flight_* context;
+    //    no further EvaluateMidInferenceAdmit is scheduled (single admission).
+    let prog3 = tree.progress(&caps).unwrap();
+    assert!(!prog3.operations.iter().any(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))));
+    let (sel_id, sel_op) = prog3.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::Select(_))).unwrap();
+    let prepared = SpeculationCoordinator::prepare(&tree, &policy, &caps, &sel_op).unwrap();
+    let sel_res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared);
+    let sel_done = tree.complete_work(sel_id, sel_res).unwrap();
+    let (_, pred_op) = sel_done.operations.into_iter()
+        .chain(tree.progress(&caps).unwrap().operations)
+        .find(|(_, o)| matches!(o, ControlOperation::Predict(_)))
+        .unwrap();
+    let prepared = SpeculationCoordinator::prepare(&tree, &policy, &caps, &pred_op).unwrap();
+    let pred_res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared).unwrap();
+    assert!(matches!(pred_res, ControlResult::Predictions(ref items) if items.len() == 1));
+}
+
+#[test]
+fn mid_inference_admit_discards_stale_decision_after_authority_finishes() {
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest};
+    use crate::control_plane::speculative_tree::{BeforeActionOutcome, MidInferenceAdmitOutcome};
+
+    let (mut tree, workspace) = task();
+    let caps = RuntimeCapabilities::default();
+    let req = BeforeActionRequest {
+        task_id: String::new(),
+        policy_digest: None,
+        branch_id: "authority".into(),
+        action_id: "model-stale".into(),
+        action_kind: ActionKind::ModelInference,
+        name: "model".into(),
+        arguments: json!({"model": "test/model"}),
+        checkpoint: Some(json!({"kind": "checkpoint"})),
+        workspace: Some(workspace.path().to_path_buf()),
+        allow_split_prefix: false,
+        collect_yield: false,
+        admit: true,
+        timestamp_ms: 100,
+    };
+
+    let actions = tree.before_action(req).unwrap();
+    let (work_id, _) = actions.operations.into_iter().next().unwrap();
+    tree.complete_work(
+        work_id,
+        Ok(ControlResult::BeforeAction(BeforeActionOutcome::Defer { recheck_after_ms: 0 })),
+    ).unwrap();
+
+    // Wake mid-inference admit while authority is still active.
+    let prog = tree.progress(&caps).unwrap();
+    let (mid_id, _) = prog.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))).unwrap();
+
+    // Authority finishes BEFORE mid-inference admit returns.
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: String::new(),
+        branch_id: "authority".into(),
+        action_id: "model-stale".into(),
+        action_kind: ActionKind::ModelInference,
+        status: ActionStatus::Succeeded,
+        result: json!({"content": [], "tool_calls": []}),
+        evidence: None,
+        timestamp_ms: 250,
+    }).unwrap();
+
+    // Stale Admit decision arrives late -> must be silently discarded without creating a Chance.
+    let completed = tree.complete_work(
+        mid_id,
+        Ok(ControlResult::MidInferenceAdmit(MidInferenceAdmitOutcome::Admit { rule_name: "model_explore".into() })),
+    ).unwrap();
+    assert!(completed.commands.is_empty());
+    assert!(tree.chances().is_empty());
+}
+
+#[test]
+fn mid_inference_admit_respects_optional_context_whitelist() {
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, BeforeActionRequest};
+
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("policy.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 2}
+rebalance: false
+rules:
+  - name: metrics_only
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      check:
+        file: decisions.py
+        function: check_metrics_only
+        inputs: [context.in_flight_inference]
+    extent: {max_steps: 2}
+    predict: {draft: {thinking: low}}
+    launch: eager
+    effect: allow
+    match: {exact: tool_calls}
+    dispose: promote_or_discard
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def check_metrics_only(data, *, policy_config, capabilities):
+    assert "in_flight_inference" in data["context"]
+    assert "in_flight_content" not in data["context"]
+    return False
+"#,
+    )
+    .unwrap();
+
+    let engine = PolicyEngine::default();
+    let policy = engine.compile(&root.path().join("policy.yaml")).unwrap();
+    let (tree, workspace) = task();
+    let caps = RuntimeCapabilities::default();
+    let req = BeforeActionRequest {
+        task_id: String::new(),
+        policy_digest: Some(policy.digest().to_owned()),
+        branch_id: "authority".into(),
+        action_id: "model-wl".into(),
+        action_kind: ActionKind::ModelInference,
+        name: "model".into(),
+        arguments: json!({"model": "test/model"}),
+        checkpoint: None,
+        workspace: Some(workspace.path().to_path_buf()),
+        allow_split_prefix: false,
+        collect_yield: false,
+        admit: true,
+        timestamp_ms: 100,
+    };
+    let prepared = SpeculationCoordinator::prepare(
+        &tree,
+        &policy,
+        &caps,
+        &ControlOperation::EvaluateMidInferenceAdmit(req),
+    ).unwrap();
+    let res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared).unwrap();
+    assert!(matches!(res, ControlResult::MidInferenceAdmit(crate::control_plane::speculative_tree::MidInferenceAdmitOutcome::GiveUp)));
+}
