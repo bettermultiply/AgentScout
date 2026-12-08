@@ -1,5 +1,3 @@
-"""NLE policy algorithms using public observations."""
-
 
 # NLE's movement keys, as (dx, dy) offsets on the public character grid.
 _MOVES = {
@@ -17,12 +15,6 @@ _FLOOR = set(".#<>")
 
 
 def predict(data, *, policy_config, capabilities):
-    """Return movement proposals for the pending boundary.
-
-    Workload-specific interpretation belongs in this sample Policy. The
-    control plane passes a generic process context and never extracts an NLE
-    action field itself.
-    """
     values = policy_config["enum_values"]
     context = data.get("context") or {}
     if "observation" not in context:
@@ -54,7 +46,6 @@ def predict(data, *, policy_config, capabilities):
 
 
 def _actual_outcome(evidence):
-    """Read one real action's outcome from the observations around it."""
     start = (evidence.get("before") or {}).get("blstats")
     end = (evidence.get("after") or {}).get("blstats")
     if not isinstance(start, list) or not isinstance(end, list):

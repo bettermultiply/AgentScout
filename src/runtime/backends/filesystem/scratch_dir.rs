@@ -1,4 +1,3 @@
-//! Temporary roots shared by filesystem tests and benchmark examples.
 
 use std::ffi::CString;
 use std::fs;

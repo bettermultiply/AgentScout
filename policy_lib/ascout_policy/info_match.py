@@ -1,11 +1,3 @@
-"""Match requested tool information without executing commands or inspecting the filesystem.
-
-Shell recognition assumes standard utilities, trusted configuration and a shared
-working directory. Only a small shell grammar and explicit option allowlists
-contribute information. Paths are lexical, and an open-ended range represents
-a request through EOF.
-"""
-
 import json
 import posixpath
 import re
@@ -28,7 +20,6 @@ _IMMUTABLE_ARGUMENTS = ('command', 'path', 'offset', 'limit', 'timeout')
 
 
 def _cached(cache, key, compute):
-    """Bound the parse of one immutable input across Decisions in this worker."""
     try:
         cached = cache.pop(key)
     except KeyError:
@@ -103,11 +94,11 @@ _PATH_ALTERNATIVES = re.compile(
 
 
 class _Glob(str):
-    """An unquoted path pattern whose expansion is unknown."""
+    pass
 
 
 class _PathAlternatives(_Glob):
-    """A finite, literal list of paths accepted only as path operands."""
+    pass
 
 
 def _command_prefix(command):
@@ -123,10 +114,6 @@ def _command_prefix(command):
 
 
 def _shell_commands(command):
-    """Tokenized shell sequence, shared across Decisions by command text.
-
-    The sequence is read-only for every caller.
-    """
     parts, error = _cached(_SHELL_SEQUENCES, command, lambda: _tokenize_shell(command))
     if error:
         raise ValueError(error)
@@ -192,7 +179,6 @@ def _parse_shell_commands(command):
 
 
 def _options(args, flags=(), values=(), *, numeric=False, intermixed=False):
-    """Parse only listed options, including GNU short clusters and --."""
     options, operands, index = [], [], 0
     while index < len(args):
         arg = args[index]
@@ -561,11 +547,6 @@ def _merge(ranges):
 
 
 def _readonly_info(name, arguments, workspace):
-    """Readonly structure of one Tool call, keyed by its immutable call facts.
-
-    The same history entry is analyzed by every candidate disposition of a run,
-    so the parse is shared and read-only.
-    """
     values = []
     for field in _IMMUTABLE_ARGUMENTS:
         value = arguments.get(field) if isinstance(arguments, dict) else None
@@ -579,11 +560,6 @@ def _readonly_info(name, arguments, workspace):
 
 
 def extract_info_set(calls, *, workspace: str | None = None):
-    """Return merged file ranges, search intents and observations for a batch.
-
-    A rejected call invalidates the entire information set. Empty batches have
-    no information and cannot match.
-    """
     info = InfoSet()
     try:
         if not isinstance(calls, (list, tuple)):
@@ -644,7 +620,6 @@ def _uncovered(ranges, start, end):
 def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace: str | None = None,
                           authority_after=None, authority_summaries=False, include_shell_references=False,
                           mutation=None, exclude_candidate=None):
-    """Filter candidate references using Authority observations as a read-only index."""
     def observation(entry):
         name, args = entry.get('tool_name'), entry.get('arguments') or {}
         output = _entry_output(entry)
@@ -734,7 +709,6 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
 
 
 def is_readonly_action(tool_name, arguments):
-    """Whether a single action is recognized as read-only and yields information."""
     info = extract_info_set([{'name': tool_name, 'arguments': arguments}])
     return info.pure_readonly and _has_facts(info)
 
@@ -752,12 +726,10 @@ def _cumulative_sets(candidate_actions, authority_calls):
 
 
 def match_cumulative_info(candidate_actions, authority_calls):
-    """Compare accumulated read-only calls, excluding mutations and unknown actions."""
     return _match_info(*_cumulative_sets(candidate_actions, authority_calls))
 
 
 def directional_overlap(candidate_actions, authority_calls):
-    """Score alignment for Salvage, not information equivalence for Promote."""
     candidate, authority = _cumulative_sets(candidate_actions, authority_calls)
     if not candidate.pure_readonly or not authority.pure_readonly:
         return 0.0
@@ -845,7 +817,6 @@ def _observation_covered(info, required):
 
 
 def match_tool_calls(candidate_calls, authority_calls):
-    """Compare a candidate batch against the authority's required information."""
     candidate, authority = map(extract_info_set, (candidate_calls, authority_calls))
     exact = _normalized_calls(candidate_calls, candidate)
     if exact and exact == _normalized_calls(authority_calls, authority):

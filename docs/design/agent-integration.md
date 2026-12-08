@@ -73,7 +73,7 @@ Instrumentation 与 Agent 宿主位于隔离环境之外，模型、内存与控
 ## 5. 任务终止与续聊
 
 - **任务终止**：`Ctrl-C` 或退出请求触发整轮终止。Instrumentation 中止在飞执行并如实上报完成事实，control plane 收尾候选及相关写入后交由 Runtime 物化并报告结果。`Ctrl-C` 保留程序与权威会话留在对话中以待下一轮输入；物化失败必须明确报错，不得宣告任务成功。原生取消帧不自行等同于 Chance 被 Discard，已发起动作须取得确定回执。
-- **已结束会话续聊**：按运行记录中的权威原生会话文件打开（如 Pi `SessionManager.open`），先向界面交付已有历史，再开放输入；后续新 prompt 在当前工作区新建的根环境上运行，并照常参与投机准入。当前实现进度见 [Instrumentation 通用层](../development/agent-access.md)。
+- **已结束会话续聊**：按运行记录中的权威原生会话文件打开（如 Pi `SessionManager.open`），先向界面交付已有历史，再开放输入；后续新 prompt 在当前工作区新建的根环境上运行，并照常参与投机准入。
 
 ## 边界与不变量
 
@@ -86,5 +86,3 @@ Instrumentation 与 Agent 宿主位于隔离环境之外，模型、内存与控
 - [AScout 架构](../architecture.md)：三侧调用路径与模块边界
 - [Branch 语义设计](branch-semantics.md)：Branch 生命周期、状态机与裁决约束
 - [control plane 设计](control-plane.md)：Gateway 后的控制路径与观察投射
-- [Instrumentation 通用层](../development/agent-access.md)：Pi 接入实现、验证与已知限制
-- [Agent 接入状态](../usage/agent-guide.md)：当前可用范围与计划边界

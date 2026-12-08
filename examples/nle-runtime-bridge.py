@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""A small JSON-lines NLE workload bridge.
-
-One NetHack world lives in this process. Environments have distinct identities
-and lifetimes, while ``branch`` retains a reference to the parent's world.
-Speculation is staged outside the workload: candidates do not act before
-promotion.
-
-Input commands:
-
-  {"id":"1", "op":"establish", "environment":"parent", "seed":7}
-  {"id":"2", "op":"branch", "environment":"parent", "child":"candidate-1"}
-  {"id":"3", "op":"operate", "environment":"parent", "action":1}
-  {"id":"4", "op":"observe", "environment":"parent"}
-  {"id":"5", "op":"suspend", "environment":"parent"}
-  {"id":"6", "op":"resume", "environment":"parent"}
-  {"id":"7", "op":"terminate", "environment":"parent"}
-  {"id":"8", "op":"cleanup", "environment":"parent"}
-  {"id":"9", "op":"invoke", "environment":"parent", "tool":"nle_action", "arguments":{"action":1}}
-  {"id":"10", "op":"invoke", "environment":"parent", "tool":"nethack_guide", "arguments":{"section":"3.3"}}
-
-The bridge deliberately does not accept a hidden-map or state-inspection
-command.  Agent permission and Policy admission remain outside this bridge.
-"""
 
 from __future__ import annotations
 
@@ -83,7 +60,6 @@ def digest(observation: dict[str, Any]) -> dict[str, Any]:
 
 
 def describe(observation: dict[str, Any]) -> str:
-    """Render the public NLE observation for the Agent tool channel."""
     lines: list[str] = []
     stats = observation.get("blstats") or []
     if stats:

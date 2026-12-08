@@ -1,5 +1,3 @@
-"""Compatibility re-exports for shell observation helpers (moved to shell_parse)."""
-
 from .shell_parse import (
     Command,
     SHELL_HEREDOC_RE as _HEREDOC,

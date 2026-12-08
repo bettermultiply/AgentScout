@@ -1,4 +1,3 @@
-//! Optional, best-effort OTLP tracing. Only explicit metadata belongs here.
 use opentelemetry::trace::{Status, TraceContextExt, TracerProvider};
 use opentelemetry::{Context, KeyValue, propagation::TextMapPropagator};
 use opentelemetry_otlp::WithExportConfig;

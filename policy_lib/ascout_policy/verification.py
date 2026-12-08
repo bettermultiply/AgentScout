@@ -1,5 +1,3 @@
-"""Recognize and compare verification commands without executing shell or Python."""
-
 import ast
 import posixpath
 import re
@@ -52,7 +50,6 @@ def _mutating_open(call, mode_index):
 
 
 def is_inline_python_verification(command: str) -> bool:
-    """Identify a test-framework import or entry point without obvious mutations."""
     if not isinstance(command, str) or '\0' in command:
         return False
     source = _python_source(command)
@@ -159,7 +156,6 @@ def _unwrap_timeout(words):
 
 
 def _command_parts(source):
-    """Split shell commands at unquoted semicolons and newlines."""
     parts = []
     start = 0
     for token in shell._shell_tokens(source):
@@ -171,7 +167,6 @@ def _command_parts(source):
 
 
 def _log_display(suffix, cwd):
-    """Recognize a log redirect followed by one display of the same file."""
     try:
         if '&&' in suffix:
             suffix = suffix.replace('&&', ';')
@@ -398,7 +393,6 @@ def _dotted_name(node):
 
 
 def _inline_argv(source):
-    """Accept a small, straight-line subset with no arbitrary evaluation."""
     try:
         tree = ast.parse(source)
     except SyntaxError:
@@ -604,7 +598,6 @@ def _scratch(path, cwd=()):
 
 
 def _scratch_setup(command, cwd):
-    """Recognize directory setup and local archive extraction into scratch space."""
     # A whole quoted "$PWD/..." operand is also relative to the tracked cwd.
     for token in reversed(list(shell._shell_tokens(command))):
         if (re.fullmatch(r'"\$(?:\{PWD\}|PWD)/[\w./-]+"', token[0])
@@ -653,12 +646,6 @@ def _parts(command):
 
 
 def _command(command):
-    """Parsed verification batch for one command, shared across Decisions.
-
-    The same run history is analyzed for every candidate disposition, so the
-    persistent policy worker keeps the parse of an unchanged command string.
-    The returned batch is read-only for every caller.
-    """
     if not isinstance(command, str) or not command.strip() or '\0' in command:
         return None
     return shell._cached(_COMMAND_CACHE, command, lambda: _parse_command(command))
@@ -752,7 +739,6 @@ def _masked_command(command):
 
 
 def history_verification_commands(command):
-    """Recognize checks in completed history without treating their exit as a verdict."""
     from .shell_parse import split_shell_commands as _commands
 
     if is_verification_command(command):
@@ -797,7 +783,6 @@ def verification_exit_code(result):
 
 
 def verification_outcome(command, result):
-    """Return a completed verification verdict when the result supports one."""
     batch = _command(command)
     if not (batch and batch.checks and batch.masks_exit):
         code = verification_exit_code(result)
@@ -843,7 +828,6 @@ def is_verification_command(command):
 
 
 def is_literal_verification(command, *, allow_pytest_glob=False):
-    """Recognize a standalone check, optionally with globs in pytest operands only."""
     if not isinstance(command, str) or not re.fullmatch(
             r'[A-Za-z0-9_./:=,+ \t' + ('*?' if allow_pytest_glob else '') + r'-]+', command):
         return False
@@ -858,7 +842,6 @@ def is_literal_verification(command, *, allow_pytest_glob=False):
 
 
 def verification_ran_all_commands(command, succeeded):
-    """Check whether a shell result can cover every request in its batch."""
     batch = _command(command)
     return bool(batch and batch.checks and (not batch.short_circuits
         or not batch.masks_short_circuit and (succeeded or batch.checks_first_in_chain
@@ -906,7 +889,6 @@ def _directory(paths, workspace):
 
 
 def _target_covers(candidate_target, required_target):
-    """Return whether one normalized pytest target includes another."""
     if not candidate_target:
         return True
     required_path, _, required_node = required_target.partition('::')
@@ -967,7 +949,6 @@ def _public_check(check):
 
 
 def match_verification_calls(candidate_calls, authority_calls, *, workspace=None):
-    """Explain which verification and observation requests remain uncovered."""
     candidate, authority = _batch(candidate_calls), _batch(authority_calls)
     if candidate is None or authority is None:
         return {'matched': False, 'details': {'unsupported_batch': True}}

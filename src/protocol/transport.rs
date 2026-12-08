@@ -26,7 +26,6 @@ pub fn write_message<W: Write, T: Serialize>(writer: &mut W, message: &T) -> io:
     writer.flush()
 }
 
-/// 读取一条消息；连接正常结束（对端关闭）时返回 `None`。
 pub fn read_message<R: Read, T: DeserializeOwned>(reader: &mut R) -> io::Result<Option<T>> {
     let mut header = [0u8; 4];
     match reader.read_exact(&mut header) {

@@ -814,7 +814,6 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
     let mut tree = selection_tree();
     tree.metrics = vec![PolicyMetric::ToolLatency, PolicyMetric::InferenceLoad];
 
-    // Tool execution with bash subcommands
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(),
         branch_id: "authority".into(),
@@ -846,7 +845,6 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
     })
     .unwrap();
 
-    // Model inference: one succeeded + usage, one synthetic 0-token usage (ignored), one failed, one in-flight
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(),
         branch_id: "authority".into(),
@@ -880,7 +878,6 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         finished_at_ms: 4800,
     })
     .unwrap();
-    // Synthetic 0-token usage with no action_id must be ignored
     tree.handle_message(AgentMessage::Usage {
         branch_id: "authority".into(),
         action_id: None,
@@ -891,7 +888,6 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         finished_at_ms: 4800,
     })
     .unwrap();
-    // Failed model inference
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(),
         branch_id: "authority".into(),
@@ -915,7 +911,6 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         evidence: None,
     })
     .unwrap();
-    // Active in-flight model inference
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(),
         branch_id: "authority".into(),

@@ -62,7 +62,7 @@ AScout 不把投机执行固化为单一线性流程，而是组织为一组可�
 ## 相关文档
 
 - [设计模型](design-model.md)：抽象分层（Policy / Mechanism / Runtime）、7 阶段与跨领域约束
-- [架构](architecture.md)：系统一级组件、控制闭环与代码模块结构
+- [架构](architecture.md)：系统一级组件与控制闭环
 - [Branch 语义设计](design/branch-semantics.md)：Branch 生命周期、可见性与 single-winner 语义
 - [术语表](design/glossary.md)：标准术语一句话定义与出处
-- [版本规划](development/roadmap.md)：v0.1.0 至 v1.0.0 阶段目标
+- [设计决策](design/decisions.md)：关键设计取舍与理由

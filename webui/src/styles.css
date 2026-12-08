@@ -4,7 +4,6 @@
   'Inter', system-ui, -apple-system, 'Segoe UI', 'Noto Sans SC', 'Noto Sans CJK SC',
   'PingFang SC', 'Microsoft YaHei', sans-serif;
   --font-mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', 'Cascadia Mono', 'Noto Sans Mono', monospace;
-  /* Unified warm-paper & botanical-sage palette aligned with the speculative tree */
   --bg: #f6f4ef;
   --surface: #fcfbf8;
   --surface-raised: #ffffff;
@@ -14,7 +13,6 @@
   --text: #22201d;
   --text-soft: #4b463f;
   --muted: #7b756b;
-  /* Speculative tree tokens (preserved verbatim) */
   --tree-authority: #504a43;
   --tree-authority-leaf: #716d61;
   --tree-candidate: #526a5d;
@@ -36,7 +34,6 @@
   --tree-grid: #e3ded4;
   --leaf-neutral: #635e56;
   --leaf-info: #4b6e82;
-  /* Code block & syntax highlighting (warm editorial light) */
   --code-bg: #f3f0e9;
   --code-header: #ebe6dc;
   --hl-comment: #857e72;
@@ -62,7 +59,6 @@
       --text: #ece8df;
       --text-soft: #c5bfb3;
       --muted: #8c857a;
-      /* Speculative tree dark tokens (preserved verbatim) */
       --tree-authority: #e2dacf;
       --tree-authority-leaf: #beb6a5;
       --tree-candidate: #96af9c;
@@ -84,7 +80,6 @@
       --tree-grid: #272520;
       --leaf-neutral: #a6a095;
       --leaf-info: #85adc4;
-      /* Code block & syntax highlighting (warm obsidian dark) */
       --code-bg: #181714;
       --code-header: #211f1b;
       --hl-comment: #7d766b;
@@ -2244,7 +2239,6 @@ select, input {
   system-ui, sans-serif;
   --font-mono:
   'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  /* Core Monochrome Tokens */
   --bg-canvas: #09090B;
   --bg-surface: #0F0F12;
   --bg-hover: #18181B;
@@ -2255,17 +2249,13 @@ select, input {
   --text-secondary: #A1A1AA;
   --text-muted: #52525B;
   --text-muted-readable: #71717A;
-  /* Semantic Execution State Accents ONLY */
   --state-committed: #10B981;
   --state-speculative: #F59E0B;
   --state-denied: #EF4444;
   --state-pruned: #52525B;
-  /* Model speculation subtle cool tint */
   --kind-llm: #7DD3FC;
-  /* User Message Elevation */
   --user-bg: #131317;
   --user-head-bg: #18181D;
-  /* Map Legacy Tokens */
   --bg: var(--bg-canvas);
   --surface: var(--bg-surface);
   --surface-raised: var(--bg-hover);
@@ -2284,7 +2274,6 @@ select, input {
   --success-soft: rgba(16, 185, 129, 0.12);
   --warning: var(--state-speculative);
   --warning-soft: rgba(245, 158, 11, 0.12);
-  /* Organic Botanical Tree Tokens (original styles.css dark palette preserved verbatim) */
   --tree-authority: #e2dacf;
   --tree-authority-leaf: #beb6a5;
   --tree-candidate: #96af9c;
@@ -2296,7 +2285,6 @@ select, input {
   --tree-grid: #272520;
   --leaf-neutral: #a6a095;
   --leaf-info: #85adc4;
-  /* Code Blocks & Syntax */
   --code-bg: #0D0D10;
   --code-header: #131317;
   --hl-comment: #71717A;

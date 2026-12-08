@@ -1,7 +1,6 @@
 import { authorityPath, isTerminalStatus, type BranchState, type TaskState } from '../fold'
 
 export interface TreeFoldState {
-  /** Branch IDs whose subtrees (including themselves) are folded into their parent's Chance marker. */
   collapsedSubtrees: readonly string[]
 }
 
@@ -58,10 +57,6 @@ export function collectSubtreeIds(
   return out
 }
 
-/**
- * Returns the minimal set of top-level terminal non-authority subtree roots
- * that can be collapsed to hide all finished side branches.
- */
 export function collectFinishedNonAuthorityRoots(task: TaskState | null): string[] {
   if (!task) return []
   const authPath = authorityPath(task)

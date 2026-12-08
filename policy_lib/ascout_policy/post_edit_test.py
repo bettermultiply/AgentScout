@@ -1,5 +1,3 @@
-"""Predict and match a workspace verification at a model boundary."""
-
 import json
 
 from .info_match import is_readonly_action

@@ -4,7 +4,7 @@ control plane 是 AScout 中 **Mechanism** 与 **Speculation Contract** 的控�
 
 ## 1. 总体设计
 
-每个 Session 在控制面对应一棵 Speculative Tree，多轮 Task 共用该树；当前进程以前台方式运行，每次启动管理一个 run，正常关闭时收尾 task 并清理受管资源。
+每个 Session 在控制面对应一棵 Speculative Tree，多轮 Task 共用该树；前台 CLI 管理单个 run，WebUI 模式（`--web`）支持同一控制面并发管理多个独立 run，正常关闭时收尾 task 并清理受管资源。
 
 control plane 围绕三条基本原则运作：
 - **事实分源更新**：Agent action 事实（区分 task、Branch 与 action identity）、Agent 元事件、命令回执与 Runtime 结果分别更新对应状态，不相互冒充完成。
@@ -60,7 +60,7 @@ control plane 求值 Policy 的 `effect` 并下发处置命令。Instrumentation
 
 ## 4. 与 runtime proxy 的衔接
 
-control plane 经 Gateway 按 [runtime proxy 契约设计](runtime-adapter-contract.md) 与 Runtime 通信，不耦合底层 Overlay、容器或虚拟机实现细节，并依据 Registry 验证状态与运行期真实回执更新视图（当前开发范围见 [runtime proxy 接入指南](../development/runtime-adapter.md)）。
+control plane 经 Gateway 按 [runtime proxy 契约设计](runtime-adapter-contract.md) 与 Runtime 通信，不耦合底层 Overlay、容器或虚拟机实现细节，并依据 Registry 验证状态与运行期真实回执更新视图。
 
 ## 5. 只读观察
 

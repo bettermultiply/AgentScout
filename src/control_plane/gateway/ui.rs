@@ -121,9 +121,7 @@ pub trait RunHost: Send + Sync {
         branch_id: &str,
     ) -> Result<serde_json::Value, HistoryError>;
     fn input_status(&self, run_id: &str) -> Result<serde_json::Value, HistoryError>;
-    /// Send a request to `run_id`. Returns `Ok(true)` if a dormant run was lazily resumed.
     fn send_request(&self, run_id: &str, request: Request) -> Result<bool, RequestError>;
-    /// Request graceful shutdown of the WebUI server and all active runs.
     fn shutdown_server(&self);
     fn wake_all_readers(&self);
 }

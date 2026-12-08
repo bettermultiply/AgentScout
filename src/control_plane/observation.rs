@@ -74,14 +74,12 @@ pub enum ObservationContent {
         tool_name: String,
         stage: ChanceStage,
         authority_state: AuthorityState,
-        /// Instrumentation 准入请求时刻，可早于 select 和候选启动。
         speculation_started_at_ms: Option<u64>,
     },
     ChanceStageChanged {
         chance_id: String,
         stage: ChanceStage,
         reason: Option<String>,
-        /// Accepted 所依据的验证工作；其他状态或未知时为 null。
         validation_id: Option<u64>,
     },
     /// 在 Policy Match 实际完成时测量，而不是事件追加或 Promote 时刻。
@@ -131,7 +129,6 @@ pub enum ObservationContent {
     },
     ModelUsage {
         branch_id: String,
-        /// 无法配对时为 null，用量仍上报。
         action_id: Option<String>,
         model: String,
         input_tokens: Option<u64>,
@@ -140,7 +137,6 @@ pub enum ObservationContent {
         cache_write_tokens: Option<u64>,
         total_tokens: Option<u64>,
         cost: Option<f64>,
-        /// Instrumentation 测量的模型请求开始与结束时刻，数据不可得时为 null。
         started_at_ms: Option<u64>,
         finished_at_ms: Option<u64>,
         duration_ms: Option<u64>,
@@ -161,12 +157,9 @@ pub enum ObservationContent {
     ToolFinished {
         branch_id: String,
         action_id: String,
-        /// 来自同一 action 的 `ActionStarted.name`，缺失时为 null。
         tool_name: Option<String>,
         status: ActionStatus,
-        /// 工具真正开始时刻来自 ActionStarted；只有准入请求时为 null。
         started_at_ms: Option<u64>,
-        /// 工具结束时刻来自 ActionFinished；数据不可得时为 null。
         finished_at_ms: Option<u64>,
         duration_ms: Option<u64>,
     },
@@ -196,7 +189,6 @@ pub enum ObservationContent {
     },
 }
 
-/// 实测与估计分别报告，缺失时为 null。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObservationAmount {
     pub measured: Option<f64>,

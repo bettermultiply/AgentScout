@@ -60,11 +60,9 @@ interface AppStore {
   expandChanceSubtrees: (chanceId: string) => void
   foldFinishedSubtrees: () => void
   expandAllTreeBranches: () => void
-  /** Currently selected run (active or dormant). */
   activeRunId: string | null
   activeRunLive: boolean
   activeRunResumable: boolean
-  /** Session list sidebar state. */
   historyOpen: boolean
   historyLoading: boolean
   historyError: string | null

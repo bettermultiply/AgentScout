@@ -2,11 +2,11 @@
 
 本表给出 AScout 标准术语的一句话定义与权威出处。完整语义以各设计文档为准：抽象概念见 [`../design-model.md`](../design-model.md)，目标语义见 [`branch-semantics.md`](branch-semantics.md)、[`effect-management.md`](effect-management.md)、[`speculation-contract.md`](speculation-contract.md) 与 [`control-plane.md`](control-plane.md)。
 
-**权威范围**：一级架构以 `decisions.md` D-039 和 [`../architecture.md`](../architecture.md) 为准；Branch 状态机以 [`branch-semantics.md`](branch-semantics.md) 为准；投机决策抽象以 [`../design-model.md`](../design-model.md) 与 [`policy-decisions.md`](policy-decisions.md) 为准。
+**权威范围**：一级架构以 [`../architecture.md`](../architecture.md) 为准；Branch 状态机以 [`branch-semantics.md`](branch-semantics.md) 为准；投机决策抽象以 [`../design-model.md`](../design-model.md) 与 [`policy-decisions.md`](policy-decisions.md) 为准。
 
 ## 视角映射
 
-`decisions.md`（Speculative Tree 视角）与 `speculation-decisions.md`（投机执行底座视角）描述同一个系统，跨视角关键术语对应如下：
+投机执行底座视角与 Speculative Tree 机制视角描述同一个系统，跨视角关键术语对应如下：
 
 | 底座视角 | Speculative Tree 视角 | 说明 |
 |---|---|---|

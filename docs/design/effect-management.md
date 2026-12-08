@@ -32,7 +32,7 @@ Runtime 以挂载实例 ID 强制隔离写入。Policy 的 `fs_write` 只作用�
 
 SNI 透传以握手声明的域名约束整条连接。方法条件或模拟注册项需要 HTTP/1.1 逐请求裁决时，代理解密 TLS 并检查 SNI 与 `Host` 一致。不可判定的请求按规则集最严上界裁决。规则收紧时关闭旧的透传隧道。
 
-Instrumentation 在向 Agent 交付输出前，按分支、动作和执行代次等待明确裁决。Policy 可查阅文件写入和网络访问观测，并选择 `Discard` 或 `Deliver`。`Deliver` 可附替换结果。规则绑定或晋升本身不能释放网络动作结果。详细契约见[执行期网络拦截与观测](../net-backend/net-intercept.md)。
+Instrumentation 在向 Agent 交付输出前，按分支、动作和执行代次等待明确裁决。Policy 可查阅文件写入和网络访问观测，并选择 `Discard` 或 `Deliver`。`Deliver` 可附替换结果。规则绑定或晋升本身不能释放网络动作结果。
 
 ## 5. 模拟、晋升与清理
 
@@ -42,4 +42,4 @@ Policy 决定处置动作和分支去向。Service Adapter 只声明可模拟的
 
 全量晋升先合入分支状态并绑定接收位置的规则，再交付已暂存的文件写入结果。每条写命令只运行一次。原先因执行前门控而等待的调用仍按接收位置的规则裁决。只有成为权威时才采用顶层 `effect`。部分接受继续使用原规则，写结果仍暂存。保留源环境时，后台连接适用该环境的当前规则。源环境合入另一个环境或被淘汰时，清理源环境的后台连接和受管进程。
 
-配置格式见 [Policy Decisions](policy-decisions.md)，后台实现状态见 [Runtime 接入指南](../development/runtime-adapter.md)。
+配置格式见 [Policy Decisions](policy-decisions.md)。
