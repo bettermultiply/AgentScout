@@ -16,7 +16,9 @@
 #define SOCKFS_MAGIC 0x534f434b
 #define ANON_INODE_FS_MAGIC 0x09041934
 #define DEVPTS_SUPER_MAGIC 0x1cd1
+#define S_IFMT 0170000
 #define S_IFCHR 0020000
+#define S_IFDIR 0040000
 
 // ia_valid bits from Linux include/linux/fs.h.
 #define ATTR_MODE      (1U << 0)
@@ -38,7 +40,7 @@ struct mount {
 } CORE;
 struct qstr { const unsigned char *name; unsigned int len; } CORE;
 struct super_block { unsigned long s_magic; } CORE;
-struct inode { struct super_block *i_sb; unsigned short i_mode; unsigned int i_rdev; } CORE;
+struct inode { struct super_block *i_sb; unsigned short i_mode; unsigned int i_rdev; unsigned long i_ino; } CORE;
 struct dentry { struct qstr d_name; struct inode *d_inode; } CORE;
 struct path { struct vfsmount *mnt; struct dentry *dentry; } CORE;
 struct file { struct path f_path; unsigned int f_flags, f_mode; } CORE;
@@ -62,11 +64,12 @@ struct path_scratch {
     char leaf_slack[PATH_BYTES];
 };
 struct cmd_state {
-    __u32 slot, record_writes, wrote, deny_killed, dropped, outside_denied;
+    __u32 slot, record_writes, record_reads, wrote, deny_killed, dropped, reads_dropped, outside_denied;
     __u64 cmd_id, first_epoch, block_epoch;
 };
+struct read_dedup_key { __u64 cgroup_id, mnt_id, ino; };
 
-enum { EVT_DENY_KILL = 1, EVT_FIRST_WRITE, EVT_FILE_WRITE, EVT_OUTSIDE_DENIED };
+enum { EVT_DENY_KILL = 1, EVT_FIRST_WRITE, EVT_FILE_WRITE, EVT_OUTSIDE_DENIED, EVT_FILE_READ, EVT_DIR_READ };
 enum { BLOCK = 2, DENY = 3 };
 enum { MOUNT_CHECK_NONE, MOUNT_CHECK_PATH, MOUNT_CHECK_BACKING };
 
@@ -96,7 +99,13 @@ struct {
     __type(key, int);
     __type(value, struct path_scratch);
 } path_scratch_map SEC(".maps");
-struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 1 << 20); } events_rb SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct read_dedup_key);
+    __type(value, __u8);
+} read_dedup_map SEC(".maps");
+struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 4 << 20); } events_rb SEC(".maps");
 
 static __always_inline struct mount *path_mount(const struct path *path)
 {
@@ -134,13 +143,17 @@ static __always_inline int kill_denied(void)
     return -EACCES;
 }
 
-static __always_inline int isolated(const struct policy *policy, const struct path *path)
+static __always_inline int isolated_mount(const struct policy *policy, __u64 mount)
 {
-    __u64 mount = mount_id(path);
     for (int i = 0; i < MAX_MOUNTS; i++)
         if (mount && policy->mounts[i] == mount)
             return 1;
     return 0;
+}
+
+static __always_inline int isolated(const struct policy *policy, const struct path *path)
+{
+    return isolated_mount(policy, mount_id(path));
 }
 
 static __always_inline int harmless_dentry(const struct dentry *dentry)
@@ -158,7 +171,7 @@ static __always_inline int harmless_dentry(const struct dentry *dentry)
             return 1;
     }
     unsigned int mode = BPF_CORE_READ(inode, i_mode);
-    if ((mode & 0170000) != S_IFCHR)
+    if ((mode & S_IFMT) != S_IFCHR)
         return 0;
     unsigned int rdev = BPF_CORE_READ(inode, i_rdev);
     unsigned int major = rdev >> 20;
@@ -299,6 +312,61 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
     write_paths(path, leaf, NULL, NULL, MOUNT_CHECK_PATH, allow_d_path)
 #define write_inode() write_paths(NULL, NULL, NULL, NULL, MOUNT_CHECK_NONE, 0)
 
+static __always_inline int record_read(struct file *file, struct dentry *dentry)
+{
+    __u64 id = bpf_get_current_cgroup_id();
+    struct cmd_state *cmd = bpf_map_lookup_elem(&cmd_state_map, &id);
+    if (!cmd || !cmd->record_reads)
+        return 0;
+    __u32 slot = cmd->slot;
+    __u32 zero = 0;
+    void *inner = bpf_map_lookup_elem(&env_policy_outer_map, &slot);
+    if (!inner)
+        return 0;
+    struct policy *policy = bpf_map_lookup_elem(inner, &zero);
+    if (!policy)
+        return 0;
+    struct task_struct *task = bpf_get_current_task_btf();
+    const struct cred *cred = BPF_CORE_READ(task, cred);
+    const struct cred *real_cred = BPF_CORE_READ(task, real_cred);
+    if (cred && real_cred && cred != real_cred)
+        return 0;
+    const struct path *path = __builtin_preserve_access_index(&file->f_path);
+    int mount_check = BPF_CORE_READ(file, f_mode) & FMODE_BACKING ? MOUNT_CHECK_BACKING : MOUNT_CHECK_PATH;
+    if (internal_mount(path, mount_check))
+        return 0;
+    __u64 mnt = mount_id(path);
+    if (!isolated_mount(policy, mnt))
+        return 0;
+    struct inode *inode = dentry ? BPF_CORE_READ(dentry, d_inode) : NULL;
+    if (!inode)
+        return 0;
+    __u64 ino = BPF_CORE_READ(inode, i_ino);
+    unsigned short mode = BPF_CORE_READ(inode, i_mode);
+    struct read_dedup_key key = { .cgroup_id = id, .mnt_id = mnt, .ino = ino };
+    if (cmd->record_reads == 1 && bpf_map_lookup_elem(&read_dedup_map, &key))
+        return 0;
+    struct path_scratch *scratch = bpf_task_storage_get(&path_scratch_map, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
+    if (!scratch) {
+        __sync_fetch_and_add(&cmd->reads_dropped, 1);
+        return 0;
+    }
+    struct event *event = &scratch->event;
+    __builtin_memset(event, 0, sizeof(*event));
+    event->cgroup_id = id;
+    event->epoch = policy->epoch;
+    event->kind = ((mode & S_IFMT) == S_IFDIR) ? EVT_DIR_READ : EVT_FILE_READ;
+    event->len = -1;
+    read_path(path, NULL, event);
+    if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0)) {
+        __sync_fetch_and_add(&cmd->reads_dropped, 1);
+    } else if (cmd->record_reads == 1) {
+        __u8 one = 1;
+        bpf_map_update_elem(&read_dedup_map, &key, &one, BPF_ANY);
+    }
+    return 0;
+}
+
 #define HOOK(name, ...) SEC("lsm/" #name) int BPF_PROG(name, __VA_ARGS__)
 #define CHAIN if (ret != 0) return ret
 
@@ -310,7 +378,7 @@ HOOK(file_open, struct file *file, int ret)
         return 0;
     unsigned int flags = BPF_CORE_READ(file, f_flags);
     if ((flags & 3) == 0 && !(flags & 01000))
-        return 0;
+        return record_read(file, dentry);
     int mount_check = BPF_CORE_READ(file, f_mode) & FMODE_BACKING ? MOUNT_CHECK_BACKING : MOUNT_CHECK_PATH;
     return write_paths(__builtin_preserve_access_index(&file->f_path), NULL, NULL, NULL,
                        mount_check, 1);

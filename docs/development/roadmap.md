@@ -21,7 +21,7 @@
 
 ## 当前实现差距
 
-- [可选分支指标](../design/policy-decisions.md#可选分支指标)已提供 `action_counts` 和 `action_writes`。工具语义目前仍依据工具名和 Bash 命令的粗略规则；已写文件路径覆盖文件系统后端的隔离挂载，并标记归属不完整的结果。详见 [FS 现状](../fs-backend/current-state.md#按动作记录已写文件路径)。
+- [可选分支指标](../design/policy-decisions.md#可选分支指标)已提供 `action_counts`、`action_writes` 和 `action_reads`。工具语义目前仍依据工具名和 Bash 命令的粗略规则；已读写文件路径覆盖文件系统后端的隔离挂载，并标记归属不完整的结果。详见 [FS 现状](../fs-backend/current-state.md#按动作记录已读写文件路径)。
 
 - `Yield` 与 `Salvage` 已接入按动作 ID 的部分文件提交和工具结果复用。可过继的候选在新 Chance 参与裁决；Pi 优先追加原生工具和模型消息。过继只改变树归属，尚不能将旧候选历史和环境安全地接到新权威前沿，因而暂不允许过继候选执行 Full `Promote`。
 

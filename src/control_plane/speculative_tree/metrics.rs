@@ -78,45 +78,31 @@ impl ActionCounts {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct ActionWrites {
-    by_action: Vec<WriteRecord>,
+struct ActionPaths {
+    by_action: Vec<PathRecord>,
     paths: BTreeSet<String>,
     truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct WriteRecord {
+struct PathRecord {
     action_id: String,
     paths: BTreeSet<String>,
     truncated: bool,
 }
 
-impl ActionWrites {
-    pub(super) fn record(&mut self, action_id: &str, name: &str, evidence: Option<&Value>) {
-        let writes = evidence.and_then(|e| e.get("action_writes"));
-        if writes.is_none()
-            && !matches!(
-                name,
-                "bash" | "exec" | "write" | "write_file" | "edit" | "replace_text"
-            )
-        {
-            return;
-        }
-        let mut truncated = writes
+impl ActionPaths {
+    fn record(&mut self, action_id: &str, evidence: Option<&Value>, allow_trailing_slash: bool) {
+        let mut truncated = evidence
             .and_then(|v| v["truncated"].as_bool())
             .unwrap_or(true);
         let mut paths = BTreeSet::new();
-        if let Some(entries) = writes.and_then(|v| v["paths"].as_array()) {
+        if let Some(entries) = evidence.and_then(|v| v["paths"].as_array()) {
             for entry in entries {
-                if let Some(path) = entry.as_str().filter(|path| {
-                    !path.contains('\0')
-                        && path.strip_prefix('/').is_some_and(|relative| {
-                            relative.is_empty()
-                                || relative
-                                    .split('/')
-                                    .all(|segment| !matches!(segment, "" | "." | ".."))
-                        })
-                }) {
+                if let Some(path) = entry
+                    .as_str()
+                    .filter(|path| valid_path(path, allow_trailing_slash))
+                {
                     paths.insert(path.to_owned());
                 } else {
                     truncated = true;
@@ -127,11 +113,88 @@ impl ActionWrites {
         }
         self.paths.extend(paths.iter().cloned());
         self.truncated |= truncated;
-        self.by_action.push(WriteRecord {
+        self.by_action.push(PathRecord {
             action_id: action_id.to_owned(),
             paths,
             truncated,
         });
+    }
+
+    fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>) -> Value {
+        let mut filtered = Vec::new();
+        let mut paths = BTreeSet::new();
+        let mut truncated = false;
+        for record in &self.by_action {
+            if action_ids.contains(record.action_id.as_str()) {
+                paths.extend(record.paths.iter().cloned());
+                truncated |= record.truncated;
+                filtered.push(record);
+            }
+        }
+        json!({
+            "by_action": filtered,
+            "paths": paths,
+            "truncated": truncated,
+        })
+    }
+}
+
+fn valid_path(path: &str, allow_trailing_slash: bool) -> bool {
+    let Some(relative) = path.strip_prefix('/') else {
+        return false;
+    };
+    let body = if allow_trailing_slash {
+        relative.strip_suffix('/').unwrap_or(relative)
+    } else {
+        relative
+    };
+    relative.is_empty()
+        || (!body.contains('\0') && body.split('/').all(|part| !matches!(part, "" | "." | "..")))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct ActionWrites(ActionPaths);
+
+impl ActionWrites {
+    pub(super) fn record(&mut self, action_id: &str, name: &str, evidence: Option<&Value>) {
+        let writes = evidence.and_then(|e| e.get("action_writes"));
+        if writes.is_some()
+            || matches!(
+                name,
+                "bash" | "exec" | "write" | "write_file" | "edit" | "replace_text"
+            )
+        {
+            self.0.record(action_id, writes, false);
+        }
+    }
+
+    pub(crate) fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>) -> Value {
+        self.0.slice_for_actions(action_ids)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub(super) struct ActionReads(ActionPaths);
+
+impl ActionReads {
+    pub(super) fn record(&mut self, action_id: &str, name: &str, evidence: Option<&Value>) {
+        let reads = evidence.and_then(|e| e.get("action_reads"));
+        if reads.is_some()
+            || matches!(
+                name,
+                "bash"
+                    | "exec"
+                    | "read"
+                    | "read_file"
+                    | "list_directory"
+                    | "stat_path"
+                    | "resolve_path"
+            )
+        {
+            self.0.record(action_id, reads, true);
+        }
     }
 }
 
@@ -523,6 +586,19 @@ impl BranchProgress {
 
     pub(crate) fn action_writes_json(&self) -> Value {
         json!(self.action_writes.as_deref().unwrap_or(&ActionWrites::default()))
+    }
+
+    pub(crate) fn action_writes_for_actions(
+        &self,
+        action_ids: &std::collections::HashSet<&str>,
+    ) -> Option<Value> {
+        self.action_writes
+            .as_deref()
+            .map(|writes| writes.slice_for_actions(action_ids))
+    }
+
+    pub(crate) fn action_reads_json(&self) -> Value {
+        json!(self.action_reads.as_deref().unwrap_or(&ActionReads::default()))
     }
 
     pub(crate) fn action_net_accesses_json(&self) -> Value {

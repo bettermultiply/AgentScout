@@ -148,7 +148,8 @@ impl Instance {
         cmd_id: u64,
         path: PathBuf,
         bg: PathBuf,
-        record: bool,
+        record_writes: bool,
+        record_reads: u32,
         cancel: CancelHandle,
         deadline: Option<Instant>,
     ) -> io::Result<Command<'_>> {
@@ -173,8 +174,10 @@ impl Instance {
             let mut state: CmdState = unsafe { std::mem::zeroed() };
             state.cmd_id = cmd_id;
             state.slot = env.slot;
-            state.record_writes = u32::from(record);
+            state.record_writes = u32::from(record_writes);
+            state.record_reads = record_reads;
             lsm::update(active.maps.command, &key, &state, 1)?;
+            let record_reads = record_reads != 0;
             commands.insert(
                 key,
                 RunningCommand {
@@ -188,8 +191,10 @@ impl Instance {
                     notified: false,
                     killed: false,
                     writes: Default::default(),
+                    reads: Default::default(),
                     outside_path: None,
-                    record,
+                    record: record_writes,
+                    record_reads,
                 },
             );
             Ok(Command {
@@ -197,7 +202,8 @@ impl Instance {
                 key,
                 path: path.clone(),
                 bg,
-                record,
+                record: record_writes,
+                record_reads,
             })
         };
         let saved = path.clone();
@@ -240,9 +246,11 @@ impl Envs {
 struct CmdState {
     slot: u32,
     record_writes: u32,
+    record_reads: u32,
     wrote: u32,
     deny_killed: u32,
     dropped: u32,
+    reads_dropped: u32,
     outside_denied: u32,
     cmd_id: u64,
     first_epoch: u64,
@@ -282,8 +290,10 @@ struct RunningCommand {
     notified: bool,
     killed: bool,
     writes: ringbuf::CommandWrites,
+    reads: ringbuf::CommandReads,
     outside_path: Option<PathBuf>,
     record: bool,
+    record_reads: bool,
 }
 impl RunningCommand {
     fn kill(&mut self) {
@@ -348,6 +358,11 @@ impl Active {
                         }
                         ringbuf::EVT_OUTSIDE_DENIED => command.outside_path = event.path(),
                         ringbuf::EVT_FILE_WRITE => command.writes.record(event),
+                        ringbuf::EVT_FILE_READ | ringbuf::EVT_DIR_READ => {
+                            if command.record_reads {
+                                command.reads.record(event);
+                            }
+                        }
                         _ => (),
                     }
                 }
@@ -452,6 +467,7 @@ pub(in super::super) struct Command<'a> {
     path: PathBuf,
     bg: PathBuf,
     record: bool,
+    record_reads: bool,
 }
 impl Command<'_> {
     pub fn finish(
@@ -537,6 +553,13 @@ impl Command<'_> {
             }
             if self.record {
                 message.meta["action_writes"] = json!({"paths": command.writes.paths().collect::<Vec<_>>(), "truncated": command.writes.truncated || state.dropped != 0 || !drained});
+            }
+            if self.record_reads {
+                message.meta["action_reads"] = json!({
+                    "paths": command.reads.paths().collect::<Vec<_>>(),
+                    "truncated": command.reads.truncated || state.reads_dropped != 0 || !drained,
+                    "dropped": state.reads_dropped,
+                });
             }
         }
         maps.remove_command(self.key)?;

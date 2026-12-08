@@ -10,6 +10,7 @@ import {
     formatToolActionResult,
     mergeReusedContent,
     validateBashSplit,
+    READ_OPERATIONS,
     WRITE_OPERATIONS,
     type ProductDriver,
 } from '../core/index.ts';
@@ -418,18 +419,20 @@ const managedExecution = {
         const [branch, operation, name] = args;
         const run = () => toolContext(branch, operation, () => ascProxy.operation(...args));
         const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
-        if (!watchWrites && name !== 'exec') return run();
-        let writes, accesses;
+        const watchReads = process.env.ASCOUT_ACTION_READS === '1' && READ_OPERATIONS.has(name);
+        if (!watchWrites && !watchReads && name !== 'exec') return run();
+        let writes, reads, accesses;
         try {
             const result = await run();
             writes = result?.action_writes;
+            reads = result?.action_reads;
             accesses = result?.action_net_accesses;
             return result;
         } catch (error) {
             accesses = error?.action_net_accesses;
             throw error;
         } finally {
-            executionResults.recordOperation(branch, operation, watchWrites, writes, accesses);
+            executionResults.recordOperation(branch, operation, watchWrites, writes, accesses, watchReads, reads);
         }
     },
 };

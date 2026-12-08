@@ -311,13 +311,14 @@ export class AscProxy {
             const boundary = event.filesystem_boundary;
             const restriction = boundary && `Filesystem write outside the isolated mounts${boundary.path ? ` at ${JSON.stringify(boundary.path)}` : ''}`;
             if (environmentOperation) {
-                const {value, exit_code, subcommands, subcommands_truncated, action_writes, action_net_accesses} = event;
+                const {value, exit_code, subcommands, subcommands_truncated, action_writes, action_reads, action_net_accesses} = event;
                 const metrics = {
                     ...(action_writes === undefined ? {} : {action_writes}),
+                    ...(action_reads === undefined ? {} : {action_reads}),
                     ...(action_net_accesses === undefined ? {} : {action_net_accesses}),
                 };
-                if (event.body_kind === 'file_bytes' && body !== undefined) return {value: {...value, bytes: body}};
-                if (event.body_kind === 'json_value' && body !== undefined) return {value: JSON.parse(body.toString('utf8'))};
+                if (event.body_kind === 'file_bytes' && body !== undefined) return {value: {...value, bytes: body}, ...metrics};
+                if (event.body_kind === 'json_value' && body !== undefined) return {value: JSON.parse(body.toString('utf8')), ...metrics};
                 if (event.body_kind !== undefined || body !== undefined) throw Error('Invalid environment result body');
                 if (exit_code !== undefined) return {
                     exit_code,

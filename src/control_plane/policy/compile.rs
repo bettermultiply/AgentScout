@@ -502,6 +502,7 @@ pub(super) struct Definition {
 pub enum PolicyMetric {
     ActionCounts,
     ActionWrites,
+    ActionReads,
     ActionNetAccesses,
     ToolLatency,
     InferenceLoad,
@@ -1312,6 +1313,7 @@ impl PolicyEngine {
                         let metric = match ContextField::parse_input(input) {
                             Some(ContextField::ActionCounts) => Some(PolicyMetric::ActionCounts),
                             Some(ContextField::ActionWrites) => Some(PolicyMetric::ActionWrites),
+                            Some(ContextField::ActionReads) => Some(PolicyMetric::ActionReads),
                             Some(ContextField::ActionNetAccesses) => Some(PolicyMetric::ActionNetAccesses),
                             Some(ContextField::ToolLatency) => Some(PolicyMetric::ToolLatency),
                             Some(ContextField::InferenceLoad) => Some(PolicyMetric::InferenceLoad),

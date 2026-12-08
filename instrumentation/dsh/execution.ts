@@ -6,7 +6,7 @@ import { join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-agent';
-import { WRITE_OPERATIONS, createToolEvidenceTracker, type ActionNetAccesses, type ActionWrites } from '../core/tool-lifecycle.ts';
+import { READ_OPERATIONS, WRITE_OPERATIONS, createToolEvidenceTracker, type ActionNetAccesses, type ActionReads, type ActionWrites } from '../core/tool-lifecycle.ts';
 import type { AscProxy } from '../core/asc-proxy.ts';
 import type { dshModules } from './installation.ts';
 
@@ -52,19 +52,22 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
     }, signal, output);
     const execute = () => scope?.branch === branch.id ? toolContext(branch.id, scope.action, run) : run();
     const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
-    if (scope?.branch !== branch.id || (!watchWrites && name !== 'exec')) return execute();
+    const watchReads = process.env.ASCOUT_ACTION_READS === '1' && READ_OPERATIONS.has(name);
+    if (scope?.branch !== branch.id || (!watchWrites && !watchReads && name !== 'exec')) return execute();
     let writes: Partial<ActionWrites> | undefined;
+    let reads: Partial<ActionReads> | undefined;
     let accesses: ActionNetAccesses | undefined;
     try {
-        const result = await execute() as { action_writes?: Partial<ActionWrites>; action_net_accesses?: ActionNetAccesses } | undefined;
+        const result = await execute() as { action_writes?: Partial<ActionWrites>; action_reads?: Partial<ActionReads>; action_net_accesses?: ActionNetAccesses } | undefined;
         writes = result?.action_writes;
+        reads = result?.action_reads;
         accesses = result?.action_net_accesses;
         return result;
     } catch (error) {
         accesses = (error as { action_net_accesses?: ActionNetAccesses } | undefined)?.action_net_accesses;
         throw error;
     } finally {
-        executionEvidence.recordOperation(branch.id, scope.action, watchWrites, writes, accesses);
+        executionEvidence.recordOperation(branch.id, scope.action, watchWrites, writes, accesses, watchReads, reads);
     }
 }
 

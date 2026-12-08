@@ -33,10 +33,12 @@ OverlayFS 的 backing 文件访问和内核内部代理由外层 VFS 操作代�
 
 启用实时拦截需要 BPF LSM、cgroup v2、bpffs，以及内核向生产路径钩子开放 `bpf_d_path`。挂载 ID 兼容路径适用于 Linux 5.14 起的内核，完整挂接仍取决于 helper 支持。15 个生产钩子全部加载、挂接、固定并启动事件处理后，后端才声明 `fs_intercept = true`。能力不可用时，控制面通过 `EffectGate` 门控要求实时文件限制的调用。
 
-## 结果与已写文件路径
+## 结果与已读写文件路径
 
 命令输出全量缓冲。`block` 下，已写入的终态带 `effect_write_held { domain, rule_epoch }`。Instrumentation 暂存输出和终态，并向控制面报告分支暂停。控制面确认全量晋升后释放原结果，命令只执行一次。淘汰丢弃结果。`deny` 下，Runtime 返回 `policy_deny`，Runtime Proxy 以 `permission_denied` 交付。区外拒写可附 `filesystem_boundary` 及首次拒绝路径。
 
 首次写信号以环境和动作 ID 去重，表示内核授予首次写许可。实际文件变化和持久化状态通过后续结果确认。启用 `action_writes` 时，`EVT_FILE_WRITE` 和首次写事件中的路径按命令聚合，输出沙箱内规范化绝对路径，例如 `/app/effect.txt.bak`。结果包含各隔离挂载的路径并排序去重。路径无法取得、事件丢失或超过容量时标记 `truncated`。
 
-结构化工具在 holder 内以同一规则表检查实际写入目标。`block` 下成功发生写入时标记暂存结果，例如 `replace_text` 产生改动。结构化工具直接记录修改后的目标路径。未启用 BPF 时，`exec` 的已写文件路径可通过 `inotify` 观察隔离挂载的 OverlayFS upper 获得。
+启用 `action_reads` 时，`file_open` 的只读分支先经 `isolated()` 过滤非隔离挂载（跳过 `/usr`、`/lib` 等只读系统目录），再以 `(cgroup_id, mnt_id, ino)` 经 `BPF_MAP_TYPE_LRU_HASH`（65536 项）在内核去重，经 4 MiB ringbuf 上报 `EVT_FILE_READ` 与 `EVT_DIR_READ`。用户态 `CommandReads` 对目录与折叠前缀统一保留尾部 `/`（根目录为 `"/"`），单目录达到 64 条或在容量压力下按最深满足阈值的非根目录自动折叠，防止大树遍历截断。未启用 BPF 时，`exec` 的 `action_reads` 保守回退为 `{"paths": [], "truncated": true}`。
+
+结构化工具在 holder 内以同一规则表检查实际写入目标。`block` 下成功发生写入时标记暂存结果，例如 `replace_text` 产生改动。结构化工具直接记录修改后的目标路径，并在启用 `action_reads` 时记录 `read_file`、`list_directory`、`stat_path` 和 `resolve_path` 的规范化路径（目录附尾部 `/`）。未启用 BPF 时，`exec` 的已写文件路径可通过 `inotify` 观察隔离挂载的 OverlayFS upper 获得。

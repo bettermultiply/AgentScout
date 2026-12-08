@@ -344,6 +344,7 @@ pub(super) fn validate_data(
                 | ContextField::SemanticFacts
                 | ContextField::ActionCounts
                 | ContextField::ActionWrites
+                | ContextField::ActionReads
                 | ContextField::ActionNetAccesses
                 | ContextField::ToolLatency
                 | ContextField::InferenceLoad
