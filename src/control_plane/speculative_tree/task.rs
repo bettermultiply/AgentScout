@@ -52,7 +52,7 @@ enum Materialization {
     #[default]
     Pending,
     InFlight,
-    Received(Result<OperationResult, String>),
+    Received(Box<Result<OperationResult, String>>),
     Failed,
 }
 
@@ -262,8 +262,9 @@ impl SpeculativeTree {
             self.pending_records
                 .push(json!({"message":"materialization_started","branch_id":authority}));
         } else {
-            *phase =
-                Materialization::Received(Err("authority Branch or Environment missing".into()));
+            *phase = Materialization::Received(Box::new(Err(
+                "authority Branch or Environment missing".into(),
+            )));
         }
         environment
     }
@@ -274,7 +275,7 @@ impl SpeculativeTree {
             ..
         }) = self.task.finishing_mut()
         {
-            *phase = Materialization::Received(result);
+            *phase = Materialization::Received(Box::new(result));
         }
     }
 
@@ -302,7 +303,7 @@ impl SpeculativeTree {
             unreachable!()
         };
         let authority = &self.authority_branch_id;
-        match result {
+        match *result {
             Ok(result) => {
                 let (exit, status) = match end {
                     TaskEnd::Completed => (false, if failed { "failed" } else { "succeeded" }),

@@ -649,7 +649,7 @@ impl BaseRuntime {
                 Err(mut error) => {
                     outputs.extend(normalize_outputs(
                         &connection.id,
-                        error.outputs.drain(..).collect(),
+                        std::mem::take(&mut error.outputs),
                     ));
                     error.message = format!(
                         "Backend {} failed during {:?}: {}",
@@ -899,16 +899,13 @@ impl BaseRuntime {
         if failed.is_empty() {
             Ok(())
         } else {
-            Err(BackendError {
-                created_environment_id: None,
-                message: format!("Runtime cleanup partially failed: {}", messages.join("; ")),
-                cancelled: false,
-                error_category: "backend_error".into(),
-                completed,
-                remaining: Vec::new(),
-                cleanup_failures: messages,
-                outputs: Vec::new(),
-            })
+            let mut error = BackendError::new(format!(
+                "Runtime cleanup partially failed: {}",
+                messages.join("; ")
+            ))
+            .with_completed(completed);
+            error.cleanup_failures = messages;
+            Err(error)
         }
     }
 

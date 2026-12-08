@@ -488,7 +488,7 @@ pub enum EventPayload {
         operation: Operation,
     },
     OperationFinished {
-        result: OperationResult,
+        result: Box<OperationResult>,
     },
     EnvironmentStateChanged {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,7 +516,7 @@ pub enum AdapterMessage {
         request_id: String,
         reason: String,
     },
-    Result(OperationResult),
+    Result(Box<OperationResult>),
     Event(Event),
 }
 

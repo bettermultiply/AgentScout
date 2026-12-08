@@ -296,7 +296,7 @@ impl ControlSession {
                                 .0
                                 .lock()
                                 .unwrap()
-                                .insert(result.request_id.clone(), result);
+                                .insert(result.request_id.clone(), *result);
                             results.1.notify_all();
                             if let Some(wake) = event_waker.lock().unwrap().as_ref() {
                                 wake();
@@ -522,7 +522,7 @@ mod tests {
                         "status":"completed", "can_accept_operations":true,
                         "follow_up":[], "resources":[], "remaining":[]
                     })).unwrap();
-                    transport::write_message(&mut peer, &AdapterMessage::Result(result)).unwrap();
+                    transport::write_message(&mut peer, &AdapterMessage::Result(Box::new(result))).unwrap();
                 }
             });
             let accepted = session.accept_then_resume("target", Operation::AcceptEnvironment {

@@ -331,13 +331,17 @@ def finish(data, *, policy_config, capabilities):
         let py = "{file: decisions.py, function: decide}";
 
         // Rule 1: launch: absent conflicts with exact match and match.outcome, but allows plain Python match.
-        let err = compile(&format!(
-            "  - name: r1\n    admit: {{include: [{{kind: model_inference}}]}}\n    launch: absent\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {{exact: tool_calls}}\n"
-        )).unwrap_err().to_string();
+        let err = compile(
+            "  - name: r1\n    admit: {include: [{kind: model_inference}]}\n    launch: absent\n    predict: {draft: {thinking: low}}\n    extent: {max_steps: 1}\n    match: {exact: tool_calls}\n",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("r1") && err.contains("launch: absent"), "{err}");
-        let err = compile(&format!(
-            "  - name: r1_out\n    admit: {{include: [{{kind: tool}}]}}\n    launch: absent\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {{file: decisions.py, function: decide, outcome: tool_output}}\n"
-        )).unwrap_err().to_string();
+        let err = compile(
+            "  - name: r1_out\n    admit: {include: [{kind: tool}]}\n    launch: absent\n    predict: {draft: {thinking: low}}\n    extent: {max_steps: 1}\n    match: {file: decisions.py, function: decide, outcome: tool_output}\n",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("r1_out") && err.contains("match.outcome"), "{err}");
         compile(&format!(
             "  - name: r1_ok\n    admit: {{include: [{{kind: tool}}]}}\n    launch: absent\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n"

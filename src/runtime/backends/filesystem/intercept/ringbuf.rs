@@ -153,10 +153,10 @@ impl CommandReads {
             .into_iter()
             .filter(|(_, (_, count))| *count >= READ_FOLD_THRESHOLD)
             .max_by_key(|&(dir, (depth, count))| (depth, count, dir));
-        let Some((dir, _)) = candidate else {
+        let Some(dir) = candidate.map(|(dir, _)| dir.to_owned()) else {
             return false;
         };
-        self.fold_dir(&dir.to_owned());
+        self.fold_dir(&dir);
         true
     }
 }

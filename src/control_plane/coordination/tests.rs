@@ -1240,7 +1240,7 @@ fn branch_cannot_be_archived_while_its_environment_is_still_being_created() {
         _ => unreachable!(),
     };
     tree.schedule(
-        ControlOperation::Establish(command),
+        ControlOperation::Establish(Box::new(command)),
         &mut ControlActions::default(),
     );
     let cleanup = tree.begin_cleanup(&child).unwrap();
@@ -1274,7 +1274,7 @@ fn cancelled_creation_keeps_late_resource_for_cleanup() {
     let AgentCommand::StartCandidate { branch_id: child, .. } = &command else { unreachable!() };
     let child = child.clone();
     let mut scheduled = ControlActions::default();
-    tree.schedule(ControlOperation::Establish(command), &mut scheduled);
+    tree.schedule(ControlOperation::Establish(Box::new(command)), &mut scheduled);
     let mut session = session::Session::new();
     session
         .request(
@@ -1362,7 +1362,7 @@ fn failed_creation_preserves_runtime_identity_without_starting_candidate() {
         _ => unreachable!(),
     };
     let mut scheduled = ControlActions::default();
-    tree.schedule(ControlOperation::Establish(command), &mut scheduled);
+    tree.schedule(ControlOperation::Establish(Box::new(command)), &mut scheduled);
     let actions = tree
         .complete_work(
             scheduled.operations[0].0,
@@ -1453,7 +1453,7 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
                         output: None,
                         filesystem: None,
                     };
-                    transport::write_message(&mut stream, &AdapterMessage::Result(result)).unwrap();
+                    transport::write_message(&mut stream, &AdapterMessage::Result(Box::new(result))).unwrap();
                 }
                 None => break,
             }
@@ -1465,13 +1465,13 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
         ..RuntimeCapabilities::default()
     };
     let mut scheduled = ControlActions::default();
-    tree.schedule(ControlOperation::Establish(command.clone()), &mut scheduled);
+    tree.schedule(ControlOperation::Establish(Box::new(command.clone())), &mut scheduled);
     assert!(tree.branches[&child].environment_id.is_none());
     let operation = SpeculationCoordinator::prepare(
         &tree,
         &policy,
         &capabilities,
-        &ControlOperation::Establish(command),
+        &ControlOperation::Establish(Box::new(command)),
     )
     .unwrap();
     let result = SpeculationCoordinator::default()

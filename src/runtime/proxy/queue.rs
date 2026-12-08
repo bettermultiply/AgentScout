@@ -161,12 +161,12 @@ impl Queue {
             environment_id: result.environment_id.clone(),
             request_id: Some(request.request_id.clone()),
             payload: EventPayload::OperationFinished {
-                result: result.clone(),
+                result: Box::new(result.clone()),
             },
         })) {
             eprintln!("adapter: failed to send operation-finished event: {error}");
         }
-        if let Err(error) = shared.out.send(AdapterMessage::Result(result)) {
+        if let Err(error) = shared.out.send(AdapterMessage::Result(Box::new(result))) {
             eprintln!("adapter: failed to send operation result: {error}");
         }
     }

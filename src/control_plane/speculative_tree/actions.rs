@@ -65,7 +65,7 @@ pub enum ControlOperation {
     Launch(ToolPending),
     Mark(ToolPending),
     ReleaseMark(String, String),
-    Establish(AgentCommand),
+    Establish(Box<AgentCommand>),
     Validate(String),
     Dispose(String, String),
     SuspendAcceptance(String),
@@ -78,7 +78,7 @@ pub enum ControlOperation {
 impl ControlOperation {
     pub fn references(&self, branch: &str) -> bool {
         self.branch() == Some(branch)
-            || matches!(self, Self::Establish(AgentCommand::StartCandidate {parent_branch_id, ..}) if parent_branch_id == branch)
+            || matches!(self, Self::Establish(command) if matches!(command.as_ref(), AgentCommand::StartCandidate { parent_branch_id, .. } if parent_branch_id == branch))
     }
 
     pub fn branch(&self) -> Option<&str> {
@@ -739,13 +739,13 @@ impl SpeculativeTree {
                 self.complete_rebalance(result, &mut actions)?;
             }
             ControlOperation::Establish(command) => {
-                let AgentCommand::StartCandidate { branch_id, .. } = &command else {
+                let AgentCommand::StartCandidate { branch_id, .. } = command.as_ref() else {
                     return Err(io::Error::other(
                         "establishment work is missing a StartCandidate command",
                     ));
                 };
                 let branch = branch_id.clone();
-                self.complete_establish(command, result, &mut actions, &branch)?;
+                self.complete_establish(*command, result, &mut actions, &branch)?;
             }
             ControlOperation::Validate(candidate) => {
                 self.complete_validate(id, candidate, None, result, &mut actions)?;
@@ -1308,7 +1308,7 @@ impl SpeculativeTree {
         let prediction = self.branch_proposal(branch).ok_or_else(|| invalid_input("missing Proposal"))?.payload.clone().unwrap_or(Value::Null);
         let command = self.candidate_start_command(branch, prediction)?;
         self.record_runtime_state(branch, RuntimeExecutionState::EnvironmentRequested)?;
-        self.schedule(ControlOperation::Establish(command), actions);
+        self.schedule(ControlOperation::Establish(Box::new(command)), actions);
         Ok(())
     }
 
