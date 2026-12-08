@@ -10,6 +10,7 @@ import json
 import posixpath
 import re
 import shlex
+from collections import Counter
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from fractions import Fraction
@@ -688,9 +689,10 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
         if notice is None or notice.endswith('\n' + key[-1]):
             known_outputs.add(key)
         else:
-            lines = notice.splitlines()
-            facts = [fact for fact in facts if lines.count(fact[2]) == 1
-                     and sum(other[2] == fact[2] for other in facts) == 1]
+            line_counts = Counter(notice.splitlines())
+            fact_counts = Counter(fact[2] for fact in facts)
+            facts = [fact for fact in facts
+                     if line_counts.get(fact[2], 0) == 1 and fact_counts[fact[2]] == 1]
         known_lines.update(facts)
         started = entry.get('started_at_ms')
         if not authority_summaries and notice is None and not entry.get('source_branch_id') and (

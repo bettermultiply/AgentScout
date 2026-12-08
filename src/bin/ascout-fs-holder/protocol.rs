@@ -1,7 +1,7 @@
 use ascout::runtime::backends::filesystem::intercept::rules::CompiledPolicy;
 use ascout::runtime::{bash_observation::BashObservation, environment, execution_wire::Body};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsRawFd, RawFd};
@@ -105,11 +105,15 @@ fn serve_requests(spool_directory: PathBuf, mut receive: impl FnMut() -> io::Res
             thread::sleep(Duration::from_millis(100));
             let writers = reaper.writers.lock().unwrap();
             if writers.spawning != 0 { continue; }
-            let me = std::process::id() as i32;
-            for (pid, (parent, state)) in processes() {
-                if parent == me && state == b'Z' && !writers.pids.contains(&pid) {
-                    unsafe {
-                        libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+            if writers.pids.is_empty() {
+                while unsafe { libc::waitpid(-1, std::ptr::null_mut(), libc::WNOHANG) } > 0 {}
+            } else {
+                let me = std::process::id() as i32;
+                for (pid, (parent, state)) in processes() {
+                    if parent == me && state == b'Z' && !writers.pids.contains(&pid) {
+                        unsafe {
+                            libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG);
+                        }
                     }
                 }
             }
@@ -582,53 +586,88 @@ fn range(offset: u64, limit: u64, has_more: bool, truncated: bool) -> Value {
     json!({"value":{"actual_range":{"offset":offset,"limit":limit},"has_more":has_more,"truncated":truncated},"body_kind":"file_bytes"})
 }
 
+fn read_proc_stat(pid: i32) -> Option<(i32, u8)> {
+    let mut file = File::open(format!("/proc/{pid}/stat")).ok()?;
+    let mut buf = [0u8; 512];
+    let n = file.read(&mut buf).ok()?;
+    let stat = &buf[..n];
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let mut fields = stat[close + 1..]
+        .split(|b| b.is_ascii_whitespace())
+        .filter(|v| !v.is_empty());
+    let state = *fields.next()?.first()?;
+    let ppid = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    Some((ppid, state))
+}
+
+fn cgroup_procs_path() -> Option<PathBuf> {
+    let membership = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let relative = membership.lines().find_map(|line| line.strip_prefix("0::"))?;
+    let trimmed = relative.trim_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = Path::new("/sys/fs/cgroup").join(trimmed).join("cgroup.procs");
+    path.is_file().then_some(path)
+}
+
 fn processes() -> HashMap<i32, (i32, u8)> {
+    if let Some(procs_path) = cgroup_procs_path()
+        && let Ok(contents) = fs::read_to_string(procs_path)
+    {
+        return contents
+            .split_ascii_whitespace()
+            .filter_map(|tok| tok.parse::<i32>().ok())
+            .filter_map(|pid| read_proc_stat(pid).map(|info| (pid, info)))
+            .collect();
+    }
     let Ok(entries) = fs::read_dir("/proc") else {
         return HashMap::new();
     };
     entries
         .flatten()
         .filter_map(|entry| {
-            let pid = entry.file_name().to_str()?.parse().ok()?;
-            let stat = fs::read(entry.path().join("stat")).ok()?;
-            let close = stat.iter().rposition(|&b| b == b')')?;
-            let mut fields = stat[close + 1..]
-                .split(|b| b.is_ascii_whitespace())
-                .filter(|v| !v.is_empty());
-            let state = *fields.next()?.first()?;
-            let ppid = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-            Some((pid, (ppid, state)))
+            let pid: i32 = entry.file_name().to_str()?.parse().ok()?;
+            read_proc_stat(pid).map(|info| (pid, info))
         })
         .collect()
+}
+
+fn owned_writers_from_map(me: i32, processes: &HashMap<i32, (i32, u8)>) -> Vec<i32> {
+    // In the holder's PID namespace every other live process belongs to it. Do not
+    // infer ancestry from a /proc scan that can race a child's reparenting to PID 1.
+    if me == 1 {
+        return processes
+            .iter()
+            .filter_map(|(&pid, &(_, state))| (pid != me && state != b'Z').then_some(pid))
+            .collect();
+    }
+    let mut children: HashMap<i32, Vec<i32>> = HashMap::new();
+    for (&pid, &(ppid, _)) in processes {
+        children.entry(ppid).or_default().push(pid);
+    }
+    let mut visited = HashSet::from([me]);
+    let mut queue = VecDeque::from([me]);
+    let mut result = Vec::new();
+    while let Some(parent) = queue.pop_front() {
+        if let Some(kids) = children.get(&parent) {
+            for &kid in kids {
+                if visited.insert(kid) {
+                    queue.push_back(kid);
+                    if processes.get(&kid).is_some_and(|&(_, state)| state != b'Z') {
+                        result.push(kid);
+                    }
+                }
+            }
+        }
+    }
+    result
 }
 
 fn owned_writers() -> Vec<i32> {
     let me = std::process::id() as i32;
     let processes = processes();
-    // In the holder's PID namespace every other live process belongs to it. Do not
-    // infer ancestry from a /proc scan that can race a child's reparenting to PID 1.
-    if me == 1 {
-        return processes
-            .into_iter()
-            .filter_map(|(pid, (_, state))| (pid != me && state != b'Z').then_some(pid))
-            .collect();
-    }
-    let mut owned = HashSet::from([me]);
-    loop {
-        let found: Vec<_> = processes
-            .iter()
-            .filter(|(pid, (ppid, _))| owned.contains(ppid) && !owned.contains(pid))
-            .map(|(&pid, _)| pid)
-            .collect();
-        if found.is_empty() {
-            break;
-        }
-        owned.extend(found);
-    }
-    owned
-        .into_iter()
-        .filter(|pid| *pid != me && processes[pid].1 != b'Z')
-        .collect()
+    owned_writers_from_map(me, &processes)
 }
 
 fn client_closed(socket: &UnixStream) -> bool {
@@ -797,4 +836,74 @@ fn collect_output(
         }
     }
     Ok((fds.map(|fd| fd.fd >= 0), truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_writers_from_map_collects_descendants_and_excludes_zombies() {
+        let mut procs = HashMap::new();
+        procs.insert(10, (1, b'S'));
+        procs.insert(20, (10, b'S'));
+        procs.insert(21, (10, b'Z'));
+        procs.insert(30, (20, b'R'));
+        procs.insert(99, (1, b'S'));
+
+        let mut writers = owned_writers_from_map(10, &procs);
+        writers.sort_unstable();
+        assert_eq!(writers, vec![20, 30]);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_owned_writers_tree_traversal() {
+        let mut procs = HashMap::new();
+        // 5000 unrelated host processes + a 40-deep descendant chain under me=100.
+        for pid in 1000..6000 {
+            procs.insert(pid, (1, b'S'));
+        }
+        procs.insert(100, (1, b'S'));
+        let mut parent = 100;
+        for pid in 101..141 {
+            procs.insert(pid, (parent, b'S'));
+            parent = pid;
+        }
+
+        // Legacy O(depth * N) scan
+        let t0 = std::time::Instant::now();
+        let mut legacy_sum = 0usize;
+        for _ in 0..100 {
+            let mut owned = HashSet::from([100]);
+            loop {
+                let found: Vec<_> = procs
+                    .iter()
+                    .filter(|(pid, (ppid, _))| owned.contains(ppid) && !owned.contains(pid))
+                    .map(|(&pid, _)| pid)
+                    .collect();
+                if found.is_empty() {
+                    break;
+                }
+                owned.extend(found);
+            }
+            legacy_sum += owned.len();
+        }
+        let legacy_us = t0.elapsed().as_micros();
+
+        // New O(N) adjacency-list BFS
+        let t1 = std::time::Instant::now();
+        let mut fast_sum = 0usize;
+        for _ in 0..100 {
+            fast_sum += owned_writers_from_map(100, &procs).len() + 1;
+        }
+        let fast_us = t1.elapsed().as_micros();
+        assert_eq!(legacy_sum, fast_sum);
+        println!(
+            "owned_writers_from_map legacy={} us, fast={} us, speedup={:.1}x",
+            legacy_us,
+            fast_us,
+            legacy_us as f64 / fast_us.max(1) as f64
+        );
+    }
 }
