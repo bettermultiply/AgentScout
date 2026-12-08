@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use super::cgroup::{sanitize, wait_frozen};
+use std::time::Duration;
+
+use crate::runtime::process::cgroup::{self, sanitize};
 use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,7 +38,7 @@ impl Processes {
                     .cgroup_path
                     .ok_or_else(|| BackendError::new("process has no cgroup path"))?;
                 fs::write(path.join("cgroup.freeze"), "1").map_err(error)?;
-                if let Err(value) = wait_frozen(&path) {
+                if let Err(value) = cgroup::wait_frozen(&path, Duration::from_secs(1)).map_err(error) {
                     let _ = fs::write(path.join("cgroup.freeze"), "0");
                     return Err(value);
                 }
@@ -145,7 +147,7 @@ impl Processes {
         if let Some(root) = &self.cgroup_root {
             let path = root.join(sanitize(environment_id));
             if path.join("cgroup.kill").exists() {
-                crate::runtime::process::cgroup::remove_tree(&path).map_err(error)?;
+                cgroup::remove_tree(&path).map_err(error)?;
             } else {
                 for leaf in ["holder", "cmds", "bg", ""] {
                     match fs::remove_dir(path.join(leaf)) {

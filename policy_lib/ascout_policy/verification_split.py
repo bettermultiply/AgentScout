@@ -2,7 +2,7 @@
 
 import re
 
-from .shell_observations import _RESERVED, _TOKEN
+from .shell_parse import SHELL_RESERVED as _RESERVED, SHELL_TOKEN_RE as _TOKEN
 from .verification import is_verification_command
 
 # Match complete literal words, including quoted and escaped arguments. Reject

@@ -1,11 +1,7 @@
 import { isPromotionAccepted, type BranchState, type ChanceState, type TaskState } from '../fold'
 import { groupBranchCalls, pairCalls, requiredStart, type CallGroup, type CallUnit } from './calls'
 import { DEFAULT_TUNING, FIXED_GEOMETRY, ranged, type TreeTuning } from './tuning'
-import { placeForks } from './forkSide'
-import { makeWidthAt } from './widthProfile'
-import { startLead } from './startLead'
-import { placeStems } from './stemPlacement'
-import { ordinaryOutline } from './ordinaryOutline'
+import { makeWidthAt, ordinaryOutline, placeForks, placeStems, startLead } from './layoutHelpers'
 import { ellipseSides, sectionSides, outlineCurves, type ClosedPath, type Cubic } from '../geometry/curves'
 import { connectionSide, connectSides, type ConnectionSides } from '../geometry/connection'
 

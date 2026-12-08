@@ -297,7 +297,7 @@ def _words(command):
 
 
 def _bash_commands(command):
-    from ascout_policy.info_match import _shell_tokens
+    from ascout_policy.shell_parse import iter_shell_tokens as _shell_tokens
 
     if not isinstance(command, str):
         return
@@ -346,7 +346,7 @@ def _workspace_shell_path(path, directories):
 
 
 def _workspace_shell_boundary(command):
-    from ascout_policy.info_match import _shell_tokens
+    from ascout_policy.shell_parse import iter_shell_tokens as _shell_tokens
     import shlex
 
     if not isinstance(command, str):
@@ -453,7 +453,7 @@ def _result_key(entry):
 
 
 def _safe_results(entries, config, yielded):
-    from ascout_policy.info_match import _entry_output
+    from ascout_policy.shell_parse import entry_output as _entry_output
 
     latest, seen = {}, set()
     for entry in entries:
@@ -502,8 +502,8 @@ def _safe_results(entries, config, yielded):
 
 
 def _contains_verification(source):
-    from ascout_policy.info_match import _shell_tokens
-    from ascout_policy.shell_observations import _commands
+    from ascout_policy.shell_parse import iter_shell_tokens as _shell_tokens
+    from ascout_policy.shell_parse import split_shell_commands as _commands
     from ascout_policy.verification import _is_verification_runner, _unwrap_timeout, is_verification_command
 
     if is_verification_command(source):
@@ -526,7 +526,8 @@ def _contains_verification(source):
 
 def _readonly_results(actions, workspace, authority_entries, *, authority_after=None, authority_summaries=False):
     from posixpath import join, normpath
-    from ascout_policy.info_match import _shell_tokens, filter_novel_readonly
+    from ascout_policy.info_match import filter_novel_readonly
+    from ascout_policy.shell_parse import iter_shell_tokens as _shell_tokens
     edits = [entry['timestamp_ms'] for entry in actions
              if isinstance(entry.get('timestamp_ms'), int) and _mutation(entry, workspace)]
     test_logs = set()
@@ -566,7 +567,7 @@ def _verification_outcome(command, entry):
 
 def _fixture_experiment(actions, candidate, observations, workspace):
     import json
-    from ascout_policy.shell_observations import may_expose_environment
+    from ascout_policy.shell_parse import may_expose_environment
     from ascout_policy.verification import is_verification_command
 
     source = (candidate.get('pairing') or {}).get('branch_id')

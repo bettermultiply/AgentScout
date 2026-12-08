@@ -1,5 +1,6 @@
 use std::fs;
-use std::io;
+use std::io::{self, Read, Seek};
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -132,4 +133,62 @@ pub fn move_residuals(command: &Path, background: &Path, deadline: Instant) -> i
             ));
         }
     }
+}
+
+pub(crate) fn probe_freezable_root(prefix: &str, id: u64) -> Option<PathBuf> {
+    let root = delegated_root()?;
+    let candidate = root.join(format!("{prefix}-{}-{id}", std::process::id()));
+    fs::create_dir_all(&candidate).ok()?;
+    if !candidate.join("cgroup.freeze").exists() {
+        let _ = fs::remove_dir(&candidate);
+        return None;
+    }
+    Some(candidate)
+}
+
+pub(crate) fn wait_frozen(path: &Path, timeout: Duration) -> io::Result<()> {
+    let mut file = fs::File::open(path.join("cgroup.events"))?;
+    let deadline = Instant::now() + timeout;
+    let mut events = String::new();
+    loop {
+        events.clear();
+        file.rewind()?;
+        file.read_to_string(&mut events)?;
+        if events.lines().any(|line| line.trim() == "frozen 1") {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let mut fd = libc::pollfd {
+            fd: file.as_raw_fd(),
+            events: libc::POLLPRI,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut fd, 1, remaining.as_millis().max(1) as i32) };
+        if result < 0 {
+            let failure = io::Error::last_os_error();
+            if failure.kind() != io::ErrorKind::Interrupted {
+                return Err(failure);
+            }
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "cgroup did not report frozen=1",
+    ))
+}
+
+pub(crate) fn sanitize(value: &str) -> String {
+    value
+        .chars()
+        .map(|value| {
+            if value.is_ascii_alphanumeric() || value == '-' || value == '_' {
+                value
+            } else {
+                '_'
+            }
+        })
+        .collect()
 }

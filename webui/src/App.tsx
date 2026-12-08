@@ -5,13 +5,11 @@ import { SpeculationPanel } from './components/SpeculationPanel'
 import { useAppStore } from './store'
 import { NleMapPage } from './nleMap'
 import { usePanelResize } from './usePanelResize'
-import { useTreeTuning } from './useTreeTuning'
 
 export function App() {
   if (window.location.pathname === '/map') return <NleMapPage />
   const historyOpen = useAppStore((store) => store.historyOpen)
   const panelOpen = useAppStore((store) => store.panelOpen)
-  useTreeTuning()
   const start = useAppStore((store) => store.start)
   const stop = useAppStore((store) => store.stop)
   const setHistoryOpen = useAppStore((store) => store.setHistoryOpen)

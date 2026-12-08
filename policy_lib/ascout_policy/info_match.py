@@ -14,6 +14,12 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from fractions import Fraction
 
+from .shell_parse import (
+    entry_output as _entry_output,
+    iter_shell_tokens as _shell_tokens,
+    may_expose_environment,
+)
+
 _CACHE_LIMIT = 512
 _SHELL_SEQUENCES = {}
 _READONLY_INFO = {}
@@ -634,22 +640,10 @@ def _uncovered(ranges, start, end):
         yield start, end
 
 
-def _entry_output(entry):
-    result = entry.get('result') or entry
-    content = result.get('content')
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        return '\n'.join(part.get('text', '') for part in content if isinstance(part, dict) and part.get('type') == 'text')
-    return str(result.get('content') or result.get('payload') or '')
-
-
 def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace: str | None = None,
                           authority_after=None, authority_summaries=False, include_shell_references=False,
                           mutation=None, exclude_candidate=None):
     """Filter candidate references using Authority observations as a read-only index."""
-    from .shell_observations import may_expose_environment
-
     def observation(entry):
         name, args = entry.get('tool_name'), entry.get('arguments') or {}
         output = _entry_output(entry)
@@ -976,13 +970,6 @@ def _match_info(candidate, authority):
     if ratio:
         return dict(matched=False, kind='partial_info', score=round(float(ratio), 3), coverage=float(ratio), details=details)
     return dict(matched=False, kind='mismatch', score=0.0, coverage=0.0, details=details)
-
-
-def _shell_tokens(command):
-    import re
-
-    # Keep quoted or escaped separators inside their argument.
-    return re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<!\S)#.*|(?P<operator>(?<!\S)2>&1|[;&|<>()\n`$])''').finditer(command)
 
 
 def _verification_words(command, *, allow_setup=True, directories=None):

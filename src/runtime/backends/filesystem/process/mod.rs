@@ -4,7 +4,6 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::process::Child;
-mod cgroup;
 mod freeze;
 mod launch;
 pub(super) use launch::holder_executable;
@@ -47,7 +46,10 @@ pub struct Processes {
 
 impl Processes {
     pub fn new() -> Self {
-        let cgroup_root = cgroup::probe_cgroup_root();
+        let cgroup_root = crate::runtime::process::cgroup::probe_freezable_root(
+            "ascout-inst",
+            NEXT_PROCESS_ID.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+        );
         let freeze = if cgroup_root.is_some() {
             FreezeMechanism::Cgroup
         } else {
@@ -299,16 +301,4 @@ fn error(value: impl std::fmt::Display) -> BackendError {
     BackendError::new(value.to_string())
 }
 
-fn sanitize(value: &str) -> String {
-    value
-        .chars()
-        .map(|value| {
-            if value.is_ascii_alphanumeric() || value == '-' || value == '_' {
-                value
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
 
