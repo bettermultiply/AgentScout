@@ -24,6 +24,8 @@ export async function piAdapter(t, source, {execution, tools = [], env = {}} = {
         } finally { await rm(root, {recursive: true, force: true}); }
     });
     await mkdir(join(root, 'packages/coding-agent/src'), {recursive: true});
+    await mkdir(join(root, 'packages/agent/src'), {recursive: true});
+    await writeFile(join(root, 'packages/agent/src/index.ts'), `export {runToolCall} from '${join(piRoot, 'packages/agent/src/agent-loop.ts')}';\n`);
     await mkdir(join(root, 'node_modules/typebox'), {recursive: true});
     await writeFile(join(root, 'package.json'), '{"type":"module"}');
     await writeFile(join(root, 'node_modules/typebox/index.js'), 'exports.Type={Unsafe:x=>x};');

@@ -4,7 +4,15 @@ import { createRequire } from 'node:module';
 import { resolve, join } from 'node:path';
 import { recordPolicyModelUsage } from '../core/telemetry.ts';
 import { loadModelRuntime } from './model-runtime.ts';
-import { createHost, type ProductDriver } from '../core/index.ts';
+import {
+    createHost,
+    createToolEvidenceTracker,
+    formatToolActionResult,
+    mergeReusedContent,
+    validateBashSplit,
+    WRITE_OPERATIONS,
+    type ProductDriver,
+} from '../core/index.ts';
 import { SessionTree } from './session-tree.ts';
 import { Notifications } from './notification.ts';
 import { symlinkSync, renameSync, realpathSync, statSync, rmSync } from 'node:fs';
@@ -134,9 +142,37 @@ const args = process.argv.slice(2);
 const socketPath = args.shift();
 const agentId = args.shift() ?? 'agent';
 const taskId = process.env.ASCOUT_TASK_ID ?? '';
-const executionResults=new Map();
+const executionResults = createToolEvidenceTracker();
 const simulatedTools = new Map();
 const realToolExecutors = new WeakMap();
+const activeToolBranches = new Map<string, Array<{branch: string; signal: AbortSignal | undefined}>>();
+function registerToolBranch(operation: string, branch: string, signal: AbortSignal | undefined) {
+    const entries = activeToolBranches.get(operation) ?? [];
+    entries.push({branch, signal});
+    activeToolBranches.set(operation, entries);
+}
+function claimToolBranch(operation: string, signal: AbortSignal | undefined): string | undefined {
+    const entries = activeToolBranches.get(operation);
+    if (!entries?.length) return undefined;
+    const index = signal === undefined ? 0 : entries.findIndex(entry => entry.signal === signal);
+    const [entry] = entries.splice(index >= 0 ? index : 0, 1);
+    if (!entries.length) activeToolBranches.delete(operation);
+    return entry?.branch;
+}
+function unregisterToolBranch(operation: string, branch: string, signal: AbortSignal | undefined) {
+    const entries = activeToolBranches.get(operation);
+    if (!entries) return;
+    const index = entries.findIndex(entry => entry.branch === branch && entry.signal === signal);
+    if (index >= 0) entries.splice(index, 1);
+    if (!entries.length) activeToolBranches.delete(operation);
+}
+function clearToolBranches(branch: string) {
+    for (const [operation, entries] of activeToolBranches) {
+        const remaining = entries.filter(entry => entry.branch !== branch);
+        if (remaining.length) activeToolBranches.set(operation, remaining);
+        else activeToolBranches.delete(operation);
+    }
+}
 type ToolReuse = {
     source_action_id: string;
     target_action_id: string;
@@ -260,7 +296,9 @@ async function stopSession(branch) {
     acceptanceInputs.delete(branch);
     partialDeliveries.delete(branch);
     tree.stop(branch);
-    for (const records of [checkpoints, reusedToolResults, executionResults, simulatedTools]) {
+    executionResults.clearBranch(branch);
+    clearToolBranches(branch);
+    for (const records of [checkpoints, reusedToolResults, simulatedTools]) {
         for (const id of records.keys()) if (JSON.parse(id)[0] === branch) records.delete(id);
     }
 }
@@ -379,9 +417,8 @@ const managedExecution = {
     operation: async (...args) => {
         const [branch, operation, name] = args;
         const run = () => toolContext(branch, operation, () => ascProxy.operation(...args));
-        const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && ['exec','write_file','replace_text','delete_file','move_file'].includes(name);
+        const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
         if (!watchWrites && name !== 'exec') return run();
-        const actionKey = key(branch, operation);
         let writes, accesses;
         try {
             const result = await run();
@@ -392,87 +429,18 @@ const managedExecution = {
             accesses = error?.action_net_accesses;
             throw error;
         } finally {
-            const previous = executionResults.get(actionKey);
-            const evidence = {...previous?.evidence};
-            if (watchWrites) {
-                const prior = evidence.action_writes;
-                evidence.action_writes = {
-                    paths: [...new Set([...(prior?.paths ?? []), ...(writes?.paths ?? [])])].sort(),
-                    truncated: Boolean(prior?.truncated || writes?.truncated !== false),
-                };
-            }
-            if (accesses) {
-                const prior = evidence.action_net_accesses;
-                const merged = [...(prior?.accesses ?? []), ...accesses.accesses];
-                evidence.action_net_accesses = {
-                    accesses: [...new Map(merged.map(access => [JSON.stringify(access), access])).values()],
-                    truncated: Boolean(prior?.truncated || accesses.truncated),
-                };
-            }
-            if (watchWrites || accesses) executionResults.set(actionKey, {...previous, evidence});
+            executionResults.recordOperation(branch, operation, watchWrites, writes, accesses);
         }
     },
 };
 function tools(branch) {
     const detect=bytes=>require(resolve(root,'packages/coding-agent/src/utils/mime.ts')).detectSupportedImageMimeType(bytes);
     const builtins=environmentTools(managedExecution,branch,detect,taskId);
-    const tools = [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
+    return [...builtins,...runtimeTools.map(spec=>({...spec,label:spec.name,parameters:Type.Unsafe(spec.parameters),execute:async(operation,args,signal,onUpdate)=>{
         const value=await toolContext(branch,operation,()=>ascProxy.execute(branch,operation,spec.name,args,{task_id:taskId,tool_call_id:operation},signal,onUpdate));
-        executionResults.set(key(branch,operation),value);
+        executionResults.set(branch,operation,value);
         return value.result?.content?value.result:{content:[{type:'text',text:text(value.result)}],details:undefined};
     }}))];
-    return tools.map(tool => ({...tool, async execute(operation, args, signal, onUpdate) {
-        await gate.waitUntilClear(branch, signal, 'tool', ['effect_gate', 'rebalanced', 'extent_reached']);
-        if (cancelled.has(branch) || host.closing) throw Error('Branch execution interrupted');
-        const actionKey = key(branch, operation);
-        const bash = checkpoints.get(actionKey)?.bash;
-        if (bash) {
-            if (bash.terminal) return bash.terminal;
-            const {prefix, verification, deadline} = bash;
-            const timeout = deadline === undefined ? undefined : (deadline - performance.now()) / 1000;
-            if (timeout !== undefined && timeout <= 0) return bashResult(prefix.output + 'Tool timed out');
-            let output = prefix.output;
-            try {
-                const result = await executeBash(managedExecution, branch, operation,
-                    {...verification, timeout}, taskId, signal, part => {
-                        output = prefix.output + part;
-                        onUpdate?.(bashResult(output, undefined, false));
-                    });
-                bash.verificationDetails = result.details;
-                const records = prefix.details.subcommands ?? result.details.subcommands;
-                const details = {...result.details,
-                    ...(records ? {subcommands: [...(prefix.details.subcommands ?? []), ...(result.details.subcommands ?? [])]} : {}),
-                    ...(prefix.details.subcommandsTruncated ? {subcommandsTruncated: true} : {}),
-                };
-                return bashResult(prefix.output + result.output, details);
-            } catch (error) {
-                return bashResult(output + (error instanceof Error ? error.message : String(error)));
-            }
-        }
-        const reuse = reusedToolResults.get(actionKey);
-        if (!reuse) return tool.execute(operation, args, signal, onUpdate);
-        const {source, remainder} = reuse;
-        executionResults.set(actionKey, {evidence: {reused_tool_result: true}});
-        if (!remainder) return structuredClone(source);
-        const result = await tool.execute(operation, remainder.arguments, signal, onUpdate);
-        const previous = executionResults.get(actionKey);
-        executionResults.set(actionKey, {...previous, evidence: {...previous?.evidence, reused_tool_result: true}});
-        if (remainder.output_position === 'after' && result.isError) return result;
-        const before = remainder.output_position === 'before';
-        const parts = before ? [...source.content, ...result.content] : [...result.content, ...source.content];
-        const content = [];
-        for (const part of parts) {
-            const previous = content.at(-1);
-            if (part.type === 'text' && previous?.type === 'text') {
-                previous.text += part.text;
-            } else {
-                content.push({...part});
-            }
-        }
-        const last = before ? result : source;
-        return {...result, content, structuredContent: content.length === 1 && content[0].type === 'text'
-            ? content[0].text : undefined, details: last.details, isError: last.isError};
-    }}));
 }
 // Host tool fallbacks would bypass filesystem isolation.
 const filesystemToolSelection={tools:['read','bash','edit','write',...runtimeTools.map(tool=>tool.name)]};
@@ -599,19 +567,61 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         parkedModels.delete(branch);
     }
 }
-function installSimulationResult(branch, tool) {
+function ensureToolWrapped(tool) {
     if (!tool || realToolExecutors.has(tool)) return;
-    const execute = tool.execute.bind(tool);
-    realToolExecutors.set(tool, execute);
-    tool.execute = async (operation, args, signal, ...rest) => {
+    const rawExecute = tool.execute.bind(tool);
+    realToolExecutors.set(tool, rawExecute);
+    tool.execute = async (operation, args, signal, onUpdate, ...rest) => {
+        const branch = claimToolBranch(operation, signal);
+        if (!branch) return rawExecute(operation, args, signal, onUpdate, ...rest);
+        await gate.waitUntilClear(branch, signal, 'tool', ['effect_gate', 'rebalanced', 'extent_reached']);
+        if (cancelled.has(branch) || host.closing) throw Error('Branch execution interrupted');
         const actionKey = key(branch, operation);
         const simulation = simulatedTools.get(actionKey);
-        if (!simulation) return execute(operation, args, signal, ...rest);
-        simulatedTools.delete(actionKey);
-        signal?.throwIfAborted();
-        const {result, adapter_id, op_id} = simulation;
-        executionResults.set(actionKey, {result, evidence: {simulated: true, adapter_id, op_id}});
-        return Array.isArray(result?.content) ? result : {content: [{type: 'text', text: text(result)}], details: undefined, structuredContent: result};
+        if (simulation) {
+            simulatedTools.delete(actionKey);
+            signal?.throwIfAborted();
+            const {result, adapter_id, op_id} = simulation;
+            executionResults.set(branch, operation, {result, evidence: {simulated: true, adapter_id, op_id}});
+            return Array.isArray(result?.content) ? result : {content: [{type: 'text', text: text(result)}], details: undefined, structuredContent: result};
+        }
+        const bash = checkpoints.get(actionKey)?.bash;
+        if (bash) {
+            if (bash.terminal) return bash.terminal;
+            const {prefix, verification, deadline} = bash;
+            const timeout = deadline === undefined ? undefined : (deadline - performance.now()) / 1000;
+            if (timeout !== undefined && timeout <= 0) return bashResult(prefix.output + 'Tool timed out');
+            let output = prefix.output;
+            try {
+                const result = await executeBash(managedExecution, branch, operation,
+                    {...verification, timeout}, taskId, signal, part => {
+                        output = prefix.output + part;
+                        onUpdate?.(bashResult(output, undefined, false));
+                    });
+                bash.verificationDetails = result.details;
+                const records = prefix.details.subcommands ?? result.details.subcommands;
+                const details = {...result.details,
+                    ...(records ? {subcommands: [...(prefix.details.subcommands ?? []), ...(result.details.subcommands ?? [])]} : {}),
+                    ...(prefix.details.subcommandsTruncated ? {subcommandsTruncated: true} : {}),
+                };
+                return bashResult(prefix.output + result.output, details);
+            } catch (error) {
+                return bashResult(output + (error instanceof Error ? error.message : String(error)));
+            }
+        }
+        const reuse = reusedToolResults.get(actionKey);
+        if (!reuse) return rawExecute(operation, args, signal, onUpdate, ...rest);
+        const {source, remainder} = reuse;
+        executionResults.set(branch, operation, {evidence: {reused_tool_result: true}});
+        if (!remainder) return structuredClone(source);
+        const result = await rawExecute(operation, remainder.arguments, signal, onUpdate, ...rest);
+        executionResults.mergeEvidence(branch, operation, {reused_tool_result: true});
+        if (remainder.output_position === 'after' && result.isError) return result;
+        const before = remainder.output_position === 'before';
+        const content = mergeReusedContent(source.content, result.content, remainder.output_position);
+        const last = before ? result : source;
+        return {...result, content, structuredContent: content.length === 1 && content[0].type === 'text'
+            ? content[0].text : undefined, details: last.details, isError: last.isError};
     };
 }
 
@@ -662,6 +672,7 @@ function install(session,branch) {
         if (disposition.kind === 'split_execute') {
             actions.remove(branch, context.toolCall.id);
             const split = disposition;
+            validateBashSplit(args.command, split);
             const prefixArgs = {...args, command:split.prefix};
             await executionBoundary(branch, signal, 'tool');
             if (branch !== authority || signal?.aborted) throw Error('Tool cancelled');
@@ -687,11 +698,14 @@ function install(session,branch) {
             if (!bash.terminal) disposition = await access.beforeAction(point(args));
         }
         await executionBoundary(branch, signal, 'tool');
+        const tool = (context.context?.tools ?? session.agent.state?.tools)?.find(tool => tool.name === context.toolCall.name);
         if (disposition.kind === 'simulated') {
-            const tool = context.context.tools?.find(tool => tool.name === context.toolCall.name);
             if (!tool) throw Error('Simulated tool is not present in the current tool loadout');
-            installSimulationResult(branch, tool);
             simulatedTools.set(hookKey, disposition.simulation);
+        }
+        if (tool) {
+            ensureToolWrapped(tool);
+            registerToolBranch(context.toolCall.id, branch, signal);
         }
         const toolCheckpoint=prepareCheckpoint();
         checkpoints.get(hookKey).bash = bash;
@@ -700,13 +714,15 @@ function install(session,branch) {
         return previous;
         } catch(error) {
             actions.remove(branch, context.toolCall.id);
-            executionResults.delete(hookKey);
+            unregisterToolBranch(context.toolCall.id, branch, signal);
+            executionResults.delete(branch, context.toolCall.id);
             simulatedTools.delete(hookKey);
             throw error;
         }
     };
     session.agent.afterToolCall=async(context,signal)=>{
         const resultKey = key(branch,context.toolCall.id);
+        unregisterToolBranch(context.toolCall.id, branch, signal);
         simulatedTools.delete(resultKey);
         const previous=reusedToolResults.has(resultKey) ? undefined : await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
@@ -714,13 +730,16 @@ function install(session,branch) {
         const result={role:'toolResult',toolCallId:context.toolCall.id,toolName:context.toolCall.name,content:structuredClone(content),details:structuredClone(details),isError,timestamp:Date.now()};
         const checkpoint = publishToolResult(resultKey, result);
         if(checkpoint){
-            const execution=executionResults.get(resultKey);executionResults.delete(resultKey);
-            const runtimeResult = execution?.result;
-            const resultFields = runtimeResult && typeof runtimeResult === 'object' && !Array.isArray(runtimeResult) ? runtimeResult : {};
+            const execution=executionResults.take(branch, context.toolCall.id);
             const bash = checkpoint.bash;
-            const actionResult={payload:runtimeResult ?? null,
-                ...resultFields,content,is_error:isError,tool_name:context.toolCall.name,arguments:bash?.verification ?? context.args ?? {},
-                details:bash?.verification ? bash.verificationDetails ?? null : details ?? null};
+            const actionResult=formatToolActionResult({
+                toolName:context.toolCall.name,
+                args:bash?.verification ?? context.args ?? {},
+                content,
+                isError,
+                details:bash?.verification ? bash.verificationDetails ?? null : details ?? null,
+                runtimeResult:execution?.result,
+            });
             if (host.takeReportedAction(branch, context.toolCall.id)) {
                 const status = signal?.aborted ? 'cancelled' : isError ? 'failed' : 'succeeded';
                 if (status !== 'cancelled' && checkpoint.toolAdmitted && !checkpoint.speculationSkipped) {
