@@ -250,7 +250,7 @@ fn candidate_completion_only_marks_readiness_and_cleanup_failure_is_not_cleaned(
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: Value::Null,
+        arguments: Value::Null, semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 0,
     })

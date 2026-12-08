@@ -8,6 +8,7 @@ import {
     createHost,
     createToolEvidenceTracker,
     formatToolActionResult,
+    inferToolSemantics,
     mergeReusedContent,
     validateBashSplit,
     READ_OPERATIONS,
@@ -753,7 +754,7 @@ function install(session,branch) {
         const toolCheckpoint=prepareCheckpoint();
         checkpoints.get(hookKey).bash = bash;
         actions.remove(branch, context.toolCall.id);
-        await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:args,checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
+        await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:args,semantics:inferToolSemantics(context.toolCall.name, args),checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
         return previous;
         } catch(error) {
             actions.remove(branch, context.toolCall.id);

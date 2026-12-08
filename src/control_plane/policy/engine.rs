@@ -377,4 +377,18 @@ def finish(data, *, policy_config, capabilities):
             "  - name: r4_first\n    admit: {{include: [{{kind: tool}}]}}\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n  - name: r4_last\n    admit: {{include: [{{}}]}}\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n"
         )).unwrap();
     }
+
+    #[test]
+    fn compile_accepts_all_builtin_policies() {
+        let engine = PolicyEngine::new(PathBuf::from("/usr/bin/python3"), Duration::from_secs(5)).unwrap();
+        let mut count = 0;
+        for entry in fs::read_dir("assets/policy").unwrap() {
+            let path = entry.unwrap().path().join("policy.yaml");
+            engine
+                .compile(&path)
+                .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
+            count += 1;
+        }
+        assert!(count >= 6);
+    }
 }

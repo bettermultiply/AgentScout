@@ -384,7 +384,7 @@ impl SpeculativeTree {
                     return Ok(());
                 }
                 self.register_action(&branch_id, action_id.clone(), ActionRecord {
-                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, started_at_ms: None, progress: None,
+                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, semantics: Vec::new(), started_at_ms: None, progress: None,
                 })?;
                 self.admit_chance(&branch_id, &action_id, &name, Some(rule_name), arguments, checkpoint, Some(timestamp_ms))?;
                 return Ok(());
@@ -395,7 +395,7 @@ impl SpeculativeTree {
                     && !self.chances.values().any(|chance| chance.parent_branch_id == branch_id && chance.operation_id == action_id)
                 {
                     self.register_action(&branch_id, action_id.clone(), ActionRecord {
-                        action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), started_at_ms: None, progress: None,
+                        action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), semantics: Vec::new(), started_at_ms: None, progress: None,
                     })?;
                     self.deferred_admits.insert(
                         (branch_id.clone(), action_id.clone()),
@@ -619,7 +619,7 @@ impl SpeculativeTree {
             checkpoint, action_kind, parent_action_id, timestamp_ms, ..
         } = message else { unreachable!() };
         self.register_action(&branch_id, operation_id.clone(), ActionRecord {
-            action_kind, name: tool_name.clone(), parent_action_id, arguments: None, started_at_ms: None, progress: None,
+            action_kind, name: tool_name.clone(), parent_action_id, arguments: None, semantics: Vec::new(), started_at_ms: None, progress: None,
         })?;
         let branch = self.branch(&branch_id)?;
         // Admission can cross the acceptance pause in transit. The Agent
@@ -1712,7 +1712,6 @@ impl SpeculativeTree {
             let notification = result.notification.as_str();
             if let Some(fact) = branch.action_facts.get(id)
                 && let Some(output) = fact.result.as_ref()
-                && matches!(output["tool_name"].as_str(), Some("read" | "bash"))
             {
                 let mut reference = json!({"tool_name": output["tool_name"], "arguments": output["arguments"],
                     "action_id": id, "status": fact.status, "result": output,
@@ -1766,15 +1765,15 @@ impl SpeculativeTree {
         if self.branch_proposal(source).is_some_and(|proposal| proposal.environment_base == crate::protocol::contract::EnvironmentBase::Initial) {
             return;
         }
-        let deliveries: Vec<_> = results.into_iter().filter(|result| result["tool_name"] == "bash")
+        let deliveries: Vec<_> = results.into_iter()
             .filter_map(|result| {
+                let tool_name = result["tool_name"].as_str()?;
                 let command = result["arguments"]["command"].as_str()?;
                 if command.len() > 4096 { return None; }
-                Some(json!({"tool_name":"bash", "arguments":{"command":command},
+                Some(json!({"tool_name":tool_name, "arguments":{"command":command},
                     "action_id":result["action_id"], "status":result["status"],
                     "timestamp_ms":result["timestamp_ms"], "started_at_ms":result["started_at_ms"],
-                    "exit_code":result["result"]["exit_code"].as_i64()
-                        .or_else(|| result["result"]["details"]["exitCode"].as_i64())}))
+                    "exit_code": crate::control_plane::action_exit_code(&result["result"])}))
             })
             .collect();
         if deliveries.is_empty() {

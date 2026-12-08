@@ -3,7 +3,7 @@
 import json
 
 from .info_match import is_readonly_action
-from .shell_observations import _commands
+from .shell_parse import split_shell_commands as _commands
 from .verification import is_verification_command, match_verification_calls, verification_ran_all_commands
 
 

@@ -42,7 +42,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
         ActionRecord {
             action_kind: ActionKind::ToolExecution,
             name: "write".into(),
-            arguments: Some(args.clone()),
+            arguments: Some(args.clone()), semantics: Vec::new(),
             parent_action_id: None,
             started_at_ms: Some(3),
             progress: None,
@@ -77,7 +77,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
     assert!(tree.valid_tool_reuse(&tree.branches[&child], &mappings));
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &[ToolReuse { target_action_id: "unknown".into(), ..mappings[0].clone() }]));
     tree.register_action("authority", "authority-write".into(), ActionRecord {
-        action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args),
+        action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args), semantics: Vec::new(),
         parent_action_id: None, started_at_ms: Some(5), progress: None,
     }).unwrap();
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &mappings));
@@ -675,7 +675,7 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
     tree.chance_mut("chance-1").unwrap().tool_continuation_pending = true;
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "verify".into(),
-        action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({"command":"pytest"}),
+        action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({"command":"pytest"}), semantics: Vec::new(),
         parent_action_id: None, checkpoint: None, timestamp_ms: 10,
     }).unwrap();
     let mut actions = ControlActions::default();
@@ -768,7 +768,7 @@ fn check_stopped_yield_batch(finishing: bool) {
     ] {
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: id.into(),
-            action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
+            action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}), semantics: Vec::new(),
             parent_action_id: None, checkpoint: None, timestamp_ms: 10,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
@@ -835,7 +835,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     tree.branches.get_mut(&candidate).unwrap().allow_promote = false;
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "read".into(),
-        action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({}),
+        action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({}), semantics: Vec::new(),
         parent_action_id: None, checkpoint: None, timestamp_ms: 10,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
@@ -879,7 +879,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     assert!(tree.chances.get("chance-3").is_none_or(|chance| chance.wait.is_none()));
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: "authority".into(), action_id: "next-model".into(),
-        action_kind: ActionKind::ModelInference, name: "model_inference".into(), arguments: json!({}),
+        action_kind: ActionKind::ModelInference, name: "model_inference".into(), arguments: json!({}), semantics: Vec::new(),
         parent_action_id: None, checkpoint: None, timestamp_ms: 13,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
@@ -908,7 +908,7 @@ fn nested_transfer_uses_its_parent_outcome_and_progress() {
         action_id: "op-2".into(),
         action_kind: ActionKind::ToolExecution,
         name: "tool".into(),
-        arguments: json!({}),
+        arguments: json!({}), semantics: Vec::new(),
         parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 10,

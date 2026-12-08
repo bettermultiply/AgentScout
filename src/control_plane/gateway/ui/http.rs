@@ -115,6 +115,85 @@ pub fn start<H: RunHost + Clone + 'static>(
     })
 }
 
+struct ParsedRequest {
+    method: String,
+    path: String,
+    headers: Vec<(String, String)>,
+    bytes: Vec<u8>,
+    header_end: usize,
+}
+
+impl ParsedRequest {
+    fn header(&self, name: &str) -> Option<&str> {
+        let mut found = None;
+        for (k, v) in &self.headers {
+            if k == name {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(v.as_str());
+            }
+        }
+        found
+    }
+
+    fn has_header(&self, name: &str) -> bool {
+        self.headers.iter().any(|(k, _)| k == name)
+    }
+}
+
+fn read_request(stream: &mut TcpStream) -> io::Result<Option<ParsedRequest>> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut buffer = [0; 4096];
+        let count = stream.read(&mut buffer)?;
+        if count == 0 {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&buffer[..count]);
+        let mut header_buf = [httparse::EMPTY_HEADER; 64];
+        let mut req = httparse::Request::new(&mut header_buf);
+        match req.parse(&bytes) {
+            Ok(httparse::Status::Complete(header_end)) => {
+                let (Some(method), Some(path)) = (req.method, req.path) else {
+                    reply(stream, "400 Bad Request", "text/plain", b"Malformed HTTP request")?;
+                    return Ok(None);
+                };
+                let mut headers = Vec::with_capacity(req.headers.len());
+                for h in req.headers {
+                    let Ok(value) = std::str::from_utf8(h.value) else {
+                        reply(stream, "400 Bad Request", "text/plain", b"Invalid header encoding")?;
+                        return Ok(None);
+                    };
+                    headers.push((h.name.to_ascii_lowercase(), value.trim().to_owned()));
+                }
+                return Ok(Some(ParsedRequest {
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                    headers,
+                    bytes,
+                    header_end,
+                }));
+            }
+            Ok(httparse::Status::Partial) => {
+                if bytes.len() > 16384 {
+                    reply(
+                        stream,
+                        "413 Payload Too Large",
+                        "text/plain",
+                        b"Header too large",
+                    )?;
+                    return Ok(None);
+                }
+            }
+            Err(_) => {
+                reply(stream, "400 Bad Request", "text/plain", b"Malformed HTTP request")?;
+                return Ok(None);
+            }
+        }
+    }
+}
+
 fn serve<H: RunHost>(
     stream: &mut TcpStream,
     run_host: &H,
@@ -124,93 +203,56 @@ fn serve<H: RunHost>(
 ) -> io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     stream.set_write_timeout(Some(Duration::from_secs(2)))?;
-    let mut bytes = Vec::new();
-    let header_end = loop {
-        let mut buffer = [0; 4096];
-        let count = stream.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(());
-        }
-        bytes.extend_from_slice(&buffer[..count]);
-        if let Some(index) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-            break index + 4;
-        }
-        if bytes.len() > 16384 {
-            return reply(
-                stream,
-                "413 Payload Too Large",
-                "text/plain",
-                b"Header too large",
-            );
-        }
+    let Some(req) = read_request(stream)? else {
+        return Ok(());
     };
-    let header = String::from_utf8_lossy(&bytes[..header_end]).into_owned();
-    let mut lines = header.lines();
-    let first = lines.next().unwrap_or("");
-    let fields: Vec<_> = first.split_whitespace().collect();
-    let headers: Vec<_> = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(k, v)| (k.to_ascii_lowercase(), v.trim()))
-        .collect();
-    let get = |name: &str| headers.iter().find(|(k, _)| k == name).map(|(_, v)| *v);
-    if get("host") != Some(http_host) {
+    if req.header("host") != Some(http_host) {
         return reply(stream, "403 Forbidden", "text/plain", b"Invalid host");
     }
 
-    match fields.as_slice() {
-        ["GET", "/", _] | ["GET", "/index.html", _] | ["GET", "/map", _] => reply(
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET", "/") | ("GET", "/index.html") | ("GET", "/map") => reply(
             stream,
             "200 OK",
             "text/html; charset=utf-8",
             assets.index_html,
         ),
-        ["GET", path, _] if path.starts_with("/map?") => reply(
+        ("GET", path) if path.starts_with("/map?") => reply(
             stream,
             "200 OK",
             "text/html; charset=utf-8",
             assets.index_html,
         ),
-        ["GET", "/assets/app.js", _] => reply(
+        ("GET", "/assets/app.js") => reply(
             stream,
             "200 OK",
             "text/javascript; charset=utf-8",
             assets.app_js,
         ),
-        ["GET", "/assets/app.css", _] => {
+        ("GET", "/assets/app.css") => {
             reply(stream, "200 OK", "text/css; charset=utf-8", assets.app_css)
         }
-        ["GET", "/favicon.svg", _] => reply(stream, "200 OK", "image/svg+xml", assets.favicon_svg),
-        ["GET", "/api/runs", _] => reply_json_result(stream, run_host.list_runs()),
-        ["POST", "/api/runs", _] => {
-            serve_create_run(stream, run_host, http_host, get, bytes, header_end)
-        }
-        ["POST", "/api/shutdown", _] => {
-            serve_shutdown_server(stream, run_host, http_host, get, bytes, header_end)
-        }
-        ["GET", path, _] if path.starts_with("/api/runs/") => serve_run_get(
+        ("GET", "/favicon.svg") => reply(stream, "200 OK", "image/svg+xml", assets.favicon_svg),
+        ("GET", "/api/runs") => reply_json_result(stream, run_host.list_runs()),
+        ("POST", "/api/runs") => serve_create_run(stream, run_host, http_host, req),
+        ("POST", "/api/shutdown") => serve_shutdown_server(stream, run_host, http_host, req),
+        ("GET", path) if path.starts_with("/api/runs/") => serve_run_get(
             stream,
             run_host,
             stopped,
             &path["/api/runs/".len()..],
-            get("last-event-id"),
+            req.header("last-event-id"),
         ),
-        ["POST", path, _] if path.starts_with("/api/runs/") && path.ends_with("/request") => {
+        ("POST", path) if path.starts_with("/api/runs/") && path.ends_with("/request") => {
             let segment = &path["/api/runs/".len()..path.len() - "/request".len()];
-            let Some(run_id) = parse_run_id(stream, segment)? else { return Ok(()); };
-            serve_api_request(
-                stream,
-                run_host,
-                &run_id,
-                http_host,
-                get,
-                bytes,
-                header_end,
-            )
+            let Some(run_id) = parse_run_id(stream, segment)? else {
+                return Ok(());
+            };
+            serve_api_request(stream, run_host, &run_id, http_host, req)
         }
         _ => reply(stream, "404 Not Found", "text/plain", b"Not found"),
     }
 }
-
 fn parse_run_id(stream: &mut TcpStream, segment: &str) -> io::Result<Option<String>> {
     let Some(run_id) = decode_segment(segment) else {
         reply(stream, "400 Bad Request", "text/plain", b"Invalid run id")?;
@@ -354,17 +396,15 @@ fn serve_observation_events(
     }
 }
 
-fn read_json_body<'a>(
+fn read_json_body(
     stream: &mut TcpStream,
     http_host: &str,
-    get: impl Fn(&str) -> Option<&'a str>,
-    mut bytes: Vec<u8>,
-    header_end: usize,
+    mut req: ParsedRequest,
 ) -> Result<Option<Vec<u8>>, io::Result<()>> {
     let origin = format!("http://{http_host}");
-    if get("origin") != Some(origin.as_str())
-        || get("content-type") != Some("application/json")
-        || get("transfer-encoding").is_some()
+    if req.header("origin") != Some(origin.as_str())
+        || req.header("content-type") != Some("application/json")
+        || req.has_header("transfer-encoding")
     {
         return Err(reply(
             stream,
@@ -373,7 +413,8 @@ fn read_json_body<'a>(
             b"Same-origin JSON requests only",
         ));
     }
-    let Some(length) = get("content-length")
+    let Some(length) = req
+        .header("content-length")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|n| *n <= 65536)
     else {
@@ -384,26 +425,24 @@ fn read_json_body<'a>(
             b"Invalid body size",
         ));
     };
-    while bytes.len() < header_end + length {
+    while req.bytes.len() < req.header_end + length {
         let mut buffer = [0; 4096];
         match stream.read(&mut buffer) {
             Ok(0) => return Ok(None),
-            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Ok(count) => req.bytes.extend_from_slice(&buffer[..count]),
             Err(error) => return Err(Err(error)),
         }
     }
-    Ok(Some(bytes[header_end..header_end + length].to_vec()))
+    Ok(Some(req.bytes[req.header_end..req.header_end + length].to_vec()))
 }
 
-fn serve_create_run<'a, H: RunHost>(
+fn serve_create_run<H: RunHost>(
     stream: &mut TcpStream,
     run_host: &H,
     http_host: &str,
-    get: impl Fn(&str) -> Option<&'a str>,
-    bytes: Vec<u8>,
-    header_end: usize,
+    req: ParsedRequest,
 ) -> io::Result<()> {
-    let body = match read_json_body(stream, http_host, get, bytes, header_end) {
+    let body = match read_json_body(stream, http_host, req) {
         Ok(Some(body)) => body,
         Ok(None) => return Ok(()),
         Err(result) => return result,
@@ -432,15 +471,13 @@ fn serve_create_run<'a, H: RunHost>(
     }
 }
 
-fn serve_shutdown_server<'a, H: RunHost>(
+fn serve_shutdown_server<H: RunHost>(
     stream: &mut TcpStream,
     run_host: &H,
     http_host: &str,
-    get: impl Fn(&str) -> Option<&'a str>,
-    bytes: Vec<u8>,
-    header_end: usize,
+    req: ParsedRequest,
 ) -> io::Result<()> {
-    match read_json_body(stream, http_host, get, bytes, header_end) {
+    match read_json_body(stream, http_host, req) {
         Ok(Some(_)) => {}
         Ok(None) => return Ok(()),
         Err(result) => return result,
@@ -454,16 +491,14 @@ fn serve_shutdown_server<'a, H: RunHost>(
     )
 }
 
-fn serve_api_request<'a, H: RunHost>(
+fn serve_api_request<H: RunHost>(
     stream: &mut TcpStream,
     run_host: &H,
     run_id: &str,
     http_host: &str,
-    get: impl Fn(&str) -> Option<&'a str>,
-    bytes: Vec<u8>,
-    header_end: usize,
+    req: ParsedRequest,
 ) -> io::Result<()> {
-    let body = match read_json_body(stream, http_host, get, bytes, header_end) {
+    let body = match read_json_body(stream, http_host, req) {
         Ok(Some(body)) => body,
         Ok(None) => return Ok(()),
         Err(result) => return result,

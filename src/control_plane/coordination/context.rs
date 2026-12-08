@@ -444,9 +444,7 @@ pub(super) fn extract_authority_suffix(
                     let output = json!({
                         "content": text,
                         "is_error": result.get("is_error"),
-                        "exit_code": result["exit_code"]
-                            .as_i64()
-                            .or_else(|| result["details"]["exitCode"].as_i64()),
+                        "exit_code": crate::control_plane::action_exit_code(result),
                     });
                     (tool_name.to_owned(), input, output)
                 }

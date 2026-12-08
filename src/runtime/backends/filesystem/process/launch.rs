@@ -5,6 +5,7 @@ use std::process::{Command, Stdio};
 
 use super::*;
 use crate::runtime::launch_plan::MountEntry;
+use crate::runtime::process::cgroup::sanitize;
 
 impl Processes {
     pub fn launch_holder(

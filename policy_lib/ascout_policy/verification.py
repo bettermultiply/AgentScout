@@ -753,7 +753,7 @@ def _masked_command(command):
 
 def history_verification_commands(command):
     """Recognize checks in completed history without treating their exit as a verdict."""
-    from .shell_observations import _commands
+    from .shell_parse import split_shell_commands as _commands
 
     if is_verification_command(command):
         yield command

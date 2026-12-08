@@ -6,6 +6,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import {
     formatToolActionResult,
+    inferToolSemantics,
     mergeReusedContent,
     validateBashSplit,
     type createHost,
@@ -140,7 +141,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         const started = Date.now();
         const entry = branch.checkpoints.get(exec.callId);
         await report({ ...fields, message: 'action_started', name: exec.name, arguments: arguments_,
-            checkpoint: entry?.token, timestamp_ms: started });
+            semantics: inferToolSemantics(exec.name, arguments_), checkpoint: entry?.token, timestamp_ms: started });
         let result: ToolExecutionResult | undefined;
         try {
             result = await withAction(branch.id, exec.callId, async () => {

@@ -16,7 +16,6 @@ import { cleanupStateLabel, statusLabel, type TaskState } from '../fold'
 import { LatestIcon } from '../icons'
 import { callDetailLines, type TreeTuning } from '../tree'
 import { buildTree, type TreeGraph } from './treeGraph'
-import { useTreeTuning } from '../useTreeTuning'
 import { BranchNode } from './BranchNode'
 import { TreeTuningPanel } from './TreeTuningPanel'
 import { useAppStore } from '../store'
@@ -202,7 +201,8 @@ function TreeCanvas({ graph, tuning, onTuning }: { graph: TreeGraph; tuning: Tre
 }
 
 export function SpeculationTree({ task }: { task: TaskState | null }) {
-  const [tuning, setTuning] = useTreeTuning()
+  const tuning = useAppStore(store => store.treeTuning)
+  const setTuning = useAppStore(store => store.setTreeTuning)
   const storedGraph = useAppStore(store => store.treeGraph)
   const selectedTask = useAppStore(store => store.selectedTaskId ? store.state.tasks[store.selectedTaskId] : null)
   const graph = task === selectedTask ? storedGraph : buildTree(task, tuning)

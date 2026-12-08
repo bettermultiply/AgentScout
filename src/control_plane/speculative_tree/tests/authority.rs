@@ -59,7 +59,7 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                 assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Fetching);
                 tree.handle_message(AgentMessage::ActionStarted {
                     task_id: "task-1".into(), branch_id: "authority".into(), action_id: "op".into(),
-                    action_kind: kind, name: "test".into(), arguments: json!({}),
+                    action_kind: kind, name: "test".into(), arguments: json!({}), semantics: Vec::new(),
                     parent_action_id: None, checkpoint: None, timestamp_ms: 2,
                 }).unwrap();
                 let finish = |tree: &mut SpeculativeTree| tree.handle_message(AgentMessage::ActionFinished {
@@ -111,7 +111,7 @@ fn held_model_draft_is_validated_only_once_execution_stops() {
         tree.handle_message(AgentMessage::BranchStarted { branch_id: candidate.clone() }).unwrap();
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
-            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
             parent_action_id: None, checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
@@ -169,7 +169,7 @@ fn late_model_candidate_is_validated_after_authority_continues() {
     tree.change_authority_state("chance-1", AuthorityState::Fetching).unwrap();
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
-        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
         parent_action_id: None, checkpoint: None, timestamp_ms: 1,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
@@ -183,7 +183,7 @@ fn late_model_candidate_is_validated_after_authority_continues() {
     assert!(!tree.candidate_due(&candidate));
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
-        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
         parent_action_id: None, checkpoint: None, timestamp_ms: 3,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
@@ -232,7 +232,7 @@ fn terminal_model_inference_retires_its_deadline() {
         let started = |id: &str| AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: id.into(),
             action_kind: ActionKind::ModelInference, name: "model".into(),
-            arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 36_899,
+            arguments: json!({}), semantics: Vec::new(), parent_action_id: None, checkpoint: None, timestamp_ms: 36_899,
         };
         tree.handle_message(started("model-23")).unwrap();
         let finished = AgentMessage::ActionFinished {
@@ -505,7 +505,7 @@ fn model_result_does_not_wait_for_notification_only_candidates() {
         tree.change_authority_state("chance-1", AuthorityState::Fetching).unwrap();
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
-            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
             parent_action_id: None, checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         let mut commands = tree.handle_message(AgentMessage::ActionFinished {
@@ -822,7 +822,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ToolExecution,
         parent_action_id: None,
         name: "bash".into(),
-        arguments: json!({"command": "cargo test && git status"}),
+        arguments: json!({"command": "cargo test && git status"}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 1000,
     })
@@ -854,7 +854,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "anthropic/claude-sonnet-4"}),
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 3000,
     })
@@ -899,7 +899,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "anthropic/claude-sonnet-4"}),
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 5000,
     })
@@ -923,7 +923,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "anthropic/claude-sonnet-4"}),
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}), semantics: Vec::new(),
         checkpoint: None,
         timestamp_ms: 6000,
     })

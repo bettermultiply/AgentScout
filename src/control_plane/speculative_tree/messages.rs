@@ -5,24 +5,24 @@ use crate::protocol::contract::Acceptance;
 impl SpeculativeTree {
     pub fn handle_message(&mut self, message: AgentMessage) -> io::Result<Vec<AgentCommand>> {
         match message {
-            AgentMessage::SessionHistory { .. } | AgentMessage::PhaseTiming { .. }
+            AgentMessage::SessionHistory { .. }
+            | AgentMessage::PhaseTiming { .. }
             | AgentMessage::EffectWriteHeld { .. }
-            | AgentMessage::ActionEffectHeld { .. } => Ok(Vec::new()),
-            AgentMessage::UiPromptRequested { .. }
+            | AgentMessage::ActionEffectHeld { .. }
+            | AgentMessage::UiPromptRequested { .. }
             | AgentMessage::UiPromptCancelled { .. }
             | AgentMessage::UiNotification { .. }
-            | AgentMessage::CommandsListed { .. } => Ok(vec![]),
-            AgentMessage::TurnFailed { .. } | AgentMessage::ModelChanged { .. } => Ok(vec![]),
-            AgentMessage::AgentConnected { agent_id, .. } if agent_id == self.agent_id => {
-                Ok(vec![])
-            }
-            AgentMessage::AgentConnected { .. } => {
-                Err(invalid_input("agent id does not match controller"))
+            | AgentMessage::CommandsListed { .. }
+            | AgentMessage::TurnFailed { .. }
+            | AgentMessage::ModelChanged { .. } => Ok(Vec::new()),
+            AgentMessage::AgentConnected { agent_id, .. } => {
+                self.check_agent(&agent_id)?;
+                Ok(Vec::new())
             }
             AgentMessage::AgentReady { agent_id, .. }
             | AgentMessage::AgentReleased { agent_id, .. } => {
                 self.check_agent(&agent_id)?;
-                Ok(vec![])
+                Ok(Vec::new())
             }
             AgentMessage::AgentDisconnected { agent_id } => {
                 self.check_agent(&agent_id)?;
@@ -34,23 +34,15 @@ impl SpeculativeTree {
                 self.check_agent(&agent_id)?;
                 Err(io::Error::other(reason))
             }
-            AgentMessage::BranchCreated { branch_id } | AgentMessage::BranchReady { branch_id } => {
+            AgentMessage::BranchCreated { branch_id }
+            | AgentMessage::BranchReady { branch_id }
+            | AgentMessage::Output { branch_id, .. }
+            | AgentMessage::AdapterCapabilityGap { branch_id, .. } => {
                 self.branch(&branch_id)?;
-                Ok(vec![])
+                Ok(Vec::new())
             }
             AgentMessage::EnvironmentRequested { branch_id } => {
-                let branch = self.branch(&branch_id)?;
-                if branch.role == BranchRole::Candidate
-                    && branch.status.is_live_candidate()
-                    && branch.environment_id.is_none()
-                    && branch.execution_state.runtime == RuntimeExecutionState::Unknown
-                {
-                    self.record_runtime_state(
-                        &branch_id,
-                        RuntimeExecutionState::EnvironmentRequested,
-                    )?;
-                }
-                Ok(vec![])
+                self.handle_environment_requested(&branch_id)
             }
             AgentMessage::BranchSuspended {
                 branch_id,
@@ -59,24 +51,27 @@ impl SpeculativeTree {
             } => self.handle_branch_suspended(&branch_id, reason, detail.as_deref()),
             AgentMessage::BranchResumed { branch_id } => self.handle_branch_resumed(&branch_id),
             AgentMessage::BranchStarted { branch_id } => self.handle_branch_started(&branch_id),
-            AgentMessage::ActionFinished {
+            AgentMessage::ActionStarted {
                 task_id,
                 branch_id,
                 action_id,
                 action_kind,
-                status,
+                name,
+                parent_action_id,
+                arguments,
+                semantics,
                 timestamp_ms,
-                result,
-                evidence,
-            } => self.handle_action_finished(
+                ..
+            } => self.handle_action_started(
                 &task_id,
-                branch_id,
+                &branch_id,
                 action_id,
                 action_kind,
-                status,
+                name,
+                parent_action_id,
+                arguments,
+                semantics,
                 timestamp_ms,
-                result,
-                evidence,
             ),
             AgentMessage::ActionProgress {
                 task_id,
@@ -99,42 +94,29 @@ impl SpeculativeTree {
                 partial_content,
                 timestamp_ms,
             ),
-            AgentMessage::TurnCompleted { branch_id } => {
-                let branch = self.branch_mut(&branch_id)?;
-                let active = branch.execution_state.turn_active;
-                branch.execution_state.turn_active = false;
-                branch.progress.close_round();
-                if branch.role == BranchRole::Candidate
-                    && branch.status == BranchStatus::Running
-                {
-                    self.change_status(
-                        &branch_id,
-                        BranchStatus::Finished,
-                        "Candidate turn completed",
-                    )?;
-                }
-                if active
-                    && !self.is_stopping()
-                    && self.authority_branch_id.as_deref() == Some(&branch_id)
-                {
-                    self.finish_task();
-                }
-                Ok(vec![])
-            }
+            AgentMessage::ActionFinished {
+                task_id,
+                branch_id,
+                action_id,
+                action_kind,
+                status,
+                timestamp_ms,
+                result,
+                evidence,
+            } => self.handle_action_finished(
+                &task_id,
+                branch_id,
+                action_id,
+                action_kind,
+                status,
+                timestamp_ms,
+                result,
+                evidence,
+            ),
+            AgentMessage::TurnCompleted { branch_id } => self.handle_turn_completed(&branch_id),
             AgentMessage::Transcript {
                 branch_id, entry, ..
-            } => {
-                self.branch_mut(&branch_id)?
-                    .execution_position
-                    .transcript_index += 1;
-                self.transcripts.append(branch_id, entry);
-                Ok(vec![])
-            }
-            AgentMessage::Output { branch_id, .. }
-            | AgentMessage::AdapterCapabilityGap { branch_id, .. } => {
-                self.branch(&branch_id)?;
-                Ok(vec![])
-            }
+            } => self.handle_transcript(branch_id, entry),
             AgentMessage::Usage {
                 branch_id,
                 action_id,
@@ -143,82 +125,16 @@ impl SpeculativeTree {
                 started_at_ms,
                 finished_at_ms,
                 ..
-            } => {
-                let duration_ms = finished_at_ms.checked_sub(started_at_ms);
-                let tokens_used = usage["totalTokens"].as_u64().unwrap_or_default();
-                let has_tokens = tokens_used > 0
-                    || usage["input"].as_u64().unwrap_or_default() > 0
-                    || usage["output"].as_u64().unwrap_or_default() > 0;
-                let track_load = self
-                    .metrics
-                    .contains(&crate::control_plane::policy::PolicyMetric::InferenceLoad);
-                let load_sample = if track_load && has_tokens && let Some(ms) = duration_ms {
-                    let branch = self.branch(&branch_id)?;
-                    let failed_or_cancelled = action_id
-                        .as_deref()
-                        .and_then(|id| branch.action_facts.get(id))
-                        .is_some_and(|fact| fact.status != ActionStatus::Succeeded);
-                    if failed_or_cancelled {
-                        None
-                    } else {
-                        let canonical_model = action_id
-                            .as_deref()
-                            .and_then(|id| {
-                                branch
-                                    .action_facts
-                                    .get(id)
-                                    .and_then(|fact| fact.result.as_ref()?.get("model")?.as_str())
-                                    .or_else(|| {
-                                        branch
-                                            .active_actions
-                                            .get(id)
-                                            .and_then(|a| a.arguments.as_ref()?.get("model")?.as_str())
-                                    })
-                            })
-                            .unwrap_or(&model)
-                            .to_owned();
-                        Some((canonical_model, ms))
-                    }
-                } else {
-                    None
-                };
-                self.branch_mut(&branch_id)?
-                    .model_usage
-                    .push(ModelUsageFact {
-                        action_id,
-                        model,
-                        started_at_ms,
-                        finished_at_ms,
-                        duration_ms,
-                        tokens_used,
-                        cost: usage["cost"]["total"].as_f64(),
-                    });
-                if let Some((canonical_model, ms)) = load_sample {
-                    self.runtime_metrics.inference_load.record_usage(&canonical_model, ms);
-                }
-                Ok(vec![])
-            }
-            AgentMessage::ActionStarted {
-                task_id,
-                branch_id,
-                action_id,
-                action_kind,
-                name,
-                parent_action_id,
-                arguments,
-                timestamp_ms,
-                ..
-            } => self.handle_action_started(
-                &task_id,
+            } => self.handle_usage(
                 &branch_id,
                 action_id,
-                action_kind,
-                name,
-                parent_action_id,
-                arguments,
-                timestamp_ms,
+                model,
+                usage,
+                started_at_ms,
+                finished_at_ms,
             ),
-            AgentMessage::BeforeActionRequest(_) | AgentMessage::SpeculativeAdmissionRequest { .. } => Err(invalid_input(
+            AgentMessage::BeforeActionRequest(_)
+            | AgentMessage::SpeculativeAdmissionRequest { .. } => Err(invalid_input(
                 "speculative admission must be handled by the coordinator",
             )),
             AgentMessage::BranchReleased { branch_id } => self.handle_branch_released(&branch_id),
@@ -248,6 +164,107 @@ impl SpeculativeTree {
         }
     }
 
+    fn handle_environment_requested(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
+        let branch = self.branch(branch_id)?;
+        if branch.role == BranchRole::Candidate
+            && branch.status.is_live_candidate()
+            && branch.environment_id.is_none()
+            && branch.execution_state.runtime == RuntimeExecutionState::Unknown
+        {
+            self.record_runtime_state(branch_id, RuntimeExecutionState::EnvironmentRequested)?;
+        }
+        Ok(Vec::new())
+    }
+
+    fn handle_turn_completed(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
+        let branch = self.branch_mut(branch_id)?;
+        let active = branch.execution_state.turn_active;
+        branch.execution_state.turn_active = false;
+        branch.progress.close_round();
+        if branch.role == BranchRole::Candidate && branch.status == BranchStatus::Running {
+            self.change_status(branch_id, BranchStatus::Finished, "Candidate turn completed")?;
+        }
+        if active && !self.is_stopping() && self.authority_branch_id.as_deref() == Some(branch_id) {
+            self.finish_task();
+        }
+        Ok(Vec::new())
+    }
+
+    fn handle_transcript(
+        &mut self,
+        branch_id: String,
+        entry: serde_json::Value,
+    ) -> io::Result<Vec<AgentCommand>> {
+        self.branch_mut(&branch_id)?
+            .execution_position
+            .transcript_index += 1;
+        self.transcripts.append(branch_id, entry);
+        Ok(Vec::new())
+    }
+
+    fn handle_usage(
+        &mut self,
+        branch_id: &str,
+        action_id: Option<String>,
+        model: String,
+        usage: serde_json::Value,
+        started_at_ms: u64,
+        finished_at_ms: u64,
+    ) -> io::Result<Vec<AgentCommand>> {
+        let duration_ms = finished_at_ms.checked_sub(started_at_ms);
+        let tokens_used = usage["totalTokens"].as_u64().unwrap_or_default();
+        let has_tokens = tokens_used > 0
+            || usage["input"].as_u64().unwrap_or_default() > 0
+            || usage["output"].as_u64().unwrap_or_default() > 0;
+        let track_load = self
+            .metrics
+            .contains(&crate::control_plane::policy::PolicyMetric::InferenceLoad);
+        let load_sample = if track_load && has_tokens && let Some(ms) = duration_ms {
+            let branch = self.branch(branch_id)?;
+            let failed_or_cancelled = action_id
+                .as_deref()
+                .and_then(|id| branch.action_facts.get(id))
+                .is_some_and(|fact| fact.status != ActionStatus::Succeeded);
+            if failed_or_cancelled {
+                None
+            } else {
+                let canonical_model = action_id
+                    .as_deref()
+                    .and_then(|id| {
+                        branch
+                            .action_facts
+                            .get(id)
+                            .and_then(|fact| fact.result.as_ref()?.get("model")?.as_str())
+                            .or_else(|| {
+                                branch
+                                    .active_actions
+                                    .get(id)
+                                    .and_then(|a| a.arguments.as_ref()?.get("model")?.as_str())
+                            })
+                    })
+                    .unwrap_or(&model)
+                    .to_owned();
+                Some((canonical_model, ms))
+            }
+        } else {
+            None
+        };
+        self.branch_mut(branch_id)?.model_usage.push(ModelUsageFact {
+            action_id,
+            model,
+            started_at_ms,
+            finished_at_ms,
+            duration_ms,
+            tokens_used,
+            cost: usage["cost"]["total"].as_f64(),
+        });
+        if let Some((canonical_model, ms)) = load_sample {
+            self.runtime_metrics
+                .inference_load
+                .record_usage(&canonical_model, ms);
+        }
+        Ok(Vec::new())
+    }
     fn check_agent(&self, agent_id: &str) -> io::Result<()> {
         if agent_id != self.agent_id {
             return Err(invalid_input("agent id does not match controller"));
@@ -404,19 +421,21 @@ impl SpeculativeTree {
             let progress = &mut branch.progress;
             if count {
                 progress.action_counts.get_or_insert_with(Default::default)
-                    .record(action_kind, &action.name, action.arguments.as_ref().unwrap_or(&Value::Null));
+                    .record(action_kind, &action.semantics);
             }
             if writes && action_kind == ActionKind::ToolExecution {
                 progress.action_writes.get_or_insert_with(Default::default)
-                    .record(&action_id, &action.name, evidence.as_ref());
+                    .record(&action_id, &action.semantics, evidence.as_ref());
             }
             if reads && action_kind == ActionKind::ToolExecution {
                 progress.action_reads.get_or_insert_with(Default::default)
-                    .record(&action_id, &action.name, evidence.as_ref());
+                    .record(&action_id, &action.semantics, evidence.as_ref());
             }
-            if net && action_kind == ActionKind::ToolExecution && matches!(action.name.as_str(), "bash" | "exec") {
+            if net && action_kind == ActionKind::ToolExecution
+                && let Some(net_evidence) = evidence.as_ref().and_then(|v| v.get("action_net_accesses"))
+            {
                 progress.action_net_accesses.get_or_insert_with(Default::default)
-                    .record(&action_id, evidence.as_ref().and_then(|v| v.get("action_net_accesses")));
+                    .record(&action_id, Some(net_evidence));
             }
             let is_error = result["is_error"].as_bool().unwrap_or(status == ActionStatus::Failed);
             let summary = json!({"kind":action_kind, "name":action.name, "status":status, "is_error":is_error});
@@ -725,6 +744,7 @@ impl SpeculativeTree {
         name: String,
         parent_action_id: Option<String>,
         arguments: Value,
+        semantics: Vec<ActionSemantic>,
         timestamp_ms: u64,
     ) -> io::Result<Vec<AgentCommand>> {
         if task_id != self.execution_id {
@@ -739,7 +759,7 @@ impl SpeculativeTree {
             }
         }
         let result = self.register_action(branch_id, action_id, ActionRecord {
-            action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms), progress: None,
+            action_kind, name, parent_action_id, arguments: Some(arguments), semantics, started_at_ms: Some(timestamp_ms), progress: None,
         });
         if result.is_ok() {
             let chance_admitted = self

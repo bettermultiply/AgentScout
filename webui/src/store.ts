@@ -23,7 +23,7 @@ import {
   type TreeFoldState,
 } from './tree/folding'
 import { cachedLayoutTree, clearCachedTreeLayout } from './tree/geometry'
-import { DEFAULT_TUNING, normalizeTuning, type TreeTuning } from './tree/tuning'
+import { DEFAULT_TUNING, normalizeTuning, removeTuningParams, type TreeTuning } from './tree/tuning'
 
 export type ConnectionState =
   | 'idle'
@@ -374,6 +374,12 @@ export const useAppStore = create<AppStore>((set, get) => {
     treeFoldByTask: {},
     treeTuning: (() => {
       try {
+        const url = new URL(window.location.href)
+        if (removeTuningParams(url.searchParams)) {
+          window.history.replaceState(window.history.state, '', url)
+        }
+      } catch {}
+      try {
         const stored = window.localStorage.getItem('ascout-tree-tuning')
         return stored ? normalizeTuning(JSON.parse(stored)) : DEFAULT_TUNING
       } catch { return DEFAULT_TUNING }
@@ -381,6 +387,7 @@ export const useAppStore = create<AppStore>((set, get) => {
     setTreeTuning(tuning) {
       const { state, selectedTaskId, treeTuning, activeRunId } = get()
       if ((Object.keys(DEFAULT_TUNING) as Array<keyof TreeTuning>).every(key => Object.is(treeTuning[key], tuning[key]))) return
+      try { window.localStorage.setItem('ascout-tree-tuning', JSON.stringify(tuning)) } catch {}
       set({ treeTuning: tuning, treeGraph: graphFor(state, selectedTaskId, tuning, get().treeFoldByTask, activeRunId) })
     },
     toggleBranchFold(branchId) {

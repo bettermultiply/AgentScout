@@ -6,7 +6,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::{Component, Path};
 
 use serde_json::Value;
-use yaml_rust2::scanner::{Scanner, TokenType};
+use yaml_rust2::parser::{Event, EventReceiver, Parser};
+use yaml_rust2::scanner::TScalarStyle;
 
 use super::compile::{Binding, CANDIDATE_FIELDS, EffectBinding, ExtentBinding, MatchBinding, PredictBinding, SelectBinding};
 use crate::control_plane::gateway::agent::protocol::ActionKind;
@@ -102,68 +103,259 @@ pub(super) fn open_source(root: &File, name: &str) -> io::Result<File> {
     Ok(directory)
 }
 
-pub(super) fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
-    let mut scanner = Scanner::new(text.chars());
-    let mut depth = 0_usize;
-    for token in scanner.by_ref() {
-        match token.1 {
-            TokenType::Alias(_)
-            | TokenType::Anchor(_)
-            | TokenType::Tag(_, _)
-            | TokenType::TagDirective(_, _)
-            | TokenType::VersionDirective(_, _) => {
-                return Err(invalid(
-                    "YAML anchors, aliases, tags and directives are not supported",
-                ));
-            }
-            TokenType::BlockSequenceStart
-            | TokenType::BlockMappingStart
-            | TokenType::FlowSequenceStart
-            | TokenType::FlowMappingStart => {
-                depth += 1;
-                require(depth <= 32, "YAML nesting exceeds 32")?;
-            }
-            TokenType::BlockEnd | TokenType::FlowSequenceEnd | TokenType::FlowMappingEnd => {
-                depth = depth.saturating_sub(1)
-            }
-            _ => {}
-        }
-    }
-    if let Some(error) = scanner.get_error() {
-        return Err(invalid(error));
-    }
-    // serde_yaml::Value rejects duplicate keys (including inside configuration).
-    let value: serde_yaml::Value = serde_yaml::from_str(text).map_err(invalid)?;
-    fn walk(value: &serde_yaml::Value) -> io::Result<()> {
-        match value {
-            serde_yaml::Value::Mapping(map) => {
-                for (key, value) in map {
-                    require(
-                        key.as_str().is_some_and(|k| k != "<<"),
-                        "YAML keys must be strings; merge keys are forbidden",
-                    )?;
-                    walk(value)?;
-                }
-            }
-            serde_yaml::Value::Sequence(items) => {
-                for item in items {
-                    walk(item)?;
-                }
-            }
-            serde_yaml::Value::Number(n) => require(
-                n.as_i64().is_some()
-                    || (n.as_u64().is_none() && n.as_f64().is_some_and(f64::is_finite)),
-                "invalid YAML number",
-            )?,
-            serde_yaml::Value::Tagged(_) => return Err(invalid("YAML tags are forbidden")),
-            _ => {}
-        }
-        Ok(())
-    }
-    walk(&value)?;
-    serde_yaml::from_value(value).map_err(invalid)
+enum YamlContainer {
+    Seq(Vec<Value>),
+    Map {
+        entries: serde_json::Map<String, Value>,
+        pending_key: Option<String>,
+    },
 }
 
+struct YamlToJson {
+    stack: Vec<YamlContainer>,
+    root: Option<Value>,
+    docs: usize,
+    error: Option<io::Error>,
+}
+
+impl YamlToJson {
+    fn new() -> Self {
+        Self {
+            stack: Vec::new(),
+            root: None,
+            docs: 0,
+            error: None,
+        }
+    }
+
+    fn fail(&mut self, message: impl std::fmt::Display) {
+        if self.error.is_none() {
+            self.error = Some(invalid(message));
+        }
+    }
+
+    fn expecting_map_key(&self) -> bool {
+        matches!(
+            self.stack.last(),
+            Some(YamlContainer::Map {
+                pending_key: None,
+                ..
+            })
+        )
+    }
+
+    fn push_value(&mut self, value: Value) {
+        match self.stack.last_mut() {
+            Some(YamlContainer::Seq(items)) => items.push(value),
+            Some(YamlContainer::Map {
+                entries,
+                pending_key,
+            }) => {
+                if let Some(key) = pending_key.take() {
+                    entries.insert(key, value);
+                } else {
+                    self.fail("YAML keys must be strings; merge keys are forbidden");
+                }
+            }
+            None => self.root = Some(value),
+        }
+    }
+}
+
+fn parse_plain_yaml_scalar(text: &str) -> io::Result<Value> {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" => return Ok(Value::Null),
+        "true" | "True" | "TRUE" => return Ok(Value::Bool(true)),
+        "false" | "False" | "FALSE" => return Ok(Value::Bool(false)),
+        ".nan" | ".NaN" | ".NAN" | ".inf" | ".Inf" | ".INF" | "+.inf" | "+.Inf" | "+.INF"
+        | "-.inf" | "-.Inf" | "-.INF" => return Err(invalid("invalid YAML number")),
+        _ => {}
+    }
+    if let Some(hex) = text.strip_prefix("0x")
+        && !hex.is_empty()
+        && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return i64::from_str_radix(hex, 16)
+            .map(|n| Value::Number(n.into()))
+            .map_err(|_| invalid("invalid YAML number"));
+    }
+    if let Some(oct) = text.strip_prefix("0o")
+        && !oct.is_empty()
+        && oct.bytes().all(|b| matches!(b, b'0'..=b'7'))
+    {
+        return i64::from_str_radix(oct, 8)
+            .map(|n| Value::Number(n.into()))
+            .map_err(|_| invalid("invalid YAML number"));
+    }
+    let unsigned = text
+        .strip_prefix('+')
+        .or_else(|| text.strip_prefix('-'))
+        .unwrap_or(text);
+    if !unsigned.is_empty() && unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return text
+            .parse::<i64>()
+            .map(|n| Value::Number(n.into()))
+            .map_err(|_| invalid("invalid YAML number"));
+    }
+    if is_yaml_float(unsigned) {
+        let parsed = text
+            .parse::<f64>()
+            .ok()
+            .filter(|n| n.is_finite())
+            .and_then(serde_json::Number::from_f64)
+            .ok_or_else(|| invalid("invalid YAML number"))?;
+        return Ok(Value::Number(parsed));
+    }
+    Ok(Value::String(text.to_owned()))
+}
+
+fn is_yaml_float(unsigned: &str) -> bool {
+    let (mantissa, exp) = match unsigned.find(['e', 'E']) {
+        Some(idx) => (&unsigned[..idx], Some(&unsigned[idx + 1..])),
+        None => (unsigned, None),
+    };
+    if let Some(exp) = exp {
+        let exp = exp
+            .strip_prefix('+')
+            .or_else(|| exp.strip_prefix('-'))
+            .unwrap_or(exp);
+        if exp.is_empty() || !exp.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    if let Some((int_part, frac_part)) = mantissa.split_once('.') {
+        (!int_part.is_empty() || !frac_part.is_empty())
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && frac_part.bytes().all(|b| b.is_ascii_digit())
+    } else {
+        exp.is_some() && !mantissa.is_empty() && mantissa.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+impl EventReceiver for YamlToJson {
+    fn on_event(&mut self, event: Event) {
+        if self.error.is_some() {
+            return;
+        }
+        match event {
+            Event::StreamStart | Event::StreamEnd | Event::DocumentEnd | Event::Nothing => {}
+            Event::DocumentStart => {
+                self.docs += 1;
+                if self.docs > 1 {
+                    self.fail("multi-document YAML is not supported");
+                }
+            }
+            Event::Alias(_) => {
+                self.fail("YAML anchors, aliases, tags and directives are not supported");
+            }
+            Event::SequenceStart(aid, tag) => {
+                if aid != 0 || tag.is_some() {
+                    self.fail("YAML anchors, aliases, tags and directives are not supported");
+                } else if self.expecting_map_key() {
+                    self.fail("YAML keys must be strings; merge keys are forbidden");
+                } else if self.stack.len() >= 32 {
+                    self.fail("YAML nesting exceeds 32");
+                } else {
+                    self.stack.push(YamlContainer::Seq(Vec::new()));
+                }
+            }
+            Event::MappingStart(aid, tag) => {
+                if aid != 0 || tag.is_some() {
+                    self.fail("YAML anchors, aliases, tags and directives are not supported");
+                } else if self.expecting_map_key() {
+                    self.fail("YAML keys must be strings; merge keys are forbidden");
+                } else if self.stack.len() >= 32 {
+                    self.fail("YAML nesting exceeds 32");
+                } else {
+                    self.stack.push(YamlContainer::Map {
+                        entries: serde_json::Map::new(),
+                        pending_key: None,
+                    });
+                }
+            }
+            Event::SequenceEnd => match self.stack.pop() {
+                Some(YamlContainer::Seq(items)) => self.push_value(Value::Array(items)),
+                _ => self.fail("unexpected YAML sequence end"),
+            },
+            Event::MappingEnd => match self.stack.pop() {
+                Some(YamlContainer::Map {
+                    entries,
+                    pending_key: None,
+                }) => self.push_value(Value::Object(entries)),
+                _ => self.fail("unexpected YAML mapping end"),
+            },
+            Event::Scalar(text, style, aid, tag) => {
+                if aid != 0 || tag.is_some() {
+                    self.fail("YAML anchors, aliases, tags and directives are not supported");
+                    return;
+                }
+                if self.expecting_map_key() {
+                    if text == "<<" {
+                        self.fail("YAML keys must be strings; merge keys are forbidden");
+                        return;
+                    }
+                    if style == TScalarStyle::Plain {
+                        match parse_plain_yaml_scalar(&text) {
+                            Ok(Value::String(_)) => {}
+                            _ => {
+                                self.fail("YAML keys must be strings; merge keys are forbidden");
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(YamlContainer::Map {
+                        entries,
+                        pending_key,
+                    }) = self.stack.last_mut()
+                    {
+                        if entries.contains_key(&text) {
+                            self.fail(format!("duplicate YAML key: {text}"));
+                            return;
+                        }
+                        *pending_key = Some(text);
+                    }
+                    return;
+                }
+                let value = if style == TScalarStyle::Plain {
+                    match parse_plain_yaml_scalar(&text) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            self.error = Some(err);
+                            return;
+                        }
+                    }
+                } else {
+                    Value::String(text)
+                };
+                self.push_value(value);
+            }
+        }
+    }
+}
+
+pub(super) fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('%') {
+            return Err(invalid(
+                "YAML anchors, aliases, tags and directives are not supported",
+            ));
+        }
+        break;
+    }
+    let mut receiver = YamlToJson::new();
+    Parser::new_from_str(text)
+        .load(&mut receiver, true)
+        .map_err(invalid)?;
+    if let Some(err) = receiver.error {
+        return Err(err);
+    }
+    let value = receiver.root.unwrap_or(Value::Null);
+    serde_json::from_value(value).map_err(invalid)
+}
 pub(super) fn check_json(value: &Value, depth: usize) -> io::Result<()> {
     require(depth <= 32, "JSON nesting exceeds 32")?;
     match value {
@@ -693,3 +885,75 @@ pub(super) fn ids(value: &Value, key: &str) -> io::Result<BTreeSet<String>> {
     Ok(ids)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::parse_yaml;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn parse_yaml_handles_core_scalars_and_nested_structures() {
+        let yaml = r#"
+version: 1
+enabled: true
+disabled: false
+empty: null
+tilde: ~
+quoted_num: "123"
+quoted_bool: "true"
+neg: -42
+hex: 0x10
+oct: 0o10
+ratio: 0.75
+items:
+  - alpha
+  - nested: {k: "v"}
+"#;
+        let parsed: Value = parse_yaml(yaml).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "version": 1,
+                "enabled": true,
+                "disabled": false,
+                "empty": null,
+                "tilde": null,
+                "quoted_num": "123",
+                "quoted_bool": "true",
+                "neg": -42,
+                "hex": 16,
+                "oct": 8,
+                "ratio": 0.75,
+                "items": ["alpha", {"nested": {"k": "v"}}],
+            })
+        );
+    }
+
+    #[test]
+    fn parse_yaml_rejects_unsafe_and_invalid_constructs() {
+        assert!(parse_yaml::<Value>("a: &x 1\nb: *x\n").is_err());
+        assert!(parse_yaml::<Value>("a: !tag 1\n").is_err());
+        assert!(parse_yaml::<Value>("%YAML 1.2\n---\na: 1\n").is_err());
+        assert!(parse_yaml::<Value>("a: 1\na: 2\n").is_err());
+        assert!(parse_yaml::<Value>("<<: {a: 1}\n").is_err());
+        assert!(parse_yaml::<Value>("123: value\n").is_err());
+        assert!(parse_yaml::<Value>("true: value\n").is_err());
+        assert!(parse_yaml::<Value>("a: .inf\n").is_err());
+        assert!(parse_yaml::<Value>("a: .nan\n").is_err());
+        assert!(parse_yaml::<Value>("a: 18446744073709551615\n").is_err());
+        assert!(parse_yaml::<Value>("a: 1\n---\nb: 2\n").is_err());
+        let deep = format!("{}{}", "[".repeat(33), "]".repeat(33));
+        assert!(parse_yaml::<Value>(&deep).is_err());
+    }
+
+    #[test]
+    fn parse_yaml_accepts_all_builtin_policy_manifests() {
+        for entry in std::fs::read_dir("assets/policy").unwrap() {
+            let path = entry.unwrap().path().join("policy.yaml");
+            let text = std::fs::read_to_string(&path).unwrap();
+            let value: Value = parse_yaml(&text)
+                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+            assert!(value.is_object(), "{} should be a mapping", path.display());
+        }
+    }
+}

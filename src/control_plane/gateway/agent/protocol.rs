@@ -48,6 +48,16 @@ pub enum CommandStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ActionSemantic {
+    Read,
+    Write,
+    Exec,
+    Other,
+    ModelInference,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ActionKind {
     ModelInference,
     ToolExecution,
@@ -394,6 +404,8 @@ pub enum AgentMessage {
         parent_action_id: Option<String>,
         name: String,
         arguments: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        semantics: Vec<ActionSemantic>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<Value>,
         /// Instrumentation 测量的事件时刻（Unix 毫秒），不是 control plane 收到消息的时刻。

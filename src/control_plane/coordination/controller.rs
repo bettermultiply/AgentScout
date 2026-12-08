@@ -540,7 +540,7 @@ impl SpeculationCoordinator {
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
         let matching = || policy.matching_admit_rules(request.action_kind, &request.name, depth);
-        if !candidate && request.allow_split_prefix && request.action_kind == ActionKind::ToolExecution && request.name == "bash"
+        if !candidate && request.allow_split_prefix && request.action_kind == ActionKind::ToolExecution
             && let Some(command) = request.arguments["command"].as_str()
         {
             for (rule, checked) in matching() {
@@ -1711,18 +1711,22 @@ fn result_metadata(
         .action_facts
         .iter()
         .map(|(id, fact)| {
-            let files = fact
-                .result
-                .as_ref()
-                .ok_or("missing tool result")
-                .and_then(|result| match result["tool_name"].as_str() {
+            let files = fact.result.as_ref().ok_or("missing tool result").and_then(|result| {
+                if let Some(paths) = branch.progress.action_write_paths(id) {
+                    return Ok(paths
+                        .iter()
+                        .map(|path| workspace.join(path.strip_prefix("./").unwrap_or(path)))
+                        .collect());
+                }
+                match result["tool_name"].as_str() {
                     Some("edit" | "write") => result["arguments"]["path"]
                         .as_str()
                         .ok_or("missing result file")
                         .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
                     Some("read") => Ok(Vec::new()),
                     _ => Err("cannot determine the file dependencies of the selected result"),
-                });
+                }
+            });
             (
                 id.clone(),
                 ResultMetadata {
@@ -1833,7 +1837,6 @@ pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_
 pub(super) fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: usize) -> (Vec<Value>, Vec<Value>) {
     let mut history = branch_history(tree, parent, "", max_entries);
     let mut observations = candidate_results(tree, parent, &[]);
-    observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
     let observed_ids: HashSet<_> = observations.iter()
         .filter_map(|entry| entry["action_id"].as_str())
         .collect();
@@ -1962,7 +1965,7 @@ pub(super) fn recent_completed_actions(
             "timestamp_ms": fact.timestamp_ms, "started_at_ms": fact.started_at_ms, "status": fact.status,
             "tool_name": result["tool_name"].as_str().map(summary),
             "arguments": result.get("arguments"), "is_error": result.get("is_error"),
-            "exit_code": result["exit_code"].as_i64().or_else(|| result["details"]["exitCode"].as_i64()),
+            "exit_code": crate::control_plane::action_exit_code(result),
             "content": content(result.get("content").unwrap_or(&result["payload"]))})
     }).collect()
 }
