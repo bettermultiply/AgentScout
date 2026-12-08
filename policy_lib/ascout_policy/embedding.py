@@ -1,5 +1,7 @@
 """Small deterministic embeddings and backend-isolated similarity search."""
+import functools
 import hashlib
+import heapq
 import json
 import math
 import os
@@ -8,10 +10,20 @@ import urllib.error
 import urllib.request
 from typing import TypedDict
 
+_WORD_RE = re.compile(r"\w+")
+
 
 class EmbeddingVector(TypedDict):
     backend: str
     vector: list[float]
+
+
+@functools.lru_cache(maxsize=8192)
+def _hash_feature(feature: str, dimensions: int) -> tuple[int, int]:
+    digest = hashlib.sha256(feature.encode()).digest()
+    slot = int.from_bytes(digest[:4], "little") % dimensions
+    sign = 1 if digest[4] & 1 else -1
+    return slot, sign
 
 
 class Embedder:
@@ -60,15 +72,19 @@ class Embedder:
                 raise ValueError("invalid embeddings response") from error
         else:
             vectors = []
+            dims = self.dimensions
+            hash_feature = _hash_feature
             for text in texts:
-                vector = [0.0] * self.dimensions
-                text = text.lower()
-                tokens = re.findall(r"\w+", text)
-                features = tokens + ["#" + text[i:i + n] for n in (2, 3) for i in range(max(0, len(text) - n + 1))]
-                for feature in features:
-                    digest = hashlib.sha256(feature.encode()).digest()
-                    slot = int.from_bytes(digest[:4], "little") % self.dimensions
-                    vector[slot] += 1 if digest[4] & 1 else -1
+                vector = [0.0] * dims
+                lowered = text.lower()
+                text_len = len(lowered)
+                for feature in _WORD_RE.findall(lowered):
+                    slot, sign = hash_feature(feature, dims)
+                    vector[slot] += sign
+                for n in (2, 3):
+                    for i in range(max(0, text_len - n + 1)):
+                        slot, sign = hash_feature("#" + lowered[i:i + n], dims)
+                        vector[slot] += sign
                 vectors.append(vector)
         return [{"backend": self.backend, "vector": _normalize(vector)} for vector in vectors]
 
@@ -76,11 +92,28 @@ class Embedder:
 def _normalize(vector):
     if not isinstance(vector, list) or not all(type(x) in (float, int) and math.isfinite(x) for x in vector):
         raise ValueError("vector must contain finite numbers")
-    scale = max(map(abs, vector), default=0)
-    if scale:
-        vector = [x / scale for x in vector]
     norm = math.hypot(*vector)
-    return [x / norm for x in vector] if norm else [0.0 for _ in vector]
+    if not norm:
+        return [0.0 for _ in vector]
+    if not math.isfinite(norm):
+        scale = max(map(abs, vector), default=0)
+        if scale:
+            vector = [x / scale for x in vector]
+            norm = math.hypot(*vector)
+    return [x / norm for x in vector]
+
+
+def _cosine_normalized(norm_a, raw_b):
+    if len(norm_a) != len(raw_b):
+        raise ValueError("vector dimensions differ")
+    norm_b = math.hypot(*raw_b)
+    if not norm_b or not all(type(x) in (float, int) and math.isfinite(x) for x in raw_b):
+        if not isinstance(raw_b, list) or not all(type(x) in (float, int) and math.isfinite(x) for x in raw_b):
+            raise ValueError("vector must contain finite numbers")
+        return 0.0
+    if not math.isfinite(norm_b):
+        return math.fsum(x * y for x, y in zip(norm_a, _normalize(raw_b)))
+    return math.fsum(x * y for x, y in zip(norm_a, raw_b)) / norm_b
 
 
 def create_embedder(config=None):
@@ -102,6 +135,16 @@ def cosine_similarity(vec_a, vec_b):
 def top_k_search(query, candidates, k=5):
     if type(k) is not int or k < 0:
         raise ValueError("k must be a nonnegative integer")
-    hits = [(cosine_similarity(query, item), item) for item in candidates
-            if item.get("backend") == query.get("backend")]
-    return [item for _, item in sorted(hits, key=lambda hit: -hit[0])[:k]]
+    backend = query.get("backend")
+    norm_query = _normalize(query["vector"])
+    if k == 0:
+        for item in candidates:
+            if item.get("backend") == backend and len(item["vector"]) != len(norm_query):
+                raise ValueError("vector dimensions differ")
+        return []
+    hits = [
+        (_cosine_normalized(norm_query, item["vector"]), -idx, item)
+        for idx, item in enumerate(candidates)
+        if item.get("backend") == backend
+    ]
+    return [item for _, _, item in heapq.nlargest(k, hits)]

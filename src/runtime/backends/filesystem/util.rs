@@ -245,13 +245,25 @@ pub(crate) fn normalize_relative_path(value: &str) -> Result<String, BackendErro
 }
 
 pub(crate) fn remove_subtree(view: &mut View, path: &str) {
-    let prefix = format!("{path}/");
-    view.retain(|key, _| key != path && !key.starts_with(&prefix));
+    view.remove(path);
+    remove_children(view, path);
 }
 
 pub(crate) fn remove_children(view: &mut View, path: &str) {
-    let prefix = format!("{path}/");
-    view.retain(|key, _| !key.starts_with(&prefix));
+    use std::ops::Bound;
+    let mut prefix = String::with_capacity(path.len() + 1);
+    prefix.push_str(path);
+    prefix.push('/');
+    let mut end = String::with_capacity(path.len() + 1);
+    end.push_str(path);
+    end.push('0');
+    let keys: Vec<String> = view
+        .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Excluded(end.as_str())))
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in keys {
+        view.remove(&key);
+    }
 }
 
 pub(crate) fn safe_join(root: &Path, relative: &str) -> Result<PathBuf, BackendError> {
@@ -278,4 +290,73 @@ pub(crate) fn now_nanos() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|value| value.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime::backends::filesystem::{Node, NodeKind};
+
+    fn dummy_node(kind: NodeKind) -> Node {
+        Node {
+            mode: 0o644,
+            size: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+            inode: 0,
+            kind,
+            source: None,
+            opaque: false,
+            redirect: None,
+            metacopy: false,
+        }
+    }
+
+    #[test]
+    fn remove_subtree_and_children_preserve_sibling_prefix_paths() {
+        let mut view = View::new();
+        for key in ["a", "a/1", "a/2", "a0", "a-1", "a/1/x"] {
+            view.insert(key.to_string(), dummy_node(NodeKind::File));
+        }
+        remove_children(&mut view, "a");
+        let remaining: Vec<_> = view.keys().cloned().collect();
+        assert_eq!(remaining, vec!["a", "a-1", "a0"]);
+
+        view.insert("a/1".to_string(), dummy_node(NodeKind::File));
+        remove_subtree(&mut view, "a");
+        let remaining: Vec<_> = view.keys().cloned().collect();
+        assert_eq!(remaining, vec!["a-1", "a0"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_remove_children_range_vs_retain() {
+        let mut base = View::new();
+        for i in 0..10_000 {
+            base.insert(format!("dir_{:02}/file_{:04}.rs", i / 100, i), dummy_node(NodeKind::File));
+        }
+        let targets: Vec<String> = (0..2000).map(|i| format!("dir_{:02}/file_{:04}.rs", i / 100, i)).collect();
+
+        let mut legacy_view = base.clone();
+        let t0 = std::time::Instant::now();
+        for path in &targets {
+            let prefix = format!("{path}/");
+            legacy_view.retain(|key, _| !key.starts_with(&prefix));
+        }
+        let legacy_us = t0.elapsed().as_micros();
+
+        let mut fast_view = base;
+        let t1 = std::time::Instant::now();
+        for path in &targets {
+            remove_children(&mut fast_view, path);
+        }
+        let fast_us = t1.elapsed().as_micros();
+        assert_eq!(legacy_view.len(), fast_view.len());
+        println!(
+            "remove_children (10k view, 2k ops) legacy={} us, fast={} us, speedup={:.1}x",
+            legacy_us,
+            fast_us,
+            legacy_us as f64 / fast_us.max(1) as f64
+        );
+    }
 }
