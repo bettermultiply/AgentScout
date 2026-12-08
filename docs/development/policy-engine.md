@@ -51,11 +51,11 @@
 
 | Decision | 必需顶层字段 | 默认 `context.*` | 允许按需 `inputs`（`context.*`）与输出说明 |
 |---|---|---|---|
-| `admit.check` | `op`、`context` | `user_task`、`branch`、`runtime`、`policy_state` | 可选 `history`、`action_counts`/`writes`/`net_accesses`；返回布尔值（拆前缀检查返回分段对象） |
+| `admit.check` | `op`、`context` | `user_task`、`branch`、`runtime`、`policy_state` | 可选 `history`、`action_*`、`tool_latency`、`inference_load`、`in_flight_inference`、`in_flight_content`；返回布尔值或 `{"admit": bool, "recheck_after_ms"?: int}`（拆前缀检查返回分段对象） |
 | `select` | `pending_chances`、`context` | `branch`、`scheduling`、`policy_state` | 可选 `user_task`、`action_*`；返回输入 `chance_id` 的无重复有序子集 |
 | `rebalance` | `active`、`paused`、`context` | `branch`、`scheduling`、`policy_state` | 可选 `user_task`、`action_*`；返回每 Branch 至多一次的 `pause`/`resume`/`preempt` |
 | `extent` | `progress`、`context` | `branch`、`policy_state` | 可选 `user_task`、`hook_count`、`active_time`、`resource_counters`、`result_facts`、`semantic_facts`、`action_*`；输出 `stop`/`continue` |
-| `predict` | `chance`、`assumption_set`、`context` | `user_task`、`branch`、`workspace`、`runtime`、`policy_state` | 可选 `history`、`scheduling`、`action_*`；输出 `{abstain: true}` 或非空 `proposals` |
+| `predict` | `chance`、`assumption_set`、`context` | `user_task`、`branch`、`workspace`、`runtime`、`policy_state` | 可选 `history`、`scheduling`、`action_*`、`tool_latency`、`inference_load`、`in_flight_inference`、`in_flight_content`；输出 `{abstain: true}` 或非空 `proposals` |
 | `launch` | `chance`、`authority`、`candidates`、`context` | `branch`、`policy_state` | 可选 `scheduling`、`user_task`（`independent: true` 可先于预测求值）；输出布尔值 |
 | `effect` | `effect`、`context` | `user_task`、`branch`、`runtime`、`policy_state` | 可选 `history`、`action_*`；输出 `allow`/`deny`/`block`/`default`/`stage`/`simulate` |
 | `match` | `proposal`、`evidence`、`context` | `user_task`、`branch`、`workspace`、`policy_state` | 可选 `authority_suffix`、`authority_outcome`、`candidate_results`、`history`；输出 `verdict` + 可选 `score`/`details` |
@@ -65,6 +65,7 @@
 - **观察与去重支撑**：`dispose` 可读取权威 `authority_observations` 与每分支最近 32 条 `delivered_results`（`Yield` 与已应用 `Part` 的 Bash 结果）；`ascout_policy.verification` 与 `verification_split` 负责识别测试/构建子命令（`PIPESTATUS` / 退出码）、分段执行（仅支持静态简单命令与显式 heredoc）与逐行原文去重。
 
 - **Bash 前缀拆分**：权威 Bash 执行边界允许拆分时，控制面以 `context.inspection: verification_suffix` 调用匹配规则的 `admit.check`。Coding 策略用 `ascout_policy.verification_split` 识别静态简单命令和显式 heredoc，控制面核对返回片段能还原原命令后下发 `split_execute`，由 Instrumentation 执行前缀并处理验证后缀。
+- **模型推理途中准入（`recheck_after_ms`）**：`BeforeAction(ModelInference)` 返回 `{"admit": false, "recheck_after_ms": d}` 时，控制面立即放行权威并在 `SpeculativeTree::next_deadline()` 登记单次续约时刻；Pi 插桩层通过非阻塞 `action_progress` 节流上报在途字符数、估算 token 与流式文本（上限 32 KiB），控制面到期后复用 `admit.check` 尽力唤醒。首次中途准入直接将 `Chance` 置为 `AuthorityState::Fetching` 且不再续约，Pi / `dsh` 在收到 `start_candidate` 时恢复父 checkpoint 仲裁标记；过期中途决策在权威 `ActionFinished` 后自动丢弃。
 
 ## 4. Coding 三阶段循环与已知差距
 

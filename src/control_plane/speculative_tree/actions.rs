@@ -7,9 +7,17 @@ pub enum BeforeActionOutcome {
     Allow,
     Simulate,
     Admit { rule_name: String },
+    Defer { recheck_after_ms: u64 },
     Suspend { reason: BlockedReason, detail: Option<String> },
     Deny { reason: String },
     SplitExecute { prefix: String, separator: String, verification: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MidInferenceAdmitOutcome {
+    Admit { rule_name: String },
+    Defer { recheck_after_ms: u64 },
+    GiveUp,
 }
 use super::acceptance::ValidationRecord;
 use crate::protocol::contract::Acceptance;
@@ -51,6 +59,7 @@ pub struct ToolPending {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlOperation {
     EvaluateBeforeAction(BeforeActionRequest),
+    EvaluateMidInferenceAdmit(BeforeActionRequest),
     Select(Vec<String>),
     Predict(ToolPending),
     Launch(ToolPending),
@@ -74,7 +83,7 @@ impl ControlOperation {
 
     pub fn branch(&self) -> Option<&str> {
         match self {
-            Self::EvaluateBeforeAction(request) => Some(&request.branch_id),
+            Self::EvaluateBeforeAction(request) | Self::EvaluateMidInferenceAdmit(request) => Some(&request.branch_id),
             Self::Select(_) | Self::Rebalance => None,
             Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.branch_id),
             Self::ReleaseMark(branch, _) => Some(branch),
@@ -97,6 +106,7 @@ impl ControlOperation {
 #[derive(Serialize)]
 pub enum ControlResult {
     BeforeAction(BeforeActionOutcome),
+    MidInferenceAdmit(MidInferenceAdmitOutcome),
     WithPolicyState {
         result: Box<ControlResult>,
         updates: BTreeMap<String, serde_json::Map<String, Value>>,
@@ -354,6 +364,7 @@ impl SpeculativeTree {
     fn complete_before_action(&mut self, request: BeforeActionRequest, result: Result<ControlResult, String>, actions: &mut ControlActions) -> io::Result<()> {
         let branch = self.branch(&request.branch_id)?;
         if self.is_stopping() || branch.status.is_discarded() { return Ok(()); }
+        let request_snapshot = request.clone();
         let BeforeActionRequest { branch_id, action_id, action_kind, name, arguments, checkpoint, timestamp_ms, .. } = request;
         let outcome = match result {
             Ok(ControlResult::BeforeAction(outcome)) => outcome,
@@ -373,10 +384,28 @@ impl SpeculativeTree {
                     return Ok(());
                 }
                 self.register_action(&branch_id, action_id.clone(), ActionRecord {
-                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, started_at_ms: None,
+                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, started_at_ms: None, progress: None,
                 })?;
                 self.admit_chance(&branch_id, &action_id, &name, Some(rule_name), arguments, checkpoint, Some(timestamp_ms))?;
                 return Ok(());
+            }
+            BeforeActionOutcome::Defer { recheck_after_ms } => {
+                if branch.allow_promote
+                    && branch.status != BranchStatus::Promoting
+                    && !self.chances.values().any(|chance| chance.parent_branch_id == branch_id && chance.operation_id == action_id)
+                {
+                    self.register_action(&branch_id, action_id.clone(), ActionRecord {
+                        action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), started_at_ms: None, progress: None,
+                    })?;
+                    self.deferred_admits.insert(
+                        (branch_id.clone(), action_id.clone()),
+                        DeferredAdmit {
+                            request: request_snapshot,
+                            recheck_at_ms: now_ms().saturating_add(recheck_after_ms),
+                        },
+                    );
+                }
+                return self.release_authority(&branch_id, &action_id, None, actions);
             }
             BeforeActionOutcome::Suspend { reason, detail } => {
                 self.handle_branch_suspended(&branch_id, reason, detail.as_deref())?;
@@ -394,6 +423,98 @@ impl SpeculativeTree {
                 json!({"phase":"split_execute", "prefix":prefix, "separator":separator, "verification":verification}),
         };
         actions.commands.push(self.resolve_pending(&branch_id, &action_id, reply)?);
+        Ok(())
+    }
+
+    fn complete_mid_inference_admit(
+        &mut self,
+        request: BeforeActionRequest,
+        result: Result<ControlResult, String>,
+        actions: &mut ControlActions,
+    ) -> io::Result<()> {
+        let Ok(branch) = self.branch(&request.branch_id) else { return Ok(()) };
+        if self.is_stopping()
+            || branch.status.is_discarded()
+            || !branch.allow_promote
+            || branch.status == BranchStatus::Promoting
+            || !branch.active_actions.contains_key(&request.action_id)
+            || self.chances.values().any(|chance| {
+                chance.parent_branch_id == request.branch_id && chance.operation_id == request.action_id
+            })
+        {
+            return Ok(());
+        }
+        let outcome = match result {
+            Ok(ControlResult::MidInferenceAdmit(outcome)) => outcome,
+            Err(error) => {
+                actions.records.push(json!({
+                    "message": "policy_error",
+                    "decision": "admit.check",
+                    "reason": error,
+                }));
+                MidInferenceAdmitOutcome::GiveUp
+            }
+            _ => unreachable!(),
+        };
+        match outcome {
+            MidInferenceAdmitOutcome::Admit { rule_name } => {
+                let chance_id = self.admit_chance(
+                    &request.branch_id,
+                    &request.action_id,
+                    &request.name,
+                    Some(rule_name),
+                    request.arguments,
+                    request.checkpoint,
+                    Some(now_ms()),
+                )?;
+                self.change_authority_state(&chance_id, AuthorityState::Fetching)?;
+            }
+            MidInferenceAdmitOutcome::Defer { recheck_after_ms } => {
+                self.deferred_admits.insert(
+                    (request.branch_id.clone(), request.action_id.clone()),
+                    DeferredAdmit {
+                        request,
+                        recheck_at_ms: now_ms().saturating_add(recheck_after_ms),
+                    },
+                );
+            }
+            MidInferenceAdmitOutcome::GiveUp => {}
+        }
+        Ok(())
+    }
+
+    fn progress_deferred_admits(&mut self, actions: &mut ControlActions) -> io::Result<()> {
+        let now = now_ms();
+        let due: Vec<(String, String)> = self
+            .deferred_admits
+            .iter()
+            .filter(|((branch_id, action_id), deferred)| {
+                deferred.recheck_at_ms <= now
+                    && !self.work_operations().any(|work| {
+                        matches!(
+                            work,
+                            ControlOperation::EvaluateMidInferenceAdmit(req)
+                                if req.branch_id == *branch_id && req.action_id == *action_id
+                        )
+                    })
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in due {
+            let Some(deferred) = self.deferred_admits.remove(&key) else { continue };
+            let Ok(branch) = self.branch(&key.0) else { continue };
+            if branch.status.is_discarded()
+                || !branch.allow_promote
+                || branch.status == BranchStatus::Promoting
+                || !branch.active_actions.contains_key(&key.1)
+                || self.chances.values().any(|chance| {
+                    chance.parent_branch_id == key.0 && chance.operation_id == key.1
+                })
+            {
+                continue;
+            }
+            self.schedule(ControlOperation::EvaluateMidInferenceAdmit(deferred.request), actions);
+        }
         Ok(())
     }
 
@@ -498,7 +619,7 @@ impl SpeculativeTree {
             checkpoint, action_kind, parent_action_id, timestamp_ms, ..
         } = message else { unreachable!() };
         self.register_action(&branch_id, operation_id.clone(), ActionRecord {
-            action_kind, name: tool_name.clone(), parent_action_id, arguments: None, started_at_ms: None,
+            action_kind, name: tool_name.clone(), parent_action_id, arguments: None, started_at_ms: None, progress: None,
         })?;
         let branch = self.branch(&branch_id)?;
         // Admission can cross the acceptance pause in transit. The Agent
@@ -584,6 +705,7 @@ impl SpeculativeTree {
         };
         match work {
             ControlOperation::EvaluateBeforeAction(request) => self.complete_before_action(request, result, &mut actions)?,
+            ControlOperation::EvaluateMidInferenceAdmit(request) => self.complete_mid_inference_admit(request, result, &mut actions)?,
             ControlOperation::Select(ids) => {
                 self.complete_select(ids, result, &mut actions)?;
             }
@@ -1938,6 +2060,7 @@ impl SpeculativeTree {
         }
         self.sweep_chances(&mut actions)?;
         if !self.is_stopping() {
+            self.progress_deferred_admits(&mut actions)?;
             self.progress_chances(&mut actions)?;
             for candidate in self.pending_candidates() {
                 if self.work_operations().any(|work| work.branch() == Some(candidate.as_str())) {

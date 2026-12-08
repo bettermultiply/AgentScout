@@ -295,6 +295,7 @@ async function startCandidate(command: Command) {
     const token = command.checkpoint as Partial<NonNullable<typeof checkpoint>['token']> | undefined;
     if (!parent || !operation || !checkpoint || token?.adapter !== 'dsh' || token.kind !== 'checkpoint'
         || token.opaqueId !== checkpoint.token.opaqueId || cancelled.has(id) || host.closing) throw Error('Candidate checkpoint unavailable');
+    checkpoint.speculationSkipped = false;
     const controller = new AbortController();
     setups.set(id, controller);
     await access.control(command);

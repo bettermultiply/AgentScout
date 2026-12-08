@@ -144,6 +144,7 @@ impl SpeculativeTree {
         reason: &str,
     ) -> io::Result<()> {
         if status.is_discarded() {
+            self.deferred_admits.retain(|(branch, _), _| branch != id);
             self.record_session_interruption(Some(id), "Branch is closing");
         }
         let current = self.branch(id)?;
@@ -329,6 +330,7 @@ impl SpeculativeTree {
             .map(|(_, deadline)| deadline)
             .chain(self.chances.values().filter_map(|chance| chance.wait.map(|wait| wait.deadline_at)))
             .chain(self.pending_commands.values().map(|command| command.deadline_at))
+            .chain(self.deferred_admits.values().map(|deferred| deferred.recheck_at_ms))
             .min()
 
     }

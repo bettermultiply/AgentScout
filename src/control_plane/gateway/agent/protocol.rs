@@ -458,6 +458,21 @@ pub enum AgentMessage {
         /// Instrumentation 观察到的结果到达时刻（Unix 毫秒）。
         timestamp_ms: u64,
     },
+    ActionProgress {
+        task_id: String,
+        branch_id: String,
+        action_id: String,
+        action_kind: ActionKind,
+        #[serde(default)]
+        output_chars: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output_tokens: Option<u64>,
+        #[serde(default)]
+        approx_tokens: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partial_content: Option<String>,
+        timestamp_ms: u64,
+    },
     PhaseTiming {
         task_id: String,
         branch_id: String,
