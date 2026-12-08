@@ -6,7 +6,7 @@ CONFIGDIR ?= $(HOME)/.config/ascout
 PI_ROOT ?= $(shell if test -d "$(abspath ../pi)"; then printf '%s' "$(abspath ../pi)"; fi)
 
 NODE_UNIT_TESTS = tests/pi-asc-proxy.mjs tests/pi-eec.mjs tests/pi-access.mjs tests/pi-notification-adapter.mjs tests/pi-notification.mjs tests/pi-history-regressions.mjs tests/pi-standalone-continuation.mjs tests/pi-prediction-result.mjs
-NODE_PORTABLE_E2E = tests/pi-filesystem-tools.mjs tests/executable-backend-cancellation.mjs tests/coding-policy-e2e.mjs tests/policy-decision-e2e.mjs tests/policy-requirements-e2e.mjs tests/pi-fast-speculation.mjs
+NODE_PORTABLE_E2E = tests/pi-filesystem-tools.mjs tests/executable-backend-cancellation.mjs tests/coding-policy-e2e.mjs tests/policy-decision-e2e.mjs tests/policy-requirements-e2e.mjs tests/pi-fast-speculation.mjs tests/pi-post-ascout-handoff.mjs
 REPLAY_VERIFY = tools/replay/verify/b1.ts tools/replay/verify/native.ts tools/replay/verify/b1-pi.ts
 
 all: frontend pi-deps

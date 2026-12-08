@@ -1112,8 +1112,10 @@ impl SpeculativeTree {
         // The retired parent still owns the source Environment and historical fork links.
         self.chance_mut(&inner_chance)?.branch_ids.retain(|id| id != winner);
         self.chance_mut(&outer_chance)?.branch_ids.push(winner.to_owned());
+        let outer_proposal = self.branch(parent)?.proposal_id.clone();
         let branch = self.prediction_mut(winner)?;
         branch.chance_id = Some(outer_chance);
+        branch.proposal_id = outer_proposal;
         branch.execution_position.operation_id = parent_operation;
         let status = if matches!(previous_status, BranchStatus::Blocked(reason) if reason != BlockedReason::EffectWriteHeld) {
             previous_status
@@ -1173,12 +1175,16 @@ impl SpeculativeTree {
     }
 
     fn record_accepted_chance(&mut self, branch_id: &str, reason: &str) -> io::Result<()> {
-        if let Some(chance_id) = self.branch(branch_id)?.chance_id.clone()
-            && let Some(assumption) = self.own_assumption(self.branch(branch_id)?).cloned()
+        let branch = self.branch(branch_id)?;
+        if let Some(chance_id) = branch.chance_id.clone()
+            && let Some(proposal_id) = branch
+                .proposal_id
+                .clone()
+                .or_else(|| self.own_assumption(branch).map(|assumption| assumption.proposal_id.clone()))
         {
             self.change_chance_stage(
                 &chance_id,
-                ChanceStage::Accepted(assumption.proposal_id),
+                ChanceStage::Accepted(proposal_id),
                 reason,
             )?;
         }
