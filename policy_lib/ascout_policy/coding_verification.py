@@ -1,5 +1,3 @@
-"""Shared bash verification speculation decisions for coding policies."""
-
 _REFERENCE_HEADER = 'Additional message for reference:'
 _INHERIT_CANDIDATE_OPTIONS = {'model': None, 'thinking': None, 'candidate_guidance': None}
 
@@ -310,13 +308,6 @@ def _bash_commands(command):
 
 
 def _workspace_shell_path(path, directories):
-    """Resolve a shell path against the tracked workspace directory stack.
-
-    Returns (True, directory stack) after the path, with a None stack for an
-    absolute target that stays inside the workspace but cannot be related to its
-    root from here. Returns (False, None) when the path may leave the workspace.
-    Once the stack is unknown, only paths without '..' resolve.
-    """
     if not isinstance(path, str):
         return False, None
     if path.startswith('$PWD') or path.startswith('${PWD}'):
@@ -626,11 +617,6 @@ def _authority_run_history(history, observations):
 
 
 def _deliverable_results(context, candidate, config, *, outcome=None, references=True):
-    """Results a Yield or Salvage can hand to Authority, extracted only then.
-
-    Deduplication parses the run history and the candidate's outputs, so only a
-    decision that delivers them pays for it.
-    """
     actions = [entry for entry in context.get('candidate_results', []) if entry.get('tool_name')]
     if not actions:
         return []

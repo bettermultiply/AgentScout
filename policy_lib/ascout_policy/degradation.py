@@ -1,5 +1,3 @@
-"""Detect observable stalls in a candidate's completed tool actions."""
-
 from .info_match import (_aligned_info, _normalized_calls, _search_covered, _uncovered,
                          extract_info_set)
 

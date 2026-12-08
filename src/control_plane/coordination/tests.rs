@@ -1977,7 +1977,6 @@ def predict_mid(data, *, policy_config, capabilities):
         timestamp_ms: 100,
     };
 
-    // 1. t=0 before_action defers with recheck_after_ms = 0 and releases authority immediately.
     let actions = tree.before_action(req.clone()).unwrap();
     let (work_id, op) = actions.operations.into_iter().next().unwrap();
     let prepared = SpeculationCoordinator::prepare(&tree, &policy, &caps, &op).unwrap();
@@ -1992,7 +1991,6 @@ def predict_mid(data, *, policy_config, capabilities):
     assert!(tree.chances().is_empty());
     assert!(tree.next_deadline().is_some());
 
-    // 2. Authority starts and emits first progress chunk (< 100 chars) -> Policy renews once.
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: String::new(),
         branch_id: "authority".into(),
@@ -2024,7 +2022,6 @@ def predict_mid(data, *, policy_config, capabilities):
     tree.complete_work(work_id, res).unwrap();
     assert!(tree.chances().is_empty());
 
-    // 3. Second progress chunk (>= 100 chars) -> Policy admits mid-inference!
     tree.handle_message(AgentMessage::ActionProgress {
         task_id: String::new(),
         branch_id: "authority".into(),
@@ -2043,14 +2040,11 @@ def predict_mid(data, *, policy_config, capabilities):
     let res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared);
     assert!(matches!(res, Ok(ControlResult::MidInferenceAdmit(MidInferenceAdmitOutcome::Admit { ref rule_name })) if rule_name == "model_explore"));
     let admitted = tree.complete_work(work_id, res).unwrap();
-    // Authority was already released at t=0, so no duplicate ResolvePending is sent.
     assert!(admitted.commands.is_empty());
     assert_eq!(tree.chances().len(), 1);
     let chance = tree.chances().values().next().unwrap();
     assert_eq!(chance.authority, AuthorityState::Fetching);
 
-    // 4. Subsequent progress() selects the chance and runs Predict with in_flight_* context;
-    //    no further EvaluateMidInferenceAdmit is scheduled (single admission).
     let prog3 = tree.progress(&caps).unwrap();
     assert!(!prog3.operations.iter().any(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))));
     let (sel_id, sel_op) = prog3.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::Select(_))).unwrap();
@@ -2096,11 +2090,9 @@ fn mid_inference_admit_discards_stale_decision_after_authority_finishes() {
         Ok(ControlResult::BeforeAction(BeforeActionOutcome::Defer { recheck_after_ms: 0 })),
     ).unwrap();
 
-    // Wake mid-inference admit while authority is still active.
     let prog = tree.progress(&caps).unwrap();
     let (mid_id, _) = prog.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))).unwrap();
 
-    // Authority finishes BEFORE mid-inference admit returns.
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: String::new(),
         branch_id: "authority".into(),
@@ -2112,7 +2104,6 @@ fn mid_inference_admit_discards_stale_decision_after_authority_finishes() {
         timestamp_ms: 250,
     }).unwrap();
 
-    // Stale Admit decision arrives late -> must be silently discarded without creating a Chance.
     let completed = tree.complete_work(
         mid_id,
         Ok(ControlResult::MidInferenceAdmit(MidInferenceAdmitOutcome::Admit { rule_name: "model_explore".into() })),

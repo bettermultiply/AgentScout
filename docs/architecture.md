@@ -1,6 +1,6 @@
 # AScout 架构
 
-本文定义 AScout 的系统一级分层、三侧责任边界、控制闭环以及 Rust 代码模块结构。具体语义细则见对应子文档，本文不重复展开各侧内部规则。
+本文定义 AScout 的系统一级分层、三侧责任边界与控制闭环。具体语义细则见对应子文档，本文不重复展开各侧内部规则。
 
 ## 1. 架构总览
 
@@ -54,58 +54,10 @@ sequenceDiagram
 | **control plane** | Gateway、UI Projection、Policy Engine、Speculation Coordinator、Ledger | Session 的 Speculative Tree 和分支进度、Policy 编译及九类 Decision 求值、调度与裁决、只读观察缓存和旁路运行记录 |
 | **Runtime** | runtime proxy、backend registry、base runtime、agent supervisor、External Effect Coordinator | Environment 与 Backend 实例关联、隔离承载、能力验证、外部效果暂存释放与物化落实 |
 
-### 3.1 代码模块结构
-
-`src/` 按三侧边界划分为以下顶层模块，`lib.rs` 仅作模块声明：
-
-```text
-src/
-  lib.rs
-  telemetry.rs                 OpenTelemetry 追踪接入
-  protocol/                    线上契约与传输编解码（mod / contract / transport）
-  control_plane/               control plane
-    mod.rs
-    speculative_tree/          Tree、Branch 状态机及合法转换
-    coordination/              SpeculationCoordinator、session 启动/续聊与执行循环
-    ledger.rs                  异步旁路运行记录
-    ui_projection.rs           界面缓存与连接读取位置管理
-    system_log.rs              进程级系统运行日志
-    policy/                    YAML 编译、Python 求值、Decision 与校验
-    gateway/                   Agent、UI 与 Runtime 通信接入
-    observation.rs             只读观察事件投影
-  runtime/                     runtime proxy 进程与通用组合层
-    mod.rs
-    proxy/                     会话、队列、结果缓存、分发与取消边界
-    backend_registry.rs        backend 实现登记与接口检查
-    backend.rs                 Backend trait、BackendContext 与错误定义
-    base.rs                    实例管理、Environment 关联与启停编排
-    coordination.rs            Runtime 内部操作协调与执行准入边界
-    environment.rs             Environment 生命周期状态管理
-    identity.rs                请求与环境身份分配
-    execution_wire.rs          独立执行连接二进制帧编解码
-    launch_plan.rs             启动与执行访问计划描述
-    bash_observation.rs        Bash 子命令与输出边界解析
-    lifecycle.rs               操作受理、排空与保留状态
-    executable_backend.rs      独立可执行 backend 接口与进程回收
-    capabilities.rs            多 Backend 能力合并
-    selection.rs               Policy、路由与 BackendConnection 选择
-    agent_supervisor.rs        run 级 Agent 与 Instrumentation 宿主管理
-    process/                   环境进程的原生 namespace/mount、cgroup 与进程组实现
-    backends/                  filesystem / firecracker / nle
-  bin/                         可执行入口、配置读取与组件装配
-```
-
-**模块依赖方向**：
-- `protocol` 仅依赖 serde 等外部基础库，不依赖 `control_plane` 或 `runtime`。
-- `control_plane` 依赖 `protocol`，不直接依赖 `runtime` 内部实现。
-- `runtime` 依赖 `protocol` 与具体 Backend；各 Backend 仅依赖通用 trait 与启动片段，不向通用层反向注入产品或 workload 语义。
-- `bin/` 负责参数与配置装配，通过库公开 API 连接各侧组件。
-
 ## 4. 相关文档
 
 - [Instrumentation 设计](design/agent-integration.md)：接入组件、执行切缝、交互接口与权威历史整理
 - [control plane 设计](design/control-plane.md)：Gateway、Policy Engine、Coordinator、Ledger 与观察接口
 - [Runtime 设计](design/runtime.md)：Environment 身份、物化条件与可插拔能力
 - [runtime proxy 契约设计](design/runtime-adapter-contract.md)：control plane 与 Runtime 之间的线上契约
-- [runtime proxy 接入指南](development/runtime-adapter.md)：Backend 与 runtime proxy 实现指南
-- [设计决策](design/decisions.md) · [底座设计决策](design/speculation-decisions.md)：核心取舍与理由速查
+- [设计决策](design/decisions.md)：核心取舍与理由速查

@@ -1,5 +1,3 @@
-"""Find a verification suffix in a deliberately small subset of Bash lists."""
-
 import re
 
 from .shell_parse import SHELL_RESERVED as _RESERVED, SHELL_TOKEN_RE as _TOKEN
@@ -15,7 +13,6 @@ _SHELL_VARIABLE = re.compile(r'(?:BASH\w*|ENV|SHELLOPTS|POSIXLY_CORRECT|FUNCNEST
 
 
 def _boundaries(source):
-    """Yield separators only after the entire source parses as simple commands."""
     position = 0
     name = redirect = heredoc = None
     pending_and = assignments = False
@@ -84,7 +81,6 @@ def _boundaries(source):
 
 
 def split_verification(command):
-    """Return an exact prefix and independent verification suffix, or None."""
     if not isinstance(command, str) or '\0' in command or is_verification_command(command):
         return None
     commands = _boundaries(command)

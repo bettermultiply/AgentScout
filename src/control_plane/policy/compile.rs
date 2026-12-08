@@ -702,7 +702,6 @@ fn policy_name(source: &std::path::Path) -> io::Result<String> {
         .map(str::to_owned).ok_or_else(|| invalid("missing Policy name"))
 }
 
-/// A compiled Policy published only after its bindings have been validated.
 #[derive(Debug, Clone, Serialize)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,4 +1,3 @@
-"""Small deterministic embeddings and backend-isolated similarity search."""
 import functools
 import hashlib
 import heapq

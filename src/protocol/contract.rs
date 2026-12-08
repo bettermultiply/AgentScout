@@ -26,7 +26,6 @@ pub enum EnvironmentState {
     Suspended,
     Terminated,
     Cleaned,
-    /// 各 Backend 的状态不一致，不能继续普通操作。
     PartiallyAvailable,
 }
 
@@ -69,7 +68,6 @@ pub struct AgentLaunch {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub log: PathBuf,
-    /// Optional execution identity supplied by the caller. The host belongs to the run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance_id: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -161,7 +159,6 @@ pub struct RuntimeCapabilities {
     pub tools: Vec<RuntimeTool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub features: Vec<String>,
-    /// 能从父环境派生出具有独立身份和生命周期的子环境；不承诺复制内部资源。
     #[serde(default)]
     pub branch_environment: bool,
     /// `Some(false)` 表示 discard 可用，后台删除为 O(文件数)。`None` 表示未声明。
@@ -247,7 +244,6 @@ pub enum Operation {
         /// Full acceptance can continue in the source if no state transfer is needed.
         source_environment_id: String,
         full: bool,
-        /// None means Policy did not authorize part. Empty means results only.
         part: Option<PartSelection>,
         /// The caller owns a preceding SuspendEnvironment and the matching resume.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -409,8 +405,6 @@ pub struct BackendState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OperationResult {
     pub request_id: String,
-    /// Created Environment on successful establish/branch, target otherwise.
-    /// Establish failures without a created Environment omit this field.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub environment_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -50,7 +50,7 @@ AssumptionSet = frozenset[Assumption]
 
 Child 从 `Branch barrier` 上的 parent `execution base` 开始推进，不要求在登记瞬间即刻创建独立环境。当 Policy、Contract 或效果管理要求独立承载时，control plane 向 Runtime 申请独占 Environment，并严格依据返回的实际建立或失败结果更新 Branch 视图；登记失败不得留下半创建 Branch。
 
-Branch 允许在承载未分离前使用受控的共享执行视图，但必须保证**不影响权威路径和其他 Branch**：可能影响外部或同级的操作必须在生效前被阻止、暂存或受控隔离。具体承载形态及强弱边界见 [runtime proxy 接入指南](../development/runtime-adapter.md)。
+Branch 允许在承载未分离前使用受控的共享执行视图，但必须保证**不影响权威路径和其他 Branch**：可能影响外部或同级的操作必须在生效前被阻止、暂存或受控隔离。具体契约边界见 [runtime proxy 契约设计](runtime-adapter-contract.md)。
 
 ## 4. Branch 生命周期
 

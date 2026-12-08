@@ -55,7 +55,7 @@ Instrumentation 的静态表只用于判断一次执行前往返是否必要。�
 
 ### 4.2 Policy 目录组织
 
-每份 Policy 存放于配置 `policy_dir` 下的独立子目录，包含 `policy.yaml` 与关联源码（如 `decisions.py`）；具体配置路径、CLI 选策与续聊记录格式见 [README](../../../README.md) 与 [Policy Engine 原型](../../development/policy-engine.md)。
+每份 Policy 存放于配置 `policy_dir` 下的独立子目录，包含 `policy.yaml` 与关联源码（如 `decisions.py`）；具体配置路径与 CLI 选策见 [README](../../../README.md)。
 
 ## 跨任务记录与结束回调
 
@@ -77,4 +77,3 @@ Python Policy 标准库 `ascout_policy.embedding` 提供本地确定性向量、
 - [Policy Decisions](../policy-decisions.md)：九类 Decision 的完整语义与输入输出
 - [Speculation Contract](../speculation-contract.md)：Policy 与 Runtime 能力的语义对齐
 - [Instrumentation 设计](../agent-integration.md)：静态过滤、执行前请求与命令落实
-- [Policy Engine 原型](../../development/policy-engine.md)：当前 YAML/Python 原型接口与限制

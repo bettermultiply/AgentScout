@@ -1,4 +1,3 @@
-//! Branch-local simulation and ordered publication of external effects.
 mod stdio;
 #[cfg(test)]
 mod tests;

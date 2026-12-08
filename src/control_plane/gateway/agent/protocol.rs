@@ -188,7 +188,6 @@ pub enum AgentCommand {
         branch_id: String,
         policy_digest: String,
         effect: Value,
-        /// Stateless filtering metadata compiled by the control plane.
         rules: Vec<Value>,
     },
     Prompt {
@@ -408,7 +407,6 @@ pub enum AgentMessage {
         semantics: Vec<ActionSemantic>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<Value>,
-        /// Instrumentation 测量的事件时刻（Unix 毫秒），不是 control plane 收到消息的时刻。
         timestamp_ms: u64,
     },
     BeforeActionRequest(BeforeActionRequest),
@@ -428,7 +426,6 @@ pub enum AgentMessage {
         arguments: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<Value>,
-        /// 投机开始的 Instrumentation 测量时刻（Unix 毫秒）。
         timestamp_ms: u64,
     },
     Transcript {
@@ -467,7 +464,6 @@ pub enum AgentMessage {
         result: Value,
         #[serde(default)]
         evidence: Option<Value>,
-        /// Instrumentation 观察到的结果到达时刻（Unix 毫秒）。
         timestamp_ms: u64,
     },
     ActionProgress {
@@ -502,14 +498,12 @@ pub enum AgentMessage {
     },
     Usage {
         branch_id: String,
-        /// 无法配对时为 None，用量仍上报。
         #[serde(default)]
         action_id: Option<String>,
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking_level: Option<String>,
         usage: Value,
-        /// Instrumentation 测量的模型请求开始与结束时刻（Unix 毫秒）。
         started_at_ms: u64,
         finished_at_ms: u64,
     },

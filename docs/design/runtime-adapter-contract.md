@@ -97,7 +97,7 @@ AdapterDeclaration
     -> CapabilityView（供 Policy Engine 匹配、拒绝或降级）
 ```
 
-- **验证身份独立**：`validation_status` 与 `validation_evidence` 仅能由 Registry 生成，runtime proxy 不得自填；接口可解析只代表可接入，不自动把环境保证标为已验证（当前接入范围见 [runtime proxy 接入指南](../development/runtime-adapter.md#当前接入范围)）。
+- **验证身份独立**：`validation_status` 与 `validation_evidence` 仅能由 Registry 生成，runtime proxy 不得自填；接口可解析只代表可接入，不自动把环境保证标为已验证。
 - **比较规则**：`non_interference` 不按机制名称排序，仅按覆盖范围与限制的包含关系比较；`deployment_conditions` 或配置变化必须产生新声明并重新经过 Registry。
 
 ## 6. 验证状态
@@ -123,4 +123,3 @@ AdapterDeclaration
 - [Speculation Contract 设计](speculation-contract.md)：Policy 与 runtime proxy 之间的总体契约
 - [Runtime 设计](runtime.md#runtime-的组件职责)：backend registry 的归属与整体责任
 - [control plane 设计](control-plane.md)：control plane 如何使用能力视图与处理结果
-- [runtime proxy 接入指南](../development/runtime-adapter.md)：Backend 实现建议与当前接入进度

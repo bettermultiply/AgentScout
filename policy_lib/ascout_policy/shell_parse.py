@@ -1,5 +1,3 @@
-"""Shared shell lexing, command splitting, and observation-text helpers."""
-
 import re
 from dataclasses import dataclass
 
@@ -28,12 +26,10 @@ class Command:
 
 
 def iter_shell_tokens(command):
-    """Iterate shell tokens while keeping quoted or escaped separators intact."""
     return SHELL_OPERATOR_RE.finditer(command)
 
 
 def split_shell_commands(source):
-    """Recognize flat shell lists, keeping pipelines and heredocs intact."""
     commands, stages = [], []
     position = 0
     line = 1
@@ -92,7 +88,6 @@ def split_shell_commands(source):
 
 
 def entry_output(entry):
-    """Extract plain-text output from a tool observation entry."""
     result = entry.get('result') or entry
     content = result.get('content')
     if isinstance(content, str):
@@ -107,7 +102,6 @@ def entry_output(entry):
 
 
 def may_expose_environment(source):
-    """Keep obvious environment dumps and credential lookups out of references."""
     return bool(re.search(
         r'(?im)(?:^|[;|&\n])[ \t]*(?:(?:command|builtin)\s+)*(?:[^\s;|&]*/)?'
         r'(?:printenv\b|env\s*(?=$|[;|&])|set\s*(?=$|[;|&])|export\s+-p\b|declare\s+-x\s*(?=$|[;|&]))'
@@ -118,7 +112,6 @@ def may_expose_environment(source):
 
 
 def split_literal_and(source):
-    """Split a flat && list of allowlisted, side-effect-free literal commands."""
     if not isinstance(source, str):
         return None
     parts = [part.strip(' \t') for part in source.split('&&')]

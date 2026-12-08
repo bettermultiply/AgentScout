@@ -18,7 +18,6 @@ fn cstr(value: &OsStr) -> io::Result<CString> {
     CString::new(value.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-/// Enters a new unprivileged user+mount namespace with private mount propagation.
 pub fn enter_user_mount_ns() -> io::Result<()> {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     check(unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) })?;
@@ -154,7 +153,6 @@ fn prepare_bind_target(target: &Path, is_dir: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Mounts an OverlayFS using pre-opened directory FDs (top-to-bottom order in `lowers`).
 pub fn mount_overlay_fds(
     lowers: &[OwnedFd],
     writable: Option<(&OwnedFd, &OwnedFd)>,

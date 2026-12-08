@@ -12,7 +12,6 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
 
     let mut config = FilesystemConfig::new(root.path().join("state"));
     config.force_overlay = true;
-    // Configure both the parent workspace and a nested child directory as independent overlay units.
     config.isolated_paths = Some(vec![workspace.clone(), submount.clone()]);
     let backend = FilesystemBackend::new(config).unwrap();
     assert!(backend.usable, "native overlay probe failed");
@@ -20,7 +19,6 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
     let authority = BackendContext::new("authority");
     backend.establish(&authority).unwrap();
 
-    // Workspace-scoped selection must cover both the parent workspace and its nested submount.
     let selected = {
         let state = backend.environment().unwrap();
         let mut env = state.environments.get("authority").unwrap().clone();
@@ -31,7 +29,6 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
     assert!(targets.contains(&workspace), "missing parent mount: {targets:?}");
     assert!(targets.contains(&submount), "missing nested submount: {targets:?}");
 
-    // Writes inside the sandbox must update both parent and nested submount without leaking to host.
     assert!(run_in_environment(
         &backend,
         "authority",
@@ -42,7 +39,6 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
     assert_eq!(fs::read_to_string(workspace.join("parent.txt")).unwrap(), "host-parent");
     assert_eq!(fs::read_to_string(submount.join("child.txt")).unwrap(), "host-child");
 
-    // Fork a candidate branch, modify both mounts, diff, and accept back into authority.
     let mark = backend
         .mark("authority", "m1", &[PathScope::Workspace])
         .unwrap();
@@ -80,12 +76,10 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
         .unwrap();
     backend.resume(&authority).unwrap();
     assert!(receipt.confirmation.published);
-    // Still isolated from host before authority materialization.
     assert_eq!(fs::read_to_string(workspace.join("parent.txt")).unwrap(), "host-parent");
     assert_eq!(fs::read_to_string(submount.join("child.txt")).unwrap(), "host-child");
     assert!(!submount.join("added.txt").exists());
 
-    // Materialize authority and verify both parent and nested submount publish cleanly to host.
     backend.materialize_authority("authority").unwrap();
     assert_eq!(fs::read_to_string(workspace.join("parent.txt")).unwrap(), "cand-parent");
     assert_eq!(fs::read_to_string(submount.join("child.txt")).unwrap(), "cand-child");

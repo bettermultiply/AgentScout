@@ -15,7 +15,6 @@ pub(super) fn partial_disposition(ledger: Value) -> PartialDisposition {
     }
 }
 
-/// Drive a candidate through policy validation and the Runtime promotion receipt.
 pub(super) fn request_promotion(tree: &mut SpeculativeTree, candidate: &str) -> AgentCommand {
     let capabilities = crate::protocol::contract::RuntimeCapabilities::default();
     let actions = tree.progress(&capabilities).unwrap();
