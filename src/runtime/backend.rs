@@ -81,7 +81,7 @@ impl CancelHandle {
 }
 
 #[derive(Debug, Clone)]
-pub struct BackendError {
+pub struct BackendErrorInner {
     /// Identity allocated by Runtime when creation failed after resources existed.
     pub created_environment_id: Option<String>,
     pub message: String,
@@ -93,9 +93,26 @@ pub struct BackendError {
     pub outputs: Vec<BackendOutput>,
 }
 
+#[derive(Debug, Clone)]
+pub struct BackendError(Box<BackendErrorInner>);
+
+impl std::ops::Deref for BackendError {
+    type Target = BackendErrorInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for BackendError {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
 impl BackendError {
     pub fn new(message: impl Into<String>) -> Self {
-        Self {
+        Self(Box::new(BackendErrorInner {
             created_environment_id: None,
             message: message.into(),
             cancelled: false,
@@ -104,24 +121,21 @@ impl BackendError {
             remaining: Vec::new(),
             cleanup_failures: Vec::new(),
             outputs: Vec::new(),
-        }
+        }))
     }
 
     pub fn operation_error(message: impl Into<String>, category: impl Into<String>) -> Self {
         let category = category.into();
-        Self {
-            cancelled: category == "cancelled",
-            error_category: category,
-            ..Self::new(message)
-        }
+        let mut err = Self::new(message);
+        err.cancelled = category == "cancelled";
+        err.error_category = category;
+        err
     }
 
     pub fn interrupted() -> Self {
-        Self {
-            message: "operation interrupted by suspend/terminate".to_string(),
-            cancelled: true,
-            ..Self::new("")
-        }
+        let mut err = Self::new("operation interrupted by suspend/terminate");
+        err.cancelled = true;
+        err
     }
 
     pub fn with_completed(mut self, completed: Vec<String>) -> Self {
@@ -146,6 +160,10 @@ impl BackendError {
 
     pub fn is_partial(&self) -> bool {
         !self.completed.is_empty() || self.cancelled || !self.cleanup_failures.is_empty()
+    }
+
+    pub fn into_inner(self) -> BackendErrorInner {
+        *self.0
     }
 }
 

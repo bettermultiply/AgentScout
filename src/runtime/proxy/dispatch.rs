@@ -526,6 +526,7 @@ impl Shared {
         result.environment_id = environment_id.to_string();
         result.reason = Some(error.to_string());
         result.backend_states = self.runtime.backend_states(environment_id);
+        let error = error.into_inner();
         result.outputs = error.outputs;
         result
             .resources
