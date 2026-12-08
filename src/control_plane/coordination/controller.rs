@@ -540,7 +540,7 @@ impl SpeculationCoordinator {
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
         let matching = || policy.matching_admit_rules(request.action_kind, &request.name, depth);
-        if !candidate && request.allow_split_prefix && request.action_kind == ActionKind::ToolExecution && request.name == "bash"
+        if !candidate && request.allow_split_prefix && request.action_kind == ActionKind::ToolExecution
             && let Some(command) = request.arguments["command"].as_str()
         {
             for (rule, checked) in matching() {
@@ -1707,22 +1707,40 @@ fn result_metadata(
     branch: &crate::control_plane::speculative_tree::BranchRecord,
     workspace: &std::path::Path,
 ) -> BTreeMap<String, ResultMetadata> {
+    let tracked_writes = branch
+        .progress
+        .action_writes_json();
+    let by_action = tracked_writes["by_action"].as_array();
     branch
         .action_facts
         .iter()
         .map(|(id, fact)| {
-            let files = fact
-                .result
-                .as_ref()
-                .ok_or("missing tool result")
-                .and_then(|result| match result["tool_name"].as_str() {
-                    Some("edit" | "write") => result["arguments"]["path"]
-                        .as_str()
-                        .ok_or("missing result file")
-                        .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
-                    Some("read") => Ok(Vec::new()),
-                    _ => Err("cannot determine the file dependencies of the selected result"),
+            let tracked = by_action
+                .and_then(|entries| entries.iter().find(|entry| entry["action_id"].as_str() == Some(id)))
+                .filter(|entry| entry["truncated"].as_bool() == Some(false))
+                .and_then(|entry| entry["paths"].as_array())
+                .map(|paths| {
+                    paths
+                        .iter()
+                        .filter_map(|p| p.as_str())
+                        .map(|path| workspace.join(path.strip_prefix("./").unwrap_or(path)))
+                        .collect::<Vec<_>>()
                 });
+            let files = match tracked {
+                Some(paths) if fact.result.is_some() => Ok(paths),
+                _ => fact
+                    .result
+                    .as_ref()
+                    .ok_or("missing tool result")
+                    .and_then(|result| match result["tool_name"].as_str() {
+                        Some("edit" | "write") => result["arguments"]["path"]
+                            .as_str()
+                            .ok_or("missing result file")
+                            .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
+                        Some("read") => Ok(Vec::new()),
+                        _ => Err("cannot determine the file dependencies of the selected result"),
+                    }),
+            };
             (
                 id.clone(),
                 ResultMetadata {
@@ -1833,7 +1851,6 @@ pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_
 pub(super) fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: usize) -> (Vec<Value>, Vec<Value>) {
     let mut history = branch_history(tree, parent, "", max_entries);
     let mut observations = candidate_results(tree, parent, &[]);
-    observations.retain(|entry| matches!(entry["tool_name"].as_str(), Some("read" | "bash")));
     let observed_ids: HashSet<_> = observations.iter()
         .filter_map(|entry| entry["action_id"].as_str())
         .collect();

@@ -429,9 +429,11 @@ impl SpeculativeTree {
                 progress.action_reads.get_or_insert_with(Default::default)
                     .record(&action_id, &action.name, evidence.as_ref());
             }
-            if net && action_kind == ActionKind::ToolExecution && matches!(action.name.as_str(), "bash" | "exec") {
+            if net && action_kind == ActionKind::ToolExecution
+                && let Some(net_evidence) = evidence.as_ref().and_then(|v| v.get("action_net_accesses"))
+            {
                 progress.action_net_accesses.get_or_insert_with(Default::default)
-                    .record(&action_id, evidence.as_ref().and_then(|v| v.get("action_net_accesses")));
+                    .record(&action_id, Some(net_evidence));
             }
             let is_error = result["is_error"].as_bool().unwrap_or(status == ActionStatus::Failed);
             let summary = json!({"kind":action_kind, "name":action.name, "status":status, "is_error":is_error});

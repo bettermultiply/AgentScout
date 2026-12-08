@@ -342,9 +342,6 @@ impl ToolLatencyMetrics {
         duration_ms: u64,
     ) {
         self.record_key(tool_name, duration_ms);
-        if !matches!(tool_name, "bash" | "exec") {
-            return;
-        }
         let subcommands = result
             .get("details")
             .and_then(|details| details.get("subcommands"))
@@ -355,7 +352,7 @@ impl ToolLatencyMetrics {
                 if let (Some(cmd), Some(ms)) = (
                     entry.get("command").and_then(Value::as_str),
                     entry.get("duration_ms").and_then(Value::as_u64),
-                ) && let Some(key) = bash_command_key(cmd)
+                ) && let Some(key) = command_key(tool_name, cmd)
                 {
                     self.record_key(&key, ms);
                 }
@@ -363,7 +360,7 @@ impl ToolLatencyMetrics {
         } else if let Some(cmd) = args.and_then(|a| a.get("command")).and_then(Value::as_str)
             && !cmd.contains([';', '|', '\n'])
             && !cmd.contains("&&")
-            && let Some(key) = bash_command_key(cmd)
+            && let Some(key) = command_key(tool_name, cmd)
         {
             self.record_key(&key, duration_ms);
         }
@@ -563,7 +560,7 @@ fn is_env_assignment(token: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn bash_command_key(command: &str) -> Option<String> {
+fn command_key(tool_name: &str, command: &str) -> Option<String> {
     let token = command
         .split_whitespace()
         .find(|tok| !is_env_assignment(tok))?;
@@ -576,7 +573,7 @@ fn bash_command_key(command: &str) -> Option<String> {
     {
         return None;
     }
-    Some(format!("bash:{base}"))
+    Some(format!("{tool_name}:{base}"))
 }
 
 impl BranchProgress {
