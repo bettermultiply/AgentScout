@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { requestKey, replyParts, sessionContext } from "./normalize.ts";
+import { contextKey, requestKey, replyParts, sessionContext } from "./normalize.ts";
 import type { Entry, RecordingItem } from './types.ts';
 import { isObject, isMessage } from './types.ts';
 
@@ -110,7 +110,7 @@ for (const line of entries) {
   if (!branch) throw Error(`Missing transcript branch for assistant ${line.id}`);
    const context = sessionContext(chain(byId.get(line.id)?.parentId));
    if (cancelled) aborted++;
-   out.push({ key: requestKey(context), ...(cancelled ? {stopReason:"aborted"} : {reply:replyParts(m)}), branch_id: branch, session_entry_id: line.id });
+   out.push({ key: requestKey(context), context_key: contextKey(context), ...(cancelled ? {stopReason:"aborted"} : {reply:replyParts(m)}), branch_id: branch, session_entry_id: line.id });
 }
 const inputs=[],consumed=new Set();
 for(const event of events) {
