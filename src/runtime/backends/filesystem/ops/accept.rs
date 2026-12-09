@@ -15,7 +15,6 @@ fn regular_file(node: &Node) -> Result<(), BackendError> {
 }
 
 fn same_file(left: Option<&Node>, right: &Node) -> Result<bool, BackendError> {
-    use std::io::{BufRead, BufReader};
     let Some(left) = left else { return Ok(false) };
     if left.kind != right.kind || left.mode != right.mode || left.size != right.size {
         return Ok(false);
@@ -23,21 +22,7 @@ fn same_file(left: Option<&Node>, right: &Node) -> Result<bool, BackendError> {
     let (Some(left_source), Some(right_source)) = (&left.source, &right.source) else {
         return Ok(false);
     };
-    let mut left = BufReader::new(fs::File::open(left_source).map_err(error)?);
-    let mut right = BufReader::new(fs::File::open(right_source).map_err(error)?);
-    loop {
-        let a = left.fill_buf().map_err(error)?;
-        let b = right.fill_buf().map_err(error)?;
-        let count = a.len().min(b.len());
-        if count == 0 {
-            return Ok(a.is_empty() && b.is_empty());
-        }
-        if a[..count] != b[..count] {
-            return Ok(false);
-        }
-        left.consume(count);
-        right.consume(count);
-    }
+    same_file_bytes(left_source, right_source).map_err(error)
 }
 
 fn selected_file_delta(
