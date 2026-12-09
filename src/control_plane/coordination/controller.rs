@@ -117,6 +117,7 @@ pub(super) struct DispositionInput {
     initial_workspace: bool,
     results: BTreeMap<String, ResultMetadata>,
     tool_reuse: Option<(String, HashSet<String>)>,
+    model_output_eligible: bool,
 }
 
 pub(super) struct OverlapCheck {
@@ -862,6 +863,9 @@ impl SpeculationCoordinator {
                 || part.and_then(|part| part.reuse.as_deref()).is_some_and(|reuse| {
                     !tree.valid_tool_reuse(branch, reuse)
                 })
+                || part.is_some_and(|part| {
+                    part.model_output.is_some() && tree.model_output_boundary(branch).is_none()
+                })
             {
                 return Ok(AcceptanceTransfer::Ineligible);
             }
@@ -1568,6 +1572,7 @@ impl SpeculationCoordinator {
             rule_name,
             resolution.is_none(),
         );
+        let model_output_eligible = tree.model_output_boundary(branch).is_some();
         Ok(DispositionInput {
             matching,
             dispose,
@@ -1576,6 +1581,7 @@ impl SpeculationCoordinator {
             initial_workspace: proposal.environment_base == EnvironmentBase::Initial,
             results,
             tool_reuse,
+            model_output_eligible,
         })
     }
 
@@ -1593,6 +1599,7 @@ impl SpeculationCoordinator {
             initial_workspace,
             results,
             tool_reuse,
+            model_output_eligible,
         } = input;
         // Capture the validation timestamp and monotonic start before Match or Dispose is invoked.
         let validation_started = Instant::now();
@@ -1638,7 +1645,13 @@ impl SpeculationCoordinator {
         let intent = match action["intent"].as_str() {
             Some("Promote") => DispositionIntent::Promote { notification },
             Some(intent @ ("Salvage" | "Yield")) => {
-                let part = resolve_partial_acceptance(&results, action, accepted, tool_reuse)?;
+                let part = resolve_partial_acceptance(
+                    &results,
+                    action,
+                    accepted,
+                    tool_reuse,
+                    intent == "Salvage" && model_output_eligible,
+                )?;
                 if intent == "Salvage" {
                     DispositionIntent::Salvage(part)
                 } else {
@@ -1809,6 +1822,7 @@ struct PolicyPartialSelection {
     #[serde(default)]
     results: Vec<PolicyPartResult>,
     reuse_tool_result: Option<Vec<ToolReuse>>,
+    model_output: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -1823,8 +1837,12 @@ fn resolve_partial_acceptance(
     action: &Value,
     accepted: bool,
     tool_reuse: Option<(String, HashSet<String>)>,
+    model_output_eligible: bool,
 ) -> Result<PartialDisposition, Box<dyn std::error::Error>> {
-    let PolicyPartialSelection { results, reuse_tool_result } = PolicyPartialSelection::deserialize(action)?;
+    let PolicyPartialSelection { results, reuse_tool_result, model_output } = PolicyPartialSelection::deserialize(action)?;
+    if model_output.is_some() && (!model_output_eligible || reuse_tool_result.is_some()) {
+        return Err("invalid model output handoff at the current Authority boundary".into());
+    }
     let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
         let notification_only = files.as_ref().is_some_and(Vec::is_empty);
         let fact = facts.get(&id).filter(|fact| match fact.kind {
@@ -1881,7 +1899,7 @@ fn resolve_partial_acceptance(
     } else {
         None
     };
-    Ok(PartialDisposition { results, reuse })
+    Ok(PartialDisposition { results, reuse, model_output })
 }
 
 pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {

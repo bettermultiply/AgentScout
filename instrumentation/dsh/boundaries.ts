@@ -240,8 +240,9 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         const model = `${request.provider}/${request.model}`;
         const args = { model, message_count: request.messages.length };
         branch.parkedModel = true;
+        let disposition;
         try {
-            await access.beforeAction({ branch: branch.id, workspace: branch.cwd, actionId: id,
+            disposition = await access.beforeAction({ branch: branch.id, workspace: branch.cwd, actionId: id,
                 actionKind: 'model_inference', name: 'model', arguments: args, signal: request.signal,
                 admit: branch.continuationAction === undefined, collectYield: () => collectYield(branch),
                 checkpoint: () => checkpoint(branch, agent, id) });
@@ -256,6 +257,8 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         }
         branch.continuationAction = undefined;
         const modelCheckpoint = branch.checkpoints.get(id);
+        const reusedModelOutput = disposition.kind === 'reuse_model_output' ? disposition.model_output : undefined;
+        if (reusedModelOutput && modelCheckpoint) modelCheckpoint.speculationSkipped = true;
         const fields = { task_id: taskId, branch_id: branch.id, action_id: id, action_kind: 'model_inference' };
         const started = Date.now();
         await report({ ...fields, message: 'action_started', timestamp_ms: started, name: 'model', arguments: args });
@@ -264,10 +267,28 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         let usage: TokenUsage | undefined;
         let finished = false;
         try {
-            for await (const chunk of next()) {
-                if (chunk.type === 'usage') usage = chunk.usage;
-                if (chunk.type === 'block-end') content[chunk.index] = chunk.block;
-                yield chunk;
+            if (reusedModelOutput?.kind === 'tool_calls') {
+                for (const [index, call] of reusedModelOutput.tool_calls.entries()) {
+                    const block: ToolCallBlock = { type: 'tool-call', id: `salvage-${id}-${index}` as ToolCallBlock['id'],
+                        name: call.name, arguments: JSON.stringify(call.arguments) };
+                    content[index] = block;
+                    yield { type: 'block-start', index, blockType: 'tool-call' };
+                    yield { type: 'block-end', index, block };
+                }
+                yield { type: 'finish', reason: { kind: 'tool-calls' } };
+            } else if (reusedModelOutput?.kind === 'text') {
+                const block: ContentBlock = { type: 'text', text: reusedModelOutput.text };
+                content[0] = block;
+                yield { type: 'block-start', index: 0, blockType: 'text' };
+                yield { type: 'text-delta', index: 0, text: reusedModelOutput.text };
+                yield { type: 'block-end', index: 0, block };
+                yield { type: 'finish', reason: { kind: 'stop' } };
+            } else {
+                for await (const chunk of next()) {
+                    if (chunk.type === 'usage') usage = chunk.usage;
+                    if (chunk.type === 'block-end') content[chunk.index] = chunk.block;
+                    yield chunk;
+                }
             }
             finished = true;
         } finally {
@@ -278,8 +299,9 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
             if (status !== 'cancelled' && modelCheckpoint?.admitted && !modelCheckpoint.speculationSkipped) {
                 access.gate.block(branch.id, 'result_arbitration', id);
             }
+            const evidence = reusedModelOutput ? { tool_calls, reused_model_output: true } : { tool_calls };
             await report({ ...fields, message: 'action_finished', timestamp_ms: ended, status,
-                result: finished ? { content: text(content.filter(Boolean)), tool_calls, model } : null, evidence: { tool_calls } });
+                result: finished ? { content: text(content.filter(Boolean)), tool_calls, model } : null, evidence });
             const totalTokens = usage && (usage.totalTokens ?? usage.inputTokens + usage.outputTokens
                 + (usage.cacheReadTokens ?? 0) + (usage.cacheWriteTokens ?? 0));
             if (usage) await report({ ...fields, message: 'usage', started_at_ms: started, finished_at_ms: ended,

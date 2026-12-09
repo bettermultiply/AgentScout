@@ -47,6 +47,28 @@ async function continueSession(session) {
         await session._emitAgentSettled();
     }
 }
+function syntheticModelStream(message) {
+    const events = [{type: 'start', partial: message}];
+    message.content.forEach((part, contentIndex) => {
+        if (part.type === 'text') {
+            events.push(
+                {type: 'text_start', contentIndex, partial: message},
+                {type: 'text_delta', contentIndex, delta: part.text, partial: message},
+                {type: 'text_end', contentIndex, content: part.text, partial: message},
+            );
+        } else if (part.type === 'toolCall') {
+            events.push(
+                {type: 'toolcall_start', contentIndex, partial: message},
+                {type: 'toolcall_end', contentIndex, toolCall: part, partial: message},
+            );
+        }
+    });
+    events.push({type: 'done', reason: message.stopReason, message});
+    return {
+        async result() { return message; },
+        async *[Symbol.asyncIterator]() { for (const event of events) yield event; },
+    };
+}
 const nativeCommandSources = new WeakMap();
 async function createAgentSession({beforeModelInference, ...options}) {
     const agentDir = options.agentDir ?? getAgentDir();
@@ -68,7 +90,9 @@ async function createAgentSession({beforeModelInference, ...options}) {
         const wrappedStream = async (model, context, streamOptions) => {
             const finishModelInference = await beforeModelInference(model, context, streamOptions?.signal);
             try {
-                const stream = await baseStream(model, context, streamOptions);
+                const stream = finishModelInference?.syntheticMessage
+                    ? syntheticModelStream(finishModelInference.syntheticMessage)
+                    : await baseStream(model, context, streamOptions);
                 if (finishModelInference) {
                     const streamResult = stream.result.bind(stream);
                     const iterate = stream[Symbol.asyncIterator].bind(stream);
@@ -495,7 +519,7 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     const pending = actions.find(branch, 'model_inference');
     actionId = pending ?? forkOperation ?? `model-${nextAction++}`;
     const modelArguments={model:`${modelValue.provider}/${modelValue.id}`,message_count:context.messages.length};
-    await access.beforeAction({
+    const disposition = await access.beforeAction({
         branch,
         workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
         actionId,
@@ -551,9 +575,14 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     }
     actions.remove(branch, actionId);
     parkedModels.delete(branch);
+    const reusedModelOutput = disposition.kind === 'reuse_model_output' ? disposition.model_output : undefined;
+    if (reusedModelOutput) {
+        const cp = checkpoints.get(key(branch, actionId));
+        if (cp) cp.speculationSkipped = true;
+    }
     const startedAt=Date.now();
     const queue=modelActions.get(branch)??[];
-    const action={action_id:actionId,started_at_ms:startedAt,seen_message:false};
+    const action={action_id:actionId,started_at_ms:startedAt,seen_message:false,reusedModelOutput:Boolean(reusedModelOutput)};
     queue.push(action);
     modelActions.set(branch,queue);
     await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:actionId,action_kind:'model_inference',name:'model',arguments:modelArguments,timestamp_ms:startedAt});
@@ -569,6 +598,22 @@ async function beforeModelInference(branch, modelValue, context, signal) {
         // Pi can emit a synthetic assistant message even if no stream event arrived.
         action.terminalStatus=status??(signal?.aborted?'cancelled':'failed');
     };
+    if (reusedModelOutput) {
+        const current = sessions.get(branch)?.model ?? modelValue;
+        finish.syntheticMessage = {
+            role: 'assistant', api: current.api, provider: current.provider, model: current.id,
+            stopReason: reusedModelOutput.kind === 'tool_calls' ? 'toolUse' : 'stop',
+            timestamp: startedAt,
+            usage: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+                cost: {input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0}},
+            content: reusedModelOutput.kind === 'tool_calls'
+                ? reusedModelOutput.tool_calls.map((call, index) => ({
+                    type: 'toolCall', id: `salvage-${actionId}-${index}`,
+                    name: call.name, arguments: call.arguments,
+                }))
+                : [{type: 'text', text: reusedModelOutput.text}],
+        };
+    }
     let partialContent = '';
     let outputChars = 0;
     let lastReportAt = 0;
@@ -826,7 +871,8 @@ function install(session,branch) {
                     if (fork) delete fork.operation_id;
                     const content=structuredClone(event.message.content);
                     const tool_calls=content.filter(part=>part.type==='toolCall');
-                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status:event.message.stopReason==='aborted'?'cancelled':event.message.stopReason==='error'?'failed':'succeeded',result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence:{tool_calls},timestamp_ms:Date.now()});
+                    const evidence = action.reusedModelOutput ? {tool_calls, reused_model_output: true} : {tool_calls};
+                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status:event.message.stopReason==='aborted'?'cancelled':event.message.stopReason==='error'?'failed':'succeeded',result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
                 }
                 const started_at_ms=Number.isFinite(event.message.timestamp)?event.message.timestamp:(action?.started_at_ms??Date.now());
                 const duration_ms=Number.isFinite(event.message.durationMs)?event.message.durationMs:Math.max(0,Date.now()-started_at_ms);
@@ -1139,7 +1185,7 @@ async function handle(command) {
         case 'resume':
             return;
         case 'resolve_pending': {
-            if (['suspend', 'deny', 'split_execute'].includes(command.outcome?.phase)) return;
+            if (['suspend', 'deny', 'split_execute', 'reuse_model_output'].includes(command.outcome?.phase)) return;
             if(command.outcome===undefined)return;
             if(command.outcome?.phase==='execute'){
                 const actionKey=key(branch,command.operation_id);

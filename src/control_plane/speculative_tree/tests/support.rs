@@ -12,6 +12,7 @@ pub(super) fn partial_disposition(ledger: Value) -> PartialDisposition {
     PartialDisposition {
         results: serde_json::from_value(ledger["results"].clone()).unwrap(),
         reuse: None,
+        model_output: ledger.get("model_output").cloned().filter(|value| !value.is_null()),
     }
 }
 

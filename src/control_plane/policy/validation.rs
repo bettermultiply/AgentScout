@@ -854,11 +854,19 @@ fn valid_partial(action: &Value) -> bool {
             return false;
         }
     }
-    if !fields.keys().all(|key| ["intent", "results", "reuse_tool_result"].contains(&key.as_str())) {
+    if let Some(model_output) = action.get("model_output")
+        && (action["intent"] != "Salvage"
+            || action.get("reuse_tool_result").is_some()
+            || !valid_model_output(model_output))
+    {
         return false;
     }
+    if !fields.keys().all(|key| ["intent", "results", "reuse_tool_result", "model_output"].contains(&key.as_str())) {
+        return false;
+    }
+    let has_handoff = action.get("reuse_tool_result").is_some() || action.get("model_output").is_some();
     if let Some(results) = action["results"].as_array() {
-        return (results.is_empty() && (action["intent"] == "Yield" || action.get("reuse_tool_result").is_some())
+        return (results.is_empty() && (action["intent"] == "Yield" || has_handoff)
             || results.iter().map(|result| {
                 serde_json::from_value(serde_json::json!({"id":result["id"], "files":result.get("files").cloned().unwrap_or_else(|| serde_json::json!([]))}))
             }).collect::<Result<Vec<_>, _>>().is_ok_and(|results|
@@ -868,7 +876,26 @@ fn valid_partial(action: &Value) -> bool {
                     && nonblank(&result["notification"])
             });
     }
-    action.get("results").is_none() && action.get("reuse_tool_result").is_some()
+    action.get("results").is_none() && has_handoff
+}
+
+fn valid_model_output(value: &Value) -> bool {
+    let Some(fields) = value.as_object() else { return false };
+    match value["kind"].as_str() {
+        Some("tool_calls") => {
+            fields.len() == 2
+                && value["tool_calls"].as_array().is_some_and(|calls| {
+                    !calls.is_empty()
+                        && calls.iter().all(|call| {
+                            call.as_object().is_some_and(|fields| fields.len() == 2)
+                                && nonblank(&call["name"])
+                                && call["arguments"].is_object()
+                        })
+                })
+        }
+        Some("text") => fields.len() == 2 && nonblank(&value["text"]),
+        _ => false,
+    }
 }
 
 pub(super) fn ids(value: &Value, key: &str) -> io::Result<BTreeSet<String>> {
@@ -944,6 +971,28 @@ items:
         assert!(parse_yaml::<Value>("a: 1\n---\nb: 2\n").is_err());
         let deep = format!("{}{}", "[".repeat(33), "]".repeat(33));
         assert!(parse_yaml::<Value>(&deep).is_err());
+    }
+
+    #[test]
+    fn valid_partial_accepts_model_output_only_for_salvage_without_tool_reuse() {
+        let tool_calls = json!({"kind": "tool_calls", "tool_calls": [{"name": "read", "arguments": {"path": "a.rs"}}]});
+        let text = json!({"kind": "text", "text": "Done."});
+        assert!(super::valid_partial(&json!({"intent": "Salvage", "results": [], "model_output": tool_calls})));
+        assert!(super::valid_partial(&json!({"intent": "Salvage", "model_output": text})));
+        assert!(super::valid_partial(&json!({
+            "intent": "Salvage",
+            "results": [{"id": "step-1", "files": [], "notification": "kept"}],
+            "model_output": tool_calls
+        })));
+        assert!(!super::valid_partial(&json!({"intent": "Yield", "results": [], "model_output": text})));
+        assert!(!super::valid_partial(&json!({
+            "intent": "Salvage",
+            "reuse_tool_result": [{"source_action_id": "s", "target_action_id": "t"}],
+            "model_output": text
+        })));
+        assert!(!super::valid_partial(&json!({"intent": "Salvage", "model_output": {"kind": "tool_calls", "tool_calls": []}})));
+        assert!(!super::valid_partial(&json!({"intent": "Salvage", "model_output": {"kind": "text", "text": "   "}})));
+        assert!(!super::valid_partial(&json!({"intent": "Salvage", "model_output": {"kind": "text", "text": "ok", "extra": 1}})));
     }
 
     #[test]

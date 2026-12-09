@@ -24,6 +24,8 @@ pub enum OutputPosition {
 pub struct PartialDisposition {
     pub results: Vec<NotifiedResult>,
     pub reuse: Option<Vec<ToolReuse>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_output: Option<Value>,
 }
 
 impl PartialDisposition {
@@ -31,6 +33,9 @@ impl PartialDisposition {
         let mut part = serde_json::json!({"intent": intent, "results": self.results});
         if let Some(reuse) = &self.reuse {
             part["reuse_tool_result"] = serde_json::json!(reuse);
+        }
+        if let Some(model_output) = &self.model_output {
+            part["model_output"] = model_output.clone();
         }
         part
     }
@@ -158,6 +163,8 @@ pub(super) enum AcceptanceStage {
         previous_status: BranchStatus,
         accepted: bool,
         yielded: Option<PartialDisposition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_output: Option<Value>,
     },
     ResumingTarget {
         parent_branch_id: String,
