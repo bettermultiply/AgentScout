@@ -11,7 +11,7 @@ function textOfContent(content: Message['content']) {
   return "(no tool output)";
 }
 
-function stable(value: unknown): string {
+export function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`;
   if (value && typeof value === "object") return `{${Object.keys(value).sort().map(k => `${JSON.stringify(k)}:${stable((value as Record<string, unknown>)[k])}`).join(",")}}`;
   return JSON.stringify(value) ?? 'undefined';
@@ -27,6 +27,18 @@ function callsOf(message: Message) {
   return Array.isArray(message?.content) ? message.content.filter(p => p.type === 'toolCall') : [];
 }
 
+function normalizeToolBatch(tools: Message[], prior: ContentPart[]) {
+  const byId = new Map<string | undefined, { call: ContentPart; order: number }>();
+  prior.forEach((c, order) => byId.set(c.id ?? c.toolCallId, { call: c, order }));
+  return tools.map(t => {
+    const id = t.tool_call_id ?? t.toolCallId;
+    const matched = byId.get(id);
+    const call = matched?.call || { type: 'toolCall' };
+    const item = { name: call.function?.name ?? call.name ?? t.toolName ?? "", arguments: argsOf(call), result: textOfContent(t.content) };
+    return { order: matched ? matched.order : Number.MAX_SAFE_INTEGER, key: stable(item), item };
+  }).sort((a, b) => a.order - b.order || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0)).map(x => x.item);
+}
+
 export function requestKey(messages: Message[]) {
   const ms = (Array.isArray(messages) ? messages : []).map(m => m?.role === "custom" ? {...m, role:"user"} : m);
   let ai = -1;
@@ -35,13 +47,7 @@ export function requestKey(messages: Message[]) {
   const tools = tail.filter(m => m?.role === "tool" || m?.role === "toolResult");
   let material: unknown;
   if (tools.length) {
-    const prior = ai >= 0 ? callsOf(ms[ai]) : [];
-    const byId = new Map(prior.map(c => [c.id ?? c.toolCallId, c]));
-    material = tools.map(t => {
-      const id = t.tool_call_id ?? t.toolCallId;
-      const call = byId.get(id) || {type: 'toolCall'};
-      return { name: call.function?.name ?? call.name ?? t.toolName ?? "", arguments: argsOf(call), result: textOfContent(t.content) };
-    });
+    material = normalizeToolBatch(tools, ai >= 0 ? callsOf(ms[ai]) : []);
   } else {
     const user = [...ms].reverse().find(m => m?.role === "user");
     material = textOfContent(user?.content ?? "");
@@ -50,6 +56,52 @@ export function requestKey(messages: Message[]) {
   const users = tail.filter(m => m?.role === "user");
   if (tools.length && users.length) material = { material, users: users.map(m => textOfContent(m.content)) };
   return crypto.createHash("sha256").update(stable(material)).digest("hex");
+}
+
+export type CanonicalTurn =
+  | { role: "user"; text: string }
+  | { role: "assistant"; text: string; calls: { name: string; arguments: unknown }[] }
+  | { role: "toolBatch"; results: { name: string; arguments: unknown; result: string }[] };
+
+export function canonicalMessages(messages: Message[]): CanonicalTurn[] {
+  const ms = (Array.isArray(messages) ? messages : [])
+    .filter(m => m && m.role !== "system")
+    .map(m => m.role === "custom" ? { ...m, role: "user" } : m);
+  const turns: CanonicalTurn[] = [];
+  let lastAssistant: Message | undefined;
+  let pendingTools: Message[] = [];
+  const flushTools = () => {
+    if (!pendingTools.length) return;
+    turns.push({ role: "toolBatch", results: normalizeToolBatch(pendingTools, lastAssistant ? callsOf(lastAssistant) : []) });
+    pendingTools = [];
+  };
+  for (const m of ms) {
+    if (m.role === "tool" || m.role === "toolResult") {
+      pendingTools.push(m);
+      continue;
+    }
+    flushTools();
+    if (m.role === "assistant") {
+      lastAssistant = m;
+      const parts = replyParts(m);
+      const texts: string[] = [];
+      const calls: { name: string; arguments: unknown }[] = [];
+      for (const p of parts) {
+        if (p.type === "text") { if (p.text && p.text.trim().length > 0) texts.push(p.text); }
+        else calls.push({ name: p.name ?? "", arguments: p.arguments ?? {} });
+      }
+      const text = texts.join("");
+      if (text || calls.length) turns.push({ role: "assistant", text, calls });
+    } else if (m.role === "user") {
+      turns.push({ role: "user", text: textOfContent(m.content) });
+    }
+  }
+  flushTools();
+  return turns;
+}
+
+export function contextKey(messages: Message[]) {
+  return crypto.createHash("sha256").update(stable(canonicalMessages(messages))).digest("hex");
 }
 
 export function replyParts(message: Message): ReplyPart[] {
@@ -65,7 +117,7 @@ export function messageBody(entry: Entry) {
   return entry.type === "message" ? entry.message : {};
 }
 
-export function sessionContext(path: Entry[]) {
+export function sessionContext(path: Entry[], { includeNotifications = true }: { includeNotifications?: boolean } = {}) {
   const compaction = path.findLastIndex(e => e.type === "compaction");
   let selected = path;
   if (compaction >= 0) {
@@ -83,7 +135,7 @@ export function sessionContext(path: Entry[]) {
       if (!e.message) throw Error(`Missing message ${e.id}`);
       projected = [e.message];
     }
-    if (e.type === "custom_message") projected = [{ role: "user", content: e.content ?? [] }];
+    if (e.type === "custom_message" && (includeNotifications || e.customType !== "notification")) projected = [{ role: "user", content: e.content ?? [] }];
     if (e.type === "branch_summary" && e.summary) projected = [{ role: "user", content: `The following is a summary of a branch that this conversation came back from:\n\n<summary>\n${e.summary}</summary>` }];
     if (e.type === "compaction" && i === 0) projected = [...(e.systemMessage ? [e.systemMessage] : []), { role: "user", content: `The conversation history before this point was compacted into the following summary:\n\n<summary>\n${e.summary}\n</summary>` }];
     for (let m of projected) {

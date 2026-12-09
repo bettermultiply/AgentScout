@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
@@ -30,7 +31,7 @@ function fail(reason: string) {
 }
 const { server, report } = createReplayServer(recording, { onFailure: fail, reportPath: process.env.REPLAY_REPORT, requestLog: process.env.REPLAY_REQUEST_LOG });
 await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
-const temporary = fs.mkdtempSync('/tmp/opencode/ascout-models-');
+const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'ascout-models-'));
 const models = path.join(temporary, 'models.json');
 fs.writeFileSync(models, JSON.stringify({providers:{'ascout-replay-local':{
   api:'openai-completions', apiKey:'local', baseUrl:`http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`,
@@ -94,6 +95,7 @@ function cleanup() {
   closing = true;
   lines?.close();
   process.stdin.pause();
+  report();
   server.close(); server.closeAllConnections();
   fs.rmSync(temporary, {recursive:true,force:true});
 }

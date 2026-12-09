@@ -26,6 +26,7 @@ export interface Entry {
   content?: string | ContentPart[];
   display?: boolean;
   details?: { command_id?: string };
+  data?: { branch_id?: string; parentId?: string | null };
   timestamp?: string;
   firstKeptEntryId?: string;
   targetId?: string;
@@ -36,6 +37,7 @@ export interface Entry {
 export type ReplyPart = { type: 'text'; text: string } | { type: 'toolCall'; id?: string; name?: string; arguments: unknown };
 export interface RecordingItem {
   key: string;
+  context_key?: string;
   reply?: ReplyPart[];
   stopReason?: 'aborted';
   branch_id?: string;
@@ -73,6 +75,7 @@ export function parseRecording(value: unknown): RecordingItem[] {
   if (!Array.isArray(value)) throw Error('Recording must be an array');
   for (const item of value) {
     if (!isObject(item) || typeof item.key !== 'string') throw Error('Recording item requires a string key');
+    if (item.context_key !== undefined && typeof item.context_key !== 'string') throw Error(`Invalid context_key for recording key ${item.key}`);
     if (item.stopReason === 'aborted') continue;
     if (item.stopReason !== undefined || !Array.isArray(item.reply) || !item.reply.every(part =>
       isPart(part) && (part.type === 'text' ? typeof part.text === 'string' :
