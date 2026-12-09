@@ -44,8 +44,15 @@ export class DefaultResourceLoader {
         for (const factory of this.extensionFactories) factory(this.api);
     }
 }
-function fixtureStream(_model, {response}) {
-    return {result: async () => response, async *[Symbol.asyncIterator]() {}};
+function fixtureStream(_model, {response, events}) {
+    if (!events) return {result: async () => response, async *[Symbol.asyncIterator]() {}};
+    const {promise, resolve} = Promise.withResolvers();
+    return {
+        result: () => promise,
+        async *[Symbol.asyncIterator]() {
+            try { yield* events; } finally { resolve(response); }
+        },
+    };
 }
 function streamMessage(session, response, signal) {
     return session.agent.streamFunction(

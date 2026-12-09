@@ -126,7 +126,15 @@ pub struct InFlightProgress {
     pub output_tokens: Option<u64>,
     pub approx_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub partial_content: Option<String>,
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub toolcall: Option<String>,
     pub updated_at_ms: u64,
 }
 
