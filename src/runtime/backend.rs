@@ -397,4 +397,14 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), BackendError> {
         Ok(())
     }
+
+    fn compare_paths(
+        &self,
+        _context: &BackendContext,
+        _source_environment_id: &str,
+        _files: &[String],
+        _dirs: &[String],
+    ) -> Result<crate::protocol::contract::PathComparison, BackendError> {
+        Ok(crate::protocol::contract::PathComparison::default())
+    }
 }

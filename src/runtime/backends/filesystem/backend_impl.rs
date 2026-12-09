@@ -454,4 +454,20 @@ impl Backend for FilesystemBackend {
         }
         Ok(())
     }
+
+    fn compare_paths(
+        &self,
+        context: &BackendContext,
+        source_environment_id: &str,
+        files: &[String],
+        dirs: &[String],
+    ) -> Result<crate::protocol::contract::PathComparison, BackendError> {
+        FilesystemBackend::compare_paths(
+            self,
+            source_environment_id,
+            &context.environment_id,
+            files,
+            dirs,
+        )
+    }
 }

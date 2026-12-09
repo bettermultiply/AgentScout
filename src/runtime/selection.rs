@@ -21,6 +21,7 @@ pub enum BackendOperation {
     EnvironmentOperation,
     MarkEnvironment,
     ReleaseMark,
+    ComparePaths,
     Branch,
     Promote,
     Materialize,
@@ -37,7 +38,7 @@ impl BackendOperation {
     pub(super) fn is_filesystem(self) -> bool {
         matches!(
             self,
-            Self::MarkEnvironment | Self::ReleaseMark
+            Self::MarkEnvironment | Self::ReleaseMark | Self::ComparePaths
         )
     }
 

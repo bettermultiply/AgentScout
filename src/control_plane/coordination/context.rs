@@ -272,6 +272,7 @@ impl ContextBuilder {
                         .unwrap_or(Value::Null);
                     ctx.insert(field.as_str().into(), value);
                 }
+                ContextField::UnchangedOverlaps => {}
                 ContextField::InFlightContent => {
                     let value = scope
                         .branch_id

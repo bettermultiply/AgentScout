@@ -28,6 +28,7 @@ pub enum ContextField {
     InferenceLoad,
     InFlightInference,
     InFlightContent,
+    UnchangedOverlaps,
 }
 
 impl ContextField {
@@ -56,6 +57,7 @@ impl ContextField {
             Self::InferenceLoad => "inference_load",
             Self::InFlightInference => "in_flight_inference",
             Self::InFlightContent => "in_flight_content",
+            Self::UnchangedOverlaps => "unchanged_overlaps",
         }
     }
 
@@ -84,6 +86,7 @@ impl ContextField {
             Self::InferenceLoad => "context.inference_load",
             Self::InFlightInference => "context.in_flight_inference",
             Self::InFlightContent => "context.in_flight_content",
+            Self::UnchangedOverlaps => "context.unchanged_overlaps",
         }
     }
 
@@ -117,6 +120,7 @@ impl ContextField {
             "inference_load" => Some(Self::InferenceLoad),
             "in_flight_inference" => Some(Self::InFlightInference),
             "in_flight_content" => Some(Self::InFlightContent),
+            "unchanged_overlaps" => Some(Self::UnchangedOverlaps),
             _ => None,
         }
     }
@@ -307,6 +311,7 @@ impl Decision {
                 History,
                 ActionWrites,
                 ActionReads,
+                UnchangedOverlaps,
             ],
             Self::Dispose => &[
                 AuthoritySuffix,
@@ -315,6 +320,7 @@ impl Decision {
                 History,
                 ActionWrites,
                 ActionReads,
+                UnchangedOverlaps,
             ],
             Self::OnTaskEnd => &[],
         }

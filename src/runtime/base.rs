@@ -366,6 +366,28 @@ impl BaseRuntime {
         Ok(())
     }
 
+    pub fn compare_paths(
+        &self,
+        context: &BackendContext,
+        source_environment_id: &str,
+        files: &[String],
+        dirs: &[String],
+    ) -> Result<crate::protocol::contract::PathComparison, BackendError> {
+        let (connections, _) = self.selected_existing(context, BackendOperation::ComparePaths)?;
+        let mut result = crate::protocol::contract::PathComparison::default();
+        for connection in connections {
+            let part = connection.backend.compare_paths(
+                context,
+                source_environment_id,
+                files,
+                dirs,
+            )?;
+            result.unchanged_files.extend(part.unchanged_files);
+            result.unchanged_dirs.extend(part.unchanged_dirs);
+        }
+        Ok(result)
+    }
+
     pub fn accept_environment<'a>(
         &self,
         target: &'a BackendContext,
