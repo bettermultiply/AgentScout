@@ -614,7 +614,10 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 : [{type: 'text', text: reusedModelOutput.text}],
         };
     }
-    let partialContent = '';
+    let phase;
+    const toolNames = [];
+    const toolNamesByIndex = new Map();
+    const content = {thinking: '', text: '', toolcall: ''};
     let outputChars = 0;
     let lastReportAt = 0;
     let lastReportedChars = 0;
@@ -623,18 +626,37 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     const MIN_CHAR_DELTA = 128;
     finish.onStreamEvent = event => {
         if (streamEnded || host.closing || cancelled.has(branch) || !event) return;
-        let delta = '';
-        if ((event.type === 'thinking_delta' || event.type === 'text_delta' || event.type === 'toolcall_delta')
-            && typeof event.delta === 'string') {
-            delta = event.delta;
+        let nextPhase;
+        switch (event.type) {
+            case 'thinking_start': case 'thinking_delta': nextPhase = 'thinking'; break;
+            case 'text_start': case 'text_delta': nextPhase = 'text'; break;
+            case 'toolcall_start': case 'toolcall_delta': case 'toolcall_end': nextPhase = 'toolcall'; break;
+            default: return;
         }
-        if (!delta) return;
+        const phaseChanged = phase !== nextPhase;
+        phase = nextPhase;
+        let newToolName = false;
+        let separator = '';
+        if (phase === 'toolcall') {
+            const index = event.contentIndex;
+            const name = event.toolCall?.name ?? event.partial?.content?.[index]?.name;
+            if (!toolNamesByIndex.has(index)) {
+                toolNamesByIndex.set(index, undefined);
+                if (content.toolcall) separator = '\n';
+            }
+            if (typeof name === 'string' && name && !toolNamesByIndex.get(index)) {
+                toolNamesByIndex.set(index, name);
+                toolNames.push(name);
+                newToolName = true;
+            }
+        }
+        const delta = typeof event.delta === 'string' ? event.delta : '';
         outputChars += delta.length;
-        if (partialContent.length < MAX_PARTIAL_CHARS) {
-            partialContent += delta.slice(0, MAX_PARTIAL_CHARS - partialContent.length);
-        }
+        const appended = (separator + delta).slice(0, MAX_PARTIAL_CHARS - content[phase].length);
+        content[phase] += appended;
         const now = Date.now();
-        if (now - lastReportAt >= MIN_INTERVAL_MS || outputChars - lastReportedChars >= MIN_CHAR_DELTA) {
+        if (phaseChanged || newToolName || ((delta || appended)
+            && (now - lastReportAt >= MIN_INTERVAL_MS || outputChars - lastReportedChars >= MIN_CHAR_DELTA))) {
             lastReportAt = now;
             lastReportedChars = outputChars;
             void report({
@@ -645,7 +667,11 @@ async function beforeModelInference(branch, modelValue, context, signal) {
                 action_kind: 'model_inference',
                 output_chars: outputChars,
                 approx_tokens: Math.ceil(outputChars / 4),
-                partial_content: partialContent,
+                phase,
+                tool_names: [...toolNames],
+                thinking: content.thinking || undefined,
+                text: content.text || undefined,
+                toolcall: content.toolcall || undefined,
                 timestamp_ms: now,
             });
         }

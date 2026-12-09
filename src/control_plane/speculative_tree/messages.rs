@@ -81,18 +81,28 @@ impl SpeculativeTree {
                 output_chars,
                 output_tokens,
                 approx_tokens,
-                partial_content,
+                phase,
+                tool_names,
+                thinking,
+                text,
+                toolcall,
                 timestamp_ms,
             } => self.handle_action_progress(
                 &task_id,
                 &branch_id,
                 &action_id,
                 action_kind,
-                output_chars,
-                output_tokens,
-                approx_tokens,
-                partial_content,
-                timestamp_ms,
+                InFlightProgress {
+                    output_chars,
+                    output_tokens,
+                    approx_tokens,
+                    phase,
+                    tool_names,
+                    thinking,
+                    text,
+                    toolcall,
+                    updated_at_ms: timestamp_ms,
+                },
             ),
             AgentMessage::ActionFinished {
                 task_id,
@@ -705,18 +715,13 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn handle_action_progress(
         &mut self,
         task_id: &str,
         branch_id: &str,
         action_id: &str,
         action_kind: ActionKind,
-        output_chars: usize,
-        output_tokens: Option<u64>,
-        approx_tokens: u64,
-        partial_content: Option<String>,
-        timestamp_ms: u64,
+        mut progress: InFlightProgress,
     ) -> io::Result<Vec<AgentCommand>> {
         if task_id != self.execution_id {
             return Err(invalid_input("action task does not match tree"));
@@ -734,17 +739,13 @@ impl SpeculativeTree {
             if action.action_kind != action_kind {
                 return Err(invalid_input("action progress kind does not match start"));
             }
-            let capped = partial_content.map(|text| {
-                let end = text.floor_char_boundary(MAX_PARTIAL_BYTES);
-                if end < text.len() { text[..end].to_owned() } else { text }
-            });
-            action.progress = Some(InFlightProgress {
-                output_chars,
-                output_tokens,
-                approx_tokens,
-                partial_content: capped,
-                updated_at_ms: timestamp_ms,
-            });
+            for content in [&mut progress.thinking, &mut progress.text, &mut progress.toolcall]
+                .into_iter()
+                .flatten()
+            {
+                content.truncate(content.floor_char_boundary(MAX_PARTIAL_BYTES));
+            }
+            action.progress = Some(progress);
         }
         Ok(vec![])
     }

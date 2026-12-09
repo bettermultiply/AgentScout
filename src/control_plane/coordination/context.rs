@@ -257,16 +257,15 @@ impl ContextBuilder {
                             let elapsed_ms = action
                                 .started_at_ms
                                 .map_or(0, |start| now_ms.saturating_sub(start));
-                            let (output_chars, output_tokens, approx_tokens) = action
-                                .progress
-                                .as_ref()
-                                .map_or((0, None, 0), |p| (p.output_chars, p.output_tokens, p.approx_tokens));
+                            let progress = action.progress.as_ref();
                             json!({
                                 "action_id": scope.operation_id.unwrap_or_default(),
                                 "elapsed_ms": elapsed_ms,
-                                "output_chars": output_chars,
-                                "output_tokens": output_tokens,
-                                "approx_tokens": approx_tokens,
+                                "output_chars": progress.map_or(0, |p| p.output_chars),
+                                "output_tokens": progress.and_then(|p| p.output_tokens),
+                                "approx_tokens": progress.map_or(0, |p| p.approx_tokens),
+                                "phase": progress.and_then(|p| p.phase.as_deref()),
+                                "tool_names": progress.map_or(&[][..], |p| p.tool_names.as_slice()),
                             })
                         })
                         .unwrap_or(Value::Null);
@@ -279,15 +278,18 @@ impl ContextBuilder {
                         .and_then(|id| scope.tree.branches.get(id))
                         .and_then(|branch| scope.operation_id.and_then(|op| branch.active_actions.get(op)))
                         .map(|action| {
-                            let text = action
-                                .progress
-                                .as_ref()
-                                .and_then(|p| p.partial_content.as_deref())
-                                .unwrap_or("");
-                            let (content, truncated) = content_with_truncated(&Value::String(text.to_owned()));
+                            let progress = action.progress.as_ref();
+                            let [thinking, text, toolcall] = [
+                                progress.and_then(|p| p.thinking.as_deref()),
+                                progress.and_then(|p| p.text.as_deref()),
+                                progress.and_then(|p| p.toolcall.as_deref()),
+                            ]
+                            .map(|content| content_with_truncated(&json!(content.unwrap_or(""))));
                             json!({
-                                "content": content,
-                                "truncated": truncated,
+                                "thinking": thinking.0,
+                                "text": text.0,
+                                "toolcall": toolcall.0,
+                                "truncated": thinking.1 || text.1 || toolcall.1,
                             })
                         })
                         .unwrap_or(Value::Null);

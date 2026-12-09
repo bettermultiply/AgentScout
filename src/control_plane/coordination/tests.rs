@@ -1937,19 +1937,33 @@ def check_mid(data, *, policy_config, capabilities):
     if info is None:
         assert content is None
         return {"admit": False, "recheck_after_ms": 0}
-    if info["output_chars"] < 100:
-        assert content["content"] == "thinking..."
-        assert content["truncated"] is False
+    assert info["action_id"] == "model-1"
+    if info["output_chars"] == 0:
+        assert info["phase"] is None and info["tool_names"] == []
+        assert content == {"thinking": "", "text": "", "toolcall": "", "truncated": False}
         return {"admit": False, "recheck_after_ms": 0}
-    assert "src/tree.rs" in content["content"]
-    assert info["approx_tokens"] == 30
+    if info["output_chars"] < 100:
+        assert info["phase"] == "thinking" and info["tool_names"] == []
+        assert content == {"thinking": "thinking...", "text": "", "toolcall": "", "truncated": False}
+        return {"admit": False, "recheck_after_ms": 0}
+    assert_tool_progress(info, content)
     return {"admit": True}
 
+def assert_tool_progress(info, content):
+    assert info["output_chars"] == 40000
+    assert info["output_tokens"] == 9000
+    assert info["approx_tokens"] == 10000
+    assert info["phase"] == "toolcall"
+    assert info["tool_names"] == ["read", "grep"]
+    assert content == {
+        "thinking": "thinking...",
+        "text": "Let me inspect src/tree.rs next",
+        "toolcall": '{"path":"src/tree.rs"}\n{' + "界" * ((8192 - 24) // 3),
+        "truncated": True,
+    }
+
 def predict_mid(data, *, policy_config, capabilities):
-    info = data["context"]["in_flight_inference"]
-    content = data["context"]["in_flight_content"]
-    assert info["output_chars"] == 120
-    assert "src/tree.rs" in content["content"]
+    assert_tool_progress(data["context"]["in_flight_inference"], data["context"]["in_flight_content"])
     return {"generation": "batch", "proposals": [{"payload": {"kind": "predicted_tool_calls", "tool_calls": [{"name": "read", "arguments": {"path": "src/tree.rs"}}]}}]}
 "#,
     )
@@ -2002,6 +2016,13 @@ def predict_mid(data, *, policy_config, capabilities):
         checkpoint: None,
         timestamp_ms: 100,
     }).unwrap();
+    let pending = tree.progress(&caps).unwrap();
+    let (work_id, op) = pending.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))).unwrap();
+    let prepared = SpeculationCoordinator::prepare(&tree, &policy, &caps, &op).unwrap();
+    let res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared);
+    assert!(matches!(res, Ok(ControlResult::MidInferenceAdmit(MidInferenceAdmitOutcome::Defer { recheck_after_ms: 0 }))));
+    tree.complete_work(work_id, res).unwrap();
+
     tree.handle_message(AgentMessage::ActionProgress {
         task_id: String::new(),
         branch_id: "authority".into(),
@@ -2010,7 +2031,11 @@ def predict_mid(data, *, policy_config, capabilities):
         output_chars: 40,
         output_tokens: None,
         approx_tokens: 10,
-        partial_content: Some("thinking...".into()),
+        phase: Some("thinking".into()),
+        tool_names: Vec::new(),
+        thinking: Some("thinking...".into()),
+        text: None,
+        toolcall: None,
         timestamp_ms: 200,
     }).unwrap();
 
@@ -2027,12 +2052,21 @@ def predict_mid(data, *, policy_config, capabilities):
         branch_id: "authority".into(),
         action_id: "model-1".into(),
         action_kind: ActionKind::ModelInference,
-        output_chars: 120,
-        output_tokens: None,
-        approx_tokens: 30,
-        partial_content: Some("Let me inspect src/tree.rs next".into()),
+        output_chars: 40000,
+        output_tokens: Some(9000),
+        approx_tokens: 10000,
+        phase: Some("toolcall".into()),
+        tool_names: vec!["read".into(), "grep".into()],
+        thinking: Some("thinking...".into()),
+        text: Some("Let me inspect src/tree.rs next".into()),
+        toolcall: Some(format!("{{\"path\":\"src/tree.rs\"}}\n{{{}", "界".repeat(12000))),
         timestamp_ms: 350,
     }).unwrap();
+
+    let progress = tree.branches["authority"].active_actions["model-1"].progress.as_ref().unwrap();
+    let stored = progress.toolcall.as_deref().unwrap();
+    assert_eq!(stored.len(), 32768 - 2);
+    assert!(stored.ends_with('界'));
 
     let prog2 = tree.progress(&caps).unwrap();
     let (work_id, op) = prog2.operations.into_iter().find(|(_, o)| matches!(o, ControlOperation::EvaluateMidInferenceAdmit(_))).unwrap();
