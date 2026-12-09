@@ -496,12 +496,27 @@ pub(super) fn validate_data(
         .as_object()
         .ok_or_else(|| invalid("context must be an object"))?;
 
-    // Every declared optional input must be present under context.
+    // Every declared optional input must be present under context (or per candidate for Dispose).
     for input in inputs {
         let Some(field) = ContextField::parse_input(input) else {
             return Err(invalid("invalid declared optional input"));
         };
-        require(ctx.contains_key(field.as_str()), "missing Decision input")?;
+        let per_candidate = decision == Decision::Dispose
+            && matches!(
+                field,
+                ContextField::CandidateResults
+                    | ContextField::ActionWrites
+                    | ContextField::ActionReads
+                    | ContextField::UnchangedOverlaps
+            );
+        if per_candidate {
+            let present = data["candidates"].as_array().is_some_and(|list| {
+                list.iter().all(|entry| entry.get(field.as_str()).is_some())
+            });
+            require(present, "missing Decision input")?;
+        } else {
+            require(ctx.contains_key(field.as_str()), "missing Decision input")?;
+        }
     }
 
     // Every key present in context must be allowed by this Decision's contract.
@@ -616,22 +631,40 @@ pub(super) fn validate_data(
             data["candidates"].is_array(),
             "candidates must be an array",
         )?,
-        Decision::Dispose => require(
-            data["resolution"].as_str().is_some_and(|r| {
-                [
-                    "accepted",
-                    "rejected",
-                    "indeterminate",
-                    "error",
-                    "cancelled",
-                    "preempted",
-                    "extent_reached",
-                    "failed",
-                ]
-                .contains(&r)
-            }),
-            "unknown resolution",
-        )?,
+        Decision::Dispose => {
+            require(
+                data["chance_id"].as_str().is_some_and(|s| !s.is_empty()),
+                "dispose chance_id must be a non-empty string",
+            )?;
+            let candidates = data["candidates"]
+                .as_array()
+                .ok_or_else(|| invalid("dispose candidates must be an array"))?;
+            require(!candidates.is_empty(), "dispose candidates must be non-empty")?;
+            let mut seen = BTreeSet::new();
+            for entry in candidates {
+                let id = entry["branch_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| invalid("dispose candidate missing branch_id"))?;
+                require(seen.insert(id), "duplicate dispose candidate branch_id")?;
+                require(
+                    entry["resolution"].as_str().is_some_and(|r| {
+                        [
+                            "accepted",
+                            "rejected",
+                            "indeterminate",
+                            "error",
+                            "cancelled",
+                            "preempted",
+                            "extent_reached",
+                            "failed",
+                        ]
+                        .contains(&r)
+                    }),
+                    "unknown resolution",
+                )?;
+            }
+        }
         _ => {}
     }
     for &key in required {
@@ -641,7 +674,7 @@ pub(super) fn validate_data(
             "paused",
             "candidates",
             "assumption_set",
-            "resolution",
+            "chance_id",
         ]
         .contains(&key)
         {
@@ -764,37 +797,13 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
             facts_valid
                 && result
                     .as_object()
-                    .is_some_and(|m| m.keys().all(|k| ["verdict", "score", "details"].contains(&k.as_str())))
+                    .is_some_and(|m| m.keys().all(|k| ["verdict", "details"].contains(&k.as_str())))
                 && result["verdict"].as_str().is_some_and(|v| {
                     ["compatible", "incompatible", "indeterminate", "error"].contains(&v)
                 })
-                && result.get("score").is_none_or(|v| v.is_number())
                 && result.get("details").is_none_or(Value::is_object)
         }
-        Decision::Dispose => {
-            result.as_object().is_some_and(|m| m.len() == 1)
-                && result["actions"].as_array().is_some_and(|actions| {
-                    if actions.is_empty() {
-                        return data["resolution"].as_str().is_some_and(|r| {
-                            ["indeterminate", "error", "extent_reached"].contains(&r)
-                        });
-                    }
-                    let resolution = &data["resolution"];
-                    let discard = json_discard();
-                    let first = &actions[0];
-                    match first["intent"].as_str() {
-                        Some("Promote") => resolution == "accepted" && actions.len() == 1
-                            && first.as_object().unwrap().keys().all(|key| ["intent", "notification"].contains(&key.as_str()))
-                            && first.get("notification").is_none_or(nonblank),
-                        Some("Salvage") => valid_partial(first)
-                            && (actions[1..] == [discard]
-                                || resolution == "accepted" && actions.len() == 1),
-                        Some("Yield") => actions.len() == 1 && valid_partial(first),
-                        Some("Discard") => actions == &[discard],
-                        _ => false,
-                    }
-                })
-        }
+        Decision::Dispose => valid_cohort_dispose(data, result),
     };
     require(
         valid,
@@ -804,6 +813,106 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
         ),
     )
 }
+fn notification_only_partial(action: &Value) -> bool {
+    action.get("reuse_tool_result").is_none()
+        && action.get("model_output").is_none()
+        && action.get("results").and_then(Value::as_array).is_some_and(|results| {
+            results.iter().all(|item| {
+                item.get("files")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            })
+        })
+}
+
+fn valid_cohort_dispose(data: &Value, result: &Value) -> bool {
+    let Some(candidates) = data["candidates"].as_array() else {
+        return false;
+    };
+    let Some(root) = result.as_object() else {
+        return false;
+    };
+    if root.len() != 1 {
+        return false;
+    }
+    let Some(dispositions) = root.get("dispositions").and_then(Value::as_object) else {
+        return false;
+    };
+    if dispositions.len() != candidates.len() {
+        return false;
+    }
+    let discard = json_discard();
+    let mut winners = 0usize;
+    let mut has_promote = false;
+    for entry in candidates {
+        let Some(branch_id) = entry["branch_id"].as_str() else {
+            return false;
+        };
+        let Some(disp) = dispositions.get(branch_id).and_then(Value::as_object) else {
+            return false;
+        };
+        if disp.len() != 1 {
+            return false;
+        }
+        let Some(actions) = disp.get("actions").and_then(Value::as_array) else {
+            return false;
+        };
+        let resolution = &entry["resolution"];
+        if actions.is_empty() {
+            if !resolution.as_str().is_some_and(|r| ["indeterminate", "error", "extent_reached"].contains(&r)) {
+                return false;
+            }
+            continue;
+        }
+        let first = &actions[0];
+        let ok = match first["intent"].as_str() {
+            Some("Promote") => {
+                winners += 1;
+                has_promote = true;
+                resolution == "accepted"
+                    && actions.len() == 1
+                    && first.as_object().unwrap().keys().all(|k| ["intent", "notification"].contains(&k.as_str()))
+                    && first.get("notification").is_none_or(nonblank)
+            }
+            Some("Salvage") => {
+                let winner = resolution == "accepted" && actions.len() == 1;
+                if winner {
+                    winners += 1;
+                }
+                valid_partial(first) && (winner || actions.get(1..) == Some(std::slice::from_ref(&discard)))
+            }
+            Some("Yield") => actions.len() == 1 && valid_partial(first),
+            Some("Discard") => actions == std::slice::from_ref(&discard),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if winners > 1 {
+        return false;
+    }
+    if has_promote {
+        for entry in candidates {
+            let branch_id = entry["branch_id"].as_str().unwrap();
+            let actions = dispositions[branch_id]["actions"].as_array().unwrap();
+            let Some(first) = actions.first() else {
+                return false;
+            };
+            match first["intent"].as_str() {
+                Some("Promote") | Some("Discard") => {}
+                Some("Salvage") => {
+                    if actions.get(1..) != Some(std::slice::from_ref(&discard)) || !notification_only_partial(first) {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
+}
+
 fn json_discard() -> Value {
     serde_json::json!({"intent": "Discard"})
 }
@@ -1012,5 +1121,68 @@ items:
                 .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
             assert!(value.is_object(), "{} should be a mapping", path.display());
         }
+    }
+
+    #[test]
+    fn cohort_dispose_enforces_single_winner_and_notification_only_sibling_salvage_with_promote() {
+        use super::Decision;
+        let match_data = json!({
+            "proposal": {},
+            "evidence": {},
+            "context": {"operation_id": "op-1", "authority": {}, "candidate": {}}
+        });
+        assert!(super::validate_result(Decision::Match, &match_data, &json!({"verdict": "compatible", "details": {"ok": true}})).is_ok());
+        assert!(super::validate_result(Decision::Match, &match_data, &json!({"verdict": "compatible", "score": 0.9})).is_err());
+
+        let dispose_data = json!({
+            "chance_id": "chance-1",
+            "candidates": [
+                {"branch_id": "c1", "resolution": "accepted"},
+                {"branch_id": "c2", "resolution": "accepted"}
+            ],
+            "context": {}
+        });
+        // Reject two Promotes.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({"dispositions": {
+                "c1": {"actions": [{"intent": "Promote"}]},
+                "c2": {"actions": [{"intent": "Promote"}]}
+            }})
+        ).is_err());
+        // Reject file-bearing sibling Salvage alongside Promote.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({"dispositions": {
+                "c1": {"actions": [{"intent": "Promote"}]},
+                "c2": {"actions": [
+                    {"intent": "Salvage", "results": [{"id": "a1", "files": ["src/a.rs"], "notification": "edited"}]},
+                    {"intent": "Discard"}
+                ]}
+            }})
+        ).is_err());
+        // Reject Yield alongside Promote.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({"dispositions": {
+                "c1": {"actions": [{"intent": "Promote"}]},
+                "c2": {"actions": [{"intent": "Yield", "results": []}]}
+            }})
+        ).is_err());
+        // Accept Promote + notification-only sibling Salvage + Discard.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({"dispositions": {
+                "c1": {"actions": [{"intent": "Promote"}]},
+                "c2": {"actions": [
+                    {"intent": "Salvage", "results": [{"id": "a1", "files": [], "notification": "extra finding"}]},
+                    {"intent": "Discard"}
+                ]}
+            }})
+        ).is_ok());
     }
 }

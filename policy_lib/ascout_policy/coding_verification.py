@@ -673,10 +673,10 @@ def match_proposal(data, *, policy_config, capabilities):
             command = (authority.get('arguments') or {}).get('command')
             code = _verification_outcome(command, outcome)
             if kind == 'verification_pass' and code == 0:
-                return {'verdict': 'compatible', 'score': 1.0}
+                return {'verdict': 'compatible'}
             if kind == 'expected_test_failure' and code == 1:
-                return {'verdict': 'compatible', 'score': 0.9}
-    return {'verdict': 'incompatible', 'score': 0.0}
+                return {'verdict': 'compatible'}
+    return {'verdict': 'incompatible'}
 
 
 def _passed_verification(entry, workspace=None):
@@ -707,47 +707,113 @@ def _truncate_baseline_notification(text):
         marker = next_marker
 
 
-def dispose(data, *, policy_config, capabilities):
-    resolution = data['resolution']
-    context = data['context']
+def _candidate_context(context, entry):
+    merged = dict(context)
+    for key in ('candidate_results', 'action_writes', 'action_reads', 'unchanged_overlaps'):
+        if key in entry:
+            merged[key] = entry[key]
+    return merged
+
+
+def _notification_only_action(action):
+    if action.get('reuse_tool_result') or action.get('model_output') is not None:
+        return False
+    results = action.get('results')
+    return isinstance(results, list) and all(not (item.get('files') or []) for item in results)
+
+
+def _finalize_cohort_dispositions(entries, raw_actions):
+    discard = {'intent': 'Discard'}
+    promote_winner = None
+    salvage_winner = None
+    for entry in entries:
+        bid = entry['branch_id']
+        actions = raw_actions[bid]
+        if not actions:
+            continue
+        intent = actions[0].get('intent')
+        if intent == 'Promote' and promote_winner is None:
+            promote_winner = bid
+        elif intent == 'Salvage' and len(actions) == 1 and salvage_winner is None:
+            salvage_winner = bid
+    winner = promote_winner or salvage_winner
+    dispositions = {}
+    for entry in entries:
+        bid = entry['branch_id']
+        actions = raw_actions[bid]
+        if bid == winner:
+            dispositions[bid] = {'actions': actions}
+            continue
+        if promote_winner is not None:
+            if not actions:
+                actions = [discard]
+            elif actions[0].get('intent') == 'Promote':
+                actions = [discard]
+            elif actions[0].get('intent') == 'Salvage':
+                if _notification_only_action(actions[0]):
+                    actions = [actions[0], discard]
+                else:
+                    actions = [discard]
+            elif actions[0].get('intent') == 'Yield':
+                results = actions[0].get('results') or []
+                if _notification_only_action(actions[0]) and results:
+                    actions = [{'intent': 'Salvage', 'results': results}, discard]
+                else:
+                    actions = [discard]
+        elif salvage_winner is not None and actions and actions[0].get('intent') == 'Salvage' and len(actions) == 1:
+            actions = [actions[0], discard]
+        dispositions[bid] = {'actions': actions}
+    return {'dispositions': dispositions}
+
+
+def _dispose_one(entry, context, *, policy_config):
+    resolution = entry['resolution']
     outcome = context.get('authority_outcome')
-    candidate = context.get('candidate') or {}
-    proposal = context.get('candidate_proposal') or {}
+    candidate = entry.get('candidate') or {}
+    proposal = entry.get('proposal') or {}
     provenance = proposal.get('provenance') or {}
+    cand_ctx = _candidate_context(context, entry)
     discard = {'intent': 'Discard'}
     if provenance.get('label') == 'baseline_verification':
         branch = candidate.get('branch') or {}
         if (resolution not in ('preempted', 'extent_reached', 'task_finished')
                 and branch.get('status') not in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished')
                 and (branch.get('execution_state') or {}).get('turn_active') is not False):
-            return {'actions': [{'intent': 'Yield', 'results': []}]}
+            return [{'intent': 'Yield', 'results': []}]
         outputs = []
-        for entry in context.get('candidate_results', []):
-            if entry.get('tool_name') != 'bash' or entry.get('status') not in ('failed', 'succeeded'):
+        for item in cand_ctx.get('candidate_results', []):
+            if item.get('tool_name') != 'bash' or item.get('status') not in ('failed', 'succeeded'):
                 continue
-            output = entry.get('result') or {}
+            output = item.get('result') or {}
             code = output.get('exit_code', (output.get('details') or {}).get('exitCode'))
             text = _render_baseline_output(output.get('content'))
             if text or code is not None:
-                outputs.append((entry, code, text))
+                outputs.append((item, code, text))
         outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
         if not outputs:
-            return {'actions': [discard]}
+            return [discard]
         notice = ('Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
                   'so it does not reflect your edits and does not touch your workspace.\n')
-        for entry, code, text in outputs:
-            notice += f"\nCommand: {(entry.get('arguments') or {}).get('command', '')}\nExit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
-        return {'actions': [{'intent': 'Salvage', 'results': [{'id': outputs[0][0]['action_id'],
-                    'notification': _truncate_baseline_notification(notice), 'files': []}]}, discard]}
+        for item, code, text in outputs:
+            notice += f"\nCommand: {(item.get('arguments') or {}).get('command', '')}\nExit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
+        return [{'intent': 'Salvage', 'results': [{'id': outputs[0][0]['action_id'],
+                    'notification': _truncate_baseline_notification(notice), 'files': []}]}, discard]
     model = (proposal.get('model_options') or {}).get('model') or (proposal.get('payload') or {}).get('model') or proposal.get('model')
     authority_model = (outcome or {}).get('model') if isinstance(outcome, dict) else None
     fast = model != authority_model if model else bool(provenance.get('extra', {}).get('uses_candidate_model'))
     accepted = resolution == 'accepted'
     if accepted and not fast:
-        return {'actions': [{'intent': 'Promote'}]}
-    if resolution in ('extent_reached', 'indeterminate') and outcome is None and candidate.get('allow_promote', True):
-        return {'actions': []}
-    safe = _deliverable_results(context, candidate, policy_config, outcome=outcome)
+        return [{'intent': 'Promote'}]
+    if resolution in ('extent_reached', 'indeterminate') and outcome is None and entry.get('allow_promote', candidate.get('allow_promote', True)):
+        return []
+    safe = _deliverable_results(cand_ctx, candidate, policy_config, outcome=outcome)
     if not safe:
-        return {'actions': [discard]}
-    return {'actions': [{'intent': 'Salvage', 'results': safe}] + ([] if accepted else [discard])}
+        return [discard]
+    return [{'intent': 'Salvage', 'results': safe}] + ([] if accepted else [discard])
+
+
+def dispose(data, *, policy_config, capabilities):
+    context = data['context']
+    entries = data['candidates']
+    raw = {entry['branch_id']: _dispose_one(entry, context, policy_config=policy_config) for entry in entries}
+    return _finalize_cohort_dispositions(entries, raw)

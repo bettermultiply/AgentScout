@@ -239,6 +239,14 @@ pub(super) struct MatchOptions {
     pub(super) outcome: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DisposeGather {
+    #[default]
+    Immediate,
+    All,
+}
+
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum DisposeMode {
@@ -247,10 +255,43 @@ pub(super) enum DisposeMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DisposeModeBinding {
+    #[serde(default)]
+    pub(super) mode: DisposeMode,
+    #[serde(default)]
+    pub(super) gather: DisposeGather,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct DisposePythonBinding {
+    #[serde(flatten)]
+    pub(super) python: PythonBinding,
+    #[serde(default)]
+    pub(super) gather: DisposeGather,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
 pub(super) enum DisposeBinding {
     Mode(DisposeMode),
-    Python(PythonBinding),
+    ModeWithOptions(DisposeModeBinding),
+    Python(DisposePythonBinding),
+}
+
+impl DisposeBinding {
+    pub(super) fn gather(&self) -> DisposeGather {
+        match self {
+            Self::Mode(_) => DisposeGather::Immediate,
+            Self::ModeWithOptions(binding) => binding.gather,
+            Self::Python(binding) => binding.gather,
+        }
+    }
+
+    pub(super) fn is_builtin(&self) -> bool {
+        matches!(self, Self::Mode(_) | Self::ModeWithOptions(_))
+    }
 }
 
 impl Default for DisposeBinding {
@@ -348,8 +389,8 @@ impl SelectOrder {
 impl Binding {
     pub(super) fn python(&self) -> Option<&PythonBinding> {
         match self {
-            Self::OnTaskEnd(python) | Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
-            | Self::Dispose(DisposeBinding::Python(python)) => Some(python),
+            Self::OnTaskEnd(python) | Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python)) => Some(python),
+            Self::Dispose(DisposeBinding::Python(binding)) => Some(&binding.python),
             Self::Select(SelectBinding::Python(binding)) => Some(&binding.python),
             Self::Launch(LaunchBinding::Python(binding)) => Some(&binding.python),
             Self::Predict(PredictBinding::Python(binding)) => Some(&binding.python),
@@ -362,8 +403,8 @@ impl Binding {
 
     fn python_mut(&mut self) -> Option<&mut PythonBinding> {
         match self {
-            Self::OnTaskEnd(python) | Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python))
-            | Self::Dispose(DisposeBinding::Python(python)) => Some(python),
+            Self::OnTaskEnd(python) | Self::AdmitCheck(python) | Self::Rebalance(RebalanceBinding::Python(python)) => Some(python),
+            Self::Dispose(DisposeBinding::Python(binding)) => Some(&mut binding.python),
             Self::Select(SelectBinding::Python(binding)) => Some(&mut binding.python),
             Self::Launch(LaunchBinding::Python(binding)) => Some(&mut binding.python),
             Self::Predict(PredictBinding::Python(binding)) => Some(&mut binding.python),
@@ -833,7 +874,24 @@ impl CompiledPolicy {
     }
 
     pub(crate) fn builtin_dispose(&self, rule_name: Option<&str>) -> bool {
-        matches!(self.binding(Decision::Dispose, rule_name), Some(Binding::Dispose(DisposeBinding::Mode(_))))
+        matches!(self.binding(Decision::Dispose, rule_name), Some(Binding::Dispose(binding)) if binding.is_builtin())
+    }
+
+    pub(crate) fn dispose_gather(&self, rule_name: Option<&str>) -> DisposeGather {
+        match self.binding(Decision::Dispose, rule_name) {
+            Some(Binding::Dispose(binding)) => binding.gather(),
+            _ => DisposeGather::Immediate,
+        }
+    }
+
+    pub(crate) fn dispose_gathers(&self) -> BTreeMap<String, DisposeGather> {
+        self.rules
+            .iter()
+            .filter_map(|rule| {
+                let gather = self.dispose_gather(Some(&rule.name));
+                (gather != DisposeGather::Immediate).then(|| (rule.name.clone(), gather))
+            })
+            .collect()
     }
 
     pub fn source(&self) -> &std::path::Path {
@@ -1137,7 +1195,7 @@ impl CompiledPolicy {
             }
             if let Binding::Predict(PredictBinding::Draft { draft }) = &rule.decisions[&Decision::Predict]
                 && draft.get("allow_promote") == Some(&Value::Bool(false))
-                && matches!(rule.decisions[&Decision::Dispose], Binding::Dispose(DisposeBinding::Mode(DisposeMode::PromoteOrDiscard)))
+                && matches!(rule.decisions[&Decision::Dispose], Binding::Dispose(ref b) if b.is_builtin())
             {
                 return Err(invalid(format!(
                     "rule {} sets predict.draft.allow_promote: false with default dispose: promote_or_discard",

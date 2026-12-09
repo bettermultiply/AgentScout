@@ -221,7 +221,7 @@ impl Decision {
             Self::Launch => &["chance", "authority", "candidates", "context"],
             Self::Effect => &["effect", "context"],
             Self::Match => &["proposal", "evidence", "context"],
-            Self::Dispose => &["branch", "resolution", "context"],
+            Self::Dispose => &["chance_id", "candidates", "context"],
             Self::OnTaskEnd => &["task", "authority_actions", "speculations", "meta"],
         }
     }
@@ -354,12 +354,7 @@ impl Decision {
                 "candidate",
                 "sibling_candidate_count",
             ],
-            Self::Dispose => &[
-                "match",
-                "candidate",
-                "candidate_proposal",
-                "authority_observations",
-            ],
+            Self::Dispose => &["authority_observations"],
             _ => &[],
         }
     }

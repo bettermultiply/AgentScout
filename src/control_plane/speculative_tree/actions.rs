@@ -22,7 +22,7 @@ pub enum MidInferenceAdmitOutcome {
 use super::acceptance::ValidationRecord;
 use crate::protocol::contract::Acceptance;
 
-fn keep_reference_notification(notification: &str, result: &Value) -> bool {
+pub(super) fn keep_reference_notification(notification: &str, result: &Value) -> bool {
     if notification.starts_with("Reference\n") {
         return true;
     }
@@ -66,8 +66,8 @@ pub enum ControlOperation {
     Mark(ToolPending),
     ReleaseMark(String, String),
     Establish(Box<AgentCommand>),
-    Validate(String),
-    Dispose(String, String),
+    Match(String),
+    Dispose(String, Vec<(String, Option<String>)>),
     SuspendAcceptance(String),
     ResumeAcceptance(String),
     Promote(String, Promotion),
@@ -76,8 +76,13 @@ pub enum ControlOperation {
 }
 
 impl ControlOperation {
-    pub fn references(&self, branch: &str) -> bool {
+    pub fn targets_branch(&self, branch: &str) -> bool {
         self.branch() == Some(branch)
+            || matches!(self, Self::Dispose(_, entries) if entries.iter().any(|(id, _)| id == branch))
+    }
+
+    pub fn references(&self, branch: &str) -> bool {
+        self.targets_branch(branch)
             || matches!(self, Self::Establish(command) if matches!(command.as_ref(), AgentCommand::StartCandidate { parent_branch_id, .. } if parent_branch_id == branch))
     }
 
@@ -88,7 +93,8 @@ impl ControlOperation {
             Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.branch_id),
             Self::ReleaseMark(branch, _) => Some(branch),
             Self::Establish(command) => Some(command.branch_id()),
-            Self::Validate(id) | Self::Dispose(id, _) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
+            Self::Dispose(_, entries) => (entries.len() == 1).then(|| entries[0].0.as_str()),
+            Self::Match(id) | Self::SuspendAcceptance(id) | Self::ResumeAcceptance(id)
             | Self::Promote(id, _) | Self::Cleanup(id) => {
                 Some(id)
             }
@@ -98,6 +104,7 @@ impl ControlOperation {
     pub fn chance_id(&self) -> Option<&str> {
         match self {
             Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.chance_id),
+            Self::Dispose(chance_id, _) => Some(chance_id),
             _ => None,
         }
     }
@@ -117,7 +124,8 @@ pub enum ControlResult {
     Launch(bool),
     Mark(Option<String>),
     Outcome(Value, Value),
-    Validation(ValidationOutcome),
+    Match(MatchOutcome),
+    Dispositions(Vec<BranchDispositionOutcome>),
     Acceptance(
         Option<crate::protocol::contract::Acceptance>,
         Option<crate::protocol::contract::ExecutionAccess>,
@@ -150,7 +158,8 @@ enum WorkDependencies {
     Rebalance((u64, Option<u64>), BTreeMap<String, u64>),
     Predict(u64, u64, u64),
     Launch(u64, u64, u64),
-    Validate(Option<ValidationVersions>),
+    Match(Option<ValidationVersions>),
+    Dispose(BTreeMap<String, Option<ValidationVersions>>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,6 +168,12 @@ pub(super) struct ValidationVersions {
     candidate: u64,
     parent: u64,
     chance: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct CachedMatch {
+    pub(super) versions: Option<ValidationVersions>,
+    pub(super) outcome: MatchOutcome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,9 +209,13 @@ impl SpeculativeTree {
                 self.chances[&tool.chance_id].version,
                 self.candidate_version,
             ),
-            ControlOperation::Validate(id) | ControlOperation::Dispose(id, _) => {
-                WorkDependencies::Validate(self.validation_versions(id))
-            }
+            ControlOperation::Match(id) => WorkDependencies::Match(self.validation_versions(id)),
+            ControlOperation::Dispose(_, entries) => WorkDependencies::Dispose(
+                entries
+                    .iter()
+                    .map(|(id, _)| (id.clone(), self.validation_versions(id)))
+                    .collect(),
+            ),
             _ => WorkDependencies::None,
         };
         self.pending_work.insert(id, PendingWork { operation: operation.clone(), dependencies });
@@ -212,18 +231,35 @@ impl SpeculativeTree {
             ControlOperation::Launch(tool) => self.set_launch_epoch(&tool.chance_id, None)?,
             ControlOperation::Select(_) => self.select_epoch = None,
             ControlOperation::Rebalance => self.rebalance_epoch = None,
-            ControlOperation::Dispose(candidate, resolution) if matches!(resolution.as_str(), "extent_reached" | "rejected") => {
-                if let Some(branch) = self.branches.get_mut(candidate) {
-                    branch.extent_disposed = false;
+            ControlOperation::Dispose(_, entries) => {
+                for (candidate, resolution) in entries {
+                    if matches!(resolution.as_deref(), Some("extent_reached" | "rejected"))
+                        && let Some(branch) = self.branches.get_mut(candidate)
+                    {
+                        branch.extent_disposed = false;
+                    }
+                    if resolution.as_deref() == Some("preempted") {
+                        // Re-evaluate with the current branch facts when a preemption loses its disposition.
+                        self.rebalance_epoch = None;
+                    }
+                    if resolution.is_none()
+                        && self
+                            .branches
+                            .get(candidate)
+                            .is_some_and(|branch| branch.allow_promote && self.authority_advanced_past(branch))
+                    {
+                        self.discard_candidate_and_release(
+                            candidate,
+                            DiscardedReason::MatchRejected,
+                            "Validation waiting point expired",
+                            actions,
+                        )?;
+                    }
                 }
             }
             _ => {}
         }
-        if matches!(work, ControlOperation::Dispose(_, resolution) if resolution == "preempted") {
-            // Re-evaluate with the current branch facts when a preemption loses its disposition.
-            self.rebalance_epoch = None;
-        }
-        if let ControlOperation::Validate(candidate) = work
+        if let ControlOperation::Match(candidate) = work
             && self
                 .branches
                 .get(candidate)
@@ -545,7 +581,8 @@ impl SpeculativeTree {
             }
             candidate.yield_boundary_results.is_some()
                 && (self.candidate_due(&candidate.branch_id) || self.work_operations().any(|work| {
-                    matches!(work, ControlOperation::Validate(id) if id == &candidate.branch_id)
+                    matches!(work, ControlOperation::Match(id) if id == &candidate.branch_id)
+                        || matches!(work, ControlOperation::Dispose(_, entries) if entries.iter().any(|(id, _)| id == &candidate.branch_id))
                 }))
         })
     }
@@ -576,6 +613,16 @@ impl SpeculativeTree {
 
     pub(super) fn validation_deferred(&self, candidate: &str, saved: &DeferredValidation) -> bool {
         matches!(saved, DeferredValidation::Match(versions) if *versions == self.validation_versions(candidate))
+    }
+
+    pub(in crate::control_plane) fn cached_match(&self, candidate: &str) -> Option<&MatchOutcome> {
+        let cached = self.branches.get(candidate)?.cached_match.as_ref()?;
+        (cached.versions.is_some() && cached.versions == self.validation_versions(candidate))
+            .then_some(&cached.outcome)
+    }
+
+    fn has_fresh_match(&self, candidate: &str) -> bool {
+        self.cached_match(candidate).is_some()
     }
 
     pub fn speculative_admission(&mut self, message: AgentMessage) -> io::Result<ControlActions> {
@@ -747,11 +794,11 @@ impl SpeculativeTree {
                 let branch = branch_id.clone();
                 self.complete_establish(*command, result, &mut actions, &branch)?;
             }
-            ControlOperation::Validate(candidate) => {
-                self.complete_validate(id, candidate, None, result, &mut actions)?;
+            ControlOperation::Match(candidate) => {
+                self.complete_match(candidate, result, &mut actions)?;
             }
-            ControlOperation::Dispose(candidate, resolution) => {
-                self.complete_validate(id, candidate, Some(&resolution), result, &mut actions)?;
+            ControlOperation::Dispose(chance_id, entries) => {
+                self.complete_dispose(id, chance_id, entries, result, &mut actions)?;
             }
             ControlOperation::SuspendAcceptance(candidate) => {
                 if result.is_ok() {
@@ -827,8 +874,14 @@ impl SpeculativeTree {
                     || self.branches.get(&tool.branch_id).map(|record| record.version) != Some(*branch)
                     || self.chances.get(&tool.chance_id).map(|record| record.version) != Some(*chance)
             }
-            (ControlOperation::Validate(id) | ControlOperation::Dispose(id, _), WorkDependencies::Validate(versions)) => {
+            (ControlOperation::Match(id), WorkDependencies::Match(versions)) => {
                 versions.is_none() || *versions != self.validation_versions(id)
+            }
+            (ControlOperation::Dispose(_, entries), WorkDependencies::Dispose(versions)) => {
+                entries.iter().any(|(id, _)| {
+                    let saved = versions.get(id).copied().flatten();
+                    saved.is_none() || saved != self.validation_versions(id)
+                })
             }
             _ => false,
         }
@@ -1105,8 +1158,13 @@ impl SpeculativeTree {
                     actions.commands.push(AgentCommand::Resume { branch_id })
                 }
                 ("preempt", status) if status.is_live_candidate() => {
-                    if !self.work_operations().any(|work| work.branch() == Some(&branch_id)) {
-                        self.schedule(ControlOperation::Dispose(branch_id, "preempted".into()), actions);
+                    if !self.work_operations().any(|work| work.targets_branch(&branch_id))
+                        && let Some(chance_id) = self.branches[&branch_id].chance_id.clone()
+                    {
+                        self.schedule(
+                            ControlOperation::Dispose(chance_id, vec![(branch_id, Some("preempted".into()))]),
+                            actions,
+                        );
                     }
                 }
                 _ => {}
@@ -1312,15 +1370,169 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    fn complete_validate(
+    fn complete_match(
+        &mut self,
+        candidate: String,
+        result: Result<ControlResult, String>,
+        actions: &mut ControlActions,
+    ) -> io::Result<()> {
+        if let Ok(ControlResult::Match(MatchOutcome { audit: Some(audit), .. })) = &result {
+            actions
+                .records
+                .push(json!({"message": "policy_audit", "branch_id": candidate, "audit": audit}));
+        }
+        if self.is_stopping() || self.task_terminating() || !self.candidate_due(&candidate) {
+            return Ok(());
+        }
+        let outcome = match result {
+            Ok(ControlResult::Match(outcome)) => outcome,
+            Err(error) => MatchOutcome {
+                verdict: "error".into(),
+                details: json!({"error": error}),
+                audit: None,
+                validated_at_ms: None,
+                validation_duration_ms: None,
+            },
+            _ => return Err(io::Error::other("unexpected match result")),
+        };
+        if let Some(speculation) = self.branches.get_mut(&candidate).and_then(|branch| branch.speculation.as_mut()) {
+            speculation.record_validation_duration(outcome.validation_duration_ms);
+        }
+        let versions = self.validation_versions(&candidate);
+        if let Some(branch) = self.branches.get_mut(&candidate) {
+            branch.cached_match = Some(CachedMatch { versions, outcome });
+        }
+        Ok(())
+    }
+
+    fn complete_dispose(
+        &mut self,
+        validation_id: u64,
+        _chance_id: String,
+        entries: Vec<(String, Option<String>)>,
+        result: Result<ControlResult, String>,
+        actions: &mut ControlActions,
+    ) -> io::Result<()> {
+        for (candidate, _) in &entries {
+            if let Some(branch) = self.branches.get_mut(candidate) {
+                branch.cached_match = None;
+            }
+        }
+        let mut by_branch: BTreeMap<String, ValidationOutcome> = BTreeMap::new();
+        let cohort_error = match result {
+            Ok(ControlResult::Dispositions(list)) => {
+                for item in list {
+                    by_branch.insert(item.branch_id, item.outcome);
+                }
+                None
+            }
+            Err(error) => Some(error),
+            _ => return Err(io::Error::other("unexpected dispose result")),
+        };
+
+        let mut outcomes: Vec<(String, Option<String>, Result<ValidationOutcome, String>)> =
+            Vec::with_capacity(entries.len());
+        for (candidate, resolution) in entries {
+            let entry_result = if let Some(error) = &cohort_error {
+                Err(error.clone())
+            } else if let Some(outcome) = by_branch.remove(&candidate) {
+                Ok(outcome)
+            } else {
+                Err(format!("missing disposition for candidate {candidate}"))
+            };
+            outcomes.push((candidate, resolution, entry_result));
+        }
+
+        // If a Promote winner is present, queue losing siblings' notification-only
+        // Salvage/Yield follow-ups and execute Promote first so they apply against
+        // the post-Promote authority.
+        let promote_idx = outcomes.iter().position(|(_, _, res)| {
+            matches!(
+                res,
+                Ok(ValidationOutcome {
+                    intent: DispositionIntent::Promote { .. } | DispositionIntent::LegacyPromote { .. },
+                    ..
+                })
+            )
+        });
+        if let Some(winner_idx) = promote_idx {
+            let (winner_id, winner_res, winner_outcome) = outcomes.remove(winner_idx);
+            let mut followups = Vec::new();
+            for (sibling_id, _, sibling_outcome) in &outcomes {
+                if let Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part), .. }) = sibling_outcome {
+                    let mut part = part.clone();
+                    if let Some(branch) = self.branches.get(sibling_id) {
+                        part.results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
+                    }
+                    if !part.results.is_empty() {
+                        followups.push(PostPromoteFollowup {
+                            branch_id: sibling_id.clone(),
+                            part,
+                        });
+                    }
+                }
+            }
+            if !followups.is_empty() {
+                self.pending_post_promote.insert(winner_id.clone(), followups);
+            }
+            self.apply_single_disposition(
+                validation_id,
+                winner_id.clone(),
+                winner_res.as_deref(),
+                winner_outcome,
+                actions,
+            )?;
+            let promoted_or_promoting = self.branches.get(&winner_id).is_some_and(|branch| {
+                branch.status == BranchStatus::Promoting
+                    || branch.status == BranchStatus::Promoted
+                    || branch.role == BranchRole::Authority
+            });
+            if !promoted_or_promoting {
+                self.pending_post_promote.remove(&winner_id);
+                for (sibling_id, sibling_res, sibling_outcome) in outcomes {
+                    self.apply_single_disposition(
+                        validation_id,
+                        sibling_id,
+                        sibling_res.as_deref(),
+                        sibling_outcome,
+                        actions,
+                    )?;
+                }
+            }
+            return Ok(());
+        }
+
+        // Apply non-transfer dispositions before any runtime-transfer Salvage/Yield.
+        outcomes.sort_by_key(|(_, _, res)| match res {
+            Ok(ValidationOutcome {
+                intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part),
+                ..
+            }) if part.reuse.is_some()
+                || part.model_output.is_some()
+                || part.results.iter().any(|r| !r.files.is_empty()) => 1u8,
+            _ => 0u8,
+        });
+        for (candidate, resolution, outcome) in outcomes {
+            self.apply_single_disposition(
+                validation_id,
+                candidate,
+                resolution.as_deref(),
+                outcome,
+                actions,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn apply_single_disposition(
         &mut self,
         validation_id: u64,
         candidate: String,
         resolution: Option<&str>,
-        result: Result<ControlResult, String>,
+        result: Result<ValidationOutcome, String>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
-        if let Ok(ControlResult::Validation(ValidationOutcome { audit: Some(audit), .. })) = &result {
+        if let Ok(ValidationOutcome { audit: Some(audit), .. }) = &result {
             actions
                 .records
                 .push(json!({"message": "policy_audit", "branch_id": candidate, "audit": audit}));
@@ -1345,7 +1557,7 @@ impl SpeculativeTree {
             return Ok(());
         }
         let (outcome, error) = match result {
-            Ok(ControlResult::Validation(outcome)) => (outcome, None),
+            Ok(outcome) => (outcome, None),
             Err(error) => (ValidationOutcome {
                 compatible: false,
                 verdict: "error".into(),
@@ -1354,7 +1566,6 @@ impl SpeculativeTree {
                 intent: DispositionIntent::Discard,
                 audit: None,
             }, Some(error)),
-            _ => return Err(io::Error::other("unexpected validation result")),
         };
         let ValidationOutcome { compatible, verdict, validated_at_ms, validation_duration_ms, mut intent, .. } = outcome;
         if let Some(speculation) = self.branches.get_mut(&candidate).and_then(|branch| branch.speculation.as_mut()) {
@@ -1444,9 +1655,9 @@ impl SpeculativeTree {
             }
             return Ok(());
         }
-        // A retired candidate can still hand off notifications without reopening acceptance.
+        // A retired or non-winner candidate can hand off notifications without reopening acceptance.
         if let DispositionIntent::Salvage(part) = &intent
-            && (!allow_promote || unbound) && part.reuse.is_none() && part.model_output.is_none()
+            && (!allow_promote || unbound || !compatible) && part.reuse.is_none() && part.model_output.is_none()
             && part.results.iter().all(|result| result.files.is_empty())
             && self.apply_partial_delivery(&candidate, &chance_id, part, false, true, actions)?
         {
@@ -2065,6 +2276,87 @@ impl SpeculativeTree {
         Ok(())
     }
 
+    fn progress_cohort_dispose(&mut self, actions: &mut ControlActions) {
+        let mut by_chance: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for candidate in self.pending_candidates() {
+            if self.work_operations().any(|work| work.targets_branch(&candidate)) {
+                continue;
+            }
+            if !self.candidate_due(&candidate) || !self.has_fresh_match(&candidate) {
+                continue;
+            }
+            if let Some(chance_id) = self.branches[&candidate].chance_id.clone() {
+                by_chance.entry(chance_id).or_default().push(candidate);
+            }
+        }
+        let boundary_parent = self
+            .pending_model_admission
+            .as_ref()
+            .map(|(parent, ..)| parent.as_str().to_owned());
+        for (chance_id, ready) in by_chance {
+            if self.work_operations().any(|work| {
+                matches!(work, ControlOperation::Dispose(cid, _) if cid == &chance_id)
+            }) {
+                continue;
+            }
+            let Some(chance) = self.chances.get(&chance_id) else {
+                continue;
+            };
+            let has_non_promote = ready.iter().any(|id| !self.branches[id].allow_promote);
+            if has_non_promote
+                && let Some(ref bp) = boundary_parent
+                && chance.parent_branch_id == *bp
+                && self.work_operations().any(|work| {
+                    matches!(work, ControlOperation::Dispose(other_cid, _)
+                        if self.chances.get(other_cid).is_some_and(|c| c.parent_branch_id == *bp))
+                })
+            {
+                continue;
+            }
+            let gather = chance
+                .rule_name
+                .as_deref()
+                .and_then(|rule| self.dispose_gather.get(rule).copied())
+                .unwrap_or_default();
+            if gather == crate::control_plane::policy::DisposeGather::All {
+                let waiting_for_sibling = chance.branch_ids.iter().any(|sibling| {
+                    if ready.contains(sibling) {
+                        return false;
+                    }
+                    let Some(branch) = self.branches.get(sibling) else {
+                        return false;
+                    };
+                    if !branch.is_pending_candidate() {
+                        return false;
+                    }
+                    if branch
+                        .deferred_validation
+                        .as_ref()
+                        .is_some_and(|saved| self.validation_deferred(sibling, saved))
+                    {
+                        return false;
+                    }
+                    if self.work_operations().any(|work| {
+                        matches!(work, ControlOperation::Match(id) if id == sibling)
+                            || matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == sibling)
+                    }) {
+                        return true;
+                    }
+                    if branch.allow_promote {
+                        !self.has_fresh_match(sibling)
+                    } else {
+                        self.candidate_due(sibling) && !self.has_fresh_match(sibling)
+                    }
+                });
+                if waiting_for_sibling {
+                    continue;
+                }
+            }
+            let entries = ready.into_iter().map(|id| (id, None)).collect();
+            self.schedule(ControlOperation::Dispose(chance_id, entries), actions);
+        }
+    }
+
     pub fn pending_work(&self) -> bool {
         !self.pending_work.is_empty()
     }
@@ -2084,7 +2376,7 @@ impl SpeculativeTree {
             self.progress_deferred_admits(&mut actions)?;
             self.progress_chances(&mut actions)?;
             for candidate in self.pending_candidates() {
-                if self.work_operations().any(|work| work.branch() == Some(candidate.as_str())) {
+                if self.work_operations().any(|work| work.targets_branch(candidate.as_str())) {
                     continue;
                 }
                 let branch = &self.branches[&candidate];
@@ -2103,9 +2395,15 @@ impl SpeculativeTree {
                     continue;
                 }
                 if let Some(resolution) = terminal_resolution {
-                    if self.branch_proposal(&candidate).is_some() && !branch.extent_disposed {
+                    if self.branch_proposal(&candidate).is_some()
+                        && !branch.extent_disposed
+                        && let Some(chance_id) = branch.chance_id.clone()
+                    {
                         self.branches.get_mut(&candidate).unwrap().extent_disposed = true;
-                        self.schedule(ControlOperation::Dispose(candidate, resolution.into()), &mut actions);
+                        self.schedule(
+                            ControlOperation::Dispose(chance_id, vec![(candidate, Some(resolution.into()))]),
+                            &mut actions,
+                        );
                     }
                     continue;
                 }
@@ -2116,19 +2414,28 @@ impl SpeculativeTree {
                             if branch.chance_id.as_deref() == Some(&tool.chance_id)))
                 {
                     self.establish_candidate(&candidate, &mut actions)?;
-                } else if candidate_due {
-                    // Apply each verdict before checking the next sibling's live count.
-                    let chance = &branch.chance_id;
-                    let boundary_parent = self.pending_model_admission.as_ref().map(|(parent, ..)| parent.as_str());
-                    if !self.work_operations().any(|work| matches!(work,
-                        ControlOperation::Validate(id) if &self.branches[id].chance_id == chance
-                            || !branch.allow_promote && boundary_parent.is_some()
-                                && self.chance_parent(branch) == boundary_parent
-                                && self.chance_parent(&self.branches[id]) == boundary_parent)) {
-                        self.schedule(ControlOperation::Validate(candidate), &mut actions);
+                } else if candidate_due && !self.has_fresh_match(&candidate) {
+                    if self.branch_proposal(&candidate).is_none() {
+                        let record = json!({
+                            "branch_id": candidate,
+                            "hypothesis": Value::Null,
+                            "verdict": "incompatible",
+                            "policy_error": Value::Null,
+                            "disposition": "Discard"
+                        });
+                        self.discard_candidate_and_release(
+                            &candidate,
+                            DiscardedReason::Failed,
+                            "Candidate did not produce a Proposal before validation",
+                            &mut actions,
+                        )?;
+                        actions.records.push(record);
+                    } else {
+                        self.schedule(ControlOperation::Match(candidate), &mut actions);
                     }
                 }
             }
+            self.progress_cohort_dispose(&mut actions);
             self.flush_model_admission(&mut actions)?;
             if !self.rebalance_disabled && self.rebalance_epoch != Some(self.epoch)
                 && !self.work_operations()
@@ -2180,7 +2487,7 @@ impl SpeculativeTree {
                             | RuntimeExecutionState::CleanupRequested
                     )
                     && !self.work_operations()
-                        .any(|work| work.branch() == Some(branch.branch_id.as_str()))
+                        .any(|work| work.targets_branch(branch.branch_id.as_str()))
             })
             .map(|branch| branch.branch_id.clone())
             .collect();

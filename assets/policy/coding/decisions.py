@@ -190,7 +190,7 @@ def rebalance(data, *, policy_config, capabilities):
 
 
 
-def _batch_tool_reuse(calls, actions, candidate, workspace):
+def _matched_tool_pairs(calls, actions, candidate, workspace):
     """Pair completed tools in execution order and keep their effect dependencies together."""
     from ascout_policy.shell_observations import is_literal_readonly, split_literal_and
 
@@ -256,9 +256,7 @@ def _batch_tool_reuse(calls, actions, candidate, workspace):
             return None, False
     if not pairs:
         return None, False
-    return {'intent': 'Salvage', 'reuse_tool_result': [mapping for mapping, _ in pairs], 'results': [
-        {'id': mapping['source_action_id'], 'notification': 'Matching tool result transferred.', 'files': []}
-        for mapping, dependency in pairs if dependency is None]}, False
+    return [{'mapping': mapping, 'file_dependency': dependency} for mapping, dependency in pairs], False
 
 
 def _match_model(proposal, outcome, context):
@@ -275,11 +273,11 @@ def _match_model(proposal, outcome, context):
     predicted = predicted or []
     proactive = (proposal.get('provenance') or {}).get('label') == POST_EDIT_TEST
     workspace = context.get('workspace')
-    reuse, running = _batch_tool_reuse(calls, actions, candidate, workspace)
-    if reuse:
-        return {'verdict': 'compatible', 'score': 1.0, 'details': {'tool_reuse': reuse}}
+    pairs, running = _matched_tool_pairs(calls, actions, candidate, workspace)
+    if pairs:
+        return {'verdict': 'compatible', 'details': {'matched_tool_pairs': pairs}}
     if running:
-        return {'verdict': 'indeterminate', 'details': {'wait_for_tool': True,
+        return {'verdict': 'indeterminate', 'details': {'matching_tool_running': True,
                 'audit': 'waiting for matching candidate tool result'}}
     # A model branch can use full acceptance when its only continuation is the
     # same tool request, without speculative assistant text or other actions.
@@ -296,9 +294,9 @@ def _match_model(proposal, outcome, context):
             return verdict
 
     if candidate.get('allow_promote', True) and calls:
-        return {'verdict': 'indeterminate', 'details': {'defer_references': True}}
+        return {'verdict': 'indeterminate'}
     verdict = 'incompatible' if isinstance(outcome, dict) and calls == [] else 'indeterminate'
-    return {'verdict': verdict, 'score': 0.0}
+    return {'verdict': verdict}
 
 
 
@@ -310,71 +308,93 @@ def match_proposal(data, *, policy_config, capabilities):
     return _base_match_proposal(data, policy_config=policy_config, capabilities=capabilities)
 
 
-def dispose(data, *, policy_config, capabilities):
-    resolution = data['resolution']
-    context = data['context']
+def _dispose_one(entry, context, *, policy_config):
+    from ascout_policy.coding_verification import _candidate_context
+
+    resolution = entry['resolution']
     outcome = context.get('authority_outcome')
-    candidate = context.get('candidate') or {}
-    proposal = context.get('candidate_proposal') or {}
+    candidate = entry.get('candidate') or {}
+    proposal = entry.get('proposal') or {}
     provenance = proposal.get('provenance') or {}
-    details = (context.get('match') or {}).get('details') or {}
+    details = (entry.get('match') or {}).get('details') or {}
+    cand_ctx = _candidate_context(context, entry)
     discard = {'intent': 'Discard'}
     if provenance.get('label') == 'baseline_verification':
         branch = candidate.get('branch') or {}
         if (resolution not in ('preempted', 'extent_reached', 'task_finished')
                 and branch.get('status') not in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished')
                 and (branch.get('execution_state') or {}).get('turn_active') is not False):
-            return {'actions': [{'intent': 'Yield', 'results': []}]}
+            return [{'intent': 'Yield', 'results': []}]
         outputs = []
-        for entry in context.get('candidate_results', []):
-            if entry.get('tool_name') != 'bash' or entry.get('status') not in ('failed', 'succeeded'):
+        for item in cand_ctx.get('candidate_results', []):
+            if item.get('tool_name') != 'bash' or item.get('status') not in ('failed', 'succeeded'):
                 continue
-            output = entry.get('result') or {}
+            output = item.get('result') or {}
             code = output.get('exit_code', (output.get('details') or {}).get('exitCode'))
             text = _render_baseline_output(output.get('content'))
             if text or code is not None:
-                outputs.append((entry, code, text))
+                outputs.append((item, code, text))
         outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
         if not outputs:
-            return {'actions': [discard]}
+            return [discard]
         notice = ('Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
                   'so it does not reflect your edits and does not touch your workspace.\n')
-        for entry, code, text in outputs:
-            notice += f"\nCommand: {(entry.get('arguments') or {}).get('command', '')}\nExit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
-        return {'actions': [{'intent': 'Salvage', 'results': [{'id': outputs[0][0]['action_id'],
-                    'notification': _truncate_baseline_notification(notice), 'files': []}]}, discard]}
+        for item, code, text in outputs:
+            notice += f"\nCommand: {(item.get('arguments') or {}).get('command', '')}\nExit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
+        return [{'intent': 'Salvage', 'results': [{'id': outputs[0][0]['action_id'],
+                    'notification': _truncate_baseline_notification(notice), 'files': []}]}, discard]
     model = (proposal.get('model_options') or {}).get('model') or (proposal.get('payload') or {}).get('model') or proposal.get('model')
     authority_model = (outcome or {}).get('model') if isinstance(outcome, dict) else None
     fast = model != authority_model if model else bool(provenance.get('extra', {}).get('uses_candidate_model'))
     accepted = resolution == 'accepted'
-    if accepted and details.get('tool_reuse'):
-        return {'actions': [details['tool_reuse']]}
+    if accepted and details.get('matched_tool_pairs'):
+        pairs = details['matched_tool_pairs']
+        return [{
+            'intent': 'Salvage',
+            'reuse_tool_result': [pair['mapping'] for pair in pairs],
+            'results': [
+                {'id': pair['mapping']['source_action_id'],
+                 'notification': 'Matching tool result transferred.', 'files': []}
+                for pair in pairs if pair.get('file_dependency') is None
+            ],
+        }]
     if accepted and (not fast or details.get('matched_tool_calls')):
-        return {'actions': [{'intent': 'Promote'}]}
-    if details.get('wait_for_verification') or details.get('wait_for_tool'):
-        return {'actions': []}
+        return [{'intent': 'Promote'}]
+    if details.get('verification_running') or details.get('matching_tool_running'):
+        return []
 
-    if resolution in ('extent_reached', 'indeterminate') and outcome is None and candidate.get('allow_promote', True):
-        return {'actions': []}
+    if resolution in ('extent_reached', 'indeterminate') and outcome is None and entry.get('allow_promote', candidate.get('allow_promote', True)):
+        return []
 
-    if details.get('defer_references'):
-        return {'actions': [{'intent': 'Yield', 'results': []}]}
+    if (resolution == 'indeterminate' and candidate.get('speculation_kind') == 'model_inference'
+            and entry.get('allow_promote', candidate.get('allow_promote', True))
+            and isinstance(outcome, dict) and outcome.get('tool_calls')):
+        return [{'intent': 'Yield', 'results': []}]
     if provenance.get('label') == 'active_post_edit_test':
-        safe = _deliverable_results(context, candidate, policy_config, outcome=outcome, references=False)
+        safe = _deliverable_results(cand_ctx, candidate, policy_config, outcome=outcome, references=False)
         if not safe:
-            return {'actions': [discard]}
-        return {'actions': [{'intent': 'Salvage', 'results': safe}, discard]}
+            return [discard]
+        return [{'intent': 'Salvage', 'results': safe}, discard]
     branch = candidate.get('branch') or {}
     stopped = (resolution in ('preempted', 'extent_reached')
                or branch.get('status') == {'blocked': 'extent_reached'}
                or (branch.get('execution_state') or {}).get('turn_active') is False)
-    safe = _deliverable_results(context, candidate, policy_config, outcome=outcome)
+    safe = _deliverable_results(cand_ctx, candidate, policy_config, outcome=outcome)
     if not accepted and candidate.get('speculation_kind') == 'model_inference' and (
             not stopped or candidate.get('round_boundary')):
-        return {'actions': [{'intent': 'Yield', 'results': safe}]}
+        return [{'intent': 'Yield', 'results': safe}]
     if not safe:
-        return {'actions': [discard]}
-    return {'actions': [{'intent': 'Salvage', 'results': safe}] + ([] if accepted else [discard])}
+        return [discard]
+    return [{'intent': 'Salvage', 'results': safe}] + ([] if accepted else [discard])
+
+
+def dispose(data, *, policy_config, capabilities):
+    from ascout_policy.coding_verification import _finalize_cohort_dispositions
+
+    context = data['context']
+    entries = data['candidates']
+    raw = {entry['branch_id']: _dispose_one(entry, context, policy_config=policy_config) for entry in entries}
+    return _finalize_cohort_dispositions(entries, raw)
 
 
 def verify_command(data, *, policy_config, capabilities):

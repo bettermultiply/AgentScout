@@ -174,27 +174,18 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
 
     tree.record_authority_outcome(nested, json!("nested guess"), Some(json!({})))
         .unwrap();
-    let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
-    let validate = actions
-        .operations
-        .iter()
-        .find_map(|(id, work)| {
-            matches!(work, ControlOperation::Validate(branch) if branch == &nested_branch)
-                .then_some(*id)
-        })
-        .expect("nested candidate is validated");
-    let actions = tree
-        .complete_work(
-            validate,
-            Ok(ControlResult::Validation(ValidationOutcome {
-                compatible: true,
-                verdict: "compatible".into(),
-                validated_at_ms: Some(123), validation_duration_ms: None,
-                intent: DispositionIntent::LegacyPromote { notification: None },
-                audit: None,
-            })),
-        )
-        .unwrap();
+    let actions = complete_match_and_dispose(
+        &mut tree,
+        &nested_branch,
+        "compatible",
+        ValidationOutcome {
+            compatible: true,
+            verdict: "compatible".into(),
+            validated_at_ms: Some(123), validation_duration_ms: None,
+            intent: DispositionIntent::LegacyPromote { notification: None },
+            audit: None,
+        },
+    );
     assert!(
         !actions.commands.iter().any(
             |command| matches!(command, AgentCommand::Discard { branch_id, .. } if branch_id == &nested_branch)
@@ -291,10 +282,6 @@ fn park_transfer(
     let cutoff = tree.chances[chance].wait.unwrap().requested_at;
     tree.chance_mut(chance).unwrap().launch_epoch = Some(tree.epoch);
     assert!(tree.acceptance_progress_compatible(&tree.branches[candidate]));
-    let validate = work_matching(
-        tree,
-        |op| matches!(op, ControlOperation::Validate(id) if id == candidate),
-    );
     let intent = if full {
         DispositionIntent::Promote { notification: None }
     } else {
@@ -302,18 +289,18 @@ fn park_transfer(
             "results":[{"id":"report","files":["/work/report"],"notification":"local report"}]
         })))
     };
-    let actions = tree
-        .complete_work(
-            validate,
-            Ok(ControlResult::Validation(ValidationOutcome {
-                compatible: true,
-                verdict: "compatible".into(),
-                validated_at_ms: Some(cutoff), validation_duration_ms: None,
-                intent,
-                audit: None,
-            })),
-        )
-        .unwrap();
+    let actions = complete_match_and_dispose(
+        tree,
+        candidate,
+        "compatible",
+        ValidationOutcome {
+            compatible: true,
+            verdict: "compatible".into(),
+            validated_at_ms: Some(cutoff), validation_duration_ms: None,
+            intent,
+            audit: None,
+        },
+    );
     assert!(
         matches!(actions.commands.as_slice(), [AgentCommand::PrepareAcceptance { authority_branch_id, target_suspended: false, part, .. }] if authority_branch_id == parent && *part != full),
         "{candidate} -> {parent}: {:?} {:?}",
@@ -456,14 +443,13 @@ fn yielded_candidate_reattaches_twice_and_discards_on_mismatch() {
     for (index, id) in ["first", "second"].into_iter().enumerate() {
         tree.chance_mut(&current).unwrap().authority_outcome = Some(json!({"boundary":index}));
         tree.change_authority_state(&current, AuthorityState::Arrived).unwrap();
-        let validate = work_matching(&mut tree, |op| matches!(op, ControlOperation::Validate(branch) if branch == &candidate));
         let results = ["first", "second"].into_iter().take(index + 1).map(|id| {
             json!({"id":id,"files":[],"notification":id})
         }).collect::<Vec<_>>();
-        let delivery = tree.complete_work(validate, Ok(ControlResult::Validation(ValidationOutcome {
+        let delivery = complete_match_and_dispose(&mut tree, &candidate, "incompatible", ValidationOutcome {
             compatible:false, verdict:"incompatible".into(), validated_at_ms:None, validation_duration_ms: None, audit:None,
             intent:DispositionIntent::Yield(partial_disposition(json!({"results":results}))),
-        }))).unwrap();
+        });
         assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::ResolvePending { outcome:Some(outcome), .. }
             if outcome["results"].as_array().is_some_and(|results| results.len() == 1 && results[0]["id"] == id))));
         assert_eq!(tree.branches[&candidate].yielded_action_ids.len(), index + 1);
@@ -475,10 +461,9 @@ fn yielded_candidate_reattaches_twice_and_discards_on_mismatch() {
     }
     tree.chance_mut(&current).unwrap().authority_outcome = Some(json!("different"));
     tree.change_authority_state(&current, AuthorityState::Arrived).unwrap();
-    let validate = work_matching(&mut tree, |op| matches!(op, ControlOperation::Validate(branch) if branch == &candidate));
-    tree.complete_work(validate, Ok(ControlResult::Validation(ValidationOutcome {
+    complete_match_and_dispose(&mut tree, &candidate, "incompatible", ValidationOutcome {
         compatible:false, verdict:"discard".into(), validated_at_ms:None, validation_duration_ms: None, audit:None, intent:DispositionIntent::Discard,
-    }))).unwrap();
+    });
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
     assert_eq!(tree.branches[&child].status, BranchStatus::Discarded);
     assert!(!matches!(tree.chances[&current].stage, ChanceStage::Accepted(_)));
@@ -679,9 +664,9 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
         parent_action_id: None, checkpoint: None, timestamp_ms: 10,
     }).unwrap();
     let mut actions = ControlActions::default();
-    tree.schedule(ControlOperation::Validate(candidate.clone()), &mut actions);
+    tree.schedule(ControlOperation::Dispose("chance-1".into(), vec![(candidate.clone(), None)]), &mut actions);
     let id = actions.operations[0].0;
-    let delivery = tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
+    let delivery = tree.complete_work(id, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
         validated_at_ms: None, validation_duration_ms: None,
@@ -719,22 +704,19 @@ fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     }).unwrap();
     request_model_boundary(&mut tree);
     let capabilities = RuntimeCapabilities::default();
-    let actions = tree.progress(&capabilities).unwrap();
-    let validation = actions.operations.iter().find(|(_, operation)|
-        matches!(operation, ControlOperation::Validate(id) if id == &candidate)).unwrap().0;
-    let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+    let delivery = complete_match_and_dispose(&mut tree, &candidate, "incompatible", ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Yield(partial_disposition(json!({"intent": "Yield", "results": []}))),
         audit: None,
-    }))).unwrap();
+    });
     assert!(delivery.commands.is_empty());
     assert!(delivery.records.is_empty());
     assert!(!tree.yield_pending(&candidate));
     let actions = tree.progress(&capabilities).unwrap();
     assert!(!actions.operations.iter().any(|(_, operation)|
-        matches!(operation, ControlOperation::Validate(id) if id == &candidate)));
+        matches!(operation, ControlOperation::Match(id) if id == &candidate)));
     assert!(actions.commands.iter().any(|command|
         matches!(command, AgentCommand::ResolvePending { operation_id, .. } if operation_id == "next-model")));
 }
@@ -781,8 +763,8 @@ fn check_stopped_yield_batch(finishing: bool) {
     tree.branches.get_mut(&candidate).unwrap().execution_state.turn_active = false;
     assert!(!tree.candidate_due(&candidate));
     let mut actions = ControlActions::default();
-    tree.schedule(ControlOperation::Dispose(candidate.clone(), "preempted".into()), &mut actions);
-    let delivery = tree.complete_work(actions.operations[0].0, Ok(ControlResult::Validation(ValidationOutcome {
+    tree.schedule(ControlOperation::Dispose("chance-1".into(), vec![(candidate.clone(), Some("preempted".into()))]), &mut actions);
+    let delivery = tree.complete_work(actions.operations[0].0, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
         validated_at_ms: None, validation_duration_ms: None,
@@ -797,9 +779,18 @@ fn check_stopped_yield_batch(finishing: bool) {
     }
     let capabilities = RuntimeCapabilities::default();
     let actions = tree.progress(&capabilities).unwrap();
-    let validation = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Validate(id) if id == &candidate)).unwrap().0;
+    let match_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Match(id) if id == &candidate)).unwrap().0;
     assert!(!actions.commands.iter().any(|op| matches!(op, AgentCommand::ResolvePending { operation_id, .. } if operation_id == "next-model")));
-    let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+    tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
+        verdict: "incompatible".into(),
+        details: Value::Null,
+        audit: None,
+        validated_at_ms: None,
+        validation_duration_ms: None,
+    }))).unwrap();
+    let actions = tree.progress(&capabilities).unwrap();
+    let dispose_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &candidate))).unwrap().0;
+    let delivery = tree.complete_work(dispose_id, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
         validated_at_ms: None, validation_duration_ms: None,
@@ -854,8 +845,17 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     let actions = tree.progress(&capabilities).unwrap();
     assert!(!tree.chances.contains_key("chance-3"));
     assert!(actions.commands.is_empty());
-    let validation = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Validate(id) if id == &candidate)).unwrap().0;
-    let delivery = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+    let match_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Match(id) if id == &candidate)).unwrap().0;
+    tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
+        verdict: "incompatible".into(),
+        details: Value::Null,
+        audit: None,
+        validated_at_ms: None,
+        validation_duration_ms: None,
+    }))).unwrap();
+    let actions = tree.progress(&capabilities).unwrap();
+    let dispose_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &candidate))).unwrap().0;
+    let delivery = tree.complete_work(dispose_id, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
         validated_at_ms: None, validation_duration_ms: None,

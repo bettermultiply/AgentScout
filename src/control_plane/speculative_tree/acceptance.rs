@@ -57,6 +57,31 @@ pub struct NotifiedResult {
     pub notification: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatchOutcome {
+    pub verdict: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub details: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub validation_duration_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+pub struct BranchDispositionOutcome {
+    pub branch_id: String,
+    pub outcome: ValidationOutcome,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PostPromoteFollowup {
+    pub branch_id: String,
+    pub part: PartialDisposition,
+}
+
 #[derive(Serialize)]
 pub struct ValidationOutcome {
     pub compatible: bool,

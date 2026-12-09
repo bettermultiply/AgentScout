@@ -149,13 +149,25 @@ effect:
 - **内建精确匹配（控制面内存计算）**：
   - `match: { exact: tool_calls }`：按顺序比较权威与候选调用列表的工具名与 JSON 参数（忽略 call ID 与对象键序）。
   - `match: { exact: tool_output }`：比对 `payload` 与真实 `evidence.payload` / `outcome`。有错判 `incompatible`，缺依据判 `indeterminate`。
-- **自定义函数**：`match(proposal, evidence, context) -> { verdict: compatible | incompatible | indeterminate | error, score?, details? }`。既可结合返回的真实结果比对兼容性，也可在无真实结果返回的跳过 / L3 路径（如 `launch: lazy` / `absent`）中作为 validator 直接裁决候选是否可接受。
+- **自定义函数**：`match(proposal, evidence, context) -> { verdict: compatible | incompatible | indeterminate | error, details? }`。`match` 仅产出客观比对事实（不含评分或处置指令），既可结合返回的真实结果比对兼容性，也可在无真实结果返回的跳过 / L3 路径（如 `launch: lazy` / `absent`）中作为 validator 输出可接受性事实。
 
-`score` 仅用于同一 Chance 相同匹配规则内的兼容/可接受阈值判定或排序，不得跨 matcher 比较；`indeterminate` 与 `error` 严禁静默当作 `compatible`。
+`indeterminate` 与 `error` 严禁静默当作 `compatible`；优劣评分、排序选优及全部处置动作归 `dispose`。
 
 ### 2.7 `dispose` - 处置投机工作
 
-省略或声明 `dispose: promote_or_discard` 时，控制面在内存执行默认处置（`extent_reached` 等待、`accepted` 晋升、其余丢弃）。自定义 `dispose(branch, resolution, context) -> DispositionPlan` 接收进入处置的原因 `resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`），`context.match` 与 `context.authority_outcome` 分别提供验证/裁决细节与真实结果（无真实结果返回的跳过 / L3 路径中 `authority_outcome` 可为空）。
+同一 Chance 下的多个候选并发执行 `match`；规则可通过 `dispose.gather` 配置汇聚模式：
+- `immediate`（默认，低延迟）：Chance 内任意候选完成 `match` 且当前无在飞 `dispose` 时即触发组级 `dispose`。
+- `all`（Best-of-$k$ 选优）：等待 Chance 内全部活跃候选完成 `match` 后再统一触发一次组级 `dispose`。
+
+省略或声明 `dispose: promote_or_discard` 时，控制面在内存对候选组执行默认处置（首个 `accepted` 晋升并丢弃同组其余候选；无赢家时 `extent_reached` 等待、其余丢弃）。自定义 `dispose` 统一为 Chance 级组接口（单分支生命周期事件如 `preempted`、`extent_reached`、`rejected` 退化为 1 元素 `candidates`）：
+
+```text
+dispose(chance_id, candidates, context) -> { dispositions: { branch_id: { actions: [...] } } }
+```
+
+每个候选条目携带 `branch_id`、`operation_id`、`proposal`、`resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`）、`match`（该候选的客观验证结果）、`allow_promote`、`candidate`、`usage` 以及按需声明的候选级字段（`candidate_results`、`action_writes`、`action_reads`、`unchanged_overlaps`）；共享权威投影位于 `context`（`authority_outcome` 在无真实结果返回的跳过 / L3 路径中可为空）。输出 `dispositions` 须与输入 `candidates` 的 `branch_id` 严格一一对应，且受 Single-Winner 约束（至多 1 个 `Promote` 或赢家 `Salvage`）。
+
+同组存在 `Promote` 赢家时，落选兄弟仅允许 `Discard` 或纯通知 `Salvage + Discard`（不含 `reuse_tool_result`、`model_output` 或任何文件）；控制面严格先执行 `Promote`，待其生效后再将落选兄弟的纯通知 `Salvage` 投递至晋升后的新权威。
 
 可组合的处置意图包括：
 - **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选的会话和在飞推理；环境交接不要求等模型返回。
