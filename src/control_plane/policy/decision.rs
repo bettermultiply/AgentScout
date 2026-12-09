@@ -28,6 +28,7 @@ pub enum ContextField {
     InferenceLoad,
     InFlightInference,
     InFlightContent,
+    ModelUsage,
     UnchangedOverlaps,
 }
 
@@ -57,6 +58,7 @@ impl ContextField {
             Self::InferenceLoad => "inference_load",
             Self::InFlightInference => "in_flight_inference",
             Self::InFlightContent => "in_flight_content",
+            Self::ModelUsage => "model_usage",
             Self::UnchangedOverlaps => "unchanged_overlaps",
         }
     }
@@ -86,6 +88,7 @@ impl ContextField {
             Self::InferenceLoad => "context.inference_load",
             Self::InFlightInference => "context.in_flight_inference",
             Self::InFlightContent => "context.in_flight_content",
+            Self::ModelUsage => "context.model_usage",
             Self::UnchangedOverlaps => "context.unchanged_overlaps",
         }
     }
@@ -120,6 +123,7 @@ impl ContextField {
             "inference_load" => Some(Self::InferenceLoad),
             "in_flight_inference" => Some(Self::InFlightInference),
             "in_flight_content" => Some(Self::InFlightContent),
+            "model_usage" => Some(Self::ModelUsage),
             "unchanged_overlaps" => Some(Self::UnchangedOverlaps),
             _ => None,
         }
@@ -251,6 +255,7 @@ impl Decision {
                 InferenceLoad,
                 InFlightInference,
                 InFlightContent,
+                ModelUsage,
             ],
             Self::Select => &[
                 UserTask,
@@ -260,6 +265,7 @@ impl Decision {
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
+                ModelUsage,
             ],
             Self::Rebalance => &[
                 UserTask,
@@ -269,6 +275,7 @@ impl Decision {
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
+                ModelUsage,
             ],
             Self::Extent => &[
                 UserTask,
@@ -283,6 +290,7 @@ impl Decision {
                 ActionNetAccesses,
                 ToolLatency,
                 InferenceLoad,
+                ModelUsage,
             ],
             Self::Predict => &[
                 History,
@@ -295,8 +303,9 @@ impl Decision {
                 InferenceLoad,
                 InFlightInference,
                 InFlightContent,
+                ModelUsage,
             ],
-            Self::Launch => &[Scheduling, UserTask, ToolLatency, InferenceLoad],
+            Self::Launch => &[Scheduling, UserTask, ToolLatency, InferenceLoad, ModelUsage],
             Self::Effect => &[
                 History,
                 ActionCounts,

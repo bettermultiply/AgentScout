@@ -586,6 +586,11 @@ pub enum AgentWireMessage {
     ModelCancel { request_id: u64 },
     ReplayEffect { request_id: u64, branch_id: String, op_id: String, tool: String, arguments: Value },
     ReplayEffectResult { request_id: u64, error: Option<String> },
-    ModelResult { request_id: u64, text: Option<String> },
+    ModelResult {
+        request_id: u64,
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<Value>,
+    },
     Message(AgentMessage),
 }

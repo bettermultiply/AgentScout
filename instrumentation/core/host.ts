@@ -21,7 +21,7 @@ export type ModelCompleteRequest = { provider: string; model: string; prompt: st
 
 export interface ProductDriver {
     models(required: readonly string[]): Promise<string[]>;
-    completeModel(request: ModelCompleteRequest, signal: AbortSignal): Promise<string>;
+    completeModel(request: ModelCompleteRequest, signal: AbortSignal): Promise<{ text: string | null; usage?: unknown }>;
     replayEffect?(branch: string, operation: string, tool: string, args: unknown, signal: AbortSignal): Promise<void>;
     capabilities: Record<string, boolean>;
     sessionReference(): SessionReference | undefined;
@@ -166,8 +166,11 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
             modelRequests.set(request_id, controller);
             const timeout = setTimeout(() => controller.abort(), timeout_ms);
             let text: string | null = null;
+            let usage: unknown;
             try {
-                text = await telemetry.policyModel(request.trace_context, () => driver.completeModel(request, controller.signal));
+                const outcome = await telemetry.policyModel(request.trace_context, () => driver.completeModel(request, controller.signal));
+                text = outcome.text;
+                usage = outcome.usage;
             } catch {
                 // Provider errors may include credentials; do not send or log them.
             } finally {
@@ -175,7 +178,9 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 modelRequests.delete(request_id);
             }
             if (!controller.signal.aborted && Buffer.byteLength(text ?? '') > 1024 * 1024) text = null;
-            await ascProxy.send({kind: 'model_result', payload: {request_id, text: controller.signal.aborted ? null : text}});
+            const payload: Record<string, unknown> = {request_id, text: controller.signal.aborted ? null : text};
+            if (usage !== undefined) payload.usage = usage;
+            await ascProxy.send({kind: 'model_result', payload});
         }
         const stale = (command: Command) => {
             const generation = generations.get(command.branch_id);

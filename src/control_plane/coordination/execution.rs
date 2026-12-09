@@ -841,6 +841,9 @@ impl<'a> Task<'a, '_> {
             Event::Request(request) => self.control.request(self.tree, request)?,
             Event::Completed(id, result, timings) => {
                 for timing in timings {
+                    if timing["message"] == "policy_model_usage" {
+                        self.tree.record_policy_model_usage(&timing["usage"]);
+                    }
                     self.record(timing)?;
                 }
                 self.tree.complete_work(id, result)?

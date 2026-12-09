@@ -425,17 +425,18 @@ const driver: ProductDriver = {
         if (!provider) throw Error('Policy model unavailable');
         let text = '';
         let finished = false;
+        let usage: Record<string, unknown> | undefined;
         for await (const chunk of llm.stream({provider, model: request.model, maxTokens: request.max_tokens, signal,
             messages: [{role: 'user', content: [{type: 'text', text: request.prompt}]}]})) {
             if (chunk.type === 'text-delta') text += chunk.text;
             if (chunk.type === 'usage') {
                 const {inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens} = chunk.usage;
-                recordPolicyModelUsage({input: inputTokens, output: outputTokens, cacheRead: cacheReadTokens, cacheWrite: cacheWriteTokens, totalTokens});
+                usage = {input: inputTokens, output: outputTokens, cacheRead: cacheReadTokens, cacheWrite: cacheWriteTokens, totalTokens};
+                recordPolicyModelUsage(usage);
             }
             if (chunk.type === 'finish') finished = chunk.reason.kind === 'stop' || chunk.reason.kind === 'max-tokens';
         }
-        if (!finished) throw Error('Policy model completion failed');
-        return text;
+        return { text: finished ? text : null, usage };
     },
     capabilities: { preExecutionInterception: true, localDecisionEvaluation: true, modelInferencePreExecutionInterception: true,
         subagentPreExecutionInterception: false, checkpointContinuation: true, independentCandidateSession: true,
