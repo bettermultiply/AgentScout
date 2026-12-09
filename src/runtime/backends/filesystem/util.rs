@@ -380,7 +380,6 @@ pub(crate) fn is_cache_noise_path(path: &Path) -> bool {
                 | ".ruff_cache"
                 | ".tox"
                 | ".nox"
-                | "node_modules"
         ) {
             return true;
         }

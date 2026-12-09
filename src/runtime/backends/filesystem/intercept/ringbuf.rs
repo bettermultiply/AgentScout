@@ -77,6 +77,7 @@ impl CommandWrites {
 #[derive(Default)]
 struct TrieNode {
     children: BTreeMap<String, usize>,
+    parent: usize,
     flags: u8,
     depth: usize,
     subtree_count: usize,
@@ -201,6 +202,34 @@ impl CommandReads {
             }
         }
 
+        let mut probe = 0usize;
+        let mut matched = 0usize;
+        for seg in &segments {
+            if self.nodes[probe].flags & FOLDED_SUBTREE != 0 {
+                return;
+            }
+            if let Some(&child) = self.nodes[probe].children.get(seg) {
+                probe = child;
+                matched += 1;
+            } else {
+                break;
+            }
+        }
+        if matched == segments.len() && self.nodes[probe].flags & (FOLDED_SUBTREE | flag) != 0 {
+            return;
+        }
+        let added_bytes: usize = segments[matched..].iter().map(|s| s.len() + 1).sum();
+
+        while self.active_entries + 1 > self.max_entries
+            || self.bytes + added_bytes > self.max_bytes
+        {
+            let need_entries = self.active_entries + 1 > self.max_entries;
+            if !self.fold_for_capacity(need_entries) {
+                self.truncated = true;
+                return;
+            }
+        }
+
         let mut curr = 0usize;
         let mut ancestors = Vec::with_capacity(segments.len() + 1);
         ancestors.push(0);
@@ -216,6 +245,7 @@ impl CommandReads {
                 self.bytes += seg.len() + 1;
                 self.nodes.push(TrieNode {
                     children: BTreeMap::new(),
+                    parent: curr,
                     flags: 0,
                     depth,
                     subtree_count: 0,
@@ -234,23 +264,20 @@ impl CommandReads {
         for &anc in &ancestors {
             self.nodes[anc].subtree_count += 1;
         }
-
-        while self.active_entries > self.max_entries || self.bytes > self.max_bytes {
-            if !self.fold_for_capacity() {
-                self.truncated = true;
-                break;
-            }
-        }
     }
 
-    fn fold_for_capacity(&mut self) -> bool {
+    fn fold_for_capacity(&mut self, need_entries: bool) -> bool {
         // Prefer deepest directories first; protect root (depth 0) and top-level workspace (depth 1).
+        let min_subtree = if need_entries { 2 } else { 1 };
         let candidate = self
             .nodes
             .iter()
             .enumerate()
             .filter(|(_, n)| {
-                n.depth >= 2 && (n.flags & FOLDED_SUBTREE == 0) && !n.children.is_empty()
+                n.depth >= 2
+                    && (n.flags & FOLDED_SUBTREE == 0)
+                    && !n.children.is_empty()
+                    && n.subtree_count >= min_subtree
             })
             .max_by_key(|(_, n)| (n.depth, n.subtree_count))
             .map(|(idx, _)| idx);
@@ -292,30 +319,12 @@ impl CommandReads {
         (entries, bytes)
     }
 
-    fn decrement_ancestors(&mut self, target: usize, delta: usize) {
-        let mut path = Vec::new();
-        if self.find_ancestors(0, target, &mut path) {
-            for &anc in &path {
-                if anc != target {
-                    self.nodes[anc].subtree_count =
-                        self.nodes[anc].subtree_count.saturating_sub(delta);
-                }
-            }
+    fn decrement_ancestors(&mut self, mut curr: usize, delta: usize) {
+        while curr != 0 {
+            curr = self.nodes[curr].parent;
+            self.nodes[curr].subtree_count =
+                self.nodes[curr].subtree_count.saturating_sub(delta);
         }
-    }
-
-    fn find_ancestors(&self, curr: usize, target: usize, path: &mut Vec<usize>) -> bool {
-        path.push(curr);
-        if curr == target {
-            return true;
-        }
-        for &child in self.nodes[curr].children.values() {
-            if self.find_ancestors(child, target, path) {
-                return true;
-            }
-        }
-        path.pop();
-        false
     }
 }
 

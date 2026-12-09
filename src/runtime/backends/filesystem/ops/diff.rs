@@ -78,7 +78,25 @@ fn direct_dir_entries(
     stack.push(host_base.to_path_buf());
     stack.extend(layers.iter().cloned());
 
-    for (idx, layer_root) in stack.iter().enumerate() {
+    'layers: for (idx, layer_root) in stack.iter().enumerate() {
+        if idx > 0 && !rel_path.is_empty() {
+            for anc in ancestors(rel_path) {
+                if let Some(anc_node) = layer_node_at(layer_root, &anc)? {
+                    if anc_node.redirect.is_some() {
+                        return Ok(None);
+                    }
+                    if anc_node.is_whiteout() || anc_node.kind != NodeKind::Dir {
+                        names.clear();
+                        exists = false;
+                        continue 'layers;
+                    }
+                    if anc_node.opaque {
+                        names.clear();
+                        exists = false;
+                    }
+                }
+            }
+        }
         let dir = if rel_path.is_empty() {
             layer_root.clone()
         } else {
@@ -185,7 +203,10 @@ impl FilesystemBackend {
             let Some(rel_str) = rel.to_str() else {
                 continue;
             };
-            let base_layers = Self::snapshot_mount_layers(&base_record, source_mount);
+            let base_layers: Vec<PathBuf> = Self::snapshot_mount_layers(&base_record, source_mount)
+                .iter()
+                .map(|layer| source_mount.layer_upper(layer))
+                .collect();
             let mut target_layers: Vec<PathBuf> = target_mount
                 .lower
                 .iter()
