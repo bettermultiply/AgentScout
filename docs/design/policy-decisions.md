@@ -69,7 +69,7 @@ control plane 在待决边界按规则组声明顺序检查完整过滤条件：
 | `name` / `names` | 匹配 `op.name`（字符串或列表） |
 | `max_depth` | 匹配 `state.assumption_depth < max_depth`（`0` 禁止投机，`1` 仅限权威主线，`2` 允许嵌套一层） |
 
-完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`context`（含 `user_task`、`branch`、`runtime`、`policy_state` 及声明的可选字段）与 `policy_config` 返回布尔值，或针对 `model_inference` 返回 `{"admit": false, "recheck_after_ms": <int>}` 请求在推理途中单次续约复查（`admit: false` 且无续约时继续尝试下一规则组）。机制不暂停权威推理、仅按实际事件循环/定时粒度尽力唤醒，并如实上报触发时刻的 `elapsed_ms`；首次中途准入创建 `Chance` 后本轮不再续约，若异步决策返回时权威动作已结束则直接丢弃。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
+完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`context`（含 `user_task`、`branch`、`runtime`、`policy_state`、权威可拆分工具边界的 `allow_split` 及声明的可选字段）与 `policy_config` 单次返回三选一结果：布尔值（或 `{"admit": bool}`）表示立即准入/跳过；`{"admit": false, "recheck_after_ms": <int>}` 表示对 `model_inference` 在推理途中按时间/进度子边界续约复查；当 `context.allow_split` 为 `true` 时，可返回 `{"admit": false, "split": {"prefix": <str>, "separator": <str>, "tail": <str>}}` 请求控制面在验证等价性后先执行前缀、再于后缀边界重入 `admit`（`split` 优先于同轮常规准入；`admit: false` 且无延迟条件时继续尝试下一规则组）。推理续约不暂停权威推理、仅按实际事件循环/定时粒度尽力唤醒并如实上报 `elapsed_ms`，首次中途准入创建 `Chance` 后本轮不再续约，若异步决策返回时权威动作已结束则直接丢弃。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
 
 Instrumentation 使用 `kind` 和 `name` / `names` 保守筛选上报；`max_depth` 与首个通过的规则组由控制面根据树中事实判定。
 

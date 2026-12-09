@@ -551,8 +551,8 @@ pub(super) fn validate_data(
     match decision {
         Decision::AdmitCheck => {
             require(data["op"]["kind"].is_string(), "op must contain kind")?;
-            if let Some(insp) = ctx.get("inspection") {
-                require(insp == "verification_suffix", "invalid admit.check inspection")?;
+            if let Some(allow_split) = ctx.get("allow_split") {
+                require(allow_split.is_boolean(), "context.allow_split must be a boolean")?;
             }
         }
         Decision::Extent => {
@@ -673,23 +673,31 @@ pub(super) fn evaluation_result<'a>(data: &Value, output: &'a mut Value) -> io::
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
     let valid = match decision {
         Decision::OnTaskEnd => result.is_null() || result.is_object(),
-        Decision::AdmitCheck if data["context"]["inspection"] == "verification_suffix" => {
-            result.is_null() || result.is_boolean() || result.as_object().is_some_and(|fields| {
-                fields.len() == 3 && ["prefix", "separator", "verification"].iter().all(|key| result[*key].is_string())
-            })
-        }
         Decision::AdmitCheck => {
             result.is_boolean()
                 || result.as_object().is_some_and(|fields| {
                     let Some(admitted) = fields.get("admit").and_then(Value::as_bool) else {
                         return false;
                     };
-                    let recheck_ok = match fields.get("recheck_after_ms") {
-                        None | Some(Value::Null) => true,
-                        Some(v) => !admitted && v.as_u64().is_some(),
-                    };
-                    let allowed_len = 1 + usize::from(fields.contains_key("recheck_after_ms"));
-                    recheck_ok && fields.len() == allowed_len
+                    let recheck = fields.get("recheck_after_ms").filter(|v| !v.is_null());
+                    let split = fields.get("split").filter(|v| !v.is_null());
+                    let allow_split = data["context"]["allow_split"].as_bool() == Some(true);
+                    let recheck_ok = recheck
+                        .is_none_or(|v| !admitted && split.is_none() && v.as_u64().is_some());
+                    let split_ok = split.is_none_or(|v| {
+                        !admitted
+                            && allow_split
+                            && v.as_object().is_some_and(|s| {
+                                s.len() == 3
+                                    && ["prefix", "separator", "tail"]
+                                        .iter()
+                                        .all(|k| s.get(*k).is_some_and(Value::is_string))
+                            })
+                    });
+                    let allowed_len = 1
+                        + usize::from(fields.contains_key("recheck_after_ms"))
+                        + usize::from(fields.contains_key("split"));
+                    recheck_ok && split_ok && fields.len() == allowed_len
                 })
         }
         Decision::Launch => result.is_boolean(),
