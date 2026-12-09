@@ -7,6 +7,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
+use super::util::is_cache_noise_path;
+
 const WATCH_LIMIT: usize = 1024;
 const SCAN_LIMIT: usize = 16_384;
 const READ_LIMIT: usize = 64;
@@ -172,6 +174,9 @@ impl Reader {
     fn scan(&mut self, relative: PathBuf, output: &mut Writes, budget: &mut usize) {
         let mut pending = vec![relative];
         while let Some(path) = pending.pop() {
+            if is_cache_noise_path(&path) {
+                continue;
+            }
             if self.directories.len() >= WATCH_LIMIT || *budget == 0 {
                 self.incomplete = true;
                 return;
@@ -222,6 +227,9 @@ impl Reader {
     }
 
     fn record(&self, path: &Path, output: &mut Writes) {
+        if is_cache_noise_path(path) {
+            return;
+        }
         output.insert(&self.target.join(path));
     }
 

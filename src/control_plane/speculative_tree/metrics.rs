@@ -47,6 +47,8 @@ impl ActionCounts {
 struct ActionPaths {
     by_action: Vec<PathRecord>,
     paths: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dir_listings: BTreeSet<String>,
     truncated: bool,
 }
 
@@ -54,6 +56,8 @@ struct ActionPaths {
 struct PathRecord {
     action_id: String,
     paths: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    dir_listings: BTreeSet<String>,
     truncated: bool,
 }
 
@@ -77,11 +81,25 @@ impl ActionPaths {
         } else {
             truncated = true;
         }
+        let mut dir_listings = BTreeSet::new();
+        if allow_trailing_slash
+            && let Some(entries) = evidence.and_then(|v| v["dir_listings"].as_array())
+        {
+            for entry in entries {
+                if let Some(dir) = entry.as_str().filter(|path| valid_path(path, false)) {
+                    dir_listings.insert(dir.to_owned());
+                } else {
+                    truncated = true;
+                }
+            }
+        }
         self.paths.extend(paths.iter().cloned());
+        self.dir_listings.extend(dir_listings.iter().cloned());
         self.truncated |= truncated;
         self.by_action.push(PathRecord {
             action_id: action_id.to_owned(),
             paths,
+            dir_listings,
             truncated,
         });
     }
@@ -153,6 +171,14 @@ impl ActionReads {
         if reads.is_some() || semantics.contains(&ActionSemantic::Read) || semantics.contains(&ActionSemantic::Exec) {
             self.0.record(action_id, reads, true);
         }
+    }
+
+    pub(crate) fn paths(&self) -> &BTreeSet<String> {
+        &self.0.paths
+    }
+
+    pub(crate) fn dir_listings(&self) -> &BTreeSet<String> {
+        &self.0.dir_listings
     }
 }
 
@@ -561,6 +587,12 @@ impl BranchProgress {
 
     pub(crate) fn action_reads_json(&self) -> Value {
         json!(self.action_reads.as_deref().unwrap_or(&ActionReads::default()))
+    }
+
+    pub(crate) fn action_reads(&self) -> Option<(&BTreeSet<String>, &BTreeSet<String>)> {
+        self.action_reads
+            .as_deref()
+            .map(|r| (r.paths(), r.dir_listings()))
     }
 
     pub(crate) fn action_net_accesses_json(&self) -> Value {

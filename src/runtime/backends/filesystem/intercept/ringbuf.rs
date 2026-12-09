@@ -1,11 +1,12 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_int, c_void};
 use std::io;
-use std::ops::Bound;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::ptr::{NonNull, null};
+
+use crate::runtime::backends::filesystem::util::is_cache_noise_path;
 
 pub(super) const EVT_DENY_KILL: u32 = 1;
 pub(super) const EVT_FIRST_WRITE: u32 = 2;
@@ -15,7 +16,10 @@ pub(super) const EVT_FILE_READ: u32 = 5;
 pub(super) const EVT_DIR_READ: u32 = 6;
 const MAX_RECORDED_PATHS: usize = 4096;
 const PATH_BYTES_LIMIT: usize = 96 * 1024;
-const READ_FOLD_THRESHOLD: usize = 64;
+
+const FILE_READ: u8 = 1 << 0;
+const DIR_LISTED: u8 = 1 << 1;
+const FOLDED_SUBTREE: u8 = 1 << 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -53,6 +57,9 @@ impl CommandWrites {
 
     pub fn record(&mut self, event: Event) {
         if let Some(path) = event.path() {
+            if is_cache_noise_path(&path) {
+                return;
+            }
             if self.paths.contains(&path) {
                 return;
             }
@@ -68,96 +75,247 @@ impl CommandWrites {
 }
 
 #[derive(Default)]
+struct TrieNode {
+    children: BTreeMap<String, usize>,
+    flags: u8,
+    depth: usize,
+    subtree_count: usize,
+}
+
 pub(super) struct CommandReads {
-    paths: BTreeSet<String>,
+    nodes: Vec<TrieNode>,
+    active_entries: usize,
     bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
     pub truncated: bool,
 }
 
-fn prefix_end(dir: &str) -> String {
-    format!("{}0", dir.strip_suffix('/').unwrap())
-}
-
-fn parents(path: &str) -> impl DoubleEndedIterator<Item = &str> {
-    path.trim_end_matches('/')
-        .rmatch_indices('/')
-        .map(|(i, _)| &path[..=i])
+impl Default for CommandReads {
+    fn default() -> Self {
+        Self::with_limits(MAX_RECORDED_PATHS, PATH_BYTES_LIMIT)
+    }
 }
 
 impl CommandReads {
-    pub fn paths(&self) -> impl Iterator<Item = &str> {
-        self.paths.iter().map(String::as_str)
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            nodes: vec![TrieNode::default()],
+            active_entries: 0,
+            bytes: 0,
+            max_entries,
+            max_bytes,
+            truncated: false,
+        }
+    }
+
+    pub fn paths(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_paths(0, "", &mut out);
+        out
+    }
+
+    pub fn dir_listings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        self.collect_dir_listings(0, "", &mut out);
+        out
+    }
+
+    fn collect_paths(&self, idx: usize, prefix: &str, out: &mut Vec<String>) {
+        let node = &self.nodes[idx];
+        if node.flags & FOLDED_SUBTREE != 0 {
+            if prefix.is_empty() {
+                out.push("/".to_owned());
+            } else {
+                out.push(format!("{prefix}/"));
+            }
+            return;
+        }
+        if node.flags & FILE_READ != 0 {
+            out.push(if prefix.is_empty() {
+                "/".to_owned()
+            } else {
+                prefix.to_owned()
+            });
+        }
+        for (seg, &child) in &node.children {
+            let next = if prefix.is_empty() {
+                format!("/{seg}")
+            } else {
+                format!("{prefix}/{seg}")
+            };
+            self.collect_paths(child, &next, out);
+        }
+    }
+
+    fn collect_dir_listings(&self, idx: usize, prefix: &str, out: &mut Vec<String>) {
+        let node = &self.nodes[idx];
+        if node.flags & FOLDED_SUBTREE != 0 {
+            return;
+        }
+        if node.flags & DIR_LISTED != 0 {
+            out.push(if prefix.is_empty() {
+                "/".to_owned()
+            } else {
+                prefix.to_owned()
+            });
+        }
+        for (seg, &child) in &node.children {
+            let next = if prefix.is_empty() {
+                format!("/{seg}")
+            } else {
+                format!("{prefix}/{seg}")
+            };
+            self.collect_dir_listings(child, &next, out);
+        }
     }
 
     pub fn record(&mut self, event: Event) {
-        let Some(mut entry) = event
-            .path()
-            .and_then(|path| path.into_os_string().into_string().ok())
-        else {
+        let Some(path) = event.path() else {
             self.truncated = true;
             return;
         };
-        if event.kind == EVT_DIR_READ && entry != "/" {
-            entry.push('/');
-        }
-        if self.paths.contains(&entry) || parents(&entry).any(|dir| self.paths.contains(dir)) {
+        if is_cache_noise_path(&path) {
             return;
         }
-        if entry.ends_with('/') {
-            self.fold_dir(&entry);
+        let flag = if event.kind == EVT_DIR_READ {
+            DIR_LISTED
         } else {
-            self.bytes += entry.len() + 1;
-            self.paths.insert(entry.clone());
-        }
-        for dir in parents(&entry).take_while(|dir| *dir != "/") {
-            if self.descendants(dir).take(READ_FOLD_THRESHOLD).count() < READ_FOLD_THRESHOLD {
-                break;
-            }
-            self.fold_dir(dir);
-        }
-        while self.paths.len() > MAX_RECORDED_PATHS || self.bytes > PATH_BYTES_LIMIT {
-            if !self.fold_for_capacity() {
-                if self.paths.remove(&entry) {
-                    self.bytes -= entry.len() + 1;
+            FILE_READ
+        };
+        let mut segments = Vec::new();
+        for component in path.components() {
+            match component {
+                Component::RootDir => {}
+                Component::Normal(seg) => {
+                    let Some(s) = seg.to_str() else {
+                        self.truncated = true;
+                        return;
+                    };
+                    segments.push(s.to_owned());
                 }
+                _ => {
+                    self.truncated = true;
+                    return;
+                }
+            }
+        }
+
+        let mut curr = 0usize;
+        let mut ancestors = Vec::with_capacity(segments.len() + 1);
+        ancestors.push(0);
+        for seg in segments {
+            if self.nodes[curr].flags & FOLDED_SUBTREE != 0 {
+                return;
+            }
+            if let Some(&child) = self.nodes[curr].children.get(&seg) {
+                curr = child;
+            } else {
+                let depth = self.nodes[curr].depth + 1;
+                let new_idx = self.nodes.len();
+                self.bytes += seg.len() + 1;
+                self.nodes.push(TrieNode {
+                    children: BTreeMap::new(),
+                    flags: 0,
+                    depth,
+                    subtree_count: 0,
+                });
+                self.nodes[curr].children.insert(seg, new_idx);
+                curr = new_idx;
+            }
+            ancestors.push(curr);
+        }
+
+        if self.nodes[curr].flags & (FOLDED_SUBTREE | flag) != 0 {
+            return;
+        }
+        self.nodes[curr].flags |= flag;
+        self.active_entries += 1;
+        for &anc in &ancestors {
+            self.nodes[anc].subtree_count += 1;
+        }
+
+        while self.active_entries > self.max_entries || self.bytes > self.max_bytes {
+            if !self.fold_for_capacity() {
                 self.truncated = true;
                 break;
             }
         }
     }
 
-    fn descendants(&self, dir: &str) -> impl Iterator<Item = &String> {
-        self.paths.range::<str, _>((
-            Bound::Excluded(dir),
-            Bound::Excluded(prefix_end(dir).as_str()),
-        ))
-    }
-
-    fn fold_dir(&mut self, dir: &str) {
-        for path in self.descendants(dir).cloned().collect::<Vec<_>>() {
-            self.bytes -= path.len() + 1;
-            self.paths.remove(&path);
-        }
-        self.bytes += dir.len() + 1;
-        self.paths.insert(dir.to_owned());
-    }
-
     fn fold_for_capacity(&mut self) -> bool {
-        let mut counts = HashMap::new();
-        for path in &self.paths {
-            for (depth, dir) in parents(path).rev().skip(1).enumerate() {
-                counts.entry(dir).or_insert((depth, 0)).1 += 1;
-            }
-        }
-        let candidate = counts
-            .into_iter()
-            .filter(|(_, (_, count))| *count >= READ_FOLD_THRESHOLD)
-            .max_by_key(|&(dir, (depth, count))| (depth, count, dir));
-        let Some(dir) = candidate.map(|(dir, _)| dir.to_owned()) else {
+        // Prefer deepest directories first; protect root (depth 0) and top-level workspace (depth 1).
+        let candidate = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                n.depth >= 2 && (n.flags & FOLDED_SUBTREE == 0) && !n.children.is_empty()
+            })
+            .max_by_key(|(_, n)| (n.depth, n.subtree_count))
+            .map(|(idx, _)| idx);
+
+        let Some(target) = candidate else {
             return false;
         };
-        self.fold_dir(&dir);
+
+        let (removed_entries, removed_bytes) = self.clear_descendants(target);
+        let had_existing_flags = (self.nodes[target].flags & (FILE_READ | DIR_LISTED)).count_ones() as usize;
+        self.nodes[target].flags = FOLDED_SUBTREE;
+
+        let total_removed = removed_entries + had_existing_flags;
+        self.active_entries = self.active_entries.saturating_sub(total_removed) + 1;
+        self.bytes = self.bytes.saturating_sub(removed_bytes);
+
+        let delta = total_removed.saturating_sub(1);
+        self.nodes[target].subtree_count = 1;
+        if delta > 0 {
+            self.decrement_ancestors(target, delta);
+        }
         true
+    }
+
+    fn clear_descendants(&mut self, idx: usize) -> (usize, usize) {
+        let children = std::mem::take(&mut self.nodes[idx].children);
+        let mut entries = 0usize;
+        let mut bytes = 0usize;
+        for (seg, child) in children {
+            bytes += seg.len() + 1;
+            let (c_entries, c_bytes) = self.clear_descendants(child);
+            entries += c_entries;
+            bytes += c_bytes;
+            let node = &mut self.nodes[child];
+            entries += (node.flags & (FILE_READ | DIR_LISTED | FOLDED_SUBTREE)).count_ones() as usize;
+            node.flags = 0;
+            node.subtree_count = 0;
+        }
+        (entries, bytes)
+    }
+
+    fn decrement_ancestors(&mut self, target: usize, delta: usize) {
+        let mut path = Vec::new();
+        if self.find_ancestors(0, target, &mut path) {
+            for &anc in &path {
+                if anc != target {
+                    self.nodes[anc].subtree_count =
+                        self.nodes[anc].subtree_count.saturating_sub(delta);
+                }
+            }
+        }
+    }
+
+    fn find_ancestors(&self, curr: usize, target: usize, path: &mut Vec<usize>) -> bool {
+        path.push(curr);
+        if curr == target {
+            return true;
+        }
+        for &child in self.nodes[curr].children.values() {
+            if self.find_ancestors(child, target, path) {
+                return true;
+            }
+        }
+        path.pop();
+        false
     }
 }
 
@@ -222,5 +380,86 @@ impl RingBuffer {
 impl Drop for RingBuffer {
     fn drop(&mut self) {
         unsafe { ring_buffer__free(self.ring.as_ptr()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_event(kind: u32, path: &str) -> Event {
+        let mut buf = [0u8; 256];
+        let bytes = path.as_bytes();
+        buf[..bytes.len()].copy_from_slice(bytes);
+        Event {
+            cgroup_id: 1,
+            epoch: 1,
+            kind,
+            len: bytes.len() as i32,
+            path: buf,
+        }
+    }
+
+    #[test]
+    fn dir_read_does_not_fold_child_file_reads() {
+        let mut reads = CommandReads::default();
+        reads.record(make_event(EVT_DIR_READ, "/workspace"));
+        reads.record(make_event(EVT_DIR_READ, "/workspace/src"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/src/main.rs"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/src/lib.rs"));
+
+        assert_eq!(
+            reads.paths(),
+            vec!["/workspace/src/lib.rs", "/workspace/src/main.rs"]
+        );
+        assert_eq!(reads.dir_listings(), vec!["/workspace", "/workspace/src"]);
+        assert!(!reads.truncated);
+    }
+
+    #[test]
+    fn no_premature_folding_above_64_files_until_global_limit() {
+        let mut reads = CommandReads::default();
+        for i in 0..80 {
+            reads.record(make_event(
+                EVT_FILE_READ,
+                &format!("/workspace/src/f{i:02}.rs"),
+            ));
+        }
+        assert_eq!(reads.paths().len(), 80);
+        assert!(!reads.truncated);
+    }
+
+    #[test]
+    fn capacity_folding_prefers_deepest_dir_and_protects_workspace_root() {
+        let mut reads = CommandReads::with_limits(5, PATH_BYTES_LIMIT);
+        reads.record(make_event(EVT_FILE_READ, "/workspace/a.rs"));
+        reads.record(make_event(EVT_DIR_READ, "/workspace/pkg/deep"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/pkg/deep/1.rs"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/pkg/deep/2.rs"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/pkg/deep/3.rs"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/pkg/deep/4.rs"));
+
+        assert!(!reads.truncated);
+        assert_eq!(
+            reads.paths(),
+            vec!["/workspace/a.rs", "/workspace/pkg/deep/"]
+        );
+        // Folded subtree subsumes DIR_LISTED so it is not duplicated in dir_listings.
+        assert!(reads.dir_listings().is_empty());
+    }
+
+    #[test]
+    fn filters_cache_noise_but_keeps_semantic_git_files() {
+        let mut reads = CommandReads::default();
+        reads.record(make_event(EVT_FILE_READ, "/workspace/__pycache__/a.pyc"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/.pytest_cache/v/cache"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/.git/objects/ab/cd"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/.git/HEAD"));
+        reads.record(make_event(EVT_FILE_READ, "/workspace/.git/index"));
+
+        assert_eq!(
+            reads.paths(),
+            vec!["/workspace/.git/HEAD", "/workspace/.git/index"]
+        );
     }
 }
