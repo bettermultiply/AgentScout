@@ -79,7 +79,6 @@ pub struct BranchDispositionOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostPromoteFollowup {
     pub branch_id: String,
-    pub keep_candidate: bool,
     pub part: PartialDisposition,
 }
 

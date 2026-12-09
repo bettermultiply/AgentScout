@@ -2569,3 +2569,111 @@ fn model_output_boundary_rejects_fetched_model_and_tool_chances() {
         assert_eq!(tree.model_output_boundary(&tree.branches[&cand]), None);
     }
 }
+
+#[test]
+fn cohort_dispose_handles_builtin_ordering_and_losing_accepted_salvage_discard() {
+    let root = tempfile::tempdir().unwrap();
+    let policy_path = root.path().join("policy.yaml");
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def decide(data, *, policy_config, capabilities):
+    return {"mode": "allow"}
+def dispose_salvage_pair(data, *, policy_config, capabilities):
+    c1, c2 = data["candidates"][0]["branch_id"], data["candidates"][1]["branch_id"]
+    return {"dispositions": {
+        c1: {"actions": [{"intent": "Salvage", "results": [{"id": "a1", "files": [], "notification": "winner"}]}]},
+        c2: {"actions": [
+            {"intent": "Salvage", "results": [{"id": "a2", "files": [], "notification": "loser"}]},
+            {"intent": "Discard"}
+        ]},
+    }}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        &policy_path,
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {max_active_candidates: 2}
+rebalance: false
+rules:
+  - name: builtin
+    admit: {include: []}
+    extent: {max_steps: 1}
+    predict: {draft: {thinking: low}}
+    effect: allow
+    match: {exact: tool_output}
+    dispose: {mode: promote_or_discard, gather: all}
+  - name: custom
+    admit: {include: []}
+    extent: {max_steps: 1}
+    predict: {draft: {thinking: low}}
+    effect: allow
+    match: {exact: tool_calls}
+    dispose: {file: decisions.py, function: dispose_salvage_pair, gather: all}
+"#,
+    )
+    .unwrap();
+    let engine = PolicyEngine::default();
+    let policy = engine.compile(&policy_path).unwrap();
+
+    // Built-in promote_or_discard with [extent_reached, accepted] must discard c1 and promote c2.
+    let builtin_out = engine
+        .evaluate(
+            &policy,
+            Decision::Dispose,
+            Some("builtin"),
+            &json!({
+                "chance_id": "chance-1",
+                "candidates": [
+                    {"branch_id": "c1", "resolution": "extent_reached"},
+                    {"branch_id": "c2", "resolution": "accepted"}
+                ],
+                "context": {}
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(builtin_out["dispositions"]["c1"]["actions"], json!([{"intent": "Discard"}]));
+    assert_eq!(builtin_out["dispositions"]["c2"]["actions"], json!([{"intent": "Promote"}]));
+
+    // perform_cohort_dispose must mark [Salvage] as compatible=true and [Salvage, Discard] as compatible=false.
+    let (mut tree, _workspace) = task();
+    tree.bind_local_policy(policy.digest(), policy.launch_modes());
+    let chance = tree
+        .admit_chance("authority", "op", "model", Some("custom".into()), json!({}), None, None)
+        .unwrap();
+    let AgentCommand::StartCandidate { branch_id: c1, .. } = tree.start_candidate(&chance, json!("g1")).unwrap() else { unreachable!() };
+    let AgentCommand::StartCandidate { branch_id: c2, .. } = tree.start_candidate(&chance, json!("g2")).unwrap() else { unreachable!() };
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
+    for (cid, aid) in [(&c1, "a1"), (&c2, "a2")] {
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: cid.clone() }).unwrap();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: String::new(), branch_id: cid.clone(), action_id: aid.into(),
+            action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({"path":"a.rs"}),
+            semantics: Vec::new(), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: String::new(), branch_id: cid.clone(), action_id: aid.into(),
+            action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+            result: json!({"tool_name":"read","arguments":{"path":"a.rs"},"content":"ok"}),
+            evidence: None, timestamp_ms: 2,
+        }).unwrap();
+    }
+    let dispose_input = SpeculationCoordinator::prepare_dispose(
+        &policy,
+        &tree,
+        &chance,
+        &[(c1.clone(), Some("accepted".into())), (c2.clone(), Some("accepted".into()))],
+    )
+    .unwrap();
+    let outcomes = SpeculationCoordinator::default()
+        .perform_cohort_dispose(&policy, &engine, dispose_input)
+        .unwrap();
+    assert_eq!(outcomes.len(), 2);
+    assert!(outcomes[0].outcome.compatible, "winner [Salvage] must be compatible");
+    assert!(!outcomes[1].outcome.compatible, "losing [Salvage, Discard] must not be compatible");
+}

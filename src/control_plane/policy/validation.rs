@@ -898,11 +898,6 @@ fn valid_cohort_dispose(data: &Value, result: &Value) -> bool {
                         return false;
                     }
                 }
-                Some("Yield") => {
-                    if !notification_only_partial(first) {
-                        return false;
-                    }
-                }
                 _ => return false,
             }
         }
@@ -1158,6 +1153,15 @@ items:
                     {"intent": "Salvage", "results": [{"id": "a1", "files": ["src/a.rs"], "notification": "edited"}]},
                     {"intent": "Discard"}
                 ]}
+            }})
+        ).is_err());
+        // Reject Yield alongside Promote.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({"dispositions": {
+                "c1": {"actions": [{"intent": "Promote"}]},
+                "c2": {"actions": [{"intent": "Yield", "results": []}]}
             }})
         ).is_err());
         // Accept Promote + notification-only sibling Salvage + Discard.

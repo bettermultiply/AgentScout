@@ -167,7 +167,7 @@ dispose(chance_id, candidates, context) -> { dispositions: { branch_id: { action
 
 每个候选条目携带 `branch_id`、`operation_id`、`proposal`、`resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`）、`match`（该候选的客观验证结果）、`allow_promote`、`candidate`、`usage` 以及按需声明的候选级字段（`candidate_results`、`action_writes`、`action_reads`、`unchanged_overlaps`）；共享权威投影位于 `context`（`authority_outcome` 在无真实结果返回的跳过 / L3 路径中可为空）。输出 `dispositions` 须与输入 `candidates` 的 `branch_id` 严格一一对应，且受 Single-Winner 约束（至多 1 个 `Promote` 或赢家 `Salvage`）。
 
-同组存在 `Promote` 赢家时，落选兄弟仅允许 `Discard`、纯通知 `Salvage + Discard` 或纯通知 `Yield`（不含 `reuse_tool_result`、`model_output` 或任何文件）；控制面严格先执行 `Promote`，待其生效后再将落选兄弟的纯通知 `Salvage` / `Yield` 投递至晋升后的新权威。
+同组存在 `Promote` 赢家时，落选兄弟仅允许 `Discard` 或纯通知 `Salvage + Discard`（不含 `reuse_tool_result`、`model_output` 或任何文件）；控制面严格先执行 `Promote`，待其生效后再将落选兄弟的纯通知 `Salvage` 投递至晋升后的新权威。
 
 可组合的处置意图包括：
 - **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选的会话和在飞推理；环境交接不要求等模型返回。

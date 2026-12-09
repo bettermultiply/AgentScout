@@ -1852,9 +1852,16 @@ impl SpeculationCoordinator {
             let branch_disp = dispositions
                 .get(&meta.branch_id)
                 .ok_or_else(|| format!("dispose output missing candidate {}", meta.branch_id))?;
-            let action = &branch_disp["actions"][0];
+            let actions = branch_disp["actions"]
+                .as_array()
+                .ok_or_else(|| format!("dispose actions missing for candidate {}", meta.branch_id))?;
+            let action = actions.first().unwrap_or(&Value::Null);
+            let discard_follows = actions
+                .get(1)
+                .and_then(|next| next["intent"].as_str())
+                == Some("Discard");
             let notification = action["notification"].as_str().map(str::to_owned);
-            let accepted = meta.resolution == "accepted";
+            let accepted = meta.resolution == "accepted" && !discard_follows;
             let intent = match action["intent"].as_str() {
                 Some("Promote") => DispositionIntent::Promote { notification },
                 Some(intent @ ("Salvage" | "Yield")) => {

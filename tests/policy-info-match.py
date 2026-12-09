@@ -526,6 +526,15 @@ class ReadonlyHandoffTests(unittest.TestCase):
                     policy_config={}, capabilities={},
                 )
                 self.assertEqual([item['intent'] for item in plan['dispositions']['cand-1']['actions']], [intent])
+        ordered = decisions['dispose_readonly_handoff'](
+            {'chance_id': 'chance-1', 'candidates': [
+                {'branch_id': 'c1', 'resolution': 'extent_reached'},
+                {'branch_id': 'c2', 'resolution': 'accepted'},
+            ], 'context': {}},
+            policy_config={}, capabilities={},
+        )
+        self.assertEqual([item['intent'] for item in ordered['dispositions']['c1']['actions']], ['Discard'])
+        self.assertEqual([item['intent'] for item in ordered['dispositions']['c2']['actions']], ['Promote'])
 
 
 if __name__ == '__main__':

@@ -746,7 +746,10 @@ def _finalize_cohort_dispositions(entries, raw_actions):
                 else:
                     actions = [discard]
             elif actions[0].get('intent') == 'Yield':
-                if not _notification_only_action(actions[0]):
+                results = actions[0].get('results') or []
+                if _notification_only_action(actions[0]) and results:
+                    actions = [{'intent': 'Salvage', 'results': results}, discard]
+                else:
                     actions = [discard]
         elif salvage_winner is not None and actions and actions[0].get('intent') == 'Salvage' and len(actions) == 1:
             actions = [actions[0], discard]

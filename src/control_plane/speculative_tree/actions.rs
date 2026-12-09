@@ -22,7 +22,7 @@ pub enum MidInferenceAdmitOutcome {
 use super::acceptance::ValidationRecord;
 use crate::protocol::contract::Acceptance;
 
-fn keep_reference_notification(notification: &str, result: &Value) -> bool {
+pub(super) fn keep_reference_notification(notification: &str, result: &Value) -> bool {
     if notification.starts_with("Reference\n") {
         return true;
     }
@@ -1458,46 +1458,18 @@ impl SpeculativeTree {
         if let Some(winner_idx) = promote_idx {
             let (winner_id, winner_res, winner_outcome) = outcomes.remove(winner_idx);
             let mut followups = Vec::new();
-            let mut remaining = Vec::new();
-            for (sibling_id, sibling_res, sibling_outcome) in outcomes {
-                if let Ok(ValidationOutcome { audit: Some(audit), .. }) = &sibling_outcome {
-                    actions
-                        .records
-                        .push(json!({"message": "policy_audit", "branch_id": sibling_id, "audit": audit}));
-                }
-                let queued = match &sibling_outcome {
-                    Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part), .. }) => {
-                        let mut part = part.clone();
-                        if let Some(branch) = self.branches.get(&sibling_id) {
-                            part.results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
-                        }
-                        if !part.results.is_empty() {
-                            followups.push(PostPromoteFollowup {
-                                branch_id: sibling_id.clone(),
-                                keep_candidate: false,
-                                part,
-                            });
-                            true
-                        } else {
-                            false
-                        }
+            for (sibling_id, _, sibling_outcome) in &outcomes {
+                if let Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part), .. }) = sibling_outcome {
+                    let mut part = part.clone();
+                    if let Some(branch) = self.branches.get(sibling_id) {
+                        part.results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
                     }
-                    Ok(ValidationOutcome { intent: DispositionIntent::Yield(part), .. }) => {
-                        let mut part = part.clone();
-                        if let Some(branch) = self.branches.get(&sibling_id) {
-                            part.results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
-                        }
+                    if !part.results.is_empty() {
                         followups.push(PostPromoteFollowup {
                             branch_id: sibling_id.clone(),
-                            keep_candidate: true,
                             part,
                         });
-                        true
                     }
-                    _ => false,
-                };
-                if !queued {
-                    remaining.push((sibling_id, sibling_res, sibling_outcome));
                 }
             }
             if !followups.is_empty() {
@@ -1517,7 +1489,7 @@ impl SpeculativeTree {
             });
             if !promoted_or_promoting {
                 self.pending_post_promote.remove(&winner_id);
-                for (sibling_id, sibling_res, sibling_outcome) in remaining {
+                for (sibling_id, sibling_res, sibling_outcome) in outcomes {
                     self.apply_single_disposition(
                         validation_id,
                         sibling_id,
@@ -1683,9 +1655,9 @@ impl SpeculativeTree {
             }
             return Ok(());
         }
-        // A retired candidate can still hand off notifications without reopening acceptance.
+        // A retired or non-winner candidate can hand off notifications without reopening acceptance.
         if let DispositionIntent::Salvage(part) = &intent
-            && (!allow_promote || unbound) && part.reuse.is_none() && part.model_output.is_none()
+            && (!allow_promote || unbound || !compatible) && part.reuse.is_none() && part.model_output.is_none()
             && part.results.iter().all(|result| result.files.is_empty())
             && self.apply_partial_delivery(&candidate, &chance_id, part, false, true, actions)?
         {
@@ -2354,13 +2326,27 @@ impl SpeculativeTree {
                     let Some(branch) = self.branches.get(sibling) else {
                         return false;
                     };
-                    if !branch.status.is_live_candidate() {
+                    if !branch.is_pending_candidate() {
                         return false;
                     }
-                    self.work_operations().any(|work| {
+                    if branch
+                        .deferred_validation
+                        .as_ref()
+                        .is_some_and(|saved| self.validation_deferred(sibling, saved))
+                    {
+                        return false;
+                    }
+                    if self.work_operations().any(|work| {
                         matches!(work, ControlOperation::Match(id) if id == sibling)
                             || matches!(work, ControlOperation::Establish(cmd) if cmd.branch_id() == sibling)
-                    }) || (self.candidate_due(sibling) && !self.has_fresh_match(sibling))
+                    }) {
+                        return true;
+                    }
+                    if branch.allow_promote {
+                        !self.has_fresh_match(sibling)
+                    } else {
+                        self.candidate_due(sibling) && !self.has_fresh_match(sibling)
+                    }
                 });
                 if waiting_for_sibling {
                     continue;

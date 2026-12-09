@@ -959,29 +959,34 @@ fn concurrent_match_and_gather_all_waits_for_all_siblings_before_cohort_dispose(
         .unwrap();
     let AgentCommand::StartCandidate { branch_id: c1, .. } = tree.start_candidate(&chance, json!("g1")).unwrap() else { unreachable!() };
     let AgentCommand::StartCandidate { branch_id: c2, .. } = tree.start_candidate(&chance, json!("g2")).unwrap() else { unreachable!() };
-    for c in [&c1, &c2] {
-        tree.handle_message(AgentMessage::BranchStarted { branch_id: c.clone() }).unwrap();
-    }
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: c1.clone() }).unwrap();
     tree.record_authority_outcome(&chance, json!("real"), None).unwrap();
 
+    // c1 starts and completes Match while c2 is still waiting for BranchStarted; gather=all must wait.
     let caps = RuntimeCapabilities::default();
-    let actions = tree.progress(&caps).unwrap();
-    let matches: Vec<(u64, String)> = actions.operations.into_iter().filter_map(|(id, op)| match op {
-        ControlOperation::Match(b) => Some((id, b)),
+    let first = tree.progress(&caps).unwrap();
+    let m1 = first.operations.iter().find_map(|(id, op)| match op {
+        ControlOperation::Match(b) if b == &c1 => Some(*id),
         _ => None,
-    }).collect();
-    assert_eq!(matches.len(), 2, "both siblings must be matched concurrently");
-    assert!(matches.iter().any(|(_, b)| b == &c1) && matches.iter().any(|(_, b)| b == &c2));
-
-    // Complete only c1's match; gather=all must wait for c2 before scheduling Dispose.
-    let (m1, _) = matches.iter().find(|(_, b)| b == &c1).unwrap();
-    let (m2, _) = matches.iter().find(|(_, b)| b == &c2).unwrap();
-    tree.complete_work(*m1, Ok(ControlResult::Match(MatchOutcome {
+    }).expect("c1 must schedule Match");
+    tree.complete_work(m1, Ok(ControlResult::Match(MatchOutcome {
         verdict: "compatible".into(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
     }))).unwrap();
+    let waiting_startup = tree.progress(&caps).unwrap();
+    assert!(!waiting_startup.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Dispose(..))),
+        "gather=all must wait while live sibling c2 has not started yet");
+
+    // Now c2 starts and schedules Match; gather=all must still wait while c2's Match is in flight.
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: c2.clone() }).unwrap();
+    let second = tree.progress(&caps).unwrap();
+    let m2 = second.operations.iter().find_map(|(id, op)| match op {
+        ControlOperation::Match(b) if b == &c2 => Some(*id),
+        _ => None,
+    }).expect("c2 must schedule Match");
     let mid = tree.progress(&caps).unwrap();
     assert!(!mid.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Dispose(..))),
         "gather=all must not schedule Dispose while sibling Match is in flight");
+    let m2 = &m2;
 
     // Complete c2's match; now a single cohort Dispose is scheduled with both candidates.
     tree.complete_work(*m2, Ok(ControlResult::Match(MatchOutcome {

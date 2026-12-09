@@ -190,8 +190,11 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
         }
         Binding::Dispose(binding) if binding.is_builtin() => {
             let mut dispositions = serde_json::Map::new();
-            let mut winner_chosen = false;
             if let Some(candidates) = data["candidates"].as_array() {
+                let has_accepted = candidates
+                    .iter()
+                    .any(|entry| entry["resolution"].as_str() == Some("accepted"));
+                let mut winner_chosen = false;
                 for entry in candidates {
                     let Some(branch_id) = entry["branch_id"].as_str() else { continue };
                     let actions = match entry["resolution"].as_str() {
@@ -199,7 +202,7 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
                             winner_chosen = true;
                             json!([{"intent": "Promote"}])
                         }
-                        Some("extent_reached") if !winner_chosen => json!([]),
+                        Some("extent_reached") if !has_accepted => json!([]),
                         _ => json!([{"intent": "Discard"}]),
                     };
                     dispositions.insert(branch_id.to_owned(), json!({"actions": actions}));

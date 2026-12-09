@@ -56,13 +56,12 @@ def match_readonly_handoff(data, *, policy_config, capabilities):
 
 def dispose_readonly_handoff(data, *, policy_config, capabilities):
     dispositions = {}
+    has_accepted = any(entry['resolution'] == 'accepted' for entry in data['candidates'])
     winner_chosen = False
     for entry in data['candidates']:
         branch_id = entry['branch_id']
         resolution = entry['resolution']
-        if resolution == 'extent_reached':
-            actions = []
-        elif resolution == 'accepted' and not winner_chosen:
+        if resolution == 'accepted' and not winner_chosen:
             winner_chosen = True
             actions = [{
                 'intent': 'Promote',
@@ -71,6 +70,8 @@ def dispose_readonly_handoff(data, *, policy_config, capabilities):
                     'Independently verify all affected source files, domains, and tests before deciding on edits or finishing.'
                 ),
             }]
+        elif resolution == 'extent_reached' and not has_accepted:
+            actions = []
         else:
             actions = [{'intent': 'Discard'}]
         dispositions[branch_id] = {'actions': actions}
