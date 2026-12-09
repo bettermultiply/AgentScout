@@ -175,10 +175,19 @@ def verify_command(data, *, policy_config, capabilities):
     from ascout_policy.verification import is_verification_command
 
     command = data['op'].get('arguments', {}).get('command')
-    if (data.get('context') or {}).get('inspection') == 'verification_suffix':
+    if (data.get('context') or {}).get('allow_split'):
         from ascout_policy.verification_split import split_verification
 
-        return split_verification(command)
+        split = split_verification(command)
+        if split is not None:
+            return {
+                'admit': False,
+                'split': {
+                    'prefix': split['prefix'],
+                    'separator': split['separator'],
+                    'tail': split['verification'],
+                },
+            }
     return is_verification_command(command)
 
 

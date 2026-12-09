@@ -168,6 +168,14 @@ class CodingPolicyTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.decide('verify_command', {'op': bash(command)}), admitted)
+        self.assertEqual(
+            self.decide('verify_command', {'op': bash('touch x && ' + CHECK), 'context': {'allow_split': True}}),
+            {'admit': False, 'split': {'prefix': 'touch x ', 'separator': '&&', 'tail': ' ' + CHECK}},
+        )
+        self.assertEqual(
+            self.decide('verify_command', {'op': bash(CHECK), 'context': {'allow_split': True}}),
+            True,
+        )
 
     def test_shell_history_exempts_only_reads_and_verification_from_mutation(self):
         for command, modifies in (
