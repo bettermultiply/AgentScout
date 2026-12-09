@@ -1520,7 +1520,25 @@ impl SpeculationCoordinator {
             .then(|| tree.candidate_model_fact(candidate_id))
             .flatten();
         let chance_id = branch.chance_id.as_deref();
-        let mut authority_facts = match_facts(tree, parent, operation_id, Some(outcome), None);
+        let reuse_boundary = tree.tool_reuse_boundary(branch);
+        let cross_boundary = reuse_boundary.filter(|_| !branch.allow_promote);
+        let authority_action = cross_boundary.map_or(operation_id, |(id, _)| id);
+        let reuse_outcome = cross_boundary.map(|(id, calls)| {
+            let mut current = parent.and_then(|parent| tree.branches.get(parent))
+                .and_then(|parent| parent.action_facts.get(id))
+                .and_then(|fact| fact.result.as_ref()).and_then(Value::as_object)
+                .cloned().unwrap_or_default();
+            current.insert("model_action_id".into(), json!(id));
+            current.insert("tool_calls".into(), json!(calls));
+            Value::Object(current)
+        });
+        let policy_outcome = reuse_outcome.as_ref().unwrap_or(outcome);
+        let mut authority_facts = match_facts(tree, parent, authority_action, Some(policy_outcome), None);
+        if let Some((id, calls)) = cross_boundary {
+            authority_facts["tool_calls"] = json!(calls);
+            authority_facts["claimed_targets"] = json!(calls.iter().filter_map(|call| call["id"].as_str())
+                .filter(|target| !tree.tool_reuse_target_available(id, target)).collect::<Vec<_>>());
+        }
         if let Some(chance) = chance_id.and_then(|id| tree.chances.get(id)) {
             authority_facts["arguments"] = chance.arguments.clone();
             if let Some(start) = chance.speculation_started_at_ms {
@@ -1556,7 +1574,7 @@ impl SpeculationCoordinator {
         candidate_facts["full_acceptance_eligible"] =
             json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
         candidate_facts["reattached"] = json!(branch.reattached);
-        candidate_facts["tool_reuse_eligible"] = json!(tree.tool_reuse_boundary(branch).is_some());
+        candidate_facts["tool_reuse_eligible"] = json!(reuse_boundary.is_some());
         candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
 
         let sibling_candidate_count = tree
@@ -1578,13 +1596,13 @@ impl SpeculationCoordinator {
             branch_id: parent,
             parent_branch_id: parent,
             chance_id,
-            operation_id: Some(operation_id),
+            operation_id: Some(authority_action),
             request: None,
             runtime_capabilities: None,
-            authority_outcome: Some(outcome),
+            authority_outcome: Some(policy_outcome),
             candidate_id: Some(candidate_id),
         });
-        match_ctx.insert("operation_id".into(), json!(operation_id));
+        match_ctx.insert("operation_id".into(), json!(authority_action));
         match_ctx.insert("authority".into(), authority_facts.clone());
         match_ctx.insert("candidate".into(), candidate_facts);
         match_ctx.insert("sibling_candidate_count".into(), json!(sibling_candidate_count));
@@ -1603,7 +1621,7 @@ impl SpeculationCoordinator {
                 candidate_fact
                     .and_then(|fact| fact.tool_calls.clone())
                     .unwrap_or(Value::Null),
-                outcome.clone(),
+                policy_outcome.clone(),
                 failed,
             )
         });
@@ -1803,7 +1821,8 @@ impl SpeculationCoordinator {
             }
             candidates_json.push(entry);
 
-            let results = result_metadata(branch, &tree.workspace());
+            let mut results = result_metadata(branch, &tree.workspace());
+            results.retain(|id, _| !branch.reused_source_actions.contains(id));
             let tool_reuse = tree.tool_reuse_boundary(branch).map(|(id, calls)| {
                 let mut targets = HashSet::new();
                 let mut repeated = HashSet::new();
@@ -1816,6 +1835,7 @@ impl SpeculationCoordinator {
                     id.to_owned(),
                     targets
                         .difference(&repeated)
+                        .filter(|target| tree.tool_reuse_target_available(id, target))
                         .map(|target| (*target).to_owned())
                         .collect(),
                 )
@@ -2100,7 +2120,10 @@ fn resolve_partial_acceptance(
         }).ok_or("partial disposition references an ineligible action result")?;
         let files = match files {
             Some(files) => {
-                if fact.kind == ActionKind::ToolExecution
+                let reuse_only = files.is_empty() && reuse_tool_result.as_ref().is_some_and(|mappings| {
+                    mappings.iter().any(|mapping| mapping.source_action_id == id)
+                });
+                if fact.kind == ActionKind::ToolExecution && !reuse_only
                     && let Ok(expected) = &fact.files
                     && (files.len() != expected.len()
                         || !expected.iter().all(|path| files.iter().any(|file| path == std::path::Path::new(file))))
@@ -2348,6 +2371,7 @@ fn match_facts(
         "branch": branch,
         "allow_promote": branch.is_none_or(|branch| branch.allow_promote),
         "yielded_action_ids": branch.map(|branch| &branch.yielded_action_ids),
+        "reused_source_actions": branch.map(|branch| &branch.reused_source_actions),
         "active_tools": active_tools(tree, branch_id),
         "action_id": selected_action_id,
         "action_kind": fact.map(|item| item.action_kind),
@@ -2431,8 +2455,35 @@ fn build_overlap_check(
 
 #[cfg(test)]
 mod overlap_tests {
-    use super::compute_overlap_paths;
-    use std::collections::BTreeSet;
+    use super::{ActionKind, ActionStatus, ResultMetadata, compute_overlap_paths, resolve_partial_acceptance};
+    use serde_json::json;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    #[test]
+    fn explicit_empty_files_skip_side_products_only_for_reuse_source() {
+        let facts = BTreeMap::from([("source".into(), ResultMetadata {
+            kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+            has_result: true, files: Ok(vec!["/work/cache".into()]),
+        })]);
+        let boundary = || Some(("model-2".into(), ["target".into()].into_iter().collect()));
+        let mut action = json!({
+            "intent":"Yield", "results":[{"id":"source","files":[],"notification":"reused"}],
+            "reuse_tool_result":[{"source_action_id":"source","target_action_id":"target"}]
+        });
+        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
+        assert!(part.results[0].files.is_empty());
+        assert_eq!(part.reuse.unwrap()[0].model_action_id.as_deref(), Some("model-2"));
+        assert!(resolve_partial_acceptance(&facts, &action, false, Some(("model-2".into(), Default::default())), false).is_err());
+        assert!(resolve_partial_acceptance(&BTreeMap::new(), &action, false, boundary(), false).is_err());
+        action["results"][0]["files"] = json!(["/work/other"]);
+        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false).is_err());
+        action["results"][0].as_object_mut().unwrap().remove("files");
+        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
+        assert_eq!(part.results[0].files, ["/work/cache"]);
+        action.as_object_mut().unwrap().remove("reuse_tool_result");
+        action["results"][0]["files"] = json!([]);
+        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false).is_err());
+    }
 
     #[test]
     fn separates_exact_file_and_direct_dir_overlaps() {

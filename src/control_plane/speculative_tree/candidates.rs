@@ -152,7 +152,7 @@ impl SpeculativeTree {
             return false;
         }
         if !branch.allow_promote {
-            return (branch.is_decidable()
+            return self.cross_boundary_tool_reuse_due(branch) || (branch.is_decidable()
                 || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
                 && (self.task_finishing()
                     || self.chance_parent(branch).is_some_and(|parent| {
@@ -328,7 +328,26 @@ impl SpeculativeTree {
         self.acceptance_target(candidate).filter(|_| self.acceptance_progress_compatible(candidate))
     }
 
+    pub(super) fn cross_boundary_tool_reuse_due(&self, candidate: &BranchRecord) -> bool {
+        let Some(pending) = self.pending_tool_reuse.as_ref() else { return false };
+        candidate.is_pending_candidate()
+            && candidate.is_decidable()
+            && !candidate.allow_promote
+            && !pending.evaluated_candidates.contains(&candidate.branch_id)
+            && self.tool_reuse_boundary(candidate).is_some()
+            && pending.tool_calls.iter().any(|call| call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
+            && candidate.action_facts.values().any(|fact| Self::reusable_tool_source(candidate, fact))
+    }
+
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
+        if !candidate.allow_promote {
+            let pending = self.pending_tool_reuse.as_ref()?;
+            return (!self.task_finishing()
+                && self.transfer_target(candidate, true) == Some(pending.parent_branch_id.as_str())
+                && !candidate.status.is_discarded()
+                && !pending.tool_calls.is_empty())
+                .then_some((&pending.model_action_id, pending.tool_calls.as_slice()));
+        }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
         let parent = self.transfer_target(candidate, false)?;
         if chance.speculation_kind != Some(ActionKind::ModelInference)
@@ -353,15 +372,27 @@ impl SpeculativeTree {
         Some(&chance.operation_id)
     }
 
+    pub(crate) fn tool_reuse_target_available(&self, model_action_id: &str, target_action_id: &str) -> bool {
+        self.pending_tool_reuse.as_ref().is_none_or(|pending| {
+            pending.model_action_id != model_action_id || !pending.claimed_targets.contains(target_action_id)
+        })
+    }
+
+    fn reusable_tool_source(candidate: &BranchRecord, fact: &ActionFinishedFact) -> bool {
+        fact.action_kind == ActionKind::ToolExecution
+            && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            && fact.result.is_some()
+            && !candidate.reused_source_actions.contains(&fact.action_id)
+            && !candidate.yielded_action_ids.contains(&fact.action_id)
+    }
+
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
-        let Some((_, calls)) = self.tool_reuse_boundary(candidate) else { return false };
+        let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
         mappings.iter().all(|mapping| {
-            candidate.action_facts.get(&mapping.source_action_id)
-                .is_some_and(|fact| {
-                    fact.action_kind == ActionKind::ToolExecution
-                        && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
-                        && fact.result.is_some()
-                })
+            mapping.model_action_id.as_deref().is_none_or(|id| id == model_action_id)
+                && self.tool_reuse_target_available(model_action_id, &mapping.target_action_id)
+                && candidate.action_facts.get(&mapping.source_action_id)
+                    .is_some_and(|fact| Self::reusable_tool_source(candidate, fact))
                 && calls
                     .iter()
                     .filter(|call| call["id"] == mapping.target_action_id)
@@ -376,7 +407,7 @@ impl SpeculativeTree {
             .is_some_and(|request| matches!(request.kind, AcceptanceKind::Part(_)))
     }
 
-    fn acceptance_busy(&self) -> bool {
+    pub(super) fn acceptance_busy(&self) -> bool {
         self.pending_acceptance.is_some()
             || self.work_operations().any(|work| matches!(work, ControlOperation::ResumeAcceptance(_)))
             || self.pending_commands.values().any(|command| command.operation == CommandOperation::CancelAcceptance)

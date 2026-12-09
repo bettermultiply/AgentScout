@@ -11,6 +11,8 @@ node_modules/
 !/assets/policy/pi-tool/
 !/assets/policy/policy/
 !/assets/policy/serial-baseline/
+!/assets/policy/tomasullm/
+!/assets/policy/tomasullm/*
 /docs/survey/[0-9]*.pdf
 /docs/survey/[0-9]*.txt
 __pycache__/

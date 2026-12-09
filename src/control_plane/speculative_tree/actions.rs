@@ -168,6 +168,8 @@ pub(super) struct ValidationVersions {
     candidate: u64,
     parent: u64,
     chance: u64,
+    #[serde(default)]
+    reuse_claims: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,7 +181,7 @@ pub(super) struct CachedMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum DeferredValidation {
     Match(Option<ValidationVersions>),
-    Yield { status: BranchStatus, turn_active: bool, result_count: usize },
+    Yield { status: BranchStatus, turn_active: bool, result_count: usize, #[serde(default)] keep_for_tool_reuse: bool },
 }
 
 impl SpeculativeTree {
@@ -296,6 +298,8 @@ impl SpeculativeTree {
             status: branch.status,
             turn_active: branch.execution_state.turn_active,
             result_count,
+            keep_for_tool_reuse: matches!(branch.deferred_validation,
+                Some(DeferredValidation::Yield { keep_for_tool_reuse: true, .. })),
         }
     }
 
@@ -340,6 +344,25 @@ impl SpeculativeTree {
         for branch in self.branches.values_mut() {
             branch.yield_boundary_results = None;
         }
+    }
+
+    fn flush_tool_reuse(&mut self, actions: &mut ControlActions) -> io::Result<()> {
+        let Some(pending) = &self.pending_tool_reuse else { return Ok(()) };
+        let parent = &pending.parent_branch_id;
+        let live = !self.is_stopping() && self.authority_branch_id.as_ref() == Some(parent)
+            && self.branches.get(parent).is_some_and(|branch| branch.status.is_live_authority());
+        if live && !self.task_finishing()
+            && (self.acceptance_busy()
+                || self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
+                || self.branches.values().any(|branch| self.cross_boundary_tool_reuse_due(branch)))
+        {
+            return Ok(());
+        }
+        let pending = self.pending_tool_reuse.take().unwrap();
+        if live && pending.release_needed {
+            actions.commands.push(self.resolve_pending(&pending.parent_branch_id, &pending.model_action_id, json!({"phase":"continue"}))?);
+        }
+        Ok(())
     }
 
     fn flush_model_admission(&mut self, actions: &mut ControlActions) -> io::Result<()> {
@@ -608,6 +631,9 @@ impl SpeculativeTree {
             candidate: candidate.version,
             parent: parent.version,
             chance: chance.version,
+            reuse_claims: self.pending_tool_reuse.as_ref()
+                .filter(|_| !candidate.allow_promote && self.tool_reuse_boundary(candidate).is_some())
+                .map(|pending| pending.claimed_targets.len()),
         })
     }
 
@@ -1339,12 +1365,11 @@ impl SpeculativeTree {
             || (chance.authority == AuthorityState::Arrived && !can_replace)
         {
             if !parent_retired {
+                let send_continue = !model_pending || self.chance_releases_model_gate(chance);
                 self.chance_mut(id)?.timing.finish_resolve_wait(std::time::Instant::now(), triggered_by);
-                actions.commands.push(self.resolve_pending(
-                    &parent,
-                    &operation,
-                    json!({"phase":"continue"}),
-                )?);
+                if send_continue {
+                    actions.commands.push(self.resolve_pending(&parent, &operation, json!({"phase":"continue"}))?);
+                }
             }
             self.chance_mut(id)?.tool_continuation_pending = false;
             if model_pending {
@@ -1352,6 +1377,14 @@ impl SpeculativeTree {
             }
         }
         Ok(())
+    }
+
+    fn chance_releases_model_gate(&self, chance: &ChanceRecord) -> bool {
+        !self.pending_tool_reuse.as_ref().is_some_and(|pending| pending.owns(chance))
+            && self.branches.get(&chance.parent_branch_id)
+                .and_then(|branch| branch.action_facts.get(&chance.operation_id))
+                .and_then(|fact| fact.evidence.as_ref())
+                .and_then(|evidence| evidence["arbitration_waiting"].as_bool()) != Some(false)
     }
 
     fn has_replacement_candidate(&self, chance: &ChanceRecord, except: Option<&str>) -> bool {
@@ -1589,6 +1622,13 @@ impl SpeculativeTree {
         };
         let proposal = self.branch_proposal(&candidate).cloned();
         let salvage = matches!(intent, DispositionIntent::Salvage(_));
+        let cross_boundary = self.cross_boundary_tool_reuse_due(branch);
+        let cross_boundary_salvage = cross_boundary && matches!(&intent,
+            DispositionIntent::Salvage(part) if part.reuse.as_deref().is_some_and(|reuse| self.valid_tool_reuse(branch, reuse)));
+        if cross_boundary && let Some(pending) = &mut self.pending_tool_reuse {
+            pending.evaluated_candidates.insert(candidate.clone());
+        }
+        let branch = self.branch(&candidate)?;
         let allow_promote = branch.allow_promote;
         let unbound = branch.environment_id.is_none();
         let compatible = compatible && allow_promote;
@@ -1611,6 +1651,7 @@ impl SpeculativeTree {
             && (!self.task_finishing() || !allow_promote)
             && resolution != Some("preempted")
             && (part.reuse.is_some() || part.results.iter().any(|result| !result.files.is_empty()))
+            && part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse))
             && !unbound && self.can_accept(&candidate, true, Some(false))
         {
             record.accepted = false;
@@ -1632,7 +1673,8 @@ impl SpeculativeTree {
             let deferred = allow_promote && verdict == ValidationVerdict::Indeterminate
                 && part.results.is_empty()
                 && !self.branch(&candidate)?.allow_promote;
-            if (stopped || self.task_finishing()) && !deferred {
+            let keep_for_tool_reuse = cross_boundary && part.results.is_empty() && !self.task_finishing();
+            if (stopped || self.task_finishing()) && !deferred && !keep_for_tool_reuse {
                 self.discard_candidate_and_release(
                     &candidate,
                     DiscardedReason::MatchRejected,
@@ -1646,11 +1688,13 @@ impl SpeculativeTree {
                         .unwrap()
                         .deferred_validation = None;
                 } else {
-                    let versions = self.yield_validation_snapshot(&candidate);
-                    self.branches
-                        .get_mut(&candidate)
-                        .unwrap()
-                        .deferred_validation = Some(versions);
+                    let mut snapshot = self.yield_validation_snapshot(&candidate);
+                    if keep_for_tool_reuse
+                        && let DeferredValidation::Yield { keep_for_tool_reuse, .. } = &mut snapshot
+                    {
+                        *keep_for_tool_reuse = true;
+                    }
+                    self.branches.get_mut(&candidate).unwrap().deferred_validation = Some(snapshot);
                 }
             }
             return Ok(());
@@ -1673,7 +1717,9 @@ impl SpeculativeTree {
         }
         if !allow_promote
             && !stopped
+            && !cross_boundary_salvage
             && !matches!(intent, DispositionIntent::Promote { .. })
+            && !(cross_boundary && matches!(intent, DispositionIntent::Discard))
             && record.policy_error.is_none()
             && verdict != ValidationVerdict::Discard
             && resolution != Some("preempted")
@@ -1846,6 +1892,7 @@ impl SpeculativeTree {
                     previous_status,
                     accepted,
                     yielded: None,
+                    reuse: Vec::new(),
                     model_output: None,
                 },
             });
@@ -1955,10 +2002,11 @@ impl SpeculativeTree {
                 references.push(reference);
             }
         }
-        if send_results && !part.results.is_empty() || release_model || release_tool || loses_promotion {
+        let continue_execution = release_tool || release_model && self.chance_releases_model_gate(chance);
+        if send_results && !part.results.is_empty() || continue_execution || loses_promotion {
             let results = if send_results { part.results.as_slice() } else { &[] };
             actions.commands.push(self.resolve_pending(&parent, &operation,
-                json!({"phase": if release_model || release_tool { "continue" } else { "notify" },
+                json!({"phase": if continue_execution { "continue" } else { "notify" },
                     "source_branch_id": native_source, "results": results,
                     "yield_candidate": (keep && authority_moved).then_some(candidate)}))?);
         }
@@ -2133,20 +2181,18 @@ impl SpeculativeTree {
             }
             self.record_runtime_state(&candidate, RuntimeExecutionState::Promoted)?;
         }
-        let reuse = partial.and_then(|part| part.reuse.as_ref()).and_then(|mappings| {
-            let mappings: Vec<_> = mappings.iter().filter(|mapping| match &outcome {
+        let reuse: Vec<_> = partial.and_then(|part| part.reuse.as_ref()).into_iter().flatten()
+            .filter(|mapping| match &outcome {
                 Acceptance::PartResults { results } => results.contains(&mapping.source_action_id),
                 Acceptance::Full => false,
-            }).collect();
-            (!mappings.is_empty()).then(|| json!(mappings))
-        });
+            }).cloned().collect();
         let mut command = self.make_promote_command(&candidate, notification, part)?;
         let kept_source_environment = !part && access.as_ref().is_some_and(|access| {
             self.branches[&candidate].environment_id() == Some(&access.environment_id)
         });
         if let AgentCommand::Promote { execution_access, parent_branch_id, reuse_tool_result, results, .. } = &mut command {
             *results = delivered.clone();
-            *reuse_tool_result = reuse;
+            *reuse_tool_result = (!reuse.is_empty()).then(|| json!(reuse));
             let parent = self.chance_parent(self.branch(&candidate)?);
             *parent_branch_id = parent.filter(|parent| Some(*parent) != self.authority_branch_id.as_deref()).map(str::to_owned);
             if !kept_source_environment {
@@ -2167,6 +2213,7 @@ impl SpeculativeTree {
                 previous_status,
                 accepted: metadata.accepted,
                 yielded: keep_candidate.then_some(PartialDisposition { results: delivered, reuse: None, model_output: None }),
+                reuse,
                 model_output: (!keep_candidate).then(|| partial.and_then(|part| part.model_output.clone())).flatten(),
             },
         });
@@ -2282,7 +2329,9 @@ impl SpeculativeTree {
             if self.work_operations().any(|work| work.targets_branch(&candidate)) {
                 continue;
             }
-            if !self.candidate_due(&candidate) || !self.has_fresh_match(&candidate) {
+            if self.cross_boundary_tool_reuse_due(&self.branches[&candidate])
+                || !self.candidate_due(&candidate) || !self.has_fresh_match(&candidate)
+            {
                 continue;
             }
             if let Some(chance_id) = self.branches[&candidate].chance_id.clone() {
@@ -2380,6 +2429,29 @@ impl SpeculativeTree {
                     continue;
                 }
                 let branch = &self.branches[&candidate];
+                if self.cross_boundary_tool_reuse_due(branch) {
+                    // A same-boundary replacement still gets first refusal. After that,
+                    // apply one verdict at a time so the next sees committed target IDs.
+                    let pending = self.pending_tool_reuse.as_ref().unwrap();
+                    if !self.acceptance_busy()
+                        && !self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
+                        && !self.work_operations().any(|work| matches!(work, ControlOperation::Match(_) | ControlOperation::Dispose(_, _)))
+                    {
+                        if self.has_fresh_match(&candidate) {
+                            let chance_id = branch.chance_id.clone().unwrap();
+                            self.schedule(ControlOperation::Dispose(chance_id, vec![(candidate, None)]), &mut actions);
+                        } else {
+                            self.schedule(ControlOperation::Match(candidate), &mut actions);
+                        }
+                    }
+                    continue;
+                }
+                if !self.task_finishing() && self.yield_candidate_stopped(branch)
+                    && matches!(branch.deferred_validation, Some(DeferredValidation::Yield { keep_for_tool_reuse: true, .. }))
+                    && !self.yield_pending(&candidate)
+                {
+                    continue;
+                }
                 let candidate_due = self.candidate_due(&candidate);
                 let terminal_resolution = match branch.status {
                     BranchStatus::Blocked(BlockedReason::ExtentReached)
@@ -2454,6 +2526,7 @@ impl SpeculativeTree {
                 actions.commands.push(command);
             }
         }
+        self.flush_tool_reuse(&mut actions)?;
         let released: Vec<_> = self.branches.values()
             .filter(|branch| branch.cleanup_state == CleanupState::Pending
                 && self.agent_cleanup_confirmed(branch))

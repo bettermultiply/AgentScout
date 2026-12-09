@@ -891,13 +891,17 @@ function install(session,branch) {
                     checkpoint.assistant = structuredClone(event.message);
                     checkpoints.set(id, checkpoint);
                 }
-                if(action&&checkpoints.get(key(branch,action.action_id))?.model&&!checkpoints.get(key(branch,action.action_id))?.speculationSkipped)gate.block(branch, 'result_arbitration', action.action_id);
                 if(action){
                     const fork = modelForks.get(branch);
                     if (fork) delete fork.operation_id;
                     const content=structuredClone(event.message.content);
                     const tool_calls=content.filter(part=>part.type==='toolCall');
-                    const evidence = action.reusedModelOutput ? {tool_calls, reused_model_output: true} : {tool_calls};
+                    const checkpoint = checkpoints.get(key(branch, action.action_id));
+                    const hasLiveCandidate = branch === authority && tool_calls.length > 0
+                        && [...sessions.keys()].some(id => id !== authority && !cancelled.has(id));
+                    const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped) || hasLiveCandidate);
+                    if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
+                    const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
                     void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status:event.message.stopReason==='aborted'?'cancelled':event.message.stopReason==='error'?'failed':'succeeded',result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
                 }
                 const started_at_ms=Number.isFinite(event.message.timestamp)?event.message.timestamp:(action?.started_at_ms??Date.now());
@@ -1010,8 +1014,10 @@ function appendPartialResults(parent, command?, source?) {
 
 function reusedToolResult(branch, parent, mapping: ToolReuse): ToolResultMessage {
     const {source_action_id, target_action_id, model_action_id} = mapping;
-    const source = checkpoints.get(key(branch, source_action_id))?.result;
-    const target = sessions.get(parent)?.messages.at(-1)?.content?.find?.(
+    const source = checkpoints.get(key(branch, source_action_id))?.result
+        ?? sessions.get(branch)?.messages.findLast(
+            message => message.role === 'toolResult' && message.toolCallId === source_action_id);
+    const target = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
         part => part.type === 'toolCall' && part.id === target_action_id);
     if (!gate.has(parent, 'result_arbitration', model_action_id) || !source
         || !target || (mapping.output_position === 'before' && source.isError)) throw Error('Accepted tool result pairing unavailable');

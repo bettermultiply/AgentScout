@@ -1,0 +1,87 @@
+version: 1
+language: python
+files: [decisions.py]
+requires:
+  models: [deepseek/deepseek-flash]
+select:
+  max_active_candidates: 6
+rebalance:
+  file: decisions.py
+  function: rebalance
+  policy_config:
+    max_active_candidates: 6
+    preempt_failed_tools: 2
+rules:
+  - name: tool_runahead
+    admit:
+      include: [{kind: tool, name: bash, max_depth: 1}]
+      check: {file: decisions.py, function: admit_tool_runahead}
+    launch: eager
+    predict:
+      file: decisions.py
+      function: predict_tool_runahead
+      history: {mode: transcript_tail, max_entries: 64}
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: low
+        candidate_guidance: >-
+          Predict the next read-only tool chain. Do not edit files, delete files,
+          publish changes, or access the network.
+      policy_config:
+        chain_depth: 3
+    extent:
+      file: decisions.py
+      function: extent_runahead
+      inputs: [context.result_facts, context.semantic_facts]
+      max_steps: 12
+    effect:
+      file: decisions.py
+      function: effect_runahead
+    match:
+      file: decisions.py
+      function: match_runahead
+      outcome: tool_output
+      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
+    dispose:
+      file: decisions.py
+      function: dispose_runahead
+      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
+      policy_config:
+        chain_depth: 3
+        partial_acceptance: false
+  - name: model_action_draft
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+    launch: eager
+    predict:
+      file: decisions.py
+      function: predict_model_action
+      history: {mode: transcript_tail, max_entries: 64}
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: low
+        candidate_guidance: >-
+          Predict the next read-only tool calls. Do not edit files, delete files,
+          publish changes, or access the network.
+      policy_config:
+        chain_depth: 3
+    extent:
+      file: decisions.py
+      function: extent_runahead
+      inputs: [context.result_facts, context.semantic_facts]
+      max_steps: 12
+    effect:
+      file: decisions.py
+      function: effect_runahead
+    match:
+      file: decisions.py
+      function: match_runahead
+      outcome: tool_output
+      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
+    dispose:
+      file: decisions.py
+      function: dispose_runahead
+      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
+      policy_config:
+        chain_depth: 3
+        partial_acceptance: false
