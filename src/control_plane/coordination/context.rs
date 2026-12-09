@@ -271,7 +271,9 @@ impl ContextBuilder {
                         .unwrap_or(Value::Null);
                     ctx.insert(field.as_str().into(), value);
                 }
-                ContextField::UnchangedOverlaps => {}
+                ContextField::UnchangedOverlaps => {
+                    ctx.insert(field.as_str().into(), json!({"files": [], "dirs": []}));
+                }
                 ContextField::InFlightContent => {
                     let value = scope
                         .branch_id

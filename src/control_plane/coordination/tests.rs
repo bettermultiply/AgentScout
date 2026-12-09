@@ -1161,6 +1161,77 @@ def dispose(data, *, policy_config, capabilities):
 }
 
 #[test]
+fn match_and_dispose_receive_empty_unchanged_overlaps_without_path_intersection() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("policy.yaml"),
+        r#"
+version: 1
+language: python
+files: [decisions.py]
+select: {file: decisions.py, function: unused}
+rebalance: {file: decisions.py, function: unused}
+rules:
+  - name: default
+    admit: {include: []}
+    extent: {file: decisions.py, function: unused}
+    predict: {file: decisions.py, function: unused}
+    launch: {file: decisions.py, function: unused}
+    effect: {file: decisions.py, function: unused}
+    match: {file: decisions.py, function: match_proposal, outcome: tool_output, inputs: [context.unchanged_overlaps]}
+    dispose: {file: decisions.py, function: dispose, inputs: [context.unchanged_overlaps]}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("decisions.py"),
+        r#"
+def unused(data, *, policy_config, capabilities):
+    raise AssertionError("unexpected policy decision")
+def match_proposal(data, *, policy_config, capabilities):
+    assert data["context"]["unchanged_overlaps"] == {"files": [], "dirs": []}
+    return {"verdict": "compatible"}
+def dispose(data, *, policy_config, capabilities):
+    assert data["context"]["unchanged_overlaps"] == {"files": [], "dirs": []}
+    return {"actions": [{"intent": "Promote"}]}
+"#,
+    )
+    .unwrap();
+    let policy = PolicyEngine::default()
+        .compile(&root.path().join("policy.yaml"))
+        .unwrap();
+    let engine = PolicyEngine::default();
+    let (mut tree, _workspace) = task();
+    tree.speculative_admission(waiting()).unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } =
+        tree.start_candidate("chance-1", json!("guess")).unwrap()
+    else {
+        unreachable!()
+    };
+    let input = SpeculationCoordinator::prepare_disposition(
+        &policy,
+        &tree,
+        &branch_id,
+        tree.branch_proposal(&branch_id).unwrap(),
+        "op",
+        &json!({"verifier":"evidence"}),
+        &json!({"actual":"Policy authoritative text"}),
+        None,
+    )
+    .unwrap();
+    let result = SpeculationCoordinator::default()
+        .perform(
+            &policy,
+            &engine,
+            &NoRuntime,
+            controller::DispatchedOperation::Disposition(Box::new(input)),
+        )
+        .expect("settlement should receive empty unchanged overlaps");
+    assert!(matches!(result, ControlResult::Validation(outcome)
+        if outcome.compatible && outcome.intent == DispositionIntent::Promote { notification: None }));
+}
+
+#[test]
 fn match_decides_without_the_run_history_that_only_dispose_reads() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
