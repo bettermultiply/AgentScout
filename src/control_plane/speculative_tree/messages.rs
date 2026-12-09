@@ -498,6 +498,7 @@ impl SpeculativeTree {
             .then(|| fact.task_end_summary(branch.active_actions.get(&action_id)));
         branch.action_facts.insert(action_id.clone(), fact);
         let active = branch.active_actions.contains_key(&action_id);
+        let arbitration_waiting = evidence.as_ref().and_then(|value| value["arbitration_waiting"].as_bool()) == Some(true);
         if let Some(summary) = authority_summary {
             let trace = self.task_end_trace.as_mut().unwrap();
             if trace.actions.len() < 512 { trace.actions.push(summary); }
@@ -518,6 +519,14 @@ impl SpeculativeTree {
                 )?;
             }
             (ActionKind::ModelInference, ActionStatus::Succeeded) => {
+                if arbitration_waiting && self.authority_branch_id.as_deref() == Some(branch_id.as_str()) {
+                    let tool_calls = self.branch(&branch_id)?.action_facts[&action_id].tool_calls.as_ref()
+                        .and_then(Value::as_array).cloned().unwrap_or_default();
+                    self.pending_tool_reuse = Some(PendingToolReuse {
+                        parent_branch_id: branch_id.clone(), model_action_id: action_id.clone(), tool_calls,
+                        claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(), release_needed: true,
+                    });
+                }
                 self.handle_model_outcome(
                     &branch_id,
                     &action_id,
@@ -527,7 +536,8 @@ impl SpeculativeTree {
                 )?;
             }
             (ActionKind::ModelInference, status) => {
-                self.fail_model_outcome(&branch_id, &action_id, status, &mut pending_commands)?;
+                self.fail_model_outcome(&branch_id, &action_id, status,
+                    evidence.as_ref().and_then(|value| value["arbitration_waiting"].as_bool()), &mut pending_commands)?;
             }
             _ => {}
         }
@@ -589,6 +599,7 @@ impl SpeculativeTree {
         branch_id: &str,
         action_id: &str,
         status: ActionStatus,
+        arbitration_waiting: Option<bool>,
         pending_commands: &mut Vec<AgentCommand>,
     ) -> io::Result<()> {
         let mut actions = ControlActions::default();
@@ -616,7 +627,7 @@ impl SpeculativeTree {
             self.pending_model_admission = None;
             self.clear_yield_boundaries();
         }
-        if release {
+        if arbitration_waiting.unwrap_or(release) && self.branch(branch_id)?.status != BranchStatus::Discarded {
             // A failed stream can leave the adapter's post-inference hold in place.
             actions.commands.push(self.resolve_pending(branch_id, action_id, serde_json::json!({"phase":"continue"}))?);
         }
@@ -1040,7 +1051,7 @@ impl SpeculativeTree {
                     }) =>
             {
                 let Some(PendingAcceptance {
-                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded, model_output },
+                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded, reuse, model_output },
                     ..
                 }) = self.pending_acceptance.take() else {
                     return Err(io::Error::other("committed Runtime acceptance has no pending state"));
@@ -1072,7 +1083,12 @@ impl SpeculativeTree {
                         true,
                     );
                 }
+                if let Some(pending) = self.pending_tool_reuse.as_mut().filter(|pending| pending.parent_branch_id == old) {
+                    pending.claimed_targets.extend(reuse.iter().filter(|mapping| mapping.model_action_id.as_deref() == Some(&pending.model_action_id))
+                        .map(|mapping| mapping.target_action_id.clone()));
+                }
                 if let Some(delivered) = yielded {
+                    self.branch_mut(branch_id)?.reused_source_actions.extend(reuse.into_iter().map(|mapping| mapping.source_action_id));
                     self.change_status(branch_id, previous_status, "Candidate continues after Yield")?;
                     let chance_id = self.branch(branch_id)?.chance_id.clone().unwrap();
                     let mut actions = ControlActions::default();

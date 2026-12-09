@@ -188,6 +188,8 @@ pub(super) enum AcceptanceStage {
         previous_status: BranchStatus,
         accepted: bool,
         yielded: Option<PartialDisposition>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        reuse: Vec<ToolReuse>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_output: Option<Value>,
     },

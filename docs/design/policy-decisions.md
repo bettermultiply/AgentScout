@@ -171,8 +171,8 @@ dispose(chance_id, candidates, context) -> { dispositions: { branch_id: { action
 
 可组合的处置意图包括：
 - **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选的会话和在飞推理；环境交接不要求等模型返回。
-- **`Salvage`**：保留父会话，按候选动作 ID 移交已完成结果（`results: [{id, notification, files}]`）。需短路权威已发出的工具调用时，提供 `reuse_tool_result: [{source_action_id, target_action_id, arguments?, output_position?}]`；可同时为源动作提供 `results` 条目以指定文件，否则必须能从源动作推断。文件与该动作的结果一起通过三方检查。`accepted` 下占用唯一赢家名额并清理同级；非接受裁决须组合 `Discard`。
-- **`Yield`**：单独返回，与 `Salvage` 使用相同的 `results` 和 `reuse_tool_result`。不选出赢家；候选可继续执行，在下一个权威 Chance 重新 `match` / `dispose`，不会再次交付已提交的动作 ID。
+- **`Salvage`**：保留父会话，按候选动作 ID 移交已完成结果（`results: [{id, notification, files}]`）。需短路权威已发出的工具调用时，提供 `reuse_tool_result: [{source_action_id, target_action_id, arguments?, output_position?}]`；可同时为源动作提供 `results` 条目以指定文件，否则必须能从源动作推断。选中的文件经过三方检查；对复用源显式指定 `files: []` 可仅复用工具输出，不写回任何副产物。`accepted` 下占用唯一赢家名额并清理同级；非接受裁决须组合 `Discard`。
+- **`Yield`**：单独返回，与 `Salvage` 使用相同的 `results` 和 `reuse_tool_result`。不选出赢家；候选可继续执行，在后续权威 Chance 或尚未执行工具调用的模型结果边界重新 `match` / `dispose`，不会再次交付已提交的动作 ID。跨边界复用时，`Match` 的 `context.authority` 提供当前模型动作 ID、`tool_calls` 和已占用目标 `claimed_targets`，`context.candidate.reused_source_actions` 列出已消费的源动作 ID。`Dispose` 通过各候选的 `match.details` 读取匹配结果，并结合该候选的读写与结果事实决定是否交付。
   - **去重与冲突边界**：按权威历史与已交付结果对实际请求和输出去重；若候选与权威对同一文件同路径同行号读到不同文本，屏蔽该候选本批次对该文件的全部交付。
   - **Bash 粒度**：以实际执行的 `;`、`&&`、`||` 子命令为单位核对，管道保留为整单元；无法拆分或缺少证据时不推断文件内容。
 - **`Discard` / `Compensate`**：淘汰分支及其未确认产物，或对已生效可补偿效果执行反向处理。

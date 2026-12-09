@@ -693,6 +693,138 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
 }
 
 #[test]
+fn cross_boundary_tool_reuse_yields_then_salvages() {
+    use crate::protocol::contract::Acceptance;
+
+    let (mut tree, candidate, _) = nested_tree();
+    tree.bind_environment(&candidate, "candidate-env".into()).unwrap();
+    tree.record_authority_outcome("chance-1", json!("mismatched T1"), None).unwrap();
+    tree.chance_mut("chance-1").unwrap().tool_continuation_pending = true;
+    let verdict = |intent| ValidationOutcome {
+        compatible: false, verdict: "incompatible".into(), validated_at_ms: None,
+        validation_duration_ms: None, intent, audit: None,
+    };
+    complete_match_and_dispose(&mut tree, &candidate, "incompatible",
+        verdict(DispositionIntent::Yield(partial_disposition(json!({"results":[]})))));
+    assert!(!tree.branches[&candidate].allow_promote);
+    for source in ["source-2", "source-3"] {
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: candidate.clone(), action_id: source.into(),
+            action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+            result: json!({"tool_name":"read", "content":source}), evidence: None, timestamp_ms: 2,
+        }).unwrap();
+    }
+    for (i, model, source, target) in [(2, "model-2", "source-2", "target-2"), (3, "model-3", "source-3", "target-3")] {
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+            semantics: vec![], parent_action_id: None, checkpoint: None, timestamp_ms: i,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            result: json!({"tool_calls":[{"id":target,"name":"read"}]}),
+            evidence: Some(json!({"arbitration_waiting":true})), timestamp_ms: i,
+        }).unwrap();
+        let mapping = ToolReuse {
+            source_action_id: source.into(), target_action_id: target.into(), model_action_id: Some(model.into()),
+            arguments: None, output_position: None,
+        };
+        assert!(tree.valid_tool_reuse(&tree.branches[&candidate], std::slice::from_ref(&mapping)));
+        if i == 3 {
+            assert!(!tree.valid_tool_reuse(&tree.branches[&candidate], &[ToolReuse {
+                source_action_id: "source-2".into(), ..mapping.clone()
+            }]));
+        }
+        let mut part = partial_disposition(json!({"results":[{"id":source,"files":[],"notification":"reused"}]}));
+        part.reuse = Some(vec![mapping]);
+        let actions = complete_match_and_dispose(&mut tree, &candidate, "compatible",
+            verdict(if i == 2 { DispositionIntent::Yield(part) } else { DispositionIntent::Salvage(part) }));
+        assert!(!actions.commands.iter().any(|cmd| matches!(cmd, AgentCommand::ResolvePending { operation_id, .. } if operation_id == model)));
+        assert!(matches!(actions.commands.as_slice(), [AgentCommand::PrepareAcceptance { keep_candidate, .. }] if *keep_candidate == (i == 2)));
+        applied(&mut tree, &actions.commands[0]);
+        let suspend = work_matching(&mut tree, |op| matches!(op, ControlOperation::SuspendAcceptance(id) if id == &candidate));
+        let prepare = tree.complete_work(suspend, Ok(ControlResult::Completed)).unwrap();
+        applied(&mut tree, &prepare.commands[0]);
+        let transfer = work_matching(&mut tree, |op| matches!(op, ControlOperation::Promote(id, _) if id == &candidate));
+        let commit = tree.complete_work(transfer, Ok(ControlResult::Acceptance(Some(Acceptance::PartResults { results: vec![source.into()] }), None, None))).unwrap();
+        assert!(matches!(commit.commands.as_slice(), [AgentCommand::Promote { part:true, reuse_tool_result:Some(reuse), .. }] if reuse[0]["target_action_id"] == target));
+        let commands = applied(&mut tree, &commit.commands[0]);
+        for cmd in &commands {
+            if matches!(cmd, AgentCommand::CancelAcceptance { .. }) { applied(&mut tree, cmd); }
+        }
+        assert_eq!(tree.branches[&candidate].status.is_discarded(), i == 3);
+        assert!(tree.branches[&candidate].reused_source_actions.contains("source-2"));
+        assert!(tree.pending_tool_reuse.as_ref().unwrap().claimed_targets.contains(target));
+        let resumed = tree.progress(&RuntimeCapabilities::default()).unwrap();
+        assert_eq!(resumed.commands.iter().filter(|cmd| matches!(cmd, AgentCommand::ResolvePending { operation_id, outcome:Some(outcome), .. } if operation_id == model && outcome["phase"] == "continue")).count(), 1);
+        assert!(tree.pending_tool_reuse.is_none());
+    }
+}
+
+#[test]
+fn cross_boundary_tool_reuse_empty_yield_keeps_stopped_candidate_and_releases_once() {
+    for (waiting, same_boundary_chance) in [(false, false), (true, false), (true, true)] {
+        let (mut tree, candidate, _) = nested_tree();
+        tree.branch_mut(&candidate).unwrap().allow_promote = false;
+        tree.record_authority_outcome("chance-1", json!("T1"), None).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "source".into(),
+            action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+            result: json!({"tool_name":"read"}), evidence: None, timestamp_ms: 2,
+        }).unwrap();
+        tree.handle_message(AgentMessage::TurnCompleted { branch_id: candidate.clone() }).unwrap();
+        assert!(tree.yield_candidate_stopped(&tree.branches[&candidate]));
+        let model = "later-model";
+        if same_boundary_chance {
+            let chance = tree.admit_chance("authority", model, "model", Some("default".into()), json!({}), None, Some(3)).unwrap();
+            tree.chance_mut(&chance).unwrap().speculation_kind = Some(ActionKind::ModelInference);
+            tree.change_authority_state(&chance, AuthorityState::Fetching).unwrap();
+        }
+        let is_continue = |cmd: &&AgentCommand| matches!(cmd, AgentCommand::ResolvePending {
+            operation_id, outcome: Some(outcome), ..
+        } if operation_id == model && outcome["phase"] == "continue");
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
+            semantics: vec![], parent_action_id: None, checkpoint: None, timestamp_ms: 3,
+        }).unwrap();
+        let finished = tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            result: json!({"tool_calls":[{"id":"target","name":"bash"}]}),
+            evidence: Some(json!({"arbitration_waiting":waiting})), timestamp_ms: 4,
+        }).unwrap();
+        assert!(!finished.iter().any(|cmd| is_continue(&cmd)));
+        let capabilities = RuntimeCapabilities::default();
+        let progress = tree.progress(&capabilities).unwrap();
+        assert!(!progress.commands.iter().any(|cmd| is_continue(&cmd)));
+        let evaluation = progress.operations.iter().find_map(|(id, op)| matches!(op,
+            ControlOperation::Match(branch) if branch == &candidate).then_some(*id));
+        assert_eq!(evaluation.is_some(), waiting);
+        if let Some(id) = evaluation {
+            tree.complete_work(id, Ok(ControlResult::Match(MatchOutcome {
+                verdict: "incompatible".into(), details: Value::Null, audit: None,
+                validated_at_ms: None, validation_duration_ms: None,
+            }))).unwrap();
+            let dispose = work_matching(&mut tree, |op| matches!(op,
+                ControlOperation::Dispose(_, entries) if entries == &[(candidate.clone(), None)]));
+            tree.complete_work(dispose, Ok(single_dispose(&candidate, ValidationOutcome {
+                compatible: false, verdict: "incompatible".into(), validated_at_ms: None,
+                validation_duration_ms: None,
+                intent: DispositionIntent::Yield(partial_disposition(json!({"results":[]}))), audit: None,
+            }))).unwrap();
+            let resumed = tree.progress(&capabilities).unwrap();
+            assert_eq!(resumed.commands.iter().filter(is_continue).count(), 1);
+            assert!(tree.pending_tool_reuse.is_none());
+            assert!(!tree.progress(&capabilities).unwrap().commands.iter().any(|cmd| is_continue(&cmd)));
+            assert_eq!(tree.branches[&candidate].status, BranchStatus::Finished);
+            assert!(!tree.candidate_due(&candidate));
+        }
+    }
+}
+
+#[test]
 fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     let (mut tree, candidate, _) = nested_tree();
     tree.branches.get_mut(&candidate).unwrap().allow_promote = false;

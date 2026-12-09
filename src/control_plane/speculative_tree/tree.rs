@@ -406,6 +406,7 @@ impl SpeculativeTree {
                 assumption_set: Vec::new(),
                 allow_promote: true,
                 yielded_action_ids: BTreeSet::new(),
+                reused_source_actions: BTreeSet::new(),
                 yielded: false,
                 reattached: false,
                 startup_deadline: None,

@@ -160,6 +160,25 @@ pub(super) struct DeferredAdmit {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+struct PendingToolReuse {
+    pub parent_branch_id: String,
+    pub model_action_id: String,
+    pub tool_calls: Vec<Value>,
+    #[serde(default)]
+    pub claimed_targets: BTreeSet<String>,
+    #[serde(default)]
+    pub evaluated_candidates: BTreeSet<String>,
+    #[serde(default)]
+    pub release_needed: bool,
+}
+
+impl PendingToolReuse {
+    fn owns(&self, chance: &ChanceRecord) -> bool {
+        self.parent_branch_id == chance.parent_branch_id && self.model_action_id == chance.operation_id
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ActionFinishedFact {
     pub action_id: String,
     pub action_kind: ActionKind,
@@ -261,6 +280,8 @@ pub struct BranchRecord {
     pub(crate) allow_promote: bool,
     #[serde(default)]
     pub(crate) yielded_action_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) reused_source_actions: BTreeSet<String>,
     #[serde(default)]
     pub(crate) yielded: bool,
     #[serde(default)]
@@ -630,6 +651,8 @@ pub struct SpeculativeTree {
     #[serde(default)]
     pending_model_admission: Option<(String, String, AgentMessage)>,
     #[serde(default)]
+    pending_tool_reuse: Option<PendingToolReuse>,
+    #[serde(default)]
     capability_revision: u64,
     #[serde(default)]
     authority_version: u64,
@@ -697,6 +720,7 @@ impl SpeculativeTree {
             pending_acceptance: None,
             retained_source_environments: BTreeSet::new(),
             pending_model_admission: None,
+            pending_tool_reuse: None,
             capability_revision: 0,
             authority_version: 0,
             candidate_version: 0,

@@ -462,6 +462,8 @@ pub enum AgentMessage {
         action_kind: ActionKind,
         status: ActionStatus,
         result: Value,
+        // Model evidence may include `arbitration_waiting: true` when the adapter
+        // has parked the next action at this model's result boundary.
         #[serde(default)]
         evidence: Option<Value>,
         timestamp_ms: u64,
