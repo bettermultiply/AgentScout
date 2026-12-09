@@ -154,6 +154,8 @@ impl SpeculativeTree {
         let clear_yield_boundary = current.role == BranchRole::Candidate && !current.allow_promote
             && (status == BranchStatus::Blocked(BlockedReason::ExtentReached)
                 || status == BranchStatus::Finished && !current.execution_state.turn_active);
+        let discard_usage = (status.is_discarded() && current.role == BranchRole::Candidate)
+            .then(|| current.usage_totals.clone());
         let policy_changed = status.is_discarded() && !current.policy_state.is_empty();
         if current.role == BranchRole::Candidate && current.chance_id.is_some()
             && !current.status.is_live_candidate() && status.is_live_candidate()
@@ -182,6 +184,9 @@ impl SpeculativeTree {
         if status.is_discarded() {
             branch.startup_deadline = None;
             branch.policy_state.clear();
+        }
+        if let Some(usage) = discard_usage {
+            self.tree_usage.speculative_discarded.add_assign(&usage);
         }
         self.epoch += 1;
         if status.is_discarded() {
@@ -379,6 +384,7 @@ impl SpeculativeTree {
                     timing: CandidateTiming::default(),
                 }),
                 model_usage: Default::default(),
+                usage_totals: Default::default(),
                 tool_finished_at_ms: Default::default(),
                 policy_state,
                 yielded_results: Default::default(),

@@ -212,10 +212,9 @@ impl SpeculativeTree {
         finished_at_ms: u64,
     ) -> io::Result<Vec<AgentCommand>> {
         let duration_ms = finished_at_ms.checked_sub(started_at_ms);
-        let tokens_used = usage["totalTokens"].as_u64().unwrap_or_default();
-        let has_tokens = tokens_used > 0
-            || usage["input"].as_u64().unwrap_or_default() > 0
-            || usage["output"].as_u64().unwrap_or_default() > 0;
+        let delta = UsageTotals::from_raw(&usage);
+        let tokens_used = delta.total_tokens;
+        let has_tokens = delta.total_tokens > 0;
         let track_load = self
             .metrics
             .contains(&crate::control_plane::policy::PolicyMetric::InferenceLoad);
@@ -249,15 +248,30 @@ impl SpeculativeTree {
         } else {
             None
         };
-        self.branch_mut(branch_id)?.model_usage.push(ModelUsageFact {
-            action_id,
-            model,
-            started_at_ms,
-            finished_at_ms,
-            duration_ms,
-            tokens_used,
-            cost: usage["cost"]["total"].as_f64(),
-        });
+        let (role, discarded) = {
+            let branch = self.branch_mut(branch_id)?;
+            branch.usage_totals.add_assign(&delta);
+            branch.model_usage.push(ModelUsageFact {
+                action_id,
+                model,
+                started_at_ms,
+                finished_at_ms,
+                duration_ms,
+                tokens_used,
+                cost: usage["cost"]["total"].as_f64().filter(|c| c.is_finite()),
+            });
+            (branch.role, branch.status.is_discarded())
+        };
+        self.tree_usage.total.add_assign(&delta);
+        match role {
+            BranchRole::Authority => self.tree_usage.authority.add_assign(&delta),
+            BranchRole::Candidate => {
+                self.tree_usage.speculative.add_assign(&delta);
+                if discarded {
+                    self.tree_usage.speculative_discarded.add_assign(&delta);
+                }
+            }
+        }
         if let Some((canonical_model, ms)) = load_sample {
             self.runtime_metrics
                 .inference_load

@@ -1069,7 +1069,21 @@ impl SpeculationCoordinator {
                 models: &grant.models,
                 requests: grant.max_requests,
                 complete: &mut |request, deadline| {
-                    provider.complete(request, deadline, &self.cancelled)
+                    let started_at_ms = super::execution::now_ms();
+                    let (result, usage) = provider.complete(request, deadline, &self.cancelled);
+                    if let Some(usage) = usage {
+                        let finished_at_ms = super::execution::now_ms();
+                        let p = request["provider"].as_str().unwrap_or_default();
+                        let m = request["model"].as_str().unwrap_or_default();
+                        let model = if p.is_empty() { m.to_owned() } else { format!("{p}/{m}") };
+                        self.phase_timings.borrow_mut().push(json!({
+                            "source": "control_plane", "message": "policy_model_usage",
+                            "decision": decision.as_str(), "model": model, "usage": usage,
+                            "started_at_ms": started_at_ms, "finished_at_ms": finished_at_ms,
+                            "duration_ms": finished_at_ms.saturating_sub(started_at_ms),
+                        }));
+                    }
+                    result
                 },
                 cancelled: Some(&self.cancelled),
                 timeout: Some(Duration::from_millis(grant.timeout_ms)),
@@ -1282,7 +1296,7 @@ impl SpeculationCoordinator {
                 "steps_completed": completed_rounds(tree, &branch.branch_id),
                 "allow_promote": branch.allow_promote,
                 "tool_counts": {"succeeded": count(ActionStatus::Succeeded), "failed": count(ActionStatus::Failed)},
-                "tokens_used": branch.model_usage.iter().map(|usage| usage.tokens_used).sum::<u64>(),
+                "usage": branch.usage_totals,
                 "age_ms": now.saturating_sub(started_at_ms),
             })
         };
@@ -1831,6 +1845,7 @@ pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_
         "allow_promote": branch.allow_promote,
         "active_tools": active_tools(tree, Some(&branch.branch_id)),
         "assumption_depth": branch.assumption_set.len(),
+        "usage": branch.usage_totals,
     })
 }
 

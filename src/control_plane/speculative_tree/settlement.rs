@@ -297,18 +297,12 @@ impl SpeculativeTree {
 
     fn candidate_cost_loss(branch: &BranchRecord) -> ObservationAmount {
         // 缺少任一调用的费用时，累计费用未知。
-        let costs = (!branch.model_usage.is_empty())
-            .then(|| {
-                branch
-                    .model_usage
-                    .iter()
-                    .map(|usage| usage.cost)
-                    .collect::<Option<Vec<_>>>()
-            })
-            .flatten();
-        costs
-            .map(|costs| measured(-costs.iter().sum::<f64>()))
-            .unwrap_or_else(missing)
+        let totals = &branch.usage_totals;
+        if totals.calls > 0 && totals.cost_missing_calls == 0 {
+            measured(-totals.cost_usd)
+        } else {
+            missing()
+        }
     }
 }
 
