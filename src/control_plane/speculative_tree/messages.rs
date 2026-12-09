@@ -1038,7 +1038,7 @@ impl SpeculativeTree {
                     }) =>
             {
                 let Some(PendingAcceptance {
-                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded },
+                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded, model_output },
                     ..
                 }) = self.pending_acceptance.take() else {
                     return Err(io::Error::other("committed Runtime acceptance has no pending state"));
@@ -1083,6 +1083,20 @@ impl SpeculativeTree {
                     return Ok(actions.commands);
                 }
                 if part {
+                    if let Some(model_output) = model_output
+                        && let Some(chance_id) = self.branch(branch_id)?.chance_id.clone()
+                    {
+                        let mut commands = Vec::new();
+                        self.finish_salvage_with_model_output(
+                            branch_id,
+                            &chance_id,
+                            model_output,
+                            accepted,
+                            true,
+                            &mut commands,
+                        )?;
+                        return Ok(commands);
+                    }
                     if accepted {
                         self.record_accepted_chance(branch_id, "Salvage applied")?;
                         if let Some(chance_id) = self.branch(branch_id)?.chance_id.clone() {
@@ -1279,6 +1293,55 @@ impl SpeculativeTree {
             }
         }
         Ok(commands)
+    }
+
+    pub(super) fn finish_salvage_with_model_output(
+        &mut self,
+        branch_id: &str,
+        chance_id: &str,
+        model_output: Value,
+        accepted: bool,
+        release_acceptance: bool,
+        commands: &mut Vec<AgentCommand>,
+    ) -> io::Result<()> {
+        let chance = self.chance(chance_id)?;
+        let parent = chance.parent_branch_id.clone();
+        let operation_id = chance.operation_id.clone();
+        self.record_accepted_chance(branch_id, "Salvage applied")?;
+        self.chance_mut(chance_id)?
+            .timing
+            .finish_resolve_wait(std::time::Instant::now(), Some(branch_id));
+        self.finish_chance_wait(chance_id)?;
+        self.queue_disposition_settlement(branch_id, accepted, "Salvage")?;
+        if !self.is_stopping() {
+            if release_acceptance {
+                commands.push(self.make_cancel_acceptance(&parent)?);
+            }
+            commands.push(self.resolve_pending(
+                &parent,
+                &operation_id,
+                serde_json::json!({"phase": "reuse_model_output", "model_output": model_output}),
+            )?);
+        }
+        commands.extend(self.discard_candidate_subtree(
+            branch_id,
+            if accepted { DiscardedReason::NotSelected } else { DiscardedReason::MatchRejected },
+            "Salvage",
+            true,
+        )?);
+        let siblings: Vec<_> = self
+            .pending_candidates()
+            .into_iter()
+            .filter(|id| self.branches[id].chance_id.as_deref() == Some(chance_id))
+            .collect();
+        for sibling in siblings {
+            commands.extend(self.discard_candidate(
+                &sibling,
+                DiscardedReason::NotSelected,
+                "Part acceptance selected another candidate",
+            )?);
+        }
+        Ok(())
     }
 
     fn record_accepted_chance(&mut self, branch_id: &str, reason: &str) -> io::Result<()> {

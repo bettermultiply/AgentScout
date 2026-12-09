@@ -1369,7 +1369,7 @@ impl SpeculativeTree {
                     part.reuse = None;
                 }
             }
-            if matches!(&intent, DispositionIntent::Salvage(part) if part.results.is_empty()) {
+            if matches!(&intent, DispositionIntent::Salvage(part) if part.results.is_empty() && part.model_output.is_none()) {
                 intent = DispositionIntent::Discard;
             }
         }
@@ -1446,7 +1446,7 @@ impl SpeculativeTree {
         }
         // A retired candidate can still hand off notifications without reopening acceptance.
         if let DispositionIntent::Salvage(part) = &intent
-            && (!allow_promote || unbound) && part.reuse.is_none()
+            && (!allow_promote || unbound) && part.reuse.is_none() && part.model_output.is_none()
             && part.results.iter().all(|result| result.files.is_empty())
             && self.apply_partial_delivery(&candidate, &chance_id, part, false, true, actions)?
         {
@@ -1510,6 +1510,26 @@ impl SpeculativeTree {
                 validation_id,
                 validated_at_ms,
             );
+        }
+        if let DispositionIntent::Salvage(part) = &intent
+            && part.results.is_empty()
+            && let Some(model_output) = part.model_output.clone()
+            && self.model_output_boundary(self.branch(&candidate)?).is_some()
+            && self.can_accept(&candidate, true, Some(false))
+        {
+            let mut ledger = json!(record);
+            ledger["disposition"] = json!("Salvage");
+            ledger["part"] = part.ledger("Salvage");
+            actions.records.push(ledger);
+            self.finish_salvage_with_model_output(
+                &candidate,
+                &chance_id,
+                model_output,
+                compatible,
+                false,
+                &mut actions.commands,
+            )?;
+            return Ok(());
         }
         let branch = self.branch(&candidate)?;
         let (kind, notification) = match intent {
@@ -1615,6 +1635,7 @@ impl SpeculativeTree {
                     previous_status,
                     accepted,
                     yielded: None,
+                    model_output: None,
                 },
             });
             actions.records.push(record);
@@ -1934,7 +1955,8 @@ impl SpeculativeTree {
                 kept_source_environment,
                 previous_status,
                 accepted: metadata.accepted,
-                yielded: keep_candidate.then_some(PartialDisposition { results: delivered, reuse: None }),
+                yielded: keep_candidate.then_some(PartialDisposition { results: delivered, reuse: None, model_output: None }),
+                model_output: (!keep_candidate).then(|| partial.and_then(|part| part.model_output.clone())).flatten(),
             },
         });
         actions.commands.push(command);

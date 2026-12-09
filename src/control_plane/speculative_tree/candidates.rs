@@ -340,6 +340,19 @@ impl SpeculativeTree {
         Some((&chance.operation_id, chance.authority_outcome.as_ref()?["tool_calls"].as_array()?))
     }
 
+    pub(crate) fn model_output_boundary(&self, candidate: &BranchRecord) -> Option<&str> {
+        let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
+        let parent = self.transfer_target(candidate, false)?;
+        if chance.speculation_kind != Some(ActionKind::ModelInference)
+            || chance.authority != AuthorityState::NotRequested
+            || !self.chance_waiting_live(chance)
+            || self.authority_branch_id.as_deref() != Some(parent)
+        {
+            return None;
+        }
+        Some(&chance.operation_id)
+    }
+
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((_, calls)) = self.tool_reuse_boundary(candidate) else { return false };
         mappings.iter().all(|mapping| {

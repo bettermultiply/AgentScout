@@ -2181,3 +2181,182 @@ def check_metrics_only(data, *, policy_config, capabilities):
     let res = SpeculationCoordinator::default().perform(&policy, &engine, &NoRuntime, prepared).unwrap();
     assert!(matches!(res, ControlResult::MidInferenceAdmit(crate::control_plane::speculative_tree::MidInferenceAdmitOutcome::GiveUp)));
 }
+
+#[test]
+fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
+    use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, CommandOperation, CommandStatus};
+    use crate::control_plane::policy::{Launch, LaunchMode};
+    use crate::control_plane::speculative_tree::{NotifiedResult, PartialDisposition};
+    use crate::protocol::contract::Acceptance;
+
+    for with_prefix in [false, true] {
+        let (mut tree, _root) = task();
+        tree.bind_local_policy("test-policy", [("default".into(), Launch::Builtin(LaunchMode::Lazy))].into());
+        let mut msg = waiting();
+        if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut msg {
+            *action_kind = ActionKind::ModelInference;
+        }
+        tree.speculative_admission(msg).unwrap();
+        tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
+        let AgentCommand::StartCandidate { branch_id: cand, .. } =
+            tree.create_candidate("chance-1", &json!({"model": "draft"})).unwrap()
+        else { unreachable!() };
+        let AgentCommand::StartCandidate { branch_id: sibling, .. } =
+            tree.create_candidate("chance-1", &json!({"model": "draft-2"})).unwrap()
+        else { unreachable!() };
+        tree.bind_environment(&cand, "env-cand".into()).unwrap();
+        tree.bind_environment(&sibling, "env-sib".into()).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: cand.clone() }).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: sibling.clone() }).unwrap();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: String::new(), branch_id: cand.clone(), action_id: "op".into(),
+            action_kind: ActionKind::ModelInference, parent_action_id: None,
+            name: "model".into(), arguments: json!({}), semantics: Vec::new(),
+            checkpoint: None, timestamp_ms: 1,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: String::new(), branch_id: cand.clone(), action_id: "op".into(),
+            action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
+            result: json!({"tool_calls": [{"id": "step-1", "name": "read", "arguments": {"path": "a.rs"}}]}),
+            evidence: None, timestamp_ms: 2,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: String::new(), branch_id: cand.clone(), action_id: "step-1".into(),
+            action_kind: ActionKind::ToolExecution, parent_action_id: None,
+            name: "read".into(), arguments: json!({"path": "a.rs"}), semantics: Vec::new(),
+            checkpoint: None, timestamp_ms: 1,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: String::new(), branch_id: cand.clone(), action_id: "step-1".into(),
+            action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+            result: json!({"tool_name": "read", "arguments": {"path": "a.rs"}, "content": []}),
+            evidence: None, timestamp_ms: 2,
+        }).unwrap();
+        tree.handle_message(AgentMessage::TurnCompleted { branch_id: cand.clone() }).unwrap();
+
+        assert_eq!(tree.model_output_boundary(&tree.branches[&cand]), Some("op"));
+
+        let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+        let validation = actions.operations.iter().find_map(|(id, op)| {
+            matches!(op, ControlOperation::Validate(b) if b == &cand).then_some(*id)
+        }).unwrap();
+        let model_output = if with_prefix {
+            json!({"kind": "tool_calls", "tool_calls": [{"name": "edit", "arguments": {"path": "a.rs"}}]})
+        } else {
+            json!({"kind": "text", "text": "Repaired answer"})
+        };
+        let part = PartialDisposition {
+            results: if with_prefix {
+                vec![NotifiedResult { id: "step-1".into(), files: vec![], notification: "kept".into() }]
+            } else {
+                vec![]
+            },
+            reuse: None,
+            model_output: Some(model_output.clone()),
+        };
+        let mut out_commands = Vec::new();
+        let step = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+            compatible: false,
+            verdict: "incompatible".into(),
+            validated_at_ms: Some(3),
+            validation_duration_ms: None,
+            intent: DispositionIntent::Salvage(part),
+            audit: None,
+        }))).unwrap();
+        out_commands.extend(step.commands);
+
+        if with_prefix {
+            let (prep1, gen1) = out_commands.iter().find_map(|c| match c {
+                AgentCommand::PrepareAcceptance { command_id, generation, target_suspended: false, .. } => Some((command_id.clone(), *generation)),
+                _ => None,
+            }).expect("j >= 1 must prepare acceptance");
+            let cmds = tree.handle_message(AgentMessage::CommandResult {
+                branch_id: cand.clone(), command_id: prep1, operation: CommandOperation::PrepareAcceptance,
+                operation_id: None, status: CommandStatus::Applied, reason: None, generation: gen1,
+            }).unwrap();
+            assert!(cmds.is_empty());
+            let step = tree.progress(&RuntimeCapabilities::default()).unwrap();
+            let suspend_op = step.operations.iter().find_map(|(id, op)| {
+                matches!(op, ControlOperation::SuspendAcceptance(_)).then_some(*id)
+            }).unwrap();
+            let step = tree.complete_work(suspend_op, Ok(ControlResult::Completed)).unwrap();
+            let (prep2, gen2) = step.commands.iter().find_map(|c| match c {
+                AgentCommand::PrepareAcceptance { command_id, generation, target_suspended: true, .. } => Some((command_id.clone(), *generation)),
+                _ => None,
+            }).unwrap();
+            tree.handle_message(AgentMessage::CommandResult {
+                branch_id: cand.clone(), command_id: prep2, operation: CommandOperation::PrepareAcceptance,
+                operation_id: None, status: CommandStatus::Applied, reason: None, generation: gen2,
+            }).unwrap();
+            let step = tree.progress(&RuntimeCapabilities::default()).unwrap();
+            let accept_op = step.operations.iter().find_map(|(id, op)| {
+                matches!(op, ControlOperation::Promote(..)).then_some(*id)
+            }).unwrap();
+            let step = tree.complete_work(
+                accept_op,
+                Ok(ControlResult::Acceptance(Some(Acceptance::PartResults { results: vec!["step-1".into()] }), None, None)),
+            ).unwrap();
+            let (promote_id, gen3) = step.commands.iter().find_map(|c| match c {
+                AgentCommand::Promote { command_id, generation, part: true, .. } => Some((command_id.clone(), *generation)),
+                _ => None,
+            }).unwrap();
+            out_commands = tree.handle_message(AgentMessage::CommandResult {
+                branch_id: cand.clone(), command_id: promote_id, operation: CommandOperation::Promote,
+                operation_id: None, status: CommandStatus::Applied, reason: None, generation: gen3,
+            }).unwrap();
+            assert!(out_commands.iter().any(|c| matches!(c, AgentCommand::CancelAcceptance { branch_id, .. } if branch_id == "authority")));
+        } else {
+            assert!(!out_commands.iter().any(|c| matches!(c, AgentCommand::PrepareAcceptance { .. })));
+        }
+
+        assert!(out_commands.iter().any(|c| matches!(
+            c,
+            AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(v), .. }
+            if branch_id == "authority" && operation_id == "op"
+                && v["phase"] == "reuse_model_output" && v["model_output"] == model_output
+        )));
+        assert!(out_commands.iter().any(|c| matches!(c, AgentCommand::Discard { branch_id, .. } if branch_id == &sibling)));
+        assert!(tree.chances["chance-1"].wait.is_none());
+
+        let after = tree.progress(&RuntimeCapabilities::default()).unwrap();
+        assert!(
+            !after.commands.iter().any(|c| matches!(
+                c,
+                AgentCommand::ResolvePending { outcome: Some(v), .. } if v["phase"] == "execute"
+            )),
+            "must not fall back to authorize_authority after model_output salvage"
+        );
+    }
+}
+
+#[test]
+fn model_output_boundary_rejects_fetched_model_and_tool_chances() {
+    use crate::control_plane::gateway::agent::protocol::ActionKind;
+    use crate::control_plane::policy::{Launch, LaunchMode};
+
+    for (kind, mode) in [
+        (ActionKind::ToolExecution, LaunchMode::Lazy),
+        (ActionKind::ModelInference, LaunchMode::Eager),
+    ] {
+        let (mut tree, _root) = task();
+        tree.bind_local_policy("test-policy", [("default".into(), Launch::Builtin(mode))].into());
+        let mut msg = waiting();
+        if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut msg {
+            *action_kind = kind;
+        }
+        tree.speculative_admission(msg).unwrap();
+        tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
+        let AgentCommand::StartCandidate { branch_id: cand, .. } = (if kind == ActionKind::ModelInference {
+            tree.create_candidate("chance-1", &json!({"model": "draft"})).unwrap()
+        } else {
+            tree.start_candidate("chance-1", json!("guess")).unwrap()
+        }) else { unreachable!() };
+        tree.bind_environment(&cand, "env-cand".into()).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: cand.clone() }).unwrap();
+        if mode == LaunchMode::Eager {
+            let _ = tree.progress(&RuntimeCapabilities::default()).unwrap();
+            assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Fetching);
+        }
+        assert_eq!(tree.model_output_boundary(&tree.branches[&cand]), None);
+    }
+}
