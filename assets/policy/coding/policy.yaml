@@ -48,12 +48,12 @@ rules:
       file: decisions.py
       function: match_proposal
       outcome: tool_output
-      inputs: [context.candidate_results, context.authority_suffix]
+      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
     dispose:
       file: decisions.py
       function: dispose
       history: {mode: transcript_tail, max_entries: 30}
-      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix]
+      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:
         max_batch_chars: 24000
   - name: bash_verification
@@ -86,11 +86,11 @@ rules:
       file: decisions.py
       function: match_proposal
       outcome: tool_output
-      inputs: [context.candidate_results, context.authority_suffix]
+      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
     dispose:
       file: decisions.py
       function: dispose
       history: {mode: transcript_tail, max_entries: 30}
-      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix]
+      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:
         max_batch_chars: 24000
