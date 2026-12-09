@@ -112,10 +112,20 @@ pub(super) struct MidInferenceAdmitInput {
 pub(super) struct DispositionInput {
     matching: Option<MatchInput>,
     dispose: PolicyInput,
+    overlap_check: Option<OverlapCheck>,
     allow_promote: bool,
     initial_workspace: bool,
     results: BTreeMap<String, ResultMetadata>,
     tool_reuse: Option<(String, HashSet<String>)>,
+}
+
+pub(super) struct OverlapCheck {
+    target_environment_id: String,
+    source_environment_id: String,
+    files: Vec<String>,
+    dirs: Vec<String>,
+    attach_to_match: bool,
+    attach_to_dispose: bool,
 }
 
 struct MatchInput {
@@ -331,10 +341,39 @@ impl SpeculationCoordinator {
                 self.perform_evaluation(engine, policy, input)
                     .map_err(|error| error.to_string())
             }
-            Disposition(input) => self
-                .perform_disposition(policy, engine, *input)
-                .map(ControlResult::Validation)
-                .map_err(|error| error.to_string()),
+            Disposition(mut input) => {
+                if let Some(check) = input.overlap_check.take() {
+                    if let Ok(result) = super::execution::runtime_call(
+                        runtime,
+                        &check.target_environment_id,
+                        Operation::ComparePaths {
+                            source_environment_id: check.source_environment_id,
+                            files: check.files,
+                            dirs: check.dirs,
+                        },
+                    ) && let Some(comp) = result
+                        .filesystem
+                        .and_then(|fs| fs.path_comparison)
+                        .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
+                    {
+                        let value = json!({
+                            "files": comp.unchanged_files,
+                            "dirs": comp.unchanged_dirs,
+                        });
+                        if check.attach_to_match
+                            && let Some(matching) = input.matching.as_mut()
+                        {
+                            matching.input.data["context"]["unchanged_overlaps"] = value.clone();
+                        }
+                        if check.attach_to_dispose {
+                            input.dispose.data["context"]["unchanged_overlaps"] = value;
+                        }
+                    }
+                }
+                self.perform_disposition(policy, engine, *input)
+                    .map(ControlResult::Validation)
+                    .map_err(|error| error.to_string())
+            }
         }
     }
 
@@ -1520,9 +1559,19 @@ impl SpeculationCoordinator {
                     .collect(),
             )
         });
+        let overlap_check = build_overlap_check(
+            policy,
+            tree,
+            branch,
+            parent,
+            chance_id,
+            rule_name,
+            resolution.is_none(),
+        );
         Ok(DispositionInput {
             matching,
             dispose,
+            overlap_check,
             allow_promote: branch.allow_promote,
             initial_workspace: proposal.environment_base == EnvironmentBase::Initial,
             results,
@@ -1539,6 +1588,7 @@ impl SpeculationCoordinator {
         let DispositionInput {
             matching,
             mut dispose,
+            overlap_check: _,
             allow_promote,
             initial_workspace,
             results,
@@ -2056,4 +2106,102 @@ fn parse_admit_result(result: &Value) -> (bool, Option<u64>) {
     let admitted = result["admit"].as_bool().unwrap_or(false);
     let recheck_after_ms = result.get("recheck_after_ms").and_then(Value::as_u64);
     (admitted, recheck_after_ms)
+}
+
+fn compute_overlap_paths(
+    read_paths: &std::collections::BTreeSet<String>,
+    dir_listings: &std::collections::BTreeSet<String>,
+    authority_writes: &[&str],
+) -> (Vec<String>, Vec<String>) {
+    let mut files = std::collections::BTreeSet::new();
+    let mut dirs = std::collections::BTreeSet::new();
+    for &write in authority_writes {
+        if !write.ends_with('/') && read_paths.contains(write) {
+            files.insert(write.to_owned());
+        }
+        if let Some(parent) = std::path::Path::new(write)
+            .parent()
+            .and_then(|p| p.to_str())
+            && dir_listings.contains(parent)
+        {
+            dirs.insert(parent.to_owned());
+        }
+    }
+    (files.into_iter().collect(), dirs.into_iter().collect())
+}
+
+fn build_overlap_check(
+    policy: &CompiledPolicy,
+    tree: &SpeculativeTree,
+    branch: &crate::control_plane::speculative_tree::BranchRecord,
+    parent: Option<&str>,
+    chance_id: Option<&str>,
+    rule_name: Option<&str>,
+    has_matching: bool,
+) -> Option<OverlapCheck> {
+    let attach_to_match = has_matching
+        && policy
+            .active_context_fields(Decision::Match, rule_name)
+            .contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
+    let attach_to_dispose = policy
+        .active_context_fields(Decision::Dispose, rule_name)
+        .contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
+    if !attach_to_match && !attach_to_dispose {
+        return None;
+    }
+    let (read_paths, dir_listings) = branch.progress.action_reads()?;
+    let target_env = parent
+        .and_then(|id| tree.branches.get(id))
+        .and_then(|b| b.environment_id.as_deref())?;
+    let source_env = branch.environment_id.as_deref()?;
+    let suffix = super::context::extract_authority_suffix(tree, chance_id, parent);
+    let write_entries = suffix["action_writes"]["paths"].as_array()?;
+    let writes: Vec<&str> = write_entries.iter().filter_map(|v| v.as_str()).collect();
+    let (files, dirs) = compute_overlap_paths(read_paths, dir_listings, &writes);
+    if files.is_empty() && dirs.is_empty() {
+        return None;
+    }
+    Some(OverlapCheck {
+        target_environment_id: target_env.to_owned(),
+        source_environment_id: source_env.to_owned(),
+        files,
+        dirs,
+        attach_to_match,
+        attach_to_dispose,
+    })
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::compute_overlap_paths;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn separates_exact_file_and_direct_dir_overlaps() {
+        let read_paths: BTreeSet<String> = [
+            "/workspace/src/foo.py",
+            "/workspace/vendor/",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let dir_listings: BTreeSet<String> = ["/workspace/src", "/workspace"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+
+        let (files, dirs) = compute_overlap_paths(
+            &read_paths,
+            &dir_listings,
+            &[
+                "/workspace/src/foo.py",
+                "/workspace/src/bar.py",
+                "/workspace/vendor/dep.py",
+                "/workspace/other/x.py",
+            ],
+        );
+        assert_eq!(files, vec!["/workspace/src/foo.py"]);
+        // /workspace/src is direct parent of foo.py & bar.py; /workspace is NOT direct parent of any write.
+        assert_eq!(dirs, vec!["/workspace/src"]);
+    }
 }

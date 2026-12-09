@@ -257,6 +257,13 @@ pub enum Operation {
     },
     MarkEnvironment { mark_id: String },
     ReleaseMark { mark_id: String },
+    ComparePaths {
+        source_environment_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dirs: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -371,6 +378,16 @@ pub struct FilesystemResult {
     pub confirmation: FilesystemConfirmation,
     #[serde(default)]
     pub conflicts: Vec<FilesystemConflict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path_comparison: Option<PathComparison>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PathComparison {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchanged_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unchanged_dirs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

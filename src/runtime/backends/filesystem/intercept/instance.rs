@@ -555,11 +555,16 @@ impl Command<'_> {
                 message.meta["action_writes"] = json!({"paths": command.writes.paths().collect::<Vec<_>>(), "truncated": command.writes.truncated || state.dropped != 0 || !drained});
             }
             if self.record_reads {
-                message.meta["action_reads"] = json!({
-                    "paths": command.reads.paths().collect::<Vec<_>>(),
+                let dir_listings = command.reads.dir_listings();
+                let mut reads_json = json!({
+                    "paths": command.reads.paths(),
                     "truncated": command.reads.truncated || state.reads_dropped != 0 || !drained,
                     "dropped": state.reads_dropped,
                 });
+                if !dir_listings.is_empty() {
+                    reads_json["dir_listings"] = json!(dir_listings);
+                }
+                message.meta["action_reads"] = reads_json;
             }
         }
         maps.remove_command(self.key)?;

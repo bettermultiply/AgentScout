@@ -240,6 +240,24 @@ impl Shared {
                     Err(error) => self.backend_error(request, environment_id, error),
                 }
             }
+            Operation::ComparePaths {
+                source_environment_id,
+                files,
+                dirs,
+            } => match self
+                .runtime
+                .compare_paths(&context, source_environment_id, files, dirs)
+            {
+                Ok(comparison) => {
+                    let mut response = self.success(request, state, can_accept(state));
+                    response.filesystem = Some(crate::protocol::contract::FilesystemResult {
+                        path_comparison: Some(comparison),
+                        ..Default::default()
+                    });
+                    response
+                }
+                Err(error) => self.backend_error(request, environment_id, error),
+            },
         }
     }
 

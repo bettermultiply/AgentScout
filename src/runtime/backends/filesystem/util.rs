@@ -360,3 +360,33 @@ mod tests {
         );
     }
 }
+
+pub(crate) fn is_cache_noise_path(path: &Path) -> bool {
+    let mut prev_git = false;
+    for component in path.components() {
+        let Component::Normal(segment) = component else {
+            prev_git = false;
+            continue;
+        };
+        let Some(name) = segment.to_str() else {
+            prev_git = false;
+            continue;
+        };
+        if matches!(
+            name,
+            "__pycache__"
+                | ".pytest_cache"
+                | ".mypy_cache"
+                | ".ruff_cache"
+                | ".tox"
+                | ".nox"
+        ) {
+            return true;
+        }
+        if prev_git && matches!(name, "objects" | "logs") {
+            return true;
+        }
+        prev_git = name == ".git";
+    }
+    false
+}
