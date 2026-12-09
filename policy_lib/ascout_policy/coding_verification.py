@@ -139,7 +139,9 @@ def _authority_has_unverified_edits(history, workspace):
                    for check in checks)
 
 
-def _unverified_edit_verifications(actions, history, workspace, outcome=None):
+def _unverified_edit_verifications(actions, history, workspace, outcome=None, *, freshness=None):
+    from ascout_policy.freshness import FRESH, TAINTED
+
     if isinstance(outcome, dict) and any(
             _mutation({'tool_name': call.get('name'), 'arguments': call.get('arguments'),
                        'status': 'succeeded'}, workspace)
@@ -155,7 +157,12 @@ def _unverified_edit_verifications(actions, history, workspace, outcome=None):
         return []
     preserved = []
     for entry in actions:
-        if not (_completed_verification(entry, workspace) and _started_after(entry, edited)):
+        if not _completed_verification(entry, workspace):
+            continue
+        status = freshness.status(entry.get('action_id')) if freshness and freshness.available else None
+        if status == TAINTED:
+            continue
+        if status != FRESH and not _started_after(entry, edited):
             continue
         command = entry['arguments']['command']
         if any(_covers_verification(check, command, workspace) for check in covered):
@@ -617,6 +624,8 @@ def _authority_run_history(history, observations):
 
 
 def _deliverable_results(context, candidate, config, *, outcome=None, references=True):
+    from ascout_policy.freshness import evaluate_action_freshness
+
     actions = [entry for entry in context.get('candidate_results', []) if entry.get('tool_name')]
     if not actions:
         return []
@@ -624,14 +633,18 @@ def _deliverable_results(context, candidate, config, *, outcome=None, references
     observations = context.get('authority_observations')
     history = _with_delivered_results(
         _authority_run_history(context.get('history') or [], observations), context)
-    preserved = _unverified_edit_verifications(actions, history, workspace, outcome=outcome)
+    freshness = evaluate_action_freshness(actions, context)
+    preserved = _unverified_edit_verifications(actions, history, workspace, outcome=outcome, freshness=freshness)
     yielded = set(candidate.get('yielded_action_ids') or [])
     experiment, experiment_ids = _fixture_experiment(actions, candidate, observations or [], workspace)
     last_edit = next((entry.get('timestamp_ms') for entry in reversed(history)
                       if _mutation(entry, workspace)), None)
-    safe = _safe_results([entry for entry in _readonly_results(
+    readonly = _readonly_results(
         actions, workspace, observations if observations is not None else history,
         authority_after=last_edit, authority_summaries=observations is None)
+    if freshness.available:
+        readonly = [entry for entry in readonly if not freshness.is_tainted(entry.get('action_id'))]
+    safe = _safe_results([entry for entry in readonly
         if entry['action_id'] not in experiment_ids] + preserved, config, yielded)
     if experiment:
         safe.append(experiment)

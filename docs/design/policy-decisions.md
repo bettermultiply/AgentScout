@@ -34,7 +34,7 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
 
 - `context.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
 - `context.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。已写文件路径使用沙箱内规范化绝对路径。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
-- `context.action_reads` 结构与 `context.action_writes` 对称，包含 `by_action`、`paths` 和 `truncated`。文件路径使用沙箱内规范化绝对路径，目录读取与自动折叠后的目录前缀以单个 `/` 结尾（根目录为 `"/"`）。无内核拦截能力或事件丢失/超限时标记 `truncated: true`。
+- `context.action_reads` 结构与 `context.action_writes` 对称，包含 `by_action`、`paths`、`dir_listings`（可选，空时省略）和 `truncated`。`paths` 中不带尾 `/` 的路径表示精确文件读取，以单个 `/` 结尾的路径（根目录为 `"/"`）表示自动折叠后的目录子树前缀（匹配该前缀下的任意路径）；`dir_listings` 为不带尾 `/`（根目录为 `"/"`）的目录路径列表，表示该动作列举了对应目录的直接子项（仅当写路径的直接父目录等于该目录时冲突，与 `paths` 中带尾 `/` 的折叠子树前缀区分）。无内核拦截能力或事件丢失/超限时标记 `truncated: true`。
 
 ### 统一决策输入与共享 `context` 模型
 
@@ -53,6 +53,7 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
   - `context.history`（开放给 `admit.check` / `predict` / `effect` / `match` / `dispose`）：分支对话与动作尾部历史（支持独立配置 `history: {mode: transcript_tail, max_entries}`）。
   - `context.scheduling`（`select` / `rebalance` 默认提供，`predict` / `launch` 按需开放）：全局调度视图。
   - 细粒度进度与运行指标（`context.hook_count`、`context.active_time`、`context.resource_counters`、`context.result_facts`、`context.semantic_facts`、`context.action_counts`、`context.action_writes`、`context.action_reads`、`context.action_net_accesses`；其中 `context.action_writes` 与 `context.action_reads` 亦开放给 `match` / `dispose` 读取候选分支数据）。
+  - `context.unchanged_overlaps`（开放给 `match` / `dispose`）：仅在 Policy 声明且候选读集合与权威后缀写集合存在路径交集时，由控制面惰性触发 `ComparePaths` 填充的只读对象 `{"files": [...], "dirs": [...]}`，分别列出虽有路径交集但内容未变化的文件路径与直接子项列表未变化的目录路径。
   - 在途模型推理观测（开放给 `admit.check` / `predict`）：`context.in_flight_inference`（轻量指标：`action_id`、`elapsed_ms`、`output_chars`、`output_tokens`、`approx_tokens`）与 `context.in_flight_content`（带 `truncated` 标记的在途流式内容）；在推理尚未启动的 `BeforeAction` 边界（$t=0$）返回 `null`，推理途中唤醒与 `predict` 时返回同一时刻快照。
   - 模型累计消耗（开放给 `admit.check` / `select` / `rebalance` / `extent` / `predict` / `launch`）：`context.model_usage` 返回 `{"branch": UsageTotals, "tree": {"total", "authority", "speculative", "policy", "speculative_discarded"}}`；其中 `total = authority + speculative + policy`，`speculative_discarded` 为 `speculative` 中已进入 `Discarded` 分支的子集，每项 `UsageTotals` 含 `calls`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`、`cost_usd`、`cost_missing_calls`（`rebalance` 活跃/暂停候选与 `context.scheduling.active_branches` 复用同一 `usage` 子对象）。
 
