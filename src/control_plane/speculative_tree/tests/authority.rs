@@ -122,13 +122,13 @@ fn held_model_draft_is_validated_only_once_execution_stops() {
         assert_eq!(tree.branches[candidate].status, BranchStatus::Finished);
         assert!(!tree.candidate_due(candidate));
         assert!(tree.progress(&caps).unwrap().operations.iter()
-            .all(|(_, work)| !matches!(work, ControlOperation::Validate(_))));
+            .all(|(_, work)| !matches!(work, ControlOperation::Match(_))));
         tree.handle_message(match reason {
             Some(reason) => AgentMessage::BranchSuspended { branch_id: candidate.clone(), reason, detail: None },
             None => AgentMessage::TurnCompleted { branch_id: candidate.clone() },
         }).unwrap();
         assert!(tree.progress(&caps).unwrap().operations.iter()
-            .any(|(_, work)| matches!(work, ControlOperation::Validate(id) if id == candidate)));
+            .any(|(_, work)| matches!(work, ControlOperation::Match(id) if id == candidate)));
     }
 }
 
@@ -353,10 +353,10 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
                 )])),
             )
             .unwrap();
-        let (dispose, _) = preempt.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, reason) if reason == "preempted")).unwrap();
+        let (dispose, _) = preempt.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|(_, r)| r.as_deref() == Some("preempted")))).unwrap();
         tree.complete_work(
             *dispose,
-            Ok(ControlResult::Validation(ValidationOutcome {
+            Ok(single_dispose(&candidates[0], ValidationOutcome {
                 compatible: false,
                 verdict: "incompatible".into(),
                 validated_at_ms: None, validation_duration_ms: None,
@@ -421,14 +421,14 @@ fn pure_discard_releases_wait_once_before_discard_receipt() {
     tree.chance_mut(&chance).unwrap().tool_continuation_pending = true;
     let mut scheduled = ControlActions::default();
     tree.schedule(
-        ControlOperation::Dispose(candidate.clone(), "mismatch".into()),
+        ControlOperation::Dispose(chance.clone(), vec![(candidate.clone(), Some("mismatch".into()))]),
         &mut scheduled,
     );
     let validation = scheduled
         .operations
         .into_iter()
         .find_map(|(id, operation)| {
-            matches!(operation, ControlOperation::Dispose(branch, _) if branch == candidate)
+            matches!(operation, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &candidate))
                 .then_some(id)
         })
         .unwrap();
@@ -436,7 +436,7 @@ fn pure_discard_releases_wait_once_before_discard_receipt() {
     let actions = tree
         .complete_work(
             validation,
-            Ok(ControlResult::Validation(ValidationOutcome {
+            Ok(single_dispose(&candidate, ValidationOutcome {
                 compatible: false,
                 verdict: "mismatch".into(),
                 validated_at_ms: Some(1), validation_duration_ms: None,
@@ -523,8 +523,19 @@ fn model_result_does_not_wait_for_notification_only_candidates() {
         if let Some(sibling) = sibling {
             assert_eq!(releases(&commands), 0, "a replacement is still possible");
             let (id, _) = operations.into_iter().find(|(_, work)|
-                matches!(work, ControlOperation::Validate(branch) if branch == &sibling)).unwrap();
-            commands.extend(tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
+                matches!(work, ControlOperation::Match(branch) if branch == &sibling)).unwrap();
+            tree.complete_work(id, Ok(ControlResult::Match(MatchOutcome {
+                verdict: "incompatible".into(),
+                details: Value::Null,
+                audit: None,
+                validated_at_ms: None,
+                validation_duration_ms: None,
+            }))).unwrap();
+            let next = tree.progress(&capabilities).unwrap();
+            commands.extend(next.commands);
+            let (dispose_id, _) = next.operations.into_iter().find(|(_, work)|
+                matches!(work, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &sibling))).unwrap();
+            commands.extend(tree.complete_work(dispose_id, Ok(single_dispose(&sibling, ValidationOutcome {
                 compatible: false,
                 verdict: "incompatible".into(),
                 validated_at_ms: None, validation_duration_ms: None,
@@ -552,8 +563,8 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
         }).unwrap();
         // The earlier, running snapshot has already returned an empty Yield.
         let mut scheduled = ControlActions::default();
-        tree.schedule(ControlOperation::Dispose(baseline.clone(), "rejected".into()), &mut scheduled);
-        let early = tree.complete_work(scheduled.operations[0].0, Ok(ControlResult::Validation(ValidationOutcome {
+        tree.schedule(ControlOperation::Dispose("chance-1".into(), vec![(baseline.clone(), Some("rejected".into()))]), &mut scheduled);
+        let early = tree.complete_work(scheduled.operations[0].0, Ok(single_dispose(&baseline, ValidationOutcome {
             compatible: false,
             verdict: "indeterminate".into(),
             validated_at_ms: None, validation_duration_ms: None,
@@ -568,9 +579,9 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
         }).unwrap();
         let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
         let (id, _) = actions.operations.into_iter().find(|(_, work)|
-            matches!(work, ControlOperation::Dispose(branch, _) if branch == &baseline))
+            matches!(work, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &baseline)))
             .unwrap_or_else(|| panic!("stopped candidate was not disposed: extent_reached={extent_reached}"));
-        let delivery = tree.complete_work(id, Ok(ControlResult::Validation(ValidationOutcome {
+        let delivery = tree.complete_work(id, Ok(single_dispose(&baseline, ValidationOutcome {
             compatible: false,
             verdict: "indeterminate".into(),
             validated_at_ms: None, validation_duration_ms: None,
@@ -937,4 +948,148 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
     assert_eq!(model["recent_count"], 1);
     assert_eq!(model["recent_failures"], 1);
     assert_eq!(model["p50_ms"], 1800);
+}
+
+#[test]
+fn concurrent_match_and_gather_all_waits_for_all_siblings_before_cohort_dispose() {
+    let mut tree = selection_tree();
+    tree.dispose_gather.insert("default".into(), crate::control_plane::policy::DisposeGather::All);
+    let chance = tree
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
+        .unwrap();
+    let AgentCommand::StartCandidate { branch_id: c1, .. } = tree.start_candidate(&chance, json!("g1")).unwrap() else { unreachable!() };
+    let AgentCommand::StartCandidate { branch_id: c2, .. } = tree.start_candidate(&chance, json!("g2")).unwrap() else { unreachable!() };
+    for c in [&c1, &c2] {
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: c.clone() }).unwrap();
+    }
+    tree.record_authority_outcome(&chance, json!("real"), None).unwrap();
+
+    let caps = RuntimeCapabilities::default();
+    let actions = tree.progress(&caps).unwrap();
+    let matches: Vec<(u64, String)> = actions.operations.into_iter().filter_map(|(id, op)| match op {
+        ControlOperation::Match(b) => Some((id, b)),
+        _ => None,
+    }).collect();
+    assert_eq!(matches.len(), 2, "both siblings must be matched concurrently");
+    assert!(matches.iter().any(|(_, b)| b == &c1) && matches.iter().any(|(_, b)| b == &c2));
+
+    // Complete only c1's match; gather=all must wait for c2 before scheduling Dispose.
+    let (m1, _) = matches.iter().find(|(_, b)| b == &c1).unwrap();
+    let (m2, _) = matches.iter().find(|(_, b)| b == &c2).unwrap();
+    tree.complete_work(*m1, Ok(ControlResult::Match(MatchOutcome {
+        verdict: "compatible".into(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
+    }))).unwrap();
+    let mid = tree.progress(&caps).unwrap();
+    assert!(!mid.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Dispose(..))),
+        "gather=all must not schedule Dispose while sibling Match is in flight");
+
+    // Complete c2's match; now a single cohort Dispose is scheduled with both candidates.
+    tree.complete_work(*m2, Ok(ControlResult::Match(MatchOutcome {
+        verdict: "compatible".into(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
+    }))).unwrap();
+    let ready = tree.progress(&caps).unwrap();
+    let disposes: Vec<_> = ready.operations.into_iter().filter_map(|(_, op)| match op {
+        ControlOperation::Dispose(cid, entries) => Some((cid, entries)),
+        _ => None,
+    }).collect();
+    assert_eq!(disposes.len(), 1);
+    assert_eq!(disposes[0].0, chance);
+    let ids: Vec<&str> = disposes[0].1.iter().map(|(b, _)| b.as_str()).collect();
+    assert_eq!(ids.len(), 2);
+    assert!(ids.contains(&c1.as_str()) && ids.contains(&c2.as_str()));
+}
+
+#[test]
+fn promote_executes_first_then_delivers_sibling_notification_salvage_to_post_promote_authority() {
+    let mut tree = selection_tree();
+    tree.dispose_gather.insert("default".into(), crate::control_plane::policy::DisposeGather::All);
+    let chance = tree
+        .admit_chance("authority", "op", "tool", Some("default".into()), json!({}), None, None)
+        .unwrap();
+    let AgentCommand::StartCandidate { branch_id: c1, .. } = tree.start_candidate(&chance, json!("g1")).unwrap() else { unreachable!() };
+    let AgentCommand::StartCandidate { branch_id: c2, .. } = tree.start_candidate(&chance, json!("g2")).unwrap() else { unreachable!() };
+    tree.bind_environment("authority", "env-auth".into()).unwrap();
+    for c in [&c1, &c2] {
+        tree.bind_environment(c, format!("env-{c}")).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: c.clone() }).unwrap();
+    }
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(), branch_id: c2.clone(), action_id: "info".into(),
+        action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({"path":"a.rs"}),
+        semantics: Vec::new(), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(), branch_id: c2.clone(), action_id: "info".into(),
+        action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+        result: json!({"tool_name":"read","arguments":{"path":"a.rs"},"content":"fn a() {}"}),
+        evidence: None, timestamp_ms: 2,
+    }).unwrap();
+    tree.record_authority_outcome(&chance, json!("real"), None).unwrap();
+
+    let caps = RuntimeCapabilities::default();
+    let actions = tree.progress(&caps).unwrap();
+    for (id, op) in actions.operations {
+        if matches!(op, ControlOperation::Match(_)) {
+            tree.complete_work(id, Ok(ControlResult::Match(MatchOutcome {
+                verdict: "compatible".into(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
+            }))).unwrap();
+        }
+    }
+    let actions = tree.progress(&caps).unwrap();
+    let dispose_id = actions.operations.iter().find_map(|(id, op)| {
+        matches!(op, ControlOperation::Dispose(..)).then_some(*id)
+    }).unwrap();
+
+    // Cohort dispose: c1 Promotes, losing sibling c2 delivers notification-only Salvage + Discard.
+    let step = tree.complete_work(dispose_id, Ok(ControlResult::Dispositions(vec![
+        BranchDispositionOutcome {
+            branch_id: c1.clone(),
+            outcome: ValidationOutcome {
+                compatible: true, verdict: "compatible".into(), validated_at_ms: Some(10), validation_duration_ms: None,
+                intent: DispositionIntent::LegacyPromote { notification: None }, audit: None,
+            },
+        },
+        BranchDispositionOutcome {
+            branch_id: c2.clone(),
+            outcome: ValidationOutcome {
+                compatible: false, verdict: "incompatible".into(), validated_at_ms: Some(10), validation_duration_ms: None,
+                intent: DispositionIntent::Salvage(partial_disposition(json!({
+                    "results": [{"id": "info", "files": [], "notification": "sibling finding"}]
+                }))),
+                audit: None,
+            },
+        },
+    ]))).unwrap();
+
+    // Before Promote completes, NO notification is sent to the old authority.
+    assert!(!step.commands.iter().any(|cmd| matches!(cmd, AgentCommand::ResolvePending { outcome: Some(o), .. } if o["phase"] == "notify")),
+        "sibling Salvage must not be delivered before Promote completes");
+    let promote_op = step.operations.iter().find_map(|(id, op)| {
+        matches!(op, ControlOperation::Promote(b, _) if b == &c1).then_some(*id)
+    }).expect("Promote operation must be requested first for winner c1");
+    let promoted_cmds = tree.complete_work(promote_op, Ok(ControlResult::Completed)).unwrap().commands;
+    let (promote_cmd_id, generation) = promoted_cmds.iter().find_map(|cmd| match cmd {
+        AgentCommand::Promote { command_id, branch_id, generation, .. } if branch_id == &c1 => Some((command_id.clone(), *generation)),
+        _ => None,
+    }).expect("Agent Promote command must be issued for winner c1");
+
+    // Apply Promote receipt -> authority switches to c1 AND sibling Salvage notification is delivered to c1.
+    let applied = tree.handle_message(AgentMessage::CommandResult {
+        command_id: promote_cmd_id,
+        branch_id: c1.clone(),
+        generation,
+        operation_id: None,
+        operation: crate::control_plane::gateway::agent::protocol::CommandOperation::Promote,
+        status: crate::control_plane::gateway::agent::protocol::CommandStatus::Applied,
+        reason: None,
+    }).unwrap();
+
+    assert_eq!(tree.authority_branch_id.as_deref(), Some(c1.as_str()));
+    assert_eq!(tree.branches[&c2].status, BranchStatus::Discarded);
+    assert!(applied.iter().any(|cmd| matches!(cmd,
+        AgentCommand::ResolvePending { branch_id, outcome: Some(o), .. }
+            if branch_id == &c1 && o["phase"] == "notify" && o["results"][0]["notification"] == "sibling finding"
+    )), "sibling Salvage must be delivered to post-Promote authority {c1}: {applied:?}");
+    assert_eq!(tree.branches[&c1].yielded_results.len(), 1);
+    assert_eq!(tree.branches[&c1].yielded_results[0]["source_branch_id"], c2);
 }

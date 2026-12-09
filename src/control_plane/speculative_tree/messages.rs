@@ -964,6 +964,7 @@ impl SpeculativeTree {
         branch: &str,
         reason: &str,
     ) -> io::Result<Vec<AgentCommand>> {
+        self.pending_post_promote.remove(branch);
         let suspended = self.pending_acceptance.take().is_some_and(|pending| matches!(pending.stage, AcceptanceStage::Preparing { .. }));
         let authority_branch_id = self.chance_parent(self.branch(branch)?)
             .ok_or_else(|| invalid_input("missing acceptance parent"))?.to_owned();
@@ -1251,7 +1252,7 @@ impl SpeculativeTree {
         }
         self.change_status(winner, status, "Full acceptance applied within speculative parent")?;
         self.transcripts.materialize(winner);
-        self.retire_acceptance_parent(winner, parent)
+        self.retire_acceptance_parent(winner, parent, &std::collections::HashSet::new())
     }
 
     fn apply_promote(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
@@ -1273,16 +1274,89 @@ impl SpeculativeTree {
             self.finish_task();
         }
         self.record_accepted_chance(branch_id, "Promotion applied")?;
-        self.retire_acceptance_parent(branch_id, &old_authority)
+        let followups = self.pending_post_promote.remove(branch_id).unwrap_or_default();
+        let keep_siblings: std::collections::HashSet<String> = followups
+            .iter()
+            .filter(|f| f.keep_candidate)
+            .map(|f| f.branch_id.clone())
+            .collect();
+        let mut commands = self.retire_acceptance_parent(branch_id, &old_authority, &keep_siblings)?;
+        if !followups.is_empty() {
+            let operation_id = self
+                .branch(branch_id)?
+                .chance_id
+                .as_deref()
+                .and_then(|cid| self.chances.get(cid))
+                .map(|c| c.operation_id.clone())
+                .unwrap_or_default();
+            for followup in followups {
+                let mut references = Vec::new();
+                if let Ok(sibling) = self.branch(&followup.branch_id) {
+                    for result in &followup.part.results {
+                        if let Some(fact) = sibling.action_facts.get(result.id.as_str())
+                            && let Some(output) = fact.result.as_ref()
+                        {
+                            let reference = serde_json::json!({
+                                "tool_name": output["tool_name"],
+                                "arguments": output["arguments"],
+                                "action_id": result.id,
+                                "status": fact.status,
+                                "result": output,
+                                "started_at_ms": fact.started_at_ms,
+                                "timestamp_ms": fact.timestamp_ms,
+                                "source_branch_id": followup.branch_id,
+                                "notification": result.notification,
+                            });
+                            references.push(reference);
+                        }
+                    }
+                }
+                if !followup.part.results.is_empty() {
+                    commands.push(self.resolve_pending(
+                        branch_id,
+                        &operation_id,
+                        serde_json::json!({
+                            "phase": "notify",
+                            "results": followup.part.results,
+                            "yield_candidate": followup.keep_candidate.then_some(&followup.branch_id),
+                        }),
+                    )?);
+                }
+                self.record_policy_deliveries(&followup.branch_id, branch_id, references.iter());
+                if !references.is_empty() {
+                    self.branch_mut(branch_id)?.yielded_results.extend(references);
+                }
+                if followup.keep_candidate
+                    && let Ok(sibling) = self.branch_mut(&followup.branch_id)
+                {
+                    sibling.allow_promote = false;
+                    sibling.yielded = true;
+                    sibling.reattached = true;
+                    for result in &followup.part.results {
+                        sibling.yielded_action_ids.insert(result.id.clone());
+                    }
+                }
+            }
+        }
+        Ok(commands)
     }
 
-    fn retire_acceptance_parent(&mut self, winner: &str, parent: &str) -> io::Result<Vec<AgentCommand>> {
+    fn retire_acceptance_parent(
+        &mut self,
+        winner: &str,
+        parent: &str,
+        keep_siblings: &std::collections::HashSet<String>,
+    ) -> io::Result<Vec<AgentCommand>> {
         self.change_status(parent, BranchStatus::Discarded, "Parent continuation replaced")?;
         let mut commands = vec![self.make_discard_command(parent)?];
         let obsolete: Vec<_> = self
             .pending_candidates()
             .into_iter()
-            .filter(|id| id != winner && self.chance_parent(&self.branches[id]) == Some(parent))
+            .filter(|id| {
+                id != winner
+                    && !keep_siblings.contains(id)
+                    && self.chance_parent(&self.branches[id]) == Some(parent)
+            })
             .collect();
         for id in obsolete {
             if self.pending_candidates().contains(&id) {

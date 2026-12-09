@@ -29,8 +29,8 @@ use crate::control_plane::policy::{Launch, LaunchMode};
 
 use acceptance::{AcceptanceStage, PendingAcceptance};
 pub use acceptance::{
-    AcceptanceKind, AcceptanceRequest, DispositionIntent, NotifiedResult, PartialDisposition,
-    Promotion, ToolReuse,
+    AcceptanceKind, AcceptanceRequest, BranchDispositionOutcome, DispositionIntent, MatchOutcome,
+    NotifiedResult, PartialDisposition, PostPromoteFollowup, Promotion, ToolReuse,
     ValidationOutcome, ValidationVerdict,
 };
 
@@ -291,6 +291,8 @@ pub struct BranchRecord {
     pub(crate) yield_boundary_results: Option<BTreeSet<String>>,
     #[serde(skip)]
     deferred_validation: Option<actions::DeferredValidation>,
+    #[serde(skip)]
+    cached_match: Option<actions::CachedMatch>,
     #[serde(skip)]
     pub(crate) extent_disposed: bool,
 }
@@ -643,6 +645,10 @@ pub struct SpeculativeTree {
     select_epoch: Option<u64>,
     #[serde(skip)]
     pub(crate) rebalance_disabled: bool,
+    #[serde(skip)]
+    pub(crate) dispose_gather: BTreeMap<String, crate::control_plane::policy::DisposeGather>,
+    #[serde(skip)]
+    pub(super) pending_post_promote: BTreeMap<String, Vec<PostPromoteFollowup>>,
     rebalance_epoch: Option<u64>,
     #[serde(skip)]
     task: task::TaskLifecycle,
@@ -699,6 +705,8 @@ impl SpeculativeTree {
             epoch: 0,
             select_epoch: None,
             rebalance_disabled: false,
+            dispose_gather: BTreeMap::new(),
+            pending_post_promote: BTreeMap::new(),
             rebalance_epoch: None,
             task: Default::default(),
             next_generation: 1,

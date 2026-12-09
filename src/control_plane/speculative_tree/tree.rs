@@ -239,7 +239,7 @@ impl SpeculativeTree {
             && self.agent_cleanup_confirmed(branch)
             && (branch.execution_state.runtime == RuntimeExecutionState::Cleaned
                 || (branch.environment_id.is_none()
-                    && !self.work_operations().any(|work| work.branch() == Some(id))))
+                    && !self.work_operations().any(|work| work.targets_branch(id))))
         {
             self.change_cleanup_state(id, CleanupState::Done, "Branch resources released")?;
         }
@@ -390,6 +390,7 @@ impl SpeculativeTree {
                 yielded_results: Default::default(),
                 yield_boundary_results: Default::default(),
                 deferred_validation: Default::default(),
+                cached_match: None,
                 extent_disposed: Default::default(),
                 version: 0,
                 prediction_version: 0,

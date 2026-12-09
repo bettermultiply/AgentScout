@@ -100,6 +100,7 @@ impl Prepared {
         self.tree.bind_capabilities(serde_json::to_value(capabilities)?);
         self.tree.bind_local_policy(self.policy.digest(), self.policy.launch_modes());
         self.tree.rebalance_disabled = !self.policy.rebalance_enabled();
+        self.tree.dispose_gather = self.policy.dispose_gathers();
         Ok(())
     }
 

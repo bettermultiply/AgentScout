@@ -108,9 +108,9 @@ def match_verification(predicted, outcome, actions, candidate, workspace, *, mut
             action = actions[0]
             code = verification_exit(action, workspace)
             if code is not None and verification_ran_all_commands(action['arguments']['command'], code == 0):
-                return {'verdict': 'compatible', 'score': 1.0, 'details': {
+                return {'verdict': 'compatible', 'details': {
                     'matched_tool_calls': True, **completed_match.get('details', {})}}
         if not actions and any(covers([active]).get('matched') for active in candidate.get('active_tools') or []):
             return {'verdict': 'indeterminate', 'details': {
-                'wait_for_verification': True, 'audit': 'waiting for matching candidate verification'}}
+                'verification_running': True, 'audit': 'waiting for matching candidate verification'}}
     return {'verdict': 'incompatible'}

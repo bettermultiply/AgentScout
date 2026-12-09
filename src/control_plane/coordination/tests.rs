@@ -2,7 +2,17 @@
 use super::*;
 
 use crate::control_plane::gateway::agent::protocol::{BlockedReason, BranchRole, CommandOperation, CommandStatus};
-use crate::control_plane::speculative_tree::{AuthorityState, ChanceStage, DispositionIntent, ValidationOutcome};
+use crate::control_plane::speculative_tree::{
+    AuthorityState, BranchDispositionOutcome, ChanceStage, DispositionIntent, MatchOutcome,
+    ValidationOutcome,
+};
+
+fn single_dispose(branch_id: &str, outcome: ValidationOutcome) -> ControlResult {
+    ControlResult::Dispositions(vec![BranchDispositionOutcome {
+        branch_id: branch_id.to_owned(),
+        outcome,
+    }])
+}
 use crate::control_plane::gateway::runtime::ControlSession;
 use crate::control_plane::policy::CompiledPolicy;
 use crate::protocol::contract::{
@@ -355,7 +365,7 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                 for (id, work) in std::mem::take(&mut actions.operations) {
                     match work {
                         ControlOperation::Mark(_) => actions.commands.extend(tree.complete_work(id, Ok(ControlResult::Mark(None))).unwrap().commands),
-                        ControlOperation::Validate(ref branch) if branch == &branch_id => validation = Some(id),
+                        ControlOperation::Match(ref branch) if branch == &branch_id => validation = Some(id),
                         ControlOperation::Rebalance => {
                             tree.complete_work(id, Ok(ControlResult::Rebalance(vec![]))).unwrap();
                         }
@@ -369,15 +379,29 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                 assert_eq!(tree.chances["chance-1"].authority, if eager { AuthorityState::Fetching } else { AuthorityState::NotRequested });
                 if eager { tree.record_authority_outcome("chance-1", json!("real"), None).unwrap(); }
                 assert!(tree.candidate_due(&branch_id));
-                let validation = validation.unwrap_or_else(|| {
-                    let mut actions = ControlActions::default();
-                    tree.schedule(ControlOperation::Validate(branch_id.clone()), &mut actions);
-                    actions.operations[0].0
-                });
+                if let Some(match_id) = validation {
+                    tree.complete_work(
+                        match_id,
+                        Ok(ControlResult::Match(MatchOutcome {
+                            verdict: if accepted { "compatible" } else { "incompatible" }.into(),
+                            details: Value::Null,
+                            audit: None,
+                            validated_at_ms: Some(3),
+                            validation_duration_ms: None,
+                        })),
+                    )
+                    .unwrap();
+                }
+                let mut scheduled = ControlActions::default();
+                tree.schedule(
+                    ControlOperation::Dispose("chance-1".into(), vec![(branch_id.clone(), None)]),
+                    &mut scheduled,
+                );
+                let dispose_id = scheduled.operations[0].0;
                 let actions = tree
                     .complete_work(
-                        validation,
-                        Ok(ControlResult::Validation(ValidationOutcome {
+                        dispose_id,
+                        Ok(single_dispose(&branch_id, ValidationOutcome {
                             compatible: accepted,
                             verdict: if accepted {
                                 "compatible"
@@ -868,7 +892,7 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
     tree.record_authority_outcome("chance-1", json!({"payload":"guess"}), None)
         .unwrap();
     let mut actions = ControlActions::default();
-    tree.schedule(ControlOperation::Validate(branch_id.clone()), &mut actions);
+    tree.schedule(ControlOperation::Dispose("chance-1".into(), vec![(branch_id.clone(), None)]), &mut actions);
     let validation = actions.operations[0].0;
     let AgentMessage::SpeculativeAdmissionRequest {
         branch_id: parent,
@@ -896,7 +920,7 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
     let actions = tree
         .complete_work(
             validation,
-            Ok(ControlResult::Validation(ValidationOutcome {
+            Ok(single_dispose(&branch_id, ValidationOutcome {
                 compatible: true,
                 verdict: "compatible".into(),
                 validated_at_ms: Some(123), validation_duration_ms: None,
@@ -934,12 +958,12 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
         tree.record_authority_outcome("chance-1", json!("real result"), None)
             .unwrap();
         let mut actions = ControlActions::default();
-        tree.schedule(ControlOperation::Validate(branch_id.clone()), &mut actions);
+        tree.schedule(ControlOperation::Dispose("chance-1".into(), vec![(branch_id.clone(), None)]), &mut actions);
         let validation = actions.operations.pop().unwrap().0;
         let mut actions = tree
             .complete_work(
                 validation,
-                Ok(ControlResult::Validation(ValidationOutcome {
+                Ok(single_dispose(&branch_id, ValidationOutcome {
                     compatible: true,
                     verdict: "compatible".into(),
                     validated_at_ms: Some(123), validation_duration_ms: None,
@@ -1122,8 +1146,9 @@ def match_proposal(data, *, policy_config, capabilities):
     assert data["evidence"] == {"verifier": "evidence"}
     return {"verdict": "compatible"}
 def dispose(data, *, policy_config, capabilities):
-    assert data["context"]["match"]["verdict"] == "compatible"
-    return {"actions": [{"intent": "Promote", "notification": data["context"]["authority_outcome"]["actual"]}]}
+    entry = data["candidates"][0]
+    assert entry["match"]["verdict"] == "compatible"
+    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote", "notification": data["context"]["authority_outcome"]["actual"]}]}}}
 "#,
     )
     .unwrap();
@@ -1138,7 +1163,9 @@ def dispose(data, *, policy_config, capabilities):
     else {
         unreachable!()
     };
-    let input = SpeculationCoordinator::prepare_disposition(
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
+    tree.record_authority_outcome("chance-1", json!({"actual":"Policy authoritative text"}), Some(json!({"verifier":"evidence"}))).unwrap();
+    let match_input = SpeculationCoordinator::prepare_match(
         &policy,
         &tree,
         &branch_id,
@@ -1146,12 +1173,27 @@ def dispose(data, *, policy_config, capabilities):
         "op",
         &json!({"verifier":"evidence"}),
         &json!({"actual":"Policy authoritative text"}),
-        None,
+    )
+    .unwrap();
+    let match_res = SpeculationCoordinator::default()
+        .perform(&policy, &engine, &NoRuntime, controller::DispatchedOperation::Match(Box::new(match_input)))
+        .unwrap();
+    let mut scheduled = ControlActions::default();
+    tree.schedule(ControlOperation::Match(branch_id.clone()), &mut scheduled);
+    tree.complete_work(scheduled.operations[0].0, Ok(match_res)).unwrap();
+    let dispose_input = SpeculationCoordinator::prepare_dispose(
+        &policy,
+        &tree,
+        "chance-1",
+        &[(branch_id.clone(), None)],
     )
     .unwrap();
     let result = SpeculationCoordinator::default()
-        .perform_disposition(&policy, &engine, input)
-        .unwrap();
+        .perform_cohort_dispose(&policy, &engine, dispose_input)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .outcome;
     assert!(result.compatible);
     assert_eq!(result.verdict.as_str(), "compatible");
     assert_eq!(result.intent, DispositionIntent::Promote {
@@ -1192,8 +1234,9 @@ def match_proposal(data, *, policy_config, capabilities):
     assert data["context"]["unchanged_overlaps"] == {"files": [], "dirs": []}
     return {"verdict": "compatible"}
 def dispose(data, *, policy_config, capabilities):
-    assert data["context"]["unchanged_overlaps"] == {"files": [], "dirs": []}
-    return {"actions": [{"intent": "Promote"}]}
+    entry = data["candidates"][0]
+    assert entry["unchanged_overlaps"] == {"files": [], "dirs": []}
+    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
 "#,
     )
     .unwrap();
@@ -1208,7 +1251,9 @@ def dispose(data, *, policy_config, capabilities):
     else {
         unreachable!()
     };
-    let input = SpeculationCoordinator::prepare_disposition(
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
+    tree.record_authority_outcome("chance-1", json!({"actual":"Policy authoritative text"}), Some(json!({"verifier":"evidence"}))).unwrap();
+    let match_input = SpeculationCoordinator::prepare_match(
         &policy,
         &tree,
         &branch_id,
@@ -1216,7 +1261,19 @@ def dispose(data, *, policy_config, capabilities):
         "op",
         &json!({"verifier":"evidence"}),
         &json!({"actual":"Policy authoritative text"}),
-        None,
+    )
+    .unwrap();
+    let match_res = SpeculationCoordinator::default()
+        .perform(&policy, &engine, &NoRuntime, controller::DispatchedOperation::Match(Box::new(match_input)))
+        .expect("match should receive empty unchanged overlaps");
+    let mut scheduled = ControlActions::default();
+    tree.schedule(ControlOperation::Match(branch_id.clone()), &mut scheduled);
+    tree.complete_work(scheduled.operations[0].0, Ok(match_res)).unwrap();
+    let dispose_input = SpeculationCoordinator::prepare_dispose(
+        &policy,
+        &tree,
+        "chance-1",
+        &[(branch_id.clone(), None)],
     )
     .unwrap();
     let result = SpeculationCoordinator::default()
@@ -1224,11 +1281,11 @@ def dispose(data, *, policy_config, capabilities):
             &policy,
             &engine,
             &NoRuntime,
-            controller::DispatchedOperation::Disposition(Box::new(input)),
+            controller::DispatchedOperation::Dispose(Box::new(dispose_input)),
         )
         .expect("settlement should receive empty unchanged overlaps");
-    assert!(matches!(result, ControlResult::Validation(outcome)
-        if outcome.compatible && outcome.intent == DispositionIntent::Promote { notification: None }));
+    assert!(matches!(result, ControlResult::Dispositions(list)
+        if list.len() == 1 && list[0].outcome.compatible && list[0].outcome.intent == DispositionIntent::Promote { notification: None }));
 }
 
 #[test]
@@ -1267,7 +1324,8 @@ def dispose(data, *, policy_config, capabilities):
     assert "history" in data["context"], list(data["context"].keys())
     assert "authority_observations" in data["context"], list(data["context"].keys())
     assert "candidate_execution" not in data["context"]
-    return {"actions": [{"intent": "Promote"}]}
+    entry = data["candidates"][0]
+    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
 "#,
     )
     .unwrap();
@@ -1282,7 +1340,9 @@ def dispose(data, *, policy_config, capabilities):
     else {
         unreachable!()
     };
-    let input = SpeculationCoordinator::prepare_disposition(
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
+    tree.record_authority_outcome("chance-1", json!({"actual":"Policy authoritative text"}), Some(json!({"verifier":"evidence"}))).unwrap();
+    let match_input = SpeculationCoordinator::prepare_match(
         &policy,
         &tree,
         &branch_id,
@@ -1290,12 +1350,27 @@ def dispose(data, *, policy_config, capabilities):
         "op",
         &json!({"verifier":"evidence"}),
         &json!({"actual":"Policy authoritative text"}),
-        None,
+    )
+    .unwrap();
+    let match_res = SpeculationCoordinator::default()
+        .perform(&policy, &engine, &NoRuntime, controller::DispatchedOperation::Match(Box::new(match_input)))
+        .unwrap();
+    let mut scheduled = ControlActions::default();
+    tree.schedule(ControlOperation::Match(branch_id.clone()), &mut scheduled);
+    tree.complete_work(scheduled.operations[0].0, Ok(match_res)).unwrap();
+    let dispose_input = SpeculationCoordinator::prepare_dispose(
+        &policy,
+        &tree,
+        "chance-1",
+        &[(branch_id.clone(), None)],
     )
     .unwrap();
     let result = SpeculationCoordinator::default()
-        .perform_disposition(&policy, &engine, input)
-        .unwrap();
+        .perform_cohort_dispose(&policy, &engine, dispose_input)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .outcome;
     assert_eq!(result.verdict.as_str(), "compatible");
 }
 
@@ -1785,7 +1860,8 @@ def match_with_suffix(data, *, policy_config, capabilities):
 def dispose_without_suffix(data, *, policy_config, capabilities):
     assert "authority_suffix" not in data["context"]
     assert "user_task" in data["context"]
-    return {"actions": [{"intent": "Promote"}]}
+    entry = data["candidates"][0]
+    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
 "#,
     )
     .unwrap();
@@ -1864,7 +1940,9 @@ def dispose_without_suffix(data, *, policy_config, capabilities):
     })
     .unwrap();
 
-    let input = SpeculationCoordinator::prepare_disposition(
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
+    tree.record_authority_outcome("chance-1", json!({}), Some(json!({}))).unwrap();
+    let match_input = SpeculationCoordinator::prepare_match(
         &policy,
         &tree,
         &branch_id,
@@ -1872,12 +1950,27 @@ def dispose_without_suffix(data, *, policy_config, capabilities):
         "op",
         &json!({}),
         &json!({}),
-        None,
+    )
+    .unwrap();
+    let match_res = SpeculationCoordinator::default()
+        .perform(&policy, &engine, &NoRuntime, controller::DispatchedOperation::Match(Box::new(match_input)))
+        .unwrap();
+    let mut scheduled = ControlActions::default();
+    tree.schedule(ControlOperation::Match(branch_id.clone()), &mut scheduled);
+    tree.complete_work(scheduled.operations[0].0, Ok(match_res)).unwrap();
+    let dispose_input = SpeculationCoordinator::prepare_dispose(
+        &policy,
+        &tree,
+        "chance-1",
+        &[(branch_id.clone(), None)],
     )
     .unwrap();
     let result = SpeculationCoordinator::default()
-        .perform_disposition(&policy, &engine, input)
-        .unwrap();
+        .perform_cohort_dispose(&policy, &engine, dispose_input)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .outcome;
     assert!(result.compatible);
 }
 
@@ -1891,7 +1984,8 @@ def decide(data, *, policy_config, capabilities):
     return {"mode": "allow"}
 def dispose(data, *, policy_config, capabilities):
     assert isinstance(data["context"]["history"], list)
-    return {"actions": [{"intent": "Promote"}]}
+    entry = data["candidates"][0]
+    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
 "#,
     )
     .unwrap();
@@ -1947,20 +2041,19 @@ rules:
     else {
         unreachable!()
     };
-    let input = SpeculationCoordinator::prepare_disposition(
+    let dispose_input = SpeculationCoordinator::prepare_dispose(
         &policy,
         &tree,
-        &branch_id,
-        tree.branch_proposal(&branch_id).unwrap(),
-        "op",
-        &json!({}),
-        &json!({}),
-        Some("accepted"),
+        "chance-1",
+        &[(branch_id.clone(), Some("accepted".into()))],
     )
     .unwrap();
     let result = SpeculationCoordinator::default()
-        .perform_disposition(&policy, &engine, input)
-        .unwrap();
+        .perform_cohort_dispose(&policy, &engine, dispose_input)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .outcome;
     assert_eq!(result.intent, DispositionIntent::Promote { notification: None });
 }
 
@@ -2342,8 +2435,19 @@ fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
         assert_eq!(tree.model_output_boundary(&tree.branches[&cand]), Some("op"));
 
         let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
-        let validation = actions.operations.iter().find_map(|(id, op)| {
-            matches!(op, ControlOperation::Validate(b) if b == &cand).then_some(*id)
+        let match_id = actions.operations.iter().find_map(|(id, op)| {
+            matches!(op, ControlOperation::Match(b) if b == &cand).then_some(*id)
+        }).unwrap();
+        tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
+            verdict: "incompatible".into(),
+            details: Value::Null,
+            audit: None,
+            validated_at_ms: Some(3),
+            validation_duration_ms: None,
+        }))).unwrap();
+        let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+        let dispose_id = actions.operations.iter().find_map(|(id, op)| {
+            matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &cand)).then_some(*id)
         }).unwrap();
         let model_output = if with_prefix {
             json!({"kind": "tool_calls", "tool_calls": [{"name": "edit", "arguments": {"path": "a.rs"}}]})
@@ -2360,7 +2464,7 @@ fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
             model_output: Some(model_output.clone()),
         };
         let mut out_commands = Vec::new();
-        let step = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+        let step = tree.complete_work(dispose_id, Ok(single_dispose(&cand, ValidationOutcome {
             compatible: false,
             verdict: "incompatible".into(),
             validated_at_ms: Some(3),

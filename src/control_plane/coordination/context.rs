@@ -112,13 +112,15 @@ impl ContextBuilder {
                     );
                 }
                 ContextField::CandidateResults => {
-                    let results = scope
-                        .candidate_id
-                        .map(|cid| {
-                            extract_candidate_results(scope.tree, cid, scope.parent_branch_id)
-                        })
-                        .unwrap_or_default();
-                    ctx.insert(field.as_str().into(), Value::Array(results));
+                    if scope.decision != Decision::Dispose {
+                        let results = scope
+                            .candidate_id
+                            .map(|cid| {
+                                extract_candidate_results(scope.tree, cid, scope.parent_branch_id)
+                            })
+                            .unwrap_or_default();
+                        ctx.insert(field.as_str().into(), Value::Array(results));
+                    }
                 }
                 ContextField::Scheduling => {
                     ctx.insert(field.as_str().into(), extract_scheduling(scope.tree));
@@ -205,19 +207,21 @@ impl ContextBuilder {
                     }
                 }
                 ContextField::ActionWrites => {
-                    if let Some(branch) = scope
-                        .candidate_id
-                        .or(scope.branch_id)
-                        .and_then(|id| scope.tree.branches.get(id))
+                    if scope.decision != Decision::Dispose
+                        && let Some(branch) = scope
+                            .candidate_id
+                            .or(scope.branch_id)
+                            .and_then(|id| scope.tree.branches.get(id))
                     {
                         ctx.insert(field.as_str().into(), branch.progress.action_writes_json());
                     }
                 }
                 ContextField::ActionReads => {
-                    if let Some(branch) = scope
-                        .candidate_id
-                        .or(scope.branch_id)
-                        .and_then(|id| scope.tree.branches.get(id))
+                    if scope.decision != Decision::Dispose
+                        && let Some(branch) = scope
+                            .candidate_id
+                            .or(scope.branch_id)
+                            .and_then(|id| scope.tree.branches.get(id))
                     {
                         ctx.insert(field.as_str().into(), branch.progress.action_reads_json());
                     }
@@ -272,7 +276,9 @@ impl ContextBuilder {
                     ctx.insert(field.as_str().into(), value);
                 }
                 ContextField::UnchangedOverlaps => {
-                    ctx.insert(field.as_str().into(), json!({"files": [], "dirs": []}));
+                    if scope.decision != Decision::Dispose {
+                        ctx.insert(field.as_str().into(), json!({"files": [], "dirs": []}));
+                    }
                 }
                 ContextField::InFlightContent => {
                     let value = scope

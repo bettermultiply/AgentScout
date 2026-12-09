@@ -6,7 +6,8 @@ use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
     AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
-    Promotion, ToolReuse, ValidationOutcome, ValidationVerdict,
+    BranchDispositionOutcome, MatchOutcome, Promotion, ToolReuse, ValidationOutcome,
+    ValidationVerdict,
 };
 use crate::protocol::contract::{
     Acceptance, AgentLaunch, EnvironmentBase, PartSelection, ResultStatus,
@@ -58,7 +59,8 @@ pub(super) enum DispatchedOperation {
         input: PolicyInput,
         tool_context: Option<(String, String)>,
     },
-    Disposition(Box<DispositionInput>),
+    Match(Box<MatchWorkInput>),
+    Dispose(Box<CohortDisposeInput>),
 }
 
 pub(super) enum AcceptanceTransfer {
@@ -109,10 +111,22 @@ pub(super) struct MidInferenceAdmitInput {
     depth: usize,
 }
 
-pub(super) struct DispositionInput {
-    matching: Option<MatchInput>,
-    dispose: PolicyInput,
+pub(super) struct MatchWorkInput {
+    matching: MatchInput,
     overlap_check: Option<OverlapCheck>,
+}
+
+pub(super) struct CohortDisposeInput {
+    dispose: PolicyInput,
+    candidates: Vec<CohortCandidateMeta>,
+    overlap_checks: Vec<(usize, OverlapCheck)>,
+}
+
+struct CohortCandidateMeta {
+    branch_id: String,
+    explicit_resolution: bool,
+    resolution: String,
+    verdict: String,
     allow_promote: bool,
     initial_workspace: bool,
     results: BTreeMap<String, ResultMetadata>,
@@ -125,11 +139,9 @@ pub(super) struct OverlapCheck {
     source_environment_id: String,
     files: Vec<String>,
     dirs: Vec<String>,
-    attach_to_match: bool,
-    attach_to_dispose: bool,
 }
 
-struct MatchInput {
+pub(super) struct MatchInput {
     input: PolicyInput,
     exact: Option<(ExactMatch, Value, Value, bool)>,
 }
@@ -193,11 +205,11 @@ impl SpeculationCoordinator {
                 },
             ),
             ControlOperation::Rebalance => Ok(Self::prepare_rebalance(tree, policy)),
-            ControlOperation::Validate(candidate) => {
-                Self::prepare_validation(tree, policy, candidate, None)
+            ControlOperation::Match(candidate) => {
+                Self::prepare_match_work(tree, policy, candidate)
             }
-            ControlOperation::Dispose(candidate, resolution) => {
-                Self::prepare_validation(tree, policy, candidate, Some(resolution))
+            ControlOperation::Dispose(chance_id, entries) => {
+                Self::prepare_cohort_dispose(tree, policy, chance_id, entries)
             }
             ControlOperation::Establish(command) => {
                 Self::prepare_establish(tree, policy, capabilities, command)
@@ -342,8 +354,33 @@ impl SpeculationCoordinator {
                 self.perform_evaluation(engine, policy, input)
                     .map_err(|error| error.to_string())
             }
-            Disposition(mut input) => {
-                if let Some(check) = input.overlap_check.take() {
+            Match(mut input) => {
+                if let Some(check) = input.overlap_check.take()
+                    && let Ok(result) = super::execution::runtime_call(
+                        runtime,
+                        &check.target_environment_id,
+                        Operation::ComparePaths {
+                            source_environment_id: check.source_environment_id,
+                            files: check.files,
+                            dirs: check.dirs,
+                        },
+                    )
+                    && let Some(comp) = result
+                        .filesystem
+                        .and_then(|fs| fs.path_comparison)
+                        .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
+                {
+                    input.matching.input.data["context"]["unchanged_overlaps"] = json!({
+                        "files": comp.unchanged_files,
+                        "dirs": comp.unchanged_dirs,
+                    });
+                }
+                self.perform_match(policy, engine, input.matching)
+                    .map(ControlResult::Match)
+                    .map_err(|error| error.to_string())
+            }
+            Dispose(mut input) => {
+                for (idx, check) in std::mem::take(&mut input.overlap_checks) {
                     if let Ok(result) = super::execution::runtime_call(
                         runtime,
                         &check.target_environment_id,
@@ -357,22 +394,14 @@ impl SpeculationCoordinator {
                         .and_then(|fs| fs.path_comparison)
                         .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
                     {
-                        let value = json!({
+                        input.dispose.data["candidates"][idx]["unchanged_overlaps"] = json!({
                             "files": comp.unchanged_files,
                             "dirs": comp.unchanged_dirs,
                         });
-                        if check.attach_to_match
-                            && let Some(matching) = input.matching.as_mut()
-                        {
-                            matching.input.data["context"]["unchanged_overlaps"] = value.clone();
-                        }
-                        if check.attach_to_dispose {
-                            input.dispose.data["context"]["unchanged_overlaps"] = value;
-                        }
                     }
                 }
-                self.perform_disposition(policy, engine, *input)
-                    .map(ControlResult::Validation)
+                self.perform_cohort_dispose(policy, engine, *input)
+                    .map(ControlResult::Dispositions)
                     .map_err(|error| error.to_string())
             }
         }
@@ -719,26 +748,24 @@ impl SpeculationCoordinator {
             .ok_or_else(|| format!("unknown Branch {branch}"))
     }
 
-    fn prepare_validation(
+    fn prepare_match_work(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
         candidate: &str,
-        resolution: Option<&str>,
     ) -> Result<DispatchedOperation, String> {
         let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
         let Some(chance_id) = branch.chance_id.as_ref() else {
-            return Ok(DispatchedOperation::Ready(ControlResult::Validation(ValidationOutcome {
-                compatible: false,
+            return Ok(DispatchedOperation::Ready(ControlResult::Match(MatchOutcome {
                 verdict: "incompatible".into(),
+                details: Value::Null,
+                audit: None,
                 validated_at_ms: None,
                 validation_duration_ms: None,
-                intent: DispositionIntent::Discard,
-                audit: None,
             })));
         };
         let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
         let proposal = tree.branch_proposal(candidate).ok_or("candidate Proposal is missing")?;
-        Self::prepare_disposition(
+        Self::prepare_match(
             policy,
             tree,
             candidate,
@@ -746,10 +773,20 @@ impl SpeculationCoordinator {
             &chance.operation_id,
             tree.candidate_evidence(candidate).unwrap_or(&Value::Null),
             tree.candidate_outcome(candidate).unwrap_or(&Value::Null),
-            resolution,
         )
-        .map(|input| DispatchedOperation::Disposition(Box::new(input)))
+        .map(|input| DispatchedOperation::Match(Box::new(input)))
         .map_err(|error| error.to_string())
+    }
+
+    fn prepare_cohort_dispose(
+        tree: &SpeculativeTree,
+        policy: &CompiledPolicy,
+        chance_id: &str,
+        entries: &[(String, Option<String>)],
+    ) -> Result<DispatchedOperation, String> {
+        Self::prepare_dispose(policy, tree, chance_id, entries)
+            .map(|input| DispatchedOperation::Dispose(Box::new(input)))
+            .map_err(|error| error.to_string())
     }
 
     fn prepare_establish(
@@ -1426,7 +1463,7 @@ impl SpeculationCoordinator {
         })
     }
 
-    pub(super) fn prepare_disposition(
+    pub(super) fn prepare_match(
         policy: &CompiledPolicy,
         tree: &SpeculativeTree,
         candidate_id: &str,
@@ -1434,30 +1471,63 @@ impl SpeculationCoordinator {
         operation_id: &str,
         evidence: &Value,
         outcome: &Value,
-        resolution: Option<&str>,
-    ) -> Result<DispositionInput, Box<dyn std::error::Error>> {
+    ) -> Result<MatchWorkInput, Box<dyn std::error::Error>> {
         let branch = tree.branch(candidate_id)?;
         let parent = tree.chance_parent(branch);
-        let rule_name = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id))
+        let rule_name = branch
+            .chance_id
+            .as_ref()
+            .and_then(|id| tree.chances.get(id))
             .and_then(|chance| chance.rule_name.as_deref());
-        let proposal_view = json!({"id": proposal.proposal_id, "payload": proposal.payload, "provenance": proposal.provenance, "model_options": proposal.model_options, "allow_promote": proposal.allow_promote, "environment_base": proposal.environment_base});
-        let candidate_fact = proposal.payload.is_none().then(|| tree.candidate_model_fact(candidate_id)).flatten();
+        let proposal_view = json!({
+            "id": proposal.proposal_id,
+            "payload": proposal.payload,
+            "provenance": proposal.provenance,
+            "model_options": proposal.model_options,
+            "allow_promote": proposal.allow_promote,
+            "environment_base": proposal.environment_base,
+        });
+        let candidate_fact = proposal
+            .payload
+            .is_none()
+            .then(|| tree.candidate_model_fact(candidate_id))
+            .flatten();
         let chance_id = branch.chance_id.as_deref();
         let mut authority_facts = match_facts(tree, parent, operation_id, Some(outcome), None);
         if let Some(chance) = chance_id.and_then(|id| tree.chances.get(id)) {
             authority_facts["arguments"] = chance.arguments.clone();
             if let Some(start) = chance.speculation_started_at_ms {
                 let p = &chance.parent_branch_id;
-                let tools: Vec<_> = tree.branches.get(p).map(|b| &b.action_facts).into_iter().flat_map(|facts| facts.values())
-                    .filter(|fact| fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start)
-                    .map(|fact| json!({"tool_name": fact.result.as_ref().and_then(|result| result.get("tool_name")),
-                        "status": fact.status, "action_id": fact.action_id})).collect();
+                let tools: Vec<_> = tree
+                    .branches
+                    .get(p)
+                    .map(|b| &b.action_facts)
+                    .into_iter()
+                    .flat_map(|facts| facts.values())
+                    .filter(|fact| {
+                        fact.action_kind == ActionKind::ToolExecution && fact.timestamp_ms >= start
+                    })
+                    .map(|fact| {
+                        json!({
+                            "tool_name": fact.result.as_ref().and_then(|result| result.get("tool_name")),
+                            "status": fact.status,
+                            "action_id": fact.action_id,
+                        })
+                    })
+                    .collect();
                 authority_facts["completed_tools_since_fork"] = json!(tools);
                 authority_facts["active_tools"] = json!(active_tools(tree, Some(p)));
             }
         }
-        let mut candidate_facts = match_facts(tree, Some(candidate_id), operation_id, proposal.payload.as_ref(), candidate_fact);
-        candidate_facts["full_acceptance_eligible"] = json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
+        let mut candidate_facts = match_facts(
+            tree,
+            Some(candidate_id),
+            operation_id,
+            proposal.payload.as_ref(),
+            candidate_fact,
+        );
+        candidate_facts["full_acceptance_eligible"] =
+            json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
         candidate_facts["reattached"] = json!(branch.reattached);
         candidate_facts["tool_reuse_eligible"] = json!(tree.tool_reuse_boundary(branch).is_some());
         candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
@@ -1489,7 +1559,7 @@ impl SpeculationCoordinator {
         });
         match_ctx.insert("operation_id".into(), json!(operation_id));
         match_ctx.insert("authority".into(), authority_facts.clone());
-        match_ctx.insert("candidate".into(), candidate_facts.clone());
+        match_ctx.insert("candidate".into(), candidate_facts);
         match_ctx.insert("sibling_candidate_count".into(), json!(sibling_candidate_count));
 
         let match_data = json!({
@@ -1497,70 +1567,17 @@ impl SpeculationCoordinator {
             "evidence": evidence,
             "context": match_ctx,
         });
-
-        let mut dispose_ctx = ContextBuilder::build(&ContextScope {
-            tree,
-            policy,
-            decision: Decision::Dispose,
-            rule_name,
-            branch_id: parent,
-            parent_branch_id: parent,
-            chance_id,
-            operation_id: Some(operation_id),
-            request: None,
-            runtime_capabilities: None,
-            authority_outcome: Some(outcome),
-            candidate_id: Some(candidate_id),
-        });
-        dispose_ctx.insert("candidate".into(), candidate_facts);
-        dispose_ctx.insert("candidate_proposal".into(), proposal_view.clone());
-
-        let dispose = PolicyInput::new(
-            Decision::Dispose,
-            parent,
-            rule_name,
-            json!({
-                "branch": {"operation_id": operation_id, "branch_id": candidate_id, "proposal": proposal_view},
-                "resolution": resolution,
-                "context": dispose_ctx,
-            }),
-        );
-        let matching = if resolution.is_none() {
-            let exact = policy.exact_match(rule_name).map(|exact| {
-                let failed = authority_facts["status"] == "failed"
-                    || (exact == ExactMatch::ToolCalls
-                        && candidate_fact.is_some_and(|fact| fact.status == ActionStatus::Failed));
-                (
-                    exact,
-                    candidate_fact
-                        .and_then(|fact| fact.tool_calls.clone())
-                        .unwrap_or(Value::Null),
-                    outcome.clone(),
-                    failed,
-                )
-            });
-            Some(MatchInput {
-                input: PolicyInput::new(Decision::Match, parent, rule_name, match_data),
-                exact,
-            })
-        } else {
-            None
-        };
-        let results = result_metadata(branch, &tree.workspace());
-        let tool_reuse = tree.tool_reuse_boundary(branch).map(|(id, calls)| {
-            let mut targets = HashSet::new();
-            let mut repeated = HashSet::new();
-            for target in calls.iter().filter_map(|call| call["id"].as_str()) {
-                if !targets.insert(target) {
-                    repeated.insert(target);
-                }
-            }
+        let exact = policy.exact_match(rule_name).map(|exact| {
+            let failed = authority_facts["status"] == "failed"
+                || (exact == ExactMatch::ToolCalls
+                    && candidate_fact.is_some_and(|fact| fact.status == ActionStatus::Failed));
             (
-                id.to_owned(),
-                targets
-                    .difference(&repeated)
-                    .map(|target| (*target).to_owned())
-                    .collect(),
+                exact,
+                candidate_fact
+                    .and_then(|fact| fact.tool_calls.clone())
+                    .unwrap_or(Value::Null),
+                outcome.clone(),
+                failed,
             )
         });
         let overlap_check = build_overlap_check(
@@ -1570,118 +1587,45 @@ impl SpeculationCoordinator {
             parent,
             chance_id,
             rule_name,
-            resolution.is_none(),
+            Decision::Match,
         );
-        let model_output_eligible = tree.model_output_boundary(branch).is_some();
-        Ok(DispositionInput {
-            matching,
-            dispose,
+        Ok(MatchWorkInput {
+            matching: MatchInput {
+                input: PolicyInput::new(Decision::Match, parent, rule_name, match_data),
+                exact,
+            },
             overlap_check,
-            allow_promote: branch.allow_promote,
-            initial_workspace: proposal.environment_base == EnvironmentBase::Initial,
-            results,
-            tool_reuse,
-            model_output_eligible,
         })
     }
 
-    pub(super) fn perform_disposition(
+    pub(super) fn perform_match(
         &self,
         policy: &CompiledPolicy,
         engine: &PolicyEngine,
-        input: DispositionInput,
-    ) -> Result<ValidationOutcome, Box<dyn std::error::Error>> {
-        let DispositionInput {
-            matching,
-            mut dispose,
-            overlap_check: _,
-            allow_promote,
-            initial_workspace,
-            results,
-            tool_reuse,
-            model_output_eligible,
-        } = input;
-        // Capture the validation timestamp and monotonic start before Match or Dispose is invoked.
+        matching: MatchInput,
+    ) -> Result<MatchOutcome, Box<dyn std::error::Error>> {
         let validation_started = Instant::now();
         let validated_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
             .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-        let result = if let Some(MatchInput { mut input, exact }) = matching {
-            match exact {
-                Some((exact, calls, authority_outcome, failed)) => exact.evaluate(
-                    &input.data["proposal"]["payload"],
-                    &calls,
-                    &authority_outcome,
-                    &input.data["evidence"],
-                    &input.data["context"]["authority"]["tool_calls"],
-                    failed,
-                ),
-                None => self.evaluate(engine, policy, &mut input)?,
-            }
-        } else {
-            Value::Null
+        let MatchInput { mut input, exact } = matching;
+        let result = match exact {
+            Some((exact, calls, authority_outcome, failed)) => exact.evaluate(
+                &input.data["proposal"]["payload"],
+                &calls,
+                &authority_outcome,
+                &input.data["evidence"],
+                &input.data["context"]["authority"]["tool_calls"],
+                failed,
+            ),
+            None => self.evaluate(engine, policy, &mut input)?,
         };
         let verdict = result["verdict"]
             .as_str()
             .unwrap_or("indeterminate")
             .to_owned();
-        let explicit = dispose.data["resolution"].as_str();
-        let explicit_resolution = explicit.is_some();
-        let resolution = explicit.unwrap_or(match (allow_promote, verdict.as_str()) {
-            (false, _) => "rejected",
-            (_, "compatible") => "accepted",
-            (_, "indeterminate") => "indeterminate",
-            (_, "error") => "error",
-            _ => "rejected",
-        });
-        let accepted = resolution == "accepted";
-        let builtin_dispose = policy.builtin_dispose(dispose.rule_name.as_deref());
-        dispose.data["resolution"] = json!(resolution);
-        dispose.data["context"]["match"] = result.clone();
-        let disposition = self.evaluate(engine, policy, &mut dispose)?;
-        let action = &disposition["actions"][0];
-        let notification = action["notification"].as_str().map(str::to_owned);
-        let intent = match action["intent"].as_str() {
-            Some("Promote") => DispositionIntent::Promote { notification },
-            Some(intent @ ("Salvage" | "Yield")) => {
-                let part = resolve_partial_acceptance(
-                    &results,
-                    action,
-                    accepted,
-                    tool_reuse,
-                    intent == "Salvage" && model_output_eligible,
-                )?;
-                if intent == "Salvage" {
-                    DispositionIntent::Salvage(part)
-                } else {
-                    DispositionIntent::Yield(part)
-                }
-            }
-            Some("Discard") => DispositionIntent::Discard,
-            _ => DispositionIntent::Wait,
-        };
-        let partial = match &intent {
-            DispositionIntent::Salvage(part) | DispositionIntent::Yield(part) => Some(part),
-            _ => None,
-        };
-        let full = matches!(intent, DispositionIntent::Promote { .. });
-        if initial_workspace && (full || partial.is_some_and(|part| {
-            part.results.iter().any(|result| !result.files.is_empty())
-        })) {
-            return Err("initial workspace candidates may only transfer notifications".into());
-        }
-        let verdict = if explicit_resolution && matches!(intent, DispositionIntent::Wait) {
-            ValidationVerdict::Wait
-        } else if (explicit_resolution && partial.is_none())
-            || (matches!(intent, DispositionIntent::Discard)
-                && builtin_dispose
-                && (!allow_promote || verdict == "indeterminate"))
-        {
-            ValidationVerdict::Discard
-        } else {
-            verdict.as_str().into()
-        };
+        let details = result.get("details").cloned().unwrap_or(Value::Null);
         let audit = result["details"]["audit"].as_str().map(|finding| {
             json!({
                 "finding": finding,
@@ -1691,14 +1635,282 @@ impl SpeculationCoordinator {
             })
         });
         let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
-        Ok(ValidationOutcome {
-            compatible: accepted && (full || partial.is_some()),
+        Ok(MatchOutcome {
             verdict,
+            details,
+            audit,
             validated_at_ms,
             validation_duration_ms,
-            intent,
-            audit,
         })
+    }
+
+    pub(super) fn prepare_dispose(
+        policy: &CompiledPolicy,
+        tree: &SpeculativeTree,
+        chance_id: &str,
+        entries: &[(String, Option<String>)],
+    ) -> Result<CohortDisposeInput, Box<dyn std::error::Error>> {
+        let chance = tree
+            .chances
+            .get(chance_id)
+            .ok_or("candidate Chance is missing")?;
+        let parent = Some(chance.parent_branch_id.as_str());
+        let rule_name = chance.rule_name.as_deref();
+        let operation_id = chance.operation_id.as_str();
+        let outcome = chance.authority_outcome.as_ref().unwrap_or(&Value::Null);
+        let dispose_ctx = ContextBuilder::build(&ContextScope {
+            tree,
+            policy,
+            decision: Decision::Dispose,
+            rule_name,
+            branch_id: parent,
+            parent_branch_id: parent,
+            chance_id: Some(chance_id),
+            operation_id: Some(operation_id),
+            request: None,
+            runtime_capabilities: None,
+            authority_outcome: Some(outcome),
+            candidate_id: None,
+        });
+        let active_fields = policy.active_context_fields(Decision::Dispose, rule_name);
+        let want_results = active_fields.contains(&crate::control_plane::policy::ContextField::CandidateResults);
+        let want_writes = active_fields.contains(&crate::control_plane::policy::ContextField::ActionWrites);
+        let want_reads = active_fields.contains(&crate::control_plane::policy::ContextField::ActionReads);
+        let want_overlaps = active_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
+
+        let mut candidates_json = Vec::with_capacity(entries.len());
+        let mut candidates_meta = Vec::with_capacity(entries.len());
+        let mut overlap_checks = Vec::new();
+
+        for (idx, (candidate_id, explicit_resolution)) in entries.iter().enumerate() {
+            let branch = tree.branch(candidate_id)?;
+            let proposal = tree
+                .branch_proposal(candidate_id)
+                .ok_or("candidate Proposal is missing")?;
+            let proposal_view = json!({
+                "id": proposal.proposal_id,
+                "payload": proposal.payload,
+                "provenance": proposal.provenance,
+                "model_options": proposal.model_options,
+                "allow_promote": proposal.allow_promote,
+                "environment_base": proposal.environment_base,
+            });
+            let candidate_fact = proposal
+                .payload
+                .is_none()
+                .then(|| tree.candidate_model_fact(candidate_id))
+                .flatten();
+            let mut candidate_facts = match_facts(
+                tree,
+                Some(candidate_id),
+                operation_id,
+                proposal.payload.as_ref(),
+                candidate_fact,
+            );
+            candidate_facts["full_acceptance_eligible"] =
+                json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
+            candidate_facts["reattached"] = json!(branch.reattached);
+            candidate_facts["tool_reuse_eligible"] =
+                json!(tree.tool_reuse_boundary(branch).is_some());
+            candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
+
+            let cached = explicit_resolution
+                .is_none()
+                .then(|| tree.cached_match(candidate_id))
+                .flatten();
+            let match_json = cached.map_or(Value::Null, |m| {
+                let mut obj = json!({"verdict": m.verdict});
+                if !m.details.is_null() {
+                    obj["details"] = m.details.clone();
+                }
+                obj
+            });
+            let verdict = cached
+                .map(|m| m.verdict.clone())
+                .unwrap_or_else(|| "indeterminate".to_owned());
+            let resolution = explicit_resolution
+                .as_deref()
+                .unwrap_or(match (branch.allow_promote, verdict.as_str()) {
+                    (false, _) => "rejected",
+                    (_, "compatible") => "accepted",
+                    (_, "indeterminate") => "indeterminate",
+                    (_, "error") => "error",
+                    _ => "rejected",
+                })
+                .to_owned();
+
+            let mut entry = json!({
+                "branch_id": candidate_id,
+                "operation_id": operation_id,
+                "proposal": proposal_view,
+                "resolution": resolution,
+                "match": match_json,
+                "allow_promote": branch.allow_promote,
+                "candidate": candidate_facts,
+                "usage": branch.usage_totals,
+            });
+            if want_results {
+                entry["candidate_results"] = Value::Array(
+                    super::context::extract_candidate_results(tree, candidate_id, parent),
+                );
+            }
+            if want_writes {
+                entry["action_writes"] = branch.progress.action_writes_json();
+            }
+            if want_reads {
+                entry["action_reads"] = branch.progress.action_reads_json();
+            }
+            if want_overlaps {
+                entry["unchanged_overlaps"] = json!({"files": [], "dirs": []});
+                if let Some(check) = build_overlap_check(
+                    policy,
+                    tree,
+                    branch,
+                    parent,
+                    Some(chance_id),
+                    rule_name,
+                    Decision::Dispose,
+                ) {
+                    overlap_checks.push((idx, check));
+                }
+            }
+            candidates_json.push(entry);
+
+            let results = result_metadata(branch, &tree.workspace());
+            let tool_reuse = tree.tool_reuse_boundary(branch).map(|(id, calls)| {
+                let mut targets = HashSet::new();
+                let mut repeated = HashSet::new();
+                for target in calls.iter().filter_map(|call| call["id"].as_str()) {
+                    if !targets.insert(target) {
+                        repeated.insert(target);
+                    }
+                }
+                (
+                    id.to_owned(),
+                    targets
+                        .difference(&repeated)
+                        .map(|target| (*target).to_owned())
+                        .collect(),
+                )
+            });
+            let model_output_eligible = tree.model_output_boundary(branch).is_some();
+            candidates_meta.push(CohortCandidateMeta {
+                branch_id: candidate_id.clone(),
+                explicit_resolution: explicit_resolution.is_some(),
+                resolution,
+                verdict,
+                allow_promote: branch.allow_promote,
+                initial_workspace: proposal.environment_base == EnvironmentBase::Initial,
+                results,
+                tool_reuse,
+                model_output_eligible,
+            });
+        }
+
+        let dispose = PolicyInput::new(
+            Decision::Dispose,
+            parent,
+            rule_name,
+            json!({
+                "chance_id": chance_id,
+                "candidates": candidates_json,
+                "context": dispose_ctx,
+            }),
+        );
+        Ok(CohortDisposeInput {
+            dispose,
+            candidates: candidates_meta,
+            overlap_checks,
+        })
+    }
+
+    pub(super) fn perform_cohort_dispose(
+        &self,
+        policy: &CompiledPolicy,
+        engine: &PolicyEngine,
+        input: CohortDisposeInput,
+    ) -> Result<Vec<BranchDispositionOutcome>, Box<dyn std::error::Error>> {
+        let CohortDisposeInput {
+            mut dispose,
+            candidates,
+            overlap_checks: _,
+        } = input;
+        let validation_started = Instant::now();
+        let validated_at_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
+        let builtin_dispose = policy.builtin_dispose(dispose.rule_name.as_deref());
+        let disposition = self.evaluate(engine, policy, &mut dispose)?;
+        let dispositions = disposition["dispositions"]
+            .as_object()
+            .ok_or("dispose output is missing dispositions map")?;
+        let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
+
+        let mut outcomes = Vec::with_capacity(candidates.len());
+        for meta in candidates {
+            let branch_disp = dispositions
+                .get(&meta.branch_id)
+                .ok_or_else(|| format!("dispose output missing candidate {}", meta.branch_id))?;
+            let action = &branch_disp["actions"][0];
+            let notification = action["notification"].as_str().map(str::to_owned);
+            let accepted = meta.resolution == "accepted";
+            let intent = match action["intent"].as_str() {
+                Some("Promote") => DispositionIntent::Promote { notification },
+                Some(intent @ ("Salvage" | "Yield")) => {
+                    let part = resolve_partial_acceptance(
+                        &meta.results,
+                        action,
+                        accepted,
+                        meta.tool_reuse,
+                        intent == "Salvage" && meta.model_output_eligible,
+                    )?;
+                    if intent == "Salvage" {
+                        DispositionIntent::Salvage(part)
+                    } else {
+                        DispositionIntent::Yield(part)
+                    }
+                }
+                Some("Discard") => DispositionIntent::Discard,
+                _ => DispositionIntent::Wait,
+            };
+            let partial = match &intent {
+                DispositionIntent::Salvage(part) | DispositionIntent::Yield(part) => Some(part),
+                _ => None,
+            };
+            let full = matches!(intent, DispositionIntent::Promote { .. });
+            if meta.initial_workspace
+                && (full
+                    || partial.is_some_and(|part| {
+                        part.results.iter().any(|result| !result.files.is_empty())
+                    }))
+            {
+                return Err("initial workspace candidates may only transfer notifications".into());
+            }
+            let verdict = if meta.explicit_resolution && matches!(intent, DispositionIntent::Wait) {
+                ValidationVerdict::Wait
+            } else if (meta.explicit_resolution && partial.is_none())
+                || (matches!(intent, DispositionIntent::Discard)
+                    && builtin_dispose
+                    && (!meta.allow_promote || meta.verdict == "indeterminate"))
+            {
+                ValidationVerdict::Discard
+            } else {
+                meta.verdict.as_str().into()
+            };
+            outcomes.push(BranchDispositionOutcome {
+                branch_id: meta.branch_id,
+                outcome: ValidationOutcome {
+                    compatible: accepted && (full || partial.is_some()),
+                    verdict,
+                    validated_at_ms,
+                    validation_duration_ms,
+                    intent,
+                    audit: None,
+                },
+            });
+        }
+        Ok(outcomes)
     }
 }
 
@@ -2155,16 +2367,12 @@ fn build_overlap_check(
     parent: Option<&str>,
     chance_id: Option<&str>,
     rule_name: Option<&str>,
-    has_matching: bool,
+    decision: Decision,
 ) -> Option<OverlapCheck> {
-    let attach_to_match = has_matching
-        && policy
-            .active_context_fields(Decision::Match, rule_name)
-            .contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
-    let attach_to_dispose = policy
-        .active_context_fields(Decision::Dispose, rule_name)
-        .contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
-    if !attach_to_match && !attach_to_dispose {
+    if !policy
+        .active_context_fields(decision, rule_name)
+        .contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps)
+    {
         return None;
     }
     let (read_paths, dir_listings) = branch.progress.action_reads()?;
@@ -2184,8 +2392,6 @@ fn build_overlap_check(
         source_environment_id: source_env.to_owned(),
         files,
         dirs,
-        attach_to_match,
-        attach_to_dispose,
     })
 }
 

@@ -138,8 +138,29 @@ class CodingPolicyTests(unittest.TestCase):
         return self.decide('match_proposal', {'proposal': proposal, 'evidence': {'outcome': outcome},
                                               'context': context}, capabilities=capabilities)
 
-    def dispose(self, resolution, *, config=None, **context):
-        return self.decide('dispose', {'resolution': resolution, 'context': context}, config=config)['actions']
+    def dispose(self, resolution, *, config=None, branch_id='cand-1', **context):
+        shared = dict(context)
+        entry = {
+            'branch_id': branch_id,
+            'operation_id': 'op-1',
+            'resolution': resolution,
+            'proposal': shared.pop('candidate_proposal', None) or {},
+            'match': shared.pop('match', None),
+            'candidate': shared.pop('candidate', None) or {},
+            'allow_promote': True,
+            'usage': {},
+        }
+        if 'allow_promote' in entry['candidate']:
+            entry['allow_promote'] = entry['candidate']['allow_promote']
+        for key in ('candidate_results', 'action_writes', 'action_reads', 'unchanged_overlaps'):
+            if key in shared:
+                entry[key] = shared.pop(key)
+        out = self.decide(
+            'dispose',
+            {'chance_id': 'chance-1', 'candidates': [entry], 'context': shared},
+            config=config,
+        )
+        return out['dispositions'][branch_id]['actions']
 
     def test_effect_enforces_directory_and_external_boundaries(self):
         for tool, arguments, mode in (
@@ -500,9 +521,11 @@ class ReadonlyHandoffTests(unittest.TestCase):
                 }}, policy_config={}, capabilities={})
                 self.assertEqual(matched['verdict'], verdict)
                 resolution = 'accepted' if matched['verdict'] == 'compatible' else 'rejected'
-                plan = decisions['dispose_readonly_handoff']({'resolution': resolution},
-                                                             policy_config={}, capabilities={})
-                self.assertEqual([item['intent'] for item in plan['actions']], [intent])
+                plan = decisions['dispose_readonly_handoff'](
+                    {'chance_id': 'chance-1', 'candidates': [{'branch_id': 'cand-1', 'resolution': resolution}], 'context': {}},
+                    policy_config={}, capabilities={},
+                )
+                self.assertEqual([item['intent'] for item in plan['dispositions']['cand-1']['actions']], [intent])
 
 
 if __name__ == '__main__':

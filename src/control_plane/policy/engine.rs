@@ -9,7 +9,7 @@ use std::{
 use serde_json::{Value, json};
 
 use super::compile::{
-    Binding, CANDIDATE_FIELDS, CompiledPolicy, DisposeBinding, EffectBinding, ExtentBinding,
+    Binding, CANDIDATE_FIELDS, CompiledPolicy, EffectBinding, ExtentBinding,
     LaunchBinding, LaunchMode, MatchBinding, PredictBinding, RebalanceBinding, SelectBinding,
 };
 use super::decision::Decision;
@@ -188,13 +188,24 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
                 .or_insert_with(|| json!("draft_model"));
             Some(json!({"generation":"batch", "proposals":[draft]}))
         }
-        Binding::Dispose(DisposeBinding::Mode(_)) => {
-            let actions = match data["resolution"].as_str() {
-                Some("extent_reached") => json!([]),
-                Some("accepted") => json!([{"intent": "Promote"}]),
-                _ => json!([{"intent": "Discard"}]),
-            };
-            Some(json!({"actions": actions}))
+        Binding::Dispose(binding) if binding.is_builtin() => {
+            let mut dispositions = serde_json::Map::new();
+            let mut winner_chosen = false;
+            if let Some(candidates) = data["candidates"].as_array() {
+                for entry in candidates {
+                    let Some(branch_id) = entry["branch_id"].as_str() else { continue };
+                    let actions = match entry["resolution"].as_str() {
+                        Some("accepted") if !winner_chosen => {
+                            winner_chosen = true;
+                            json!([{"intent": "Promote"}])
+                        }
+                        Some("extent_reached") if !winner_chosen => json!([]),
+                        _ => json!([{"intent": "Discard"}]),
+                    };
+                    dispositions.insert(branch_id.to_owned(), json!({"actions": actions}));
+                }
+            }
+            Some(json!({"dispositions": dispositions}))
         }
         Binding::Extent(extent) => {
             let limits = extent.limits();

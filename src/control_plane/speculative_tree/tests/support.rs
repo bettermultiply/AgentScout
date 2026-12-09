@@ -16,19 +16,46 @@ pub(super) fn partial_disposition(ledger: Value) -> PartialDisposition {
     }
 }
 
-pub(super) fn request_promotion(tree: &mut SpeculativeTree, candidate: &str) -> AgentCommand {
+pub(super) fn single_dispose(candidate: &str, outcome: ValidationOutcome) -> ControlResult {
+    ControlResult::Dispositions(vec![BranchDispositionOutcome {
+        branch_id: candidate.to_owned(),
+        outcome,
+    }])
+}
+
+pub(super) fn complete_match_and_dispose(
+    tree: &mut SpeculativeTree,
+    candidate: &str,
+    verdict: &str,
+    outcome: ValidationOutcome,
+) -> ControlActions {
     let capabilities = crate::protocol::contract::RuntimeCapabilities::default();
     let actions = tree.progress(&capabilities).unwrap();
-    let validation = actions.operations.iter().find_map(|(id, operation)| {
-        matches!(operation, ControlOperation::Validate(branch) if branch == candidate).then_some(*id)
-    }).expect("candidate must be ready for validation");
-    let actions = tree.complete_work(validation, Ok(ControlResult::Validation(ValidationOutcome {
+    let match_id = actions.operations.iter().find_map(|(id, operation)| {
+        matches!(operation, ControlOperation::Match(branch) if branch == candidate).then_some(*id)
+    }).expect("candidate must be ready for match");
+    tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
+        verdict: verdict.into(),
+        details: Value::Null,
+        audit: None,
+        validated_at_ms: None,
+        validation_duration_ms: None,
+    }))).unwrap();
+    let actions = tree.progress(&capabilities).unwrap();
+    let dispose_id = actions.operations.iter().find_map(|(id, operation)| {
+        matches!(operation, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == candidate)).then_some(*id)
+    }).expect("candidate must be ready for dispose");
+    tree.complete_work(dispose_id, Ok(single_dispose(candidate, outcome))).unwrap()
+}
+
+pub(super) fn request_promotion(tree: &mut SpeculativeTree, candidate: &str) -> AgentCommand {
+    let actions = complete_match_and_dispose(tree, candidate, "compatible", ValidationOutcome {
         compatible: true,
         verdict: "compatible".into(),
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::LegacyPromote { notification: None },
         audit: None,
-    }))).unwrap();
+    });
     let promotion = actions.operations.iter().find_map(|(id, operation)| {
         matches!(operation, ControlOperation::Promote(branch, _) if branch == candidate).then_some(*id)
     }).expect("validation must request Runtime promotion");

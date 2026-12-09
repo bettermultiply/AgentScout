@@ -10,4 +10,4 @@ def match_proposal(data, *, policy_config, capabilities):
 
 
 def dispose(data, *, policy_config, capabilities):
-    return {'actions': []}
+    return {'dispositions': {entry['branch_id']: {'actions': []} for entry in data['candidates']}}

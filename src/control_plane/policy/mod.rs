@@ -6,7 +6,7 @@ mod record;
 mod validation;
 mod worker;
 
-pub(crate) use compile::{EffectMode, ExactMatch, Launch, LaunchMode, ToolEffectRules};
+pub(crate) use compile::{DisposeGather, EffectMode, ExactMatch, Launch, LaunchMode, ToolEffectRules};
 pub use compile::{CompiledPolicy, PolicyMetric, PolicyModelGrant, PolicyRecord};
 pub use decision::{ContextField, Decision};
 pub use engine::{ModelCapability, PolicyEngine};
