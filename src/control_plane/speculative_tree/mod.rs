@@ -271,6 +271,8 @@ pub struct BranchRecord {
     pub(crate) speculation: Option<SpeculationRecord>,
     #[serde(skip)]
     pub(crate) model_usage: Vec<ModelUsageFact>,
+    #[serde(default)]
+    pub(crate) usage_totals: UsageTotals,
     #[serde(skip)]
     pub(crate) tool_finished_at_ms: BTreeMap<String, u64>,
     #[serde(skip)]
@@ -498,6 +500,57 @@ impl SpeculationRecord {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct UsageTotals {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_tokens: u64,
+    pub cache_write_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub cost_missing_calls: u64,
+}
+
+impl UsageTotals {
+    pub fn from_raw(usage: &Value) -> Self {
+        let (input, output) = (usage["input"].as_u64().unwrap_or(0), usage["output"].as_u64().unwrap_or(0));
+        let (cache_read, cache_write) = (usage["cacheRead"].as_u64().unwrap_or(0), usage["cacheWrite"].as_u64().unwrap_or(0));
+        let total = usage["totalTokens"].as_u64().filter(|&v| v > 0)
+            .unwrap_or_else(|| input.saturating_add(output).saturating_add(cache_read).saturating_add(cache_write));
+        let cost = usage["cost"]["total"].as_f64().filter(|c| c.is_finite());
+        Self {
+            calls: 1, input_tokens: input, output_tokens: output,
+            cache_read_tokens: cache_read, cache_write_tokens: cache_write, total_tokens: total,
+            cost_usd: cost.unwrap_or(0.0), cost_missing_calls: u64::from(cost.is_none()),
+        }
+    }
+
+    pub fn add_assign(&mut self, other: &Self) {
+        self.calls = self.calls.saturating_add(other.calls);
+        self.input_tokens = self.input_tokens.saturating_add(other.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(other.output_tokens);
+        self.cache_read_tokens = self.cache_read_tokens.saturating_add(other.cache_read_tokens);
+        self.cache_write_tokens = self.cache_write_tokens.saturating_add(other.cache_write_tokens);
+        self.total_tokens = self.total_tokens.saturating_add(other.total_tokens);
+        self.cost_usd += other.cost_usd;
+        self.cost_missing_calls = self.cost_missing_calls.saturating_add(other.cost_missing_calls);
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TreeUsageTotals {
+    pub total: UsageTotals,
+    pub authority: UsageTotals,
+    pub speculative: UsageTotals,
+    pub policy: UsageTotals,
+    pub speculative_discarded: UsageTotals,
+}
+
+impl TreeUsageTotals {
+    pub fn is_empty(&self) -> bool { self.total.calls == 0 }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ModelUsageFact {
     #[serde(default)]
@@ -599,6 +652,8 @@ pub struct SpeculativeTree {
     pub(crate) agent_launch: Option<crate::protocol::contract::AgentLaunch>,
     #[serde(default, skip_serializing_if = "metrics::RuntimeMetrics::is_empty")]
     runtime_metrics: metrics::RuntimeMetrics,
+    #[serde(default, skip_serializing_if = "TreeUsageTotals::is_empty")]
+    pub(crate) tree_usage: TreeUsageTotals,
     #[serde(skip)]
     pub(super) deferred_admits: BTreeMap<(String, String), DeferredAdmit>,
 }
@@ -645,8 +700,15 @@ impl SpeculativeTree {
             transcripts: Default::default(),
             agent_launch: None,
             runtime_metrics: metrics::RuntimeMetrics::default(),
+            tree_usage: TreeUsageTotals::default(),
             deferred_admits: BTreeMap::new(),
         }
+    }
+
+    pub fn record_policy_model_usage(&mut self, usage: &Value) {
+        let delta = UsageTotals::from_raw(usage);
+        self.tree_usage.policy.add_assign(&delta);
+        self.tree_usage.total.add_assign(&delta);
     }
 
     pub(crate) fn tool_latency_json(&self) -> Value {

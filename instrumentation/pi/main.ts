@@ -1358,8 +1358,10 @@ const driver: ProductDriver = {
             {messages: [{role: 'user', content: request.prompt, timestamp: Date.now()}]},
             {signal, maxTokens: request.max_tokens, maxRetries: 0});
         recordPolicyModelUsage(result.usage);
-        if (result.stopReason !== 'stop' && result.stopReason !== 'length') throw Error('Policy model completion failed');
-        return result.content.filter(part => part.type === 'text').map(part => part.text).join('');
+        const text = (result.stopReason === 'stop' || result.stopReason === 'length')
+            ? result.content.filter(part => part.type === 'text').map(part => part.text).join('')
+            : null;
+        return { text, usage: result.usage };
     },
     capabilities,
     handle,

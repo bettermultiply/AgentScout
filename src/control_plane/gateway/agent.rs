@@ -204,7 +204,7 @@ impl Connection {
                         receipts.1.notify_all();
                         continue;
                     }
-                    Ok(Some(AgentWireMessage::ModelResult { request_id, text })) => {
+                    Ok(Some(AgentWireMessage::ModelResult { request_id, text, usage })) => {
                         if let Some(sender) = channel
                             .pending
                             .lock()
@@ -212,7 +212,7 @@ impl Connection {
                             .as_mut()
                             .and_then(|p| p.remove(&request_id))
                         {
-                            let _ = sender.send(text);
+                            let _ = sender.send((text, usage));
                         }
                         continue;
                     }
@@ -265,12 +265,13 @@ impl Drop for Connection {
     }
 }
 
-type PendingModels = HashMap<u64, mpsc::Sender<Option<String>>>;
+type PendingModels = HashMap<u64, mpsc::Sender<(Option<String>, Option<serde_json::Value>)>>;
+type PendingReplays = HashMap<u64, mpsc::Sender<Option<String>>>;
 
 pub(crate) struct Channel {
     writer: Mutex<UnixStream>,
     pending: Mutex<Option<PendingModels>>,
-    replays: Mutex<Option<PendingModels>>,
+    replays: Mutex<Option<PendingReplays>>,
     next_request: AtomicU64,
 }
 
@@ -303,7 +304,7 @@ impl Channel {
         request: &serde_json::Value,
         deadline: Instant,
         cancelled: &AtomicBool,
-    ) -> io::Result<serde_json::Value> {
+    ) -> (io::Result<serde_json::Value>, Option<serde_json::Value>) {
         let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.provider");
         crate::telemetry::parent(&span, crate::telemetry::current());
         let now = Instant::now();
@@ -330,6 +331,7 @@ impl Channel {
                     io::Error::new(io::ErrorKind::TimedOut, "Policy model request timed out")
                 })
         };
+        let mut usage_out = None;
         let result = span.in_scope(|| {
             let timeout_ms = remaining()?.as_millis().max(1) as u64;
             let request_id = self.next_request.fetch_add(1, Ordering::Relaxed);
@@ -355,7 +357,8 @@ impl Channel {
                 .and_then(|()| {
                     loop {
                         match receiver.recv_timeout(remaining()?.min(Duration::from_millis(10))) {
-                            Ok(text) => {
+                            Ok((text, usage)) => {
+                                usage_out = usage;
                                 break text
                                     .filter(|text| text.len() <= 1024 * 1024)
                                     .map(|text| serde_json::json!({"text": text}))
@@ -380,14 +383,15 @@ impl Channel {
             result
         });
         crate::telemetry::finish(&span, &result);
-        match result {
+        let final_result = match result {
             Err(error)
                 if request_deadline.is_some() && error.kind() != io::ErrorKind::Interrupted =>
             {
                 Ok(serde_json::json!({"text": null}))
             }
             result => result,
-        }
+        };
+        (final_result, usage_out)
     }
 }
 

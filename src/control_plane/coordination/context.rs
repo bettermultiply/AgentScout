@@ -292,6 +292,11 @@ impl ContextBuilder {
                         .unwrap_or(Value::Null);
                     ctx.insert(field.as_str().into(), value);
                 }
+                ContextField::ModelUsage => {
+                    let branch = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
+                        .map(|r| &r.usage_totals).cloned().unwrap_or_default();
+                    ctx.insert(field.as_str().into(), json!({"branch": branch, "tree": &scope.tree.tree_usage}));
+                }
             }
         }
         ctx
