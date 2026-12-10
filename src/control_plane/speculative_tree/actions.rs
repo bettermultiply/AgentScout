@@ -2034,6 +2034,7 @@ impl SpeculativeTree {
         branch.allow_promote &= !authority_moved;
         if keep {
             branch.yielded_action_ids.extend(part.results.iter().map(|result| result.id.clone()));
+            branch.yielded_files.extend(part.results.iter().flat_map(|result| result.files.iter().cloned()));
         }
         if branch.status == BranchStatus::Finished && branch.execution_state.turn_active {
             self.change_status(candidate, BranchStatus::Running, "Candidate turn continues after Yield")?;

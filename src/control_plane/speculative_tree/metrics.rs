@@ -589,6 +589,33 @@ impl BranchProgress {
         json!(self.action_reads.as_deref().unwrap_or(&ActionReads::default()))
     }
 
+    pub(crate) fn unclosed_writes_at(
+        &self,
+        cutoff_ms: Option<u64>,
+        facts: &std::collections::BTreeMap<String, super::ActionFinishedFact>,
+        yielded_files: &BTreeSet<String>,
+    ) -> BTreeSet<String> {
+        let Some(writes) = self.action_writes.as_deref() else {
+            return BTreeSet::new();
+        };
+        let mut unclosed = BTreeSet::new();
+        for record in &writes.0.by_action {
+            match (cutoff_ms, facts.get(&record.action_id)) {
+                // Finished before fork: visible in child lowerdir; unclosed if never yielded.
+                (Some(cutoff), Some(fact)) if fact.timestamp_ms <= cutoff => {
+                    unclosed.extend(record.paths.iter().filter(|p| !yielded_files.contains(*p)).cloned());
+                }
+                // Started after fork: invisible to child; unclosed if yielded to authority.
+                (Some(cutoff), Some(fact)) if fact.started_at_ms.is_some_and(|s| s > cutoff) => {
+                    unclosed.extend(record.paths.iter().filter(|p| yielded_files.contains(*p)).cloned());
+                }
+                // Straddles fork (started <= cutoff < finished) or unknown timing: unconditionally unclosed.
+                _ => unclosed.extend(record.paths.iter().cloned()),
+            }
+        }
+        unclosed
+    }
+
     pub(crate) fn action_reads(&self) -> Option<(&BTreeSet<String>, &BTreeSet<String>)> {
         self.action_reads
             .as_deref()

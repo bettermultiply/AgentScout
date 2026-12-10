@@ -1,4 +1,6 @@
 mod context;
+#[cfg(test)]
+pub(crate) use context::extract_authority_suffix;
 mod controller;
 pub mod execution;
 pub(crate) mod interaction;

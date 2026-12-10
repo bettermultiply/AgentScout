@@ -92,9 +92,17 @@ control plane 可在 candidate 尚未达到提交条件时因 `dispose`、资源
 
 尚未被接受的投机 Branch 失败或被丢弃后，对有效执行、成功产物与副作用的影响等效于从未创建（不重放、不保留部分成功产物，并收敛副作用）；审计记录与旁支消息保留供观察和导出。受控元数据应区分 `Proposal invalidated`、`evaluated but rejected`、`policy/resource cancelled`、`execution failed` 与 `superseded`。
 
-### 4.7 后代 Branch 重新挂载
+### 4.7 后代 Branch 重新挂载（过继）
 
-权威分支推进到下一个 Chance 时，符合过继条件的 `Yield` 候选随其 Proposal 和后代依赖过继，在新 Chance 重新参与 `match` / `dispose`。过继不更换环境基线，也不回滚权威历史；不匹配时正常清理候选子树。
+`Yield` 本质上是**带过继的部分接受**：权威分支推进到下一个 Chance（$C_{\text{next}}$）时，符合条件的 `Yield` 候选及其嵌套子分支可过继到 $C_{\text{next}}$ 重新参与 `match` / `dispose`。过继**不重挂物理 overlay、也不回滚权威历史**，而是保留原权威分叉锚点 $t_0$ 供后续后缀新鲜度校验（确保 $C_1 \to C_{\text{next}}$ 期间权威的写入不会丢失，也不会因权威修改无关文件而误杀在飞分支）。
+
+当已 `Yield` 的候选 $B_1$ 自身不再有未交付工作而退休时，其嵌套子分支 $B_2$（于 $C_2$ 从 $B_1$ 分叉）无论是否仍在运行，都可直接过继到权威 $C_{\text{next}}$，并将未闭合写差集累积到 $B_2$ 及其后代分支：
+
+$$U = (W_1@C_2 \setminus W_1^{\text{yield}}) \cup (W_1^{\text{post-}C_2} \cap W_1^{\text{yield}}) \cup W_1^{\text{straddle-}C_2}$$
+
+过继时剥离已满足的 $(C_1, P_1)$ 前提（`assumption_depth` 减 1），继承权威分叉锚点 $t_0$ 与累积差集 $U_{\text{acc}}$，存储层通过引用计数维持只读底层、控制面可立即回收 $B_1$：
+- 后续校验（`match` / `dispose`）统一将 $W_A[t_0, t_2] \cup U_{\text{acc}}$ 作为有效写集，只要求最终读集与其不相交（$R_k \cap (W_A[t_0, t_2] \cup U_{\text{acc}}) = \varnothing$，或经 `ComparePaths` 确认内容一致），无需在过继时刻要求差集为空；
+- 若 $U_{\text{acc}} \neq \varnothing$，因物理底层与权威存在未物化差异，控制面禁止 `Promote`，仅允许工具结果复用（`Yield` / `Salvage`）；若前提被证伪，则拒绝过继并按子树清理。
 
 无需创建新 Chance：若原父级仍是权威，后台候选没有未决祖先假设，权威模型产出工具调用且尚未执行时，Policy 可通过 `Yield` 或 `Salvage` 复用候选已完成的工具结果。`Yield` 保留候选，后续轮次仍可选择尚未交付的结果；同一源动作不能再次复用，同一目标调用只能接受一次结果。
 

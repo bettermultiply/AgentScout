@@ -1096,3 +1096,201 @@ fn admit(tree: &mut SpeculativeTree, branch: &str, action: &str) -> String {
         .chance_id
         .clone()
 }
+
+#[test]
+fn reattached_candidate_preserves_original_authority_fork_suffix() {
+    let (mut tree, parent, _) = nested_tree();
+    tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionWrites);
+    tree.chances.get_mut("chance-1").unwrap().speculation_started_at_ms = Some(100);
+    tree.branch_mut(&parent).unwrap().env_fork_started_at_ms = Some(100);
+    tree.branch_mut(&parent).unwrap().yielded = true;
+    tree.branch_mut(&parent).unwrap().execution_state.turn_active = true;
+
+    // Authority writes a file between C1 (t=100) and C_next (t=200).
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "auth-write".into(),
+        action_kind: ActionKind::ToolExecution,
+        name: "edit".into(),
+        arguments: json!({}),
+        semantics: Vec::new(),
+        parent_action_id: None,
+        checkpoint: None,
+        timestamp_ms: 140,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(),
+        branch_id: "authority".into(),
+        action_id: "auth-write".into(),
+        action_kind: ActionKind::ToolExecution,
+        status: ActionStatus::Succeeded,
+        result: json!({"tool_name": "edit", "payload": "ok"}),
+        evidence: Some(json!({"action_writes": {"paths": ["/work/auth.py"], "truncated": false}})),
+        timestamp_ms: 150,
+    }).unwrap();
+
+    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
+        task_id: "task-1".into(),
+        policy_digest: Some("test-policy".into()),
+        rule_name: Some("default".into()),
+        branch_id: "authority".into(),
+        action_id: "op-next".into(),
+        action_kind: ActionKind::ToolExecution,
+        parent_action_id: None,
+        name: "tool".into(),
+        arguments: json!({}),
+        checkpoint: None,
+        timestamp_ms: 200,
+    }).unwrap();
+    let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
+    assert_eq!(tree.branches[&parent].chance_id.as_deref(), Some(next.as_str()));
+    assert_eq!(tree.branches[&parent].env_fork_started_at_ms, Some(100));
+
+    let suffix = crate::control_plane::coordination::extract_authority_suffix(
+        &tree, Some(&next), Some("authority"), Some(&parent),
+    );
+    let paths: Vec<&str> = suffix["action_writes"]["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(paths, vec!["/work/auth.py"]);
+}
+
+#[test]
+fn yielded_parent_reparents_nested_child_when_unclosed_writes_empty() {
+    let (mut tree, b1, b2) = nested_tree();
+    tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionWrites);
+    tree.chances.get_mut("chance-1").unwrap().speculation_started_at_ms = Some(100);
+    tree.chances.get_mut("chance-2").unwrap().speculation_started_at_ms = Some(120);
+    tree.branch_mut(&b1).unwrap().env_fork_started_at_ms = Some(100);
+
+    // B1 writes /work/a.py before C2 (t=110 <= 120), yields it, and stops.
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: b1.clone(),
+        action_id: "b1-write".into(),
+        action_kind: ActionKind::ToolExecution,
+        name: "edit".into(),
+        arguments: json!({}),
+        semantics: Vec::new(),
+        parent_action_id: None,
+        checkpoint: None,
+        timestamp_ms: 105,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(),
+        branch_id: b1.clone(),
+        action_id: "b1-write".into(),
+        action_kind: ActionKind::ToolExecution,
+        status: ActionStatus::Succeeded,
+        result: json!({"tool_name": "edit", "payload": "ok"}),
+        evidence: Some(json!({"action_writes": {"paths": ["/work/a.py"], "truncated": false}})),
+        timestamp_ms: 110,
+    }).unwrap();
+    {
+        let b1_rec = tree.branch_mut(&b1).unwrap();
+        b1_rec.yielded = true;
+        b1_rec.yielded_action_ids.insert("b1-write".into());
+        b1_rec.yielded_files.insert("/work/a.py".into());
+        b1_rec.execution_state.turn_active = false;
+    }
+
+    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
+        task_id: "task-1".into(),
+        policy_digest: Some("test-policy".into()),
+        rule_name: Some("default".into()),
+        branch_id: "authority".into(),
+        action_id: "op-next".into(),
+        action_kind: ActionKind::ToolExecution,
+        parent_action_id: None,
+        name: "tool".into(),
+        arguments: json!({}),
+        checkpoint: None,
+        timestamp_ms: 200,
+    }).unwrap();
+    let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
+    let b2_rec = &tree.branches[&b2];
+    assert_eq!(b2_rec.parent_branch_id.as_deref(), Some("authority"));
+    assert_eq!(b2_rec.chance_id.as_deref(), Some(next.as_str()));
+    assert!(b2_rec.reattached);
+    assert!(b2_rec.allow_promote);
+    assert_eq!(b2_rec.env_fork_started_at_ms, Some(100));
+    assert!(b2_rec.unclosed_ancestor_writes.is_empty());
+    assert_eq!(b2_rec.assumption_set.len(), 1);
+    assert_eq!(b2_rec.assumption_set[0].chance_id, next);
+}
+
+#[test]
+fn yielded_parent_carries_unclosed_writes_into_validation_and_forbids_promote() {
+    let (mut tree, b1, b2) = nested_tree();
+    tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionWrites);
+    tree.chances.get_mut("chance-1").unwrap().speculation_started_at_ms = Some(100);
+    tree.chances.get_mut("chance-2").unwrap().speculation_started_at_ms = Some(120);
+    tree.branch_mut(&b1).unwrap().env_fork_started_at_ms = Some(100);
+    // B2 is still running when B1 retires.
+    tree.branch_mut(&b2).unwrap().execution_state.turn_active = true;
+
+    // B1 writes /work/private.log before C2 and does NOT yield it.
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: b1.clone(),
+        action_id: "b1-priv".into(),
+        action_kind: ActionKind::ToolExecution,
+        name: "bash".into(),
+        arguments: json!({}),
+        semantics: Vec::new(),
+        parent_action_id: None,
+        checkpoint: None,
+        timestamp_ms: 105,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(),
+        branch_id: b1.clone(),
+        action_id: "b1-priv".into(),
+        action_kind: ActionKind::ToolExecution,
+        status: ActionStatus::Succeeded,
+        result: json!({"tool_name": "bash", "payload": "ok"}),
+        evidence: Some(json!({"action_writes": {"paths": ["/work/private.log"], "truncated": false}})),
+        timestamp_ms: 110,
+    }).unwrap();
+    {
+        let b1_rec = tree.branch_mut(&b1).unwrap();
+        b1_rec.yielded = true;
+        b1_rec.yielded_action_ids.insert("b1-priv".into());
+        b1_rec.execution_state.turn_active = false;
+    }
+
+    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
+        task_id: "task-1".into(),
+        policy_digest: Some("test-policy".into()),
+        rule_name: Some("default".into()),
+        branch_id: "authority".into(),
+        action_id: "op-next".into(),
+        action_kind: ActionKind::ToolExecution,
+        parent_action_id: None,
+        name: "tool".into(),
+        arguments: json!({}),
+        checkpoint: None,
+        timestamp_ms: 200,
+    }).unwrap();
+    let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
+    let b2_rec = &tree.branches[&b2];
+    assert_eq!(b2_rec.parent_branch_id.as_deref(), Some("authority"));
+    assert_eq!(b2_rec.chance_id.as_deref(), Some(next.as_str()));
+    assert!(!b2_rec.allow_promote);
+    assert!(b2_rec.unclosed_ancestor_writes.contains("/work/private.log"));
+
+    let suffix = crate::control_plane::coordination::extract_authority_suffix(
+        &tree, Some(&next), Some("authority"), Some(&b2),
+    );
+    let paths: Vec<&str> = suffix["action_writes"]["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(paths, vec!["/work/private.log"]);
+}
