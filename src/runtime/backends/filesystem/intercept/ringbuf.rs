@@ -46,7 +46,6 @@ impl Event {
 #[derive(Default)]
 pub(super) struct CommandWrites {
     paths: BTreeSet<PathBuf>,
-    bytes: usize,
     pub truncated: bool,
 }
 
@@ -56,21 +55,13 @@ impl CommandWrites {
     }
 
     pub fn record(&mut self, event: Event) {
-        if let Some(path) = event.path() {
-            if is_cache_noise_path(&path) {
-                return;
-            }
-            if self.paths.contains(&path) {
-                return;
-            }
-            let bytes = path.as_os_str().len() + 1;
-            if self.paths.len() < MAX_RECORDED_PATHS && self.bytes + bytes <= PATH_BYTES_LIMIT {
-                self.bytes += bytes;
-                self.paths.insert(path);
-                return;
-            }
+        let Some(path) = event.path() else {
+            self.truncated = true;
+            return;
+        };
+        if !is_cache_noise_path(&path) {
+            self.paths.insert(path);
         }
-        self.truncated = true;
     }
 }
 

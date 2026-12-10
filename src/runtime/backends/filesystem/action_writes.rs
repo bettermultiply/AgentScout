@@ -9,10 +9,7 @@ use std::path::{Path, PathBuf};
 
 use super::util::is_cache_noise_path;
 
-const WATCH_LIMIT: usize = 1024;
-const SCAN_LIMIT: usize = 16_384;
-const READ_LIMIT: usize = 64;
-const PATH_BYTES_LIMIT: usize = 96 * 1024;
+
 const CHANGES: u32 = libc::IN_CREATE
     | libc::IN_CLOSE_WRITE
     | libc::IN_MODIFY
@@ -24,8 +21,6 @@ const CHANGES: u32 = libc::IN_CREATE
 pub(super) struct Writes {
     paths: BTreeSet<String>,
     truncated: bool,
-    #[serde(skip)]
-    bytes: usize,
 }
 
 impl Writes {
@@ -41,14 +36,7 @@ impl Writes {
             self.truncated = true;
             return;
         };
-        if !self.paths.contains(path) {
-            if self.bytes + path.len() + 1 > PATH_BYTES_LIMIT {
-                self.truncated = true;
-                return;
-            }
-            self.bytes += path.len() + 1;
-            self.paths.insert(path.to_owned());
-        }
+        self.paths.insert(path.to_owned());
     }
 }
 
@@ -137,9 +125,8 @@ impl Reader {
             directories: HashMap::new(),
             incomplete: false,
         };
-        let mut budget = SCAN_LIMIT;
         let mut baseline = Writes::default();
-        reader.scan(PathBuf::new(), &mut baseline, &mut budget);
+        reader.scan(PathBuf::new(), &mut baseline);
         reader.incomplete |= baseline.truncated;
         Ok(reader)
     }
@@ -171,15 +158,11 @@ impl Reader {
         Ok(unsafe { File::from_raw_fd(fd as i32) })
     }
 
-    fn scan(&mut self, relative: PathBuf, output: &mut Writes, budget: &mut usize) {
+    fn scan(&mut self, relative: PathBuf, output: &mut Writes) {
         let mut pending = vec![relative];
         while let Some(path) = pending.pop() {
             if is_cache_noise_path(&path) {
                 continue;
-            }
-            if self.directories.len() >= WATCH_LIMIT || *budget == 0 {
-                self.incomplete = true;
-                return;
             }
             let Ok(directory) = self.open(&path) else {
                 output.truncated = true;
@@ -205,11 +188,6 @@ impl Reader {
                 continue;
             };
             for entry in entries {
-                if *budget == 0 {
-                    self.incomplete = true;
-                    return;
-                }
-                *budget -= 1;
                 let Ok((entry, kind)) =
                     entry.and_then(|entry| entry.file_type().map(|kind| (entry, kind)))
                 else {
@@ -237,9 +215,8 @@ impl Reader {
         let mut result = Writes::default();
         let mut created = BTreeSet::new();
         let mut moved = HashMap::new();
-        let mut budget = SCAN_LIMIT;
         let mut buffer = [0_u8; 16 * 1024];
-        for _ in 0..READ_LIMIT {
+        loop {
             let count = match self.queue.read(&mut buffer) {
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -286,7 +263,7 @@ impl Reader {
                             });
                         }
                         if mask & (libc::IN_CREATE | libc::IN_MOVED_TO) != 0 {
-                            self.scan(path, &mut result, &mut budget);
+                            self.scan(path, &mut result);
                         }
                     } else {
                         self.record(&path, &mut result);

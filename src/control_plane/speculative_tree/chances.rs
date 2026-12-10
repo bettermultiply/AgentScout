@@ -133,7 +133,111 @@ impl SpeculativeTree {
             self.observe(ObservationContent::ProposalAdded { chance_id: next.into(), proposal });
             self.settle_discarded_chance(&old, DiscardedReason::NotSelected, "Candidate continued at a new Chance")?;
         }
+        self.reparent_nested_yielded_children(parent, next)?;
         Ok(())
+    }
+
+    fn reparent_nested_yielded_children(&mut self, authority: &str, next: &str) -> io::Result<()> {
+        let retired_parents: Vec<_> = self
+            .pending_candidates()
+            .into_iter()
+            .filter(|id| {
+                let branch = &self.branches[id];
+                (branch.yielded || !branch.yielded_action_ids.is_empty())
+                    && branch.chance_id.as_deref() != Some(next)
+                    && self.chance_parent(branch) == Some(authority)
+                    && self.yield_candidate_stopped(branch)
+            })
+            .collect();
+        for b1_id in retired_parents {
+            let (Some(old_c1), Some(p1)) = (
+                self.branches[&b1_id].chance_id.clone(),
+                self.branches[&b1_id].proposal_id.clone(),
+            ) else {
+                continue;
+            };
+            let b1_anchor = self.branches[&b1_id]
+                .env_fork_started_at_ms
+                .or_else(|| self.chances.get(&old_c1).and_then(|c| c.speculation_started_at_ms));
+            let b1_prior_unclosed = self.branches[&b1_id].unclosed_ancestor_writes.clone();
+            let children: Vec<_> = self
+                .pending_candidates()
+                .into_iter()
+                .filter(|id| self.chance_parent(&self.branches[id]) == Some(b1_id.as_str()))
+                .collect();
+            for b2_id in children {
+                let Some(c2_id) = self.branches[&b2_id].chance_id.clone() else {
+                    continue;
+                };
+                let Some(b2_proposal) = self.branch_proposal(&b2_id).cloned() else {
+                    continue;
+                };
+                let c2_start = self.chances.get(&c2_id).and_then(|c| c.speculation_started_at_ms);
+                let b1 = &self.branches[&b1_id];
+                let mut inherited_unclosed = b1.progress.unclosed_writes_at(
+                    c2_start,
+                    &b1.action_facts,
+                    &b1.yielded_files,
+                );
+                inherited_unclosed.extend(b1_prior_unclosed.iter().cloned());
+                let subtree = self.live_subtree_ids(&b2_id);
+                self.chance_mut(&c2_id)?.branch_ids.retain(|branch| branch != &b2_id);
+                let next_chance = self.chance_mut(next)?;
+                next_chance.branch_ids.push(b2_id.clone());
+                next_chance.proposals.push(b2_proposal.clone());
+                for id in &subtree {
+                    let branch = self.branch_mut(id)?;
+                    branch.assumption_set.retain(|a| !(a.chance_id == old_c1 && a.proposal_id == p1));
+                    for assumption in &mut branch.assumption_set {
+                        if assumption.chance_id == c2_id && assumption.proposal_id == b2_proposal.proposal_id {
+                            assumption.chance_id = next.to_owned();
+                        }
+                    }
+                    branch.env_fork_started_at_ms = b1_anchor.or(branch.env_fork_started_at_ms);
+                    branch.unclosed_ancestor_writes.extend(inherited_unclosed.iter().cloned());
+                    // Non-empty unclosed writes mean lowerdir differs from authority; forbid physical Promote.
+                    if !branch.unclosed_ancestor_writes.is_empty() {
+                        branch.allow_promote = false;
+                    }
+                }
+                let branch = self.branch_mut(&b2_id)?;
+                branch.parent_branch_id = Some(authority.to_owned());
+                branch.chance_id = Some(next.to_owned());
+                branch.allow_promote = b2_proposal.allow_promote && branch.unclosed_ancestor_writes.is_empty();
+                branch.yielded = false;
+                branch.reattached = true;
+                branch.deferred_validation = None;
+                branch.extent_disposed = false;
+                self.observe(ObservationContent::ProposalAdded {
+                    chance_id: next.into(),
+                    proposal: b2_proposal,
+                });
+                self.settle_discarded_chance(
+                    &c2_id,
+                    DiscardedReason::NotSelected,
+                    "Nested candidate reparented to authority Chance",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn live_subtree_ids(&self, root_id: &str) -> Vec<String> {
+        let mut result = vec![root_id.to_owned()];
+        let mut cursor = 0;
+        while cursor < result.len() {
+            let current = result[cursor].clone();
+            cursor += 1;
+            for (id, branch) in &self.branches {
+                if !branch.status.is_discarded()
+                    && branch.parent_branch_id.as_deref() == Some(current.as_str())
+                    && !result.contains(id)
+                {
+                    result.push(id.clone());
+                }
+            }
+        }
+        result
     }
 
     pub(crate) fn change_chance_stage(

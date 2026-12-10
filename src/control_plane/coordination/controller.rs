@@ -2442,7 +2442,7 @@ fn build_overlap_check(
         .and_then(|id| tree.branches.get(id))
         .and_then(|b| b.environment_id.as_deref())?;
     let source_env = branch.environment_id.as_deref()?;
-    let suffix = super::context::extract_authority_suffix(tree, chance_id, parent);
+    let suffix = super::context::extract_authority_suffix(tree, chance_id, parent, Some(branch.branch_id.as_str()));
     let write_entries = suffix["action_writes"]["paths"].as_array()?;
     let writes: Vec<&str> = write_entries.iter().filter_map(|v| v.as_str()).collect();
     let (files, dirs) = compute_overlap_paths(read_paths, dir_listings, &writes);

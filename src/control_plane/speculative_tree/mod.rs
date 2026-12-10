@@ -278,8 +278,14 @@ pub struct BranchRecord {
     pub(crate) assumption_set: Vec<Assumption>,
     #[serde(default = "crate::control_plane::gateway::agent::protocol::default_allow_promote")]
     pub(crate) allow_promote: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) env_fork_started_at_ms: Option<u64>,
+    #[serde(default)]
+    pub(crate) unclosed_ancestor_writes: BTreeSet<String>,
     #[serde(default)]
     pub(crate) yielded_action_ids: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) yielded_files: BTreeSet<String>,
     #[serde(default)]
     pub(crate) reused_source_actions: BTreeSet<String>,
     #[serde(default)]

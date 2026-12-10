@@ -102,6 +102,7 @@ impl ContextBuilder {
                             scope.tree,
                             scope.chance_id,
                             scope.parent_branch_id,
+                            scope.candidate_id,
                         ),
                     );
                 }
@@ -411,17 +412,21 @@ pub(super) fn extract_runtime(
     runtime
 }
 
-pub(super) fn extract_authority_suffix(
+pub(crate) fn extract_authority_suffix(
     tree: &SpeculativeTree,
     chance_id: Option<&str>,
     parent_branch_id: Option<&str>,
+    candidate_id: Option<&str>,
 ) -> Value {
     let chance = chance_id.and_then(|id| tree.chances.get(id));
     let parent = chance
         .map(|c| c.parent_branch_id.as_str())
         .or(parent_branch_id);
     let fork_operation_id = chance.map(|c| c.operation_id.as_str());
-    let start_ms = chance.and_then(|c| c.speculation_started_at_ms);
+    let start_ms = candidate_id
+        .and_then(|id| tree.branches.get(id))
+        .and_then(|b| b.env_fork_started_at_ms)
+        .or_else(|| chance.and_then(|c| c.speculation_started_at_ms));
 
     let mut completed_actions = Vec::new();
     let mut active_actions = Vec::new();
@@ -533,6 +538,23 @@ pub(super) fn extract_authority_suffix(
         "active_actions": active_actions,
         "truncated": truncated,
     });
+    if let Some(extra_writes) = candidate_id
+        .and_then(|id| tree.branches.get(id))
+        .map(|b| &b.unclosed_ancestor_writes)
+        .filter(|set| !set.is_empty())
+    {
+        let mut writes_obj = authority_action_writes
+            .unwrap_or_else(|| json!({"by_action": [], "paths": [], "truncated": false}));
+        let mut merged: std::collections::BTreeSet<String> = writes_obj["paths"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect();
+        merged.extend(extra_writes.iter().cloned());
+        writes_obj["paths"] = json!(merged.into_iter().collect::<Vec<_>>());
+        authority_action_writes = Some(writes_obj);
+    }
     if let Some(action_writes) = authority_action_writes {
         suffix["action_writes"] = action_writes;
     }
