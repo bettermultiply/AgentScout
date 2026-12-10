@@ -15,6 +15,13 @@ READ_ONLY_TOOLS = {'read', 'grep', 'glob', 'ls', 'bash'}
 BARRIER_WORDS = ('rm ', 'rm\t', 'git push', 'git reset --hard', 'git clean', 'curl ', 'wget ', 'ssh ', 'scp ')
 CACHE_SUFFIXES = ('.pyc',)
 CACHE_DIRS = {'.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache'}
+TOOL_RUNAHEAD_PAYLOAD = {
+    'content': [{
+        'type': 'text',
+        'text': 'Command succeeded. Continue with the next read-only inspection steps without rerunning this command.',
+    }],
+    'isError': False,
+}
 
 
 def _canonical_arguments(arguments):
@@ -45,68 +52,84 @@ def _command_barrier(arguments):
 
 
 def admit_tool_runahead(data, *, policy_config, capabilities):
-    state = data.get('state') or {}
-    if state.get('is_candidate'):
+    op = data.get('op') or {}
+    if not op.get('authority', True):
         return False
-    operation = state.get('next_action') or data.get('op') or {}
-    return not _command_barrier(operation.get('arguments') or {})
+    return not _command_barrier(op.get('arguments') or {})
 
 
-def _has_cow(data):
-    caps = (data.get('capability_context') or {}).get('runtime_capabilities') or {}
-    process = data.get('process_context') or {}
-    return (caps.get('branch_environment') is True
+def _has_cow(ctx):
+    caps = (ctx.get('runtime') or {}).get('capabilities') or {}
+    return ((caps.get('effect_protection') or {}).get('fs_cow') is True
+            or caps.get('branch_environment') is True
             or caps.get('filesystem_fork_cost') is not None
             or caps.get('filesystem_btrfs_incremental_diff') is True
-            or 'filesystem' in (process.get('runtime_backends') or []))
+            or 'filesystem' in (ctx.get('runtime_backends') or [])
+            or 'filesystem' in (caps.get('backends') or []))
 
 
-def _draft(width, label):
-    return {'generation': 'batch', 'proposals': [{
+def _draft(width, label, *, payload=None):
+    proposal = {
         'allow_promote': True,
         'provenance': {'source': 'rule', 'label': label, 'extra': {'chain_depth': width}},
-    }]}
+    }
+    if payload is not None:
+        proposal['payload'] = payload
+    return {'generation': 'batch', 'proposals': [proposal]}
 
 
 def predict_tool_runahead(data, *, policy_config, capabilities):
-    process = data.get('process_context') or {}
-    if not process.get('is_authority') or not _has_cow(data):
+    ctx = data.get('context') or {}
+    if not ctx.get('is_authority') or not _has_cow(ctx):
         return {'abstain': True, 'reason': 'not_authority_or_no_cow'}
     depth = max(1, int(policy_config.get('chain_depth', 3)))
     if any((branch.get('proposal_provenance') or {}).get('label') == TOOL_RUNAHEAD
-           for branch in process.get('active_branches') or []):
+           for branch in ctx.get('active_branches') or []):
         return {'abstain': True, 'reason': 'runahead_in_flight'}
-    return _draft(depth, TOOL_RUNAHEAD)
+    return _draft(depth, TOOL_RUNAHEAD, payload=TOOL_RUNAHEAD_PAYLOAD)
 
 
 def predict_model_action(data, *, policy_config, capabilities):
-    process = data.get('process_context') or {}
-    if not process.get('is_authority') or not _has_cow(data):
+    ctx = data.get('context') or {}
+    if not ctx.get('is_authority') or not _has_cow(ctx):
         return {'abstain': True, 'reason': 'not_authority_or_no_cow'}
     depth = max(1, int(policy_config.get('chain_depth', 3)))
     return _draft(depth, MODEL_ACTION_DRAFT)
 
 
 def extent_runahead(data, *, policy_config, capabilities):
-    state = data.get('process_state') or {}
-    phase = state.get('phase')
-    facts = state.get('semantic_facts') or {}
+    progress = data.get('progress') or {}
+    ctx = data.get('context') or {}
+    phase = progress.get('phase')
+    facts = ctx.get('semantic_facts') or {}
     if phase == 'tool_execution':
-        name = (facts.get('next_action') or {}).get('name')
+        next_action = facts.get('next_action') or {}
+        name = next_action.get('name')
         if name not in READ_ONLY_TOOLS:
+            return 'stop'
+        if name == 'bash' and _command_barrier(next_action.get('arguments') or {}):
             return 'stop'
     if phase not in ('model_inference', 'tool_execution'):
         return 'stop'
-    completed = (state.get('resource_counters') or {}).get('steps_completed', 0)
+    completed = progress.get('steps_completed', 0)
     depth = max(1, int(policy_config.get('chain_depth', 3)))
     return 'stop' if completed >= depth else 'continue'
 
 
 def effect_runahead(data, *, policy_config, capabilities):
     effect = data.get('effect') or {}
+    if effect.get('kind') == 'action_effect_held':
+        return {'decision': 'discard'}
     tool = effect.get('tool') or effect.get('name')
+    args = effect.get('arguments') or {}
     if tool not in READ_ONLY_TOOLS:
         return {'mode': 'deny', 'reason': 'tool is outside the read-only run-ahead allowlist'}
+    if tool == 'read':
+        path = args.get('path')
+        if isinstance(path, str) and '..' in path.split('/'):
+            return {'mode': 'deny', 'reason': 'outside_workspace_boundary'}
+    if tool == 'bash' and _command_barrier(args):
+        return {'mode': 'deny', 'reason': 'barrier command in read-only run-ahead'}
     return {'mode': 'allow', 'reason': 'read-only tool in COW environment'}
 
 
@@ -200,7 +223,7 @@ def match_runahead(data, *, policy_config, capabilities):
     elif (data['proposal'].get('provenance') or {}).get('label') == TOOL_RUNAHEAD:
         # Indeterminate + empty Yield keeps even a stopped source alive
         # when releasing the original tool Chance.
-        return {'verdict': 'indeterminate' if safe or candidate.get('active_tools') else 'incompatible'}
+        pairs = []
     else:
         calls = authority.get('tool_calls') or []
         predicted = candidate.get('tool_calls') or []
@@ -210,14 +233,14 @@ def match_runahead(data, *, policy_config, capabilities):
             if key is None or key != _call_key(guess.get('name'), guess.get('arguments')):
                 break
             prefix.append(call)
-        pairs = []
-        if candidate.get('tool_reuse_eligible'):
-            for call in prefix:
-                pair = _available_reuse({'tool_calls': [call]}, safe)
-                if not pair or any(p['source_action_id'] == pair[0]['source_action_id'] for p in pairs):
-                    break
-                pairs.extend(pair)
-    return {'verdict': 'compatible' if pairs else 'incompatible', 'details': {'tool_reuse': pairs}}
+        pairs = (_available_reuse(
+            {'tool_calls': prefix, 'claimed_targets': authority.get('claimed_targets') or []}, safe)
+            if candidate.get('tool_reuse_eligible') else [])
+    if pairs:
+        return {'verdict': 'compatible', 'details': {'tool_reuse': pairs}}
+    if safe or candidate.get('active_tools'):
+        return {'verdict': 'indeterminate', 'details': {'tool_reuse': []}}
+    return {'verdict': 'incompatible', 'details': {'tool_reuse': []}}
 
 
 def _dispose_one(entry, context, *, policy_config):
@@ -228,10 +251,12 @@ def _dispose_one(entry, context, *, policy_config):
     safe = _safe_actions(context, candidate)
     promotable = candidate.get('allow_promote', True)
     eligible = candidate.get('tool_reuse_eligible')
-    proposal = entry.get('proposal') or {}
-    runahead = (proposal.get('provenance') or {}).get('label') == TOOL_RUNAHEAD
     discarded = {'intent': 'Discard'}
-    terminal = resolution in ('cancelled', 'error', 'failed', 'preempted', 'extent_reached')
+    if resolution == 'extent_reached':
+        if safe and (context.get('authority_outcome') is None or not promotable):
+            return []
+        return [discarded]
+    terminal = resolution in ('cancelled', 'error', 'failed', 'preempted')
     if not terminal and eligible:
         safe_ids = {item['action_id'] for item in safe}
         pairs = [pair for pair in (((entry.get('match') or {}).get('details') or {}).get('tool_reuse') or [])
@@ -240,13 +265,13 @@ def _dispose_one(entry, context, *, policy_config):
         pairs = []
     if pairs:
         consumed = {pair['source_action_id'] for pair in pairs}
-        remaining = any(entry['action_id'] not in consumed for entry in safe)
+        remaining = any(item['action_id'] not in consumed for item in safe)
         intent = 'Yield' if not promotable and (remaining or candidate.get('active_tools')) else 'Salvage'
         result = {'intent': intent, 'reuse_tool_result': pairs, 'results': [
             {'id': pair['source_action_id'], 'files': [], 'notification': 'Fresh validated tool observation reused without re-execution.'}
             for pair in pairs]}
         return [result] if intent == 'Yield' or resolution == 'accepted' else [result, discarded]
-    if not terminal and (runahead if promotable else eligible) and (safe or candidate.get('active_tools')):
+    if not terminal and resolution != 'accepted' and (promotable or eligible) and (safe or candidate.get('active_tools')):
         return [{'intent': 'Yield', 'results': []}]
     if policy_config.get('partial_acceptance') and safe:
         result = {'intent': 'Salvage', 'results': [
@@ -266,9 +291,24 @@ def dispose_runahead(data, *, policy_config, capabilities):
 
 def rebalance(data, *, policy_config, capabilities):
     active, paused = data.get('active', []), data.get('paused', [])
-    limit = int((data.get('context') or {}).get('scheduling', {}).get('max_active_candidates',
-                policy_config.get('max_active_candidates', 6)))
-    excess = max(0, len(active) - limit)
-    yielding = sorted((item for item in active if not item.get('allow_promote', True)),
-                      key=lambda item: (item.get('started_at_ms', 0), item.get('branch_id', '')))
-    return [{'branch_id': item['branch_id'], 'action': 'preempt'} for item in yielding[:excess]]
+    scheduling = (data.get('context') or {}).get('scheduling') or {}
+    failed_limit = int(policy_config.get('preempt_failed_tools', 2))
+    preempt = [branch for branch in active + paused
+               if (branch.get('tool_counts') or {}).get('failed', 0) >= failed_limit]
+    removed = {branch['branch_id'] for branch in preempt}
+    waiting = scheduling.get('waiting_chance')
+    limit = int(scheduling.get('max_active_candidates', policy_config.get('max_active_candidates', 6)))
+    running = [branch for branch in active if branch['branch_id'] not in removed]
+    excess = max(0, len(running) - limit + int(bool(waiting and limit > 0)))
+    eviction_order = sorted(
+        running,
+        key=lambda branch: (bool(branch.get('allow_promote', True)), branch.get('started_at_ms', 0), branch.get('branch_id', '')),
+    )
+    evicted = eviction_order[:excess]
+    available = max(0, limit - len(running) + len(evicted) - int(bool(waiting)))
+    resumable = sorted(
+        (branch for branch in paused if branch['branch_id'] not in removed),
+        key=lambda branch: (branch.get('started_at_ms', 0), branch.get('branch_id', '')),
+    )
+    return ([{'branch_id': branch['branch_id'], 'action': 'preempt'} for branch in preempt + evicted]
+            + [{'branch_id': branch['branch_id'], 'action': 'resume'} for branch in resumable[:available]])

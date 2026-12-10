@@ -34,6 +34,8 @@ rules:
       function: extent_runahead
       inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
+      policy_config:
+        chain_depth: 3
     effect:
       file: decisions.py
       function: effect_runahead
@@ -70,6 +72,8 @@ rules:
       function: extent_runahead
       inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
+      policy_config:
+        chain_depth: 3
     effect:
       file: decisions.py
       function: effect_runahead
