@@ -102,7 +102,7 @@ Proposal = {
     payload?: non-null JSON,
     provenance?: { source?, label?, confidence? ∈ [0,1], extra? },
     model?: nonblank string | null,
-    thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | null,
+    thinking?: nonblank string | null,
     candidate_guidance?: nonblank string | null,
     allow_promote?: boolean = true,
     environment_base?: "parent" | "initial" = "parent"
