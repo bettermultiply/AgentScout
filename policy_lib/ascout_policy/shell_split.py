@@ -29,7 +29,7 @@ def _boundaries(source):
                 return None
             paren_depth -= 1
             has_command = True
-            at_cmd_start = False
+            at_cmd_start = True
             position += 1
             continue
         if ch == '`':
@@ -129,21 +129,118 @@ def _boundaries(source):
     return boundaries
 
 
-def split_command(command, predicate):
-    """Split a compound shell command at the earliest top-level boundary whose tail matches predicate."""
-    if not isinstance(command, str) or '\0' in command:
+def top_level_statements(command):
+    """Split a shell command into top-level (op, statement) pairs, or None if unsafe/malformed."""
+    if not isinstance(command, str) or '\0' in command or not command.strip():
+        return None
+    boundaries = _boundaries(command)
+    if boundaries is None:
+        return None
+    statements = []
+    start = 0
+    incoming_op = None
+    for end, after, op in boundaries:
+        part = command[start:end].strip()
+        if part:
+            statements.append((incoming_op, part))
+            incoming_op = op
+        start = after
+    tail = command[start:].strip()
+    if tail:
+        statements.append((incoming_op, tail))
+    return statements or None
+
+
+def split_by_predicate(command, predicate):
+    """Split a compound shell command isolating statements matching predicate and coalescing non-targets."""
+    if not isinstance(command, str) or '\0' in command or not command.strip():
         return None
     boundaries = _boundaries(command)
     if not boundaries:
         return None
-    for index, (end, after, separator) in enumerate(boundaries):
-        if not command[:end].strip():
+    spans = []
+    start = 0
+    incoming_op = None
+    for end, after, op in boundaries:
+        raw = command[start:end]
+        if raw.strip():
+            spans.append((incoming_op, start, end, raw.strip()))
+            incoming_op = op
+        start = after
+    tail = command[start:]
+    if tail.strip():
+        spans.append((incoming_op, start, len(command), tail.strip()))
+    if len(spans) < 2:
+        return None
+    flags = [bool(predicate(cmd)) for _, _, _, cmd in spans]
+    if not any(flags):
+        return None
+    segments = []
+    index = 0
+    while index < len(spans):
+        op, seg_start, seg_end, cmd = spans[index]
+        if flags[index]:
+            segments.append({'op': op, 'command': cmd})
+            index += 1
             continue
-        # With && or ||, a following sequential list would run even when the
-        # prefix short-circuits. Keep that command in a single shell.
-        if separator in ('&&', '||') and any(link in (';', '\n') for _, _, link in boundaries[index + 1:]):
+        group_op = op
+        group_start = seg_start
+        group_end = seg_end
+        index += 1
+        while index < len(spans) and not flags[index]:
+            next_op, _, next_end, _ = spans[index]
+            if group_op == '&&' and next_op != '&&':
+                break
+            if group_op == '||' and next_op != '||':
+                break
+            group_end = next_end
+            index += 1
+        segments.append({'op': group_op, 'command': command[group_start:group_end].strip()})
+    return segments if len(segments) >= 2 else None
+
+
+def split_pipeline_stages(statement):
+    """Split a single top-level shell statement into pipeline stages on top-level '|'."""
+    if not isinstance(statement, str) or '\0' in statement:
+        return []
+    stages = []
+    start = 0
+    position = 0
+    paren_depth = 0
+    while position < len(statement):
+        ch = statement[position]
+        if ch == '(':
+            paren_depth += 1
+            position += 1
             continue
-        tail = command[after:]
-        if tail.strip() and predicate(tail):
-            return {'prefix': command[:end], 'separator': separator, 'tail': tail}
-    return None
+        if ch == ')':
+            if paren_depth > 0:
+                paren_depth -= 1
+            position += 1
+            continue
+        if ch == '`':
+            end = position + 1
+            while end < len(statement):
+                if statement[end] == '\\':
+                    end += 2
+                    continue
+                if statement[end] == '`':
+                    break
+                end += 1
+            position = end + 1
+            continue
+        token = _TOKEN.match(statement, position)
+        if token is None:
+            position += 1
+            continue
+        raw = token[0]
+        if raw == '|' and paren_depth == 0:
+            stage = statement[start:token.start()].strip()
+            if stage:
+                stages.append(stage)
+            start = token.end()
+        position = token.end()
+    tail = statement[start:].strip()
+    if tail:
+        stages.append(tail)
+    return stages

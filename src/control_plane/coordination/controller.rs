@@ -5,7 +5,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, B
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
+    AcceptanceKind, BeforeActionOutcome, SplitSegment, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     BranchDispositionOutcome, MatchOutcome, Promotion, ToolReuse, ValidationOutcome,
     ValidationVerdict,
 };
@@ -607,62 +607,38 @@ impl SpeculationCoordinator {
             }
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
-        let command = (request.action_kind == ActionKind::ToolExecution)
-            .then(|| request.arguments["command"].as_str())
-            .flatten();
-        let mut first_admit: Option<String> = None;
+        let mut first_split: Option<Vec<SplitSegment>> = None;
         let mut min_recheck: Option<u64> = None;
         for (rule, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
             if !checked {
-                if request.admit && first_admit.is_none() {
-                    first_admit = Some(rule.into());
-                }
-                if command.is_none() {
-                    break;
+                if request.admit {
+                    return Ok(Admit { rule_name: rule.into() });
                 }
                 continue;
             }
             let Some(admit) = admit_by_rule.get_mut(rule) else { continue };
             let result = self.evaluate(engine, policy, admit)?;
-            if let Some(command) = command
-                && let Some(split) = result.get("split")
-                && let (Some(prefix), Some(separator @ ("&&" | "||" | ";" | "\n")), Some(tail)) = (
-                    split["prefix"].as_str(),
-                    split["separator"].as_str(),
-                    split["tail"].as_str(),
-                )
-                && !prefix.trim().is_empty()
-                && !tail.trim().is_empty()
-                && command
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix(separator))
-                    == Some(tail)
-            {
-                return Ok(SplitExecute {
-                    prefix: prefix.into(),
-                    separator: separator.into(),
-                    tail: tail.into(),
-                });
-            }
-            if !request.admit {
-                continue;
-            }
-            let (admitted, recheck_after_ms) = parse_admit_result(&result);
-            if admitted {
-                if first_admit.is_none() {
-                    first_admit = Some(rule.into());
+            if request.admit {
+                let (admitted, recheck_after_ms) = parse_admit_result(&result);
+                if admitted {
+                    return Ok(Admit { rule_name: rule.into() });
                 }
-                if command.is_none() {
-                    break;
+                if request.action_kind == ActionKind::ModelInference
+                    && let Some(delay) = recheck_after_ms
+                {
+                    min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
                 }
-            } else if request.action_kind == ActionKind::ModelInference
-                && let Some(delay) = recheck_after_ms
+            }
+            if first_split.is_none()
+                && let Some(raw_segments) = result.get("split").and_then(|s| s.get("segments")).and_then(Value::as_array)
+                && raw_segments.len() >= 2
+                && let Ok(segments) = serde_json::from_value::<Vec<SplitSegment>>(Value::Array(raw_segments.clone()))
             {
-                min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
+                first_split = Some(segments);
             }
         }
-        if let Some(rule_name) = first_admit {
-            return Ok(Admit { rule_name });
+        if let Some(segments) = first_split {
+            return Ok(SplitExecute { segments });
         }
         if let Some(recheck_after_ms) = min_recheck {
             return Ok(Defer { recheck_after_ms });

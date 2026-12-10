@@ -990,12 +990,73 @@ def match_verification_calls(candidate_calls, authority_calls, *, workspace=None
                         'missing_verifications': missing_checks, 'missing_readonly': missing_observations}}
 
 
-def split_verification(command, *, validator=None):
-    from .shell_split import split_command
+_STAGE_SKIP_FLAGS = {'--help', '-h', '--version', '--collect-only', '--collectonly', '--co', '--dry-run'}
+_STAGE_RUNNERS = {
+    'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
+    'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc',
+}
+_STAGE_TARGETS = {
+    'cargo': {'test', 'check', 'clippy', 'build'},
+    'go': {'test', 'build', 'vet'},
+    'npm': {'test', 'build', 'check', 'lint'},
+    'pnpm': {'test', 'build', 'check', 'lint'},
+    'yarn': {'test', 'build', 'check', 'lint'},
+    'make': {'test', 'check', 'build'},
+    'mvn': {'test', 'verify'},
+    'gradle': {'test', 'check', 'build'},
+    'gradlew': {'test', 'check', 'build'},
+    'node': {'--test'},
+}
 
-    if is_verification_command(command):
+
+def _is_stage_verification_runner(words):
+    if not words or _STAGE_SKIP_FLAGS.intersection(words):
+        return False
+    runner, *args = words
+    name = runner.rsplit('/', 1)[-1]
+    if re.fullmatch(_PYTHON, name):
+        if args[:1] == ['-B']:
+            args = args[1:]
+        if args[:1] == ['-m']:
+            args = args[1:]
+            if len(args) > 1 and args[0] in ('py_compile', 'compileall'):
+                return True
+            return bool(args and args[0] in _STAGE_RUNNERS)
+        return bool(args and (args[0].rsplit('/', 1)[-1] in _STAGE_RUNNERS or args[0].split('/')[-2:] == ['bin', 'test']))
+    if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
+        args = args[1:]
+    return name in _STAGE_RUNNERS or runner.split('/')[-2:] == ['bin', 'test'] or bool(args and args[0] in _STAGE_TARGETS.get(name, ()))
+
+
+def _stage_words(stage):
+    try:
+        words = shlex.split(stage, comments=True)
+    except ValueError:
+        return []
+    while words:
+        if words[0] in ('env', 'command', '--'):
+            words.pop(0)
+            continue
+        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]):
+            words.pop(0)
+            continue
+        break
+    return _unwrap_timeout(words)
+
+
+def verification_stage_index(command):
+    """Return the 0-based pipeline stage index of the first verification runner, or None."""
+    from .shell_split import split_pipeline_stages
+
+    if not isinstance(command, str) or not command.strip():
         return None
-    return split_command(
-        command,
-        lambda tail: is_verification_command(tail) and (validator is None or validator(tail)),
-    )
+    for index, stage in enumerate(split_pipeline_stages(command)):
+        if _is_stage_verification_runner(_stage_words(stage)):
+            return index
+    return None
+
+
+def split_verification(command):
+    from .shell_split import split_by_predicate
+
+    return split_by_predicate(command, lambda stmt: verification_stage_index(stmt) is not None)

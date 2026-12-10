@@ -229,7 +229,7 @@ impl Decision {
     pub const fn default_context_fields(self) -> &'static [ContextField] {
         use ContextField::*;
         match self {
-            Self::AdmitCheck => &[UserTask, Branch, Workspace, Runtime, PolicyState],
+            Self::AdmitCheck => &[UserTask, Branch, Runtime, PolicyState],
             Self::Select => &[Branch, Scheduling, PolicyState],
             Self::Rebalance => &[Branch, Scheduling, PolicyState],
             Self::Extent => &[Branch, PolicyState],

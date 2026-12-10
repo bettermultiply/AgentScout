@@ -172,18 +172,18 @@ def _unverified_edit_verifications(actions, history, workspace, outcome=None, *,
 
 
 def verify_command(data, *, policy_config, capabilities):
-    from ascout_policy.verification import is_verification_command, split_verification
+    from ascout_policy.shell_split import split_by_predicate, top_level_statements
+    from ascout_policy.verification import verification_stage_index
 
-    workspace = (data.get('context') or {}).get('workspace')
     command = data['op'].get('arguments', {}).get('command')
-    if is_verification_command(command):
-        return _workspace_verification(command, workspace)
-    split = split_verification(
-        command,
-        validator=lambda tail: _workspace_verification(tail, workspace),
-    )
-    if split is not None:
-        return {'admit': False, 'split': split}
+    stmts = top_level_statements(command)
+    if not stmts:
+        return False
+    if len(stmts) == 1:
+        return verification_stage_index(stmts[0][1]) is not None
+    segments = split_by_predicate(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if segments is not None:
+        return {'admit': False, 'split': {'segments': segments}}
     return False
 
 
@@ -654,6 +654,29 @@ def _deliverable_results(context, candidate, config, *, outcome=None, references
     return safe
 
 
+def _stage_exit_code(command, outcome):
+    from ascout_policy.shell_split import split_pipeline_stages, top_level_statements
+    from ascout_policy.verification import verification_stage_index
+
+    stmts = top_level_statements(command)
+    if not stmts or len(stmts) != 1:
+        return None
+    stages = split_pipeline_stages(stmts[0][1])
+    idx = verification_stage_index(stmts[0][1])
+    if idx is None:
+        return None
+    if len(stages) > 1:
+        details = outcome.get('details') if isinstance(outcome.get('details'), dict) else {}
+        records = outcome.get('subcommands', details.get('subcommands'))
+        if isinstance(records, list) and records and isinstance(records[0], dict):
+            pipeline = records[0].get('pipestatus')
+            if isinstance(pipeline, list) and idx < len(pipeline) and type(pipeline[idx]) is int:
+                return pipeline[idx] if pipeline[idx] in (0, 1) else None
+        return None
+    code = _verification_exit_code(outcome)
+    return code if code in (0, 1) else None
+
+
 def match_proposal(data, *, policy_config, capabilities):
     context = data.get('context') or {}
     outcome = (data.get('evidence') or {}).get('outcome', context.get('authority_outcome'))
@@ -665,7 +688,7 @@ def match_proposal(data, *, policy_config, capabilities):
         if kind in ('verification_pass', 'expected_test_failure'):
             authority = context.get('authority') or {}
             command = (authority.get('arguments') or {}).get('command')
-            code = _verification_outcome(command, outcome)
+            code = _stage_exit_code(command, outcome)
             if kind == 'verification_pass' and code == 0:
                 return {'verdict': 'compatible'}
             if kind == 'expected_test_failure' and code == 1:

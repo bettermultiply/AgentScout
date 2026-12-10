@@ -7,12 +7,14 @@ import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import {
     formatToolActionResult,
     inferToolSemantics,
-    isSplitTerminal,
     mergeReusedContent,
     parseBashCapturedState,
-    validateBashSplit,
+    shouldSkipSegment,
+    spliceSplitSegments,
+    validateSplitSegments,
     wrapBashPrefixWithStateCapture,
     type createHost,
+    type SplitSegment,
     type ToolReuseMapping,
 } from '../core/index.ts';
 import { executionEvidence, withAction } from './execution.ts';
@@ -21,6 +23,10 @@ export type Checkpoint = {
     token: { kind: 'checkpoint'; adapter: 'dsh'; opaqueId: string };
     events: readonly SessionEvent[];
     prefix?: ToolExecutionResult;
+    toolCallId?: string;
+    statePreamble?: string;
+    remainingSegments?: SplitSegment[];
+    bashArgs?: Record<string, unknown>;
     admitted?: boolean;
     speculationSkipped?: boolean;
 };
@@ -64,14 +70,20 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
     const modelSignals = new WeakMap<AbortSignal, { agent: Agent; branch: Branch }>();
     const streams = new Map<string, string>();
     const bypassCalls = new Set<string>();
-    const splits = new WeakMap<ToolExecution['token'], { result: ToolExecutionResult; tail?: string; statePreamble?: string }>();
+    const splits = new WeakMap<ToolExecution['token'], { result: ToolExecutionResult }>();
     const simulatedTools = new Map<string, { op_id: string; adapter_id: string; result: unknown }>();
     const reusedToolResults = new Map<string, ReusedToolEntry>();
     const actionKey = (branch: string, id: string) => `${branch}:${id}`;
 
-    const checkpoint = (branch: Branch, agent: Agent, id: string, prefix?: ToolExecutionResult) => {
+    const checkpoint = (
+        branch: Branch,
+        agent: Agent,
+        id: string,
+        prefix?: ToolExecutionResult,
+        extra?: Pick<Checkpoint, 'toolCallId' | 'statePreamble' | 'remainingSegments' | 'bashArgs'>,
+    ) => {
         const token = { kind: 'checkpoint', adapter: 'dsh', opaqueId: `${branch.id}:${id}` } as const;
-        branch.checkpoints.set(id, { token, events: agent.session.snapshotEvents(), prefix, admitted: true });
+        branch.checkpoints.set(id, { token, events: agent.session.snapshotEvents(), prefix, admitted: true, ...extra });
         return token;
     };
     async function runBypassed(exec: ToolExecution, name: string, args: unknown) {
@@ -94,48 +106,118 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         const id = exec.callId;
         const key = actionKey(branch.id, id);
         let args = exec.arguments as { command?: unknown; run_in_background?: boolean } | undefined;
-        const point = (effective: unknown, prefix?: ToolExecutionResult) => ({
-            branch: branch.id, workspace: branch.cwd, actionId: id, actionKind: 'tool_execution', name: exec.name,
+        const point = (
+            actionId: string,
+            effective: unknown,
+            prefix?: ToolExecutionResult,
+            extra?: Pick<Checkpoint, 'toolCallId' | 'statePreamble' | 'remainingSegments' | 'bashArgs'>,
+        ) => ({
+            branch: branch.id, workspace: branch.cwd, actionId, actionKind: 'tool_execution', name: exec.name,
             arguments: effective, signal: exec.signal,
             admit: () => !reusedToolResults.has(key) || reusedToolResults.get(key)?.remainder != null,
-            checkpoint: () => checkpoint(branch, agent, id, prefix),
+            checkpoint: () => checkpoint(branch, agent, actionId, prefix, extra),
         });
-        try {
-            let decision = await access.beforeAction(point(args));
-            if (decision.kind === 'split_execute') {
-                let prefixContent: ContentBlock[] = [];
-                let statePreamble = '';
-                let lastResult: ToolExecutionResult | undefined;
-                let terminal = false;
-                while (decision.kind === 'split_execute') {
-                    access.actions.remove(branch.id, id);
-                    await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
-                    const command = (args as { command: string }).command;
-                    validateBashSplit(command, decision);
-                    const stateToken = randomUUID().replace(/-/g, '');
-                    const wrapped = wrapBashPrefixWithStateCapture(decision.prefix, stateToken);
-                    const prefixCommand = statePreamble ? `${statePreamble}\n${wrapped}` : wrapped;
-                    const rawResult = await withAction(branch.id, id, () => runSplit(exec, prefixCommand));
-                    const rawText = text(rawResult.content);
-                    const parsed = parseBashCapturedState(rawText, stateToken);
-                    const segmentResult: ToolExecutionResult = parsed.output === rawText
-                        ? rawResult
-                        : { ...rawResult, content: [{ type: 'text', text: parsed.output }] };
-                    prefixContent = [...prefixContent, ...segmentResult.content];
-                    statePreamble = parsed.statePreamble;
-                    lastResult = { ...segmentResult, content: prefixContent };
-                    const value = segmentResult.value as { exitCode?: number; timedOut?: boolean; aborted?: boolean } | undefined;
-                    terminal = isSplitTerminal(decision.separator, value?.exitCode, segmentResult.isError, value?.timedOut, value?.aborted);
-                    const entry = branch.checkpoints.get(id);
-                    if (entry) entry.admitted = false;
-                    if (terminal) {
-                        splits.set(exec.token, { result: lastResult });
-                        break;
-                    }
-                    args = { ...(args as object), command: decision.tail };
-                    splits.set(exec.token, { result: lastResult, tail: decision.tail, statePreamble });
-                    decision = await access.beforeAction(point(args, lastResult));
+        async function executeSegments(initialQueue: SplitSegment[], baseArgs: Record<string, unknown>): Promise<ToolExecutionResult> {
+            let queue = [...initialQueue];
+            let content: ContentBlock[] = [];
+            let statePreamble = '';
+            let lastRc: number | undefined;
+            let lastIsError = false;
+            let lastTimedOut = false;
+            let lastAborted = false;
+            let lastValue: unknown;
+            let seq = 0;
+            let idx = 0;
+            while (idx < queue.length) {
+                const seg = queue[idx];
+                if (idx > 0) {
+                    const action = shouldSkipSegment(seg.op, lastRc, statePreamble, lastIsError, lastTimedOut, lastAborted);
+                    if (action === 'stop') break;
+                    if (action === 'skip') { idx++; continue; }
                 }
+                const subId = `${id}#${seq++}`;
+                const segArgs = { ...baseArgs, command: seg.command };
+                const prefixResult: ToolExecutionResult | undefined = content.length
+                    ? { content: [...content], isError: lastIsError, value: lastValue }
+                    : undefined;
+                const segDecision = await access.beforeAction(point(subId, segArgs, prefixResult, {
+                    toolCallId: id,
+                    statePreamble,
+                    remainingSegments: queue.slice(idx + 1),
+                    bashArgs: baseArgs,
+                }));
+                if (segDecision.kind === 'split_execute') {
+                    access.actions.remove(branch.id, subId);
+                    queue = spliceSplitSegments(queue, idx, segDecision.segments);
+                    continue;
+                }
+                await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
+                const entry = branch.checkpoints.get(subId);
+                const fields = { task_id: taskId, branch_id: branch.id, action_id: subId, action_kind: 'tool_execution' };
+                await report({ ...fields, message: 'action_started', name: exec.name, arguments: segArgs,
+                    semantics: inferToolSemantics(exec.name, segArgs), checkpoint: entry?.token, timestamp_ms: Date.now() });
+                let segResult: ToolExecutionResult | undefined;
+                try {
+                    segResult = await withAction(branch.id, subId, async () => {
+                        if (segDecision.kind === 'simulated') {
+                            exec.signal.throwIfAborted();
+                            const { result: raw, adapter_id, op_id } = segDecision.simulation;
+                            executionEvidence.set(branch.id, subId, {
+                                result: raw, evidence: { simulated: true, adapter_id, op_id },
+                            });
+                            return simulationResult(raw);
+                        }
+                        const stateToken = randomUUID().replace(/-/g, '');
+                        const wrapped = wrapBashPrefixWithStateCapture(seg.command, stateToken);
+                        const fullCmd = statePreamble ? `${statePreamble}\n${wrapped}` : wrapped;
+                        const rawResult = await runSplit(exec, fullCmd);
+                        const rawText = text(rawResult.content);
+                        const parsed = parseBashCapturedState(rawText, stateToken);
+                        statePreamble = parsed.statePreamble;
+                        return parsed.output === rawText
+                            ? rawResult
+                            : { ...rawResult, content: [{ type: 'text', text: parsed.output }] };
+                    });
+                    content = [...content, ...segResult.content];
+                    const value = segResult.value as { exitCode?: number; timedOut?: boolean; aborted?: boolean } | undefined;
+                    lastRc = value?.exitCode;
+                    lastIsError = segResult.isError;
+                    lastTimedOut = Boolean(value?.timedOut);
+                    lastAborted = Boolean(value?.aborted);
+                    lastValue = segResult.value;
+                } finally {
+                    const execution = executionEvidence.take(branch.id, subId);
+                    const status = exec.signal.aborted ? 'cancelled' : segResult && !segResult.isError ? 'succeeded' : 'failed';
+                    if (status !== 'cancelled' && entry?.admitted && !entry.speculationSkipped) {
+                        access.gate.block(branch.id, 'result_arbitration', subId, idx + 1 < queue.length ? 'tool' : 'model');
+                    }
+                    await report({ ...fields, message: 'action_finished', timestamp_ms: Date.now(), status,
+                        result: segResult ? formatToolActionResult({
+                            toolName: exec.name,
+                            args: segArgs,
+                            content: segResult.content,
+                            isError: segResult.isError,
+                            details: segResult.value,
+                            runtimeResult: execution?.result,
+                        }) : null,
+                        evidence: execution?.evidence });
+                    access.actions.remove(branch.id, subId);
+                }
+                if (idx + 1 < queue.length) {
+                    await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
+                }
+                idx++;
+            }
+            return { content, isError: lastIsError, value: lastValue };
+        }
+        try {
+            const decision = await access.beforeAction(point(id, args));
+            if (decision.kind === 'split_execute') {
+                access.actions.remove(branch.id, id);
+                validateSplitSegments(decision.segments);
+                const result = await executeSegments(decision.segments, (args ?? {}) as Record<string, unknown>);
+                splits.set(exec.token, { result });
+                return await next();
             }
             if (decision.kind === 'simulated') {
                 simulatedTools.set(key, decision.simulation);
@@ -154,7 +236,8 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
         const key = actionKey(branch.id, exec.callId);
         const split = splits.get(exec.token);
-        const arguments_ = split?.tail ? { ...(exec.arguments as object), command: split.tail } : exec.arguments;
+        if (split) return split.result;
+        const arguments_ = exec.arguments;
         const fields = { task_id: taskId, branch_id: branch.id, action_id: exec.callId, action_kind: 'tool_execution' };
         const started = Date.now();
         const entry = branch.checkpoints.get(exec.callId);
@@ -173,12 +256,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
                     });
                     return simulationResult(raw);
                 }
-                if (split) {
-                    if (!split.tail) return split.result;
-                    const tailCommand = split.statePreamble ? `${split.statePreamble}\n${split.tail}` : split.tail;
-                    const rest = await runSplit(exec, tailCommand);
-                    return { ...rest, content: [...split.result.content, ...rest.content] };
-                }
+
                 const reuse = reusedToolResults.get(key);
                 if (reuse) {
                     const { source, remainder } = reuse;
@@ -336,7 +414,107 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         }
     });
 
+    async function runCandidateSegments(
+        branch: Branch,
+        agent: Agent,
+        toolCallId: ToolCallBlock['id'],
+        initialContent: ContentBlock[],
+        initialRc: number,
+        initialIsError: boolean,
+        initialStatePreamble: string,
+        segments: SplitSegment[],
+        baseArgs: Record<string, unknown>,
+        signal: AbortSignal,
+    ): Promise<ToolExecutionResult> {
+        let queue = [...segments];
+        let content: ContentBlock[] = [...initialContent];
+        let statePreamble = initialStatePreamble;
+        let lastRc: number | undefined = initialRc;
+        let lastIsError = initialIsError;
+        let lastTimedOut = false;
+        let lastAborted = false;
+        let lastValue: unknown;
+        let seq = 0;
+        let idx = 0;
+        while (idx < queue.length) {
+            const seg = queue[idx];
+            const action = shouldSkipSegment(seg.op, lastRc, statePreamble, lastIsError, lastTimedOut, lastAborted);
+            if (action === 'stop') break;
+            if (action === 'skip') { idx++; continue; }
+            const subId = `${toolCallId}#cand-${seq++}`;
+            const segArgs = { ...baseArgs, command: seg.command };
+            const prefixResult: ToolExecutionResult = { content: [...content], isError: lastIsError, value: lastValue };
+            const segDecision = await access.beforeAction({
+                branch: branch.id, workspace: branch.cwd, actionId: subId, actionKind: 'tool_execution', name: 'bash',
+                arguments: segArgs, signal, admit: () => true,
+                checkpoint: () => checkpoint(branch, agent, subId, prefixResult, {
+                    toolCallId, statePreamble, remainingSegments: queue.slice(idx + 1), bashArgs: baseArgs,
+                }),
+            });
+            if (segDecision.kind === 'split_execute') {
+                access.actions.remove(branch.id, subId);
+                queue = spliceSplitSegments(queue, idx, segDecision.segments);
+                continue;
+            }
+            await access.gate.waitUntilClear(branch.id, signal, 'tool');
+            const entry = branch.checkpoints.get(subId);
+            const fields = { task_id: taskId, branch_id: branch.id, action_id: subId, action_kind: 'tool_execution' };
+            await report({ ...fields, message: 'action_started', name: 'bash', arguments: segArgs,
+                semantics: inferToolSemantics('bash', segArgs), checkpoint: entry?.token, timestamp_ms: Date.now() });
+            let segResult: ToolExecutionResult | undefined;
+            try {
+                segResult = await withAction(branch.id, subId, async () => {
+                    if (segDecision.kind === 'simulated') {
+                        signal.throwIfAborted();
+                        const { result: raw, adapter_id, op_id } = segDecision.simulation;
+                        executionEvidence.set(branch.id, subId, {
+                            result: raw, evidence: { simulated: true, adapter_id, op_id },
+                        });
+                        return simulationResult(raw);
+                    }
+                    const stateToken = randomUUID().replace(/-/g, '');
+                    const wrapped = wrapBashPrefixWithStateCapture(seg.command, stateToken);
+                    const fullCmd = statePreamble ? `${statePreamble}\n${wrapped}` : wrapped;
+                    const fakeExec = { agent, callId: toolCallId, name: 'bash', arguments: segArgs, signal } as unknown as ToolExecution;
+                    const rawResult = await runSplit(fakeExec, fullCmd);
+                    const rawText = text(rawResult.content);
+                    const parsed = parseBashCapturedState(rawText, stateToken);
+                    statePreamble = parsed.statePreamble;
+                    return parsed.output === rawText
+                        ? rawResult
+                        : { ...rawResult, content: [{ type: 'text', text: parsed.output }] };
+                });
+                content = [...content, ...segResult.content];
+                const value = segResult.value as { exitCode?: number; timedOut?: boolean; aborted?: boolean } | undefined;
+                lastRc = value?.exitCode;
+                lastIsError = segResult.isError;
+                lastTimedOut = Boolean(value?.timedOut);
+                lastAborted = Boolean(value?.aborted);
+                lastValue = segResult.value;
+            } finally {
+                const execution = executionEvidence.take(branch.id, subId);
+                const status = signal.aborted ? 'cancelled' : segResult && !segResult.isError ? 'succeeded' : 'failed';
+                if (status !== 'cancelled' && entry?.admitted && !entry.speculationSkipped) {
+                    access.gate.block(branch.id, 'result_arbitration', subId, idx + 1 < queue.length ? 'tool' : 'model');
+                }
+                await report({ ...fields, message: 'action_finished', timestamp_ms: Date.now(), status,
+                    result: segResult ? formatToolActionResult({
+                        toolName: 'bash', args: segArgs, content: segResult.content, isError: segResult.isError,
+                        details: segResult.value, runtimeResult: execution?.result,
+                    }) : null,
+                    evidence: execution?.evidence });
+                access.actions.remove(branch.id, subId);
+            }
+            if (idx + 1 < queue.length) {
+                await access.gate.waitUntilClear(branch.id, signal, 'tool');
+            }
+            idx++;
+        }
+        return { content, isError: lastIsError, value: lastValue };
+    }
+
     return {
+        runCandidateSegments,
         reusedToolResults,
         bypassCalls,
         clearBranch(branchId: string) {

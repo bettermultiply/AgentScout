@@ -716,10 +716,31 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                     let split_ok = split.is_none_or(|v| {
                         !admitted
                             && v.as_object().is_some_and(|s| {
-                                s.len() == 3
-                                    && ["prefix", "separator", "tail"]
-                                        .iter()
-                                        .all(|k| s.get(*k).is_some_and(Value::is_string))
+                                s.len() == 1
+                                    && s.get("segments").and_then(Value::as_array).is_some_and(
+                                        |segments| {
+                                            segments.len() >= 2
+                                                && segments.iter().enumerate().all(|(idx, seg)| {
+                                                    seg.as_object().is_some_and(|obj| {
+                                                        let cmd_ok = obj
+                                                            .get("command")
+                                                            .and_then(Value::as_str)
+                                                            .is_some_and(|c| !c.trim().is_empty());
+                                                        let op_val = obj.get("op");
+                                                        let op_ok = if idx == 0 {
+                                                            op_val.is_none_or(Value::is_null)
+                                                        } else {
+                                                            op_val.and_then(Value::as_str).is_some_and(
+                                                                |op| matches!(op, "&&" | "||" | ";" | "\n"),
+                                                            )
+                                                        };
+                                                        let expected_len = 1
+                                                            + usize::from(obj.contains_key("op"));
+                                                        cmd_ok && op_ok && obj.len() == expected_len
+                                                    })
+                                                })
+                                        },
+                                    )
                             })
                     });
                     let allowed_len = 1

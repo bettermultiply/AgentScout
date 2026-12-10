@@ -9,11 +9,13 @@ import {
     createToolEvidenceTracker,
     formatToolActionResult,
     inferToolSemantics,
-    isSplitTerminal,
     mergeReusedContent,
     parseBashCapturedState,
-    validateBashSplit,
+    shouldSkipSegment,
+    spliceSplitSegments,
+    validateSplitSegments,
     wrapBashPrefixWithStateCapture,
+    type SplitSegment,
     READ_OPERATIONS,
     WRITE_OPERATIONS,
     type ProductDriver,
@@ -704,30 +706,7 @@ function ensureToolWrapped(tool) {
             return Array.isArray(result?.content) ? result : {content: [{type: 'text', text: text(result)}], details: undefined, structuredContent: result};
         }
         const bash = checkpoints.get(actionKey)?.bash;
-        if (bash) {
-            if (bash.terminal) return bash.terminal;
-            const {prefix, tail, statePreamble, deadline} = bash;
-            const timeout = deadline === undefined ? undefined : (deadline - performance.now()) / 1000;
-            if (timeout !== undefined && timeout <= 0) return bashResult(prefix.output + 'Tool timed out');
-            const tailCommand = statePreamble ? `${statePreamble}\n${tail.command}` : tail.command;
-            let output = prefix.output;
-            try {
-                const result = await executeBash(managedExecution, branch, operation,
-                    {...tail, command: tailCommand, timeout}, taskId, signal, part => {
-                        output = prefix.output + part;
-                        onUpdate?.(bashResult(output, undefined, false));
-                    });
-                bash.tailDetails = result.details;
-                const records = prefix.details.subcommands ?? result.details.subcommands;
-                const details = {...result.details,
-                    ...(records ? {subcommands: [...(prefix.details.subcommands ?? []), ...(result.details.subcommands ?? [])]} : {}),
-                    ...(prefix.details.subcommandsTruncated ? {subcommandsTruncated: true} : {}),
-                };
-                return bashResult(prefix.output + result.output, details);
-            } catch (error) {
-                return bashResult(output + (error instanceof Error ? error.message : String(error)));
-            }
-        }
+        if (bash?.completed) return bash.completed;
         const reuse = reusedToolResults.get(actionKey);
         if (!reuse) return rawExecute(operation, args, signal, onUpdate, ...rest);
         const {source, remainder} = reuse;
@@ -742,6 +721,198 @@ function ensureToolWrapped(tool) {
         return {...result, content, structuredContent: content.length === 1 && content[0].type === 'text'
             ? content[0].text : undefined, details: last.details, isError: last.isError};
     };
+}
+
+async function runPiBashSegments({
+    branch,
+    session,
+    toolCallId,
+    initialQueue,
+    baseArgs,
+    initialOutput = '',
+    initialRc = undefined as number | undefined,
+    initialIsError = false,
+    initialStatePreamble = '',
+    startFromPrediction = false,
+    idPrefix = '',
+    signal,
+}: {
+    branch: string;
+    session: any;
+    toolCallId: string;
+    initialQueue: SplitSegment[];
+    baseArgs: Record<string, any>;
+    initialOutput?: string;
+    initialRc?: number;
+    initialIsError?: boolean;
+    initialStatePreamble?: string;
+    startFromPrediction?: boolean;
+    idPrefix?: string;
+    signal?: AbortSignal;
+}) {
+    let queue = [...initialQueue];
+    let totalOutput = initialOutput;
+    let statePreamble = initialStatePreamble;
+    let lastRc: number | undefined = initialRc;
+    let lastIsError = initialIsError;
+    let lastDetails: any = {};
+    let subcommands: unknown[] = [];
+    let subcommandsTruncated = false;
+    let seq = 0;
+    let idx = 0;
+    const deadline = baseArgs.timeout === undefined ? undefined : performance.now() + baseArgs.timeout * 1000;
+
+    while (idx < queue.length) {
+        const seg = queue[idx];
+        if (idx > 0 || startFromPrediction) {
+            const action = shouldSkipSegment(seg.op, lastRc, statePreamble, lastIsError, false, Boolean(signal?.aborted));
+            if (action === 'stop') break;
+            if (action === 'skip') { idx++; continue; }
+        }
+        const remaining = deadline === undefined ? undefined : (deadline - performance.now()) / 1000;
+        if (remaining !== undefined && remaining <= 0) {
+            totalOutput += 'Tool timed out';
+            lastIsError = true;
+            break;
+        }
+        const subId = `${toolCallId}#${idPrefix}${seq++}`;
+        const subKey = key(branch, subId);
+        const segArgs = {...baseArgs, command: seg.command};
+        let subSaved: readonly any[] | undefined;
+        let subCp: any;
+        const prepareSubCheckpoint = () => {
+            if (subCp) return subCp;
+            syncTranscript(branch);
+            subSaved = Object.freeze(session.messages.slice());
+            subCp = {kind: 'checkpoint', adapter: 'pi', opaqueId: `${branch}:${subId}:${subSaved.length}`};
+            const treeTail = tree.assertCheckpoint(branch, subSaved);
+            checkpoints.set(subKey, {
+                saved: subSaved,
+                checkpoint: subCp,
+                treeTail,
+                toolAdmitted: true,
+                toolCallId,
+                bash: {
+                    prefix: {output: totalOutput},
+                    statePreamble,
+                    remainingSegments: queue.slice(idx + 1),
+                    baseArgs,
+                },
+            });
+            return subCp;
+        };
+        const segDisposition = await access.beforeAction({
+            branch,
+            workspace: tree.branches.get(branch)?.manager.getHeader().cwd,
+            actionId: subId,
+            actionKind: 'tool_execution',
+            name: 'bash',
+            arguments: segArgs,
+            admit: () => true,
+            checkpoint: prepareSubCheckpoint,
+            signal,
+        });
+        if (segDisposition.kind === 'split_execute') {
+            actions.remove(branch, subId);
+            queue = spliceSplitSegments(queue, idx, segDisposition.segments);
+            continue;
+        }
+        await executionBoundary(branch, signal, 'tool');
+        if (signal?.aborted) throw Error('Tool cancelled');
+        const subCheckpoint = checkpoints.get(subKey)?.checkpoint ?? prepareSubCheckpoint();
+        actions.remove(branch, subId);
+        await report({
+            message: 'action_started',
+            task_id: taskId,
+            branch_id: branch,
+            action_id: subId,
+            action_kind: 'tool_execution',
+            name: 'bash',
+            arguments: segArgs,
+            semantics: inferToolSemantics('bash', segArgs),
+            checkpoint: subCheckpoint,
+            timestamp_ms: Date.now(),
+        });
+        let segOutput = '';
+        let segDetails: any = {};
+        let segIsError = false;
+        let streamOutput = '';
+        const stateToken = randomUUID().replace(/-/g, '');
+        try {
+            if (segDisposition.kind === 'simulated') {
+                signal?.throwIfAborted();
+                const {result: raw, adapter_id, op_id} = segDisposition.simulation;
+                executionResults.set(branch, subId, {result: raw, evidence: {simulated: true, adapter_id, op_id}});
+                segOutput = typeof raw === 'string' ? raw : text(raw);
+                segIsError = Boolean((raw as any)?.isError);
+            } else {
+                const wrapped = wrapBashPrefixWithStateCapture(seg.command, stateToken);
+                const fullCommand = statePreamble ? `${statePreamble}\n${wrapped}` : wrapped;
+                const rawResult = await executeBash(
+                    managedExecution, branch, subId,
+                    {...baseArgs, command: fullCommand, timeout: remaining},
+                    taskId, signal, part => { streamOutput = part; },
+                );
+                const parsed = parseBashCapturedState(rawResult.output, stateToken);
+                segOutput = parsed.output;
+                statePreamble = parsed.statePreamble;
+                segDetails = rawResult.details ?? {};
+                segIsError = Boolean(segDetails.exitCode && segDetails.exitCode !== 0);
+                if (segDetails.subcommands) subcommands.push(...segDetails.subcommands);
+                if (segDetails.subcommandsTruncated) subcommandsTruncated = true;
+            }
+            totalOutput += segOutput;
+            lastRc = segDetails.exitCode ?? (segIsError ? 1 : 0);
+            lastIsError = segIsError;
+            lastDetails = segDetails;
+        } catch (error) {
+            const cleaned = parseBashCapturedState(streamOutput, stateToken).output;
+            segOutput = cleaned + (error instanceof Error ? error.message : String(error));
+            totalOutput += segOutput;
+            lastRc = 1;
+            lastIsError = true;
+            segIsError = true;
+        } finally {
+            const execution = executionResults.take(branch, subId);
+            const cpEntry = checkpoints.get(subKey);
+            const segResult = bashResult(segOutput, segDetails);
+            const actionResult = formatToolActionResult({
+                toolName: 'bash',
+                args: segArgs,
+                content: segResult.content,
+                isError: segIsError,
+                details: segDetails,
+                runtimeResult: execution?.result,
+            });
+            if (host.takeReportedAction(branch, subId)) {
+                const status = signal?.aborted ? 'cancelled' : segIsError ? 'failed' : 'succeeded';
+                if (status !== 'cancelled' && cpEntry?.toolAdmitted && !cpEntry.speculationSkipped) {
+                    gate.block(branch, 'result_arbitration', subId, idx + 1 < queue.length ? 'tool' : 'model');
+                }
+                await report({
+                    message: 'action_finished',
+                    task_id: taskId,
+                    branch_id: branch,
+                    action_id: subId,
+                    action_kind: 'tool_execution',
+                    status,
+                    result: actionResult,
+                    evidence: execution?.evidence,
+                    timestamp_ms: Date.now(),
+                });
+            }
+        }
+        if (idx + 1 < queue.length) {
+            await executionBoundary(branch, signal, 'tool');
+        }
+        idx++;
+    }
+    const mergedDetails = {
+        ...lastDetails,
+        ...(subcommands.length ? {subcommands} : {}),
+        ...(subcommandsTruncated ? {subcommandsTruncated: true} : {}),
+    };
+    return {result: bashResult(totalOutput, mergedDetails), output: totalOutput, isError: lastIsError, details: mergedDetails};
 }
 
 function install(session,branch) {
@@ -782,71 +953,27 @@ function install(session,branch) {
             signal,
         });
         let args = context.args, bash;
-        let disposition = await access.beforeAction(point(args));
+        const disposition = await access.beforeAction(point(args));
         if (disposition.kind === 'split_execute') {
-            let prefixOutput = '', statePreamble = '', subcommands = [], subcommandsTruncated = false, terminalBash;
-            const deadline = args.timeout === undefined ? undefined : performance.now() + args.timeout * 1000;
-            while (disposition.kind === 'split_execute') {
-                actions.remove(branch, context.toolCall.id);
-                const split = disposition;
-                validateBashSplit(args.command, split);
-                const remaining = deadline === undefined ? undefined : (deadline - performance.now()) / 1000;
-                if (remaining !== undefined && remaining <= 0) {
-                    terminalBash = bashResult(prefixOutput + 'Tool timed out');
-                    break;
-                }
-                const stateToken = randomUUID().replace(/-/g, '');
-                const wrapped = wrapBashPrefixWithStateCapture(split.prefix, stateToken);
-                const prefixCommand = statePreamble ? `${statePreamble}\n${wrapped}` : wrapped;
-                const prefixArgs = {...args, command: prefixCommand, timeout: remaining};
-                await executionBoundary(branch, signal, 'tool');
-                if (signal?.aborted) throw Error('Tool cancelled');
-                let output = '';
-                try {
-                    const rawPrefix = await executeBash(managedExecution, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; });
-                    const parsed = parseBashCapturedState(rawPrefix.output, stateToken);
-                    prefixOutput += parsed.output;
-                    if (rawPrefix.details.subcommands) subcommands.push(...rawPrefix.details.subcommands);
-                    if (rawPrefix.details.subcommandsTruncated) subcommandsTruncated = true;
-                    statePreamble = parsed.statePreamble;
-                    const prefixDetails = {
-                        ...rawPrefix.details,
-                        ...(subcommands.length ? {subcommands} : {}),
-                        ...(subcommandsTruncated ? {subcommandsTruncated: true} : {}),
-                    };
-                    if (isSplitTerminal(split.separator, rawPrefix.details.exitCode)) {
-                        terminalBash = bashResult(prefixOutput, prefixDetails);
-                        break;
-                    }
-                    if (deadline !== undefined && performance.now() >= deadline) {
-                        terminalBash = bashResult(prefixOutput + 'Tool timed out');
-                        break;
-                    }
-                    args = {...args, command: split.tail};
-                    checkpoints.get(hookKey).toolAdmitted = false;
-                    disposition = await access.beforeAction(point(args));
-                } catch (error) {
-                    const cleaned = parseBashCapturedState(output, stateToken).output;
-                    terminalBash = bashResult(prefixOutput + cleaned + (error instanceof Error ? error.message : String(error)));
-                    break;
-                }
+            actions.remove(branch, context.toolCall.id);
+            validateSplitSegments(disposition.segments);
+            const completed = await runPiBashSegments({
+                branch,
+                session,
+                toolCallId: context.toolCall.id,
+                initialQueue: disposition.segments,
+                baseArgs: args ?? {},
+                signal,
+            });
+            bash = {completed: completed.result};
+            const tool = (context.context?.tools ?? session.agent.state?.tools)?.find(tool => tool.name === context.toolCall.name);
+            if (tool) {
+                ensureToolWrapped(tool);
+                registerToolBranch(context.toolCall.id, branch, signal);
             }
-            if (terminalBash) {
-                bash = {terminal: terminalBash};
-            } else {
-                bash = {
-                    prefix: {
-                        output: prefixOutput,
-                        details: {
-                            ...(subcommands.length ? {subcommands} : {}),
-                            ...(subcommandsTruncated ? {subcommandsTruncated: true} : {}),
-                        },
-                    },
-                    tail: args,
-                    statePreamble,
-                    deadline,
-                };
-            }
+            prepareCheckpoint();
+            checkpoints.get(hookKey).bash = bash;
+            return previous;
         }
         await executionBoundary(branch, signal, 'tool');
         const tool = (context.context?.tools ?? session.agent.state?.tools)?.find(tool => tool.name === context.toolCall.name);
@@ -882,13 +1009,12 @@ function install(session,branch) {
         const checkpoint = publishToolResult(resultKey, result);
         if(checkpoint){
             const execution=executionResults.take(branch, context.toolCall.id);
-            const bash = checkpoint.bash;
             const actionResult=formatToolActionResult({
                 toolName:context.toolCall.name,
-                args:bash?.tail ?? context.args ?? {},
+                args:context.args ?? {},
                 content,
                 isError,
-                details:bash?.tail ? bash.tailDetails ?? null : details ?? null,
+                details:details ?? null,
                 runtimeResult:execution?.result,
             });
             if (host.takeReportedAction(branch, context.toolCall.id)) {
@@ -1190,13 +1316,15 @@ async function handle(command) {
                 executeTurn(session, branch, () => runCheckpointTools(session, branch, assistant));
                 return;
             }
-            const checkpointMessage=checkpoint.saved.findLast(message=>message.role==='assistant'&&message.content?.some(p=>p.type==='toolCall'&&p.id===command.operation_id&&p.name===command.tool_name));
+            const targetCallId = checkpoint.toolCallId ?? command.operation_id;
+            const checkpointMessage=checkpoint.saved.findLast(message=>message.role==='assistant'&&message.content?.some(p=>p.type==='toolCall'&&p.id===targetCallId&&p.name===command.tool_name));
             if(!checkpointMessage)throw Error('Invalid pending checkpoint');
             const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,source,checkpoint.treeTail,false);
             const paired: ToolResultMessage[]=[];
+            let deferredPredictionPart: { part: ToolCall; predicted: ToolResultMessage } | undefined;
             for(const part of checkpointMessage.content){
                 if(part.type!=='toolCall')continue;
-                if(part.id===command.operation_id){
+                if(part.id===targetCallId){
                     const result = predictionResult(part, command.prediction);
                     const output = checkpoint.bash?.prefix?.output;
                     if (output) {
@@ -1205,7 +1333,11 @@ async function handle(command) {
                             ? [{type:'text', text:output + first.text}, ...result.content.slice(1)]
                             : [{type:'text', text:output}, ...result.content];
                     }
-                    paired.push(result);
+                    if (checkpoint.bash?.remainingSegments?.length) {
+                        deferredPredictionPart = { part, predicted: result };
+                    } else {
+                        paired.push(result);
+                    }
                 }
                 else {
                     const resultKey = key(command.parent_branch_id, part.id);
@@ -1239,9 +1371,35 @@ async function handle(command) {
                     }));
                 }
             }
-            const pairedEntryIds=paired.map(entry=>tree.append(branch,entry));
-            tree.inputs.set(branch,{parent:command.parent_branch_id,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:pairedEntryIds[paired.findIndex(e=>e.toolCallId===command.operation_id)],pairedTail:pairedEntryIds.at(-1),operations:paired.map(e=>e.toolCallId)});
             const session = await createCandidateSession(manager);
+            if (deferredPredictionPart && checkpoint.bash?.remainingSegments?.length) {
+                const predText = deferredPredictionPart.predicted.content
+                    .filter(block => block.type === 'text')
+                    .map(block => block.text)
+                    .join('');
+                const completed = await runPiBashSegments({
+                    branch,
+                    session,
+                    toolCallId: targetCallId,
+                    initialQueue: checkpoint.bash.remainingSegments,
+                    baseArgs: checkpoint.bash.baseArgs ?? {},
+                    initialOutput: predText,
+                    initialRc: deferredPredictionPart.predicted.isError ? 1 : 0,
+                    initialIsError: deferredPredictionPart.predicted.isError,
+                    initialStatePreamble: checkpoint.bash.statePreamble ?? '',
+                    startFromPrediction: true,
+                    idPrefix: 'cand-',
+                    signal: controller.signal,
+                });
+                paired.push({
+                    ...deferredPredictionPart.predicted,
+                    content: completed.result.content,
+                    isError: completed.isError,
+                    details: completed.details,
+                });
+            }
+            const pairedEntryIds=paired.map(entry=>tree.append(branch,entry));
+            tree.inputs.set(branch,{parent:command.parent_branch_id,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:pairedEntryIds[paired.findIndex(e=>e.toolCallId===targetCallId)],pairedTail:pairedEntryIds.at(-1),operations:paired.map(e=>e.toolCallId)});
             if(host.closing||cancelled.has(branch)){await stopSession(branch);return}
             await report({message:'branch_created',branch_id:branch});
             for(let i=0;i<paired.length;i++)await report({message:'transcript',branch_id:branch,entry:paired[i],session_entry_id:pairedEntryIds[i]});

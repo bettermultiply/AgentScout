@@ -26,34 +26,66 @@ export type ToolReuseMapping = {
     output_position?: 'before' | 'after';
 };
 
+export type SplitSegment = {
+    op?: string | null;
+    command: string;
+};
+
 export type BashSplit = {
-    prefix: string;
-    separator: string;
-    tail: string;
+    segments: SplitSegment[];
 };
 
 export const WRITE_OPERATIONS = new Set(['exec', 'write_file', 'replace_text', 'delete_file', 'move_file']);
 export const READ_OPERATIONS = new Set(['exec', 'read_file', 'list_directory', 'stat_path', 'resolve_path']);
 
-export function validateBashSplit(command: string, split: BashSplit): void {
-    if (![';', '\n', '&&', '||'].includes(split.separator)
-        || !split.prefix.trim() || !split.tail.trim()
-        || `${split.prefix}${split.separator}${split.tail}` !== command) {
-        throw Error('Invalid bash prefix split');
+export function validateSplitSegments(segments: readonly SplitSegment[]): void {
+    if (!Array.isArray(segments) || segments.length < 2) {
+        throw Error('Invalid split_execute segments');
+    }
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i];
+        if (!seg || typeof seg.command !== 'string' || !seg.command.trim()) {
+            throw Error('Invalid split_execute segment command');
+        }
+        if (i === 0) {
+            if (seg.op != null) throw Error('Invalid split_execute first segment op');
+        } else if (!seg.op || !['&&', '||', ';', '\n'].includes(seg.op)) {
+            throw Error('Invalid split_execute segment op');
+        }
     }
 }
 
-export function isSplitTerminal(
-    separator: string,
+export function hasErrexit(statePreamble: string): boolean {
+    return /(?:^|\n)set -o errexit(?:\n|$)/.test(statePreamble);
+}
+
+export function shouldSkipSegment(
+    op: string | null | undefined,
     exitCode: number | undefined,
+    statePreamble = '',
     isError = false,
     timedOut = false,
     aborted = false,
-): boolean {
-    if (isError || timedOut || aborted) return true;
-    if (separator === '&&') return exitCode !== 0;
-    if (separator === '||') return exitCode === 0;
-    return false;
+): 'run' | 'skip' | 'stop' {
+    if (timedOut || aborted) return 'stop';
+    const rc = exitCode ?? (isError ? 1 : 0);
+    if (op === '&&') return rc === 0 ? 'run' : 'skip';
+    if (op === '||') return rc !== 0 ? 'run' : 'skip';
+    if (rc !== 0 && hasErrexit(statePreamble)) return 'stop';
+    return 'run';
+}
+
+export function spliceSplitSegments(
+    queue: readonly SplitSegment[],
+    index: number,
+    subSegments: readonly SplitSegment[],
+): SplitSegment[] {
+    validateSplitSegments(subSegments);
+    const inheritedOp = queue[index]?.op ?? null;
+    const expanded: SplitSegment[] = subSegments.map((seg, i) =>
+        i === 0 ? { op: inheritedOp, command: seg.command } : { op: seg.op ?? null, command: seg.command },
+    );
+    return [...queue.slice(0, index), ...expanded, ...queue.slice(index + 1)];
 }
 
 const READONLY_SHELL_VARS = new Set([
