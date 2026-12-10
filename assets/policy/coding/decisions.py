@@ -31,7 +31,6 @@ from ascout_policy.coding_verification import (
     _verification_exit_code,
     _verification_outcome,
     _verification_proposal,
-    _with_baseline,
     _with_delivered_results,
     _words,
     _workspace_shell_boundary,
@@ -102,7 +101,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
             failures.append(True)
         proposals = [_verification_proposal(failure, phase, policy_config) for failure in failures]
         result = {'generation': 'batch', 'proposals': proposals}
-        return _with_baseline(result, process, policy_config, (data.get('context') or {}).get('policy_state'))
+        return result
 
     if chance.get('kind') not in ('model_inference', 'modelinference'):
         return {'abstain': True, 'reason': 'unrecognized_command'}
@@ -124,7 +123,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
                     command = predicted_command
             if test_enabled and command:
                 result = {'generation': 'batch', 'proposals': [verification_proposal(command)]}
-                return _with_baseline(result, process, policy_config, (data.get('context') or {}).get('policy_state'))
+                return result
             if (simple_remaining and modify_enabled
                     and not any(branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
                                 for branch in branches)):
@@ -173,7 +172,7 @@ def rebalance(data, *, policy_config, capabilities):
     failed_limit = policy_config.get('preempt_failed_tools', 2)
     preempt = [branch for branch in active + paused if branch['tool_counts']['failed'] >= failed_limit
                or (not branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
-                   and last_edit > branch['started_at_ms'])]
+                   and branch.get('environment_base') != 'initial' and last_edit > branch['started_at_ms'])]
     removed = {branch['branch_id'] for branch in preempt}
     waiting = context.get('waiting_chance')
     limit = policy_config['max_active_candidates']
@@ -319,30 +318,6 @@ def _dispose_one(entry, context, *, policy_config):
     details = (entry.get('match') or {}).get('details') or {}
     cand_ctx = _candidate_context(context, entry)
     discard = {'intent': 'Discard'}
-    if provenance.get('label') == 'baseline_verification':
-        branch = candidate.get('branch') or {}
-        if (resolution not in ('preempted', 'extent_reached', 'task_finished')
-                and branch.get('status') not in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished')
-                and (branch.get('execution_state') or {}).get('turn_active') is not False):
-            return [{'intent': 'Yield', 'results': []}]
-        outputs = []
-        for item in cand_ctx.get('candidate_results', []):
-            if item.get('tool_name') != 'bash' or item.get('status') not in ('failed', 'succeeded'):
-                continue
-            output = item.get('result') or {}
-            code = output.get('exit_code', (output.get('details') or {}).get('exitCode'))
-            text = _render_baseline_output(output.get('content'))
-            if text or code is not None:
-                outputs.append((item, code, text))
-        outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
-        if not outputs:
-            return [discard]
-        notice = ('Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
-                  'so it does not reflect your edits and does not touch your workspace.\n')
-        for item, code, text in outputs:
-            notice += f"\nCommand: {(item.get('arguments') or {}).get('command', '')}\nExit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
-        return [{'intent': 'Salvage', 'results': [{'id': outputs[0][0]['action_id'],
-                    'notification': _truncate_baseline_notification(notice), 'files': []}]}, discard]
     model = (proposal.get('model_options') or {}).get('model') or (proposal.get('payload') or {}).get('model') or proposal.get('model')
     authority_model = (outcome or {}).get('model') if isinstance(outcome, dict) else None
     fast = model != authority_model if model else bool(provenance.get('extra', {}).get('uses_candidate_model'))
@@ -403,3 +378,93 @@ def verify_command(data, *, policy_config, capabilities):
 
 def effect(data, *, policy_config, capabilities):
     return _base_effect(data, policy_config=policy_config, capabilities=capabilities)
+
+
+def baseline_admit(data, *, policy_config, capabilities):
+    if not policy_config.get('baseline_enabled', True):
+        return False
+    context = data.get('context') or {}
+    branch = context.get('branch') or {}
+    if branch.get('is_candidate') or branch.get('assumption_depth', 0) > 0:
+        return False
+    prompts = (context.get('user_task') or {}).get('prompts') or []
+    state = context.get('policy_state') or {}
+    return bool(prompts) and state.get('baseline_prompt_count') != len(prompts)
+
+
+def baseline_predict(data, *, policy_config, capabilities):
+    if not policy_config.get('baseline_enabled', True):
+        return {'abstain': True, 'reason': 'baseline_disabled'}
+    context = data.get('context') or {}
+    prompts = (context.get('user_task') or {}).get('prompts') or []
+    settings = _candidate_overrides(policy_config, 'baseline_')
+    if settings is None:
+        settings = _candidate_overrides(policy_config, '')
+    if settings is None:
+        return {'abstain': True, 'reason': 'candidate_model_disabled'}
+    result = {'generation': 'batch', 'proposals': [{
+        **settings,
+        'allow_promote': False,
+        'environment_base': 'initial',
+        'provenance': {'source': 'rule', 'label': 'baseline_verification', 'extra': {'max_steps': 4}},
+    }]}
+    if prompts and context.get('policy_state') is not None:
+        return {'result': result, 'policy_state_patch': {'baseline_prompt_count': len(prompts)}}
+    return result
+
+
+def baseline_extent(data, *, policy_config, capabilities):
+    state = {**data['progress'], **(data.get('context') or {})}
+    facts = state.get('semantic_facts', {})
+    next_action = facts.get('next_action') or {}
+    kind = next_action.get('kind') or state.get('phase')
+    model_boundary = state.get('phase') == 'model_inference' or kind == 'model_inference'
+    completed = state.get('result_facts', {}).get('completed_tools', [])
+    if model_boundary and (state['steps_completed'] >= 4
+                           or any(_completed_verification(entry, facts.get('workspace')) for entry in completed)):
+        return 'stop'
+    return 'continue'
+
+
+def baseline_match(data, *, policy_config, capabilities):
+    return {'verdict': 'indeterminate'}
+
+
+def baseline_dispose(data, *, policy_config, capabilities):
+    from ascout_policy.coding_verification import _candidate_context, _finalize_cohort_dispositions
+
+    context = data['context']
+    entries = data['candidates']
+    discard = {'intent': 'Discard'}
+    raw = {}
+    for entry in entries:
+        bid = entry['branch_id']
+        resolution = entry['resolution']
+        candidate = entry.get('candidate') or {}
+        branch = candidate.get('branch') or {}
+        if (resolution not in ('preempted', 'extent_reached', 'task_finished')
+                and branch.get('status') not in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished')
+                and (branch.get('execution_state') or {}).get('turn_active') is not False):
+            raw[bid] = [{'intent': 'Yield', 'results': []}]
+            continue
+        cand_ctx = _candidate_context(context, entry)
+        outputs = []
+        for item in cand_ctx.get('candidate_results', []):
+            if item.get('tool_name') != 'bash' or item.get('status') not in ('failed', 'succeeded'):
+                continue
+            output = item.get('result') or {}
+            code = output.get('exit_code', (output.get('details') or {}).get('exitCode'))
+            text = _render_baseline_output(output.get('content'))
+            if text or code is not None:
+                outputs.append((item, code, text))
+        outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
+        if not outputs:
+            raw[bid] = [discard]
+            continue
+        notice = ('Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
+                  'so it does not reflect your edits and does not touch your workspace.\n')
+        for item, code, text in outputs:
+            notice += f"\nCommand: {(item.get('arguments') or {}).get('command', '')}\nExit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
+        raw[bid] = [{'intent': 'Salvage', 'results': [{'id': outputs[0][0]['action_id'],
+                     'notification': _truncate_baseline_notification(notice), 'files': []}]}, discard]
+    return _finalize_cohort_dispositions(entries, raw)

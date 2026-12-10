@@ -945,10 +945,7 @@ fn valid_proposal(value: &Value, nullable: bool) -> bool {
 fn valid_candidate_fields(value: &Value, nullable: bool) -> bool {
     let valid_text = |text: &Value| (nullable && text.is_null()) || nonblank(text);
     value.get("model").is_none_or(valid_text)
-        && value.get("thinking").is_none_or(|level| {
-            (nullable && level.is_null())
-                || matches!(level.as_str(), Some("off" | "minimal" | "low" | "medium" | "high" | "xhigh"))
-        })
+        && value.get("thinking").is_none_or(valid_text)
         && value.get("candidate_guidance").is_none_or(valid_text)
 }
 

@@ -1400,6 +1400,7 @@ impl SpeculationCoordinator {
             json!({"branch_id": branch.branch_id, "chance_id": branch.chance_id,
                 "started_at_ms": started_at_ms,
                 "speculation_kind": speculation_kind,
+                "environment_base": tree.branch_proposal(&branch.branch_id).map(|proposal| proposal.environment_base),
                 "steps_completed": completed_rounds(tree, &branch.branch_id),
                 "allow_promote": branch.allow_promote,
                 "tool_counts": {"succeeded": count(ActionStatus::Succeeded), "failed": count(ActionStatus::Failed)},
@@ -1918,6 +1919,7 @@ impl SpeculationCoordinator {
                         accepted,
                         meta.tool_reuse,
                         intent == "Salvage" && meta.model_output_eligible,
+                        meta.initial_workspace,
                     )?;
                     if intent == "Salvage" {
                         DispositionIntent::Salvage(part)
@@ -2104,6 +2106,7 @@ fn resolve_partial_acceptance(
     accepted: bool,
     tool_reuse: Option<(String, HashSet<String>)>,
     model_output_eligible: bool,
+    initial_workspace: bool,
 ) -> Result<PartialDisposition, Box<dyn std::error::Error>> {
     let PolicyPartialSelection { results, reuse_tool_result, model_output } = PolicyPartialSelection::deserialize(action)?;
     if model_output.is_some() && (!model_output_eligible || reuse_tool_result.is_some()) {
@@ -2123,7 +2126,8 @@ fn resolve_partial_acceptance(
                 let reuse_only = files.is_empty() && reuse_tool_result.as_ref().is_some_and(|mappings| {
                     mappings.iter().any(|mapping| mapping.source_action_id == id)
                 });
-                if fact.kind == ActionKind::ToolExecution && !reuse_only
+                let notification_only_initial = initial_workspace && files.is_empty();
+                if fact.kind == ActionKind::ToolExecution && !reuse_only && !notification_only_initial
                     && let Ok(expected) = &fact.files
                     && (files.len() != expected.len()
                         || !expected.iter().all(|path| files.iter().any(|file| path == std::path::Path::new(file))))
@@ -2470,19 +2474,19 @@ mod overlap_tests {
             "intent":"Yield", "results":[{"id":"source","files":[],"notification":"reused"}],
             "reuse_tool_result":[{"source_action_id":"source","target_action_id":"target"}]
         });
-        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
+        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).unwrap();
         assert!(part.results[0].files.is_empty());
         assert_eq!(part.reuse.unwrap()[0].model_action_id.as_deref(), Some("model-2"));
-        assert!(resolve_partial_acceptance(&facts, &action, false, Some(("model-2".into(), Default::default())), false).is_err());
-        assert!(resolve_partial_acceptance(&BTreeMap::new(), &action, false, boundary(), false).is_err());
+        assert!(resolve_partial_acceptance(&facts, &action, false, Some(("model-2".into(), Default::default())), false, false).is_err());
+        assert!(resolve_partial_acceptance(&BTreeMap::new(), &action, false, boundary(), false, false).is_err());
         action["results"][0]["files"] = json!(["/work/other"]);
-        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false).is_err());
+        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).is_err());
         action["results"][0].as_object_mut().unwrap().remove("files");
-        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
+        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).unwrap();
         assert_eq!(part.results[0].files, ["/work/cache"]);
         action.as_object_mut().unwrap().remove("reuse_tool_result");
         action["results"][0]["files"] = json!([]);
-        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false).is_err());
+        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).is_err());
     }
 
     #[test]

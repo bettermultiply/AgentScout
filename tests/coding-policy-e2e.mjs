@@ -21,7 +21,8 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false,
     fs.cpSync(sourcePolicy, dir, {recursive: true});
     const manifest = join(dir, 'policy.yaml');
     const config = fs.readFileSync(manifest, 'utf8')
-        .replaceAll('include: [{kind: model_inference, max_depth: 1}]', `include: ${fast ? '[{kind: model_inference, max_depth: 1}]' : '[]'}`)
+        .replace(/(  - name: baseline_verification[\s\S]*?admit:\n\s*include: )\[\{kind: model_inference, max_depth: 1\}\]/, `$1${baseline ? '[{kind: model_inference, max_depth: 1}]' : '[]'}`)
+        .replace(/(  - name: model_explore[\s\S]*?admit:\n\s*include: )\[\{kind: model_inference, max_depth: 1\}\]/, `$1${fast ? '[{kind: model_inference, max_depth: 1}]' : '[]'}`)
         .replace('include: [{kind: tool, name: bash, max_depth: 1}]', `include: ${tools ? '[{kind: tool, name: bash, max_depth: 1}]' : '[]'}`)
         .replaceAll('baseline_enabled: true', `baseline_enabled: ${baseline}`)
         .replaceAll('deepseek/deepseek-flash', 'fixture/candidate')
@@ -38,8 +39,8 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false,
 }
 
 function withAdmissionCheck(config, entry) {
-    return config.replace(/^      check: .*function: verify_command.*\n/m, '')
-        .replace(/^(      include: .*)$/gm, `$1\n      check: {file: decisions.py, function: ${entry}}`);
+    return config.replace(/^      check: (?!\{file: decisions\.py, function: baseline_admit\}).*\n/gm, '')
+        .replace(/^(      include: \[\{.*)$/gm, `$1\n      check: {file: decisions.py, function: ${entry}}`);
 }
 
 for (const scenario of ['pass', 'fail']) test(`Verify ${scenario === 'fail' ? 'Fail salvages only the read'
@@ -173,7 +174,7 @@ test('Explore yields novel reads before inference and retires after an Authority
         return {content: 'Done'};
     }, (root, write) => {
         const manifest = modelPolicy(root, write);
-        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\n\ndef initial_only(data, *, policy_config, capabilities):\n    return data['state']['steps_completed'] == 0\n`);
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\n\ndef initial_only(data, *, policy_config, capabilities):\n    return data['context']['branch']['steps_completed'] == 0\n`);
         fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'initial_only'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
@@ -355,7 +356,6 @@ test('concurrent verification requests execute once on the initial baseline', {t
     const {api, root} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];
         if (model === 'candidate' && JSON.stringify(messages).includes('run baseline tests covering')) {
-            assert.match(JSON.stringify(messages), /edit-source/);
             assert.doesNotMatch(JSON.stringify(messages.at(-1).content), /unmodified initial repository/);
             return id === 'independent-check' ? tool('baseline-retry', 'bash', {command: retry})
                 : tool('independent-check', 'bash', {command: baseline});

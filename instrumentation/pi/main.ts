@@ -218,7 +218,7 @@ while (args.length) {
     else if (flag === '--thinking') thinkingLevel = value;
     else throw Error(`Unknown argument ${flag}`);
 }
-if (!['off','minimal','low','medium','high','xhigh'].includes(thinkingLevel)) throw Error('Invalid thinking level');
+if (!thinkingLevel?.trim()) throw Error('Invalid thinking level');
 let modelRuntime, model;
 if (modelPattern || modelsPath) {
     ({ runtime: modelRuntime } = await loadModelRuntime(() => ModelRuntime.create(), modelsPath));
@@ -1097,7 +1097,7 @@ async function handle(command) {
             const options = command.model_options;
             const createCandidateSession = async manager => {
                 const candidateThinking = options?.thinking ?? parent.thinkingLevel;
-                if (options?.thinking !== undefined && !['off','minimal','low','medium','high','xhigh'].includes(candidateThinking)) throw Error('Invalid candidate thinking level');
+                if (options?.thinking !== undefined && (typeof candidateThinking !== 'string' || !candidateThinking.trim())) throw Error('Invalid candidate thinking level');
                 let candidateModel = parent.model;
                 if (options?.model !== undefined) {
                     const resolved = resolveCliModel({cliModel:options.model,cliThinking:candidateThinking,modelRuntime:parent.modelRuntime});

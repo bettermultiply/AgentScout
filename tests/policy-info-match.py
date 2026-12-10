@@ -306,20 +306,26 @@ class CodingPolicyTests(unittest.TestCase):
                 self.assertEqual([r['id'] for r in plan['results']], expected)
 
     def test_baseline_runs_in_initial_filesystem_without_inheriting_the_command(self):
-        process = {'is_authority': True, 'runtime_backends': ['filesystem']}
-        result = self.predict([EDIT], {'kind': 'bash', **bash(CHECK)}, process=process)
-        baseline = result['proposals'][-1]
+        context = {'branch': {'is_candidate': False, 'assumption_depth': 0},
+                   'user_task': {'prompts': ['fix bug']}, 'policy_state': {}}
+        self.assertTrue(self.decide('baseline_admit', {'op': MODEL, 'context': context},
+                                    config={'baseline_enabled': True}))
+        result = self.decide('baseline_predict', {'chance': MODEL, 'context': context},
+                             config={'baseline_enabled': True, 'model': 'deepseek/deepseek-flash'})
+        baseline = result['result']['proposals'][-1]
         self.assertEqual(baseline['environment_base'], 'initial')
         self.assertFalse(baseline['allow_promote'])
-        self.assertNotIn(CHECK, baseline['candidate_guidance'])
+        self.assertEqual(result['policy_state_patch'], {'baseline_prompt_count': 1})
         for command, code, steps, expected in (
             (CHECK, 0, 1, 'stop'), (CHECK, 1, 1, 'stop'), (CHECK, 2, 1, 'continue'),
             (CHECK + ' | tail -5', 0, 1, 'continue'), (CHECK, 2, 4, 'stop'),
         ):
             with self.subTest(command=command, code=code, steps=steps):
                 completed = [action('check', bash(command), result={'exit_code': code})]
-                self.assertEqual(self.extent(completed=completed, steps=steps,
-                                             proposal_provenance=baseline['provenance']), expected)
+                data = {'progress': {'steps_completed': steps, 'phase': 'model_inference'},
+                        'context': {'semantic_facts': {'workspace': '/workspace', 'proposal_provenance': baseline['provenance']},
+                                    'result_facts': {'completed_tools': completed}}}
+                self.assertEqual(self.decide('baseline_extent', data), expected)
 
     def test_extent_allows_only_missing_post_edit_verification(self):
         verification = {'kind': 'tool_execution', **bash(CHECK)}
