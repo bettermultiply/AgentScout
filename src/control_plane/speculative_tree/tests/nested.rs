@@ -1294,3 +1294,60 @@ fn yielded_parent_carries_unclosed_writes_into_validation_and_forbids_promote() 
         .collect();
     assert_eq!(paths, vec!["/work/private.log"]);
 }
+
+#[test]
+fn retired_yielded_parent_is_discarded_on_progress_while_live_yield_survives() {
+    let (mut tree, b1, b2) = nested_tree();
+    tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionWrites);
+    tree.chances.get_mut("chance-1").unwrap().speculation_started_at_ms = Some(100);
+    tree.chances.get_mut("chance-2").unwrap().speculation_started_at_ms = Some(120);
+    tree.branch_mut(&b1).unwrap().env_fork_started_at_ms = Some(100);
+
+    // B1 runs 1 action, yields it, and stops (no undelivered actions left).
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-1".into(),
+        branch_id: b1.clone(),
+        action_id: "b1-step".into(),
+        action_kind: ActionKind::ToolExecution,
+        name: "read".into(),
+        arguments: json!({}),
+        semantics: Vec::new(),
+        parent_action_id: None,
+        checkpoint: None,
+        timestamp_ms: 105,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-1".into(),
+        branch_id: b1.clone(),
+        action_id: "b1-step".into(),
+        action_kind: ActionKind::ToolExecution,
+        status: ActionStatus::Succeeded,
+        result: json!({"tool_name": "read", "payload": "ok"}),
+        evidence: Some(json!({"action_writes": {"paths": [], "truncated": false}})),
+        timestamp_ms: 110,
+    }).unwrap();
+    {
+        let b1_rec = tree.branch_mut(&b1).unwrap();
+        b1_rec.yielded = true;
+        b1_rec.yielded_action_ids.insert("b1-step".into());
+        b1_rec.execution_state.turn_active = false;
+    }
+
+    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
+        task_id: "task-1".into(),
+        policy_digest: Some("test-policy".into()),
+        rule_name: Some("default".into()),
+        branch_id: "authority".into(),
+        action_id: "op-next".into(),
+        action_kind: ActionKind::ToolExecution,
+        parent_action_id: None,
+        name: "tool".into(),
+        arguments: json!({}),
+        checkpoint: None,
+        timestamp_ms: 200,
+    }).unwrap();
+    let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+    assert!(actions.commands.iter().any(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == &b1)));
+    assert_eq!(tree.branches[&b1].status, BranchStatus::Discarded);
+    assert_eq!(tree.pending_candidates(), vec![b2.clone()]);
+}

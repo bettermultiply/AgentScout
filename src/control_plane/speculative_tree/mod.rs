@@ -678,6 +678,8 @@ pub struct SpeculativeTree {
     pub(crate) dispose_gather: BTreeMap<String, crate::control_plane::policy::DisposeGather>,
     #[serde(skip)]
     pub(super) pending_post_promote: BTreeMap<String, Vec<PostPromoteFollowup>>,
+    #[serde(skip)]
+    pub(crate) retired_yield_parents: Vec<String>,
     rebalance_epoch: Option<u64>,
     #[serde(skip)]
     task: task::TaskLifecycle,
@@ -737,6 +739,7 @@ impl SpeculativeTree {
             rebalance_disabled: false,
             dispose_gather: BTreeMap::new(),
             pending_post_promote: BTreeMap::new(),
+            retired_yield_parents: Vec::new(),
             rebalance_epoch: None,
             task: Default::default(),
             next_generation: 1,
