@@ -165,6 +165,7 @@ impl SpeculativeTree {
                 .into_iter()
                 .filter(|id| self.chance_parent(&self.branches[id]) == Some(b1_id.as_str()))
                 .collect();
+            let mut reparented_any = false;
             for b2_id in children {
                 let Some(c2_id) = self.branches[&b2_id].chance_id.clone() else {
                     continue;
@@ -217,9 +218,38 @@ impl SpeculativeTree {
                     DiscardedReason::NotSelected,
                     "Nested candidate reparented to authority Chance",
                 )?;
+                reparented_any = true;
+            }
+            if reparented_any
+                && self.is_retired_yield_parent(&b1_id, Some(next))
+                && !self.retired_yield_parents.contains(&b1_id)
+            {
+                self.retired_yield_parents.push(b1_id);
             }
         }
         Ok(())
+    }
+
+    fn is_retired_yield_parent(&self, branch_id: &str, exclude_chance: Option<&str>) -> bool {
+        let Some(branch) = self.branches.get(branch_id) else {
+            return false;
+        };
+        let has_undelivered = branch.action_facts.values().any(|fact| {
+            matches!(
+                fact.status,
+                crate::control_plane::gateway::agent::protocol::ActionStatus::Succeeded
+                    | crate::control_plane::gateway::agent::protocol::ActionStatus::Failed
+            ) && !branch.yielded_action_ids.contains(&fact.action_id)
+        });
+        let has_live_children = self.branches.values().any(|child| {
+            !child.status.is_discarded() && child.parent_branch_id.as_deref() == Some(branch_id)
+        });
+        branch.is_pending_candidate()
+            && (branch.yielded || !branch.yielded_action_ids.is_empty())
+            && exclude_chance.is_none_or(|c| branch.chance_id.as_deref() != Some(c))
+            && self.yield_candidate_stopped(branch)
+            && !has_undelivered
+            && !has_live_children
     }
 
     fn live_subtree_ids(&self, root_id: &str) -> Vec<String> {
@@ -451,6 +481,16 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn sweep_chances(&mut self, actions: &mut ControlActions) -> io::Result<()> {
+        let retired = std::mem::take(&mut self.retired_yield_parents);
+        for branch_id in retired {
+            if self.is_retired_yield_parent(&branch_id, None) {
+                actions.commands.extend(self.discard_candidate(
+                    &branch_id,
+                    DiscardedReason::NotSelected,
+                    "Retired yielded parent after nested children reparented",
+                )?);
+            }
+        }
         let ids: Vec<String> = self.chances.keys().cloned().collect();
         for id in ids {
             let chance = self.chance(&id)?;
