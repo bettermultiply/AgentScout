@@ -1,7 +1,6 @@
 import re
 
 from .shell_parse import SHELL_HEREDOC_RE, SHELL_RESERVED as _RESERVED, SHELL_TOKEN_RE as _TOKEN
-from .verification import is_verification_command
 
 _CONTROL_OPEN = {'if': 'fi', 'for': 'done', 'while': 'done', 'until': 'done', 'case': 'esac', '{': '}'}
 
@@ -63,8 +62,7 @@ def _boundaries(source):
 
         if raw in ('\n', ';', '&&', '||'):
             if paren_depth > 0 or control_stack:
-                if raw in ('\n', ';', '&&', '||'):
-                    at_cmd_start = True
+                at_cmd_start = True
                 continue
             if raw == '\n' and not has_command and redirect is None:
                 continue
@@ -131,8 +129,9 @@ def _boundaries(source):
     return boundaries
 
 
-def split_verification(command, *, validator=None):
-    if not isinstance(command, str) or '\0' in command or is_verification_command(command):
+def split_command(command, predicate):
+    """Split a compound shell command at the earliest top-level boundary whose tail matches predicate."""
+    if not isinstance(command, str) or '\0' in command:
         return None
     boundaries = _boundaries(command)
     if not boundaries:
@@ -145,6 +144,6 @@ def split_verification(command, *, validator=None):
         if separator in ('&&', '||') and any(link in (';', '\n') for _, _, link in boundaries[index + 1:]):
             continue
         tail = command[after:]
-        if is_verification_command(tail) and (validator is None or validator(tail)):
+        if tail.strip() and predicate(tail):
             return {'prefix': command[:end], 'separator': separator, 'tail': tail}
     return None

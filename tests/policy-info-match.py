@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / 'policy_lib'))
 
 from ascout_policy.info_match import is_readonly_action, match_cumulative_info, match_tool_calls
 from ascout_policy.verification import match_verification_calls
-from ascout_policy.verification_split import split_verification
+from ascout_policy.verification import split_verification
 
 
 def bash(command):

@@ -172,8 +172,7 @@ def _unverified_edit_verifications(actions, history, workspace, outcome=None, *,
 
 
 def verify_command(data, *, policy_config, capabilities):
-    from ascout_policy.verification import is_verification_command
-    from ascout_policy.verification_split import split_verification
+    from ascout_policy.verification import is_verification_command, split_verification
 
     workspace = (data.get('context') or {}).get('workspace')
     command = data['op'].get('arguments', {}).get('command')

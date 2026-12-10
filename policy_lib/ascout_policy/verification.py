@@ -988,3 +988,14 @@ def match_verification_calls(candidate_calls, authority_calls, *, workspace=None
             'details': {'covered': [_public_check(check) for check in covered_checks],
                         'remaining': [_public_check(check) for check in remaining_checks],
                         'missing_verifications': missing_checks, 'missing_readonly': missing_observations}}
+
+
+def split_verification(command, *, validator=None):
+    from .shell_split import split_command
+
+    if is_verification_command(command):
+        return None
+    return split_command(
+        command,
+        lambda tail: is_verification_command(tail) and (validator is None or validator(tail)),
+    )
