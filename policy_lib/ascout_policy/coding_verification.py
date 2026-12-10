@@ -174,21 +174,19 @@ def _unverified_edit_verifications(actions, history, workspace, outcome=None, *,
 def verify_command(data, *, policy_config, capabilities):
     from ascout_policy.verification import is_verification_command
 
+    context = data.get('context') or {}
+    workspace = context.get('workspace')
     command = data['op'].get('arguments', {}).get('command')
-    if (data.get('context') or {}).get('allow_split'):
+    if context.get('allow_split'):
         from ascout_policy.verification_split import split_verification
 
-        split = split_verification(command)
+        split = split_verification(
+            command,
+            validator=lambda tail: _workspace_verification(tail, workspace),
+        )
         if split is not None:
-            return {
-                'admit': False,
-                'split': {
-                    'prefix': split['prefix'],
-                    'separator': split['separator'],
-                    'tail': split['verification'],
-                },
-            }
-    return is_verification_command(command)
+            return {'admit': False, 'split': split}
+    return is_verification_command(command) and _workspace_verification(command, workspace)
 
 
 def _candidate_overrides(config, prefix):
@@ -236,8 +234,6 @@ def predict(data, *, policy_config, capabilities):
     chance = data['chance']
     process = data.get('context') or {}
     workspace = process.get('workspace')
-    if not _workspace_verification(chance['arguments']['command'], workspace):
-        return {'abstain': True, 'reason': 'non_workspace_verification'}
     history = _with_delivered_results((data.get('context') or {}).get('history') or [], data)
     checks = [list(_history_verifications(entry, workspace)) for entry in history]
     edits = next(_unverified_mutations(history, checks, workspace), None) is not None

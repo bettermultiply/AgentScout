@@ -5,10 +5,14 @@ import type { ContentBlock, ToolCallBlock, TokenUsage } from '@deepseek-ai/dsh-l
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import {
+    SPLIT_SEPARATOR_PATTERN,
     formatToolActionResult,
     inferToolSemantics,
+    isSplitTerminal,
     mergeReusedContent,
+    parseBashCapturedState,
     validateBashSplit,
+    wrapBashPrefixWithStateCapture,
     type createHost,
     type ToolReuseMapping,
 } from '../core/index.ts';
@@ -61,7 +65,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
     const modelSignals = new WeakMap<AbortSignal, { agent: Agent; branch: Branch }>();
     const streams = new Map<string, string>();
     const bypassCalls = new Set<string>();
-    const splits = new WeakMap<ToolExecution['token'], { result: ToolExecutionResult; verification?: string }>();
+    const splits = new WeakMap<ToolExecution['token'], { result: ToolExecutionResult; tail?: string; statePreamble?: string }>();
     const simulatedTools = new Map<string, { op_id: string; adapter_id: string; result: unknown }>();
     const reusedToolResults = new Map<string, ReusedToolEntry>();
     const actionKey = (branch: string, id: string) => `${branch}:${id}`;
@@ -92,10 +96,10 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         const key = actionKey(branch.id, id);
         const args = exec.arguments as { command?: unknown; run_in_background?: boolean } | undefined;
         const assistant = exec.name === 'bash' ? agent.session.snapshotEvents().findLast(event => event.type === 'assistant/message') : undefined;
-        const allowSplitPrefix = isAuthority(branch) && exec.name === 'bash' && !reusedToolResults.has(key)
+        const allowSplitPrefix = exec.name === 'bash' && !reusedToolResults.has(key)
             && !args?.run_in_background && !exec.parent
             && assistant?.type === 'assistant/message' && toolCalls(assistant.data.message.content).length === 1
-            && typeof args?.command === 'string' && /[;\n]|&&/.test(args.command);
+            && typeof args?.command === 'string' && SPLIT_SEPARATOR_PATTERN.test(args.command);
         const point = (effective: unknown, split = false, prefix?: ToolExecutionResult) => ({
             branch: branch.id, workspace: branch.cwd, actionId: id, actionKind: 'tool_execution', name: exec.name,
             arguments: effective, signal: exec.signal,
@@ -107,17 +111,26 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
             if (decision.kind === 'split_execute') {
                 access.actions.remove(branch.id, id);
                 await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
-                if (!allowSplitPrefix || !isAuthority(branch)) throw Error('Bash prefix is unavailable');
+                if (!allowSplitPrefix) throw Error('Bash prefix is unavailable');
                 const command = (args as { command: string }).command;
                 validateBashSplit(command, decision);
-                const result = await withAction(branch.id, id, () => runSplit(exec, decision.prefix));
+                const stateToken = randomUUID().replace(/-/g, '');
+                const rawResult = await withAction(branch.id, id, () => runSplit(exec, wrapBashPrefixWithStateCapture(decision.prefix, stateToken)));
+                const rawText = text(rawResult.content);
+                const parsed = parseBashCapturedState(rawText, stateToken);
+                const result: ToolExecutionResult = parsed.output === rawText
+                    ? rawResult
+                    : { ...rawResult, content: [{ type: 'text', text: parsed.output }] };
                 const value = result.value as { exitCode?: number; timedOut?: boolean; aborted?: boolean } | undefined;
-                const terminal = result.isError || value?.timedOut || value?.aborted
-                    || decision.separator === '&&' && value?.exitCode !== 0;
-                splits.set(exec.token, { result, verification: terminal ? undefined : decision.verification });
+                const terminal = isSplitTerminal(decision.separator, value?.exitCode, result.isError, value?.timedOut, value?.aborted);
+                splits.set(exec.token, {
+                    result,
+                    tail: terminal ? undefined : decision.tail,
+                    statePreamble: parsed.statePreamble,
+                });
                 const entry = branch.checkpoints.get(id);
                 if (entry) entry.admitted = false;
-                if (!terminal) decision = await access.beforeAction(point({ ...args, command: decision.verification }, false, result));
+                if (!terminal) decision = await access.beforeAction(point({ ...args, command: decision.tail }, false, result));
             }
             if (decision.kind === 'simulated') {
                 simulatedTools.set(key, decision.simulation);
@@ -136,7 +149,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
         const key = actionKey(branch.id, exec.callId);
         const split = splits.get(exec.token);
-        const arguments_ = split?.verification ? { ...(exec.arguments as object), command: split.verification } : exec.arguments;
+        const arguments_ = split?.tail ? { ...(exec.arguments as object), command: split.tail } : exec.arguments;
         const fields = { task_id: taskId, branch_id: branch.id, action_id: exec.callId, action_kind: 'tool_execution' };
         const started = Date.now();
         const entry = branch.checkpoints.get(exec.callId);
@@ -156,8 +169,9 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
                     return simulationResult(raw);
                 }
                 if (split) {
-                    if (!split.verification) return split.result;
-                    const rest = await runSplit(exec, split.verification);
+                    if (!split.tail) return split.result;
+                    const tailCommand = split.statePreamble ? `${split.statePreamble}\n${split.tail}` : split.tail;
+                    const rest = await runSplit(exec, tailCommand);
                     return { ...rest, content: [...split.result.content, ...rest.content] };
                 }
                 const reuse = reusedToolResults.get(key);

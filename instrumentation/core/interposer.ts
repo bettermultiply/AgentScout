@@ -1,7 +1,7 @@
 import { ActionHold, BranchGate } from './waits.ts';
 
 const allowed = {kind: 'allow'} as const;
-type Split = {kind: 'split_execute'; prefix: string; separator: string; verification: string};
+type Split = {kind: 'split_execute'; prefix: string; separator: string; tail: string};
 export type ModelOutput =
     | {kind: 'tool_calls'; tool_calls: {name: string; arguments: Record<string, unknown>}[]}
     | {kind: 'text'; text: string};
@@ -94,7 +94,7 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
                             return;
                         case 'split_execute':
                             actions.release(branch, id, {kind: 'split_execute', prefix: outcome.prefix,
-                                separator: outcome.separator, verification: outcome.verification});
+                                separator: outcome.separator, tail: outcome.tail});
                             return;
                         case 'reuse_model_output':
                             if (outcome.model_output) {

@@ -102,7 +102,6 @@ pub(super) struct BeforeActionInput {
     admit: Option<BTreeMap<String, PolicyInput>>,
     effect: Option<(ToolEffectRules, PolicyInput)>,
     depth: usize,
-    candidate: bool,
 }
 
 pub(super) struct MidInferenceAdmitInput {
@@ -445,8 +444,7 @@ impl SpeculationCoordinator {
         let tool = request.action_kind == ActionKind::ToolExecution;
         let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
         let depth = branch.assumption_set.len();
-        let allow_split = !candidate
-            && request.allow_split_prefix
+        let allow_split = request.allow_split_prefix
             && tool
             && request.arguments["command"].as_str().is_some();
         let admit = (request.policy_digest.is_some() && ((request.admit && branch.allow_promote) || allow_split)).then(|| {
@@ -522,7 +520,7 @@ impl SpeculationCoordinator {
             ))
         });
         Ok(DispatchedOperation::BeforeAction(Box::new(BeforeActionInput {
-            request: request.clone(), extent, extent_stop, admit, effect, depth, candidate,
+            request: request.clone(), extent, extent_stop, admit, effect, depth,
         })))
     }
 
@@ -574,7 +572,7 @@ impl SpeculationCoordinator {
 
     fn perform_before_action(&self, policy: &CompiledPolicy, engine: &PolicyEngine, input: BeforeActionInput) -> io::Result<BeforeActionOutcome> {
         use BeforeActionOutcome::*;
-        let BeforeActionInput { request, extent, extent_stop, admit, effect, depth, candidate } = input;
+        let BeforeActionInput { request, extent, extent_stop, admit, effect, depth } = input;
         if extent_stop || match extent {
             Some(mut extent) => self.evaluate(engine, policy, &mut extent)? == "stop",
             None => false,
@@ -615,8 +613,7 @@ impl SpeculationCoordinator {
             }
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
-        let command = (!candidate
-            && request.allow_split_prefix
+        let command = (request.allow_split_prefix
             && request.action_kind == ActionKind::ToolExecution)
             .then(|| request.arguments["command"].as_str())
             .flatten();
@@ -636,7 +633,7 @@ impl SpeculationCoordinator {
             let result = self.evaluate(engine, policy, admit)?;
             if let Some(command) = command
                 && let Some(split) = result.get("split")
-                && let (Some(prefix), Some(separator @ ("&&" | ";" | "\n")), Some(tail)) = (
+                && let (Some(prefix), Some(separator @ ("&&" | "||" | ";" | "\n")), Some(tail)) = (
                     split["prefix"].as_str(),
                     split["separator"].as_str(),
                     split["tail"].as_str(),
@@ -649,7 +646,7 @@ impl SpeculationCoordinator {
                 return Ok(SplitExecute {
                     prefix: prefix.into(),
                     separator: separator.into(),
-                    verification: tail.into(),
+                    tail: tail.into(),
                 });
             }
             if !request.admit {

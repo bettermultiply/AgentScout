@@ -10,7 +10,7 @@ pub enum BeforeActionOutcome {
     Defer { recheck_after_ms: u64 },
     Suspend { reason: BlockedReason, detail: Option<String> },
     Deny { reason: String },
-    SplitExecute { prefix: String, separator: String, verification: String },
+    SplitExecute { prefix: String, separator: String, tail: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -478,8 +478,8 @@ impl SpeculativeTree {
                 self.branch_mut(&branch_id)?.progress.pending_hooks.remove(&action_id);
                 json!({"phase":"deny", "reason":reason})
             }
-            BeforeActionOutcome::SplitExecute { prefix, separator, verification } =>
-                json!({"phase":"split_execute", "prefix":prefix, "separator":separator, "verification":verification}),
+            BeforeActionOutcome::SplitExecute { prefix, separator, tail } =>
+                json!({"phase":"split_execute", "prefix":prefix, "separator":separator, "tail":tail}),
         };
         actions.commands.push(self.resolve_pending(&branch_id, &action_id, reply)?);
         Ok(())

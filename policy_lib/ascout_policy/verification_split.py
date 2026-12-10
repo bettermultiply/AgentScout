@@ -1,99 +1,150 @@
 import re
 
-from .shell_parse import SHELL_RESERVED as _RESERVED, SHELL_TOKEN_RE as _TOKEN
+from .shell_parse import SHELL_HEREDOC_RE, SHELL_RESERVED as _RESERVED, SHELL_TOKEN_RE as _TOKEN
 from .verification import is_verification_command
 
-# Match complete literal words, including quoted and escaped arguments. Reject
-# expansion, shell metacharacters, and non-Bash whitespace outside quotes.
-_WORD = re.compile(r'''(?:\\[^\n\x00]|'[^'\x00]*'|"(?:\\[^\n\x00]|[^"\\$`!\x00])*"|[a-zA-Z0-9_./,:=@%+^-])+''')
-_ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z_0-9]*=')
-_HEREDOC = re.compile(r'''(['"])([A-Za-z_][A-Za-z_0-9]*)\1''')
-_COMMAND = re.compile(r'(?:python(?:[23](?:\.\d+)?)?|sed|perl|awk|echo|true|false|touch|mkdir|cp|mv|rm|cat|tee|chmod|truncate)')
-_SHELL_VARIABLE = re.compile(r'(?:BASH\w*|ENV|SHELLOPTS|POSIXLY_CORRECT|FUNCNEST|GLOBIGNORE|GLOBSORT|IFS|OPTIND|OPTERR|PS[0-4]|LINENO|RANDOM|SRANDOM|SECONDS|EPOCHSECONDS|EPOCHREALTIME|TIMEFORMAT|LANG|LC_\w*)=')
+_CONTROL_OPEN = {'if': 'fi', 'for': 'done', 'while': 'done', 'until': 'done', 'case': 'esac', '{': '}'}
 
 
 def _boundaries(source):
     position = 0
-    name = redirect = heredoc = None
-    pending_and = assignments = False
-    commands = []
+    has_command = False
+    redirect = heredoc = None
+    pending_link = False
+    paren_depth = 0
+    control_stack = []
+    boundaries = []
+    at_cmd_start = True
+
     while position < len(source):
+        ch = source[position]
+        if ch == '(':
+            paren_depth += 1
+            has_command = True
+            pending_link = False
+            at_cmd_start = True
+            position += 1
+            continue
+        if ch == ')':
+            if paren_depth == 0:
+                return None
+            paren_depth -= 1
+            has_command = True
+            at_cmd_start = False
+            position += 1
+            continue
+        if ch == '`':
+            end = position + 1
+            while end < len(source):
+                if source[end] == '\\':
+                    end += 2
+                    continue
+                if source[end] == '`':
+                    break
+                end += 1
+            else:
+                return None
+            has_command = True
+            pending_link = False
+            at_cmd_start = False
+            position = end + 1
+            continue
+
         token = _TOKEN.match(source, position)
         if token is None:
             return None
         raw = token[0]
         position = token.end()
+
         if raw[0] in ' \t':
             continue
         if raw.startswith('#'):
-            return None
-        if raw in ('\n', ';', '&&'):
-            if raw == '\n' and name is None and redirect is None and not assignments:
-                # Blank lines and newlines continuing an AND list.
+            continue
+
+        if raw in ('\n', ';', '&&', '||'):
+            if paren_depth > 0 or control_stack:
+                if raw in ('\n', ';', '&&', '||'):
+                    at_cmd_start = True
                 continue
-            if name is None or redirect is not None:
+            if raw == '\n' and not has_command and redirect is None:
+                continue
+            if not has_command or redirect is not None:
                 return None
             end = token.start()
             if heredoc is not None:
                 if raw != '\n':
                     return None
-                closing = re.compile(r'^' + heredoc + r'(?:\n|\Z)', re.M).search(source, position)
+                closing = re.compile(r'^' + re.escape(heredoc) + r'(?:\n|\Z)', re.M).search(source, position)
                 if closing is None:
                     return None
                 end = closing.end() - closing[0].endswith('\n')
                 position = closing.end()
-            commands.append((name, end, position, raw))
-            name = heredoc = None
-            assignments = False
-            pending_and = raw == '&&'
+            boundaries.append((end, position, raw))
+            has_command = False
+            heredoc = None
+            pending_link = raw in ('&&', '||')
+            at_cmd_start = True
             continue
-        if raw in ('<<', '>', '>>'):
-            # Recognize only redirects following a command name. Adjacent fd
-            # numbers are ambiguous here and are outside the supported subset.
-            if name is None or redirect is not None or (token.start() and source[token.start() - 1].isdigit()):
+
+        if raw == '|':
+            if redirect is not None or not has_command:
+                return None
+            pending_link = True
+            at_cmd_start = True
+            continue
+
+        if raw in ('<<', '<<-', '>', '>>', '<', '>&', '<&', '&>', '&>>'):
+            if redirect is not None:
                 return None
             redirect = raw
             continue
-        if not _WORD.fullmatch(raw):
-            return None
+
         if redirect is not None:
-            if redirect == '<<':
-                delimiter = _HEREDOC.fullmatch(raw)
-                if heredoc is not None or delimiter is None:
-                    return None
-                heredoc = delimiter[2]
+            if redirect in ('<<', '<<-'):
+                delimiter = SHELL_HEREDOC_RE.match(raw)
+                if delimiter is not None:
+                    heredoc = delimiter[2]
+                else:
+                    stripped = raw.strip("'\"")
+                    if not stripped or not re.fullmatch(r'[A-Za-z_][A-Za-z_0-9]*', stripped):
+                        return None
+                    heredoc = stripped
             redirect = None
-        elif name is None:
-            if _ASSIGNMENT.match(raw):
-                if _SHELL_VARIABLE.match(raw):
-                    return None
-                assignments = True
-            else:
-                if raw in _RESERVED:
-                    return None
-                name = raw
-                pending_and = False
-    if redirect is not None or heredoc is not None or pending_and or (assignments and name is None):
+            has_command = True
+            continue
+
+        if at_cmd_start:
+            if not control_stack and raw in ('exit', 'exec', 'return'):
+                return None
+            if raw in _CONTROL_OPEN:
+                control_stack.append(_CONTROL_OPEN[raw])
+            elif control_stack and raw == control_stack[-1]:
+                control_stack.pop()
+            elif raw not in _RESERVED:
+                at_cmd_start = False
+
+        has_command = True
+        pending_link = False
+
+    if paren_depth != 0 or control_stack or redirect is not None or heredoc is not None or pending_link:
         return None
-    if name is not None:
-        commands.append((name, len(source), len(source), None))
-    return commands
+    return boundaries
 
 
-def split_verification(command):
+def split_verification(command, *, validator=None):
     if not isinstance(command, str) or '\0' in command or is_verification_command(command):
         return None
-    commands = _boundaries(command)
-    if not commands or len(commands) < 2:
+    boundaries = _boundaries(command)
+    if not boundaries:
         return None
-    for index, (name, end, after, separator) in enumerate(commands[:-1]):
-        if not _COMMAND.fullmatch(name):
-            break
-        # With &&, a following sequential list would run even when the prefix
-        # fails. Keep that command in the original shell.
-        if separator == '&&' and any(link in (';', '\n') for _, _, _, link in commands[index + 1:-1]):
+    for index, (end, after, separator) in enumerate(boundaries):
+        if not command[:end].strip():
             continue
-        verification = command[after:]
-        if is_verification_command(verification):
-            return {'prefix': command[:end], 'separator': separator, 'verification': verification}
+        # With && or ||, a following sequential list would run even when the
+        # prefix short-circuits. Keep that command in a single shell.
+        if separator in ('&&', '||') and any(link in (';', '\n') for _, _, link in boundaries[index + 1:]):
+            continue
+        tail = command[after:]
+        if is_verification_command(tail) and (validator is None or validator(tail)):
+            return {'prefix': command[:end], 'separator': separator, 'tail': tail}
     return None
