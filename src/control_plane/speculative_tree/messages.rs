@@ -699,7 +699,7 @@ impl SpeculativeTree {
                 && branch.role == BranchRole::Candidate
                 && branch.status == BranchStatus::Running
                 && branch.execution_state.agent != AgentExecutionState::StartRequested
-                && branch.allow_promote
+                && !branch.yielded
             {
                 self.change_status(
                     branch_id,
@@ -1317,10 +1317,7 @@ impl SpeculativeTree {
     ) -> io::Result<()> {
         let followups = self.pending_post_promote.remove(winner).unwrap_or_default();
         for followup in followups {
-            let native_source = self
-                .branch_proposal(&followup.branch_id)
-                .filter(|p| p.environment_base != crate::protocol::contract::EnvironmentBase::Initial)
-                .map(|_| followup.branch_id.as_str());
+            let native_source = Some(followup.branch_id.as_str());
             let mut references = Vec::new();
             if let Ok(sibling) = self.branch(&followup.branch_id) {
                 for result in &followup.part.results {

@@ -104,13 +104,12 @@ Proposal = {
     model?: nonblank string | null,
     thinking?: nonblank string | null,
     candidate_guidance?: nonblank string | null,
-    allow_promote?: boolean = true,
     environment_base?: "parent" | "initial" = "parent"
 }
 ```
 
 - 给定 `payload` 时候选将其作为假定输出跳过原动作；省略时须通过自身或规则组 `predict.defaults` 指定候选推理配置（显式 `null` 取消默认值并继承父配置；`Promote` 后恢复权威模型配置并移除 `candidate_guidance`）。候选自行推理时，`match` 从其首个完成模型动作读取输出，不回写不可变的 Proposal。
-- `allow_promote: false` 的候选不参与 `Promote`、不阻塞父裁决且不占赢家名额，仍可通过 `Yield` / `Salvage` 交付成果；`environment_base: "initial"` 须配合 `allow_promote: false`，且只移交通知不移交文件。
+- `environment_base: "initial"` 表示从初始工作区而非父分支当前状态分叉；是否允许物理 `Promote` 或移交文件由运行时环境分叉关系与 `dispose` 共同决定。
 
 ### 2.4 `launch` - 是否取得真实结果
 
@@ -165,7 +164,7 @@ effect:
 dispose(chance_id, candidates, context) -> { dispositions: { branch_id: { actions: [...] } } }
 ```
 
-每个候选条目携带 `branch_id`、`operation_id`、`proposal`、`resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`）、`match`（该候选的客观验证结果）、`allow_promote`、`candidate`、`usage` 以及按需声明的候选级字段（`candidate_results`、`action_writes`、`action_reads`、`unchanged_overlaps`）；共享权威投影位于 `context`（`authority_outcome` 在无真实结果返回的跳过 / L3 路径中可为空）。输出 `dispositions` 须与输入 `candidates` 的 `branch_id` 严格一一对应，且受 Single-Winner 约束（至多 1 个 `Promote` 或赢家 `Salvage`）。
+每个候选条目携带 `branch_id`、`operation_id`、`proposal`、`resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`）、`match`（该候选的客观验证结果）、`yielded`、`candidate`、`usage` 以及按需声明的候选级字段（`candidate_results`、`action_writes`、`action_reads`、`unchanged_overlaps`）；共享权威投影位于 `context`（`authority_outcome` 在无真实结果返回的跳过 / L3 路径中可为空）。输出 `dispositions` 须与输入 `candidates` 的 `branch_id` 严格一一对应，且受 Single-Winner 约束（至多 1 个 `Promote` 或赢家 `Salvage`）。
 
 同组存在 `Promote` 赢家时，落选兄弟仅允许 `Discard` 或纯通知 `Salvage + Discard`（不含 `reuse_tool_result`、`model_output` 或任何文件）；控制面严格先执行 `Promote`，待其生效后再将落选兄弟的纯通知 `Salvage` 投递至晋升后的新权威。
 

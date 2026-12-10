@@ -150,7 +150,6 @@ export interface ProposalAddedEvent extends EventBase {
   chance_id: string
   proposal_id: string
   payload?: unknown
-  allow_promote: boolean
   environment_base: 'parent' | 'initial'
   provenance?: { source?: string; label?: string; confidence?: number; extra?: Record<string, unknown> }
 }

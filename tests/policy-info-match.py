@@ -182,11 +182,11 @@ class CodingPolicyTests(unittest.TestCase):
             'proposal': shared.pop('candidate_proposal', None) or {},
             'match': shared.pop('match', None),
             'candidate': shared.pop('candidate', None) or {},
-            'allow_promote': True,
+            'yielded': False,
             'usage': {},
         }
-        if 'allow_promote' in entry['candidate']:
-            entry['allow_promote'] = entry['candidate']['allow_promote']
+        if 'yielded' in entry['candidate']:
+            entry['yielded'] = entry['candidate']['yielded']
         for key in ('candidate_results', 'action_writes', 'action_reads', 'unchanged_overlaps'):
             if key in shared:
                 entry[key] = shared.pop(key)
@@ -293,7 +293,7 @@ class CodingPolicyTests(unittest.TestCase):
         self.assertEqual(self.predict(process=process)['reason'], 'active_explore_branch')
         result = self.predict([action('check', bash(CHECK)), EDIT], process=process, reply='known_check')
         self.assertEqual(result['proposals'][0]['payload']['tool_calls'], [bash(CHECK)])
-        draining = {'active_branches': [{**CANDIDATE, 'allow_promote': False}]}
+        draining = {'active_branches': [{**CANDIDATE, 'yielded': True}]}
         self.assertEqual(self.predict(process=draining)['generation'], 'batch')
 
     def test_verification_coverage_expires_on_edit_and_requires_a_real_run(self):
@@ -350,7 +350,7 @@ class CodingPolicyTests(unittest.TestCase):
                              config={'baseline_enabled': True, 'model': 'deepseek/deepseek-flash'})
         baseline = result['result']['proposals'][-1]
         self.assertEqual(baseline['environment_base'], 'initial')
-        self.assertFalse(baseline['allow_promote'])
+        self.assertNotIn('allow_promote', baseline)
         self.assertEqual(result['policy_state_patch'], {'baseline_prompt_count': 1})
         for command, code, steps, expected in (
             (CHECK, 0, 1, 'stop'), (CHECK, 1, 1, 'stop'), (CHECK, 2, 1, 'continue'),
@@ -461,7 +461,7 @@ class CodingPolicyTests(unittest.TestCase):
                              candidate_results=context['candidate_results'])
         self.assertEqual(self.dispose('indeterminate', candidate=CANDIDATE, match=matched, **context),
                          [{'intent': 'Yield', 'results': []}])
-        retired = {**CANDIDATE, 'allow_promote': False}
+        retired = {**CANDIDATE, 'yielded': True}
         for resolution, intents in (('rejected', ['Yield']), ('preempted', ['Salvage', 'Discard'])):
             with self.subTest(resolution=resolution):
                 actions = self.dispose(resolution, candidate=retired, **context)
@@ -496,7 +496,7 @@ class CodingPolicyTests(unittest.TestCase):
 
     def test_fixture_assertions_are_reference_output_only(self):
         edit = action('fixture', {'name': 'write', 'arguments': {'path': 'tests/fixture.py'}})
-        candidate = {**CANDIDATE, 'allow_promote': False}
+        candidate = {**CANDIDATE, 'yielded': True}
         for command, code, pipestatus, reportable in (
             (CHECK, 0, None, False), (CHECK, 1, None, True), (CHECK, 2, None, False),
             (CHECK, 5, None, False), (CHECK, 127, None, False), (CHECK, None, None, False),
@@ -531,10 +531,10 @@ class CodingPolicyTests(unittest.TestCase):
             self.assertIn('TAIL', notice)
 
     def test_rebalance_preempts_stale_failed_or_excess_candidates(self):
-        old = {'branch_id': 'old', 'started_at_ms': 40, 'allow_promote': False,
+        old = {'branch_id': 'old', 'started_at_ms': 40, 'yielded': True,
                'speculation_kind': 'model_inference', 'tool_counts': {'failed': 0}}
         recent = {**old, 'branch_id': 'recent', 'started_at_ms': 55}
-        failed = {**recent, 'allow_promote': True, 'tool_counts': {'failed': 2}}
+        failed = {**recent, 'yielded': False, 'tool_counts': {'failed': 2}}
         for active, paused, context, expected in (
             ([recent, old], [], {'waiting_chance': True}, ['old']),
             ([recent], [old], {'authority_recent_actions': [EDIT]}, ['old']),

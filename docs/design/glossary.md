@@ -40,7 +40,7 @@
 - **Chance**：通过 `admit` 接纳的具体投机触发点（有运行时 id 与命中 `rule_name`），关联其下的 Proposal、Branch 与裁决。（`../design-model.md` §3.1；`policy-decisions.md`）
 - **Branch**：Speculative Tree 中的单个分支节点，可选独占绑定一个 `Environment`；含后代时称“Branch 及其子树”。（`branch-semantics.md` §1）
 - **Authority（Authority Branch）**：当前权威执行主线，主对话输入输出与正式产物沿该主线路由。（`../mental-model.md` §4；`branch-semantics.md`）
-- **Proposal `î`**：Chance 边界上的不可变候选输入或推理配置（含 `allow_promote`、`environment_base`、`provenance`）。（`policy-decisions.md` §2.3）
+- **Proposal `î`**：Chance 边界上的不可变候选输入或推理配置（含 `environment_base`、`provenance`）。（`policy-decisions.md` §2.3）
 - **`AssumptionSet`**：Branch 携带的未决 Proposal 引用集合 `frozenset[(chance_id, proposal_id)]`；为空当且仅当该工作已无未决依赖。（`branch-semantics.md` §2.1）
 - **pending-result boundary**：真实 operation 结果未到的执行边界，控制面在此登记分支并按需绑定隔离环境。（`branch-semantics.md` §4.1）
 - **真实结果 / `validator`**：前者指父 Branch 真实调用或输入产生的结果；后者是无真实结果或辅助裁决时判断可接受性的独立验证器。（`policy-decisions.md` §2.4、§2.6）

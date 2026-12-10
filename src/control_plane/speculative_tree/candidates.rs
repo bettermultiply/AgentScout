@@ -61,7 +61,6 @@ impl SpeculativeTree {
             payload: proposal.get("payload").cloned(),
             provenance: proposal.get("provenance").cloned(),
             model_options: if model_options.is_empty() { Value::Null } else { Value::Object(model_options) },
-            allow_promote: proposal["allow_promote"] != false,
             environment_base: if proposal["environment_base"] == "initial" {
                 crate::protocol::contract::EnvironmentBase::Initial
             } else {
@@ -69,7 +68,6 @@ impl SpeculativeTree {
             },
         };
         let prediction = proposal.payload.clone().unwrap_or(Value::Null);
-        let allow_promote = proposal.allow_promote;
         let chance_record = self.chance_mut(chance_id)?;
         chance_record.proposals.push(proposal.clone());
         chance_record.branch_ids.push(branch_id.clone());
@@ -80,7 +78,6 @@ impl SpeculativeTree {
             },
         );
         let branch = self.prediction_mut(&branch_id)?;
-        branch.allow_promote = allow_promote && unclosed_ancestor_writes.is_empty();
         branch.env_fork_started_at_ms = env_fork_started_at_ms;
         branch.unclosed_ancestor_writes = unclosed_ancestor_writes;
         branch.progress = progress;
@@ -116,7 +113,6 @@ impl SpeculativeTree {
             tool_name: chance.tool_name.clone(),
             workspace: self.workspace(),
             prediction,
-            allow_promote: proposal.allow_promote,
             environment_base: proposal.environment_base,
             proposal_provenance: proposal.provenance.clone(),
             speculation_kind: chance.speculation_kind,
@@ -158,7 +154,7 @@ impl SpeculativeTree {
         if !branch.is_pending_candidate() || self.acceptance_busy() {
             return false;
         }
-        if !branch.allow_promote {
+        if branch.yielded {
             return self.cross_boundary_tool_reuse_due(branch) || (branch.is_decidable()
                 || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
                 && (self.task_finishing()
@@ -280,7 +276,7 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn acceptance_target(&self, candidate: &BranchRecord) -> Option<&str> {
-        if !candidate.allow_promote {
+        if candidate.yielded || !candidate.unclosed_ancestor_writes.is_empty() {
             return None;
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
@@ -325,7 +321,7 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn transfer_target(&self, candidate: &BranchRecord, partial: bool) -> Option<&str> {
-        if partial && !candidate.allow_promote {
+        if partial && candidate.yielded {
             let parent = self.chance_parent(candidate)?;
             // A retired branch can salvage into its original Authority using conflict checks.
             return (self.authority_branch_id.as_deref() == Some(parent)
@@ -339,7 +335,7 @@ impl SpeculativeTree {
         let Some(pending) = self.pending_tool_reuse.as_ref() else { return false };
         candidate.is_pending_candidate()
             && candidate.is_decidable()
-            && !candidate.allow_promote
+            && candidate.yielded
             && !pending.evaluated_candidates.contains(&candidate.branch_id)
             && self.tool_reuse_boundary(candidate).is_some()
             && pending.tool_calls.iter().any(|call| call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
@@ -347,7 +343,7 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
-        if !candidate.allow_promote {
+        if candidate.yielded {
             let pending = self.pending_tool_reuse.as_ref()?;
             return (!self.task_finishing()
                 && self.transfer_target(candidate, true) == Some(pending.parent_branch_id.as_str())
@@ -471,7 +467,7 @@ impl SpeculativeTree {
             }
         }
         json!({"branch_id": branch.branch_id, "status": branch.status,
-            "active": branch.status.is_live_candidate(), "allow_promote": branch.allow_promote,
+            "active": branch.status.is_live_candidate(), "yielded": branch.yielded,
             "environment_base": proposal.map(|p| p.environment_base),
             "proposal_provenance": proposal.and_then(|p| p.provenance.as_ref()),
             "tool_counts": counts})

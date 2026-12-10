@@ -210,7 +210,7 @@ def _with_baseline(result, process, config, state):
         proposals = result.get('proposals', [])
         proposals.append({
             **settings,
-            'allow_promote': False, 'environment_base': 'initial',
+            'environment_base': 'initial',
             'candidate_guidance': ('Based on the current task, run baseline tests covering the files or modules already '
                 'affected or likely to be affected (including files that may be modified next). Cover relevant test files '
                 'or modules rather than a single narrow test case, without running the entire repository suite. Stop as '
@@ -270,7 +270,7 @@ def extent(data, *, policy_config, capabilities):
         limit = provenance['extra']['max_steps']
         return 'stop' if model_boundary and (state['steps_completed'] >= limit or any(
             _completed_verification(entry, facts.get('workspace')) for entry in completed)) else 'continue'
-    if facts.get('allow_promote') is False:
+    if facts.get('yielded') is True:
         return 'stop' if model_boundary else 'continue'
     if facts.get('speculation_kind') == 'tool_execution' and kind == 'tool_execution':
         if _verification_entry({'tool_name': next_action.get('name'), 'arguments': next_action.get('arguments')}):
@@ -816,7 +816,7 @@ def _dispose_one(entry, context, *, policy_config):
     accepted = resolution == 'accepted'
     if accepted and not fast:
         return [{'intent': 'Promote'}]
-    if resolution in ('extent_reached', 'indeterminate') and outcome is None and entry.get('allow_promote', candidate.get('allow_promote', True)):
+    if resolution in ('extent_reached', 'indeterminate') and outcome is None and not entry.get('yielded', candidate.get('yielded', False)):
         return []
     safe = _deliverable_results(cand_ctx, candidate, policy_config, outcome=outcome)
     if not safe:

@@ -79,7 +79,7 @@ def launch(data, *, policy_config, capabilities):
     assert authority['branch_id'] == 'authority' and authority['turn_active']
     for branch in data['candidates']:
         assert set(branch) == {'branch_id', 'chance_id', 'status', 'assumption_depth',
-                               'speculation_kind', 'proposal_provenance', 'allow_promote', 'active_tools'}
+                               'speculation_kind', 'proposal_provenance', 'yielded', 'active_tools'}
     return True
 
 def effect(data, *, policy_config, capabilities):

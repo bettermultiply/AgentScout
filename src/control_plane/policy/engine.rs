@@ -374,18 +374,6 @@ def finish(data, *, policy_config, capabilities):
             "  - name: r2_wild\n    admit: {include: [{}]}\n    predict: {draft: {thinking: low}}\n    extent: {max_steps: 1}\n    match: {exact: tool_calls}\n"
         ).unwrap();
 
-        // Rule 3: static predict.draft allow_promote: false conflicts with default dispose, but not Python predict/dispose.
-        let err = compile(&format!(
-            "  - name: r3\n    admit: {{include: [{{kind: model_inference}}]}}\n    predict: {{draft: {{thinking: low, allow_promote: false}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n"
-        )).unwrap_err().to_string();
-        assert!(err.contains("r3") && err.contains("allow_promote"), "{err}");
-        compile(&format!(
-            "  - name: r3_py_predict\n    admit: {{include: [{{kind: model_inference}}]}}\n    predict: {{file: decisions.py, function: decide, defaults: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n"
-        )).unwrap();
-        compile(&format!(
-            "  - name: r3_py_dispose\n    admit: {{include: [{{kind: model_inference}}]}}\n    predict: {{draft: {{thinking: low, allow_promote: false}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n    dispose: {py}\n"
-        )).unwrap();
-
         // Rule 4: unconditional catch-all rule shadows subsequent rules, but is allowed last.
         let err = compile(&format!(
             "  - name: r4_catchall\n    admit: {{include: [{{}}]}}\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n  - name: r4_after\n    admit: {{include: [{{kind: tool}}]}}\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n"

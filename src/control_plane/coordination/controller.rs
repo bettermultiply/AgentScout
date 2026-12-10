@@ -126,8 +126,7 @@ struct CohortCandidateMeta {
     explicit_resolution: bool,
     resolution: String,
     verdict: String,
-    allow_promote: bool,
-    initial_workspace: bool,
+    yielded: bool,
     results: BTreeMap<String, ResultMetadata>,
     tool_reuse: Option<(String, HashSet<String>)>,
     model_output_eligible: bool,
@@ -444,7 +443,7 @@ impl SpeculationCoordinator {
         let tool = request.action_kind == ActionKind::ToolExecution;
         let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
         let depth = branch.assumption_set.len();
-        let admit = (request.policy_digest.is_some() && request.admit && branch.allow_promote).then(|| {
+        let admit = (request.policy_digest.is_some() && request.admit && !branch.yielded).then(|| {
             let mut by_rule = BTreeMap::new();
             for (rule_name, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
                 if !checked { continue; }
@@ -1370,7 +1369,7 @@ impl SpeculationCoordinator {
                 "speculation_kind": speculation_kind,
                 "environment_base": tree.branch_proposal(&branch.branch_id).map(|proposal| proposal.environment_base),
                 "steps_completed": completed_rounds(tree, &branch.branch_id),
-                "allow_promote": branch.allow_promote,
+                "yielded": branch.yielded,
                 "tool_counts": {"succeeded": count(ActionStatus::Succeeded), "failed": count(ActionStatus::Failed)},
                 "usage": branch.usage_totals,
                 "age_ms": now.saturating_sub(started_at_ms),
@@ -1480,7 +1479,6 @@ impl SpeculationCoordinator {
             "payload": proposal.payload,
             "provenance": proposal.provenance,
             "model_options": proposal.model_options,
-            "allow_promote": proposal.allow_promote,
             "environment_base": proposal.environment_base,
         });
         let candidate_fact = proposal
@@ -1490,7 +1488,7 @@ impl SpeculationCoordinator {
             .flatten();
         let chance_id = branch.chance_id.as_deref();
         let reuse_boundary = tree.tool_reuse_boundary(branch);
-        let cross_boundary = reuse_boundary.filter(|_| !branch.allow_promote);
+        let cross_boundary = reuse_boundary.filter(|_| branch.yielded);
         let authority_action = cross_boundary.map_or(operation_id, |(id, _)| id);
         let reuse_outcome = cross_boundary.map(|(id, calls)| {
             let mut current = parent.and_then(|parent| tree.branches.get(parent))
@@ -1706,7 +1704,6 @@ impl SpeculationCoordinator {
                 "payload": proposal.payload,
                 "provenance": proposal.provenance,
                 "model_options": proposal.model_options,
-                "allow_promote": proposal.allow_promote,
                 "environment_base": proposal.environment_base,
             });
             let candidate_fact = proposal
@@ -1744,8 +1741,8 @@ impl SpeculationCoordinator {
                 .unwrap_or_else(|| "indeterminate".to_owned());
             let resolution = explicit_resolution
                 .as_deref()
-                .unwrap_or(match (branch.allow_promote, verdict.as_str()) {
-                    (false, _) => "rejected",
+                .unwrap_or(match (branch.yielded, verdict.as_str()) {
+                    (true, _) => "rejected",
                     (_, "compatible") => "accepted",
                     (_, "indeterminate") => "indeterminate",
                     (_, "error") => "error",
@@ -1759,7 +1756,7 @@ impl SpeculationCoordinator {
                 "proposal": proposal_view,
                 "resolution": resolution,
                 "match": match_json,
-                "allow_promote": branch.allow_promote,
+                "yielded": branch.yielded,
                 "candidate": candidate_facts,
                 "usage": branch.usage_totals,
             });
@@ -1815,8 +1812,7 @@ impl SpeculationCoordinator {
                 explicit_resolution: explicit_resolution.is_some(),
                 resolution,
                 verdict,
-                allow_promote: branch.allow_promote,
-                initial_workspace: proposal.environment_base == EnvironmentBase::Initial,
+                yielded: branch.yielded,
                 results,
                 tool_reuse,
                 model_output_eligible,
@@ -1887,7 +1883,6 @@ impl SpeculationCoordinator {
                         accepted,
                         meta.tool_reuse,
                         intent == "Salvage" && meta.model_output_eligible,
-                        meta.initial_workspace,
                     )?;
                     if intent == "Salvage" {
                         DispositionIntent::Salvage(part)
@@ -1903,20 +1898,12 @@ impl SpeculationCoordinator {
                 _ => None,
             };
             let full = matches!(intent, DispositionIntent::Promote { .. });
-            if meta.initial_workspace
-                && (full
-                    || partial.is_some_and(|part| {
-                        part.results.iter().any(|result| !result.files.is_empty())
-                    }))
-            {
-                return Err("initial workspace candidates may only transfer notifications".into());
-            }
             let verdict = if meta.explicit_resolution && matches!(intent, DispositionIntent::Wait) {
                 ValidationVerdict::Wait
             } else if (meta.explicit_resolution && partial.is_none())
                 || (matches!(intent, DispositionIntent::Discard)
                     && builtin_dispose
-                    && (!meta.allow_promote || meta.verdict == "indeterminate"))
+                    && (meta.yielded || meta.verdict == "indeterminate"))
             {
                 ValidationVerdict::Discard
             } else {
@@ -2074,7 +2061,6 @@ fn resolve_partial_acceptance(
     accepted: bool,
     tool_reuse: Option<(String, HashSet<String>)>,
     model_output_eligible: bool,
-    initial_workspace: bool,
 ) -> Result<PartialDisposition, Box<dyn std::error::Error>> {
     let PolicyPartialSelection { results, reuse_tool_result, model_output } = PolicyPartialSelection::deserialize(action)?;
     if model_output.is_some() && (!model_output_eligible || reuse_tool_result.is_some()) {
@@ -2091,11 +2077,7 @@ fn resolve_partial_acceptance(
         }).ok_or("partial disposition references an ineligible action result")?;
         let files = match files {
             Some(files) => {
-                let reuse_only = files.is_empty() && reuse_tool_result.as_ref().is_some_and(|mappings| {
-                    mappings.iter().any(|mapping| mapping.source_action_id == id)
-                });
-                let notification_only_initial = initial_workspace && files.is_empty();
-                if fact.kind == ActionKind::ToolExecution && !reuse_only && !notification_only_initial
+                if fact.kind == ActionKind::ToolExecution && !files.is_empty()
                     && let Ok(expected) = &fact.files
                     && (files.len() != expected.len()
                         || !expected.iter().all(|path| files.iter().any(|file| path == std::path::Path::new(file))))
@@ -2151,7 +2133,7 @@ pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_
         "status": branch.status,
         "speculation_kind": chance.and_then(|chance| chance.speculation_kind),
         "proposal_provenance": tree.branch_proposal(&branch.branch_id).and_then(|proposal| proposal.provenance.as_ref()),
-        "allow_promote": branch.allow_promote,
+        "yielded": branch.yielded,
         "active_tools": active_tools(tree, Some(&branch.branch_id)),
         "assumption_depth": branch.assumption_set.len(),
         "usage": branch.usage_totals,
@@ -2341,7 +2323,7 @@ fn match_facts(
         .and_then(|chance| chance.speculation_kind);
     json!({
         "branch": branch,
-        "allow_promote": branch.is_none_or(|branch| branch.allow_promote),
+        "yielded": branch.is_some_and(|branch| branch.yielded),
         "yielded_action_ids": branch.map(|branch| &branch.yielded_action_ids),
         "reused_source_actions": branch.map(|branch| &branch.reused_source_actions),
         "active_tools": active_tools(tree, branch_id),
@@ -2432,7 +2414,7 @@ mod overlap_tests {
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
-    fn explicit_empty_files_skip_side_products_only_for_reuse_source() {
+    fn explicit_empty_files_skip_side_products() {
         let facts = BTreeMap::from([("source".into(), ResultMetadata {
             kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
             has_result: true, files: Ok(vec!["/work/cache".into()]),
@@ -2442,19 +2424,20 @@ mod overlap_tests {
             "intent":"Yield", "results":[{"id":"source","files":[],"notification":"reused"}],
             "reuse_tool_result":[{"source_action_id":"source","target_action_id":"target"}]
         });
-        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).unwrap();
+        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
         assert!(part.results[0].files.is_empty());
         assert_eq!(part.reuse.unwrap()[0].model_action_id.as_deref(), Some("model-2"));
-        assert!(resolve_partial_acceptance(&facts, &action, false, Some(("model-2".into(), Default::default())), false, false).is_err());
-        assert!(resolve_partial_acceptance(&BTreeMap::new(), &action, false, boundary(), false, false).is_err());
+        assert!(resolve_partial_acceptance(&facts, &action, false, Some(("model-2".into(), Default::default())), false).is_err());
+        assert!(resolve_partial_acceptance(&BTreeMap::new(), &action, false, boundary(), false).is_err());
         action["results"][0]["files"] = json!(["/work/other"]);
-        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).is_err());
+        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false).is_err());
         action["results"][0].as_object_mut().unwrap().remove("files");
-        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).unwrap();
+        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
         assert_eq!(part.results[0].files, ["/work/cache"]);
         action.as_object_mut().unwrap().remove("reuse_tool_result");
         action["results"][0]["files"] = json!([]);
-        assert!(resolve_partial_acceptance(&facts, &action, false, boundary(), false, false).is_err());
+        let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
+        assert!(part.results[0].files.is_empty());
     }
 
     #[test]
