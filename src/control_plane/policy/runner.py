@@ -182,6 +182,8 @@ def main():
                 function, config = entries[request['decision']]
                 # Each request owns its data and configuration.
                 result = function(request['data'], policy_config=copy.deepcopy(config), capabilities=capabilities)
+            if hasattr(result, 'to_dict') and callable(result.to_dict):
+                result = result.to_dict()
             json_value(result)
             send({'type': 'result', 'request_id': request_id, 'result': result})
         except BaseException as error:

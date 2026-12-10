@@ -4,7 +4,7 @@ files: [decisions.py]
 requires:
   models: [deepseek/deepseek-flash]
 policy_model_grant:
-  decisions: [predict, dispose]
+  decisions: [predict]
   models: [deepseek/deepseek-flash]
   max_requests: 1
   timeout_ms: 10000
@@ -22,14 +22,16 @@ rules:
       file: decisions.py
       function: predict
       history: {mode: transcript_tail, max_entries: 30}
-      defaults:
-        model: deepseek/deepseek-flash
-        thinking: "low"
-        candidate_guidance: >-
-          The command failed. Do not rerun it.
-          Inspect the source code you think may have caused the test failure.
+      inputs: [context.action_writes]
       policy_config:
-        adaptive_dual_tool_speculation: true
+        outcome_predictor: edits
+        predictor_model: deepseek/deepseek-flash
+        on_failure:
+          model: deepseek/deepseek-flash
+          thinking: "low"
+          guidance: >-
+            The command failed. Do not rerun it.
+            Inspect the source code you think may have caused the test failure.
     extent:
       file: decisions.py
       function: extent
