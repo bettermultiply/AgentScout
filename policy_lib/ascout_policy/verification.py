@@ -348,23 +348,29 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
     return words
 
 
-def _is_verification_runner(words):
-    if not words or {'--help', '-h', '--version', '--collect-only', '--collectonly', '--co', '--dry-run',
-                     '--fix', '--write', '-U', '--update-snapshots', '--updateSnapshot',
-                     '--snapshot-update'}.intersection(words):
-        return False
-    runners = {'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
-                'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc'}
-    targets = {
-        'cargo': {'test', 'check', 'clippy', 'build'}, 'go': {'test', 'build', 'vet'},
-        'npm': {'test', 'build', 'check', 'lint'}, 'pnpm': {'test', 'build', 'check', 'lint'},
-        'yarn': {'test', 'build', 'check', 'lint'}, 'make': {'test', 'check', 'build'},
-        'mvn': {'test', 'verify'}, 'gradle': {'test', 'check', 'build'},
-        'gradlew': {'test', 'check', 'build'}, 'node': {'--test'},
-    }
-    def sympy_runner(path):
-        return path.split('/')[-2:] == ['bin', 'test']
+_NON_RUN_FLAGS = {'--help', '-h', '--version', '--collect-only', '--collectonly', '--co', '--dry-run'}
+_LEGACY_WRITE_FLAGS = {'--fix', '--write', '-U', '--update-snapshots', '--updateSnapshot', '--snapshot-update'}
+_RUNNERS = {
+    'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
+    'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc',
+}
+_TARGETS = {
+    'cargo': {'test', 'check', 'clippy', 'build'},
+    'go': {'test', 'build', 'vet'},
+    'npm': {'test', 'build', 'check', 'lint'},
+    'pnpm': {'test', 'build', 'check', 'lint'},
+    'yarn': {'test', 'build', 'check', 'lint'},
+    'make': {'test', 'check', 'build'},
+    'mvn': {'test', 'verify'},
+    'gradle': {'test', 'check', 'build'},
+    'gradlew': {'test', 'check', 'build'},
+    'node': {'--test'},
+}
 
+
+def _matches_verification_runner(words, *, skip_flags):
+    if not words or skip_flags.intersection(words):
+        return False
     runner, *args = words
     name = runner.rsplit('/', 1)[-1]
     if re.fullmatch(_PYTHON, name):
@@ -374,11 +380,15 @@ def _is_verification_runner(words):
             args = args[1:]
             if len(args) > 1 and args[0] in ('py_compile', 'compileall'):
                 return True
-            return bool(args and args[0] in runners)
-        return bool(args and (args[0].rsplit('/', 1)[-1] in runners or sympy_runner(args[0])))
+            return bool(args and args[0] in _RUNNERS)
+        return bool(args and (args[0].rsplit('/', 1)[-1] in _RUNNERS or args[0].split('/')[-2:] == ['bin', 'test']))
     if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
         args = args[1:]
-    return name in runners or sympy_runner(runner) or bool(args and args[0] in targets.get(name, ()))
+    return name in _RUNNERS or runner.split('/')[-2:] == ['bin', 'test'] or bool(args and args[0] in _TARGETS.get(name, ()))
+
+
+def _is_verification_runner(words):
+    return _matches_verification_runner(words, skip_flags=_NON_RUN_FLAGS | _LEGACY_WRITE_FLAGS)
 
 
 
@@ -990,44 +1000,6 @@ def match_verification_calls(candidate_calls, authority_calls, *, workspace=None
                         'missing_verifications': missing_checks, 'missing_readonly': missing_observations}}
 
 
-_STAGE_SKIP_FLAGS = {'--help', '-h', '--version', '--collect-only', '--collectonly', '--co', '--dry-run'}
-_STAGE_RUNNERS = {
-    'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
-    'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc',
-}
-_STAGE_TARGETS = {
-    'cargo': {'test', 'check', 'clippy', 'build'},
-    'go': {'test', 'build', 'vet'},
-    'npm': {'test', 'build', 'check', 'lint'},
-    'pnpm': {'test', 'build', 'check', 'lint'},
-    'yarn': {'test', 'build', 'check', 'lint'},
-    'make': {'test', 'check', 'build'},
-    'mvn': {'test', 'verify'},
-    'gradle': {'test', 'check', 'build'},
-    'gradlew': {'test', 'check', 'build'},
-    'node': {'--test'},
-}
-
-
-def _is_stage_verification_runner(words):
-    if not words or _STAGE_SKIP_FLAGS.intersection(words):
-        return False
-    runner, *args = words
-    name = runner.rsplit('/', 1)[-1]
-    if re.fullmatch(_PYTHON, name):
-        if args[:1] == ['-B']:
-            args = args[1:]
-        if args[:1] == ['-m']:
-            args = args[1:]
-            if len(args) > 1 and args[0] in ('py_compile', 'compileall'):
-                return True
-            return bool(args and args[0] in _STAGE_RUNNERS)
-        return bool(args and (args[0].rsplit('/', 1)[-1] in _STAGE_RUNNERS or args[0].split('/')[-2:] == ['bin', 'test']))
-    if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
-        args = args[1:]
-    return name in _STAGE_RUNNERS or runner.split('/')[-2:] == ['bin', 'test'] or bool(args and args[0] in _STAGE_TARGETS.get(name, ()))
-
-
 def _stage_words(stage):
     try:
         words = shlex.split(stage, comments=True)
@@ -1051,7 +1023,7 @@ def verification_stage_index(command):
     if not isinstance(command, str) or not command.strip():
         return None
     for index, stage in enumerate(split_pipeline_stages(command)):
-        if _is_stage_verification_runner(_stage_words(stage)):
+        if _matches_verification_runner(_stage_words(stage), skip_flags=_NON_RUN_FLAGS):
             return index
     return None
 

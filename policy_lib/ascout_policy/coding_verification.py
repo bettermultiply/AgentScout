@@ -172,19 +172,14 @@ def _unverified_edit_verifications(actions, history, workspace, outcome=None, *,
 
 
 def verify_command(data, *, policy_config, capabilities):
-    from ascout_policy.shell_split import split_by_predicate, top_level_statements
+    from ascout_policy.shell_split import match_or_split
     from ascout_policy.verification import verification_stage_index
 
     command = data['op'].get('arguments', {}).get('command')
-    stmts = top_level_statements(command)
-    if not stmts:
-        return False
-    if len(stmts) == 1:
-        return verification_stage_index(stmts[0][1]) is not None
-    segments = split_by_predicate(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if segments is not None:
-        return {'admit': False, 'split': {'segments': segments}}
-    return False
+    result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, list):
+        return {'admit': False, 'split': {'segments': result}}
+    return result
 
 
 def _candidate_overrides(config, prefix):

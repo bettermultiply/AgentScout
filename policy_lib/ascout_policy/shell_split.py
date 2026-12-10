@@ -129,34 +129,11 @@ def _boundaries(source):
     return boundaries
 
 
-def top_level_statements(command):
-    """Split a shell command into top-level (op, statement) pairs, or None if unsafe/malformed."""
+def _statement_spans(command):
     if not isinstance(command, str) or '\0' in command or not command.strip():
         return None
     boundaries = _boundaries(command)
     if boundaries is None:
-        return None
-    statements = []
-    start = 0
-    incoming_op = None
-    for end, after, op in boundaries:
-        part = command[start:end].strip()
-        if part:
-            statements.append((incoming_op, part))
-            incoming_op = op
-        start = after
-    tail = command[start:].strip()
-    if tail:
-        statements.append((incoming_op, tail))
-    return statements or None
-
-
-def split_by_predicate(command, predicate):
-    """Split a compound shell command isolating statements matching predicate and coalescing non-targets."""
-    if not isinstance(command, str) or '\0' in command or not command.strip():
-        return None
-    boundaries = _boundaries(command)
-    if not boundaries:
         return None
     spans = []
     start = 0
@@ -170,6 +147,16 @@ def split_by_predicate(command, predicate):
     tail = command[start:]
     if tail.strip():
         spans.append((incoming_op, start, len(command), tail.strip()))
+    return spans or None
+
+
+def top_level_statements(command):
+    """Split a shell command into top-level (op, statement) pairs, or None if unsafe/malformed."""
+    spans = _statement_spans(command)
+    return [(op, cmd) for op, _, _, cmd in spans] if spans else None
+
+
+def _coalesce_spans(command, spans, predicate):
     if len(spans) < 2:
         return None
     flags = [bool(predicate(cmd)) for _, _, _, cmd in spans]
@@ -197,6 +184,22 @@ def split_by_predicate(command, predicate):
             index += 1
         segments.append({'op': group_op, 'command': command[group_start:group_end].strip()})
     return segments if len(segments) >= 2 else None
+
+
+def split_by_predicate(command, predicate):
+    """Split a compound shell command isolating statements matching predicate and coalescing non-targets."""
+    spans = _statement_spans(command)
+    return _coalesce_spans(command, spans, predicate) if spans else None
+
+
+def match_or_split(command, predicate):
+    """Single-pass check: True for a single matching statement, segments list for splittable compound, else False."""
+    spans = _statement_spans(command)
+    if not spans:
+        return False
+    if len(spans) == 1:
+        return bool(predicate(spans[0][3]))
+    return _coalesce_spans(command, spans, predicate) or False
 
 
 def split_pipeline_stages(statement):
