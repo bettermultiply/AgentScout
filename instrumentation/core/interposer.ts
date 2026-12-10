@@ -27,7 +27,6 @@ type ExecutionPoint = {
     actionKind: string;
     name: string;
     arguments?: unknown;
-    allowSplitPrefix?: boolean;
     admit: boolean | (() => boolean);
     collectYield?: () => boolean;
     checkpoint?: () => unknown;
@@ -162,7 +161,6 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
             const rule = effects.get(branch);
             const declared = rule && Object.hasOwn(rule.tools, name) ? rule.tools[name] : undefined;
             const effect = tool && rule !== undefined && Boolean(rule.block_detail || (declared ?? (rule.custom ? undefined : rule.default)) !== 'allow');
-            const allowSplitPrefix = point.allowSplitPrefix === true && admit;
             const simulateAction = async (): Promise<Disposition> => {
                 try {
                     if (!simulate) throw Error('Runtime simulation unavailable');
@@ -176,13 +174,13 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
                 }
             };
             if (!previous && !extent && !rule?.block_detail && tool && declared === 'simulate') return simulateAction();
-            if (!previous && !admit && !collectYield && !extent && !effect && !allowSplitPrefix) return allowed;
+            if (!previous && !admit && !collectYield && !extent && !effect) return allowed;
             const outcome = await actions.wait(branch, actionId, actionKind, signal, () => report({
                 message: 'before_action_request', task_id: taskId, policy_digest: table?.digest,
                 branch_id: branch, action_id: actionId, action_kind: actionKind, name,
                 arguments: point.arguments, checkpoint: admit ? point.checkpoint?.() : undefined,
                 workspace: point.workspace,
-                allow_split_prefix: allowSplitPrefix, collect_yield: collectYield, admit,
+                collect_yield: collectYield, admit,
                 timestamp_ms: now(),
             }));
             await gate.waitUntilClear(branch, signal, scope);

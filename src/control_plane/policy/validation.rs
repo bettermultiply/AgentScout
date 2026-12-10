@@ -566,9 +566,6 @@ pub(super) fn validate_data(
     match decision {
         Decision::AdmitCheck => {
             require(data["op"]["kind"].is_string(), "op must contain kind")?;
-            if let Some(allow_split) = ctx.get("allow_split") {
-                require(allow_split.is_boolean(), "context.allow_split must be a boolean")?;
-            }
         }
         Decision::Extent => {
             let progress = data["progress"]
@@ -714,12 +711,10 @@ pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) 
                     };
                     let recheck = fields.get("recheck_after_ms").filter(|v| !v.is_null());
                     let split = fields.get("split").filter(|v| !v.is_null());
-                    let allow_split = data["context"]["allow_split"].as_bool() == Some(true);
                     let recheck_ok = recheck
                         .is_none_or(|v| !admitted && split.is_none() && v.as_u64().is_some());
                     let split_ok = split.is_none_or(|v| {
                         !admitted
-                            && allow_split
                             && v.as_object().is_some_and(|s| {
                                 s.len() == 3
                                     && ["prefix", "separator", "tail"]

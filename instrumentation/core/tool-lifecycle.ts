@@ -32,8 +32,6 @@ export type BashSplit = {
     tail: string;
 };
 
-export const SPLIT_SEPARATOR_PATTERN = /[;\n]|&&|\|\|/;
-
 export const WRITE_OPERATIONS = new Set(['exec', 'write_file', 'replace_text', 'delete_file', 'move_file']);
 export const READ_OPERATIONS = new Set(['exec', 'read_file', 'list_directory', 'stat_path', 'resolve_path']);
 

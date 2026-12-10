@@ -195,19 +195,19 @@ class CodingPolicyTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.decide('verify_command', {'op': bash(command)}), admitted)
         self.assertEqual(
-            self.decide('verify_command', {'op': bash('touch x && ' + CHECK), 'context': {'allow_split': True}}),
+            self.decide('verify_command', {'op': bash('touch x && ' + CHECK)}),
             {'admit': False, 'split': {'prefix': 'touch x ', 'separator': '&&', 'tail': ' ' + CHECK}},
         )
         self.assertEqual(
-            self.decide('verify_command', {'op': bash(CHECK), 'context': {'allow_split': True}}),
+            self.decide('verify_command', {'op': bash(CHECK)}),
             True,
         )
         self.assertEqual(
-            self.decide('verify_command', {'op': bash('cd /tmp/sub || ' + CHECK), 'context': {'allow_split': True}}),
+            self.decide('verify_command', {'op': bash('cd /tmp/sub || ' + CHECK)}),
             {'admit': False, 'split': {'prefix': 'cd /tmp/sub ', 'separator': '||', 'tail': ' ' + CHECK}},
         )
         self.assertEqual(
-            self.decide('verify_command', {'op': bash('export X=$(pwd) && ' + CHECK + '; echo done'), 'context': {'allow_split': True}}),
+            self.decide('verify_command', {'op': bash('export X=$(pwd) && ' + CHECK + '; echo done')}),
             False,
         )
 

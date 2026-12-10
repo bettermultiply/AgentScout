@@ -5,7 +5,6 @@ import type { ContentBlock, ToolCallBlock, TokenUsage } from '@deepseek-ai/dsh-l
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import {
-    SPLIT_SEPARATOR_PATTERN,
     formatToolActionResult,
     inferToolSemantics,
     isSplitTerminal,
@@ -94,43 +93,49 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         if (!branch || !agent || bypassCalls.has(exec.callId)) return next();
         const id = exec.callId;
         const key = actionKey(branch.id, id);
-        const args = exec.arguments as { command?: unknown; run_in_background?: boolean } | undefined;
-        const assistant = exec.name === 'bash' ? agent.session.snapshotEvents().findLast(event => event.type === 'assistant/message') : undefined;
-        const allowSplitPrefix = exec.name === 'bash' && !reusedToolResults.has(key)
-            && !args?.run_in_background && !exec.parent
-            && assistant?.type === 'assistant/message' && toolCalls(assistant.data.message.content).length === 1
-            && typeof args?.command === 'string' && SPLIT_SEPARATOR_PATTERN.test(args.command);
-        const point = (effective: unknown, split = false, prefix?: ToolExecutionResult) => ({
+        let args = exec.arguments as { command?: unknown; run_in_background?: boolean } | undefined;
+        const point = (effective: unknown, prefix?: ToolExecutionResult) => ({
             branch: branch.id, workspace: branch.cwd, actionId: id, actionKind: 'tool_execution', name: exec.name,
             arguments: effective, signal: exec.signal,
             admit: () => !reusedToolResults.has(key) || reusedToolResults.get(key)?.remainder != null,
-            allowSplitPrefix: split, checkpoint: () => checkpoint(branch, agent, id, prefix),
+            checkpoint: () => checkpoint(branch, agent, id, prefix),
         });
         try {
-            let decision = await access.beforeAction(point(args, allowSplitPrefix));
+            let decision = await access.beforeAction(point(args));
             if (decision.kind === 'split_execute') {
-                access.actions.remove(branch.id, id);
-                await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
-                if (!allowSplitPrefix) throw Error('Bash prefix is unavailable');
-                const command = (args as { command: string }).command;
-                validateBashSplit(command, decision);
-                const stateToken = randomUUID().replace(/-/g, '');
-                const rawResult = await withAction(branch.id, id, () => runSplit(exec, wrapBashPrefixWithStateCapture(decision.prefix, stateToken)));
-                const rawText = text(rawResult.content);
-                const parsed = parseBashCapturedState(rawText, stateToken);
-                const result: ToolExecutionResult = parsed.output === rawText
-                    ? rawResult
-                    : { ...rawResult, content: [{ type: 'text', text: parsed.output }] };
-                const value = result.value as { exitCode?: number; timedOut?: boolean; aborted?: boolean } | undefined;
-                const terminal = isSplitTerminal(decision.separator, value?.exitCode, result.isError, value?.timedOut, value?.aborted);
-                splits.set(exec.token, {
-                    result,
-                    tail: terminal ? undefined : decision.tail,
-                    statePreamble: parsed.statePreamble,
-                });
-                const entry = branch.checkpoints.get(id);
-                if (entry) entry.admitted = false;
-                if (!terminal) decision = await access.beforeAction(point({ ...args, command: decision.tail }, false, result));
+                let prefixContent: ContentBlock[] = [];
+                let statePreamble = '';
+                let lastResult: ToolExecutionResult | undefined;
+                let terminal = false;
+                while (decision.kind === 'split_execute') {
+                    access.actions.remove(branch.id, id);
+                    await access.gate.waitUntilClear(branch.id, exec.signal, 'tool');
+                    const command = (args as { command: string }).command;
+                    validateBashSplit(command, decision);
+                    const stateToken = randomUUID().replace(/-/g, '');
+                    const wrapped = wrapBashPrefixWithStateCapture(decision.prefix, stateToken);
+                    const prefixCommand = statePreamble ? `${statePreamble}\n${wrapped}` : wrapped;
+                    const rawResult = await withAction(branch.id, id, () => runSplit(exec, prefixCommand));
+                    const rawText = text(rawResult.content);
+                    const parsed = parseBashCapturedState(rawText, stateToken);
+                    const segmentResult: ToolExecutionResult = parsed.output === rawText
+                        ? rawResult
+                        : { ...rawResult, content: [{ type: 'text', text: parsed.output }] };
+                    prefixContent = [...prefixContent, ...segmentResult.content];
+                    statePreamble = parsed.statePreamble;
+                    lastResult = { ...segmentResult, content: prefixContent };
+                    const value = segmentResult.value as { exitCode?: number; timedOut?: boolean; aborted?: boolean } | undefined;
+                    terminal = isSplitTerminal(decision.separator, value?.exitCode, segmentResult.isError, value?.timedOut, value?.aborted);
+                    const entry = branch.checkpoints.get(id);
+                    if (entry) entry.admitted = false;
+                    if (terminal) {
+                        splits.set(exec.token, { result: lastResult });
+                        break;
+                    }
+                    args = { ...(args as object), command: decision.tail };
+                    splits.set(exec.token, { result: lastResult, tail: decision.tail, statePreamble });
+                    decision = await access.beforeAction(point(args, lastResult));
+                }
             }
             if (decision.kind === 'simulated') {
                 simulatedTools.set(key, decision.simulation);

@@ -337,7 +337,7 @@ impl Decision {
 
     pub const fn scoped_context_fields(self) -> &'static [&'static str] {
         match self {
-            Self::AdmitCheck => &["allow_split"],
+            Self::AdmitCheck => &[],
             Self::Predict => &[
                 "observation",
                 "task_id",

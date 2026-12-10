@@ -444,14 +444,11 @@ impl SpeculationCoordinator {
         let tool = request.action_kind == ActionKind::ToolExecution;
         let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
         let depth = branch.assumption_set.len();
-        let allow_split = request.allow_split_prefix
-            && tool
-            && request.arguments["command"].as_str().is_some();
-        let admit = (request.policy_digest.is_some() && ((request.admit && branch.allow_promote) || allow_split)).then(|| {
+        let admit = (request.policy_digest.is_some() && request.admit && branch.allow_promote).then(|| {
             let mut by_rule = BTreeMap::new();
             for (rule_name, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
                 if !checked { continue; }
-                let mut ctx = ContextBuilder::build(&ContextScope {
+                let ctx = ContextBuilder::build(&ContextScope {
                     tree,
                     policy,
                     decision: Decision::AdmitCheck,
@@ -465,9 +462,6 @@ impl SpeculationCoordinator {
                     authority_outcome: None,
                     candidate_id: None,
                 });
-                if allow_split {
-                    ctx.insert("allow_split".into(), json!(true));
-                }
                 by_rule.insert(
                     rule_name.to_owned(),
                     PolicyInput::new(
@@ -613,8 +607,7 @@ impl SpeculationCoordinator {
             }
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
-        let command = (request.allow_split_prefix
-            && request.action_kind == ActionKind::ToolExecution)
+        let command = (request.action_kind == ActionKind::ToolExecution)
             .then(|| request.arguments["command"].as_str())
             .flatten();
         let mut first_admit: Option<String> = None;
@@ -638,6 +631,8 @@ impl SpeculationCoordinator {
                     split["separator"].as_str(),
                     split["tail"].as_str(),
                 )
+                && !prefix.trim().is_empty()
+                && !tail.trim().is_empty()
                 && command
                     .strip_prefix(prefix)
                     .and_then(|rest| rest.strip_prefix(separator))

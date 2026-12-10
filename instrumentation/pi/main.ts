@@ -15,7 +15,6 @@ import {
     validateBashSplit,
     wrapBashPrefixWithStateCapture,
     READ_OPERATIONS,
-    SPLIT_SEPARATOR_PATTERN,
     WRITE_OPERATIONS,
     type ProductDriver,
 } from '../core/index.ts';
@@ -767,14 +766,13 @@ function install(session,branch) {
             checkpoints.set(hookKey,{saved,checkpoint,treeTail});
             return checkpoint;
         };
-        const point = (args, allowSplitPrefix = false) => ({
+        const point = (args) => ({
             branch,
             workspace:tree.branches.get(branch)?.manager.getHeader().cwd,
             actionId:context.toolCall.id,
             actionKind:'tool_execution',
             name:context.toolCall.name,
             arguments:args,
-            allowSplitPrefix,
             admit:()=>!reusedToolResults.has(hookKey) || reusedToolResults.get(hookKey)?.remainder != null,
             checkpoint:()=>{
                 const checkpoint = prepareCheckpoint();
@@ -784,42 +782,71 @@ function install(session,branch) {
             signal,
         });
         let args = context.args, bash;
-        // A prefix must not run ahead of other tools in a parallel batch.
-        const allowSplitPrefix = context.toolCall.name === 'bash' && !reusedToolResults.has(hookKey)
-            && context.assistantMessage.content.filter(part => part.type === 'toolCall').length === 1
-            && typeof args?.command === 'string' && SPLIT_SEPARATOR_PATTERN.test(args.command);
-        let disposition = await access.beforeAction(point(args, allowSplitPrefix));
+        let disposition = await access.beforeAction(point(args));
         if (disposition.kind === 'split_execute') {
-            actions.remove(branch, context.toolCall.id);
-            const split = disposition;
-            validateBashSplit(args.command, split);
-            const stateToken = randomUUID().replace(/-/g, '');
-            const prefixArgs = {...args, command: wrapBashPrefixWithStateCapture(split.prefix, stateToken)};
-            await executionBoundary(branch, signal, 'tool');
-            if (signal?.aborted) throw Error('Tool cancelled');
-            const started = performance.now();
-            let output = '';
-            try {
-                const rawPrefix = await executeBash(managedExecution, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; });
-                const parsed = parseBashCapturedState(rawPrefix.output, stateToken);
-                const prefix = {...rawPrefix, output: parsed.output};
-                if (isSplitTerminal(split.separator, prefix.details.exitCode)) {
-                    bash = {terminal: bashResult(prefix.output, prefix.details)};
-                } else {
-                    const deadline = args.timeout === undefined ? undefined : started + args.timeout * 1000;
-                    if (deadline !== undefined && performance.now() >= deadline) {
-                        bash = {terminal: bashResult(prefix.output + 'Tool timed out')};
-                    } else {
-                        args = {...args, command:split.tail};
-                        bash = {prefix, tail:args, statePreamble:parsed.statePreamble, deadline};
-                    }
+            let prefixOutput = '', statePreamble = '', subcommands = [], subcommandsTruncated = false, terminalBash;
+            const deadline = args.timeout === undefined ? undefined : performance.now() + args.timeout * 1000;
+            while (disposition.kind === 'split_execute') {
+                actions.remove(branch, context.toolCall.id);
+                const split = disposition;
+                validateBashSplit(args.command, split);
+                const remaining = deadline === undefined ? undefined : (deadline - performance.now()) / 1000;
+                if (remaining !== undefined && remaining <= 0) {
+                    terminalBash = bashResult(prefixOutput + 'Tool timed out');
+                    break;
                 }
-            } catch (error) {
-                const cleaned = parseBashCapturedState(output, stateToken).output;
-                bash = {terminal: bashResult(cleaned + (error instanceof Error ? error.message : String(error)))};
+                const stateToken = randomUUID().replace(/-/g, '');
+                const wrapped = wrapBashPrefixWithStateCapture(split.prefix, stateToken);
+                const prefixCommand = statePreamble ? `${statePreamble}\n${wrapped}` : wrapped;
+                const prefixArgs = {...args, command: prefixCommand, timeout: remaining};
+                await executionBoundary(branch, signal, 'tool');
+                if (signal?.aborted) throw Error('Tool cancelled');
+                let output = '';
+                try {
+                    const rawPrefix = await executeBash(managedExecution, branch, context.toolCall.id, prefixArgs, taskId, signal, part => { output = part; });
+                    const parsed = parseBashCapturedState(rawPrefix.output, stateToken);
+                    prefixOutput += parsed.output;
+                    if (rawPrefix.details.subcommands) subcommands.push(...rawPrefix.details.subcommands);
+                    if (rawPrefix.details.subcommandsTruncated) subcommandsTruncated = true;
+                    statePreamble = parsed.statePreamble;
+                    const prefixDetails = {
+                        ...rawPrefix.details,
+                        ...(subcommands.length ? {subcommands} : {}),
+                        ...(subcommandsTruncated ? {subcommandsTruncated: true} : {}),
+                    };
+                    if (isSplitTerminal(split.separator, rawPrefix.details.exitCode)) {
+                        terminalBash = bashResult(prefixOutput, prefixDetails);
+                        break;
+                    }
+                    if (deadline !== undefined && performance.now() >= deadline) {
+                        terminalBash = bashResult(prefixOutput + 'Tool timed out');
+                        break;
+                    }
+                    args = {...args, command: split.tail};
+                    checkpoints.get(hookKey).toolAdmitted = false;
+                    disposition = await access.beforeAction(point(args));
+                } catch (error) {
+                    const cleaned = parseBashCapturedState(output, stateToken).output;
+                    terminalBash = bashResult(prefixOutput + cleaned + (error instanceof Error ? error.message : String(error)));
+                    break;
+                }
             }
-            checkpoints.get(hookKey).toolAdmitted = false;
-            if (!bash.terminal) disposition = await access.beforeAction(point(args));
+            if (terminalBash) {
+                bash = {terminal: terminalBash};
+            } else {
+                bash = {
+                    prefix: {
+                        output: prefixOutput,
+                        details: {
+                            ...(subcommands.length ? {subcommands} : {}),
+                            ...(subcommandsTruncated ? {subcommandsTruncated: true} : {}),
+                        },
+                    },
+                    tail: args,
+                    statePreamble,
+                    deadline,
+                };
+            }
         }
         await executionBoundary(branch, signal, 'tool');
         const tool = (context.context?.tools ?? session.agent.state?.tools)?.find(tool => tool.name === context.toolCall.name);

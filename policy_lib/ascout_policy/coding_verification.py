@@ -173,20 +173,19 @@ def _unverified_edit_verifications(actions, history, workspace, outcome=None, *,
 
 def verify_command(data, *, policy_config, capabilities):
     from ascout_policy.verification import is_verification_command
+    from ascout_policy.verification_split import split_verification
 
-    context = data.get('context') or {}
-    workspace = context.get('workspace')
+    workspace = (data.get('context') or {}).get('workspace')
     command = data['op'].get('arguments', {}).get('command')
-    if context.get('allow_split'):
-        from ascout_policy.verification_split import split_verification
-
-        split = split_verification(
-            command,
-            validator=lambda tail: _workspace_verification(tail, workspace),
-        )
-        if split is not None:
-            return {'admit': False, 'split': split}
-    return is_verification_command(command) and _workspace_verification(command, workspace)
+    if is_verification_command(command):
+        return _workspace_verification(command, workspace)
+    split = split_verification(
+        command,
+        validator=lambda tail: _workspace_verification(tail, workspace),
+    )
+    if split is not None:
+        return {'admit': False, 'split': split}
+    return False
 
 
 def _candidate_overrides(config, prefix):
