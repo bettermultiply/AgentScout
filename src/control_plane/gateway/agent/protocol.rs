@@ -84,8 +84,6 @@ pub struct BeforeActionRequest {
     #[serde(default)]
     pub workspace: Option<PathBuf>,
     #[serde(default)]
-    pub allow_split_prefix: bool,
-    #[serde(default)]
     pub collect_yield: bool,
     #[serde(default = "default_allow_promote")]
     pub admit: bool,

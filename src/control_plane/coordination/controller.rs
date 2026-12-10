@@ -5,7 +5,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, B
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
+    AcceptanceKind, BeforeActionOutcome, SplitSegment, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     BranchDispositionOutcome, MatchOutcome, Promotion, ToolReuse, ValidationOutcome,
     ValidationVerdict,
 };
@@ -102,7 +102,6 @@ pub(super) struct BeforeActionInput {
     admit: Option<BTreeMap<String, PolicyInput>>,
     effect: Option<(ToolEffectRules, PolicyInput)>,
     depth: usize,
-    candidate: bool,
 }
 
 pub(super) struct MidInferenceAdmitInput {
@@ -445,15 +444,11 @@ impl SpeculationCoordinator {
         let tool = request.action_kind == ActionKind::ToolExecution;
         let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
         let depth = branch.assumption_set.len();
-        let allow_split = !candidate
-            && request.allow_split_prefix
-            && tool
-            && request.arguments["command"].as_str().is_some();
-        let admit = (request.policy_digest.is_some() && ((request.admit && branch.allow_promote) || allow_split)).then(|| {
+        let admit = (request.policy_digest.is_some() && request.admit && branch.allow_promote).then(|| {
             let mut by_rule = BTreeMap::new();
             for (rule_name, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
                 if !checked { continue; }
-                let mut ctx = ContextBuilder::build(&ContextScope {
+                let ctx = ContextBuilder::build(&ContextScope {
                     tree,
                     policy,
                     decision: Decision::AdmitCheck,
@@ -467,9 +462,6 @@ impl SpeculationCoordinator {
                     authority_outcome: None,
                     candidate_id: None,
                 });
-                if allow_split {
-                    ctx.insert("allow_split".into(), json!(true));
-                }
                 by_rule.insert(
                     rule_name.to_owned(),
                     PolicyInput::new(
@@ -522,7 +514,7 @@ impl SpeculationCoordinator {
             ))
         });
         Ok(DispatchedOperation::BeforeAction(Box::new(BeforeActionInput {
-            request: request.clone(), extent, extent_stop, admit, effect, depth, candidate,
+            request: request.clone(), extent, extent_stop, admit, effect, depth,
         })))
     }
 
@@ -574,7 +566,7 @@ impl SpeculationCoordinator {
 
     fn perform_before_action(&self, policy: &CompiledPolicy, engine: &PolicyEngine, input: BeforeActionInput) -> io::Result<BeforeActionOutcome> {
         use BeforeActionOutcome::*;
-        let BeforeActionInput { request, extent, extent_stop, admit, effect, depth, candidate } = input;
+        let BeforeActionInput { request, extent, extent_stop, admit, effect, depth } = input;
         if extent_stop || match extent {
             Some(mut extent) => self.evaluate(engine, policy, &mut extent)? == "stop",
             None => false,
@@ -615,62 +607,38 @@ impl SpeculationCoordinator {
             }
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
-        let command = (!candidate
-            && request.allow_split_prefix
-            && request.action_kind == ActionKind::ToolExecution)
-            .then(|| request.arguments["command"].as_str())
-            .flatten();
-        let mut first_admit: Option<String> = None;
+        let mut first_split: Option<Vec<SplitSegment>> = None;
         let mut min_recheck: Option<u64> = None;
         for (rule, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
             if !checked {
-                if request.admit && first_admit.is_none() {
-                    first_admit = Some(rule.into());
-                }
-                if command.is_none() {
-                    break;
+                if request.admit {
+                    return Ok(Admit { rule_name: rule.into() });
                 }
                 continue;
             }
             let Some(admit) = admit_by_rule.get_mut(rule) else { continue };
             let result = self.evaluate(engine, policy, admit)?;
-            if let Some(command) = command
-                && let Some(split) = result.get("split")
-                && let (Some(prefix), Some(separator @ ("&&" | ";" | "\n")), Some(tail)) = (
-                    split["prefix"].as_str(),
-                    split["separator"].as_str(),
-                    split["tail"].as_str(),
-                )
-                && command
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.strip_prefix(separator))
-                    == Some(tail)
-            {
-                return Ok(SplitExecute {
-                    prefix: prefix.into(),
-                    separator: separator.into(),
-                    verification: tail.into(),
-                });
-            }
-            if !request.admit {
-                continue;
-            }
-            let (admitted, recheck_after_ms) = parse_admit_result(&result);
-            if admitted {
-                if first_admit.is_none() {
-                    first_admit = Some(rule.into());
+            if request.admit {
+                let (admitted, recheck_after_ms) = parse_admit_result(&result);
+                if admitted {
+                    return Ok(Admit { rule_name: rule.into() });
                 }
-                if command.is_none() {
-                    break;
+                if request.action_kind == ActionKind::ModelInference
+                    && let Some(delay) = recheck_after_ms
+                {
+                    min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
                 }
-            } else if request.action_kind == ActionKind::ModelInference
-                && let Some(delay) = recheck_after_ms
+            }
+            if first_split.is_none()
+                && let Some(raw_segments) = result.get("split").and_then(|s| s.get("segments")).and_then(Value::as_array)
+                && raw_segments.len() >= 2
+                && let Ok(segments) = serde_json::from_value::<Vec<SplitSegment>>(Value::Array(raw_segments.clone()))
             {
-                min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
+                first_split = Some(segments);
             }
         }
-        if let Some(rule_name) = first_admit {
-            return Ok(Admit { rule_name });
+        if let Some(segments) = first_split {
+            return Ok(SplitExecute { segments });
         }
         if let Some(recheck_after_ms) = min_recheck {
             return Ok(Defer { recheck_after_ms });

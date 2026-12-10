@@ -172,23 +172,14 @@ def _unverified_edit_verifications(actions, history, workspace, outcome=None, *,
 
 
 def verify_command(data, *, policy_config, capabilities):
-    from ascout_policy.verification import is_verification_command
+    from ascout_policy.shell_split import match_or_split
+    from ascout_policy.verification import verification_stage_index
 
     command = data['op'].get('arguments', {}).get('command')
-    if (data.get('context') or {}).get('allow_split'):
-        from ascout_policy.verification_split import split_verification
-
-        split = split_verification(command)
-        if split is not None:
-            return {
-                'admit': False,
-                'split': {
-                    'prefix': split['prefix'],
-                    'separator': split['separator'],
-                    'tail': split['verification'],
-                },
-            }
-    return is_verification_command(command)
+    result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, list):
+        return {'admit': False, 'split': {'segments': result}}
+    return result
 
 
 def _candidate_overrides(config, prefix):
@@ -236,8 +227,6 @@ def predict(data, *, policy_config, capabilities):
     chance = data['chance']
     process = data.get('context') or {}
     workspace = process.get('workspace')
-    if not _workspace_verification(chance['arguments']['command'], workspace):
-        return {'abstain': True, 'reason': 'non_workspace_verification'}
     history = _with_delivered_results((data.get('context') or {}).get('history') or [], data)
     checks = [list(_history_verifications(entry, workspace)) for entry in history]
     edits = next(_unverified_mutations(history, checks, workspace), None) is not None
@@ -660,6 +649,29 @@ def _deliverable_results(context, candidate, config, *, outcome=None, references
     return safe
 
 
+def _stage_exit_code(command, outcome):
+    from ascout_policy.shell_split import split_pipeline_stages, top_level_statements
+    from ascout_policy.verification import verification_stage_index
+
+    stmts = top_level_statements(command)
+    if not stmts or len(stmts) != 1:
+        return None
+    stages = split_pipeline_stages(stmts[0][1])
+    idx = verification_stage_index(stmts[0][1])
+    if idx is None:
+        return None
+    if len(stages) > 1:
+        details = outcome.get('details') if isinstance(outcome.get('details'), dict) else {}
+        records = outcome.get('subcommands', details.get('subcommands'))
+        if isinstance(records, list) and records and isinstance(records[0], dict):
+            pipeline = records[0].get('pipestatus')
+            if isinstance(pipeline, list) and idx < len(pipeline) and type(pipeline[idx]) is int:
+                return pipeline[idx] if pipeline[idx] in (0, 1) else None
+        return None
+    code = _verification_exit_code(outcome)
+    return code if code in (0, 1) else None
+
+
 def match_proposal(data, *, policy_config, capabilities):
     context = data.get('context') or {}
     outcome = (data.get('evidence') or {}).get('outcome', context.get('authority_outcome'))
@@ -671,7 +683,7 @@ def match_proposal(data, *, policy_config, capabilities):
         if kind in ('verification_pass', 'expected_test_failure'):
             authority = context.get('authority') or {}
             command = (authority.get('arguments') or {}).get('command')
-            code = _verification_outcome(command, outcome)
+            code = _stage_exit_code(command, outcome)
             if kind == 'verification_pass' and code == 0:
                 return {'verdict': 'compatible'}
             if kind == 'expected_test_failure' and code == 1:

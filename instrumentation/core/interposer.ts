@@ -1,7 +1,7 @@
 import { ActionHold, BranchGate } from './waits.ts';
 
 const allowed = {kind: 'allow'} as const;
-type Split = {kind: 'split_execute'; prefix: string; separator: string; verification: string};
+type Split = {kind: 'split_execute'; segments: {op?: string | null; command: string}[]};
 export type ModelOutput =
     | {kind: 'tool_calls'; tool_calls: {name: string; arguments: Record<string, unknown>}[]}
     | {kind: 'text'; text: string};
@@ -27,7 +27,6 @@ type ExecutionPoint = {
     actionKind: string;
     name: string;
     arguments?: unknown;
-    allowSplitPrefix?: boolean;
     admit: boolean | (() => boolean);
     collectYield?: () => boolean;
     checkpoint?: () => unknown;
@@ -93,8 +92,7 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
                             actions.release(branch, id, {kind: 'simulate'});
                             return;
                         case 'split_execute':
-                            actions.release(branch, id, {kind: 'split_execute', prefix: outcome.prefix,
-                                separator: outcome.separator, verification: outcome.verification});
+                            actions.release(branch, id, {kind: 'split_execute', segments: outcome.segments});
                             return;
                         case 'reuse_model_output':
                             if (outcome.model_output) {
@@ -162,7 +160,6 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
             const rule = effects.get(branch);
             const declared = rule && Object.hasOwn(rule.tools, name) ? rule.tools[name] : undefined;
             const effect = tool && rule !== undefined && Boolean(rule.block_detail || (declared ?? (rule.custom ? undefined : rule.default)) !== 'allow');
-            const allowSplitPrefix = point.allowSplitPrefix === true && admit;
             const simulateAction = async (): Promise<Disposition> => {
                 try {
                     if (!simulate) throw Error('Runtime simulation unavailable');
@@ -176,13 +173,13 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
                 }
             };
             if (!previous && !extent && !rule?.block_detail && tool && declared === 'simulate') return simulateAction();
-            if (!previous && !admit && !collectYield && !extent && !effect && !allowSplitPrefix) return allowed;
+            if (!previous && !admit && !collectYield && !extent && !effect) return allowed;
             const outcome = await actions.wait(branch, actionId, actionKind, signal, () => report({
                 message: 'before_action_request', task_id: taskId, policy_digest: table?.digest,
                 branch_id: branch, action_id: actionId, action_kind: actionKind, name,
                 arguments: point.arguments, checkpoint: admit ? point.checkpoint?.() : undefined,
                 workspace: point.workspace,
-                allow_split_prefix: allowSplitPrefix, collect_yield: collectYield, admit,
+                collect_yield: collectYield, admit,
                 timestamp_ms: now(),
             }));
             await gate.waitUntilClear(branch, signal, scope);

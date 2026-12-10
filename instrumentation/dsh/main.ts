@@ -308,15 +308,21 @@ async function startCandidate(command: Command) {
             type: 'tool-call', name: call.name, id: `pred-${id}-${index}` as ToolCallBlock['id'], arguments: JSON.stringify(call.arguments),
         })) : undefined;
         if (prediction?.kind === 'predicted_tool_calls' && !predictedCalls?.length) throw Error('Missing predicted tool calls');
+        const targetCallId = checkpoint.toolCallId ?? operation;
+        let deferredToolResult: { turn: number; step: number; callId: ToolCallBlock['id']; predicted: { content: ContentBlock[]; isError: boolean } } | undefined;
         if (prediction != null && !predictedCalls) {
             const assistant = log.findLast(event => event.type === 'assistant/message');
             if (!assistant) throw Error('Missing tool checkpoint');
             const calls = toolCalls(assistant.data.message.content);
-            if (!calls.some(call => call.id === operation && call.name === command.tool_name)) throw Error('Invalid tool checkpoint');
+            if (!calls.some(call => call.id === targetCallId && call.name === command.tool_name)) throw Error('Invalid tool checkpoint');
             const results = await Promise.all(calls.map(async call => {
                 if (log.some(event => event.type === 'tool/result' && event.seq > assistant.seq && event.data.message.source.callId === call.id)) return;
-                if (call.id !== operation) return (await resultFor(agent, call, controller.signal)).data;
+                if (call.id !== targetCallId) return (await resultFor(agent, call, controller.signal)).data;
                 const result = predictedResult(prediction);
+                if (checkpoint.remainingSegments?.length) {
+                    deferredToolResult = { turn: assistant.data.turn, step: assistant.data.step, callId: call.id, predicted: result };
+                    return;
+                }
                 return { turn: assistant.data.turn, step: assistant.data.step, message: createToolResultMessage({
                     ...result, callId: call.id, content: [...checkpoint.prefix?.content ?? [], ...result.content],
                 }) };
@@ -330,6 +336,32 @@ async function startCandidate(command: Command) {
         const branch = await createBranch(command, { seed, inheritedEventCount: SessionLogOffset(log.length),
             agentOptions: selection, signal: controller.signal }, { continueStep: true,
             continuationAction: prediction == null ? operation : undefined, predictedCalls });
+        if (deferredToolResult && checkpoint.remainingSegments?.length) {
+            const initialContent = [...checkpoint.prefix?.content ?? [], ...deferredToolResult.predicted.content];
+            const finalResult = await boundaries.runCandidateSegments(
+                branch,
+                branch.handle.agent,
+                deferredToolResult.callId,
+                initialContent,
+                deferredToolResult.predicted.isError ? 1 : 0,
+                deferredToolResult.predicted.isError,
+                checkpoint.statePreamble ?? '',
+                checkpoint.remainingSegments,
+                checkpoint.bashArgs ?? {},
+                controller.signal,
+            );
+            const data = {
+                turn: deferredToolResult.turn,
+                step: deferredToolResult.step,
+                message: createToolResultMessage({
+                    content: finalResult.content,
+                    isError: finalResult.isError,
+                    callId: deferredToolResult.callId,
+                }),
+            };
+            const appended = branch.handle.agent.session.append({ type: 'tool/result', data, surfaceOp: 'append' });
+            log.push({ type: 'tool/result', seq: appended.seq, time: appended.time, data, surfaceOp: 'append' });
+        }
         if (options?.model || options?.thinking) {
             const next = modelSelection(options.model ?? `${selection.provider}/${selection.model}`,
                 options.thinking ?? selection.reasoningEffort);

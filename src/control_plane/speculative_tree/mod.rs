@@ -34,7 +34,7 @@ pub use acceptance::{
     ValidationOutcome, ValidationVerdict,
 };
 
-pub use actions::{BeforeActionOutcome, ControlActions, ControlOperation, ControlResult, MidInferenceAdmitOutcome, ToolPending};
+pub use actions::{BeforeActionOutcome, SplitSegment, ControlActions, ControlOperation, ControlResult, MidInferenceAdmitOutcome, ToolPending};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

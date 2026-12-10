@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / 'policy_lib'))
 
 from ascout_policy.info_match import is_readonly_action, match_cumulative_info, match_tool_calls
 from ascout_policy.verification import match_verification_calls
-from ascout_policy.verification_split import split_verification
+from ascout_policy.verification import split_verification
 
 
 def bash(command):
@@ -98,16 +98,51 @@ class InfoMatchTests(unittest.TestCase):
         for prefix, separator in (
             ("python - <<'PY'\nprint('&&; not a separator')\nPY", '\n'),
             ("sed -i 's/1/2/;s/3/4/' a.py", ';'),
-            (r'echo escaped\;separator > file ', '&&'),
+            (r'echo escaped\;separator > file', '&&'),
         ):
             with self.subTest(prefix=prefix):
                 self.assertEqual(split_verification(prefix + separator + CHECK),
-                                 {'prefix': prefix, 'separator': separator, 'verification': CHECK})
+                                 [{'op': None, 'command': prefix}, {'op': separator, 'command': CHECK}])
 
-    def test_split_rejects_preconditions_that_do_not_survive_separate_execution(self):
-        for prefix in ('cd src', 'export FOO=bar', 'set -e', 'source setup.sh', 'exit 0',
-                       'f() { touch x; }', 'touch x &', 'echo "$?"', 'echo $(pwd)',
-                       'echo "unterminated', "python - <<'PY'\nprint(1)"):
+    def test_split_allows_stateful_prefixes(self):
+        for prefix in ('export FOO=bar', 'set -e', 'source setup.sh',
+                       'f() { touch x; }', 'echo "$?"', 'echo $(pwd)'):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(split_verification(prefix + '\n' + CHECK),
+                                 [{'op': None, 'command': prefix}, {'op': '\n', 'command': CHECK}])
+
+    def test_split_isolates_targets_and_coalesces_non_targets(self):
+        from ascout_policy.shell_split import split_by_predicate
+
+        cmd = 'make && cat && pytest && cat && cargo test && ls'
+        self.assertEqual(
+            split_verification(cmd),
+            [
+                {'op': None, 'command': 'make && cat'},
+                {'op': '&&', 'command': 'pytest'},
+                {'op': '&&', 'command': 'cat'},
+                {'op': '&&', 'command': 'cargo test'},
+                {'op': '&&', 'command': 'ls'},
+            ],
+        )
+        self.assertEqual(
+            split_by_predicate(cmd, lambda s: s.strip().split()[0] == 'make'),
+            [
+                {'op': None, 'command': 'make'},
+                {'op': '&&', 'command': 'cat && pytest && cat && cargo test && ls'},
+            ],
+        )
+        self.assertEqual(
+            split_verification('pytest && cat || echo fallback'),
+            [
+                {'op': None, 'command': 'pytest'},
+                {'op': '&&', 'command': 'cat'},
+                {'op': '||', 'command': 'echo fallback'},
+            ],
+        )
+
+    def test_split_rejects_unsafe_or_malformed_syntax(self):
+        for prefix in ('exit 0', 'touch x &', 'echo "unterminated', "python - <<'PY'\nprint(1)"):
             with self.subTest(prefix=prefix):
                 self.assertIsNone(split_verification(prefix + '\n' + CHECK))
 
@@ -177,25 +212,44 @@ class CodingPolicyTests(unittest.TestCase):
                 self.assertEqual(result['mode'], mode)
 
     def test_verification_admission(self):
-        inline = 'python -c \'import pytest; raise SystemExit(pytest.main(["tests"]))\''
         for command, admitted in (
             ('cargo test', True), ('./runtests.py', True), ('npm run build', True),
-            ('mkdir -p .tmp && TMPDIR="$PWD/.tmp" python -m pytest tests', True),
-            (CHECK + ' > .pytest.log; tail .pytest.log', True), (inline, True),
-            (inline.replace('raise', 'open("src.py", "r+"); raise'), False),
-            ('git diff', False), ('pytest > src.py; cat src.py', False),
-            ('pytest --basetemp="$OTHER/tmp"', False), ('pytest --collect-only', False),
-            ('jest --updateSnapshot', False), ('pytest; touch src.py', False),
+            ('TMPDIR="$PWD/.tmp" python -m pytest tests', True),
+            ('pytest tests/a.py 2>&1 | tail -n 50', True),
+            ('yes | pytest tests/a.py', True),
+            ('pytest --basetemp="$OTHER/tmp"', True),
+            ('jest --updateSnapshot', True),
+            ('git diff', False),
+            ('pytest --collect-only', False),
+            ('pytest --help', False),
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.decide('verify_command', {'op': bash(command)}), admitted)
         self.assertEqual(
-            self.decide('verify_command', {'op': bash('touch x && ' + CHECK), 'context': {'allow_split': True}}),
-            {'admit': False, 'split': {'prefix': 'touch x ', 'separator': '&&', 'tail': ' ' + CHECK}},
+            self.decide('verify_command', {'op': bash('touch x && ' + CHECK)}),
+            {'admit': False, 'split': {'segments': [
+                {'op': None, 'command': 'touch x'},
+                {'op': '&&', 'command': CHECK},
+            ]}},
         )
         self.assertEqual(
-            self.decide('verify_command', {'op': bash(CHECK), 'context': {'allow_split': True}}),
+            self.decide('verify_command', {'op': bash(CHECK)}),
             True,
+        )
+        self.assertEqual(
+            self.decide('verify_command', {'op': bash('cd /tmp/sub || ' + CHECK)}),
+            {'admit': False, 'split': {'segments': [
+                {'op': None, 'command': 'cd /tmp/sub'},
+                {'op': '||', 'command': CHECK},
+            ]}},
+        )
+        self.assertEqual(
+            self.decide('verify_command', {'op': bash('export X=$(pwd) && ' + CHECK + '; echo done')}),
+            {'admit': False, 'split': {'segments': [
+                {'op': None, 'command': 'export X=$(pwd)'},
+                {'op': '&&', 'command': CHECK},
+                {'op': ';', 'command': 'echo done'},
+            ]}},
         )
 
     def test_shell_history_exempts_only_reads_and_verification_from_mutation(self):
@@ -211,24 +265,6 @@ class CodingPolicyTests(unittest.TestCase):
                     result = self.predict([action('shell', bash(command), status=status)])
                     self.assertEqual(result.get('reason') == 'modify_early', modifies)
                     self.assertEqual(result.get('generation') == 'batch', not modifies)
-
-    def test_verify_prediction_rejects_escaping_workspace(self):
-        with tempfile.TemporaryDirectory() as folder:
-            workspace = str(Path(folder).resolve() / 'workspace')
-            for directory, inside in (
-                (shlex.quote(workspace), True), (shlex.quote(workspace + '/src') + ' && cd ..', True),
-                ('"$PWD/.baseline"', True), ('src && cd ".test copies/baseline"', True),
-                ('../baseline', False), ('"$PWD/.."', False),
-                (shlex.quote(workspace + '-other'), False),
-                (shlex.quote(workspace + '/../workspace'), False),
-            ):
-                with self.subTest(directory=directory):
-                    command = f'cd {directory} && python -B -m pytest tests'
-                    result = self.predict([EDIT], {'kind': 'bash', **bash(command)}, process={'workspace': workspace})
-                    if inside:
-                        self.assertEqual([p['payload']['isError'] for p in result['proposals']], [False, True])
-                    else:
-                        self.assertEqual(result['reason'], 'non_workspace_verification')
 
     def test_precheck_uses_latest_command_only_after_confirmation(self):
         latest = 'pytest tests/test_a.py::test_one'
@@ -355,7 +391,7 @@ class CodingPolicyTests(unittest.TestCase):
                 for command, preserves_exit in (
                     (CHECK, True), (CHECK + ' | tail -20', False),
                     (CHECK + ' > out.log; tail out.log', False),
-                    (CHECK + ' > out.log; rc=$?; tail out.log; exit "$rc"', True),
+                    (CHECK + ' > out.log; rc=$?; tail out.log; exit "$rc"', False),
                 ):
                     with self.subTest(fields=fields, label=label, command=command):
                         outcome = {'content': '3 passed\n1 failed', **fields}
@@ -363,6 +399,18 @@ class CodingPolicyTests(unittest.TestCase):
                                             authority=bash(command))
                         expected = 'compatible' if label == winning_label and preserves_exit else 'incompatible'
                         self.assertEqual(result['verdict'], expected)
+        for command, pipestatus, label, expected in (
+            (CHECK + ' | tail -20', [1, 0], 'expected_test_failure', 'compatible'),
+            (CHECK + ' | tail -20', [1, 0], 'verification_pass', 'incompatible'),
+            ('yes | ' + CHECK, [0, 1], 'expected_test_failure', 'compatible'),
+            ('yes | ' + CHECK, [0, 0], 'verification_pass', 'compatible'),
+        ):
+            with self.subTest(command=command, pipestatus=pipestatus, label=label):
+                outcome = {'exit_code': 0, 'subcommands': [{'command': command, 'pipestatus': pipestatus}]}
+                self.assertEqual(
+                    self.match({'provenance': {'label': label}}, outcome, authority=bash(command))['verdict'],
+                    expected,
+                )
 
     def test_proactive_verification_waits_promotes_or_discards(self):
         proposal = {'provenance': {'label': 'active_post_edit_test'}, 'payload': {'tool_calls': [bash(CHECK)]}}
