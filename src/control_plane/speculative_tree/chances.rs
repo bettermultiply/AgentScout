@@ -100,14 +100,19 @@ impl SpeculativeTree {
     }
 
     fn reattach_yielded_candidates(&mut self, parent: &str, next: &str) -> io::Result<()> {
+        let next_kind = self.chances.get(next).and_then(|chance| chance.speculation_kind);
         let candidates: Vec<_> = self.pending_candidates().into_iter().filter(|id| {
             let branch = &self.branches[id];
-            branch.yielded && self.chance_parent(branch) == Some(parent)
-                && self.branch_proposal(id).is_some_and(|proposal| proposal.allow_promote)
-                && (!self.yield_candidate_stopped(branch) || branch.action_facts.values().any(|fact| {
-                    matches!(fact.status, crate::control_plane::gateway::agent::protocol::ActionStatus::Succeeded | crate::control_plane::gateway::agent::protocol::ActionStatus::Failed)
-                        && !branch.yielded_action_ids.contains(&fact.action_id)
-                }))
+            let old_kind = branch.chance_id.as_deref()
+                .and_then(|cid| self.chances.get(cid))
+                .and_then(|chance| chance.speculation_kind);
+            branch.yielded
+                && self.chance_parent(branch) == Some(parent)
+                && !self.yield_candidate_stopped(branch)
+                && (old_kind.is_none() || next_kind.is_none() || old_kind == next_kind)
+                && branch.chance_id.as_deref()
+                    .and_then(|cid| self.chances.get(cid))
+                    .is_none_or(|chance| chance.authority != AuthorityState::Fetching)
         }).collect();
         for id in candidates {
             let old = self.branches[&id].chance_id.clone().unwrap();
@@ -125,7 +130,6 @@ impl SpeculativeTree {
             }
             let branch = self.branch_mut(&id)?;
             branch.chance_id = Some(next.to_owned());
-            branch.allow_promote = true;
             branch.yielded = false;
             branch.reattached = true;
             branch.deferred_validation = None;
@@ -196,15 +200,10 @@ impl SpeculativeTree {
                     }
                     branch.env_fork_started_at_ms = b1_anchor.or(branch.env_fork_started_at_ms);
                     branch.unclosed_ancestor_writes.extend(inherited_unclosed.iter().cloned());
-                    // Non-empty unclosed writes mean lowerdir differs from authority; forbid physical Promote.
-                    if !branch.unclosed_ancestor_writes.is_empty() {
-                        branch.allow_promote = false;
-                    }
                 }
                 let branch = self.branch_mut(&b2_id)?;
                 branch.parent_branch_id = Some(authority.to_owned());
                 branch.chance_id = Some(next.to_owned());
-                branch.allow_promote = b2_proposal.allow_promote && branch.unclosed_ancestor_writes.is_empty();
                 branch.yielded = false;
                 branch.reattached = true;
                 branch.deferred_validation = None;

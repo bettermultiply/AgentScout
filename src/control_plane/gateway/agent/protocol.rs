@@ -1,10 +1,10 @@
+fn default_true() -> bool { true }
 
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub(crate) fn default_allow_promote() -> bool { true }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -85,7 +85,7 @@ pub struct BeforeActionRequest {
     pub workspace: Option<PathBuf>,
     #[serde(default)]
     pub collect_yield: bool,
-    #[serde(default = "default_allow_promote")]
+    #[serde(default = "default_true")]
     pub admit: bool,
     pub timestamp_ms: u64,
 }
@@ -215,8 +215,6 @@ pub enum AgentCommand {
         tool_name: String,
         workspace: PathBuf,
         prediction: Value,
-        #[serde(default = "default_allow_promote")]
-        allow_promote: bool,
         #[serde(default)]
         environment_base: crate::protocol::contract::EnvironmentBase,
         #[serde(default, skip_serializing_if = "Option::is_none")]

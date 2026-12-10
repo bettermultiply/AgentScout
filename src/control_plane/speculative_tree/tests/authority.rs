@@ -291,7 +291,7 @@ fn fetching_chance_is_reselected_when_rebalance_frees_capacity() {
                 branch_id: branch_id.clone(),
             })
             .unwrap();
-            tree.branch_mut(&branch_id).unwrap().allow_promote = false;
+            tree.branch_mut(&branch_id).unwrap().yielded = true;
         }
         let candidates = tree.pending_candidates();
         assert_eq!(candidates.len(), 2);
@@ -492,9 +492,10 @@ fn pure_discard_releases_wait_once_before_discard_receipt() {
 }
 
 #[test]
-fn model_result_does_not_wait_for_notification_only_candidates() {
+fn model_result_does_not_wait_for_yielded_candidates() {
     for with_sibling in [false, true] {
         let (mut tree, baseline) = model_chance_with_baseline();
+        tree.branch_mut(&baseline).unwrap().yielded = true;
         let sibling = with_sibling.then(|| {
             let AgentCommand::StartCandidate { branch_id, .. } =
                 tree.start_candidate("chance-1", json!("guess")).unwrap()
@@ -571,7 +572,8 @@ fn stopped_notification_only_candidate_runs_dispose_without_an_authority_boundar
             intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield","results":[]}))),
             audit: None,
         }))).unwrap();
-        assert!(early.commands.is_empty());
+        assert!(matches!(early.commands.as_slice(), [AgentCommand::ResolvePending { outcome: Some(outcome), .. }]
+            if outcome["yield_candidate"] == baseline));
         tree.handle_message(if extent_reached {
             AgentMessage::BranchSuspended { branch_id: baseline.clone(), reason: BlockedReason::ExtentReached, detail: None }
         } else {
@@ -600,7 +602,7 @@ fn model_chance_with_baseline() -> (SpeculativeTree, String) {
     admit(&mut tree, "model-op", ActionKind::ModelInference);
     tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
     let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate("chance-1", &json!({
-        "allow_promote":false, "environment_base":"initial", "provenance":{"source":"rule","label":"baseline_verification"},
+        "environment_base":"initial", "provenance":{"source":"rule","label":"baseline_verification"},
     })).unwrap() else { unreachable!() };
     tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
     (tree, branch_id)

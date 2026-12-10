@@ -70,7 +70,6 @@ def _has_cow(ctx):
 
 def _draft(width, label, *, payload=None):
     proposal = {
-        'allow_promote': True,
         'provenance': {'source': 'rule', 'label': label, 'extra': {'chain_depth': width}},
     }
     if payload is not None:
@@ -218,7 +217,7 @@ def match_runahead(data, *, policy_config, capabilities):
     candidate = context.get('candidate') or {}
     authority = context.get('authority') or {}
     safe = _safe_actions(context, candidate)
-    if not candidate.get('allow_promote', True):
+    if candidate.get('yielded', False):
         pairs = _available_reuse(authority, safe) if candidate.get('tool_reuse_eligible') else []
     elif (data['proposal'].get('provenance') or {}).get('label') == TOOL_RUNAHEAD:
         # Indeterminate + empty Yield keeps even a stopped source alive
@@ -249,7 +248,7 @@ def _dispose_one(entry, context, *, policy_config):
     candidate = entry.get('candidate') or {}
     resolution = entry['resolution']
     safe = _safe_actions(context, candidate)
-    promotable = candidate.get('allow_promote', True)
+    promotable = not candidate.get('yielded', False)
     eligible = candidate.get('tool_reuse_eligible')
     discarded = {'intent': 'Discard'}
     if resolution == 'extent_reached':
@@ -302,7 +301,7 @@ def rebalance(data, *, policy_config, capabilities):
     excess = max(0, len(running) - limit + int(bool(waiting and limit > 0)))
     eviction_order = sorted(
         running,
-        key=lambda branch: (bool(branch.get('allow_promote', True)), branch.get('started_at_ms', 0), branch.get('branch_id', '')),
+        key=lambda branch: (not bool(branch.get('yielded', False)), branch.get('started_at_ms', 0), branch.get('branch_id', '')),
     )
     evicted = eviction_order[:excess]
     available = max(0, limit - len(running) + len(evicted) - int(bool(waiting)))

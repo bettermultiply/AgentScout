@@ -125,7 +125,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
                 result = {'generation': 'batch', 'proposals': [verification_proposal(command)]}
                 return result
             if (simple_remaining and modify_enabled
-                    and not any(branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
+                    and not any(not branch.get('yielded', False) and branch.get('speculation_kind') == 'model_inference'
                                 for branch in branches)):
                 settings = _candidate_overrides(policy_config, 'early_modify_')
                 if settings is not None:
@@ -133,7 +133,7 @@ def _predict(data, policy_config, capabilities, *, use_history):
             return {'abstain': True, 'reason': stage if stage == 'modify_early' and not modify_enabled else 'verification_not_ready'}
         return {'abstain': True, 'reason': 'verification_disabled'}
     if stage == 'explore' and any(
-            branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
+            not branch.get('yielded', False) and branch.get('speculation_kind') == 'model_inference'
             and (branch.get('proposal_provenance') or {}).get('label') != 'active_post_edit_test'
             for branch in branches):
         return {'abstain': True, 'reason': 'active_explore_branch'}
@@ -171,14 +171,14 @@ def rebalance(data, *, policy_config, capabilities):
                      if _mutation(entry, None)), default=0)
     failed_limit = policy_config.get('preempt_failed_tools', 2)
     preempt = [branch for branch in active + paused if branch['tool_counts']['failed'] >= failed_limit
-               or (not branch.get('allow_promote', True) and branch.get('speculation_kind') == 'model_inference'
+               or (branch.get('yielded', False) and branch.get('speculation_kind') == 'model_inference'
                    and branch.get('environment_base') != 'initial' and last_edit > branch['started_at_ms'])]
     removed = {branch['branch_id'] for branch in preempt}
     waiting = context.get('waiting_chance')
     limit = policy_config['max_active_candidates']
     running = [branch for branch in active if branch['branch_id'] not in removed]
     excess = max(0, len(running) - limit + int(bool(waiting and limit > 0)))
-    yielding = sorted((branch for branch in running if not branch.get('allow_promote', True)),
+    yielding = sorted((branch for branch in running if branch.get('yielded', False)),
                       key=lambda branch: (branch['started_at_ms'], branch['branch_id']))
     evicted = yielding[:excess]
     available = max(0, limit - len(running) + len(evicted) - int(bool(waiting)))
@@ -292,7 +292,7 @@ def _match_model(proposal, outcome, context):
         if proactive or verdict['verdict'] != 'incompatible':
             return verdict
 
-    if candidate.get('allow_promote', True) and calls:
+    if not candidate.get('yielded', False) and calls:
         return {'verdict': 'indeterminate'}
     verdict = 'incompatible' if isinstance(outcome, dict) and calls == [] else 'indeterminate'
     return {'verdict': verdict}
@@ -338,11 +338,11 @@ def _dispose_one(entry, context, *, policy_config):
     if details.get('verification_running') or details.get('matching_tool_running'):
         return []
 
-    if resolution in ('extent_reached', 'indeterminate') and outcome is None and entry.get('allow_promote', candidate.get('allow_promote', True)):
+    if resolution in ('extent_reached', 'indeterminate') and outcome is None and not entry.get('yielded', candidate.get('yielded', False)):
         return []
 
     if (resolution == 'indeterminate' and candidate.get('speculation_kind') == 'model_inference'
-            and entry.get('allow_promote', candidate.get('allow_promote', True))
+            and not entry.get('yielded', candidate.get('yielded', False))
             and isinstance(outcome, dict) and outcome.get('tool_calls')):
         return [{'intent': 'Yield', 'results': []}]
     if provenance.get('label') == 'active_post_edit_test':
@@ -404,7 +404,6 @@ def baseline_predict(data, *, policy_config, capabilities):
         return {'abstain': True, 'reason': 'candidate_model_disabled'}
     result = {'generation': 'batch', 'proposals': [{
         **settings,
-        'allow_promote': False,
         'environment_base': 'initial',
         'provenance': {'source': 'rule', 'label': 'baseline_verification', 'extra': {'max_steps': 4}},
     }]}

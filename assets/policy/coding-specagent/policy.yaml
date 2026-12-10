@@ -16,7 +16,6 @@ rules:
       draft:
         model: deepseek/deepseek-flash
         thinking: "low"
-        allow_promote: true
         candidate_guidance: >-
           Issue only parallel read-only tool calls using rg, sed, or read. Use the first pass
           to broadly locate affected core source, domain code, and tests. Keep output brief.

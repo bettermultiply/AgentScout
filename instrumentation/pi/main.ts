@@ -1250,7 +1250,6 @@ async function handle(command) {
             return;
         }
         case 'start_candidate': {
-            if (command.allow_promote === false) yieldCandidates.set(branch,command.parent_branch_id);
             const parent=sessions.get(command.parent_branch_id),checkpoint=checkpoints.get(key(command.parent_branch_id,command.operation_id));
             if(!parent||!checkpoint||checkpoint.checkpoint.adapter!==command.checkpoint?.adapter||checkpoint.checkpoint.kind!==command.checkpoint?.kind||checkpoint.checkpoint.opaqueId!==command.checkpoint?.opaqueId)throw Error('Candidate requires its parent and registered checkpoint');
             checkpoint.speculationSkipped = false;

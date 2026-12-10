@@ -351,7 +351,7 @@ test('concurrent verification requests execute once on the initial baseline', {t
     const second = './pytest second';
     const baseline = './pytest independent';
     const retry = './pytest retry';
-    const baselineProposal = event => event.event === 'proposal_added' && event.environment_base === 'initial' && event.allow_promote === false;
+    const baselineProposal = event => event.event === 'proposal_added' && event.environment_base === 'initial';
     let baselineBoundaries = 0;
     const {api, root} = await fixture(t, async (messages, model, root) => {
         const id = lastTool(messages)?.tool_call_id?.split('|')[0];

@@ -276,8 +276,6 @@ pub struct BranchRecord {
     /// 这个 Branch 当前携带的未确认前提（含祖先路径上尚未确认的前提）；前提被验证确认后立即移除。
     #[serde(default)]
     pub(crate) assumption_set: Vec<Assumption>,
-    #[serde(default = "crate::control_plane::gateway::agent::protocol::default_allow_promote")]
-    pub(crate) allow_promote: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) env_fork_started_at_ms: Option<u64>,
     #[serde(default)]
@@ -361,8 +359,6 @@ pub struct ProposalRecord {
     pub proposal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
-    #[serde(default = "crate::control_plane::gateway::agent::protocol::default_allow_promote")]
-    pub allow_promote: bool,
     #[serde(default)]
     pub environment_base: crate::protocol::contract::EnvironmentBase,
     #[serde(default, skip_serializing_if = "Option::is_none")]

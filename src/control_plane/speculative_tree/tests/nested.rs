@@ -675,7 +675,7 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
     }))).unwrap();
     assert!(matches!(delivery.commands.as_slice(), [AgentCommand::ResolvePending { branch_id, outcome: Some(outcome), .. }]
         if branch_id == "authority" && outcome["phase"] == "continue"));
-    assert!(!tree.branches[&candidate].allow_promote);
+    assert!(tree.branches[&candidate].yielded);
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Running);
     assert!(
         tree.branches[&candidate]
@@ -706,7 +706,7 @@ fn cross_boundary_tool_reuse_yields_then_salvages() {
     };
     complete_match_and_dispose(&mut tree, &candidate, "incompatible",
         verdict(DispositionIntent::Yield(partial_disposition(json!({"results":[]})))));
-    assert!(!tree.branches[&candidate].allow_promote);
+    assert!(tree.branches[&candidate].yielded);
     for source in ["source-2", "source-3"] {
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: source.into(),
@@ -765,8 +765,9 @@ fn cross_boundary_tool_reuse_yields_then_salvages() {
 #[test]
 fn cross_boundary_tool_reuse_empty_yield_keeps_stopped_candidate_and_releases_once() {
     for (waiting, same_boundary_chance) in [(false, false), (true, false), (true, true)] {
-        let (mut tree, candidate, _) = nested_tree();
-        tree.branch_mut(&candidate).unwrap().allow_promote = false;
+        let (mut tree, candidate, child) = nested_tree();
+        tree.discard_candidate(&child, DiscardedReason::NotSelected, "unused").unwrap();
+        tree.branch_mut(&candidate).unwrap().yielded = true;
         tree.record_authority_outcome("chance-1", json!("T1"), None).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "source".into(),
@@ -827,7 +828,7 @@ fn cross_boundary_tool_reuse_empty_yield_keeps_stopped_candidate_and_releases_on
 #[test]
 fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     let (mut tree, candidate, _) = nested_tree();
-    tree.branches.get_mut(&candidate).unwrap().allow_promote = false;
+    tree.branches.get_mut(&candidate).unwrap().yielded = true;
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-output".into(),
         action_kind: ActionKind::ModelInference, status: ActionStatus::Succeeded,
@@ -874,7 +875,7 @@ fn stopped_yield_candidate_batches_tools_during_task_finish() {
 
 fn check_stopped_yield_batch(finishing: bool) {
     let (mut tree, candidate, _) = nested_tree();
-    tree.branches.get_mut(&candidate).unwrap().allow_promote = false;
+    tree.branches.get_mut(&candidate).unwrap().yielded = true;
     for (id, result) in [
         ("first", json!({"tool_name":"bash","content":[{"type":"text","text":"first"},{"type":"image"},{"type":"text","text":"output"}]})),
         ("second", json!({"tool_name":"bash","payload":"second output"})),
@@ -955,7 +956,7 @@ fn check_stopped_yield_batch(finishing: bool) {
 #[test]
 fn abstaining_model_chance_releases_authority_after_yield() {
     let (mut tree, candidate, _) = nested_tree();
-    tree.branches.get_mut(&candidate).unwrap().allow_promote = false;
+    tree.branches.get_mut(&candidate).unwrap().yielded = true;
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "read".into(),
         action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({}), semantics: Vec::new(),
@@ -1216,7 +1217,7 @@ fn yielded_parent_reparents_nested_child_when_unclosed_writes_empty() {
     assert_eq!(b2_rec.parent_branch_id.as_deref(), Some("authority"));
     assert_eq!(b2_rec.chance_id.as_deref(), Some(next.as_str()));
     assert!(b2_rec.reattached);
-    assert!(b2_rec.allow_promote);
+    assert!(!b2_rec.yielded);
     assert_eq!(b2_rec.env_fork_started_at_ms, Some(100));
     assert!(b2_rec.unclosed_ancestor_writes.is_empty());
     assert_eq!(b2_rec.assumption_set.len(), 1);
@@ -1280,7 +1281,7 @@ fn yielded_parent_carries_unclosed_writes_into_validation_and_forbids_promote() 
     let b2_rec = &tree.branches[&b2];
     assert_eq!(b2_rec.parent_branch_id.as_deref(), Some("authority"));
     assert_eq!(b2_rec.chance_id.as_deref(), Some(next.as_str()));
-    assert!(!b2_rec.allow_promote);
+    assert!(tree.acceptance_target(b2_rec).is_none());
     assert!(b2_rec.unclosed_ancestor_writes.contains("/work/private.log"));
 
     let suffix = crate::control_plane::coordination::extract_authority_suffix(

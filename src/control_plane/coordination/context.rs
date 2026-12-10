@@ -186,7 +186,7 @@ impl ContextBuilder {
                             json!({
                                 "workspace": req.and_then(|r| r.workspace.clone()).unwrap_or_else(|| scope.tree.workspace()),
                                 "speculation_kind": chance.and_then(|c| c.speculation_kind),
-                                "allow_promote": branch.allow_promote,
+                                "yielded": branch.yielded,
                                 "prediction_kind": proposal.and_then(|p| p.payload.as_ref()).map(|value| {
                                     if value["kind"] == "predicted_tool_calls" { "predicted_tool_calls" } else { "tool_result" }
                                 }),

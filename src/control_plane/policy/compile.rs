@@ -1193,15 +1193,6 @@ impl CompiledPolicy {
                     &format!("rule {} admits only non-model operations but uses match.exact: tool_calls", rule.name),
                 )?;
             }
-            if let Binding::Predict(PredictBinding::Draft { draft }) = &rule.decisions[&Decision::Predict]
-                && draft.get("allow_promote") == Some(&Value::Bool(false))
-                && matches!(rule.decisions[&Decision::Dispose], Binding::Dispose(ref b) if b.is_builtin())
-            {
-                return Err(invalid(format!(
-                    "rule {} sets predict.draft.allow_promote: false with default dispose: promote_or_discard",
-                    rule.name
-                )));
-            }
             let unconditional_catchall = rule.include.iter().any(|f| f.kind.is_none() && f.names.is_none() && f.max_depth.is_none())
                 && rule.exclude.is_empty()
                 && !rule.decisions.contains_key(&Decision::AdmitCheck);

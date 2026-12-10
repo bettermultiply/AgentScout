@@ -299,7 +299,6 @@ async function startCandidate(command: Command) {
     const controller = new AbortController();
     setups.set(id, controller);
     await access.control(command);
-    if (command.allow_promote === false) yieldCandidates.set(id, parent.id);
     try {
         const log = [...checkpoint.events];
         const agent = parent.handle.agent;
