@@ -622,6 +622,38 @@ impl BranchProgress {
             .map(|r| (r.paths(), r.dir_listings()))
     }
 
+    pub(crate) fn write_summary(&self) -> Option<(&BTreeSet<String>, bool)> {
+        self.action_writes
+            .as_deref()
+            .filter(|w| !w.0.paths.is_empty() || w.0.truncated)
+            .map(|w| (&w.0.paths, w.0.truncated))
+    }
+
+    pub(crate) fn actions_conflicting_with_writes(
+        &self,
+        write_paths: &BTreeSet<String>,
+        writes_truncated: bool,
+    ) -> Vec<String> {
+        let Some(reads) = self.action_reads.as_deref() else {
+            return Vec::new();
+        };
+        if write_paths.is_empty() && !writes_truncated {
+            return Vec::new();
+        }
+        reads
+            .0
+            .by_action
+            .iter()
+            .filter(|rec| {
+                writes_truncated
+                    || rec.truncated
+                    || paths_overlap(&rec.paths, write_paths)
+                    || dir_listings_overlap(&rec.dir_listings, write_paths)
+            })
+            .map(|rec| rec.action_id.clone())
+            .collect()
+    }
+
     pub(crate) fn action_net_accesses_json(&self) -> Value {
         json!(
             self.action_net_accesses
@@ -700,4 +732,47 @@ mod tests {
         assert_eq!(out["by_model"]["openai/gpt"]["max_in_flight_ms"], 3000);
         assert!(out["by_model"]["openai/gpt"]["p50_ms"].is_null());
     }
+}
+
+fn paths_overlap(read_paths: &BTreeSet<String>, write_paths: &BTreeSet<String>) -> bool {
+    if read_paths.is_empty() || write_paths.is_empty() {
+        return false;
+    }
+    for read in read_paths {
+        if let Some(bare) = read.strip_suffix('/') {
+            if bare.is_empty() {
+                return true;
+            }
+            if write_paths
+                .iter()
+                .any(|w| w == bare || w.starts_with(read.as_str()))
+            {
+                return true;
+            }
+        } else if write_paths.contains(read) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_listings_overlap(dir_listings: &BTreeSet<String>, write_paths: &BTreeSet<String>) -> bool {
+    if dir_listings.is_empty() || write_paths.is_empty() {
+        return false;
+    }
+    for write in write_paths {
+        let trimmed = write.trim_end_matches('/');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parent = match trimmed.rfind('/') {
+            Some(0) => "/",
+            Some(idx) => &trimmed[..idx],
+            None => ".",
+        };
+        if dir_listings.contains(parent) {
+            return true;
+        }
+    }
+    false
 }

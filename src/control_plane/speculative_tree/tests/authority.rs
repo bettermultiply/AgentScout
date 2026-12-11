@@ -527,7 +527,7 @@ fn model_result_does_not_wait_for_yielded_candidates() {
                 matches!(work, ControlOperation::Match(branch) if branch == &sibling)).unwrap();
             tree.complete_work(id, Ok(ControlResult::Match(MatchOutcome {
                 verdict: "incompatible".into(),
-                details: Value::Null,
+                reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
                 audit: None,
                 validated_at_ms: None,
                 validation_duration_ms: None,
@@ -972,7 +972,7 @@ fn concurrent_match_and_gather_all_waits_for_all_siblings_before_cohort_dispose(
         _ => None,
     }).expect("c1 must schedule Match");
     tree.complete_work(m1, Ok(ControlResult::Match(MatchOutcome {
-        verdict: "compatible".into(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
+        verdict: "compatible".into(), reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
     }))).unwrap();
     let waiting_startup = tree.progress(&caps).unwrap();
     assert!(!waiting_startup.operations.iter().any(|(_, op)| matches!(op, ControlOperation::Dispose(..))),
@@ -992,7 +992,7 @@ fn concurrent_match_and_gather_all_waits_for_all_siblings_before_cohort_dispose(
 
     // Complete c2's match; now a single cohort Dispose is scheduled with both candidates.
     tree.complete_work(*m2, Ok(ControlResult::Match(MatchOutcome {
-        verdict: "compatible".into(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
+        verdict: "compatible".into(), reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
     }))).unwrap();
     let ready = tree.progress(&caps).unwrap();
     let disposes: Vec<_> = ready.operations.into_iter().filter_map(|(_, op)| match op {
@@ -1038,7 +1038,7 @@ fn promote_executes_first_then_delivers_sibling_notification_salvage_to_post_pro
     for (id, op) in actions.operations {
         if matches!(op, ControlOperation::Match(_)) {
             tree.complete_work(id, Ok(ControlResult::Match(MatchOutcome {
-                verdict: "compatible".into(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
+                verdict: "compatible".into(), reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null, audit: None, validated_at_ms: None, validation_duration_ms: None,
             }))).unwrap();
         }
     }

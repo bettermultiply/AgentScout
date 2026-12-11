@@ -853,13 +853,22 @@ items:
                 "c2": {"intent": "Salvage", "results": [{"id": "a1", "notification": "extra finding"}]}
             })
         ).is_ok());
-        // Accept multiple conflict-free Salvages when Promote is absent.
+        // Reject multiple file-writing Salvages (Single-Writer invariant), even for disjoint files.
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
             &json!({
                 "c1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "a"}]},
                 "c2": {"intent": "Salvage", "results": [{"id": "a2", "files": ["/src/b.rs"], "notification": "b"}]}
+            })
+        ).is_err());
+        // Accept single file-writing Salvage + read-only sibling Salvage.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({
+                "c1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "a"}]},
+                "c2": {"intent": "Salvage", "results": [{"id": "a2", "files": [], "notification": "b"}]}
             })
         ).is_ok());
         // Reject conflicting files across Salvages.

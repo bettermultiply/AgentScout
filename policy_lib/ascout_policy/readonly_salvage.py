@@ -18,7 +18,7 @@ def _format_salvage(
     entries: Sequence[Mapping[str, Any]],
     config: Mapping[str, Any],
     yielded: set[str],
-) -> list[dict[str, Any]]:
+) -> list[ap.DeliveredResult]:
     latest: dict[Any, Mapping[str, Any]] = {}
     for entry in entries:
         args = entry['arguments']
@@ -35,7 +35,7 @@ def _format_salvage(
     max_chars = config.get('max_notification_chars', 12000)
     max_batch_chars = config.get('max_batch_chars', 24000)
     batch_chars = 0
-    results: list[dict[str, Any]] = []
+    results: list[ap.DeliveredResult] = []
     for entry in latest.values():
         if entry['action_id'] in yielded:
             continue
@@ -70,7 +70,7 @@ def _format_salvage(
         batch_chars += len(notification)
         if results and max_batch_chars and batch_chars > max_batch_chars:
             break
-        results.append({'id': entry['action_id'], 'files': [], 'notification': notification})
+        results.append(ap.DeliveredResult(id=entry['action_id'], notification=notification, files=()))
     return results
 
 
@@ -86,7 +86,7 @@ def collect_readonly_salvage(
     unchanged_overlaps: ap.UnchangedOverlaps | None,
     workspace: str | None,
     config: Mapping[str, Any] | None = None,
-) -> list[dict[str, Any]]:
+) -> list[ap.DeliveredResult]:
     actions = [entry for entry in candidate_results if entry.tool_name]
     if not actions:
         return []

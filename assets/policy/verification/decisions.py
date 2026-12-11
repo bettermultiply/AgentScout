@@ -115,28 +115,24 @@ def match(
         workspace=workspace,
         config=policy_config,
     )
-    if salvageable:
-        return ap.Match(verdict, details={'salvageable_results': salvageable})
-    return ap.Match(verdict)
+    return ap.Match(verdict, salvageable_results=salvageable)
 
 
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
-    promoted = False
+    winner_id: str | None = None
     for cand in candidates:
         label = (cand.proposal.provenance or {}).get('label')
-        if label == 'verification_pass' and cand.resolution == 'accepted' and not promoted:
-            promoted = True
+        if label == 'verification_pass' and cand.resolution == 'accepted' and winner_id is None:
+            winner_id = cand.branch_id
             dispositions[cand.branch_id] = ap.Promote()
+    for cand in candidates:
+        if cand.branch_id in dispositions:
             continue
-        details = (cand.match.details if cand.match is not None else None) or {}
+        salvageable = cand.match.salvageable_results if cand.match is not None else ()
         safe = [
-            ap.DeliveredResult(
-                id=item['id'],
-                notification=item['notification'],
-                files=tuple(item.get('files', ())),
-            )
-            for item in (details.get('salvageable_results') or ())
+            result for result in salvageable
+            if not cand.conflicts_with_writer(result.id, winner_id)
         ]
         dispositions[cand.branch_id] = ap.Salvage(results=safe) if safe else ap.Discard()
     return ap.Dispose(dispositions)
