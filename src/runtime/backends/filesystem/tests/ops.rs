@@ -7,8 +7,6 @@ use std::os::unix::fs::FileTypeExt;
 
 #[test]
 fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
-    use crate::protocol::contract::EnvironmentBase;
-
     let root = temp();
     let backend = new_backend(root.path());
     backend.establish(&BackendContext::new("root")).unwrap();
@@ -20,8 +18,8 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
     fs::write(&parent_file, "before").unwrap();
     let mark = backend.mark("root", "chance-1", &[]).unwrap().snapshot_id.unwrap();
     fs::write(&parent_file, "after").unwrap();
-    backend.fork_from_base("root", "marked", EnvironmentBase::Parent, Some("chance-1")).unwrap();
-    backend.fork_from_base("root", "initial", EnvironmentBase::Initial, None).unwrap();
+    backend.fork_from_base("root", "marked", "chance-1").unwrap();
+    backend.fork_from_base("root", "initial", "initial").unwrap();
     backend.release_mark(&BackendContext::new("root"), "chance-1").unwrap();
     let state = backend.lock().unwrap();
     let marked = &state.environments["marked"];
@@ -40,7 +38,6 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
 
 #[test]
 fn full_accept_replays_small_writes_and_compacts_large_write_layers() {
-    use crate::protocol::contract::EnvironmentBase;
     use ops::accept_layers::{ACCEPT_FILES, ACCEPT_LOWER_DEPTH};
 
     let root = temp();
@@ -68,7 +65,7 @@ fn full_accept_replays_small_writes_and_compacts_large_write_layers() {
     for round in 0..=ACCEPT_LOWER_DEPTH + 1 {
         let child = format!("child-{round}");
         backend.mark("authority", &child, &[]).unwrap();
-        backend.fork_from_base("authority", &child, EnvironmentBase::Parent, Some(&child)).unwrap();
+        backend.fork_from_base("authority", &child, &child).unwrap();
         backend.release_mark(&authority, &child).unwrap();
         let file_count = if round == 0 || round > ACCEPT_LOWER_DEPTH { 1 } else { ACCEPT_FILES };
         for file in 0..file_count {
@@ -94,7 +91,7 @@ fn full_accept_replays_small_writes_and_compacts_large_write_layers() {
         if round == ACCEPT_LOWER_DEPTH {
             before_compaction = current.lower;
             backend.mark("authority", "observer", &[]).unwrap();
-            backend.fork_from_base("authority", "observer", EnvironmentBase::Parent, Some("observer")).unwrap();
+            backend.fork_from_base("authority", "observer", "observer").unwrap();
             backend.release_mark(&authority, "observer").unwrap();
         }
         backend.terminate(&BackendContext::new(&child)).unwrap();

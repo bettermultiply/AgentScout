@@ -215,8 +215,8 @@ pub enum AgentCommand {
         tool_name: String,
         workspace: PathBuf,
         prediction: Value,
-        #[serde(default)]
-        environment_base: crate::protocol::contract::EnvironmentBase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_chance_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         proposal_provenance: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

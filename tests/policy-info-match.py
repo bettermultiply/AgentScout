@@ -349,7 +349,7 @@ class CodingPolicyTests(unittest.TestCase):
         result = self.decide('baseline_predict', {'chance': MODEL, 'context': context},
                              config={'baseline_enabled': True, 'model': 'deepseek/deepseek-flash'})
         baseline = result['result']['proposals'][-1]
-        self.assertEqual(baseline['environment_base'], 'initial')
+        self.assertEqual(baseline['base_chance_id'], 'initial')
         self.assertNotIn('allow_promote', baseline)
         self.assertEqual(result['policy_state_patch'], {'baseline_prompt_count': 1})
         for command, code, steps, expected in (

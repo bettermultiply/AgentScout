@@ -37,7 +37,7 @@ class Proposal:
     model: str | None = None
     thinking: str | None = None
     candidate_guidance: str | None = None
-    environment_base: str | None = None
+    base_chance_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {}
@@ -45,7 +45,7 @@ class Proposal:
             out['payload'] = self.payload.to_dict() if hasattr(self.payload, 'to_dict') else self.payload
         if self.provenance is not None:
             out['provenance'] = self.provenance.to_dict()
-        for key in ('model', 'thinking', 'candidate_guidance', 'environment_base'):
+        for key in ('model', 'thinking', 'candidate_guidance', 'base_chance_id'):
             value = getattr(self, key)
             if value is not None:
                 out[key] = value

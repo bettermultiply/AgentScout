@@ -51,7 +51,7 @@ pub trait Runtime: Sync {
     ) -> io::Result<OperationResult> {
         self.call(
             parent_environment_id,
-            Operation::BranchEnvironment { agent, environment_base: Default::default(), base_mark_id: None },
+            Operation::BranchEnvironment { agent, base_mark_id: None },
         )
     }
     fn drain_events(&self) -> Vec<Event>;
@@ -115,7 +115,7 @@ impl Runtime for ControlSession {
         ControlSession::call(
             self,
             parent_environment_id,
-            Operation::BranchEnvironment { agent, environment_base: Default::default(), base_mark_id: None },
+            Operation::BranchEnvironment { agent, base_mark_id: None },
         )
     }
 

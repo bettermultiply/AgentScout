@@ -595,7 +595,6 @@ fn branch_restores_real_siblings_with_inherited_process_and_disk_state() {
                 parent,
                 Operation::BranchEnvironment {
                     agent: None,
-                    environment_base: Default::default(),
                     base_mark_id: None,
                 },
             )

@@ -210,7 +210,7 @@ def _with_baseline(result, process, config, state):
         proposals = result.get('proposals', [])
         proposals.append({
             **settings,
-            'environment_base': 'initial',
+            'base_chance_id': 'initial',
             'candidate_guidance': ('Based on the current task, run baseline tests covering the files or modules already '
                 'affected or likely to be affected (including files that may be modified next). Cover relevant test files '
                 'or modules rather than a single narrow test case, without running the entire repository suite. Stop as '

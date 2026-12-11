@@ -10,7 +10,7 @@ use crate::control_plane::speculative_tree::{
     ValidationVerdict,
 };
 use crate::protocol::contract::{
-    Acceptance, AgentLaunch, EnvironmentBase, PartSelection, ResultStatus,
+    Acceptance, AgentLaunch, PartSelection, ResultStatus,
 };
 use serde::Deserialize;
 use std::{
@@ -39,7 +39,6 @@ pub(super) enum DispatchedOperation {
     Establish {
         parent: String,
         agent: Option<AgentLaunch>,
-        base: EnvironmentBase,
         mark_id: Option<String>,
         bind_interception: bool,
         effect: (String, crate::protocol::contract::DomainEffectRules),
@@ -316,11 +315,10 @@ impl SpeculationCoordinator {
             Establish {
                 parent,
                 agent,
-                base,
                 mark_id,
                 bind_interception,
                 effect,
-            } => Self::perform_establish(runtime, &parent, agent, base, mark_id, bind_interception, effect),
+            } => Self::perform_establish(runtime, &parent, agent, mark_id, bind_interception, effect),
             Accept { target, transfer, effect, commit } => self.perform_accept(runtime, &target, transfer, effect, commit),
             Evaluate(input) => self
                 .perform_evaluation(engine, policy, input)
@@ -802,16 +800,19 @@ impl SpeculationCoordinator {
             return Err("Establish requires a StartCandidate command".into());
         };
         let parent = Self::environment_for(tree, parent_branch_id)?;
-        let environment_base = tree.branch_proposal(branch_id).map_or(EnvironmentBase::Parent, |proposal| proposal.environment_base);
-        let base_mark_id = (environment_base == EnvironmentBase::Parent).then(|| {
-            tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_ref())
-                .and_then(|id| tree.chances.get(id)).and_then(|chance| chance.base_mark_id.clone())
-        }).flatten();
+        let base_chance_id = tree.branch_proposal(branch_id).and_then(|proposal| proposal.base_chance_id.as_deref());
+        let base_mark_id = if base_chance_id == Some("initial") {
+            Some("initial".to_string())
+        } else {
+            base_chance_id
+                .or_else(|| tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_deref()))
+                .and_then(|id| tree.chances.get(id))
+                .and_then(|chance| chance.base_mark_id.clone())
+        };
         let agent = tree.agent_launch_for(branch_id);
         Ok(DispatchedOperation::Establish {
             parent: parent.into(),
             agent,
-            base: environment_base,
             mark_id: base_mark_id,
             bind_interception: capabilities.effect_protection.fs_intercept,
             effect: (branch_id.clone(), policy.domain_effect_rules(rule_name.as_deref())),
@@ -822,17 +823,15 @@ impl SpeculationCoordinator {
         runtime: &dyn Runtime,
         parent: &str,
         agent: Option<AgentLaunch>,
-        environment_base: EnvironmentBase,
         base_mark_id: Option<String>,
         bind_interception: bool,
         (branch, rules): (String, crate::protocol::contract::DomainEffectRules),
     ) -> Result<ControlResult, String> {
         let bind_before_launch = bind_interception || !rules.is_empty();
         let launch = if bind_before_launch { None } else { agent.clone() };
-        let result = if environment_base == EnvironmentBase::Parent && base_mark_id.is_none() {
-            runtime.branch(parent, launch)
-        } else {
-            runtime.call(parent, Operation::BranchEnvironment { agent: launch, environment_base, base_mark_id })
+        let result = match base_mark_id {
+            None => runtime.branch(parent, launch),
+            Some(_) => runtime.call(parent, Operation::BranchEnvironment { agent: launch, base_mark_id }),
         }.map_err(|error| error.to_string())?;
         if result.status != crate::protocol::contract::ResultStatus::Completed {
             let reason = result
@@ -1367,7 +1366,7 @@ impl SpeculationCoordinator {
             json!({"branch_id": branch.branch_id, "chance_id": branch.chance_id,
                 "started_at_ms": started_at_ms,
                 "speculation_kind": speculation_kind,
-                "environment_base": tree.branch_proposal(&branch.branch_id).map(|proposal| proposal.environment_base),
+                "base_chance_id": tree.branch_proposal(&branch.branch_id).and_then(|proposal| proposal.base_chance_id.as_deref()),
                 "steps_completed": completed_rounds(tree, &branch.branch_id),
                 "yielded": branch.yielded,
                 "tool_counts": {"succeeded": count(ActionStatus::Succeeded), "failed": count(ActionStatus::Failed)},
@@ -1479,7 +1478,7 @@ impl SpeculationCoordinator {
             "payload": proposal.payload,
             "provenance": proposal.provenance,
             "model_options": proposal.model_options,
-            "environment_base": proposal.environment_base,
+            "base_chance_id": proposal.base_chance_id,
         });
         let candidate_fact = proposal
             .payload
@@ -1704,7 +1703,7 @@ impl SpeculationCoordinator {
                 "payload": proposal.payload,
                 "provenance": proposal.provenance,
                 "model_options": proposal.model_options,
-                "environment_base": proposal.environment_base,
+                "base_chance_id": proposal.base_chance_id,
             });
             let candidate_fact = proposal
                 .payload

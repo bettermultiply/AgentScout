@@ -519,7 +519,7 @@ impl SpeculativeTree {
                         (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
                             && branch.environment_id.is_none()
                             && self.branch_proposal(branch_id).is_some_and(|proposal| {
-                                proposal.environment_base == crate::protocol::contract::EnvironmentBase::Parent
+                                proposal.base_chance_id.as_deref() == Some(id.as_str())
                             })
                     })
                 });

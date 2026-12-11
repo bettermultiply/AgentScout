@@ -1641,7 +1641,7 @@ fn firecracker_style_capabilities_route_establish_through_branch_environment() {
         Some(calls[0].0.as_str()),
         tree.branches["authority"].environment_id.as_deref()
     );
-    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, environment_base: Default::default(), base_mark_id: None });
+    assert_eq!(calls[0].1, Operation::BranchEnvironment { agent: None, base_mark_id: None });
     session.shutdown().unwrap();
     client.join().unwrap();
 }

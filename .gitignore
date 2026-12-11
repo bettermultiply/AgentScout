@@ -13,6 +13,7 @@ node_modules/
 !/assets/policy/serial-baseline/
 !/assets/policy/tomasullm/
 !/assets/policy/verification/
+!/assets/policy/baseline_verification/
 !/assets/policy/tomasullm/*
 /docs/survey/[0-9]*.pdf
 /docs/survey/[0-9]*.txt

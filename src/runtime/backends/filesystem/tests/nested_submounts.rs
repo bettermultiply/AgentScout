@@ -43,12 +43,7 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
         .mark("authority", "m1", &[PathScope::Workspace])
         .unwrap();
     backend
-        .fork_from_base(
-            "authority",
-            "candidate",
-            crate::protocol::contract::EnvironmentBase::Parent,
-            Some("m1"),
-        )
+        .fork_from_base("authority", "candidate", "m1")
         .unwrap();
     assert!(run_in_environment(
         &backend,

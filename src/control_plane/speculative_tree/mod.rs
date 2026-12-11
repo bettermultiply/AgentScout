@@ -359,8 +359,8 @@ pub struct ProposalRecord {
     pub proposal_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
-    #[serde(default)]
-    pub environment_base: crate::protocol::contract::EnvironmentBase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_chance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<Value>,
     #[serde(default, skip_serializing_if = "Value::is_null")]

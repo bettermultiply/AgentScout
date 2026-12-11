@@ -14,12 +14,6 @@ fn operation_context(environment_id: &str, request: &OperationRequest) -> Backen
         task_id: request.task_id.clone(),
         environment_id: environment_id.to_string(),
         parent_environment_id: None,
-        environment_base: match &request.operation {
-            Operation::BranchEnvironment {
-                environment_base, ..
-            } => *environment_base,
-            _ => EnvironmentBase::Parent,
-        },
         base_mark_id: match &request.operation {
             Operation::BranchEnvironment { base_mark_id, .. } => base_mark_id.clone(),
             _ => None,
