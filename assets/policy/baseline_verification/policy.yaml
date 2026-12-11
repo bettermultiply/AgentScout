@@ -9,15 +9,10 @@ rules:
   - name: baseline_verification
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-      check:
-        file: decisions.py
-        function: admit
-        history: {mode: transcript_tail, max_entries: 64}
-        inputs: [context.action_writes]
+      history: {mode: transcript_tail, max_entries: 64}
+      inputs: [context.action_writes]
     launch: eager
     predict:
-      file: decisions.py
-      function: predict
       defaults:
         model: deepseek/deepseek-flash
         thinking: "low"
@@ -27,16 +22,8 @@ rules:
           single narrow test case, without running the entire repository suite. Do not modify
           repository files.
     extent:
-      file: decisions.py
-      function: extent
-      inputs: [context.result_facts, context.semantic_facts]
-    effect:
-      file: decisions.py
-      function: effect
-    match:
-      file: decisions.py
-      function: match_proposal
+      inputs: [context.result_facts]
+    effect: effect
+    match: match_proposal
     dispose:
-      file: decisions.py
-      function: dispose
       inputs: [context.candidate_results]
