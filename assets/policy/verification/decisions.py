@@ -55,10 +55,6 @@ def extent(data, *, policy_config, capabilities):
     return 'continue'
 
 
-def effect(data, *, policy_config, capabilities):
-    return _cv.effect(data, policy_config=policy_config, capabilities=capabilities)
-
-
 def match_proposal(data, *, policy_config, capabilities):
     return _cv.match_proposal(data, policy_config=policy_config, capabilities=capabilities)
 
