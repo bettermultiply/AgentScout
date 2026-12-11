@@ -10,7 +10,7 @@ rules:
   - name: readonly_handoff
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-      check: {file: decisions.py, function: admit_readonly_handoff}
+      function: admit_readonly_handoff
     launch: lazy
     predict:
       draft:
@@ -21,17 +21,15 @@ rules:
           to broadly locate affected core source, domain code, and tests. Keep output brief.
           Do not write a long root-cause analysis or propose local edits.
     extent: {max_steps: 3}
-    effect: {file: decisions.py, function: readonly_effect}
-    match: {file: decisions.py, function: match_readonly_handoff, inputs: [context.candidate_results]}
-    dispose: {file: decisions.py, function: dispose_readonly_handoff}
+    effect: readonly_effect
+    match: {function: match_readonly_handoff, inputs: [context.candidate_results]}
+    dispose: dispose_readonly_handoff
   - name: bash_verification
     admit:
       include: [{kind: tool, name: bash, max_depth: 1}]
-      check: {file: decisions.py, function: verify_command}
+      function: verify_command
     launch: eager
     predict:
-      file: decisions.py
-      function: predict
       history: {mode: transcript_tail, max_entries: 30}
       defaults:
         model: deepseek/deepseek-flash
@@ -43,21 +41,14 @@ rules:
         baseline_enabled: true
         adaptive_dual_tool_speculation: true
     extent:
-      file: decisions.py
-      function: extent
+      function: verify_extent
       inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
-    effect:
-      file: decisions.py
-      function: effect
     match:
-      file: decisions.py
       function: match_proposal
       outcome: tool_output
       inputs: [context.candidate_results, context.authority_suffix]
     dispose:
-      file: decisions.py
-      function: dispose
       history: {mode: transcript_tail, max_entries: 30}
       inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix]
       policy_config:

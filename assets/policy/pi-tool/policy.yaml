@@ -11,14 +11,10 @@ rules:
   - name: example_tools
     admit:
       include: [{kind: tool, names: [read, ls, find, grep, bash]}]
-      check:
-        file: decisions.py
-        function: check_example_tool
-        policy_config: {example_tools_only: true}
+      function: check_example_tool
+      policy_config: {example_tools_only: true}
     launch: eager
     predict:
-      file: decisions.py
-      function: predict
       policy_config:
         candidates: ["example", "true", "false"]
         value_type: enum
@@ -27,7 +23,6 @@ rules:
     extent: {max_steps: 5}
     effect: block
     match:
-      file: decisions.py
       function: match_proposal
       policy_config:
         value_type: enum

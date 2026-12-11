@@ -211,6 +211,13 @@ impl Decision {
         }
     }
 
+    pub(super) fn canonical_function(self) -> &'static str {
+        match self {
+            Self::AdmitCheck => "admit",
+            other => other.as_str(),
+        }
+    }
+
     pub const fn required_subject_fields(self) -> &'static [&'static str] {
         match self {
             Self::AdmitCheck => &["op", "context"],

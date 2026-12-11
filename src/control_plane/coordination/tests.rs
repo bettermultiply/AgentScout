@@ -122,7 +122,7 @@ fn declarative_select_runs_without_python_and_custom_select_is_capped() {
 def rebalance(data, *, policy_config, capabilities):
     return []
 
-def select(data, *, policy_config, capabilities):
+def custom_select(data, *, policy_config, capabilities):
     assert [c['rule_name'] for c in data['pending_chances']] == ['default', 'other', 'default']
     assert data['context']['scheduling']['active_candidate_count'] == 1
     return [c['chance_id'] for c in reversed(data['pending_chances'])]
@@ -153,9 +153,9 @@ def select(data, *, policy_config, capabilities):
         ("{max_active_candidates: 0}", vec![]),
         ("{max_active_candidates: 3}", vec!["chance-session-3", "chance-session-10"]),
         ("{max_active_candidates: 3, order: fifo}", vec!["chance-session-2", "chance-session-3"]),
-        ("{file: decisions.py, function: select, max_active_candidates: 2}", vec!["chance-session-10"]),
+        ("{function: custom_select, max_active_candidates: 2}", vec!["chance-session-10"]),
     ] {
-        std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nselect: {select}\nrebalance: {{file: decisions.py, function: rebalance}}\nrules: []\n")).unwrap();
+        std::fs::write(&path, format!("version: 1\nlanguage: python\nfiles: [decisions.py]\nselect: {select}\nrules: []\n")).unwrap();
         let policy = compiler.compile(&path).unwrap();
         let engine = if select.contains("function") {
             &compiler
@@ -1123,17 +1123,17 @@ fn dispose_receives_authority_outcome_without_replacing_match_evidence() {
 version: 1
 language: python
 files: [decisions.py]
-select: {file: decisions.py, function: unused}
-rebalance: {file: decisions.py, function: unused}
+select: {function: unused}
+rebalance: {function: unused}
 rules:
   - name: default
     admit: {include: []}
-    extent: {file: decisions.py, function: unused}
-    predict: {file: decisions.py, function: unused}
-    launch: {file: decisions.py, function: unused}
-    effect: {file: decisions.py, function: unused}
-    match: {file: decisions.py, function: match_proposal, outcome: tool_output}
-    dispose: {file: decisions.py, function: dispose, inputs: [context.authority_outcome]}
+    extent: {function: unused}
+    predict: {function: unused}
+    launch: {function: unused}
+    effect: {function: unused}
+    match: {function: match_proposal, outcome: tool_output}
+    dispose: {function: dispose, inputs: [context.authority_outcome]}
 "#,
     )
     .unwrap();
@@ -1211,17 +1211,17 @@ fn match_and_dispose_receive_empty_unchanged_overlaps_without_path_intersection(
 version: 1
 language: python
 files: [decisions.py]
-select: {file: decisions.py, function: unused}
-rebalance: {file: decisions.py, function: unused}
+select: {function: unused}
+rebalance: {function: unused}
 rules:
   - name: default
     admit: {include: []}
-    extent: {file: decisions.py, function: unused}
-    predict: {file: decisions.py, function: unused}
-    launch: {file: decisions.py, function: unused}
-    effect: {file: decisions.py, function: unused}
-    match: {file: decisions.py, function: match_proposal, outcome: tool_output, inputs: [context.unchanged_overlaps]}
-    dispose: {file: decisions.py, function: dispose, inputs: [context.unchanged_overlaps]}
+    extent: {function: unused}
+    predict: {function: unused}
+    launch: {function: unused}
+    effect: {function: unused}
+    match: {function: match_proposal, outcome: tool_output, inputs: [context.unchanged_overlaps]}
+    dispose: {function: dispose, inputs: [context.unchanged_overlaps]}
 "#,
     )
     .unwrap();
@@ -1297,17 +1297,17 @@ fn match_decides_without_the_run_history_that_only_dispose_reads() {
 version: 1
 language: python
 files: [decisions.py]
-select: {file: decisions.py, function: unused}
-rebalance: {file: decisions.py, function: unused}
+select: {function: unused}
+rebalance: {function: unused}
 rules:
   - name: default
     admit: {include: []}
-    extent: {file: decisions.py, function: unused}
-    predict: {file: decisions.py, function: unused, history: {mode: transcript_tail, max_entries: 30}}
-    launch: {file: decisions.py, function: unused}
-    effect: {file: decisions.py, function: unused}
-    match: {file: decisions.py, function: match_proposal, outcome: tool_output}
-    dispose: {file: decisions.py, function: dispose, history: {mode: transcript_tail, max_entries: 30}}
+    extent: {function: unused}
+    predict: {function: unused, history: {mode: transcript_tail, max_entries: 30}}
+    launch: {function: unused}
+    effect: {function: unused}
+    match: {function: match_proposal, outcome: tool_output}
+    dispose: {function: dispose, history: {mode: transcript_tail, max_entries: 30}}
 "#,
     )
     .unwrap();
@@ -1732,14 +1732,14 @@ language: python
 files: [decisions.py]
 select: {max_active_candidates: 2}
 rebalance: false
-effect: {file: decisions.py, function: check_effect}
+effect: {function: check_effect}
 rules:
   - name: default
     admit: {include: [{kind: tool}]}
     extent: {max_steps: 2}
     predict: {draft: {thinking: low}}
     launch: eager
-    effect: {file: decisions.py, function: check_effect}
+    effect: {function: check_effect}
     match: {exact: tool_output}
     dispose: promote_or_discard
 "#,
@@ -1833,8 +1833,8 @@ rules:
     predict: {draft: {thinking: low}}
     launch: eager
     effect: allow
-    match: {file: decisions.py, function: match_with_suffix, inputs: [context.authority_suffix]}
-    dispose: {file: decisions.py, function: dispose_without_suffix}
+    match: {function: match_with_suffix, inputs: [context.authority_suffix]}
+    dispose: {function: dispose_without_suffix}
 "#,
     )
     .unwrap();
@@ -2004,7 +2004,7 @@ rules:
     admit: {include: []}
     extent: {max_steps: 1}
     predict: {draft: {thinking: low}}
-    effect: {file: decisions.py, function: decide, inputs: [context.authority_suffix]}
+    effect: {function: decide, inputs: [context.authority_suffix]}
     match: {exact: tool_output}
     dispose: promote_or_discard
 "#,
@@ -2028,7 +2028,7 @@ rules:
     predict: {draft: {thinking: low}}
     effect: allow
     match: {exact: tool_output}
-    dispose: {file: decisions.py, function: dispose, inputs: [context.history]}
+    dispose: {function: dispose, inputs: [context.history]}
 "#,
     )
     .unwrap();
@@ -2075,13 +2075,10 @@ rules:
   - name: model_explore
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-      check:
-        file: decisions.py
-        function: check_mid
-        inputs: [context.in_flight_inference, context.in_flight_content]
+      function: check_mid
+      inputs: [context.in_flight_inference, context.in_flight_content]
     extent: {max_steps: 2}
     predict:
-      file: decisions.py
       function: predict_mid
       inputs: [context.in_flight_inference, context.in_flight_content]
     launch: eager
@@ -2324,10 +2321,8 @@ rules:
   - name: metrics_only
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-      check:
-        file: decisions.py
-        function: check_metrics_only
-        inputs: [context.in_flight_inference]
+      function: check_metrics_only
+      inputs: [context.in_flight_inference]
     extent: {max_steps: 2}
     predict: {draft: {thinking: low}}
     launch: eager
@@ -2609,7 +2604,7 @@ rules:
     predict: {draft: {thinking: low}}
     effect: allow
     match: {exact: tool_calls}
-    dispose: {file: decisions.py, function: dispose_salvage_pair, gather: all}
+    dispose: {function: dispose_salvage_pair, gather: all}
 "#,
     )
     .unwrap();

@@ -5,13 +5,13 @@ import {test} from 'node:test';
 import {controlFixture, runPath} from './control-plane-fixture.mjs';
 
 const bindings = {
-    admit: { include: [{kind: 'tool', name: 'bash', max_depth: 1}], check: {file: 'decisions.py', function: 'check_admission'} },
+    admit: { include: [{kind: 'tool', name: 'bash', max_depth: 1}], function: 'check_admission' },
     extent: { inputs: ['context.semantic_facts'] },
     predict: { inputs: ['context.history'] }, launch: {}, effect: {},
     match: { function: 'match_result', inputs: ['context.authority_outcome'] },
     dispose: { inputs: ['context.candidate_results'] },
 };
-const entry = name => ({file: 'decisions.py', function: name});
+const entry = name => ({function: name});
 for (const [name, binding] of Object.entries(bindings)) {
     if (name !== 'admit') Object.assign(binding, entry(binding.function ?? name));
 }

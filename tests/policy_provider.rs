@@ -6,8 +6,8 @@ use std::time::Duration;
 fn compiled_policy_fake_provider_schema_and_revocation() {
     let directory = tempfile::tempdir().unwrap();
     let yaml = include_str!("../assets/policy/coding/policy.yaml")
-        .replacen("    function: effect\n", "    function: provider_test_effect\n", 1)
-        .replacen("    function: predict\n", "    function: predict_from_history\n", 1);
+        .replacen("  - name: model_explore\n", "  - name: model_explore\n    effect: provider_test_effect\n", 1)
+        .replacen("    predict:\n      history:", "    predict:\n      function: predict_from_history\n      history:", 1);
     std::fs::write(directory.path().join("policy.yaml"), yaml).unwrap();
     let source = concat!(
         include_str!("../assets/policy/coding/decisions.py"),
@@ -80,8 +80,8 @@ fn match_and_dispose_run_while_predict_waits_for_model() {
 
     let directory = tempfile::tempdir().unwrap();
     let yaml = include_str!("../assets/policy/coding/policy.yaml").replacen(
-        "    function: predict\n",
-        "    function: blocked_predict\n",
+        "    predict:\n      history:",
+        "    predict:\n      function: blocked_predict\n      history:",
         1,
     );
     std::fs::write(directory.path().join("policy.yaml"), yaml).unwrap();

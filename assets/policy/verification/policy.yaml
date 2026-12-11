@@ -16,11 +16,9 @@ rules:
   - name: bash_verification
     admit:
       include: [{kind: tool, name: bash, max_depth: 1}]
-      check: {file: decisions.py, function: verify_command}
+      function: verify_command
     launch: eager
     predict:
-      file: decisions.py
-      function: predict
       history: {mode: transcript_tail, max_entries: 30}
       inputs: [context.action_writes]
       policy_config:
@@ -33,21 +31,13 @@ rules:
             The command failed. Do not rerun it.
             Inspect the source code you think may have caused the test failure.
     extent:
-      file: decisions.py
-      function: extent
       inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
-    effect:
-      file: decisions.py
-      function: effect
     match:
-      file: decisions.py
       function: match_proposal
       outcome: tool_output
       inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
     dispose:
-      file: decisions.py
-      function: dispose
       history: {mode: transcript_tail, max_entries: 30}
       inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:

@@ -39,8 +39,8 @@ function modelPolicy(root, write, {fast = true, tools = false, precheck = false,
 }
 
 function withAdmissionCheck(config, entry) {
-    return config.replace(/^      check: (?!\{file: decisions\.py, function: baseline_admit\}).*\n/gm, '')
-        .replace(/^(      include: \[\{.*)$/gm, `$1\n      check: {file: decisions.py, function: ${entry}}`);
+    return config.replace(/^      function: verify_command\n/gm, '')
+        .replace(/^(      include: \[\{.*)$/gm, `$1\n      function: ${entry}`);
 }
 
 for (const scenario of ['pass', 'fail']) test(`Verify ${scenario === 'fail' ? 'Fail salvages only the read'
@@ -265,7 +265,7 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
         write('test_values.py', 'import time\nimport a, b\ndef test_edited():\n    time.sleep(1.5)\n    assert a.value == b.value == 2\n');
         const manifest = modelPolicy(root, write, {fast: false, tools: true});
         fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_split(data, *, policy_config, capabilities):\n    if data['resolution'] == 'accepted':\n        return {'actions': [{'intent': 'Promote'}]}\n    return {'actions': []}\n`);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('function: dispose', 'function: dispose_split')
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_split\n      history:')
             .replaceAll('max_steps: 12', 'max_steps: 1'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
@@ -324,8 +324,8 @@ def dispose_partial(data, *, policy_config, capabilities):
     return {'actions': [action${intent === 'Salvage' && !accepted ? ", {'intent': 'Discard'}" : ''}]}
 `);
         const config = fs.readFileSync(join(dir, 'policy.yaml'), 'utf8')
-            .replaceAll('function: extent', 'function: extent_partial')
-            .replaceAll('function: match_proposal', 'function: match_partial').replaceAll('function: dispose', 'function: dispose_partial');
+            .replaceAll('    extent:\n      inputs:', '    extent:\n      function: extent_partial\n      inputs:')
+            .replaceAll('function: match_proposal', 'function: match_partial').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_partial\n      history:');
         fs.writeFileSync(join(dir, 'policy.yaml'), config);
         return join(dir, 'policy.yaml');
     });
