@@ -35,11 +35,9 @@ rules:
       max_steps: 12
     effect: allow
     match:
-      function: match_proposal
       outcome: tool_output
-      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
-    dispose:
       history: {mode: transcript_tail, max_entries: 30}
-      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
+      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:
         max_batch_chars: 24000
+    dispose: dispose

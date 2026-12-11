@@ -1897,7 +1897,7 @@ impl SpeculationCoordinator {
                 _ => None,
             };
             let full = matches!(intent, DispositionIntent::Promote { .. });
-            let verdict = if meta.explicit_resolution && matches!(intent, DispositionIntent::Wait) {
+            let verdict = if matches!(intent, DispositionIntent::Wait) {
                 ValidationVerdict::Wait
             } else if (meta.explicit_resolution && partial.is_none())
                 || (matches!(intent, DispositionIntent::Discard)

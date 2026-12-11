@@ -73,7 +73,7 @@ impl ContextBuilder {
                     let max_entries = scope
                         .policy
                         .history_max_entries(scope.decision, scope.rule_name);
-                    if scope.decision == Decision::Dispose {
+                    if matches!(scope.decision, Decision::Match | Decision::Dispose) {
                         if let Some(parent) = scope.parent_branch_id {
                             let (history, observations) =
                                 dispose_authority_history(scope.tree, parent, max_entries);

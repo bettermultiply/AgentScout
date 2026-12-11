@@ -879,7 +879,7 @@ fn valid_cohort_dispose(data: &Value, result: &Value) -> bool {
         };
         let resolution = &entry["resolution"];
         if actions.is_empty() {
-            if !resolution.as_str().is_some_and(|r| ["indeterminate", "error", "extent_reached"].contains(&r)) {
+            if !resolution.as_str().is_some_and(|r| ["accepted", "indeterminate", "error", "extent_reached"].contains(&r)) {
                 return false;
             }
             continue;
