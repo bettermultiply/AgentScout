@@ -33,6 +33,7 @@ rules:
     extent:
       inputs: [context.semantic_facts]
       max_steps: 12
+    effect: allow
     match:
       function: match_proposal
       outcome: tool_output
