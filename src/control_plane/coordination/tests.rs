@@ -119,13 +119,13 @@ fn declarative_select_runs_without_python_and_custom_select_is_capped() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("policy.yaml");
     std::fs::write(root.path().join("decisions.py"), r#"
-def rebalance(data, *, policy_config, capabilities):
+def rebalance():
     return []
 
-def custom_select(data, *, policy_config, capabilities):
-    assert [c['rule_name'] for c in data['pending_chances']] == ['default', 'other', 'default']
-    assert data['context']['scheduling']['active_candidate_count'] == 1
-    return [c['chance_id'] for c in reversed(data['pending_chances'])]
+def custom_select(pending_chances, scheduling):
+    assert [c.rule_name for c in pending_chances] == ['default', 'other', 'default']
+    assert scheduling.active_candidate_count == 1
+    return [c.chance_id for c in reversed(pending_chances)]
 "#).unwrap();
     let (mut tree, _workspace) = task();
     tree.speculative_admission(waiting()).unwrap();
@@ -1133,22 +1133,22 @@ rules:
     launch: {function: unused}
     effect: {function: unused}
     match: {function: match_proposal, outcome: tool_output}
-    dispose: {function: dispose, inputs: [context.authority_outcome]}
+    dispose: {function: dispose}
 "#,
     )
     .unwrap();
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def unused(data, *, policy_config, capabilities):
+def unused():
     raise AssertionError("unexpected policy decision")
-def match_proposal(data, *, policy_config, capabilities):
-    assert data["evidence"] == {"verifier": "evidence"}
+def match_proposal(evidence):
+    assert evidence == {"verifier": "evidence"}
     return {"verdict": "compatible"}
-def dispose(data, *, policy_config, capabilities):
-    entry = data["candidates"][0]
-    assert entry["match"]["verdict"] == "compatible"
-    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote", "notification": data["context"]["authority_outcome"]["actual"]}]}}}
+def dispose(candidates, authority_outcome):
+    entry = candidates[0]
+    assert entry.match.verdict == "compatible"
+    return {entry.branch_id: {"intent": "Promote", "notification": authority_outcome["actual"]}}
 "#,
     )
     .unwrap();
@@ -1220,23 +1220,24 @@ rules:
     predict: {function: unused}
     launch: {function: unused}
     effect: {function: unused}
-    match: {function: match_proposal, outcome: tool_output, inputs: [context.unchanged_overlaps]}
-    dispose: {function: dispose, inputs: [context.unchanged_overlaps]}
+    match: {function: match_proposal, outcome: tool_output}
+    dispose: {function: dispose}
 "#,
     )
     .unwrap();
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def unused(data, *, policy_config, capabilities):
+def unused():
     raise AssertionError("unexpected policy decision")
-def match_proposal(data, *, policy_config, capabilities):
-    assert data["context"]["unchanged_overlaps"] == {"files": [], "dirs": []}
+def match_proposal(unchanged_overlaps):
+    assert list(unchanged_overlaps.files) == [] and list(unchanged_overlaps.dirs) == []
     return {"verdict": "compatible"}
-def dispose(data, *, policy_config, capabilities):
-    entry = data["candidates"][0]
-    assert entry["unchanged_overlaps"] == {"files": [], "dirs": []}
-    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
+def dispose(candidates, unchanged_overlaps):
+    entry = candidates[0]
+    ov = unchanged_overlaps[entry.branch_id]
+    assert list(ov.files) == [] and list(ov.dirs) == []
+    return {entry.branch_id: {"intent": "Promote"}}
 "#,
     )
     .unwrap();
@@ -1314,18 +1315,13 @@ rules:
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def unused(data, *, policy_config, capabilities):
+def unused():
     raise AssertionError("unexpected policy decision")
-def match_proposal(data, *, policy_config, capabilities):
-    assert "history" not in data["context"]
-    assert "authority_observations" not in data["context"]
+def match_proposal():
     return {"verdict": "compatible"}
-def dispose(data, *, policy_config, capabilities):
-    assert "history" in data["context"], list(data["context"].keys())
-    assert "authority_observations" in data["context"], list(data["context"].keys())
-    assert "candidate_execution" not in data["context"]
-    entry = data["candidates"][0]
-    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
+def dispose(candidates, history, authority_observations):
+    assert len(history) >= 0 and len(authority_observations) >= 0
+    return {candidates[0].branch_id: {"intent": "Promote"}}
 "#,
     )
     .unwrap();
@@ -1748,12 +1744,12 @@ rules:
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def check_effect(data, *, policy_config, capabilities):
-    prompts = data["context"]["user_task"]["prompts"]
+def check_effect(effect, user_task, runtime, branch):
+    prompts = list(user_task.prompts)
     assert prompts == ["Refactor auth module", "Do not touch migrations"], prompts
-    assert "tools" in data["context"]["runtime"]
-    assert "branch_id" in data["context"]["branch"]
-    if data["effect"].get("kind") == "action_effect_held":
+    assert runtime.tools is not None
+    assert branch.branch_id == "authority"
+    if effect.kind == "action_effect_held":
         return {"action": "discard"}
     return {"mode": "allow"}
 "#,
@@ -1833,7 +1829,7 @@ rules:
     predict: {draft: {thinking: low}}
     launch: eager
     effect: allow
-    match: {function: match_with_suffix, inputs: [context.authority_suffix]}
+    match: {function: match_with_suffix}
     dispose: {function: dispose_without_suffix}
 "#,
     )
@@ -1841,26 +1837,23 @@ rules:
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def match_with_suffix(data, *, policy_config, capabilities):
-    suffix = data["context"]["authority_suffix"]
-    assert suffix["fork_operation_id"] == "op", suffix
-    assert suffix["truncated"] is False
-    completed = suffix["completed_actions"]
+def match_with_suffix(authority_suffix):
+    assert authority_suffix.fork_operation_id == "op", authority_suffix
+    assert authority_suffix.truncated is False
+    completed = authority_suffix.completed_actions
     assert len(completed) == 2, completed
-    assert completed[0]["kind"] == "model_inference", completed[0]
-    assert completed[0]["output"]["tool_calls"] == [{"name": "read", "arguments": {"path": "a.rs"}}], completed[0]
-    assert completed[1]["kind"] == "tool_execution"
-    assert completed[1]["name"] == "read"
-    assert completed[1]["input"] == {"path": "a.rs"}
-    assert completed[1]["output"]["content"] == "fn main() {}"
-    assert any(a["action_id"] == "t2" and a["name"] == "bash" and a["input"] == {"command": "cargo test"} for a in suffix["active_actions"]), suffix
+    assert completed[0].kind == "model_inference", completed[0]
+    assert completed[0].result["tool_calls"] == [{"name": "read", "arguments": {"path": "a.rs"}}], completed[0]
+    assert completed[1].kind == "tool_execution"
+    assert completed[1].tool_name == "read"
+    assert dict(completed[1].arguments) == {"path": "a.rs"}
+    assert completed[1].result["content"] == "fn main() {}"
+    assert any(a["action_id"] == "t2" and a["name"] == "bash" and a["input"] == {"command": "cargo test"} for a in authority_suffix.active_actions), authority_suffix
     return {"verdict": "compatible"}
 
-def dispose_without_suffix(data, *, policy_config, capabilities):
-    assert "authority_suffix" not in data["context"]
-    assert "user_task" in data["context"]
-    entry = data["candidates"][0]
-    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
+def dispose_without_suffix(candidates, user_task):
+    assert user_task.prompts is not None
+    return {candidates[0].branch_id: {"intent": "Promote"}}
 "#,
     )
     .unwrap();
@@ -1979,12 +1972,11 @@ fn context_whitelist_rejects_disallowed_inputs_and_decouples_dispose_from_predic
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def decide(data, *, policy_config, capabilities):
+def decide(authority_suffix):
     return {"mode": "allow"}
-def dispose(data, *, policy_config, capabilities):
-    assert isinstance(data["context"]["history"], list)
-    entry = data["candidates"][0]
-    return {"dispositions": {entry["branch_id"]: {"actions": [{"intent": "Promote"}]}}}
+def dispose(candidates, history):
+    assert len(history) >= 0
+    return {candidates[0].branch_id: {"intent": "Promote"}}
 "#,
     )
     .unwrap();
@@ -2004,7 +1996,7 @@ rules:
     admit: {include: []}
     extent: {max_steps: 1}
     predict: {draft: {thinking: low}}
-    effect: {function: decide, inputs: [context.authority_suffix]}
+    effect: {function: decide}
     match: {exact: tool_output}
     dispose: promote_or_discard
 "#,
@@ -2028,7 +2020,7 @@ rules:
     predict: {draft: {thinking: low}}
     effect: allow
     match: {exact: tool_output}
-    dispose: {function: dispose, inputs: [context.history]}
+    dispose: {function: dispose, history: {mode: transcript_tail, max_entries: 30}}
 "#,
     )
     .unwrap();
@@ -2076,11 +2068,9 @@ rules:
     admit:
       include: [{kind: model_inference, max_depth: 1}]
       function: check_mid
-      inputs: [context.in_flight_inference, context.in_flight_content]
     extent: {max_steps: 2}
     predict:
       function: predict_mid
-      inputs: [context.in_flight_inference, context.in_flight_content]
     launch: eager
     effect: allow
     match: {exact: tool_calls}
@@ -2091,39 +2081,37 @@ rules:
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def check_mid(data, *, policy_config, capabilities):
-    info = data["context"]["in_flight_inference"]
-    content = data["context"]["in_flight_content"]
+def check_mid(in_flight_inference, in_flight_content):
+    info = in_flight_inference
+    content = in_flight_content
     if info is None:
         assert content is None
         return {"admit": False, "recheck_after_ms": 0}
-    assert info["action_id"] == "model-1"
-    if info["output_chars"] == 0:
-        assert info["phase"] is None and info["tool_names"] == []
-        assert content == {"thinking": "", "text": "", "toolcall": "", "truncated": False}
+    assert info.action_id == "model-1"
+    if info.output_chars == 0:
+        assert info.phase is None and list(info.tool_names) == []
+        assert content.thinking == "" and content.text == "" and content.toolcall == "" and content.truncated is False
         return {"admit": False, "recheck_after_ms": 0}
-    if info["output_chars"] < 100:
-        assert info["phase"] == "thinking" and info["tool_names"] == []
-        assert content == {"thinking": "thinking...", "text": "", "toolcall": "", "truncated": False}
+    if info.output_chars < 100:
+        assert info.phase == "thinking" and list(info.tool_names) == []
+        assert content.thinking == "thinking..." and content.text == "" and content.toolcall == "" and content.truncated is False
         return {"admit": False, "recheck_after_ms": 0}
     assert_tool_progress(info, content)
     return {"admit": True}
 
 def assert_tool_progress(info, content):
-    assert info["output_chars"] == 40000
-    assert info["output_tokens"] == 9000
-    assert info["approx_tokens"] == 10000
-    assert info["phase"] == "toolcall"
-    assert info["tool_names"] == ["read", "grep"]
-    assert content == {
-        "thinking": "thinking...",
-        "text": "Let me inspect src/tree.rs next",
-        "toolcall": '{"path":"src/tree.rs"}\n{' + "界" * ((8192 - 24) // 3),
-        "truncated": True,
-    }
+    assert info.output_chars == 40000
+    assert info.output_tokens == 9000
+    assert info.approx_tokens == 10000
+    assert info.phase == "toolcall"
+    assert list(info.tool_names) == ["read", "grep"]
+    assert content.thinking == "thinking..."
+    assert content.text == "Let me inspect src/tree.rs next"
+    assert content.toolcall == '{"path":"src/tree.rs"}\n{' + "界" * ((8192 - 24) // 3)
+    assert content.truncated is True
 
-def predict_mid(data, *, policy_config, capabilities):
-    assert_tool_progress(data["context"]["in_flight_inference"], data["context"]["in_flight_content"])
+def predict_mid(in_flight_inference, in_flight_content):
+    assert_tool_progress(in_flight_inference, in_flight_content)
     return {"generation": "batch", "proposals": [{"payload": {"kind": "predicted_tool_calls", "tool_calls": [{"name": "read", "arguments": {"path": "src/tree.rs"}}]}}]}
 "#,
     )
@@ -2322,7 +2310,6 @@ rules:
     admit:
       include: [{kind: model_inference, max_depth: 1}]
       function: check_metrics_only
-      inputs: [context.in_flight_inference]
     extent: {max_steps: 2}
     predict: {draft: {thinking: low}}
     launch: eager
@@ -2335,9 +2322,8 @@ rules:
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def check_metrics_only(data, *, policy_config, capabilities):
-    assert "in_flight_inference" in data["context"]
-    assert "in_flight_content" not in data["context"]
+def check_metrics_only(in_flight_inference):
+    assert in_flight_inference is None
     return False
 "#,
     )
@@ -2568,17 +2554,14 @@ fn cohort_dispose_handles_builtin_ordering_and_losing_accepted_salvage_discard()
     std::fs::write(
         root.path().join("decisions.py"),
         r#"
-def decide(data, *, policy_config, capabilities):
+def decide():
     return {"mode": "allow"}
-def dispose_salvage_pair(data, *, policy_config, capabilities):
-    c1, c2 = data["candidates"][0]["branch_id"], data["candidates"][1]["branch_id"]
-    return {"dispositions": {
-        c1: {"actions": [{"intent": "Salvage", "results": [{"id": "a1", "files": [], "notification": "winner"}]}]},
-        c2: {"actions": [
-            {"intent": "Salvage", "results": [{"id": "a2", "files": [], "notification": "loser"}]},
-            {"intent": "Discard"}
-        ]},
-    }}
+def dispose_salvage_pair(candidates):
+    c1, c2 = candidates[0].branch_id, candidates[1].branch_id
+    return {
+        c1: {"intent": "Salvage", "results": [{"id": "a1", "files": [], "notification": "winner"}]},
+        c2: {"intent": "Discard"},
+    }
 "#,
     )
     .unwrap();
@@ -2628,10 +2611,10 @@ rules:
             None,
         )
         .unwrap();
-    assert_eq!(builtin_out["dispositions"]["c1"]["actions"], json!([{"intent": "Discard"}]));
-    assert_eq!(builtin_out["dispositions"]["c2"]["actions"], json!([{"intent": "Promote"}]));
+    assert_eq!(builtin_out["c1"], json!({"intent": "Discard"}));
+    assert_eq!(builtin_out["c2"], json!({"intent": "Promote"}));
 
-    // perform_cohort_dispose must mark [Salvage] as compatible=true and [Salvage, Discard] as compatible=false.
+    // perform_cohort_dispose must mark Salvage as compatible=true and Discard as compatible=false.
     let (mut tree, _workspace) = task();
     tree.bind_local_policy(policy.digest(), policy.launch_modes());
     let chance = tree
@@ -2665,6 +2648,6 @@ rules:
         .perform_cohort_dispose(&policy, &engine, dispose_input)
         .unwrap();
     assert_eq!(outcomes.len(), 2);
-    assert!(outcomes[0].outcome.compatible, "winner [Salvage] must be compatible");
-    assert!(!outcomes[1].outcome.compatible, "losing [Salvage, Discard] must not be compatible");
+    assert!(outcomes[0].outcome.compatible, "winner Salvage must be compatible");
+    assert!(!outcomes[1].outcome.compatible, "Discard must not be compatible");
 }

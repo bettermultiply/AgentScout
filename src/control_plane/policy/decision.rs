@@ -332,7 +332,6 @@ impl Decision {
             Self::Dispose => &[
                 AuthoritySuffix,
                 AuthorityOutcome,
-                CandidateResults,
                 History,
                 ActionWrites,
                 ActionReads,

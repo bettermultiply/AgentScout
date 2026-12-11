@@ -5,12 +5,13 @@ files: [decisions.py]
 select:
   max_active_candidates: 1
 rebalance: false
+
 rules:
   - name: baseline_verification
     admit:
       include: [{kind: model_inference, max_depth: 1}]
       history: {mode: transcript_tail, max_entries: 64}
-      inputs: [context.action_writes]
+      function: admit
     launch: eager
     predict:
       defaults:
@@ -21,9 +22,8 @@ rules:
           affected or likely to be affected. Cover relevant test files or modules rather than a
           single narrow test case, without running the entire repository suite. Do not modify
           repository files.
-    extent:
-      inputs: [context.result_facts]
+      function: predict
+    extent: extent
     effect: effect
-    match: match_proposal
-    dispose:
-      inputs: [context.candidate_results]
+    match: indeterminate
+    dispose: dispose

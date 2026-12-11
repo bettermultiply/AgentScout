@@ -226,10 +226,27 @@ impl EffectOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "&'static str")]
+pub(super) struct IndeterminateMatch;
+
+impl TryFrom<String> for IndeterminateMatch {
+    type Error = &'static str;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        if value == "indeterminate" { Ok(Self) } else { Err("expected 'indeterminate'") }
+    }
+}
+
+impl From<IndeterminateMatch> for &'static str {
+    fn from(_: IndeterminateMatch) -> Self { "indeterminate" }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum MatchBinding {
     Exact { exact: ExactMatch },
+    Indeterminate(IndeterminateMatch),
     Python(WithPython<MatchOptions>),
 }
 
@@ -1404,22 +1421,73 @@ impl PolicyEngine {
             record_dir,
             policy_model_grant: definition.policy_model_grant,
         };
-        policy.validate()?;
         let mut slot = self.worker.lock().unwrap();
         Self::clear_worker(&mut slot)?;
         let worker = if policy.bindings().any(|(_, _, binding)| binding.python().is_some()) {
             let worker = Worker::start(&policy.manifest(false), &self.python)?;
-            let version = worker.evaluate(
+            let check = worker.evaluate(
                 json!({"check": true}),
                 Instant::now() + self.timeout,
                 &mut |_, _| Err(invalid("Policy capability denied")),
                 None,
             )?;
-            policy.python = version.as_str().ok_or_else(|| invalid("invalid Python identity"))?.into();
+            let version = check["version"].as_str().ok_or_else(|| invalid("invalid Python identity"))?;
+            policy.python = version.into();
+            let signatures: BTreeMap<String, Vec<String>> = serde_json::from_value(check["signatures"].clone())
+                .map_err(|_| invalid("invalid Policy signature metadata"))?;
+            let apply_sig = |route: &str, decision: Decision, python: &mut PythonBinding| -> io::Result<()> {
+                let params = signatures.get(route).ok_or_else(|| invalid(format!("missing signature for {route}")))?;
+                for param in params {
+                    if param == "history" && python.history.is_none() {
+                        return Err(invalid(format!(
+                            "{route} declares 'history' parameter without explicit history: {{mode, max_entries}} in policy.yaml"
+                        )));
+                    }
+                    if let Some(field) = ContextField::from_key(param)
+                        && decision.allows_optional_field(field)
+                    {
+                        let path = field.input_path().to_owned();
+                        if !python.inputs.contains(&path) {
+                            python.inputs.push(path);
+                        }
+                    }
+                }
+                Ok(())
+            };
+            for (&decision, binding) in &mut policy.decisions {
+                if let Some(python) = binding.python_mut() {
+                    apply_sig(&decision.route(None), decision, python)?;
+                }
+            }
+            for rule in &mut policy.rules {
+                let name = rule.name.clone();
+                for (&decision, binding) in &mut rule.decisions {
+                    if let Some(python) = binding.python_mut() {
+                        apply_sig(&decision.route(Some(&name)), decision, python)?;
+                    }
+                }
+            }
+            for binding in policy.decisions.values().chain(policy.rules.iter().flat_map(|r| r.decisions.values())) {
+                for input in binding.inputs() {
+                    let metric = match ContextField::parse_input(input) {
+                        Some(ContextField::ActionCounts) => Some(PolicyMetric::ActionCounts),
+                        Some(ContextField::ActionWrites) => Some(PolicyMetric::ActionWrites),
+                        Some(ContextField::ActionReads) => Some(PolicyMetric::ActionReads),
+                        Some(ContextField::ActionNetAccesses) => Some(PolicyMetric::ActionNetAccesses),
+                        Some(ContextField::ToolLatency) => Some(PolicyMetric::ToolLatency),
+                        Some(ContextField::InferenceLoad) => Some(PolicyMetric::InferenceLoad),
+                        _ => None,
+                    };
+                    if let Some(m) = metric && !policy.metrics.contains(&m) {
+                        policy.metrics.push(m);
+                    }
+                }
+            }
             Some(worker)
         } else {
             None
         };
+        policy.validate()?;
         policy.digest = policy.content_digest()?;
         *slot = worker.map(|worker| (policy.digest.clone(), Arc::new(worker)));
         Ok(policy)
@@ -1546,6 +1614,7 @@ fn is_builtin_impl(decision: Decision, value: &Value) -> bool {
         (Decision::Rebalance, Value::Bool(false)) => true,
         (Decision::Launch, Value::String(s)) => matches!(s.as_str(), "eager" | "lazy" | "absent"),
         (Decision::Predict, Value::Object(m)) => m.contains_key("draft"),
+        (Decision::Match, Value::String(s)) => s == "indeterminate",
         (Decision::Match, Value::Object(m)) => m.contains_key("exact"),
         (Decision::Dispose, Value::String(s)) => s == "promote_or_discard",
         (Decision::Dispose, Value::Object(m)) => m.contains_key("mode"),

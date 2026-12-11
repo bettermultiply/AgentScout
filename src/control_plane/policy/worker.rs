@@ -96,13 +96,13 @@ impl Worker {
     }
 
     fn send(&self, value: &Value) -> io::Result<()> {
-        let mut bytes = serde_json::to_vec(value)?;
-        bytes.push(b'\n');
+        let bytes = serde_json::to_vec(value)?;
         if bytes.len() > MAX_MESSAGE_BYTES {
             return Err(invalid("Policy message exceeds size limit"));
         }
+        let header = (bytes.len() as u32).to_be_bytes();
         let mut pipe = self.pipe.lock().unwrap();
-        if let Err(error) = pipe.write_all(&bytes) {
+        if let Err(error) = pipe.write_all(&header).and_then(|()| pipe.write_all(&bytes)) {
             let _ = pipe.shutdown(std::net::Shutdown::Both);
             return Err(error);
         }

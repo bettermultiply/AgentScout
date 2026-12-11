@@ -17,7 +17,6 @@ rules:
     launch: eager
     predict:
       function: predict_tool_runahead
-      history: {mode: transcript_tail, max_entries: 64}
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
@@ -28,7 +27,6 @@ rules:
         chain_depth: 3
     extent:
       function: extent_runahead
-      inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
       policy_config:
         chain_depth: 3
@@ -36,10 +34,8 @@ rules:
     match:
       function: match_runahead
       outcome: tool_output
-      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
     dispose:
       function: dispose_runahead
-      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:
         chain_depth: 3
         partial_acceptance: false
@@ -49,7 +45,6 @@ rules:
     launch: eager
     predict:
       function: predict_model_action
-      history: {mode: transcript_tail, max_entries: 64}
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
@@ -60,7 +55,6 @@ rules:
         chain_depth: 3
     extent:
       function: extent_runahead
-      inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
       policy_config:
         chain_depth: 3
@@ -68,10 +62,8 @@ rules:
     match:
       function: match_runahead
       outcome: tool_output
-      inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
     dispose:
       function: dispose_runahead
-      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:
         chain_depth: 3
         partial_acceptance: false

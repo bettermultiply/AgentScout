@@ -1,141 +1,89 @@
 """Standalone baseline verification policy."""
 
-from ascout_policy import coding_verification as _cv
-from ascout_policy.protocol import PredictBatch, Proposal, Provenance
+import ascout_policy as ap
+from ascout_policy.guards import check_workspace_effect, is_scratch_write
 from ascout_policy.verification import is_verification_command
 
-_SCRATCH_DIRS = frozenset({'.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache'})
 
-
-def _is_scratch_write(path: str) -> bool:
+def _is_completed_verification(item: ap.ToolRecord) -> bool:
     return (
-        path == '/tmp'
-        or path.startswith('/tmp/')
-        or any(part in _SCRATCH_DIRS for part in path.split('/'))
+        item.tool_name == 'bash'
+        and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
+        and is_verification_command(item.arguments.get('command'))
     )
 
 
-def _has_non_scratch_edit(history, action_writes) -> bool:
-    writes_by_action = {
-        item['action_id']: (item.get('paths') or (), bool(item.get('truncated')))
-        for item in (action_writes or {}).get('by_action') or []
-        if isinstance(item, dict) and item.get('action_id')
-    }
-    for entry in reversed(history or []):
-        tool = entry.get('tool_name')
-        record = writes_by_action.get(entry.get('action_id'))
+def _has_non_scratch_edit(history: ap.History, action_writes: ap.ActionWrites) -> bool:
+    writes_by_action = {w.action_id: w for w in action_writes.by_action}
+    for entry in reversed(history):
+        record = writes_by_action.get(entry.action_id)
         if record is not None:
-            paths, truncated = record
-            if any(not _is_scratch_write(p) for p in paths) or (truncated and tool in ('edit', 'write')):
+            if any(not is_scratch_write(p) for p in record.paths) or (
+                record.truncated and entry.tool_name in ('edit', 'write')
+            ):
                 return True
-        elif tool in ('edit', 'write') and entry.get('status') == 'succeeded':
-            if not _is_scratch_write((entry.get('arguments') or {}).get('path') or ''):
+        elif entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED:
+            if not is_scratch_write(str(entry.arguments.get('path') or '')):
                 return True
     return False
 
 
-def _has_prior_verification(history) -> bool:
-    return any(
-        entry.get('tool_name') == 'bash'
-        and entry.get('status') in ('succeeded', 'failed')
-        and is_verification_command((entry.get('arguments') or {}).get('command'))
-        for entry in (history or [])
-    )
-
-
-def admit(data, *, policy_config, capabilities):
-    context = data['context']
-    if context['policy_state'].get('baseline_started'):
+def admit(policy_state: ap.PolicyState, history: ap.History, action_writes: ap.ActionWrites) -> bool:
+    if policy_state.get('baseline_started'):
         return False
-    history = context.get('history') or []
-    if _has_prior_verification(history):
+    if any(_is_completed_verification(entry) for entry in history):
         return False
-    return _has_non_scratch_edit(history, context.get('action_writes'))
+    return _has_non_scratch_edit(history, action_writes)
 
 
-def predict(data, *, policy_config, capabilities):
-    return {
-        'result': PredictBatch([
-            Proposal(
-                base_chance_id='initial',
-                provenance=Provenance(source='rule', label='baseline_verification'),
-            )
-        ]).to_dict(),
-        'policy_state_patch': {'baseline_started': True},
-    }
+def predict() -> ap.WithState[ap.PredictBatch]:
+    batch = ap.PredictBatch([
+        ap.Proposal(
+            base_chance_id='initial',
+            provenance=ap.Provenance(source='rule', label='baseline_verification'),
+        )
+    ])
+    return ap.WithState(batch, {'baseline_started': True})
 
 
-def extent(data, *, policy_config, capabilities):
-    if data['progress']['phase'] != 'model_inference':
-        return 'continue'
-    completed = data['context']['result_facts']['completed_tools']
-    if any(
-        item.get('tool_name') == 'bash'
-        and item.get('status') in ('succeeded', 'failed')
-        and is_verification_command((item.get('arguments') or {}).get('command'))
-        for item in completed
-    ):
-        return 'stop'
-    return 'continue'
+def extent(progress: ap.Progress, result_facts: ap.ResultFacts) -> ap.Extent:
+    if progress.phase is not ap.Phase.MODEL_INFERENCE:
+        return ap.Extent.CONTINUE
+    if any(_is_completed_verification(item) for item in result_facts.completed_tools):
+        return ap.Extent.STOP
+    return ap.Extent.CONTINUE
 
 
-def effect(data, *, policy_config, capabilities):
-    if data['effect'].get('tool') in ('edit', 'write'):
-        return {'mode': 'deny', 'reason': 'readonly_baseline_verification'}
-    return _cv.effect(data, policy_config=policy_config, capabilities=capabilities)
+def effect(effect: ap.EffectAction) -> ap.Effect:
+    if effect.tool in ('edit', 'write'):
+        return ap.Effect.deny('readonly_baseline_verification')
+    return check_workspace_effect(effect)
 
 
-def match_proposal(data, *, policy_config, capabilities):
-    return {'verdict': 'indeterminate'}
-
-
-def _is_finished(entry) -> bool:
-    if entry['resolution'] in ('preempted', 'extent_reached', 'task_finished'):
-        return True
-    branch = (entry.get('candidate') or {}).get('branch') or {}
-    return (
-        branch.get('status') in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished', 'failed')
-        or (branch.get('execution_state') or {}).get('turn_active') is False
-    )
-
-
-def dispose(data, *, policy_config, capabilities):
-    context = data['context']
-    dispositions = {}
-    for entry in data['candidates']:
-        bid = entry['branch_id']
-        if not _is_finished(entry):
-            dispositions[bid] = {'actions': [{'intent': 'Yield', 'results': []}]}
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    by_branch: dict[str, ap.Disposition] = {}
+    for cand in candidates:
+        if not cand.is_finished:
+            by_branch[cand.branch_id] = ap.Yield()
             continue
 
-        results = entry.get('candidate_results') or context.get('candidate_results') or []
         bash_results = [
-            item for item in results
-            if item.get('tool_name') == 'bash' and item.get('status') in ('succeeded', 'failed')
+            item for item in cand.candidate_results
+            if item.tool_name == 'bash'
+            and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
         ]
-        selected = [
-            item for item in bash_results
-            if is_verification_command((item.get('arguments') or {}).get('command'))
-        ] or bash_results
+        selected = [item for item in bash_results if _is_completed_verification(item)] or bash_results
         if not selected:
-            dispositions[bid] = {'actions': [{'intent': 'Discard'}]}
+            by_branch[cand.branch_id] = ap.Discard()
             continue
 
         sections = ['Initial baseline verification (unmodified initial-repository snapshot):']
         for item in selected:
-            cmd = (item.get('arguments') or {}).get('command', '')
-            out = item.get('result') or {}
-            code = out.get('exit_code', (out.get('details') or {}).get('exitCode'))
-            text = _cv._render_baseline_output(out.get('content'))
-            sections.append(f"Command: {cmd}\nExit code: {code}\nOutput:\n{text}")
-        dispositions[bid] = {
-            'actions': [
-                {'intent': 'Salvage', 'results': [{
-                    'id': selected[0]['action_id'],
-                    'notification': '\n\n'.join(sections),
-                    'files': [],
-                }]},
-                {'intent': 'Discard'},
-            ]
-        }
-    return {'dispositions': dispositions}
+            cmd = str(item.arguments.get('command') or '')
+            sections.append(
+                f"Command: {cmd}\nExit code: {item.exit_code}\nOutput:\n{item.output_text}"
+            )
+        by_branch[cand.branch_id] = ap.Salvage(
+            results=[ap.DeliveredResult(id=selected[0].action_id, notification='\n\n'.join(sections))],
+        )
+    return ap.Dispose(by_branch)

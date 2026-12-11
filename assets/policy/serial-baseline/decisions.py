@@ -1,13 +1,15 @@
 """Keep all operations on the authority branch for serial measurements."""
 
-
-def predict(data, *, policy_config, capabilities):
-    return {'abstain': True, 'reason': 'serial_baseline'}
+import ascout_policy as ap
 
 
-def match_proposal(data, *, policy_config, capabilities):
-    return {'verdict': 'indeterminate'}
+def predict() -> ap.Abstain:
+    return ap.Abstain(reason='serial_baseline')
 
 
-def dispose(data, *, policy_config, capabilities):
-    return {'dispositions': {entry['branch_id']: {'actions': []} for entry in data['candidates']}}
+def match_proposal() -> ap.Match:
+    return ap.Match.indeterminate()
+
+
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    return ap.Dispose({cand.branch_id: ap.Wait() for cand in candidates})

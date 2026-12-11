@@ -1,5 +1,6 @@
 
 mod compile;
+mod contract;
 mod decision;
 mod engine;
 mod record;

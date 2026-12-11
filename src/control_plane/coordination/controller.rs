@@ -1684,7 +1684,6 @@ impl SpeculationCoordinator {
             candidate_id: None,
         });
         let active_fields = policy.active_context_fields(Decision::Dispose, rule_name);
-        let want_results = active_fields.contains(&crate::control_plane::policy::ContextField::CandidateResults);
         let want_writes = active_fields.contains(&crate::control_plane::policy::ContextField::ActionWrites);
         let want_reads = active_fields.contains(&crate::control_plane::policy::ContextField::ActionReads);
         let want_overlaps = active_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
@@ -1749,6 +1748,16 @@ impl SpeculationCoordinator {
                 })
                 .to_owned();
 
+            let is_finished = matches!(
+                explicit_resolution.as_deref(),
+                Some("preempted" | "extent_reached" | "task_finished")
+            ) || matches!(
+                branch.status,
+                BranchStatus::Blocked(
+                    crate::control_plane::gateway::agent::protocol::BlockedReason::ExtentReached
+                        | crate::control_plane::gateway::agent::protocol::BlockedReason::EffectGate
+                ) | BranchStatus::Finished
+            ) || !branch.execution_state.turn_active;
             let mut entry = json!({
                 "branch_id": candidate_id,
                 "operation_id": operation_id,
@@ -1756,14 +1765,11 @@ impl SpeculationCoordinator {
                 "resolution": resolution,
                 "match": match_json,
                 "yielded": branch.yielded,
+                "is_finished": is_finished,
                 "candidate": candidate_facts,
+                "candidate_results": super::context::extract_candidate_results(tree, candidate_id, parent),
                 "usage": branch.usage_totals,
             });
-            if want_results {
-                entry["candidate_results"] = Value::Array(
-                    super::context::extract_candidate_results(tree, candidate_id, parent),
-                );
-            }
             if want_writes {
                 entry["action_writes"] = branch.progress.action_writes_json();
             }
@@ -1853,26 +1859,23 @@ impl SpeculationCoordinator {
             .and_then(|duration| u64::try_from(duration.as_millis()).ok());
         let builtin_dispose = policy.builtin_dispose(dispose.rule_name.as_deref());
         let disposition = self.evaluate(engine, policy, &mut dispose)?;
-        let dispositions = disposition["dispositions"]
+        let dispositions = disposition
             .as_object()
-            .ok_or("dispose output is missing dispositions map")?;
+            .ok_or("dispose output must be a branch disposition map")?;
         let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
+        let has_promote = dispositions
+            .values()
+            .any(|action| action["intent"].as_str() == Some("Promote"));
 
         let mut outcomes = Vec::with_capacity(candidates.len());
         for meta in candidates {
-            let branch_disp = dispositions
+            let action = dispositions
                 .get(&meta.branch_id)
                 .ok_or_else(|| format!("dispose output missing candidate {}", meta.branch_id))?;
-            let actions = branch_disp["actions"]
-                .as_array()
-                .ok_or_else(|| format!("dispose actions missing for candidate {}", meta.branch_id))?;
-            let action = actions.first().unwrap_or(&Value::Null);
-            let discard_follows = actions
-                .get(1)
-                .and_then(|next| next["intent"].as_str())
-                == Some("Discard");
             let notification = action["notification"].as_str().map(str::to_owned);
-            let accepted = meta.resolution == "accepted" && !discard_follows;
+            let intent_name = action["intent"].as_str();
+            let accepted = meta.resolution == "accepted"
+                && (intent_name == Some("Promote") || (!has_promote && intent_name == Some("Salvage")));
             let intent = match action["intent"].as_str() {
                 Some("Promote") => DispositionIntent::Promote { notification },
                 Some(intent @ ("Salvage" | "Yield")) => {
@@ -1982,9 +1985,21 @@ pub(super) fn candidate_results(
     let mut candidate_results: Vec<_> = completed
         .into_iter()
         .map(|fact| {
-            let mut entry = json!({"action_id": fact.action_id, "timestamp_ms": fact.timestamp_ms,
-                "action_kind": fact.action_kind, "started_at_ms": fact.started_at_ms,
-                "status": fact.status, "result": fact.result, "evidence": fact.evidence});
+            let result = fact.result.as_ref().unwrap_or(&Value::Null);
+            let output_text = crate::control_plane::extract_output_text(
+                result.get("content").unwrap_or(&result["payload"]),
+            );
+            let mut entry = json!({
+                "action_id": fact.action_id,
+                "timestamp_ms": fact.timestamp_ms,
+                "action_kind": fact.action_kind,
+                "started_at_ms": fact.started_at_ms,
+                "status": fact.status,
+                "exit_code": crate::control_plane::action_exit_code(result),
+                "output_text": output_text,
+                "result": fact.result,
+                "evidence": fact.evidence,
+            });
             for key in ["tool_name", "arguments", "details"] {
                 if let Some(value) = fact.result.as_ref().and_then(|result| result.get(key)) {
                     entry[key] = value.clone();
@@ -1997,7 +2012,10 @@ pub(super) fn candidate_results(
         candidate_results.extend(candidate_execution
             .iter()
             .filter(|entry| entry["role"] == "assistant" && entry["stopReason"] == "stop")
-            .map(|entry| json!({"result": entry["content"]})));
+            .map(|entry| json!({
+                "result": entry["content"],
+                "output_text": crate::control_plane::extract_output_text(&entry["content"]),
+            })));
     }
     candidate_results
 }
@@ -2124,12 +2142,27 @@ fn resolve_partial_acceptance(
     Ok(PartialDisposition { results, reuse, model_output })
 }
 
+fn branch_status_fields(
+    status: BranchStatus,
+) -> (&'static str, Option<crate::control_plane::gateway::agent::protocol::BlockedReason>) {
+    match status {
+        BranchStatus::Running => ("running", None),
+        BranchStatus::Blocked(reason) => ("blocked", Some(reason)),
+        BranchStatus::Finished => ("finished", None),
+        BranchStatus::Promoting => ("promoting", None),
+        BranchStatus::Promoted => ("promoted", None),
+        BranchStatus::Discarded => ("discarded", None),
+    }
+}
+
 pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {
     let chance = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id));
+    let (status, blocked_reason) = branch_status_fields(branch.status);
     json!({
         "branch_id": branch.branch_id,
         "chance_id": branch.chance_id,
-        "status": branch.status,
+        "status": status,
+        "blocked_reason": blocked_reason,
         "speculation_kind": chance.and_then(|chance| chance.speculation_kind),
         "proposal_provenance": tree.branch_proposal(&branch.branch_id).and_then(|proposal| proposal.provenance.as_ref()),
         "yielded": branch.yielded,
@@ -2271,7 +2304,8 @@ pub(super) fn recent_completed_actions(
             "tool_name": result["tool_name"].as_str().map(summary),
             "arguments": result.get("arguments"), "is_error": result.get("is_error"),
             "exit_code": crate::control_plane::action_exit_code(result),
-            "content": content(result.get("content").unwrap_or(&result["payload"]))})
+            "output_text": crate::control_plane::extract_output_text(result.get("content").unwrap_or(&result["payload"])),
+            "content": crate::control_plane::extract_output_text(result.get("content").unwrap_or(&result["payload"]))})
     }).collect()
 }
 
@@ -2320,8 +2354,17 @@ fn match_facts(
         .and_then(|branch| branch.chance_id.as_ref())
         .and_then(|id| tree.chances.get(id))
         .and_then(|chance| chance.speculation_kind);
+    let branch_view = branch.map(|record| {
+        let mut value = json!(record);
+        let (status, blocked_reason) = branch_status_fields(record.status);
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("status".into(), json!(status));
+            obj.insert("blocked_reason".into(), json!(blocked_reason));
+        }
+        value
+    });
     json!({
-        "branch": branch,
+        "branch": branch_view,
         "yielded": branch.is_some_and(|branch| branch.yielded),
         "yielded_action_ids": branch.map(|branch| &branch.yielded_action_ids),
         "reused_source_actions": branch.map(|branch| &branch.reused_source_actions),

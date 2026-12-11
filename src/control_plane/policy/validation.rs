@@ -508,8 +508,7 @@ pub(super) fn validate_data(
         let per_candidate = decision == Decision::Dispose
             && matches!(
                 field,
-                ContextField::CandidateResults
-                    | ContextField::ActionWrites
+                ContextField::ActionWrites
                     | ContextField::ActionReads
                     | ContextField::UnchangedOverlaps
             );
@@ -705,326 +704,15 @@ pub(super) fn evaluation_result<'a>(data: &Value, output: &'a mut Value) -> io::
 }
 
 pub(super) fn validate_result(decision: Decision, data: &Value, result: &Value) -> io::Result<()> {
-    let valid = match decision {
-        Decision::OnTaskEnd => result.is_null() || result.is_object(),
-        Decision::AdmitCheck => {
-            result.is_boolean()
-                || result.as_object().is_some_and(|fields| {
-                    let Some(admitted) = fields.get("admit").and_then(Value::as_bool) else {
-                        return false;
-                    };
-                    let recheck = fields.get("recheck_after_ms").filter(|v| !v.is_null());
-                    let split = fields.get("split").filter(|v| !v.is_null());
-                    let recheck_ok = recheck
-                        .is_none_or(|v| !admitted && split.is_none() && v.as_u64().is_some());
-                    let split_ok = split.is_none_or(|v| {
-                        !admitted
-                            && v.as_object().is_some_and(|s| {
-                                s.len() == 1
-                                    && s.get("segments").and_then(Value::as_array).is_some_and(
-                                        |segments| {
-                                            segments.len() >= 2
-                                                && segments.iter().enumerate().all(|(idx, seg)| {
-                                                    seg.as_object().is_some_and(|obj| {
-                                                        let cmd_ok = obj
-                                                            .get("command")
-                                                            .and_then(Value::as_str)
-                                                            .is_some_and(|c| !c.trim().is_empty());
-                                                        let op_val = obj.get("op");
-                                                        let op_ok = if idx == 0 {
-                                                            op_val.is_none_or(Value::is_null)
-                                                        } else {
-                                                            op_val.and_then(Value::as_str).is_some_and(
-                                                                |op| matches!(op, "&&" | "||" | ";" | "\n"),
-                                                            )
-                                                        };
-                                                        let expected_len = 1
-                                                            + usize::from(obj.contains_key("op"));
-                                                        cmd_ok && op_ok && obj.len() == expected_len
-                                                    })
-                                                })
-                                        },
-                                    )
-                            })
-                    });
-                    let allowed_len = 1
-                        + usize::from(fields.contains_key("recheck_after_ms"))
-                        + usize::from(fields.contains_key("split"));
-                    recheck_ok && split_ok && fields.len() == allowed_len
-                })
-        }
-        Decision::Launch => result.is_boolean(),
-        Decision::Extent => result
-            .as_str()
-            .is_some_and(|v| ["stop", "continue"].contains(&v)),
-        Decision::Select => {
-            let candidates = ids(&data["pending_chances"], "chance_id")?;
-            let selected = result
-                .as_array()
-                .ok_or_else(|| invalid("select must return an array"))?;
-            let mut seen = BTreeSet::new();
-            selected.iter().all(|v| {
-                v.as_str()
-                    .is_some_and(|id| candidates.contains(id) && seen.insert(id))
-            })
-        }
-        Decision::Rebalance => {
-            let mut candidates = ids(&data["active"], "branch_id")?;
-            candidates.extend(ids(&data["paused"], "branch_id")?);
-            let actions = result
-                .as_array()
-                .ok_or_else(|| invalid("rebalance must return an array"))?;
-            let mut seen = BTreeSet::new();
-            actions.iter().all(|v| {
-                v.as_object().is_some_and(|m| m.len() == 2)
-                    && v["branch_id"]
-                        .as_str()
-                        .is_some_and(|id| candidates.contains(id) && seen.insert(id))
-                    && v["action"]
-                        .as_str()
-                        .is_some_and(|a| ["pause", "resume", "preempt"].contains(&a))
-            })
-        }
-        Decision::Predict => {
-            (result["generation"] == "batch"
-                    && result.as_object().is_some_and(|m| m.keys().all(|key| {
-                        ["generation", "proposals"].contains(&key.as_str())
-                    }))
-                    && result["proposals"].as_array().is_some_and(|items| {
-                        !items.is_empty() && items.iter().all(|proposal| valid_proposal(proposal, true))
-                    }))
-                || (result["abstain"] == true && result.as_object().is_some_and(|m| {
-                    m.keys().all(|k| ["abstain", "reason"].contains(&k.as_str()))
-                        && result.get("reason").is_none_or(Value::is_string)
-                }))
-        }
-        Decision::Effect => {
-            if data["effect"]["kind"] == "action_effect_held" {
-                return require(serde_json::from_value::<crate::control_plane::gateway::agent::protocol::ActionEffectResolution>(result.clone()).is_ok(), "invalid action effect resolution");
-            }
-            result.as_object().is_some_and(|m| m.keys().all(|k| ["mode", "reason"].contains(&k.as_str())))
-                && result.get("reason").is_none_or(Value::is_string)
-                && result["mode"].as_str().is_some_and(|s| {
-                    ["block", "deny", "allow", "default", "stage", "simulate"].contains(&s)
-                })
-        }
-        Decision::Match => {
-            let facts_valid = data["context"].as_object().is_some_and(|context| {
-                ["operation_id", "authority", "candidate"]
-                    .iter()
-                    .all(|key| context.get(*key).is_some())
-            });
-            facts_valid
-                && result
-                    .as_object()
-                    .is_some_and(|m| m.keys().all(|k| ["verdict", "details"].contains(&k.as_str())))
-                && result["verdict"].as_str().is_some_and(|v| {
-                    ["compatible", "incompatible", "indeterminate", "error"].contains(&v)
-                })
-                && result.get("details").is_none_or(Value::is_object)
-        }
-        Decision::Dispose => valid_cohort_dispose(data, result),
-    };
-    require(
-        valid,
-        &format!(
-            "invalid or currently unsupported {} result",
-            decision.as_str()
-        ),
-    )
-}
-fn notification_only_partial(action: &Value) -> bool {
-    action.get("reuse_tool_result").is_none()
-        && action.get("model_output").is_none()
-        && action.get("results").and_then(Value::as_array).is_some_and(|results| {
-            results.iter().all(|item| {
-                item.get("files")
-                    .and_then(Value::as_array)
-                    .is_none_or(Vec::is_empty)
-            })
-        })
+    super::contract::validate_decision_result(decision, data, result)
 }
 
-fn valid_cohort_dispose(data: &Value, result: &Value) -> bool {
-    let Some(candidates) = data["candidates"].as_array() else {
-        return false;
-    };
-    let Some(root) = result.as_object() else {
-        return false;
-    };
-    if root.len() != 1 {
-        return false;
-    }
-    let Some(dispositions) = root.get("dispositions").and_then(Value::as_object) else {
-        return false;
-    };
-    if dispositions.len() != candidates.len() {
-        return false;
-    }
-    let discard = json_discard();
-    let mut winners = 0usize;
-    let mut has_promote = false;
-    for entry in candidates {
-        let Some(branch_id) = entry["branch_id"].as_str() else {
-            return false;
-        };
-        let Some(disp) = dispositions.get(branch_id).and_then(Value::as_object) else {
-            return false;
-        };
-        if disp.len() != 1 {
-            return false;
-        }
-        let Some(actions) = disp.get("actions").and_then(Value::as_array) else {
-            return false;
-        };
-        let resolution = &entry["resolution"];
-        if actions.is_empty() {
-            if !resolution.as_str().is_some_and(|r| ["indeterminate", "error", "extent_reached"].contains(&r)) {
-                return false;
-            }
-            continue;
-        }
-        let first = &actions[0];
-        let ok = match first["intent"].as_str() {
-            Some("Promote") => {
-                winners += 1;
-                has_promote = true;
-                resolution == "accepted"
-                    && actions.len() == 1
-                    && first.as_object().unwrap().keys().all(|k| ["intent", "notification"].contains(&k.as_str()))
-                    && first.get("notification").is_none_or(nonblank)
-            }
-            Some("Salvage") => {
-                let winner = resolution == "accepted" && actions.len() == 1;
-                if winner {
-                    winners += 1;
-                }
-                valid_partial(first) && (winner || actions.get(1..) == Some(std::slice::from_ref(&discard)))
-            }
-            Some("Yield") => actions.len() == 1 && valid_partial(first),
-            Some("Discard") => actions == std::slice::from_ref(&discard),
-            _ => false,
-        };
-        if !ok {
-            return false;
-        }
-    }
-    if winners > 1 {
-        return false;
-    }
-    if has_promote {
-        for entry in candidates {
-            let branch_id = entry["branch_id"].as_str().unwrap();
-            let actions = dispositions[branch_id]["actions"].as_array().unwrap();
-            let Some(first) = actions.first() else {
-                return false;
-            };
-            match first["intent"].as_str() {
-                Some("Promote") | Some("Discard") => {}
-                Some("Salvage") => {
-                    if actions.get(1..) != Some(std::slice::from_ref(&discard)) || !notification_only_partial(first) {
-                        return false;
-                    }
-                }
-                _ => return false,
-            }
-        }
-    }
-    true
+pub(super) fn valid_proposal(value: &Value, nullable: bool) -> bool {
+    super::contract::validate_proposal_value(value, nullable)
 }
 
-fn json_discard() -> Value {
-    serde_json::json!({"intent": "Discard"})
-}
-
-fn nonblank(value: &Value) -> bool {
-    value.as_str().is_some_and(|text| !text.trim().is_empty())
-}
-
-fn valid_proposal(value: &Value, nullable: bool) -> bool {
-    value.as_object().is_some_and(|fields| fields.keys().all(|key|
-        ["payload", "provenance", "model", "thinking", "candidate_guidance", "base_chance_id"].contains(&key.as_str())))
-        && value.get("payload").map_or_else(|| ["model", "thinking", "candidate_guidance"].iter().any(|key| value.get(*key).is_some()), |payload| !payload.is_null())
-        && value.get("base_chance_id").is_none_or(nonblank)
-        && value.get("provenance").is_none_or(|provenance| {
-            provenance.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| match key.as_str() {
-                "source" | "label" => nonblank(value),
-                "confidence" => value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n)),
-                "extra" => value.is_object(),
-                _ => false,
-            }))
-        })
-        && valid_candidate_fields(value, nullable)
-}
-
-fn valid_candidate_fields(value: &Value, nullable: bool) -> bool {
-    let valid_text = |text: &Value| (nullable && text.is_null()) || nonblank(text);
-    value.get("model").is_none_or(valid_text)
-        && value.get("thinking").is_none_or(valid_text)
-        && value.get("candidate_guidance").is_none_or(valid_text)
-}
-
-fn valid_partial(action: &Value) -> bool {
-    let fields = action.as_object().unwrap();
-    if let Some(reuse) = action.get("reuse_tool_result") {
-        let mut targets = BTreeSet::new();
-        if !reuse.as_array().is_some_and(|mappings| {
-            !mappings.is_empty() && mappings.iter().all(|mapping| {
-                nonblank(&mapping["source_action_id"])
-                    && mapping["target_action_id"].as_str().is_some_and(|id| !id.trim().is_empty() && targets.insert(id))
-                    && mapping.as_object().is_some_and(|fields| match fields.len() {
-                        2 => true,
-                        4 => mapping["arguments"].is_object()
-                            && matches!(mapping["output_position"].as_str(), Some("before" | "after")),
-                        _ => false,
-                    })
-            })
-        }) {
-            return false;
-        }
-    }
-    if let Some(model_output) = action.get("model_output")
-        && (action["intent"] != "Salvage"
-            || action.get("reuse_tool_result").is_some()
-            || !valid_model_output(model_output))
-    {
-        return false;
-    }
-    if !fields.keys().all(|key| ["intent", "results", "reuse_tool_result", "model_output"].contains(&key.as_str())) {
-        return false;
-    }
-    let has_handoff = action.get("reuse_tool_result").is_some() || action.get("model_output").is_some();
-    if let Some(results) = action["results"].as_array() {
-        return (results.is_empty() && (action["intent"] == "Yield" || has_handoff)
-            || results.iter().map(|result| {
-                serde_json::from_value(serde_json::json!({"id":result["id"], "files":result.get("files").cloned().unwrap_or_else(|| serde_json::json!([]))}))
-            }).collect::<Result<Vec<_>, _>>().is_ok_and(|results|
-                crate::protocol::contract::PartSelection::valid_results(&results)))
-            && results.iter().all(|result| {
-                result.as_object().is_some_and(|fields| fields.keys().all(|key| ["id", "files", "notification"].contains(&key.as_str())))
-                    && nonblank(&result["notification"])
-            });
-    }
-    action.get("results").is_none() && has_handoff
-}
-
-fn valid_model_output(value: &Value) -> bool {
-    let Some(fields) = value.as_object() else { return false };
-    match value["kind"].as_str() {
-        Some("tool_calls") => {
-            fields.len() == 2
-                && value["tool_calls"].as_array().is_some_and(|calls| {
-                    !calls.is_empty()
-                        && calls.iter().all(|call| {
-                            call.as_object().is_some_and(|fields| fields.len() == 2)
-                                && nonblank(&call["name"])
-                                && call["arguments"].is_object()
-                        })
-                })
-        }
-        Some("text") => fields.len() == 2 && nonblank(&value["text"]),
-        _ => false,
-    }
+pub(super) fn valid_candidate_fields(value: &Value, nullable: bool) -> bool {
+    super::contract::validate_candidate_fields_value(value, nullable)
 }
 
 pub(super) fn ids(value: &Value, key: &str) -> io::Result<BTreeSet<String>> {
@@ -1103,28 +791,6 @@ items:
     }
 
     #[test]
-    fn valid_partial_accepts_model_output_only_for_salvage_without_tool_reuse() {
-        let tool_calls = json!({"kind": "tool_calls", "tool_calls": [{"name": "read", "arguments": {"path": "a.rs"}}]});
-        let text = json!({"kind": "text", "text": "Done."});
-        assert!(super::valid_partial(&json!({"intent": "Salvage", "results": [], "model_output": tool_calls})));
-        assert!(super::valid_partial(&json!({"intent": "Salvage", "model_output": text})));
-        assert!(super::valid_partial(&json!({
-            "intent": "Salvage",
-            "results": [{"id": "step-1", "files": [], "notification": "kept"}],
-            "model_output": tool_calls
-        })));
-        assert!(!super::valid_partial(&json!({"intent": "Yield", "results": [], "model_output": text})));
-        assert!(!super::valid_partial(&json!({
-            "intent": "Salvage",
-            "reuse_tool_result": [{"source_action_id": "s", "target_action_id": "t"}],
-            "model_output": text
-        })));
-        assert!(!super::valid_partial(&json!({"intent": "Salvage", "model_output": {"kind": "tool_calls", "tool_calls": []}})));
-        assert!(!super::valid_partial(&json!({"intent": "Salvage", "model_output": {"kind": "text", "text": "   "}})));
-        assert!(!super::valid_partial(&json!({"intent": "Salvage", "model_output": {"kind": "text", "text": "ok", "extra": 1}})));
-    }
-
-    #[test]
     fn parse_yaml_accepts_all_builtin_policy_manifests() {
         for entry in std::fs::read_dir("assets/policy").unwrap() {
             let path = entry.unwrap().path().join("policy.yaml");
@@ -1136,7 +802,7 @@ items:
     }
 
     #[test]
-    fn cohort_dispose_enforces_single_winner_and_notification_only_sibling_salvage_with_promote() {
+    fn cohort_dispose_enforces_single_winner_and_physical_conflict_rules() {
         use super::Decision;
         let match_data = json!({
             "proposal": {},
@@ -1158,43 +824,61 @@ items:
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
-            &json!({"dispositions": {
-                "c1": {"actions": [{"intent": "Promote"}]},
-                "c2": {"actions": [{"intent": "Promote"}]}
-            }})
+            &json!({"c1": {"intent": "Promote"}, "c2": {"intent": "Promote"}})
         ).is_err());
         // Reject file-bearing sibling Salvage alongside Promote.
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
-            &json!({"dispositions": {
-                "c1": {"actions": [{"intent": "Promote"}]},
-                "c2": {"actions": [
-                    {"intent": "Salvage", "results": [{"id": "a1", "files": ["src/a.rs"], "notification": "edited"}]},
-                    {"intent": "Discard"}
-                ]}
-            }})
+            &json!({
+                "c1": {"intent": "Promote"},
+                "c2": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "edited"}]}
+            })
         ).is_err());
         // Reject Yield alongside Promote.
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
-            &json!({"dispositions": {
-                "c1": {"actions": [{"intent": "Promote"}]},
-                "c2": {"actions": [{"intent": "Yield", "results": []}]}
-            }})
+            &json!({
+                "c1": {"intent": "Promote"},
+                "c2": {"intent": "Yield"}
+            })
         ).is_err());
-        // Accept Promote + notification-only sibling Salvage + Discard.
+        // Accept Promote + notification-only sibling Salvage.
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
-            &json!({"dispositions": {
-                "c1": {"actions": [{"intent": "Promote"}]},
-                "c2": {"actions": [
-                    {"intent": "Salvage", "results": [{"id": "a1", "files": [], "notification": "extra finding"}]},
-                    {"intent": "Discard"}
-                ]}
-            }})
+            &json!({
+                "c1": {"intent": "Promote"},
+                "c2": {"intent": "Salvage", "results": [{"id": "a1", "notification": "extra finding"}]}
+            })
         ).is_ok());
+        // Accept multiple conflict-free Salvages when Promote is absent.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({
+                "c1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "a"}]},
+                "c2": {"intent": "Salvage", "results": [{"id": "a2", "files": ["/src/b.rs"], "notification": "b"}]}
+            })
+        ).is_ok());
+        // Reject conflicting files across Salvages.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({
+                "c1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "a"}]},
+                "c2": {"intent": "Salvage", "results": [{"id": "a2", "files": ["/src/a.rs"], "notification": "b"}]}
+            })
+        ).is_err());
+        // Reject multiple model_output across Salvages.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({
+                "c1": {"intent": "Salvage", "model_output": {"kind": "text", "text": "one"}},
+                "c2": {"intent": "Salvage", "model_output": {"kind": "text", "text": "two"}}
+            })
+        ).is_err());
     }
 }

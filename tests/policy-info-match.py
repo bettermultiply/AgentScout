@@ -1,8 +1,9 @@
+import copy
+import enum
+import inspect
 import json
 import runpy
-import shlex
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,6 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICIES = ROOT / 'assets/policy'
 sys.path.insert(0, str(ROOT / 'policy_lib'))
 
+from ascout_policy import _schema as schema_mod
 from ascout_policy.info_match import is_readonly_action, match_cumulative_info, match_tool_calls
 from ascout_policy.verification import match_verification_calls
 from ascout_policy.verification import split_verification
@@ -42,6 +44,44 @@ class FakeModel:
         if self.reply == 'known_check':
             return {'text': json.dumps(json.loads(request['prompt'].rsplit('\n', 1)[-1])['known_check'])}
         return {'text': self.reply}
+
+
+def _serialize(value):
+    if hasattr(value, 'to_dict') and callable(value.to_dict):
+        return value.to_dict()
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, list):
+        return [_serialize(item) for item in value]
+    return value
+
+
+def _invoke(decisions, decision, entry, data, *, config=None, capabilities=None):
+    function = decisions[entry]
+    kwargs = {}
+    for name in inspect.signature(function).parameters:
+        if name == 'policy_config':
+            kwargs[name] = copy.deepcopy(config or {})
+        elif name == 'capabilities':
+            kwargs[name] = capabilities
+        else:
+            kwargs[name] = schema_mod._unpack_param(decision, name, data)
+    return _serialize(function(**kwargs))
+
+
+ENTRY_DECISIONS = {
+    'verify_command': 'admit',
+    'baseline_admit': 'admit',
+    'predict': 'predict',
+    'baseline_predict': 'predict',
+    'extent': 'extent',
+    'baseline_extent': 'extent',
+    'effect': 'effect',
+    'match_proposal': 'match',
+    'dispose': 'dispose',
+    'baseline_dispose': 'dispose',
+    'rebalance': 'rebalance',
+}
 
 
 class InfoMatchTests(unittest.TestCase):
@@ -153,7 +193,8 @@ class CodingPolicyTests(unittest.TestCase):
         cls.decisions = runpy.run_path(str(POLICIES / 'coding/decisions.py'))
 
     def decide(self, entry, data, *, config=None, capabilities=None):
-        return self.decisions[entry](data, policy_config=config or {}, capabilities=capabilities or {})
+        return _invoke(self.decisions, ENTRY_DECISIONS[entry], entry, data,
+                       config=config, capabilities=capabilities)
 
     def predict(self, history=(), chance=MODEL, *, process=None, config=None, reply=None, state=None):
         return self.decide('predict', {'chance': chance, 'assumption_set': [],
@@ -195,7 +236,7 @@ class CodingPolicyTests(unittest.TestCase):
             {'chance_id': 'chance-1', 'candidates': [entry], 'context': shared},
             config=config,
         )
-        return out['dispositions'][branch_id]['actions']
+        return out[branch_id]
 
     def test_effect_enforces_directory_and_external_boundaries(self):
         for tool, arguments, mode in (
@@ -337,9 +378,9 @@ class CodingPolicyTests(unittest.TestCase):
         for baselines, expected in (([wide_baseline], ['candidate-check']),
                                     ([wide_baseline, focused_baseline], [])):
             with self.subTest(baselines=baselines):
-                plan, = self.dispose('rejected', candidate=CANDIDATE, candidate_results=[report],
-                                     history=[*baselines, EDIT, focused_run])
-                self.assertEqual([r['id'] for r in plan['results']], expected)
+                plan = self.dispose('rejected', candidate=CANDIDATE, candidate_results=[report],
+                                    history=[*baselines, EDIT, focused_run])
+                self.assertEqual([r['id'] for r in plan.get('results', [])], expected)
 
     def test_baseline_runs_in_initial_filesystem_without_inheriting_the_command(self):
         context = {'branch': {'is_candidate': False, 'assumption_depth': 0},
@@ -427,12 +468,14 @@ class CodingPolicyTests(unittest.TestCase):
             with self.subTest(candidate=candidate, entries=entries):
                 matched = self.match(proposal, outcome, candidate=candidate, candidate_results=entries)
                 self.assertEqual(matched['verdict'], expected)
-                resolution, actions = {
-                    'indeterminate': ('indeterminate', []), 'compatible': ('accepted', [{'intent': 'Promote'}]),
-                    'incompatible': ('rejected', [{'intent': 'Discard'}]),
+                resolution, disposition = {
+                    'indeterminate': ('indeterminate', {'intent': 'Wait'}),
+                    'compatible': ('accepted', {'intent': 'Promote'}),
+                    'incompatible': ('rejected', {'intent': 'Discard'}),
                 }[expected]
                 self.assertEqual(self.dispose(resolution, candidate=candidate, candidate_proposal=proposal,
-                                              candidate_results=entries, authority_outcome=outcome, match=matched), actions)
+                                              candidate_results=entries, authority_outcome=outcome, match=matched),
+                                 disposition)
 
     def test_batch_reuse_rejects_verification_without_action_file_dependencies(self):
         source = bash('pytest tests/test_*.py')
@@ -460,13 +503,13 @@ class CodingPolicyTests(unittest.TestCase):
         matched = self.match({}, context['authority_outcome'], candidate=CANDIDATE,
                              candidate_results=context['candidate_results'])
         self.assertEqual(self.dispose('indeterminate', candidate=CANDIDATE, match=matched, **context),
-                         [{'intent': 'Yield', 'results': []}])
+                         {'intent': 'Yield'})
         retired = {**CANDIDATE, 'yielded': True}
-        for resolution, intents in (('rejected', ['Yield']), ('preempted', ['Salvage', 'Discard'])):
+        for resolution, intent in (('rejected', 'Yield'), ('preempted', 'Salvage')):
             with self.subTest(resolution=resolution):
-                actions = self.dispose(resolution, candidate=retired, **context)
-                self.assertEqual([item['intent'] for item in actions], intents)
-                results = actions[0]['results']
+                plan = self.dispose(resolution, candidate=retired, **context)
+                self.assertEqual(plan['intent'], intent)
+                results = plan['results']
                 self.assertEqual([r['id'] for r in results], ['shared', 'novel'])
                 notice = results[0]['notification']
                 for text in ('one', 'four'):
@@ -474,7 +517,7 @@ class CodingPolicyTests(unittest.TestCase):
                 for text in ('two', 'three'):
                     self.assertNotIn(text, notice)
         self.assertEqual(self.dispose('rejected', candidate={**retired, 'yielded_action_ids': ['shared', 'novel']},
-                                      **context), [{'intent': 'Yield', 'results': []}])
+                                      **context), {'intent': 'Yield'})
 
     def test_fast_verification_failure_salvages_read_only_results(self):
         chance = {'kind': 'bash', **bash(CHECK)}
@@ -488,11 +531,11 @@ class CodingPolicyTests(unittest.TestCase):
                 self.assertIsNone(passed['model'])
                 self.assertEqual(failed['model'], model or None)
                 self.assertEqual(self.match(failed, outcome, authority=bash(CHECK))['verdict'], 'compatible')
-                result, = self.dispose('accepted', candidate_proposal=failed, authority_outcome=outcome,
-                                       candidate_results=entries)
+                result = self.dispose('accepted', candidate_proposal=failed, authority_outcome=outcome,
+                                      candidate_results=entries)
                 self.assertEqual(result['intent'], intent)
                 if intent == 'Salvage':
-                    self.assertEqual([(r['id'], r['files']) for r in result['results']], [('read', [])])
+                    self.assertEqual([(r['id'], r.get('files', [])) for r in result['results']], [('read', [])])
 
     def test_fixture_assertions_are_reference_output_only(self):
         edit = action('fixture', {'name': 'write', 'arguments': {'path': 'tests/fixture.py'}})
@@ -507,22 +550,22 @@ class CodingPolicyTests(unittest.TestCase):
                                result={'details': {'exitCode': code}, 'content': 'AssertionError: fixture mismatch'})
                 if pipestatus:
                     check['result']['subcommands'] = [{'command': CHECK + ' 2>&1', 'pipestatus': pipestatus}]
-                plan, = self.dispose('rejected', candidate=candidate, candidate_results=[edit, check])
+                plan = self.dispose('rejected', candidate=candidate, candidate_results=[edit, check])
                 self.assertEqual(plan['intent'], 'Yield')
                 if reportable:
                     report, = plan['results']
-                    self.assertEqual((report['id'], report['files']), ('check', []))
+                    self.assertEqual((report['id'], report.get('files', [])), ('check', []))
                     self.assertIn('AssertionError: fixture mismatch', report['notification'])
-                    again, = self.dispose('rejected', candidate={**candidate, 'yielded_action_ids': ['check']},
-                                          candidate_results=[edit, check])
-                    self.assertEqual(again['results'], [])
+                    again = self.dispose('rejected', candidate={**candidate, 'yielded_action_ids': ['check']},
+                                         candidate_results=[edit, check])
+                    self.assertEqual(again.get('results', []), [])
                 else:
-                    self.assertEqual(plan['results'], [])
+                    self.assertEqual(plan.get('results', []), [])
 
     def test_readonly_notifications_keep_head_and_tail_under_budget(self):
         entries = [action(str(i), read(f'src/{i}.py'), 'HEAD\n' + 'x' * 200 + '\nTAIL') for i in range(3)]
-        plan, = self.dispose('rejected', candidate=CANDIDATE, candidate_results=entries,
-                             config={'max_notification_chars': 160, 'max_batch_chars': 320})
+        plan = self.dispose('rejected', candidate=CANDIDATE, candidate_results=entries,
+                            config={'max_notification_chars': 160, 'max_batch_chars': 320})
         self.assertEqual([r['id'] for r in plan['results']], ['0', '1'])
         for result in plan['results']:
             notice = result['notification']
@@ -572,31 +615,34 @@ class ReadonlyHandoffTests(unittest.TestCase):
     def test_handoff_promotes_at_blocked_boundaries_and_discards_finished_candidates(self):
         decisions = runpy.run_path(str(POLICIES / 'coding-specagent/decisions.py'))
         results = [action('read', read('src.py'), 'source', action_kind='tool_execution')]
-        for status, verdict, intent in (
-            ('finished', 'incompatible', 'Discard'),
-            ({'blocked': 'extent_reached'}, 'compatible', 'Promote'),
-            ({'blocked': 'effect_gate'}, 'compatible', 'Promote'),
+        for status, blocked_reason, verdict, intent in (
+            ('finished', None, 'incompatible', 'Discard'),
+            ('blocked', 'extent_reached', 'compatible', 'Promote'),
+            ('blocked', 'effect_gate', 'compatible', 'Promote'),
         ):
-            with self.subTest(status=status):
-                matched = decisions['match_readonly_handoff']({'context': {
-                    'candidate': {'branch': {'status': status}}, 'candidate_results': results,
-                }}, policy_config={}, capabilities={})
+            with self.subTest(status=status, blocked_reason=blocked_reason):
+                matched = _invoke(decisions, 'match', 'match_readonly_handoff', {'context': {
+                    'candidate': {'branch': {'status': status, 'blocked_reason': blocked_reason}},
+                    'candidate_results': results,
+                }})
                 self.assertEqual(matched['verdict'], verdict)
                 resolution = 'accepted' if matched['verdict'] == 'compatible' else 'rejected'
-                plan = decisions['dispose_readonly_handoff'](
-                    {'chance_id': 'chance-1', 'candidates': [{'branch_id': 'cand-1', 'resolution': resolution}], 'context': {}},
-                    policy_config={}, capabilities={},
-                )
-                self.assertEqual([item['intent'] for item in plan['dispositions']['cand-1']['actions']], [intent])
-        ordered = decisions['dispose_readonly_handoff'](
-            {'chance_id': 'chance-1', 'candidates': [
+                plan = _invoke(decisions, 'dispose', 'dispose_readonly_handoff', {
+                    'chance_id': 'chance-1',
+                    'candidates': [{'branch_id': 'cand-1', 'resolution': resolution}],
+                    'context': {},
+                })
+                self.assertEqual(plan['cand-1']['intent'], intent)
+        ordered = _invoke(decisions, 'dispose', 'dispose_readonly_handoff', {
+            'chance_id': 'chance-1',
+            'candidates': [
                 {'branch_id': 'c1', 'resolution': 'extent_reached'},
                 {'branch_id': 'c2', 'resolution': 'accepted'},
-            ], 'context': {}},
-            policy_config={}, capabilities={},
-        )
-        self.assertEqual([item['intent'] for item in ordered['dispositions']['c1']['actions']], ['Discard'])
-        self.assertEqual([item['intent'] for item in ordered['dispositions']['c2']['actions']], ['Promote'])
+            ],
+            'context': {},
+        })
+        self.assertEqual(ordered['c1']['intent'], 'Discard')
+        self.assertEqual(ordered['c2']['intent'], 'Promote')
 
 
 if __name__ == '__main__':

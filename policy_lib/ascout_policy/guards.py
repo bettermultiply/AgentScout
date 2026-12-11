@@ -1,0 +1,148 @@
+"""Shared policy-independent workspace and safety guards."""
+from __future__ import annotations
+
+import shlex
+from collections.abc import Iterator
+
+from ascout_policy._schema import Effect, EffectAction
+from ascout_policy.shell_parse import iter_shell_tokens
+
+_SCRATCH_DIRS = frozenset({'.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache'})
+
+
+def is_scratch_write(path: str) -> bool:
+    return (
+        path == '/tmp'
+        or path.startswith('/tmp/')
+        or any(part in _SCRATCH_DIRS for part in path.split('/'))
+    )
+
+
+def _words(segment: str) -> list[str]:
+    try:
+        return shlex.split(segment, comments=True)
+    except ValueError:
+        return segment.split()
+
+
+def bash_commands(command: str | None) -> Iterator[list[str]]:
+    if not isinstance(command, str):
+        return
+    start = 0
+    for match in iter_shell_tokens(command):
+        if match['operator'] in (';', '&', '|', '(', ')', '\n', '`'):
+            yield _words(command[start:match.start()])
+            start = match.end()
+    yield _words(command[start:])
+
+
+def _workspace_shell_path(path: str, directories: list[str] | None) -> tuple[bool, list[str] | None]:
+    if not isinstance(path, str):
+        return False, None
+    if path.startswith('$PWD') or path.startswith('${PWD}'):
+        prefix = '${PWD}' if path.startswith('${PWD}') else '$PWD'
+        if path == prefix:
+            path = '.'
+        elif path.startswith(prefix + '/'):
+            path = path[len(prefix) + 1:]
+        else:
+            return False, None
+    if not path or path.startswith('~') or any(char in path for char in '$`*?[]{}'):
+        return False, None
+    components = [component for component in path.split('/') if component not in ('', '.')]
+    if path.startswith('/') or directories is None:
+        return ('..' not in components), None
+    parts = list(directories)
+    for component in components:
+        if component == '..':
+            if not parts:
+                return False, None
+            parts.pop()
+        else:
+            parts.append(component)
+    return True, parts
+
+
+def workspace_shell_boundary(command: str | None) -> bool:
+    if not isinstance(command, str):
+        return True
+    directories: list[str] | None = []
+    stack: list[list[str] | None] = []
+    start = 0
+
+    def inspect(source: str) -> bool:
+        nonlocal directories
+        try:
+            words = shlex.split(source, comments=True)
+        except ValueError:
+            return False
+        if not words:
+            return True
+        name, *operands = words
+        if name == 'cd':
+            if len(operands) != 1 or operands[0] == '-':
+                return False
+            resolved, directories = _workspace_shell_path(operands[0], directories)
+            return resolved
+        for operand in operands:
+            candidate = (
+                operand.split('=', 1)[1]
+                if '=' in operand and operand.split('=', 1)[0].isidentifier()
+                else operand
+            )
+            if '..' in candidate.split('/') and not _workspace_shell_path(candidate, directories)[0]:
+                return False
+        return True
+
+    for token in iter_shell_tokens(command):
+        operator = token['operator']
+        if operator == '(':
+            if not inspect(command[start:token.start()]):
+                return False
+            stack.append(list(directories) if directories is not None else None)
+            start = token.end()
+        elif operator == ')':
+            if not inspect(command[start:token.start()]):
+                return False
+            if not stack:
+                return False
+            directories = stack.pop()
+            start = token.end()
+        elif operator == '&':
+            if not inspect(command[start:token.start()]):
+                return False
+            directories = None
+            start = token.end()
+        elif operator in (';', '|', '\n', '`'):
+            if not inspect(command[start:token.start()]):
+                return False
+            start = token.end()
+    return inspect(command[start:])
+
+
+def check_workspace_effect(effect: EffectAction) -> Effect:
+    tool = effect.tool
+    args = effect.arguments
+    path = args.get('path')
+    if tool in ('read', 'edit', 'write') and isinstance(path, str) and '..' in path.split('/'):
+        return Effect.deny('outside_workspace_boundary')
+    if tool == 'bash':
+        command = args.get('command')
+        if not workspace_shell_boundary(command):
+            return Effect.deny('outside_workspace_boundary')
+        for words in bash_commands(command):
+            if not words:
+                continue
+            name, *operands = words
+            name = name.rsplit('/', 1)[-1]
+            if (
+                name in ('curl', 'wget', 'ssh', 'scp', 'rsync')
+                or (name == 'git' and 'push' in operands)
+                or (name == 'gh' and 'pr' in operands)
+                or (name == 'twine' and 'upload' in operands)
+                or (name in ('npm', 'pnpm', 'yarn') and 'publish' in operands)
+            ):
+                return Effect.block('external_effect_boundary')
+            if name == 'find' and '/' in operands:
+                return Effect.deny('outside_workspace_boundary')
+    return Effect.allow()

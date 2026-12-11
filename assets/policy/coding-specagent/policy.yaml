@@ -22,7 +22,7 @@ rules:
           Do not write a long root-cause analysis or propose local edits.
     extent: {max_steps: 3}
     effect: readonly_effect
-    match: {function: match_readonly_handoff, inputs: [context.candidate_results]}
+    match: {function: match_readonly_handoff}
     dispose: dispose_readonly_handoff
   - name: bash_verification
     admit:
@@ -42,14 +42,11 @@ rules:
         adaptive_dual_tool_speculation: true
     extent:
       function: verify_extent
-      inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
     match:
       function: match_proposal
       outcome: tool_output
-      inputs: [context.candidate_results, context.authority_suffix]
     dispose:
       history: {mode: transcript_tail, max_entries: 30}
-      inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix]
       policy_config:
         max_batch_chars: 24000
