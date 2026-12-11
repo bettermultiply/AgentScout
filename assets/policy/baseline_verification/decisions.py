@@ -44,8 +44,8 @@ def _has_prior_verification(history) -> bool:
 
 
 def admit(data, *, policy_config, capabilities):
-    context = data.get('context') or {}
-    if (context.get('policy_state') or {}).get('baseline_started'):
+    context = data['context']
+    if context['policy_state'].get('baseline_started'):
         return False
     history = context.get('history') or []
     if _has_prior_verification(history):
@@ -54,32 +54,33 @@ def admit(data, *, policy_config, capabilities):
 
 
 def predict(data, *, policy_config, capabilities):
-    batch = PredictBatch([
-        Proposal(
-            base_chance_id='initial',
-            provenance=Provenance(source='rule', label='baseline_verification'),
-        )
-    ]).to_dict()
-    if (data.get('context') or {}).get('policy_state') is not None:
-        return {'result': batch, 'policy_state_patch': {'baseline_started': True}}
-    return batch
+    return {
+        'result': PredictBatch([
+            Proposal(
+                base_chance_id='initial',
+                provenance=Provenance(source='rule', label='baseline_verification'),
+            )
+        ]).to_dict(),
+        'policy_state_patch': {'baseline_started': True},
+    }
 
 
 def extent(data, *, policy_config, capabilities):
-    state = {**data['progress'], **(data.get('context') or {})}
-    facts = state.get('semantic_facts') or {}
-    next_action = facts.get('next_action') or {}
-    kind = next_action.get('kind') or state.get('phase')
-    model_boundary = state.get('phase') == 'model_inference' or kind == 'model_inference'
-    completed = (state.get('result_facts') or {}).get('completed_tools') or []
-    if model_boundary and any(_cv._completed_verification(entry, facts.get('workspace')) for entry in completed):
+    if data['progress']['phase'] != 'model_inference':
+        return 'continue'
+    completed = data['context']['result_facts']['completed_tools']
+    if any(
+        item.get('tool_name') == 'bash'
+        and item.get('status') in ('succeeded', 'failed')
+        and is_verification_command((item.get('arguments') or {}).get('command'))
+        for item in completed
+    ):
         return 'stop'
     return 'continue'
 
 
 def effect(data, *, policy_config, capabilities):
-    tool = (data.get('effect') or {}).get('tool')
-    if tool in ('edit', 'write'):
+    if data['effect'].get('tool') in ('edit', 'write'):
         return {'mode': 'deny', 'reason': 'readonly_baseline_verification'}
     return _cv.effect(data, policy_config=policy_config, capabilities=capabilities)
 
@@ -93,7 +94,7 @@ def _is_finished(entry) -> bool:
         return True
     branch = (entry.get('candidate') or {}).get('branch') or {}
     return (
-        branch.get('status') in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished')
+        branch.get('status') in ({'blocked': 'extent_reached'}, {'blocked': 'effect_gate'}, 'finished', 'failed')
         or (branch.get('execution_state') or {}).get('turn_active') is False
     )
 
@@ -107,9 +108,9 @@ def dispose(data, *, policy_config, capabilities):
             dispositions[bid] = {'actions': [{'intent': 'Yield', 'results': []}]}
             continue
 
-        cand_ctx = _cv._candidate_context(context, entry)
+        results = entry.get('candidate_results') or context.get('candidate_results') or []
         bash_results = [
-            item for item in cand_ctx.get('candidate_results', [])
+            item for item in results
             if item.get('tool_name') == 'bash' and item.get('status') in ('succeeded', 'failed')
         ]
         selected = [
