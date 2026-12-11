@@ -602,7 +602,7 @@ fn model_chance_with_baseline() -> (SpeculativeTree, String) {
     admit(&mut tree, "model-op", ActionKind::ModelInference);
     tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
     let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate("chance-1", &json!({
-        "environment_base":"initial", "provenance":{"source":"rule","label":"baseline_verification"},
+        "base_chance_id":"initial", "provenance":{"source":"rule","label":"baseline_verification"},
     })).unwrap() else { unreachable!() };
     tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() }).unwrap();
     (tree, branch_id)

@@ -177,14 +177,6 @@ pub struct RuntimeCapabilities {
     pub state_directory_overlaps_mount: Option<Vec<String>>,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EnvironmentBase {
-    #[default]
-    Parent,
-    Initial,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "IsolatedPathInput", deny_unknown_fields)]
 pub struct IsolatedPathSpec {
@@ -233,8 +225,6 @@ pub enum Operation {
         agent: AgentLaunch,
     },
     BranchEnvironment {
-        #[serde(default)]
-        environment_base: EnvironmentBase,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_mark_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

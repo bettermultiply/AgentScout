@@ -123,19 +123,16 @@ impl FilesystemBackend {
     }
 
     pub(in crate::runtime::backends::filesystem) fn fork_from_base(
-        &self, parent: &str, child: &str, environment_base: crate::protocol::contract::EnvironmentBase, mark_id: Option<&str>,
+        &self, parent: &str, child: &str, mark_id: &str,
     ) -> Result<(), BackendError> {
-        use crate::protocol::contract::EnvironmentBase;
         validate_component(child)?;
         let mut state = self.lock()?;
         let parent = Self::resolve_environment(&state, parent)?;
-        let mark = match (environment_base, mark_id) {
-            (EnvironmentBase::Initial, None) => None,
-            (EnvironmentBase::Parent, Some(id)) => {
-                Some(parent.marks.get(id).and_then(|snapshot| state.snapshots.get(snapshot)).filter(|mark| mark.read_only)
-                    .ok_or_else(|| BackendError::new("missing read-only base mark"))?)
-            }
-            _ => return Err(BackendError::new("invalid branch workspace base")),
+        let mark = if mark_id == "initial" {
+            None
+        } else {
+            Some(parent.marks.get(mark_id).and_then(|snapshot| state.snapshots.get(snapshot)).filter(|mark| mark.read_only)
+                .ok_or_else(|| BackendError::new("missing read-only base mark"))?)
         };
         let root = self.environments_root().join(child);
         let mut mounts = parent.mounts.clone();

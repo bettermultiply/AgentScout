@@ -191,7 +191,7 @@ impl ContextBuilder {
                                     if value["kind"] == "predicted_tool_calls" { "predicted_tool_calls" } else { "tool_result" }
                                 }),
                                 "proposal_provenance": proposal.and_then(|p| p.provenance.as_ref()),
-                                "environment_base": proposal.map(|p| p.environment_base),
+                                "base_chance_id": proposal.and_then(|p| p.base_chance_id.as_deref()),
                                 "parent_steps_completed": branch.progress.parent_steps_completed,
                                 "next_action": req.map(|r| json!({"kind": r.action_kind, "name": r.name, "arguments": r.arguments})),
                                 "next_action_kind": req.map(|r| r.action_kind),
