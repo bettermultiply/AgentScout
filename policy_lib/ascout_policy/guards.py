@@ -1,6 +1,7 @@
 """Shared policy-independent workspace and safety guards."""
 from __future__ import annotations
 
+import re
 import shlex
 from collections.abc import Iterator
 
@@ -20,9 +21,12 @@ def is_scratch_write(path: str) -> bool:
 
 def _words(segment: str) -> list[str]:
     try:
-        return shlex.split(segment, comments=True)
+        words = shlex.split(segment, comments=True)
     except ValueError:
-        return segment.split()
+        return []
+    while words and (re.match(r'^\w+=', words[0]) or words[0] in ('env', 'command', '--')):
+        words.pop(0)
+    return words
 
 
 def bash_commands(command: str | None) -> Iterator[list[str]]:
@@ -108,16 +112,21 @@ def workspace_shell_boundary(command: str | None) -> bool:
                 return False
             directories = stack.pop()
             start = token.end()
-        elif operator == '&':
-            if not inspect(command[start:token.start()]):
-                return False
-            directories = None
-            start = token.end()
-        elif operator in (';', '|', '\n', '`'):
+        elif operator in (';', '|', '&', '\n'):
             if not inspect(command[start:token.start()]):
                 return False
             start = token.end()
-    return inspect(command[start:])
+        elif operator == '>':
+            if not inspect(command[start:token.start()]):
+                return False
+            target_text = command[token.end():]
+            lexer = shlex.shlex(target_text, posix=True)
+            lexer.whitespace_split = True
+            target = next(lexer, None)
+            if target is None or not _workspace_shell_path(target, directories)[0]:
+                return False
+            start = token.end()
+    return inspect(command[start:]) and not stack
 
 
 def check_workspace_effect(effect: EffectAction) -> Effect:

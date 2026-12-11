@@ -568,4 +568,76 @@ rules:
             .unwrap();
         assert_eq!(match_out, json!({"verdict": "indeterminate"}));
     }
+
+    #[test]
+    fn with_state_list_and_abstract_collection_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        fs::write(
+            dir.path().join("d.py"),
+            "from __future__ import annotations
+from collections.abc import Mapping, Sequence
+import ascout_policy as ap
+
+def rebalance(active: Sequence[ap.CandidateSummary]) -> ap.WithState[list[ap.RebalanceAction]]:
+    actions = [ap.RebalanceAction(branch_id=b.branch_id, action=ap.RebalanceOp.PAUSE) for b in active]
+    return ap.WithState(actions, {'paused': len(actions)})
+
+def dispose(
+    candidates: list[ap.DisposeCandidate],
+    history: Sequence[ap.ToolRecord],
+    action_writes: Mapping[str, ap.ActionWrites],
+) -> ap.Dispose:
+    return ap.Dispose({c.branch_id: ap.Discard() for c in candidates})
+",
+        ).unwrap();
+        fs::write(
+            &path,
+            "version: 1
+language: python
+files: [d.py]
+select: {max_active_candidates: 2}
+rebalance: {function: rebalance}
+rules:
+  - name: r
+    admit: {include: [{kind: tool}]}
+    predict: {draft: {thinking: low}}
+    extent: {max_steps: 1}
+    match: indeterminate
+    dispose: {function: dispose, history: {mode: transcript_tail, max_entries: 10}}
+",
+        ).unwrap();
+        let engine = PolicyEngine::default();
+        let policy = engine.compile(&path).unwrap();
+        let out = engine
+            .evaluate(
+                &policy,
+                Decision::Rebalance,
+                None,
+                &json!({
+                    "active": [{"branch_id": "b1", "chance_id": "c1", "assumption_depth": 1, "status": "running"}],
+                    "paused": [],
+                    "context": {"scheduling": {}, "policy_state": {}}
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(out["policy_state_patch"], json!({"paused": 1}));
+        assert_eq!(out["result"], json!([{"branch_id": "b1", "action": "pause"}]));
+
+        let disp = engine
+            .evaluate(
+                &policy,
+                Decision::Dispose,
+                Some("r"),
+                &json!({
+                    "chance_id": "c1",
+                    "candidates": [{"branch_id": "b1", "branch": {}, "resolution": "rejected", "candidate": {}, "proposal": {}, "candidate_results": [], "action_writes": {"paths": [], "by_action": [], "truncated": false}}],
+                    "context": {"history": []}
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(disp["b1"], json!({"intent": "Discard"}));
+    }
 }

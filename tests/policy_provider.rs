@@ -13,9 +13,9 @@ fn compiled_policy_fake_provider_schema_and_revocation() {
         include_str!("../assets/policy/coding/decisions.py"),
         r#"
 
-def provider_test_effect(data, *, policy_config, capabilities):
+def provider_test_effect(capabilities: ap.Capabilities | None) -> ap.Effect:
     reply = capabilities.model_complete({"provider": "fake", "model": "small", "prompt": "allow", "max_tokens": 4})
-    return {"mode": reply["text"]}
+    return ap.Effect(mode=reply["text"])
 "#,
     );
     std::fs::write(directory.path().join("decisions.py"), source).unwrap();
@@ -89,9 +89,9 @@ fn match_and_dispose_run_while_predict_waits_for_model() {
         include_str!("../assets/policy/coding/decisions.py"),
         r#"
 
-def blocked_predict(data, *, policy_config, capabilities):
+def blocked_predict(capabilities: ap.Capabilities | None) -> ap.Abstain:
     capabilities.model_complete({"provider": "fake", "model": "small", "prompt": "wait", "max_tokens": 4})
-    return {"abstain": True}
+    return ap.Abstain()
 "#,
     )).unwrap();
     let engine = PolicyEngine::default();
@@ -100,7 +100,22 @@ def blocked_predict(data, *, policy_config, capabilities):
         .unwrap();
     let predict = json!({"chance": {}, "assumption_set": [], "context": {"history": []}});
     let match_data = json!({"proposal": {}, "evidence": {}, "context": {"operation_id": "op", "authority": {}, "candidate": {}, "authority_outcome": {}, "candidate_results": [], "authority_suffix": {}}});
-    let dispose = json!({"branch": {}, "resolution": "accepted", "context": {"authority_outcome": {}, "candidate_results": [], "authority_suffix": {}, "history": []}});
+    let dispose = json!({
+        "chance_id": "c1",
+        "candidates": [{
+            "branch_id": "b1",
+            "branch": {},
+            "resolution": "accepted",
+            "candidate": {},
+            "proposal": {},
+            "candidate_results": [],
+        }],
+        "context": {
+            "authority_outcome": {},
+            "authority_suffix": {},
+            "history": [],
+        },
+    });
     std::thread::scope(|scope| {
         let (started, waiting) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
@@ -126,8 +141,8 @@ def blocked_predict(data, *, policy_config, capabilities):
         assert_eq!(
             engine
                 .evaluate(policy, Decision::Dispose, Some("model_explore"), &dispose, None)
-                .unwrap()["actions"],
-            json!([{"intent": "Promote"}])
+                .unwrap()["b1"],
+            json!({"intent": "Promote"})
         );
         assert!(
             start.elapsed() < Duration::from_millis(250),

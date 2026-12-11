@@ -111,8 +111,13 @@ def _types_compatible(hint, expected):
     h_args = typing.get_args(hint)
     e_args = typing.get_args(expected)
 
-    seq_types = (list, tuple, Sequence)
-    if h_origin in seq_types and e_origin in seq_types:
+    def _is_seq(tp):
+        return tp in (list, tuple, Sequence) or (isinstance(tp, type) and issubclass(tp, Sequence) and tp not in (str, bytes))
+
+    def _is_map(tp):
+        return tp in (dict, Mapping) or (isinstance(tp, type) and issubclass(tp, Mapping))
+
+    if _is_seq(h_origin) and _is_seq(e_origin):
         if not h_args and not e_args:
             return True
         if len(h_args) == 1 and len(e_args) == 1:
@@ -121,10 +126,14 @@ def _types_compatible(hint, expected):
             return _types_compatible(h_args[0], e_args[0])
         return False
 
-    map_types = (dict, Mapping)
-    if h_origin in map_types and e_origin in map_types:
+    if _is_map(h_origin) and _is_map(e_origin):
         if not h_args and not e_args:
             return True
+        # e.g. PerBranch[T] has 1 type arg (value type with str key) while Mapping[str, T] has 2.
+        if len(e_args) == 1 and len(h_args) == 2 and h_args[0] is str:
+            return _types_compatible(h_args[1], e_args[0])
+        if len(h_args) == 1 and len(e_args) == 2 and e_args[0] is str:
+            return _types_compatible(h_args[0], e_args[1])
         return len(h_args) == 2 and len(e_args) == 2 and all(
             _types_compatible(ha, ea) for ha, ea in zip(h_args, e_args)
         )
@@ -220,11 +229,13 @@ def send(message):
 
 def _serialize_result(value):
     if hasattr(value, 'to_dict') and callable(value.to_dict):
-        return value.to_dict()
+        return _serialize_result(value.to_dict())
     if isinstance(value, enum.Enum):
         return value.value
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [_serialize_result(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _serialize_result(v) for k, v in value.items()}
     return value
 
 

@@ -466,7 +466,8 @@ impl SpeculativeTree {
                 *counts.entry(name).or_insert(0) += 1;
             }
         }
-        json!({"branch_id": branch.branch_id, "status": branch.status,
+        let (status, blocked_reason) = branch.status.status_fields();
+        json!({"branch_id": branch.branch_id, "status": status, "blocked_reason": blocked_reason,
             "active": branch.status.is_live_candidate(), "yielded": branch.yielded,
             "base_chance_id": proposal.and_then(|p| p.base_chance_id.as_deref()),
             "proposal_provenance": proposal.and_then(|p| p.provenance.as_ref()),

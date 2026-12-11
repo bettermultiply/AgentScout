@@ -528,8 +528,8 @@ class CodingPolicyTests(unittest.TestCase):
         ):
             with self.subTest(model=model, entries=entries):
                 passed, failed = self.predict([EDIT], chance, config={'fail_candidate_model': model})['proposals']
-                self.assertIsNone(passed['model'])
-                self.assertEqual(failed['model'], model or None)
+                self.assertIsNone(passed.get('model'))
+                self.assertEqual(failed.get('model'), model or None)
                 self.assertEqual(self.match(failed, outcome, authority=bash(CHECK))['verdict'], 'compatible')
                 result = self.dispose('accepted', candidate_proposal=failed, authority_outcome=outcome,
                                       candidate_results=entries)

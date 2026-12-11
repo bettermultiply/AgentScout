@@ -452,7 +452,7 @@ pub(crate) fn extract_authority_suffix(
 
         for fact in facts {
             let result = fact.result.as_ref().unwrap_or(&Value::Null);
-            let (name, input, output) = match fact.action_kind {
+            let (name, input, output, exit_code, output_text) = match fact.action_kind {
                 ActionKind::ToolExecution => {
                     let tool_name = result["tool_name"]
                         .as_str()
@@ -462,12 +462,13 @@ pub(crate) fn extract_authority_suffix(
                     let (text, was_truncated) =
                         content_with_truncated(result.get("content").unwrap_or(&result["payload"]));
                     truncated |= was_truncated;
+                    let code = crate::control_plane::action_exit_code(result);
                     let output = json!({
                         "content": text,
                         "is_error": result.get("is_error"),
-                        "exit_code": crate::control_plane::action_exit_code(result),
+                        "exit_code": code,
                     });
-                    (tool_name.to_owned(), input, output)
+                    (tool_name.to_owned(), input, output, code, text)
                 }
                 ActionKind::ModelInference => {
                     let model = branch
@@ -488,7 +489,7 @@ pub(crate) fn extract_authority_suffix(
                         "content": text,
                         "tool_calls": tool_calls,
                     });
-                    ("model_inference".to_owned(), input, output)
+                    ("model_inference".to_owned(), input, output, None, text)
                 }
                 _ => continue,
             };
@@ -498,6 +499,8 @@ pub(crate) fn extract_authority_suffix(
                 "kind": fact.action_kind,
                 "name": name,
                 "status": fact.status,
+                "exit_code": exit_code,
+                "output_text": output_text,
                 "input": input,
                 "output": output,
             }));

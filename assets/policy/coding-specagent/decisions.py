@@ -33,30 +33,9 @@ from ascout_policy.verification import (
 _REFERENCE_HEADER = 'Additional message for reference:'
 
 
-def _succeeded(entry: Mapping[str, Any]) -> bool:
-    return (
-        entry.get('status') == 'succeeded'
-        and entry.get('is_error') is not True
-        and (entry.get('result') or {}).get('is_error') is not True
-    )
-
-
-def _as_dict(entry: ap.ToolRecord) -> dict[str, Any]:
-    status = entry.status.value if isinstance(entry.status, ap.ActionStatus) else entry.status
-    return {
-        'action_id': entry.action_id,
-        'kind': entry.kind,
-        'action_kind': entry.kind,
-        'tool_name': entry.tool_name,
-        'status': status,
-        'arguments': dict(entry.arguments),
-        'exit_code': entry.exit_code,
-        'output_text': entry.output_text,
-        'is_error': entry.is_error,
-        'timestamp_ms': entry.timestamp_ms,
-        'started_at_ms': entry.started_at_ms,
-        'result': entry.result,
-    }
+def _succeeded(entry: ap.ToolRecord) -> bool:
+    res = entry.result if isinstance(entry.result, Mapping) else {}
+    return entry.status is ap.ActionStatus.SUCCEEDED and entry.is_error is not True and res.get('is_error') is not True
 
 
 def _readonly_action(tool: str | None, arguments: Mapping[str, Any]) -> bool:
@@ -149,10 +128,10 @@ def dispose_readonly_handoff(candidates: list[ap.DisposeCandidate]) -> ap.Dispos
     return ap.Dispose(dispositions)
 
 
-def _verification_entry(entry: Mapping[str, Any]) -> bool:
-    return entry.get('tool_name') == 'bash' and is_verification_command(
-        (entry.get('arguments') or {}).get('command')
-    )
+def _verification_entry(entry: ap.ToolRecord | Mapping[str, Any]) -> bool:
+    tool = entry.tool_name if isinstance(entry, ap.ToolRecord) else entry.get('tool_name')
+    args = entry.arguments if isinstance(entry, ap.ToolRecord) else (entry.get('arguments') or {})
+    return tool == 'bash' and is_verification_command(args.get('command'))
 
 
 def _workspace_verification(command: str | None, workspace: str | None = None) -> bool:
@@ -198,81 +177,68 @@ def _scratch_path(path: Any, workspace: str, directory: bool) -> bool:
     )
 
 
-def _mutation(entry: Mapping[str, Any], workspace: str | None) -> bool:
-    if entry.get('delivered_verification'):
+def _mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
+    if entry.custom_type == 'delivered_verification':
         return False
-    tool = entry.get('tool_name')
-    args = entry.get('arguments') or {}
-    if tool == 'bash' and entry.get('status') in ('succeeded', 'failed'):
+    tool = entry.tool_name
+    args = entry.arguments
+    if tool == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
         return not is_readonly_action(tool, args) and not _verification_entry(entry)
     path = args.get('path')
     return (
         tool in ('edit', 'write')
         and _succeeded(entry)
         and isinstance(path, str)
-        and not _scratch_path(path, workspace, False)
+        and not _scratch_path(path, workspace or '', False)
     )
 
 
-def _started_after(entry: Mapping[str, Any], edited: int | None) -> bool:
-    started = entry.get('started_at_ms')
+def _started_after(started: int | None, edited: int | None) -> bool:
     return started is None or edited is None or started >= edited
 
 
-def _history_verifications(entry: Mapping[str, Any], workspace: str | None):
-    if entry.get('tool_name') == 'bash' and entry.get('status') in ('succeeded', 'failed'):
-        code = entry.get('exit_code')
-        if code is None:
-            code = verification_exit_code(entry.get('result') or entry)
-        if code in (None, 0, 1):
-            for command in history_verification_commands((entry.get('arguments') or {}).get('command')):
+def _history_verifications(entry: ap.ToolRecord, workspace: str | None):
+    if entry.tool_name == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
+        if entry.exit_code in (None, 0, 1):
+            for command in history_verification_commands(entry.arguments.get('command')):
                 if _workspace_verification(command, workspace):
-                    yield {**entry, 'arguments': {'command': command}}
-
-
-def _covers_verification(entry: Mapping[str, Any], command: str, workspace: str | None = None) -> bool:
-    previous = entry['arguments']['command']
-    return previous == command or match_verification_calls(
-        [{'name': 'bash', 'arguments': {'command': previous}}],
-        [{'name': 'bash', 'arguments': {'command': command}}],
-        workspace=workspace,
-    )['matched']
+                    yield (entry.started_at_ms, command)
 
 
 def _with_delivered_results(
-    history: list[dict[str, Any]],
+    history: Sequence[ap.ToolRecord],
     policy_state: ap.PolicyState,
     workspace: str,
-) -> list[dict[str, Any]]:
-    delivered = [
-        {**check, 'delivered_verification': True}
-        for entry in (policy_state.get('delivered_results') or [])
-        if entry.get('started_at_ms') is not None
-        for check in _history_verifications(entry, workspace)
-    ]
+) -> list[ap.ToolRecord]:
+    delivered: list[ap.ToolRecord] = []
+    for raw in (policy_state.get('delivered_results') or ()):
+        if not isinstance(raw, Mapping) or raw.get('started_at_ms') is None:
+            continue
+        rec = ap.ToolRecord._from_raw({**raw, 'custom_type': 'delivered_verification'})
+        if any(_history_verifications(rec, workspace)):
+            delivered.append(rec)
     if not delivered:
-        return history
-    return sorted([*history, *delivered], key=lambda entry: entry.get('timestamp_ms') or 0)
+        return list(history)
+    return sorted([*history, *delivered], key=lambda entry: entry.timestamp_ms)
 
 
-def _unverified_mutations(history: list[dict[str, Any]], verifications: list[list[dict[str, Any]]], workspace: str | None):
-    latest = None
+def _unverified_mutations(history: Sequence[ap.ToolRecord], verifications: Sequence[Sequence[tuple[int | None, str]]], workspace: str | None):
+    latest: int | None = None
     for entry, checks in zip(reversed(history), reversed(verifications)):
-        if _mutation(entry, workspace) and (latest is None or not _started_after(latest, entry.get('timestamp_ms'))):
+        if _mutation(entry, workspace) and (latest is None or not _started_after(latest, entry.timestamp_ms)):
             yield entry
         if latest is None and checks:
-            latest = checks[-1]
+            latest = checks[-1][0]
 
 
-def verify_command(op: ap.AdmitOp) -> ap.Admit:
+def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
     command = op.arguments.get('command')
     result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
     if isinstance(result, list):
-        return ap.Admit(
-            admit=False,
-            split=[ap.SplitSegment(command=s['command'], op=s.get('op')) for s in result],
+        return ap.Admit.split_command(
+            [ap.SplitSegment(command=s['command'], op=s.get('op')) for s in result]
         )
-    return ap.Admit(admit=bool(result))
+    return bool(result)
 
 
 def _candidate_overrides(config: Mapping[str, Any], prefix: str) -> dict[str, Any] | None:
@@ -321,9 +287,9 @@ def predict(
     policy_state: ap.PolicyState,
     policy_config: Mapping[str, Any],
 ) -> ap.PredictBatch | ap.WithState[ap.PredictBatch]:
-    hist_dicts = _with_delivered_results([_as_dict(e) for e in history], policy_state, workspace)
-    checks = [list(_history_verifications(entry, workspace)) for entry in hist_dicts]
-    edits = next(_unverified_mutations(hist_dicts, checks, workspace), None) is not None
+    hist_recs = _with_delivered_results(history, policy_state, workspace)
+    checks = [list(_history_verifications(entry, workspace)) for entry in hist_recs]
+    edits = next(_unverified_mutations(hist_recs, checks, workspace), None) is not None
     phase = 'post_edit' if edits else 'pre_edit'
     failures = [False]
     if edits and policy_config.get('adaptive_dual_tool_speculation', True):
@@ -338,7 +304,7 @@ def predict(
         and (task_id is None or policy_state.get('baseline_task') != task_id)
         and not any(
             (b.proposal_provenance or {}).get('label') == 'baseline_verification'
-            and (b.active or b.tool_counts.get('bash'))
+            and (b.status in (ap.BranchStatusKind.RUNNING, ap.BranchStatusKind.BLOCKED) or b.tool_counts.get('bash'))
             for b in task_branches
         )
     ):
@@ -371,15 +337,15 @@ def verify_extent(
     semantic_facts: ap.SemanticFacts,
 ) -> ap.Extent:
     model_boundary = progress.phase is ap.Phase.MODEL_INFERENCE or semantic_facts.next_action_kind == 'model_inference'
-    completed = [_as_dict(item) for item in result_facts.completed_tools]
+    completed = list(result_facts.completed_tools)
     provenance = semantic_facts.proposal_provenance or {}
     workspace = semantic_facts.workspace
     if provenance.get('label') == 'baseline_verification':
         limit = (provenance.get('extra') or {}).get('max_steps', 4)
         done = any(
             _verification_entry(entry)
-            and _workspace_verification((entry.get('arguments') or {}).get('command'), workspace)
-            and verification_outcome((entry.get('arguments') or {}).get('command'), entry.get('result') or entry) is not None
+            and _workspace_verification(entry.arguments.get('command'), workspace)
+            and verification_outcome(entry.arguments.get('command'), entry.result if isinstance(entry.result, Mapping) else {'exit_code': entry.exit_code, 'content': entry.output_text}) is not None
             for entry in completed
         )
         return ap.Extent.STOP if model_boundary and (progress.steps_completed >= limit or done) else ap.Extent.CONTINUE
@@ -489,8 +455,8 @@ def _contains_verification(source: str) -> bool:
 
 def _deliverable_results(
     cand: ap.DisposeCandidate,
-    history_dicts: list[dict[str, Any]],
-    observations: list[dict[str, Any]] | None,
+    history: Sequence[ap.ToolRecord],
+    observations: Sequence[ap.ToolRecord] | None,
     authority_suffix: ap.AuthoritySuffix,
     reads: ap.ActionReads,
     writes: ap.ActionWrites,
@@ -499,14 +465,14 @@ def _deliverable_results(
     outcome: Any,
     policy_config: Mapping[str, Any],
 ) -> list[ap.DeliveredResult]:
-    actions = [_as_dict(entry) for entry in cand.candidate_results if entry.tool_name]
+    actions = [entry for entry in cand.candidate_results if entry.tool_name]
     if not actions:
         return []
-    own_obs = [entry for entry in (observations or []) if 'source_branch_id' not in entry]
-    observed_ids = {entry['action_id'] for entry in own_obs if entry.get('action_id') is not None}
+    own_obs = list(observations or ())
+    observed_ids = {entry.action_id for entry in own_obs if entry.action_id}
     merged_history = sorted(
-        [*(entry for entry in history_dicts if entry.get('action_id') not in observed_ids), *own_obs],
-        key=lambda e: e.get('timestamp_ms') or 0,
+        [*(entry for entry in history if entry.action_id not in observed_ids), *own_obs],
+        key=lambda e: e.timestamp_ms,
     )
     freshness = evaluate_freshness(
         actions,
@@ -515,7 +481,7 @@ def _deliverable_results(
         action_writes=writes,
         unchanged_overlaps=overlaps,
     )
-    last_edit_ts = next((e.get('timestamp_ms') for e in reversed(merged_history) if _mutation(e, workspace)), None)
+    last_edit_ts = next((e.timestamp_ms for e in reversed(merged_history) if _mutation(e, workspace)), None)
     readonly = filter_novel_readonly(
         actions,
         observations if observations is not None else merged_history,
@@ -525,7 +491,7 @@ def _deliverable_results(
         include_shell_references=True,
         mutation=lambda e: _mutation(e, workspace),
         exclude_candidate=lambda e: _verification_entry(e) or (
-            e.get('tool_name') == 'bash' and _contains_verification((e.get('arguments') or {}).get('command') or '')
+            e.tool_name == 'bash' and _contains_verification(str(e.arguments.get('command') or ''))
         ),
     )
     if freshness.available:
@@ -575,8 +541,7 @@ def dispose(
     policy_state: ap.PolicyState,
     policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
-    hist_dicts = _with_delivered_results([_as_dict(e) for e in history], policy_state, workspace)
-    obs_dicts = [_as_dict(e) for e in authority_observations] if authority_observations is not None else None
+    hist_recs = _with_delivered_results(history, policy_state, workspace)
     raw: dict[str, ap.Disposition] = {}
     promote_winner: str | None = None
 

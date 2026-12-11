@@ -89,8 +89,7 @@ class ActionStatus(str, Enum):
     SUCCEEDED = 'succeeded'
     FAILED = 'failed'
     CANCELLED = 'cancelled'
-    RUNNING = 'running'
-    PAUSED = 'paused'
+    TIMED_OUT = 'timed_out'
 
 
 class Phase(str, Enum):
@@ -110,6 +109,7 @@ class BranchStatusKind(str, Enum):
 
 class BlockedReason(str, Enum):
     EXTENT_REACHED = 'extent_reached'
+    REBALANCED = 'rebalanced'
     EFFECT_GATE = 'effect_gate'
     EFFECT_WRITE_HELD = 'effect_write_held'
 
@@ -123,9 +123,7 @@ class EffectMode(str, Enum):
     ALLOW = 'allow'
     DENY = 'deny'
     BLOCK = 'block'
-    STAGE = 'stage'
     SIMULATE = 'simulate'
-    DEFAULT = 'default'
 
 
 class MatchVerdict(str, Enum):
@@ -139,6 +137,9 @@ class RebalanceOp(str, Enum):
     PAUSE = 'pause'
     RESUME = 'resume'
     PREEMPT = 'preempt'
+
+
+
 
 
 class PolicyState(Mapping[str, Any]):
@@ -223,6 +224,8 @@ class ToolRecord:
     content: str = ''
     result: Any = None
     evidence: Any = None
+    source_branch_id: str | None = None
+    notification: str | None = None
 
     @classmethod
     def _from_raw(cls, raw: Any) -> ToolRecord:
@@ -248,6 +251,8 @@ class ToolRecord:
             content=str(raw.get('content') or ''),
             result=raw.get('result') if raw.get('result') is not None else raw.get('output'),
             evidence=raw.get('evidence'),
+            source_branch_id=raw.get('source_branch_id'),
+            notification=raw.get('notification'),
         )
 
 
@@ -936,16 +941,25 @@ class TaskEndMeta:
 
 # --- Output Primitives ---
 
+def _serialize_value(value: Any) -> Any:
+    if hasattr(value, 'to_dict') and callable(value.to_dict):
+        return _serialize_value(value.to_dict())
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (list, tuple)):
+        return [_serialize_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _serialize_value(v) for k, v in value.items()}
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class WithState(Generic[T]):
     result: T
     patch: Mapping[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        res = self.result.to_dict() if hasattr(self.result, 'to_dict') else self.result
-        if isinstance(res, Enum):
-            res = res.value
-        return {'result': res, 'policy_state_patch': dict(self.patch)}
+        return {'result': _serialize_value(self.result), 'policy_state_patch': dict(self.patch)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -954,10 +968,7 @@ class SplitSegment:
     op: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {'command': self.command}
-        if self.op is not None:
-            out['op'] = self.op
-        return out
+        return {'op': self.op, 'command': self.command}
 
 
 class Admit:
@@ -1001,16 +1012,8 @@ class Effect:
         return cls(EffectMode.BLOCK, reason)
 
     @classmethod
-    def stage(cls, reason: str | None = None) -> Effect:
-        return cls(EffectMode.STAGE, reason)
-
-    @classmethod
     def simulate(cls, reason: str | None = None) -> Effect:
         return cls(EffectMode.SIMULATE, reason)
-
-    @classmethod
-    def default(cls, reason: str | None = None) -> Effect:
-        return cls(EffectMode.DEFAULT, reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1310,79 +1313,57 @@ _DECISION_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
     'on_task_end': frozenset({'authority_actions', 'capabilities', 'meta', 'policy_config', 'speculations', 'task'}),
 }
 
+_UNPACKERS: dict[str, Any] = {
+    'op': lambda val: AdmitOp._from_raw(val),
+    'pending_chances': lambda val: _LazySeq(val or (), PendingChance._from_raw),
+    'active': lambda val: _LazySeq(val or (), CandidateSummary._from_raw),
+    'paused': lambda val: _LazySeq(val or (), CandidateSummary._from_raw),
+    'progress': lambda val: Progress._from_raw(val),
+    'chance': lambda val: ChanceInfo._from_raw(val),
+    'assumption_set': lambda val: _LazySeq(val or (), AssumptionRef._from_raw),
+    'candidates': lambda val: _LazySeq(val or (), CandidateSummary._from_raw),
+    'effect': lambda val: EffectAction._from_raw(val),
+    'proposal': lambda val: ProposalView._from_raw(val),
+    'task': lambda val: TaskSummary._from_raw(val),
+    'meta': lambda val: TaskEndMeta._from_raw(val),
+    'user_task': lambda val: UserTask._from_raw(val),
+    'branch': lambda val: BranchView._from_raw(val),
+    'runtime': lambda val: RuntimeView._from_raw(val),
+    'policy_state': lambda val: PolicyState(val),
+    'history': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
+    'authority_suffix': lambda val: AuthoritySuffix._from_raw(val),
+    'candidate_results': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
+    'scheduling': lambda val: SchedulingView._from_raw(val),
+    'resource_counters': lambda val: ResourceCounters._from_raw(val),
+    'result_facts': lambda val: ResultFacts._from_raw(val),
+    'semantic_facts': lambda val: SemanticFacts._from_raw(val),
+    'action_writes': lambda val: ActionWrites._from_raw(val),
+    'action_reads': lambda val: ActionReads._from_raw(val),
+    'in_flight_inference': lambda val: InFlightInference._from_raw(val),
+    'in_flight_content': lambda val: InFlightContent._from_raw(val),
+    'model_usage': lambda val: ModelUsage._from_raw(val),
+    'unchanged_overlaps': lambda val: UnchangedOverlaps._from_raw(val),
+    'active_branches': lambda val: _LazySeq(val or (), CandidateSummary._from_raw),
+    'authority_active_tools': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
+    'task_branches': lambda val: _LazySeq(val or (), CandidateSummary._from_raw),
+    'authority': lambda val: CandidateFacts._from_raw(val),
+    'candidate': lambda val: CandidateFacts._from_raw(val),
+    'authority_observations': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
+}
+
 
 def _unpack_param(decision: str, name: str, data: Mapping[str, Any]) -> Any:
-    if name in data and name != 'context':
-        val = data[name]
-    else:
-        ctx = data.get('context') or {}
-        if decision == 'dispose' and name in ('action_writes', 'action_reads', 'unchanged_overlaps'):
-            conv = {
-                'action_writes': ActionWrites._from_raw,
-                'action_reads': ActionReads._from_raw,
-                'unchanged_overlaps': UnchangedOverlaps._from_raw,
-            }[name]
-            return _PerBranchMap({c['branch_id']: c.get(name) for c in data['candidates']}, conv)
-        val = ctx.get(name)
-
-    if name == 'user_task':
-        return UserTask._from_raw(val)
-    if name == 'branch':
-        return BranchView._from_raw(val)
-    if name == 'runtime':
-        return RuntimeView._from_raw(val)
-    if name == 'policy_state':
-        return PolicyState(val)
-    if name == 'history':
-        return _LazySeq(val or (), ToolRecord._from_raw)
-    if name == 'authority_suffix':
-        return AuthoritySuffix._from_raw(val)
-    if name == 'candidate_results':
-        return _LazySeq(val or (), ToolRecord._from_raw)
-    if name == 'scheduling':
-        return SchedulingView._from_raw(val)
-    if name == 'resource_counters':
-        return ResourceCounters._from_raw(val)
-    if name == 'result_facts':
-        return ResultFacts._from_raw(val)
-    if name == 'semantic_facts':
-        return SemanticFacts._from_raw(val)
-    if name == 'action_writes':
-        return ActionWrites._from_raw(val)
-    if name == 'action_reads':
-        return ActionReads._from_raw(val)
-    if name == 'unchanged_overlaps':
-        return UnchangedOverlaps._from_raw(val)
-    if name == 'in_flight_inference':
-        return InFlightInference._from_raw(val)
-    if name == 'in_flight_content':
-        return InFlightContent._from_raw(val)
-    if name == 'model_usage':
-        return ModelUsage._from_raw(val)
-    if name == 'op':
-        return AdmitOp._from_raw(val)
-    if name == 'pending_chances':
-        return _LazySeq(val or (), PendingChance._from_raw)
-    if name in ('active', 'paused', 'active_branches', 'task_branches') or (decision == 'launch' and name == 'candidates'):
-        return _LazySeq(val or (), CandidateSummary._from_raw)
-    if name == 'progress':
-        return Progress._from_raw(val)
-    if name == 'chance':
-        return ChanceInfo._from_raw(val)
-    if name == 'assumption_set':
-        return _LazySeq(val or (), AssumptionRef._from_raw)
-    if name == 'effect':
-        return EffectAction._from_raw(val)
-    if name == 'proposal':
-        return ProposalView._from_raw(val)
-    if decision == 'match' and name in ('authority', 'candidate'):
-        return CandidateFacts._from_raw(val)
+    if decision == 'dispose' and name in ('action_writes', 'action_reads', 'unchanged_overlaps'):
+        conv = {
+            'action_writes': ActionWrites._from_raw,
+            'action_reads': ActionReads._from_raw,
+            'unchanged_overlaps': UnchangedOverlaps._from_raw,
+        }[name]
+        return _PerBranchMap({c['branch_id']: c.get(name) for c in data['candidates']}, conv)
+    val = data[name] if (name in data and name != 'context') else (data.get('context') or {}).get(name)
+    if decision == 'launch' and name == 'authority':
+        return val
     if decision == 'dispose' and name == 'candidates':
         return _LazySeq(val or (), DisposeCandidate._from_raw)
-    if name in ('authority_active_tools', 'authority_observations'):
-        return _LazySeq(val or (), ToolRecord._from_raw)
-    if name == 'task':
-        return TaskSummary._from_raw(val)
-    if name == 'meta':
-        return TaskEndMeta._from_raw(val)
-    return val
+    unpack = _UNPACKERS.get(name)
+    return unpack(val) if unpack is not None else val

@@ -102,8 +102,8 @@ for (const scenario of ['pass', 'fail']) test(`Verify ${scenario === 'fail' ? 'F
         const manifest = modelPolicy(root, write, {fast: false, tools: true});
         fs.appendFileSync(join(root, 'policy', 'decisions.py'), `
 
-def initial_verification_only(data, *, policy_config, capabilities):
-    return data['op'].get('arguments', {}).get('command') == ${JSON.stringify(command)}
+def initial_verification_only(op: ap.AdmitOp) -> bool:
+    return op.arguments.get('command') == ${JSON.stringify(command)}
 `);
         fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'initial_verification_only')
             .replaceAll('max_steps: 12', 'max_steps: 3'));
@@ -174,7 +174,7 @@ test('Explore yields novel reads before inference and retires after an Authority
         return {content: 'Done'};
     }, (root, write) => {
         const manifest = modelPolicy(root, write);
-        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\n\ndef initial_only(data, *, policy_config, capabilities):\n    return data['context']['branch']['steps_completed'] == 0\n`);
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\n\ndef initial_only(branch: ap.BranchView) -> bool:\n    return branch.steps_completed == 0\n`);
         fs.writeFileSync(manifest, withAdmissionCheck(fs.readFileSync(manifest, 'utf8'), 'initial_only'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
@@ -215,15 +215,56 @@ test('tool Proposal selects candidate inference settings and restores Authority 
         const dir = join(root, 'policy');
         fs.appendFileSync(join(dir, 'decisions.py'), `
 
-def predict_with_settings(data, *, policy_config, capabilities):
-    prediction = predict(data, policy_config=policy_config, capabilities=capabilities)
-    for proposal in prediction.get('proposals', []):
-        proposal.update(model='fixture/candidate', thinking='low', candidate_guidance=${JSON.stringify(guide)})
+def predict_with_settings(
+    chance: ap.ChanceInfo,
+    history: ap.History,
+    workspace: str,
+    active_branches: Sequence[ap.CandidateSummary],
+    authority_active_tools: Sequence[ap.ToolRecord],
+    policy_state: ap.PolicyState,
+    policy_config: Mapping[str, Any],
+    capabilities: ap.Capabilities | None,
+) -> ap.PredictBatch | ap.Abstain:
+    from dataclasses import replace
+    prediction = predict(
+        chance, history, workspace, active_branches, authority_active_tools,
+        policy_state, policy_config, capabilities,
+    )
+    if isinstance(prediction, ap.PredictBatch):
+        return ap.PredictBatch([
+            replace(p, model='fixture/candidate', thinking='low', candidate_guidance=${JSON.stringify(guide)})
+            for p in prediction.proposals
+        ])
     return prediction
 
-def dispose_with_promotion(data, *, policy_config, capabilities):
+def dispose_with_promotion(
+    candidates: list[ap.DisposeCandidate],
+    history: ap.History,
+    authority_outcome,
+    authority_observations: Sequence[ap.ToolRecord],
+    authority_suffix: ap.AuthoritySuffix,
+    action_reads: ap.PerBranch[ap.ActionReads],
+    action_writes: ap.PerBranch[ap.ActionWrites],
+    unchanged_overlaps: ap.PerBranch[ap.UnchangedOverlaps],
+    workspace: str,
+    policy_state: ap.PolicyState,
+    policy_config: Mapping[str, Any],
+) -> ap.Dispose:
     # Exercise model restoration under a policy that explicitly allows this promotion.
-    return {'actions': [{'intent': 'Promote'}]} if data['resolution'] == 'accepted' else dispose(data, policy_config=policy_config, capabilities=capabilities)
+    out = {}
+    rest = []
+    for c in candidates:
+        if c.resolution == 'accepted':
+            out[c.branch_id] = ap.Promote()
+        else:
+            rest.append(c)
+    if rest:
+        base = dispose(
+            rest, history, authority_outcome, authority_observations, authority_suffix,
+            action_reads, action_writes, unchanged_overlaps, workspace, policy_state, policy_config,
+        )
+        out.update(base.dispositions)
+    return ap.Dispose(out)
 `);
         const config = fs.readFileSync(manifest, 'utf8').replaceAll(/function: predict\b/g, 'function: predict_with_settings')
             .replaceAll('function: dispose', 'function: dispose_with_promotion')
@@ -264,7 +305,7 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
         write('pytest', '#!/bin/sh\ncat a.py\n', true);
         write('test_values.py', 'import time\nimport a, b\ndef test_edited():\n    time.sleep(1.5)\n    assert a.value == b.value == 2\n');
         const manifest = modelPolicy(root, write, {fast: false, tools: true});
-        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_split(data, *, policy_config, capabilities):\n    if data['resolution'] == 'accepted':\n        return {'actions': [{'intent': 'Promote'}]}\n    return {'actions': []}\n`);
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_split(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Wait() for c in candidates})\n`);
         fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_split\n      history:')
             .replaceAll('max_steps: 12', 'max_steps: 1'));
         return manifest;
@@ -307,24 +348,34 @@ for (const [intent, accepted] of [['Salvage', true], ['Salvage', false], ['Yield
         const dir = join(root, 'policy');
         fs.appendFileSync(join(dir, 'decisions.py'), `
 
-def extent_partial(data, *, policy_config, capabilities):
+def extent_partial() -> ap.Extent:
     # This synthetic policy stages a candidate write to exercise artifact transfer.
-    return 'continue'
+    return ap.Extent.CONTINUE
 
-def match_partial(data, *, policy_config, capabilities):
-    result = match_proposal(data, policy_config=policy_config, capabilities=capabilities)
-    result['details'] = {'partial': True}
-    return result
+def match_partial(
+    proposal: ap.ProposalView,
+    candidate: ap.CandidateFacts,
+    authority: ap.CandidateFacts,
+    candidate_results: Sequence[ap.ToolRecord],
+    authority_outcome,
+    evidence,
+    workspace: str,
+) -> ap.Match:
+    result = match_proposal(proposal, candidate, authority, candidate_results, authority_outcome, evidence, workspace)
+    return ap.Match(result.verdict, {'partial': True})
 
-def dispose_partial(data, *, policy_config, capabilities):
-    assert data['context']['match']['details']['partial'] is True
-    assert data['branch']['proposal']['provenance']['extra']['phase'] == 'pre_edit'
-    result = next(item for item in data['context']['candidate_results'] if item.get('tool_name') == 'write')
-    action = {'intent': '${intent}', 'results': [{'id': result['action_id'], 'notification': 'Selected artifact transferred.'}]}
-    return {'actions': [action${intent === 'Salvage' && !accepted ? ", {'intent': 'Discard'}" : ''}]}
+def dispose_partial(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    out = {}
+    for entry in candidates:
+        assert entry.match is not None and entry.match.details['partial'] is True
+        assert entry.proposal.provenance['extra']['phase'] == 'pre_edit'
+        result = next(item for item in entry.candidate_results if item.tool_name == 'write')
+        delivered = [ap.DeliveredResult(id=result.action_id, notification='Selected artifact transferred.')]
+        out[entry.branch_id] = ap.${intent}(results=delivered)
+    return ap.Dispose(out)
 `);
         const config = fs.readFileSync(join(dir, 'policy.yaml'), 'utf8')
-            .replaceAll('    extent:\n      inputs:', '    extent:\n      function: extent_partial\n      inputs:')
+            .replaceAll('    extent:\n      max_steps:', '    extent:\n      function: extent_partial\n      max_steps:')
             .replaceAll('function: match_proposal', 'function: match_partial').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_partial\n      history:');
         fs.writeFileSync(join(dir, 'policy.yaml'), config);
         return join(dir, 'policy.yaml');

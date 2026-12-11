@@ -221,10 +221,18 @@ fn nonblank_str(value: &str) -> bool {
 }
 
 pub(super) fn validate_proposal_value(value: &Value, nullable: bool) -> bool {
+    if !nullable
+        && let Some(obj) = value.as_object()
+        && ["model", "thinking", "candidate_guidance", "base_chance_id", "provenance"]
+            .iter()
+            .any(|k| matches!(obj.get(*k), Some(Value::Null)))
+    {
+        return false;
+    }
     let Ok(prop) = ProposalOutput::deserialize(value) else {
         return false;
     };
-    validate_proposal_output(&prop, nullable)
+    validate_proposal_output(&prop)
 }
 
 pub(super) fn validate_candidate_fields_value(value: &Value, nullable: bool) -> bool {
@@ -240,7 +248,7 @@ pub(super) fn validate_candidate_fields_value(value: &Value, nullable: bool) -> 
     check_field("model") && check_field("thinking") && check_field("candidate_guidance")
 }
 
-fn validate_proposal_output(prop: &ProposalOutput, nullable: bool) -> bool {
+fn validate_proposal_output(prop: &ProposalOutput) -> bool {
     let has_payload = match &prop.payload {
         Some(Value::Null) => return false,
         Some(_) => true,
@@ -265,7 +273,6 @@ fn validate_proposal_output(prop: &ProposalOutput, nullable: bool) -> bool {
         }
     }
     let valid_text = |opt: &Option<String>| opt.as_deref().is_none_or(nonblank_str);
-    let _ = nullable;
     valid_text(&prop.model) && valid_text(&prop.thinking) && valid_text(&prop.candidate_guidance)
 }
 
@@ -335,7 +342,7 @@ pub(super) fn validate_decision_result(
                     require(
                         batch.generation == "batch"
                             && !batch.proposals.is_empty()
-                            && batch.proposals.iter().all(|p| validate_proposal_output(p, true)),
+                            && batch.proposals.iter().all(|p| validate_proposal_output(p)),
                         "invalid or currently unsupported predict result",
                     )?;
                 }
@@ -413,13 +420,13 @@ fn validate_partial_fields(
     if results.is_empty() {
         return !is_salvage || has_handoff;
     }
-    let Ok(selections) = results
+    let selections: Vec<crate::protocol::contract::PartResult> = results
         .iter()
-        .map(|r| serde_json::from_value::<crate::protocol::contract::PartResult>(serde_json::json!({"id": r.id, "files": r.files})))
-        .collect::<Result<Vec<_>, _>>()
-    else {
-        return false;
-    };
+        .map(|r| crate::protocol::contract::PartResult {
+            id: r.id.clone(),
+            files: r.files.clone(),
+        })
+        .collect();
     PartSelection::valid_results(&selections)
         && results.iter().all(|r| nonblank_str(&r.notification))
 }
@@ -495,6 +502,13 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
                 if let Some(mappings) = reuse_tool_result {
                     for mapping in mappings {
                         if !reuse_targets.insert(mapping.target_action_id.as_str()) {
+                            return Err(());
+                        }
+                    }
+                }
+                for r in results {
+                    for f in &r.files {
+                        if !delivered_files.insert(f.as_str()) {
                             return Err(());
                         }
                     }
@@ -617,60 +631,12 @@ class _PerBranchMap(Mapping[str, T]):
         return len(self._raw)
 
 
-class ActionStatus(str, Enum):
-    SUCCEEDED = 'succeeded'
-    FAILED = 'failed'
-    CANCELLED = 'cancelled'
-    RUNNING = 'running'
-    PAUSED = 'paused'
+"#,
+    );
 
-
-class Phase(str, Enum):
-    MODEL_INFERENCE = 'model_inference'
-    TOOL_EXECUTION = 'tool_execution'
-    NLE_ACTION = 'nle_action'
-
-
-class BranchStatusKind(str, Enum):
-    RUNNING = 'running'
-    BLOCKED = 'blocked'
-    FINISHED = 'finished'
-    PROMOTING = 'promoting'
-    PROMOTED = 'promoted'
-    DISCARDED = 'discarded'
-
-
-class BlockedReason(str, Enum):
-    EXTENT_REACHED = 'extent_reached'
-    EFFECT_GATE = 'effect_gate'
-    EFFECT_WRITE_HELD = 'effect_write_held'
-
-
-class Extent(str, Enum):
-    CONTINUE = 'continue'
-    STOP = 'stop'
-
-
-class EffectMode(str, Enum):
-    ALLOW = 'allow'
-    DENY = 'deny'
-    BLOCK = 'block'
-    STAGE = 'stage'
-    SIMULATE = 'simulate'
-    DEFAULT = 'default'
-
-
-class MatchVerdict(str, Enum):
-    COMPATIBLE = 'compatible'
-    INCOMPATIBLE = 'incompatible'
-    INDETERMINATE = 'indeterminate'
-    ERROR = 'error'
-
-
-class RebalanceOp(str, Enum):
-    PAUSE = 'pause'
-    RESUME = 'resume'
-    PREEMPT = 'preempt'
+    emit_rust_enums(&mut out);
+    out.push_str(
+        r#"
 
 
 class PolicyState(Mapping[str, Any]):
@@ -755,6 +721,8 @@ class ToolRecord:
     content: str = ''
     result: Any = None
     evidence: Any = None
+    source_branch_id: str | None = None
+    notification: str | None = None
 
     @classmethod
     def _from_raw(cls, raw: Any) -> ToolRecord:
@@ -780,6 +748,8 @@ class ToolRecord:
             content=str(raw.get('content') or ''),
             result=raw.get('result') if raw.get('result') is not None else raw.get('output'),
             evidence=raw.get('evidence'),
+            source_branch_id=raw.get('source_branch_id'),
+            notification=raw.get('notification'),
         )
 
 
@@ -1468,16 +1438,25 @@ class TaskEndMeta:
 
 # --- Output Primitives ---
 
+def _serialize_value(value: Any) -> Any:
+    if hasattr(value, 'to_dict') and callable(value.to_dict):
+        return _serialize_value(value.to_dict())
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, (list, tuple)):
+        return [_serialize_value(item) for item in value]
+    if isinstance(value, Mapping):
+        return {k: _serialize_value(v) for k, v in value.items()}
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class WithState(Generic[T]):
     result: T
     patch: Mapping[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        res = self.result.to_dict() if hasattr(self.result, 'to_dict') else self.result
-        if isinstance(res, Enum):
-            res = res.value
-        return {'result': res, 'policy_state_patch': dict(self.patch)}
+        return {'result': _serialize_value(self.result), 'policy_state_patch': dict(self.patch)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1486,10 +1465,7 @@ class SplitSegment:
     op: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        out: dict[str, Any] = {'command': self.command}
-        if self.op is not None:
-            out['op'] = self.op
-        return out
+        return {'op': self.op, 'command': self.command}
 
 
 class Admit:
@@ -1533,16 +1509,8 @@ class Effect:
         return cls(EffectMode.BLOCK, reason)
 
     @classmethod
-    def stage(cls, reason: str | None = None) -> Effect:
-        return cls(EffectMode.STAGE, reason)
-
-    @classmethod
     def simulate(cls, reason: str | None = None) -> Effect:
         return cls(EffectMode.SIMULATE, reason)
-
-    @classmethod
-    def default(cls, reason: str | None = None) -> Effect:
-        return cls(EffectMode.DEFAULT, reason)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1763,77 +1731,85 @@ class Dispose:
 "#,
     );
 
-    // Emit the authoritative decision parameter & return type tables from Rust Decision enum.
-    out.push_str("\n\n_PARAM_TYPES: dict[str, Any] = {\n");
-    let param_entries: &[(&str, &str)] = &[
-        ("op", "AdmitOp"),
-        ("pending_chances", "list[PendingChance]"),
-        ("active", "list[CandidateSummary]"),
-        ("paused", "list[CandidateSummary]"),
-        ("progress", "Progress"),
-        ("chance", "ChanceInfo"),
-        ("assumption_set", "list[AssumptionRef]"),
-        ("candidates", "list[CandidateSummary]"),
-        ("effect", "EffectAction"),
-        ("proposal", "ProposalView"),
-        ("evidence", "Any"),
-        ("chance_id", "str"),
-        ("task", "TaskSummary"),
-        ("authority_actions", "list[dict[str, Any]]"),
-        ("speculations", "list[dict[str, Any]]"),
-        ("meta", "TaskEndMeta"),
-        ("user_task", "UserTask"),
-        ("branch", "BranchView"),
-        ("workspace", "str"),
-        ("runtime", "RuntimeView"),
-        ("policy_state", "PolicyState"),
-        ("history", "History"),
-        ("authority_suffix", "AuthoritySuffix"),
-        ("authority_outcome", "Any"),
-        ("candidate_results", "Sequence[ToolRecord]"),
-        ("scheduling", "SchedulingView"),
-        ("hook_count", "int"),
-        ("active_time", "float"),
-        ("resource_counters", "ResourceCounters"),
-        ("result_facts", "ResultFacts"),
-        ("semantic_facts", "SemanticFacts"),
-        ("action_counts", "Mapping[str, Any]"),
-        ("action_writes", "ActionWrites"),
-        ("action_reads", "ActionReads"),
-        ("action_net_accesses", "Mapping[str, Any]"),
-        ("tool_latency", "Mapping[str, Any]"),
-        ("inference_load", "Mapping[str, Any]"),
-        ("in_flight_inference", "InFlightInference | None"),
-        ("in_flight_content", "InFlightContent | None"),
-        ("model_usage", "ModelUsage"),
-        ("unchanged_overlaps", "UnchangedOverlaps"),
-        ("observation", "Any"),
-        ("task_id", "str"),
-        ("active_branches", "Sequence[CandidateSummary]"),
-        ("authority_active_tools", "Sequence[ToolRecord]"),
-        ("is_authority", "bool"),
-        ("runtime_backends", "Sequence[str]"),
-        ("task_branches", "Sequence[CandidateSummary]"),
-        ("steps_completed", "int"),
-        ("operation_id", "str"),
-        ("authority", "CandidateFacts"),
-        ("candidate", "CandidateFacts"),
-        ("sibling_candidate_count", "int"),
-        ("authority_observations", "Sequence[ToolRecord]"),
-        ("policy_config", "Mapping[str, Any]"),
-        ("capabilities", "Capabilities | None"),
+    // Single Rust table driving both `_PARAM_TYPES` and `_unpack_param`.
+    // Tuple: (param_name, python_type, unpack_expr) where `val` is the raw field value.
+    let param_specs: &[(&str, &str, Option<&str>)] = &[
+        ("op", "AdmitOp", Some("AdmitOp._from_raw(val)")),
+        ("pending_chances", "list[PendingChance]", Some("_LazySeq(val or (), PendingChance._from_raw)")),
+        ("active", "list[CandidateSummary]", Some("_LazySeq(val or (), CandidateSummary._from_raw)")),
+        ("paused", "list[CandidateSummary]", Some("_LazySeq(val or (), CandidateSummary._from_raw)")),
+        ("progress", "Progress", Some("Progress._from_raw(val)")),
+        ("chance", "ChanceInfo", Some("ChanceInfo._from_raw(val)")),
+        ("assumption_set", "list[AssumptionRef]", Some("_LazySeq(val or (), AssumptionRef._from_raw)")),
+        ("candidates", "list[CandidateSummary]", Some("_LazySeq(val or (), CandidateSummary._from_raw)")),
+        ("effect", "EffectAction", Some("EffectAction._from_raw(val)")),
+        ("proposal", "ProposalView", Some("ProposalView._from_raw(val)")),
+        ("evidence", "Any", None),
+        ("chance_id", "str", None),
+        ("task", "TaskSummary", Some("TaskSummary._from_raw(val)")),
+        ("authority_actions", "list[dict[str, Any]]", None),
+        ("speculations", "list[dict[str, Any]]", None),
+        ("meta", "TaskEndMeta", Some("TaskEndMeta._from_raw(val)")),
+        ("user_task", "UserTask", Some("UserTask._from_raw(val)")),
+        ("branch", "BranchView", Some("BranchView._from_raw(val)")),
+        ("workspace", "str", None),
+        ("runtime", "RuntimeView", Some("RuntimeView._from_raw(val)")),
+        ("policy_state", "PolicyState", Some("PolicyState(val)")),
+        ("history", "History", Some("_LazySeq(val or (), ToolRecord._from_raw)")),
+        ("authority_suffix", "AuthoritySuffix", Some("AuthoritySuffix._from_raw(val)")),
+        ("authority_outcome", "Any", None),
+        ("candidate_results", "Sequence[ToolRecord]", Some("_LazySeq(val or (), ToolRecord._from_raw)")),
+        ("scheduling", "SchedulingView", Some("SchedulingView._from_raw(val)")),
+        ("hook_count", "int", None),
+        ("active_time", "float", None),
+        ("resource_counters", "ResourceCounters", Some("ResourceCounters._from_raw(val)")),
+        ("result_facts", "ResultFacts", Some("ResultFacts._from_raw(val)")),
+        ("semantic_facts", "SemanticFacts", Some("SemanticFacts._from_raw(val)")),
+        ("action_counts", "Mapping[str, Any]", None),
+        ("action_writes", "ActionWrites", Some("ActionWrites._from_raw(val)")),
+        ("action_reads", "ActionReads", Some("ActionReads._from_raw(val)")),
+        ("action_net_accesses", "Mapping[str, Any]", None),
+        ("tool_latency", "Mapping[str, Any]", None),
+        ("inference_load", "Mapping[str, Any]", None),
+        ("in_flight_inference", "InFlightInference | None", Some("InFlightInference._from_raw(val)")),
+        ("in_flight_content", "InFlightContent | None", Some("InFlightContent._from_raw(val)")),
+        ("model_usage", "ModelUsage", Some("ModelUsage._from_raw(val)")),
+        ("unchanged_overlaps", "UnchangedOverlaps", Some("UnchangedOverlaps._from_raw(val)")),
+        ("observation", "Any", None),
+        ("task_id", "str", None),
+        ("active_branches", "Sequence[CandidateSummary]", Some("_LazySeq(val or (), CandidateSummary._from_raw)")),
+        ("authority_active_tools", "Sequence[ToolRecord]", Some("_LazySeq(val or (), ToolRecord._from_raw)")),
+        ("is_authority", "bool", None),
+        ("runtime_backends", "Sequence[str]", None),
+        ("task_branches", "Sequence[CandidateSummary]", Some("_LazySeq(val or (), CandidateSummary._from_raw)")),
+        ("steps_completed", "int", None),
+        ("operation_id", "str", None),
+        ("authority", "CandidateFacts", Some("CandidateFacts._from_raw(val)")),
+        ("candidate", "CandidateFacts", Some("CandidateFacts._from_raw(val)")),
+        ("sibling_candidate_count", "int", None),
+        ("authority_observations", "Sequence[ToolRecord]", Some("_LazySeq(val or (), ToolRecord._from_raw)")),
+        ("policy_config", "Mapping[str, Any]", None),
+        ("capabilities", "Capabilities | None", None),
     ];
-    for (name, ty) in param_entries {
+
+    out.push_str("\n\n_PARAM_TYPES: dict[str, Any] = {\n");
+    for (name, ty, _) in param_specs {
         out.push_str(&format!("    '{name}': {ty},\n"));
     }
     out.push_str("}\n");
 
+    let overrides: &[(&str, &str, &str, &str)] = &[
+        ("launch", "authority", "Mapping[str, Any]", "val"),
+        ("dispose", "candidates", "list[DisposeCandidate]", "_LazySeq(val or (), DisposeCandidate._from_raw)"),
+        ("dispose", "action_writes", "PerBranch[ActionWrites]", "_PerBranchMap({c['branch_id']: c.get('action_writes') for c in data['candidates']}, ActionWrites._from_raw)"),
+        ("dispose", "action_reads", "PerBranch[ActionReads]", "_PerBranchMap({c['branch_id']: c.get('action_reads') for c in data['candidates']}, ActionReads._from_raw)"),
+        ("dispose", "unchanged_overlaps", "PerBranch[UnchangedOverlaps]", "_PerBranchMap({c['branch_id']: c.get('unchanged_overlaps') for c in data['candidates']}, UnchangedOverlaps._from_raw)"),
+    ];
+
     out.push_str("\n_DECISION_PARAM_OVERRIDES: dict[tuple[str, str], Any] = {\n");
-    out.push_str("    ('launch', 'authority'): Mapping[str, Any],\n");
-    out.push_str("    ('dispose', 'candidates'): list[DisposeCandidate],\n");
-    out.push_str("    ('dispose', 'action_writes'): PerBranch[ActionWrites],\n");
-    out.push_str("    ('dispose', 'action_reads'): PerBranch[ActionReads],\n");
-    out.push_str("    ('dispose', 'unchanged_overlaps'): PerBranch[UnchangedOverlaps],\n");
+    for (dec, name, ty, _) in overrides {
+        out.push_str(&format!("    ('{dec}', '{name}'): {ty},\n"));
+    }
     out.push_str("}\n");
 
     out.push_str("\n_DECISION_ALLOWED_PARAMS: dict[str, frozenset[str]] = {\n");
@@ -1872,88 +1848,177 @@ class Dispose:
     }
     out.push_str("}\n");
 
+    out.push_str("\n_UNPACKERS: dict[str, Any] = {\n");
+    for (name, _, unpack) in param_specs {
+        if let Some(expr) = unpack {
+            out.push_str(&format!("    '{name}': lambda val: {expr},\n"));
+        }
+    }
+    out.push_str("}\n");
+
     out.push_str(
         r#"
 
 def _unpack_param(decision: str, name: str, data: Mapping[str, Any]) -> Any:
-    if name in data and name != 'context':
-        val = data[name]
-    else:
-        ctx = data.get('context') or {}
-        if decision == 'dispose' and name in ('action_writes', 'action_reads', 'unchanged_overlaps'):
-            conv = {
-                'action_writes': ActionWrites._from_raw,
-                'action_reads': ActionReads._from_raw,
-                'unchanged_overlaps': UnchangedOverlaps._from_raw,
-            }[name]
-            return _PerBranchMap({c['branch_id']: c.get(name) for c in data['candidates']}, conv)
-        val = ctx.get(name)
-
-    if name == 'user_task':
-        return UserTask._from_raw(val)
-    if name == 'branch':
-        return BranchView._from_raw(val)
-    if name == 'runtime':
-        return RuntimeView._from_raw(val)
-    if name == 'policy_state':
-        return PolicyState(val)
-    if name == 'history':
-        return _LazySeq(val or (), ToolRecord._from_raw)
-    if name == 'authority_suffix':
-        return AuthoritySuffix._from_raw(val)
-    if name == 'candidate_results':
-        return _LazySeq(val or (), ToolRecord._from_raw)
-    if name == 'scheduling':
-        return SchedulingView._from_raw(val)
-    if name == 'resource_counters':
-        return ResourceCounters._from_raw(val)
-    if name == 'result_facts':
-        return ResultFacts._from_raw(val)
-    if name == 'semantic_facts':
-        return SemanticFacts._from_raw(val)
-    if name == 'action_writes':
-        return ActionWrites._from_raw(val)
-    if name == 'action_reads':
-        return ActionReads._from_raw(val)
-    if name == 'unchanged_overlaps':
-        return UnchangedOverlaps._from_raw(val)
-    if name == 'in_flight_inference':
-        return InFlightInference._from_raw(val)
-    if name == 'in_flight_content':
-        return InFlightContent._from_raw(val)
-    if name == 'model_usage':
-        return ModelUsage._from_raw(val)
-    if name == 'op':
-        return AdmitOp._from_raw(val)
-    if name == 'pending_chances':
-        return _LazySeq(val or (), PendingChance._from_raw)
-    if name in ('active', 'paused', 'active_branches', 'task_branches') or (decision == 'launch' and name == 'candidates'):
-        return _LazySeq(val or (), CandidateSummary._from_raw)
-    if name == 'progress':
-        return Progress._from_raw(val)
-    if name == 'chance':
-        return ChanceInfo._from_raw(val)
-    if name == 'assumption_set':
-        return _LazySeq(val or (), AssumptionRef._from_raw)
-    if name == 'effect':
-        return EffectAction._from_raw(val)
-    if name == 'proposal':
-        return ProposalView._from_raw(val)
-    if decision == 'match' and name in ('authority', 'candidate'):
-        return CandidateFacts._from_raw(val)
+    if decision == 'dispose' and name in ('action_writes', 'action_reads', 'unchanged_overlaps'):
+        conv = {
+            'action_writes': ActionWrites._from_raw,
+            'action_reads': ActionReads._from_raw,
+            'unchanged_overlaps': UnchangedOverlaps._from_raw,
+        }[name]
+        return _PerBranchMap({c['branch_id']: c.get(name) for c in data['candidates']}, conv)
+    val = data[name] if (name in data and name != 'context') else (data.get('context') or {}).get(name)
+    if decision == 'launch' and name == 'authority':
+        return val
     if decision == 'dispose' and name == 'candidates':
         return _LazySeq(val or (), DisposeCandidate._from_raw)
-    if name in ('authority_active_tools', 'authority_observations'):
-        return _LazySeq(val or (), ToolRecord._from_raw)
-    if name == 'task':
-        return TaskSummary._from_raw(val)
-    if name == 'meta':
-        return TaskEndMeta._from_raw(val)
-    return val
+    unpack = _UNPACKERS.get(name)
+    return unpack(val) if unpack is not None else val
 "#,
     );
 
     out
+}
+
+#[cfg(test)]
+fn emit_enum(out: &mut String, name: &str, variants: &[(&str, &str)]) {
+    out.push_str(&format!("class {name}(str, Enum):\n"));
+    for (member, wire) in variants {
+        out.push_str(&format!("    {member} = '{wire}'\n"));
+    }
+    out.push_str("\n\n");
+}
+
+/// Exhaustively derives Python `Enum` definitions from the authoritative Rust enums.
+/// Adding or renaming a Rust variant causes a compile error here until synchronized.
+#[cfg(test)]
+fn emit_rust_enums(out: &mut String) {
+    use crate::control_plane::gateway::agent::protocol::{ActionStatus, BlockedReason};
+    use crate::control_plane::speculative_tree::BranchStatus;
+
+    let action_status_wire = |s: ActionStatus| match s {
+        ActionStatus::Succeeded => ("SUCCEEDED", "succeeded"),
+        ActionStatus::Failed => ("FAILED", "failed"),
+        ActionStatus::Cancelled => ("CANCELLED", "cancelled"),
+        ActionStatus::TimedOut => ("TIMED_OUT", "timed_out"),
+    };
+    emit_enum(
+        out,
+        "ActionStatus",
+        &[
+            action_status_wire(ActionStatus::Succeeded),
+            action_status_wire(ActionStatus::Failed),
+            action_status_wire(ActionStatus::Cancelled),
+            action_status_wire(ActionStatus::TimedOut),
+        ],
+    );
+
+    emit_enum(
+        out,
+        "Phase",
+        &[
+            ("MODEL_INFERENCE", "model_inference"),
+            ("TOOL_EXECUTION", "tool_execution"),
+            ("NLE_ACTION", "nle_action"),
+        ],
+    );
+
+    let branch_status_wire = |s: BranchStatus| match s {
+        BranchStatus::Running => ("RUNNING", "running"),
+        BranchStatus::Blocked(_) => ("BLOCKED", "blocked"),
+        BranchStatus::Finished => ("FINISHED", "finished"),
+        BranchStatus::Promoting => ("PROMOTING", "promoting"),
+        BranchStatus::Promoted => ("PROMOTED", "promoted"),
+        BranchStatus::Discarded => ("DISCARDED", "discarded"),
+    };
+    emit_enum(
+        out,
+        "BranchStatusKind",
+        &[
+            branch_status_wire(BranchStatus::Running),
+            branch_status_wire(BranchStatus::Blocked(BlockedReason::ExtentReached)),
+            branch_status_wire(BranchStatus::Finished),
+            branch_status_wire(BranchStatus::Promoting),
+            branch_status_wire(BranchStatus::Promoted),
+            branch_status_wire(BranchStatus::Discarded),
+        ],
+    );
+
+    let blocked_reason_wire = |r: BlockedReason| match r {
+        BlockedReason::ExtentReached => ("EXTENT_REACHED", "extent_reached"),
+        BlockedReason::Rebalanced => ("REBALANCED", "rebalanced"),
+        BlockedReason::EffectGate => ("EFFECT_GATE", "effect_gate"),
+        BlockedReason::EffectWriteHeld => ("EFFECT_WRITE_HELD", "effect_write_held"),
+    };
+    emit_enum(
+        out,
+        "BlockedReason",
+        &[
+            blocked_reason_wire(BlockedReason::ExtentReached),
+            blocked_reason_wire(BlockedReason::Rebalanced),
+            blocked_reason_wire(BlockedReason::EffectGate),
+            blocked_reason_wire(BlockedReason::EffectWriteHeld),
+        ],
+    );
+
+    let extent_wire = |e: ExtentOutput| match e {
+        ExtentOutput::Continue => ("CONTINUE", "continue"),
+        ExtentOutput::Stop => ("STOP", "stop"),
+    };
+    emit_enum(
+        out,
+        "Extent",
+        &[extent_wire(ExtentOutput::Continue), extent_wire(ExtentOutput::Stop)],
+    );
+
+    let effect_wire = |m: EffectMode| match m {
+        EffectMode::Allow => ("ALLOW", "allow"),
+        EffectMode::Simulate => ("SIMULATE", "simulate"),
+        EffectMode::Block => ("BLOCK", "block"),
+        EffectMode::Deny => ("DENY", "deny"),
+    };
+    emit_enum(
+        out,
+        "EffectMode",
+        &[
+            effect_wire(EffectMode::Allow),
+            effect_wire(EffectMode::Deny),
+            effect_wire(EffectMode::Block),
+            effect_wire(EffectMode::Simulate),
+        ],
+    );
+
+    let match_wire = |v: MatchVerdict| match v {
+        MatchVerdict::Compatible => ("COMPATIBLE", "compatible"),
+        MatchVerdict::Incompatible => ("INCOMPATIBLE", "incompatible"),
+        MatchVerdict::Indeterminate => ("INDETERMINATE", "indeterminate"),
+        MatchVerdict::Error => ("ERROR", "error"),
+    };
+    emit_enum(
+        out,
+        "MatchVerdict",
+        &[
+            match_wire(MatchVerdict::Compatible),
+            match_wire(MatchVerdict::Incompatible),
+            match_wire(MatchVerdict::Indeterminate),
+            match_wire(MatchVerdict::Error),
+        ],
+    );
+
+    let rebalance_wire = |op: RebalanceOp| match op {
+        RebalanceOp::Pause => ("PAUSE", "pause"),
+        RebalanceOp::Resume => ("RESUME", "resume"),
+        RebalanceOp::Preempt => ("PREEMPT", "preempt"),
+    };
+    emit_enum(
+        out,
+        "RebalanceOp",
+        &[
+            rebalance_wire(RebalanceOp::Pause),
+            rebalance_wire(RebalanceOp::Resume),
+            rebalance_wire(RebalanceOp::Preempt),
+        ],
+    );
 }
 
 #[cfg(test)]
@@ -1975,5 +2040,45 @@ mod tests {
                 "policy_lib/ascout_policy/_schema.py is out of date with Rust contract.rs; run ASCOUT_UPDATE_SCHEMA=1 cargo test --lib python_schema_is_up_to_date"
             );
         }
+    }
+
+    #[test]
+    fn validate_cohort_dispose_rejects_yield_salvage_file_conflict() {
+        let data = serde_json::json!({
+            "candidates": [
+                {"branch_id": "b1", "resolution": "rejected"},
+                {"branch_id": "b2", "resolution": "rejected"}
+            ]
+        });
+        let conflicting = serde_json::json!({
+            "b1": {
+                "intent": "Yield",
+                "results": [{"id": "a1", "files": ["/shared.txt"], "notification": "from yield"}]
+            },
+            "b2": {
+                "intent": "Salvage",
+                "results": [{"id": "a2", "files": ["/shared.txt"], "notification": "from salvage"}]
+            }
+        });
+        assert!(validate_cohort_dispose(&data, &conflicting).is_err());
+
+        let disjoint = serde_json::json!({
+            "b1": {
+                "intent": "Yield",
+                "results": [{"id": "a1", "files": ["/a.txt"], "notification": "from yield"}]
+            },
+            "b2": {
+                "intent": "Salvage",
+                "results": [{"id": "a2", "files": ["/b.txt"], "notification": "from salvage"}]
+            }
+        });
+        assert!(validate_cohort_dispose(&data, &disjoint).is_ok());
+    }
+
+    #[test]
+    fn validate_proposal_value_enforces_nullable() {
+        let with_null = serde_json::json!({"model": null, "payload": "ok"});
+        assert!(!validate_proposal_value(&with_null, false));
+        assert!(validate_proposal_value(&with_null, true));
     }
 }

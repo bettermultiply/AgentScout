@@ -88,6 +88,8 @@ def split_shell_commands(source):
 
 
 def entry_output(entry):
+    if hasattr(entry, 'output_text'):
+        return entry.output_text
     result = entry.get('result') or entry
     content = result.get('content')
     if isinstance(content, str):
@@ -96,7 +98,7 @@ def entry_output(entry):
         return '\n'.join(
             part.get('text', '')
             for part in content
-            if isinstance(part, dict) and part.get('type') == 'text'
+            if isinstance(part, Mapping) and part.get('type') == 'text'
         )
     return str(result.get('content') or result.get('payload') or '')
 

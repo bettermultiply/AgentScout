@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 import ast
 import posixpath
 import re
@@ -787,7 +788,7 @@ def verification_masks_exit(command):
 
 def verification_exit_code(result):
     code = result.get('exit_code')
-    if type(code) is not int and isinstance(result.get('details'), dict):
+    if type(code) is not int and isinstance(result.get('details'), Mapping):
         code = result['details'].get('exitCode')
     return code if type(code) is int else None
 
@@ -802,7 +803,7 @@ def verification_outcome(command, result):
     if _HEREDOC.search(command) or re.search(rf'\b{_PYTHON}\s+(?:-B\s+)?-c\s', command):
         return None
     details = result.get('details') or {}
-    if not isinstance(details, dict):
+    if not isinstance(details, Mapping):
         details = {}
     if result.get('subcommands_truncated') or details.get('subcommandsTruncated'):
         return None
@@ -814,7 +815,7 @@ def verification_outcome(command, result):
     observed = Counter()
     verdict = 0
     for record in records:
-        if not isinstance(record, dict) or not isinstance(source := record.get('command'), str):
+        if not isinstance(record, Mapping) or not isinstance(source := record.get('command'), str):
             return None
         # A DEBUG callback captures the redirected runner separately from its
         # log display. Admission of the full command already checked the log.

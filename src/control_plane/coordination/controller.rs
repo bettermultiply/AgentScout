@@ -2142,22 +2142,9 @@ fn resolve_partial_acceptance(
     Ok(PartialDisposition { results, reuse, model_output })
 }
 
-fn branch_status_fields(
-    status: BranchStatus,
-) -> (&'static str, Option<crate::control_plane::gateway::agent::protocol::BlockedReason>) {
-    match status {
-        BranchStatus::Running => ("running", None),
-        BranchStatus::Blocked(reason) => ("blocked", Some(reason)),
-        BranchStatus::Finished => ("finished", None),
-        BranchStatus::Promoting => ("promoting", None),
-        BranchStatus::Promoted => ("promoted", None),
-        BranchStatus::Discarded => ("discarded", None),
-    }
-}
-
 pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {
     let chance = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id));
-    let (status, blocked_reason) = branch_status_fields(branch.status);
+    let (status, blocked_reason) = branch.status.status_fields();
     json!({
         "branch_id": branch.branch_id,
         "chance_id": branch.chance_id,
@@ -2195,11 +2182,14 @@ pub(super) fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, ma
 }
 
 pub(super) fn branch_history(tree: &SpeculativeTree, branch: &str, operation: &str, max_entries: usize) -> Vec<Value> {
-    let transcript = tree.recent_transcript(branch, max_entries).map(|entry| (
-        entry["timestamp"].as_u64().unwrap_or(0),
-        json!({"role": entry["role"].as_str().map(summary), "custom_type": entry["customType"].as_str().map(summary),
-            "content": content(&entry["content"])})
-    ));
+    let transcript = tree.recent_transcript(branch, max_entries).map(|entry| {
+        let text = content(&entry["content"]);
+        (
+            entry["timestamp"].as_u64().unwrap_or(0),
+            json!({"role": entry["role"].as_str().map(summary), "custom_type": entry["customType"].as_str().map(summary),
+                "output_text": text, "content": text}),
+        )
+    });
     let actions = recent_completed_actions(tree, branch, operation, max_entries);
     let mut history: Vec<_> = transcript.chain(actions.into_iter().rev().map(|entry| (entry["timestamp_ms"].as_u64().unwrap_or(0), entry))).collect();
     history.sort_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
@@ -2215,70 +2205,11 @@ pub(super) fn summary(text: &str) -> &str {
 }
 
 pub(super) fn content_with_truncated(value: &Value) -> (String, bool) {
-    const MAX_BYTES: usize = 8 * 1024;
-    if let Some(text) = value.as_str() {
-        let end = text.floor_char_boundary(MAX_BYTES);
-        return (text[..end].to_owned(), end < text.len());
-    }
-    let mut content = String::new();
-    let mut truncated = false;
-    let parts: Vec<&str> = value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|part| part["text"].as_str())
-        .collect();
-    if parts.len() > 16 {
-        truncated = true;
-    }
-    for (index, text) in parts.into_iter().take(16).enumerate() {
-        if content.len() == MAX_BYTES {
-            truncated = true;
-            break;
-        }
-        if index > 0 {
-            content.push('\n');
-        }
-        let remaining = MAX_BYTES - content.len();
-        let end = text.floor_char_boundary(remaining);
-        content.push_str(&text[..end]);
-        if end < text.len() {
-            truncated = true;
-            break;
-        }
-    }
-    (content, truncated)
+    crate::control_plane::extract_output_text_with_truncated(value)
 }
 
 fn content(value: &Value) -> String {
-    // Share the text budget across parts so multipart entries stay within the same limit.
-    const MAX_BYTES: usize = 8 * 1024;
-    if let Some(text) = value.as_str() {
-        return text[..text.floor_char_boundary(MAX_BYTES)].to_owned();
-    }
-    let mut content = String::new();
-    for (index, text) in value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(16)
-        .filter_map(|part| part["text"].as_str())
-        .enumerate()
-    {
-        if content.len() == MAX_BYTES {
-            break;
-        }
-        if index > 0 {
-            content.push('\n');
-        }
-        let remaining = MAX_BYTES - content.len();
-        let end = text.floor_char_boundary(remaining);
-        content.push_str(&text[..end]);
-        if end < text.len() {
-            break;
-        }
-    }
-    content
+    crate::control_plane::extract_output_text(value)
 }
 
 pub(super) fn recent_completed_actions(
@@ -2356,7 +2287,7 @@ fn match_facts(
         .and_then(|chance| chance.speculation_kind);
     let branch_view = branch.map(|record| {
         let mut value = json!(record);
-        let (status, blocked_reason) = branch_status_fields(record.status);
+        let (status, blocked_reason) = record.status.status_fields();
         if let Some(obj) = value.as_object_mut() {
             obj.insert("status".into(), json!(status));
             obj.insert("blocked_reason".into(), json!(blocked_reason));

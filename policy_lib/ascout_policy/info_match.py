@@ -3,6 +3,7 @@ import posixpath
 import re
 import shlex
 from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from fractions import Fraction
@@ -68,13 +69,13 @@ def _path(path):
 
 
 def _call(call):
-    function = call.get('function', call) if isinstance(call, dict) else None
-    if not isinstance(function, dict):
+    function = call.get('function', call) if isinstance(call, Mapping) else None
+    if not isinstance(function, Mapping):
         raise ValueError('invalid tool call')
     name, args = function.get('name'), function.get('arguments')
     if isinstance(args, str):
         args = json.loads(args)
-    if not isinstance(name, str) or not name or not isinstance(args, dict):
+    if not isinstance(name, str) or not name or not isinstance(args, Mapping):
         raise ValueError('invalid tool call')
     return name, args
 
@@ -549,12 +550,12 @@ def _merge(ranges):
 def _readonly_info(name, arguments, workspace):
     values = []
     for field in _IMMUTABLE_ARGUMENTS:
-        value = arguments.get(field) if isinstance(arguments, dict) else None
+        value = arguments.get(field) if isinstance(arguments, Mapping) else None
         if value is not None and type(value) not in (str, int):
             return extract_info_set([{'name': name, 'arguments': arguments}], workspace=workspace)
         values.append(value)
     key = (workspace, name, tuple(values),
-           tuple(sorted(arguments)) if isinstance(arguments, dict) else None)
+           tuple(sorted(arguments)) if isinstance(arguments, Mapping) else None)
     return _cached(_READONLY_INFO, key, lambda: extract_info_set(
         [{'name': name, 'arguments': arguments}], workspace=workspace))
 
@@ -617,19 +618,45 @@ def _uncovered(ranges, start, end):
         yield start, end
 
 
+def _field(entry, key, default=None):
+    if isinstance(entry, Mapping):
+        return entry.get(key, default)
+    return getattr(entry, key, default)
+
+
+def _to_entry_dict(entry) -> dict:
+    if isinstance(entry, Mapping):
+        return dict(entry)
+    status = getattr(entry, 'status', None)
+    return {
+        'action_id': getattr(entry, 'action_id', ''),
+        'tool_name': getattr(entry, 'tool_name', None),
+        'arguments': dict(getattr(entry, 'arguments', None) or {}),
+        'status': status.value if hasattr(status, 'value') else status,
+        'exit_code': getattr(entry, 'exit_code', None),
+        'output_text': getattr(entry, 'output_text', ''),
+        'is_error': getattr(entry, 'is_error', None),
+        'started_at_ms': getattr(entry, 'started_at_ms', None),
+        'result': getattr(entry, 'result', None),
+    }
+
+
 def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace: str | None = None,
                           authority_after=None, authority_summaries=False, include_shell_references=False,
                           mutation=None, exclude_candidate=None):
     def observation(entry):
-        name, args = entry.get('tool_name'), entry.get('arguments') or {}
+        name, args = _field(entry, 'tool_name'), _field(entry, 'arguments') or {}
         output = _entry_output(entry)
         if name == 'bash':
             source = args.get('command')
             if not isinstance(source, str) or may_expose_environment(source):
                 return None
-            result = entry.get('result') or entry
-            details = result.get('details') or {}
-            code = result.get('exit_code', details.get('exitCode') if isinstance(details, dict) else None)
+            code = _field(entry, 'exit_code')
+            if code is None:
+                result = _field(entry, 'result')
+                if isinstance(result, Mapping):
+                    details = result.get('details') or {}
+                    code = result.get('exit_code', details.get('exitCode') if isinstance(details, Mapping) else None)
             readonly = _readonly_info(name, args, workspace).pure_readonly
             if not readonly and not (include_shell_references and type(code) is int):
                 return None
@@ -637,12 +664,16 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
         if name != 'read':
             return None
         info = _readonly_info(name, args, workspace)
-        result = entry.get('result') or entry
-        details = result.get('details') or {}
-        if not info.pure_readonly or entry.get('status') not in (None, 'succeeded') or result.get('is_error'):
+        result = _field(entry, 'result')
+        res_map = result if isinstance(result, Mapping) else (entry if isinstance(entry, Mapping) else {})
+        details = res_map.get('details') or {}
+        status = _field(entry, 'status')
+        status_str = status.value if hasattr(status, 'value') else status
+        is_err = _field(entry, 'is_error') is True or res_map.get('is_error') is True
+        if not info.pure_readonly or status_str not in (None, 'succeeded') or is_err:
             return None
         facts = []
-        content = result.get('content')
+        content = res_map.get('content')
         if (len(info.file_ranges) == 1 and not details.get('truncated') and not details.get('truncation')
                 and (not isinstance(content, list) or len(content) == 1 and content[0].get('type') == 'text')):
             path, ranges = next(iter(info.file_ranges.items()))
@@ -660,7 +691,7 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
         if item is None:
             continue
         key, facts, _ = item
-        notice = entry.get('notification')
+        notice = _field(entry, 'notification')
         if notice is None or notice.endswith('\n' + key[-1]):
             known_outputs.add(key)
         else:
@@ -669,8 +700,8 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
             facts = [fact for fact in facts
                      if line_counts.get(fact[2], 0) == 1 and fact_counts[fact[2]] == 1]
         known_lines.update(facts)
-        started = entry.get('started_at_ms')
-        if not authority_summaries and notice is None and not entry.get('source_branch_id') and (
+        started = _field(entry, 'started_at_ms')
+        if not authority_summaries and notice is None and not _field(entry, 'source_branch_id') and (
                 authority_after is None or started is not None and started >= authority_after):
             authority_lines.update(((path, number), text) for path, number, text in facts)
 
@@ -688,21 +719,23 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
 
     novel = []
     for entry, key, facts, reference in observed:
+        args = _field(entry, 'arguments') or {}
         if key in known_outputs or not key[-1].strip() or (key[0] == 'read' and any(
-                path in blocked for path in _readonly_info('read', entry['arguments'], workspace).file_ranges)):
+                path in blocked for path in _readonly_info('read', args, workspace).file_ranges)):
             continue
         kept = [fact for fact in facts if fact not in known_lines]
         if facts and not kept:
             continue
+        out_entry = _to_entry_dict(entry) if (len(kept) < len(facts) or reference or not isinstance(entry, Mapping)) else entry
         if len(kept) < len(facts):
             path = kept[0][0]
             ranges = list(_merge([(number, number) for _, number, _ in kept]))
             bounds = ', '.join(str(first) if first == last else f'{first}..{last}' for first, last in ranges)
-            entry = dict(entry, cropped_label=f'{path} (lines {bounds})',
-                         cropped_output='\n'.join(line for _, _, line in kept), cropped_ranges=ranges)
+            out_entry = dict(out_entry, cropped_label=f'{path} (lines {bounds})',
+                             cropped_output='\n'.join(line for _, _, line in kept), cropped_ranges=ranges)
         if reference:
-            entry = dict(entry, candidate_shell_reference=True)
-        novel.append(entry)
+            out_entry = dict(out_entry, candidate_shell_reference=True)
+        novel.append(out_entry)
         known_outputs.add(key)
         known_lines.update(facts)
     return novel

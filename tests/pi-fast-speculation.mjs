@@ -10,18 +10,37 @@ const rule = {
     name: 'bash',
     admit: {include: [{kind: 'tool', name: 'bash', max_depth: 1}]},
     ...Object.fromEntries(['extent', 'predict', 'launch', 'effect', 'match', 'dispose']
-        .map(name => [name, {...entry(name), ...(name === 'match' ? {inputs: ['outcome']} : {})}])),
+        .map(name => [name, entry(name)])),
 };
-const implementations = {
-    select: "return [chance['chance_id'] for chance in data['pending_chances']]",
-    launch: 'return True',
-    predict: `return {'generation':'batch','proposals':[{'payload':${JSON.stringify(guess)}}]}`,
-    extent: "return 'continue'",
-    effect: "return {'mode':'allow'}",
-    rebalance: 'return []',
-    match: "return {'verdict':'VERDICT'}",
-    dispose: "return {'actions':[{'intent':'Promote'}]} if data['resolution'] == 'accepted' else {'actions':[{'intent':'Discard'}]}",
-};
+const implementations = [
+    "from __future__ import annotations",
+    "import ascout_policy as ap",
+    "",
+    "def select(pending_chances: list[ap.ChanceInfo]) -> list[str]:",
+    "    return [chance.chance_id for chance in pending_chances]",
+    "",
+    "def launch() -> bool:",
+    "    return True",
+    "",
+    `def predict() -> ap.PredictBatch:
+    return ap.PredictBatch([ap.Proposal(payload=${JSON.stringify(guess)})])`,
+    "",
+    "def extent() -> ap.Extent:",
+    "    return ap.Extent.CONTINUE",
+    "",
+    "def effect() -> ap.Effect:",
+    "    return ap.Effect.allow()",
+    "",
+    "def rebalance() -> list[ap.RebalanceAction]:",
+    "    return []",
+    "",
+    "def match(authority_outcome) -> ap.Match:",
+    "    return ap.Match(ap.MatchVerdict.VERDICT)",
+    "",
+    "def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:",
+    "    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Discard() for c in candidates})",
+].join('\n') + '\n';
+
 for (const scenario of ['hit', 'miss', 'bind']) test('candidate environment ' + scenario, {timeout:30000}, async t => {
     const bind = scenario === 'bind', hit = scenario === 'hit';
     const file = (root, name) => join(root, 'workspace', name);
@@ -30,8 +49,7 @@ for (const scenario of ['hit', 'miss', 'bind']) test('candidate environment ' + 
         const dir = join(root, 'policy');
         fs.mkdirSync(dir);
         write('a.txt', 'before\n');
-        fs.writeFileSync(join(dir, 'decisions.py'), Object.entries(implementations)
-            .map(([name, body]) => 'def ' + name + '(data, *, policy_config, capabilities):\n    ' + body.replace('VERDICT', hit ? 'compatible' : 'incompatible') + '\n').join('\n'));
+        fs.writeFileSync(join(dir, 'decisions.py'), implementations.replace('VERDICT', hit ? 'COMPATIBLE' : 'INCOMPATIBLE'));
         const policy = join(dir, 'policy.yaml');
         fs.writeFileSync(policy, JSON.stringify({version:1, language:'python', files:['decisions.py'], select:entry('select'), rebalance:entry('rebalance'), rules:[rule]}));
         return policy;
