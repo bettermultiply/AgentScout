@@ -474,7 +474,12 @@ impl SpeculativeTree {
                 else if status == ActionStatus::Failed || is_error { counts.1 += 1; progress.failed_tools += 1; }
                 if branch.role == BranchRole::Candidate {
                     let mut completed = recent.clone();
+                    completed["action_id"] = json!(action_id);
                     completed["result"] = result.clone();
+                    completed["exit_code"] = json!(crate::control_plane::action_exit_code(&result));
+                    completed["output_text"] = json!(crate::control_plane::extract_output_text(
+                        result.get("content").unwrap_or(&result["payload"])
+                    ));
                     completed["started_at_ms"] = json!(started_at_ms);
                     completed["timestamp_ms"] = json!(timestamp_ms);
                     progress.completed_tools.push(completed);

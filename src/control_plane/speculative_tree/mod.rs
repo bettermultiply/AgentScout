@@ -60,6 +60,17 @@ pub enum CleanupState {
 }
 
 impl BranchStatus {
+    pub fn status_fields(self) -> (&'static str, Option<BlockedReason>) {
+        match self {
+            Self::Running => ("running", None),
+            Self::Blocked(reason) => ("blocked", Some(reason)),
+            Self::Finished => ("finished", None),
+            Self::Promoting => ("promoting", None),
+            Self::Promoted => ("promoted", None),
+            Self::Discarded => ("discarded", None),
+        }
+    }
+
     pub fn is_live_candidate(self) -> bool {
         matches!(
             self,

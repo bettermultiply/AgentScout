@@ -159,6 +159,7 @@ impl PolicyEngine {
 fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
     match binding {
         Binding::Rebalance(RebalanceBinding::Disabled(_)) => Some(json!([])),
+        Binding::Match(MatchBinding::Indeterminate(_)) => Some(json!({"verdict": "indeterminate"})),
         Binding::Match(MatchBinding::Exact { exact }) => {
             let authority = &data["context"]["authority"];
             let candidate = &data["context"]["candidate"];
@@ -197,18 +198,18 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
                 let mut winner_chosen = false;
                 for entry in candidates {
                     let Some(branch_id) = entry["branch_id"].as_str() else { continue };
-                    let actions = match entry["resolution"].as_str() {
+                    let disposition = match entry["resolution"].as_str() {
                         Some("accepted") if !winner_chosen => {
                             winner_chosen = true;
-                            json!([{"intent": "Promote"}])
+                            json!({"intent": "Promote"})
                         }
-                        Some("extent_reached") if !has_accepted => json!([]),
-                        _ => json!([{"intent": "Discard"}]),
+                        Some("extent_reached") if !has_accepted => json!({"intent": "Wait"}),
+                        _ => json!({"intent": "Discard"}),
                     };
-                    dispositions.insert(branch_id.to_owned(), json!({"actions": actions}));
+                    dispositions.insert(branch_id.to_owned(), disposition);
                 }
             }
-            Some(json!({"dispositions": dispositions}))
+            Some(Value::Object(dispositions))
         }
         Binding::Extent(extent) => {
             let limits = extent.limits();
@@ -279,17 +280,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let yaml = dir.path().join("policy.yaml");
         fs::write(dir.path().join("entry.py"), r#"
-def finish(data, *, policy_config, capabilities):
-    for op in data['task'].get('ops', []):
-        if op == 'no_proxy':
-            assert capabilities is None
-        elif op == 'write':
-            capabilities.record_write(data['task']['key'], policy_config['value'])
-        elif op == 'read':
-            return {'value': capabilities.record_read(data['task']['key']), 'keys': capabilities.record_list('task/')}
-        elif op == 'delete':
-            key = data['task']['key']
-            return {'deleted': [capabilities.record_delete(key), capabilities.record_delete(key)]}
+def finish(task, policy_config, capabilities):
+    op = task.reason
+    key = task.task_id
+    if op == 'no_proxy':
+        assert capabilities is None
+    elif op == 'write':
+        capabilities.record_write(key, policy_config['value'])
+    elif op == 'read':
+        return {'value': capabilities.record_read(key), 'keys': capabilities.record_list('task/')}
+    elif op == 'delete':
+        return {'deleted': [capabilities.record_delete(key), capabilities.record_delete(key)]}
 "#).unwrap();
         let engine = PolicyEngine::default();
         let compile = |record: &str, function: &str| {
@@ -301,7 +302,7 @@ def finish(data, *, policy_config, capabilities):
             let grant = model_proxy.then_some(ModelCapability { models: &[], requests: 0,
                 complete: &mut complete, cancelled: None, timeout: None });
             engine.evaluate(policy, Decision::OnTaskEnd, None,
-                &json!({"task":{"ops":[op],"key":key},"authority_actions":[],"speculations":[],"meta":{}}), grant)
+                &json!({"task":{"task_id":key,"reason":op},"authority_actions":[],"speculations":[],"meta":{}}), grant)
         };
         assert!(compile("record: true", "missing").unwrap_err().to_string().contains("on_task_end binding"));
         let disabled = compile("record: false", "finish").unwrap();
@@ -334,7 +335,7 @@ def finish(data, *, policy_config, capabilities):
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.yaml");
         let engine = PolicyEngine::default();
-        fs::write(dir.path().join("decisions.py"), "def decide(data, *, policy_config, capabilities):\n    return {}\n").unwrap();
+        fs::write(dir.path().join("decisions.py"), "def decide():\n    return {}\n").unwrap();
         let compile = |rules: &str| {
             let yaml = format!(
                 "version: 1\nlanguage: python\nfiles: [decisions.py]\nselect: {{max_active_candidates: 2}}\nrebalance: false\nrules:\n{rules}"
@@ -391,17 +392,17 @@ def finish(data, *, policy_config, capabilities):
         let path = dir.path().join("policy.yaml");
         let engine = PolicyEngine::default();
         fs::write(dir.path().join("a.py"), r#"
-def rebalance(data, *, policy_config, capabilities): return []
-def admit(data, *, policy_config, capabilities): return True
-def predict(data, *, policy_config, capabilities): return {"abstain": True}
-def extent(data, *, policy_config, capabilities): return "continue"
-def effect(data, *, policy_config, capabilities): return {"mode": "allow"}
-def match(data, *, policy_config, capabilities): return {"verdict": "compatible"}
-def dispose(data, *, policy_config, capabilities): return {"dispositions": {}}
-def custom_match(data, *, policy_config, capabilities): return {"verdict": "compatible"}
+def rebalance(): return []
+def admit(): return True
+def predict(): return {"abstain": True}
+def extent(): return "continue"
+def effect(): return {"mode": "allow"}
+def match(): return {"verdict": "compatible"}
+def dispose(): return {}
+def custom_match(): return {"verdict": "compatible"}
 "#).unwrap();
         fs::write(dir.path().join("b.py"), r#"
-def alt_effect(data, *, policy_config, capabilities): return {"mode": "block"}
+def alt_effect(): return {"mode": "block"}
 "#).unwrap();
 
         // Same-name defaults across multi-file flat namespace + BuiltinImpl override + scalar shorthand + opt-in top-level effect.
@@ -456,7 +457,7 @@ rules:
         assert!(engine.compile(&path).is_err());
 
         // Ambiguous function across files is rejected.
-        fs::write(dir.path().join("b.py"), "def effect(data, *, policy_config, capabilities): return {'mode': 'block'}
+        fs::write(dir.path().join("b.py"), "def effect(): return {'mode': 'block'}
 ").unwrap();
         fs::write(&path, "version: 1
 language: python
@@ -498,5 +499,145 @@ rules:
             count += 1;
         }
         assert!(count >= 6);
+    }
+
+    #[test]
+    fn signature_validation_and_declarative_indeterminate_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        let engine = PolicyEngine::default();
+        let no_python = PolicyEngine::new(dir.path().join("no-python"), Duration::from_secs(1)).unwrap();
+
+        // 1. history parameter without explicit history config in policy.yaml is rejected.
+        fs::write(dir.path().join("d.py"), "import ascout_policy as ap
+def admit(history: ap.History) -> bool:
+    return False
+").unwrap();
+        fs::write(&path, "version: 1
+language: python
+files: [d.py]
+select: {max_active_candidates: 1}
+rebalance: false
+rules:
+  - name: r
+    admit: {include: [{kind: tool}], function: admit}
+    predict: {draft: {thinking: low}}
+    extent: {max_steps: 1}
+    match: indeterminate
+").unwrap();
+        let err = engine.compile(&path).unwrap_err().to_string();
+        assert!(err.contains("history"), "{err}");
+
+        // 2. Mismatched type annotation is rejected at compile time.
+        fs::write(dir.path().join("d.py"), "def admit(branch: int) -> bool:
+    return False
+").unwrap();
+        let err = engine.compile(&path).unwrap_err().to_string();
+        assert!(err.contains("branch") && err.contains("type annotation"), "{err}");
+
+        // 3. Valid typed signature + WithState + declarative match: indeterminate fast path.
+        fs::write(
+            dir.path().join("d.py"),
+            "import ascout_policy as ap
+def admit(branch: ap.BranchView) -> bool:
+    return not branch.is_candidate
+def predict() -> ap.WithState[ap.PredictBatch]:
+    return ap.WithState(ap.PredictBatch([ap.Proposal(payload=ap.ToolOutput('ok'))]), {'seen': True})
+",
+        ).unwrap();
+        fs::write(&path, "version: 1
+language: python
+files: [d.py]
+select: {max_active_candidates: 1}
+rebalance: false
+rules:
+  - name: r
+    admit: {include: [{kind: tool}], function: admit}
+    predict: {function: predict}
+    extent: {max_steps: 1}
+    match: indeterminate
+").unwrap();
+        let policy = engine.compile(&path).unwrap();
+        let out = engine
+            .evaluate(&policy, Decision::Predict, Some("r"), &json!({"chance": {"kind": "tool", "name": "bash"}, "assumption_set": [], "context": {"policy_state": {}}}), None)
+            .unwrap();
+        assert_eq!(out["policy_state_patch"], json!({"seen": true}));
+        assert_eq!(out["result"]["generation"], "batch");
+        let match_out = no_python
+            .evaluate(&policy, Decision::Match, Some("r"), &json!({"proposal": {}, "evidence": {}, "context": {"operation_id": "op-1", "authority": {}, "candidate": {}}}), None)
+            .unwrap();
+        assert_eq!(match_out, json!({"verdict": "indeterminate"}));
+    }
+
+    #[test]
+    fn with_state_list_and_abstract_collection_annotations() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        fs::write(
+            dir.path().join("d.py"),
+            "from __future__ import annotations
+from collections.abc import Mapping, Sequence
+import ascout_policy as ap
+
+def rebalance(active: Sequence[ap.CandidateSummary]) -> ap.WithState[list[ap.RebalanceAction]]:
+    actions = [ap.RebalanceAction(branch_id=b.branch_id, action=ap.RebalanceOp.PAUSE) for b in active]
+    return ap.WithState(actions, {'paused': len(actions)})
+
+def dispose(
+    candidates: list[ap.DisposeCandidate],
+    history: Sequence[ap.ToolRecord],
+    action_writes: Mapping[str, ap.ActionWrites],
+) -> ap.Dispose:
+    return ap.Dispose({c.branch_id: ap.Discard() for c in candidates})
+",
+        ).unwrap();
+        fs::write(
+            &path,
+            "version: 1
+language: python
+files: [d.py]
+select: {max_active_candidates: 2}
+rebalance: {function: rebalance}
+rules:
+  - name: r
+    admit: {include: [{kind: tool}]}
+    predict: {draft: {thinking: low}}
+    extent: {max_steps: 1}
+    match: indeterminate
+    dispose: {function: dispose, history: {mode: transcript_tail, max_entries: 10}}
+",
+        ).unwrap();
+        let engine = PolicyEngine::default();
+        let policy = engine.compile(&path).unwrap();
+        let out = engine
+            .evaluate(
+                &policy,
+                Decision::Rebalance,
+                None,
+                &json!({
+                    "active": [{"branch_id": "b1", "chance_id": "c1", "assumption_depth": 1, "status": "running"}],
+                    "paused": [],
+                    "context": {"scheduling": {}, "policy_state": {}}
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(out["policy_state_patch"], json!({"paused": 1}));
+        assert_eq!(out["result"], json!([{"branch_id": "b1", "action": "pause"}]));
+
+        let disp = engine
+            .evaluate(
+                &policy,
+                Decision::Dispose,
+                Some("r"),
+                &json!({
+                    "chance_id": "c1",
+                    "candidates": [{"branch_id": "b1", "branch": {}, "resolution": "rejected", "candidate": {}, "proposal": {}, "candidate_results": [], "action_writes": {"paths": [], "by_action": [], "truncated": false}}],
+                    "context": {"history": []}
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(disp["b1"], json!({"intent": "Discard"}));
     }
 }

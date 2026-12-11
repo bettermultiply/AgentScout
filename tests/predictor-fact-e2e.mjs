@@ -26,8 +26,7 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
     if (nested) definition = definition.replace('include: [{kind: nle_action}]',
         'include: [{kind: nle_action, max_depth: 1}, {kind: tool, name: read, max_depth: 2}]\n      function: check_nested_admission');
     if (speculativeFirst) definition = definition.replace('launch: eager', 'launch: lazy')
-        .replace('dispose: promote_or_discard', 'dispose: {inputs: [context.candidate_results]}')
-        .replace('function: match_proposal', 'function: match_proposal\n      inputs: [context.candidate_results]');
+        .replace('dispose: promote_or_discard', 'dispose: {}');
     if (nested || selective) definition = definition.replace('effect: block', 'effect: allow');
     if (mode === 'part' || mode === 'full') {
         definition = definition.replace('effect: block', 'effect: {}');
@@ -39,59 +38,87 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
         if(speculativeFirst&&path==='decisions.py') {
             if (!nested) source += `
 
-def dispose(data, *, policy_config, capabilities):
-    if data['resolution'] in ('indeterminate', 'error', 'extent_reached'):
-        return {'actions': []}
-    if data['resolution'] == 'accepted':
-        return {'actions': [{"intent": "Promote"}]}
-    return {'actions': [{'intent': 'Discard'}]}
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    out = {}
+    for c in candidates:
+        if c.resolution in ('indeterminate', 'error', 'extent_reached'):
+            out[c.branch_id] = ap.Wait()
+        elif c.resolution == 'accepted':
+            out[c.branch_id] = ap.Promote()
+        else:
+            out[c.branch_id] = ap.Discard()
+    return ap.Dispose(out)
 `;
-            source=source.replace('if evidence is None:\n        return {"verdict": "indeterminate"}', 'if not evidence:\n        return {"verdict": "compatible" if data["context"]["operation_id"] == "first-tool" and data["proposal"]["payload"] == "moved" else "incompatible"}');
+            source = source.replace(
+                'def match_proposal(proposal: ap.ProposalView, evidence: Any, policy_config: dict[str, Any]) -> ap.Match:',
+                'def match_proposal(proposal: ap.ProposalView, candidate: ap.CandidateFacts, candidate_results: list[ap.ToolRecord], operation_id: str, evidence: Any, policy_config: dict[str, Any]) -> ap.Match:',
+            );
+            source = source.replace(
+                '    if evidence is None:\n        return ap.Match.indeterminate()',
+                '    if not evidence:\n        return ap.Match.compatible() if operation_id == "first-tool" and proposal.payload == "moved" else ap.Match.incompatible()',
+            );
             if (mode==='part' || mode==='full') {
                 source += `
 
-def effect(data, *, policy_config, capabilities):
-    command = data['effect'].get('arguments', {}).get('command')
-    return {'mode': 'block' if command == 'echo after promote' else 'allow'}
+def effect(effect: ap.EffectAction) -> ap.Effect:
+    command = effect.arguments.get('command')
+    return ap.Effect.block() if command == 'echo after promote' else ap.Effect.allow()
 `;
-                source = source.replace('    evidence = data["evidence"]', `    if data['context']['operation_id'] == 'first-tool' and data['proposal']['payload'] == 'moved':
-        done = any(r['action_id'] == 'part-report' for r in data['context']['candidate_results'])
-        return {'verdict': 'compatible' if done else 'indeterminate'}
-    evidence = data["evidence"]`);
-                if (mode==='part') source = source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "results": [{"id": "part-report", "files": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "part-report") + "/part-report.txt"], "notification": "moved"}]}`);
+                source = source.replace(
+                    '    if not evidence:',
+                    `    if operation_id == 'first-tool' and proposal.payload == 'moved':
+        done = any(r.action_id == 'part-report' for r in candidate_results)
+        return ap.Match.compatible() if done else ap.Match.indeterminate()
+    if not evidence:`,
+                );
+                if (mode==='part') source = source.replace(
+                    'out[c.branch_id] = ap.Promote()',
+                    `out[c.branch_id] = ap.Salvage(results=[ap.DeliveredResult(id="part-report", files=[next(r.output_text.strip() for r in c.candidate_results if r.action_id == "part-report") + "/part-report.txt"], notification="moved")])`,
+                );
             }
             if (nested) {
                 source = source.replace(/^def (predict|match_proposal|dispose)\(/gm, 'def unused_$1(');
                 source += `
 
-def check_nested_admission(data, *, policy_config, capabilities):
-    return data['op']['kind'] == 'nle_action' or data['context']['branch']['is_candidate']
+def check_nested_admission(op: ap.AdmitOp, branch: ap.BranchView) -> bool:
+    return op.kind == 'nle_action' or branch.is_candidate
 
-def predict(data, *, policy_config, capabilities):
-    payload = 'nested guess' if data['chance']['tool_name'] == 'read' else 'moved'
-    return {'proposals': [{'payload': payload}], 'generation': 'batch'}
+def predict(chance: ap.ChanceInfo) -> ap.PredictBatch:
+    payload = 'nested guess' if chance.tool_name == 'read' else 'moved'
+    return ap.PredictBatch([ap.Proposal(payload=payload)])
 
-def match_proposal(data, *, policy_config, capabilities):
-    if data['context']['operation_id'] == 'first-tool':
-        if data['context']['candidate']['branch']['execution_position']['transcript_index'] < 7:
-            return {'verdict': 'indeterminate'}
-        return {'verdict': '${outerAccepts ? 'compatible' : 'incompatible'}'}
-    if data['context']['candidate']['branch']['execution_position']['transcript_index'] < 9:
-        return {'verdict': 'indeterminate'}
-    return {'verdict': 'compatible'}
+def match_proposal(candidate: ap.CandidateFacts, operation_id: str) -> ap.Match:
+    idx = (candidate.branch.execution_position or {}).get('transcript_index', 0)
+    if operation_id == 'first-tool':
+        if idx < 7:
+            return ap.Match.indeterminate()
+        return ap.Match.${outerAccepts ? 'compatible' : 'incompatible'}()
+    if idx < 9:
+        return ap.Match.indeterminate()
+    return ap.Match.compatible()
 
-def dispose(data, *, policy_config, capabilities):
-    if data['resolution'] != 'accepted':
-        return {'actions': [{'intent': 'Discard'}]}
-    if data['branch']['operation_id'] != 'first-tool' and ${innerFull ? 'False' : 'True'}:
-        directory = next(r['result']['content'][0]['text'].strip() for r in data['context']['candidate_results'] if r.get('action_id') == 'inner-write')
-        return {'actions': [{'intent': 'Salvage', 'results': [{'id': 'inner-write', 'files': [directory + '/nested-report.txt'], 'notification': 'nested part delivered'}]}]}
-    return {'actions': [{'intent': 'Promote'}]}
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    out = {}
+    for c in candidates:
+        if c.resolution != 'accepted':
+            out[c.branch_id] = ap.Discard()
+        elif c.branch.operation_id != 'first-tool' and ${innerFull ? 'False' : 'True'}:
+            directory = next(r.output_text.strip() for r in c.candidate_results if r.action_id == 'inner-write')
+            out[c.branch_id] = ap.Salvage(results=[ap.DeliveredResult(id='inner-write', files=[directory + '/nested-report.txt'], notification='nested part delivered')])
+        else:
+            out[c.branch_id] = ap.Promote()
+    return ap.Dispose(out)
 `;
             }
             if(selective) {
-                source=source.replace('    evidence = data["evidence"]', `    position = data["context"]["candidate"]["branch"]["execution_position"]\n    if position["transcript_index"] < 8:\n        return {"verdict": "indeterminate"}\n    evidence = data["evidence"]`);
-                source=source.replace('{"intent": "Promote"}', `{"intent": "Salvage", "results": [{"id": "candidate-files", "files": [next(r["result"]["content"][0]["text"].strip() for r in data["context"]["candidate_results"] if r["action_id"] == "candidate-files") + "/report.txt"], "notification": "selected report"}]}`);
+                source = source.replace(
+                    '    if not evidence:',
+                    `    if (candidate.branch.execution_position or {}).get("transcript_index", 0) < 8:\n        return ap.Match.indeterminate()\n    if not evidence:`,
+                );
+                source = source.replace(
+                    'out[c.branch_id] = ap.Promote()',
+                    `out[c.branch_id] = ap.Salvage(results=[ap.DeliveredResult(id="candidate-files", files=[next(r.output_text.strip() for r in c.candidate_results if r.action_id == "candidate-files") + "/report.txt"], notification="selected report")])`,
+                );
             }
         }
         fs.mkdirSync(root+'/policy/'+path.split('/').slice(0,-1).join('/'),{recursive:true});

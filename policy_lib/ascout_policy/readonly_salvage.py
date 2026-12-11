@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from ascout_policy.freshness import evaluate_action_freshness
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import ascout_policy as ap
+from ascout_policy.freshness import evaluate_freshness
 from ascout_policy.info_match import filter_novel_readonly
 from ascout_policy.shell_parse import entry_output
 from ascout_policy.verification import is_verification_command
@@ -10,8 +14,12 @@ from ascout_policy.verification import is_verification_command
 _REFERENCE_HEADER = 'Additional message for reference:'
 
 
-def _format_salvage(entries, config, yielded):
-    latest = {}
+def _format_salvage(
+    entries: Sequence[Mapping[str, Any]],
+    config: Mapping[str, Any],
+    yielded: set[str],
+) -> list[dict[str, Any]]:
+    latest: dict[Any, Mapping[str, Any]] = {}
     for entry in entries:
         args = entry['arguments']
         key = (
@@ -27,7 +35,7 @@ def _format_salvage(entries, config, yielded):
     max_chars = config.get('max_notification_chars', 12000)
     max_batch_chars = config.get('max_batch_chars', 24000)
     batch_chars = 0
-    results = []
+    results: list[dict[str, Any]] = []
     for entry in latest.values():
         if entry['action_id'] in yielded:
             continue
@@ -66,30 +74,45 @@ def _format_salvage(entries, config, yielded):
     return results
 
 
-def collect_readonly_salvage(context, candidate, config):
-    actions = [entry for entry in context.get('candidate_results') or [] if entry.get('tool_name')]
+def collect_readonly_salvage(
+    *,
+    candidate_results: Sequence[ap.ToolRecord],
+    candidate: ap.CandidateFacts | None,
+    history: Sequence[ap.ToolRecord],
+    authority_observations: Sequence[ap.ToolRecord] | None,
+    authority_suffix: ap.AuthoritySuffix | None,
+    action_reads: ap.ActionReads | None,
+    action_writes: ap.ActionWrites | None,
+    unchanged_overlaps: ap.UnchangedOverlaps | None,
+    workspace: str | None,
+    config: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    actions = [entry for entry in candidate_results if entry.tool_name]
     if not actions:
         return []
-    workspace = context.get('workspace')
-    observations = context.get('authority_observations')
-    history = context.get('history') or []
-    authority_entries = observations if observations is not None else history
+    authority_entries = authority_observations if authority_observations is not None else history
 
-    def exclude(entry):
-        return entry.get('tool_name') == 'bash' and is_verification_command(
-            (entry.get('arguments') or {}).get('command')
+    def exclude(entry: ap.ToolRecord) -> bool:
+        return entry.tool_name == 'bash' and is_verification_command(
+            entry.arguments.get('command')
         )
 
-    freshness = evaluate_action_freshness(actions, context)
+    freshness = evaluate_freshness(
+        actions,
+        action_reads=action_reads,
+        authority_suffix=authority_suffix,
+        action_writes=action_writes,
+        unchanged_overlaps=unchanged_overlaps,
+    )
     readonly = filter_novel_readonly(
         actions,
         authority_entries,
         workspace=workspace,
-        authority_summaries=observations is None,
+        authority_summaries=authority_observations is None,
         include_shell_references=True,
         exclude_candidate=exclude,
     )
     if freshness.available:
         readonly = [entry for entry in readonly if not freshness.is_tainted(entry.get('action_id'))]
-    yielded = set((candidate or {}).get('yielded_action_ids') or [])
+    yielded = set(candidate.yielded_action_ids) if candidate is not None else set()
     return _format_salvage(readonly, config or {}, yielded)

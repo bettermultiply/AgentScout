@@ -1,6 +1,7 @@
-# Shared by the control plane and Instrumentation. Policy source is trusted.
+# Control-plane Python policy worker. Policy source is trusted.
 import ast
 import copy
+import enum
 import importlib
 import importlib.abc
 import importlib.util
@@ -10,9 +11,14 @@ import os
 import queue
 import sys
 import threading
+import types
+import typing
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 LIMIT = 8 * 1024 * 1024
+
+
 class Sources(importlib.abc.MetaPathFinder, importlib.abc.SourceLoader):
     def __init__(self, sources):
         self.sources = sources
@@ -77,7 +83,66 @@ def check_sources(sources):
     return trees
 
 
-def load_binding(binding, tree):
+def _normalize_union(tp):
+    origin = typing.get_origin(tp)
+    if origin in (typing.Union, types.UnionType):
+        return set(typing.get_args(tp))
+    return {tp}
+
+
+def _types_compatible(hint, expected):
+    if hint == expected:
+        return True
+    if expected is typing.Any:
+        return hint is typing.Any
+    hint_union = _normalize_union(hint)
+    exp_union = _normalize_union(expected)
+    if len(hint_union) > 1 or len(exp_union) > 1:
+        if (type(None) in hint_union) != (type(None) in exp_union):
+            return False
+        h_non_none = [t for t in hint_union if t is not type(None)]
+        e_non_none = [t for t in exp_union if t is not type(None)]
+        return len(h_non_none) == len(e_non_none) and all(
+            any(_types_compatible(h, e) for e in e_non_none) for h in h_non_none
+        )
+
+    h_origin = typing.get_origin(hint) or hint
+    e_origin = typing.get_origin(expected) or expected
+    h_args = typing.get_args(hint)
+    e_args = typing.get_args(expected)
+
+    def _is_seq(tp):
+        return tp in (list, tuple, Sequence) or (isinstance(tp, type) and issubclass(tp, Sequence) and tp not in (str, bytes))
+
+    def _is_map(tp):
+        return tp in (dict, Mapping) or (isinstance(tp, type) and issubclass(tp, Mapping))
+
+    if _is_seq(h_origin) and _is_seq(e_origin):
+        if not h_args and not e_args:
+            return True
+        if len(h_args) == 1 and len(e_args) == 1:
+            return _types_compatible(h_args[0], e_args[0])
+        if h_origin is tuple and len(h_args) == 2 and h_args[1] is Ellipsis and len(e_args) == 1:
+            return _types_compatible(h_args[0], e_args[0])
+        return False
+
+    if _is_map(h_origin) and _is_map(e_origin):
+        if not h_args and not e_args:
+            return True
+        # e.g. PerBranch[T] has 1 type arg (value type with str key) while Mapping[str, T] has 2.
+        if len(e_args) == 1 and len(h_args) == 2 and h_args[0] is str:
+            return _types_compatible(h_args[1], e_args[0])
+        if len(h_args) == 1 and len(e_args) == 2 and e_args[0] is str:
+            return _types_compatible(h_args[0], e_args[1])
+        return len(h_args) == 2 and len(e_args) == 2 and all(
+            _types_compatible(ha, ea) for ha, ea in zip(h_args, e_args)
+        )
+
+    return False
+
+
+def load_binding(decision_route, binding, tree, schema_mod):
+    decision = decision_route.rsplit('/', 1)[-1]
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name == binding['function'] and not node.decorator_list]
     if len(functions) != 1:
@@ -89,18 +154,67 @@ def load_binding(binding, tree):
     function = getattr(module, binding["function"])
     if not inspect.isfunction(function) or function.__module__ != module_name:
         raise TypeError("entry is not a function defined in the declared module")
-    signature = inspect.signature(function)
-    signature.bind({}, policy_config={}, capabilities=None)
     if inspect.iscoroutinefunction(function) or inspect.isgeneratorfunction(function):
         raise TypeError("async and generator entries are not supported")
-    return function, binding["policy_config"]
 
+    signature = inspect.signature(function)
+    allowed = schema_mod._DECISION_ALLOWED_PARAMS.get(decision)
+    if allowed is None:
+        raise ValueError(f'unknown decision: {decision}')
+
+    param_names = []
+    for name, param in signature.parameters.items():
+        if param.kind in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD, inspect.Parameter.POSITIONAL_ONLY):
+            raise TypeError(f"parameter '{name}' uses unsupported kind {param.kind.name}")
+        if name not in allowed:
+            raise ValueError(f"parameter '{name}' is not allowed for {decision}")
+        param_names.append(name)
+
+    hints = typing.get_type_hints(function, localns=vars(module), include_extras=False)
+    for name in param_names:
+        if name not in hints:
+            continue
+        expected = schema_mod._DECISION_PARAM_OVERRIDES.get(
+            (decision, name), schema_mod._PARAM_TYPES.get(name)
+        )
+        if expected is not None and not _types_compatible(hints[name], expected):
+            raise TypeError(
+                f"parameter '{name}' type annotation {hints[name]!r} does not match expected {expected!r}"
+            )
+
+    return decision, function, binding["policy_config"], param_names
 
 
 # Keep Policy prints, including native stdout writes, away from the protocol.
+_input = sys.stdin.buffer
 _output = os.fdopen(os.dup(1), 'wb', buffering=0)
 os.dup2(2, 1)
 _write_lock = threading.Lock()
+
+
+def _read_exact(stream, size):
+    chunks = []
+    remaining = size
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            if not chunks:
+                return b''
+            raise EOFError('unexpected EOF reading Policy frame')
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b''.join(chunks)
+
+
+def _read_message(stream):
+    header = _read_exact(stream, 4)
+    if not header:
+        return None
+    size = int.from_bytes(header, 'big')
+    if size > LIMIT:
+        raise ValueError('Policy input exceeds size limit')
+    payload = _read_exact(stream, size)
+    return json.loads(payload)
 
 
 def send(message):
@@ -111,6 +225,18 @@ def send(message):
     with _write_lock:
         while frame:
             frame = frame[_output.write(frame):]
+
+
+def _serialize_result(value):
+    if hasattr(value, 'to_dict') and callable(value.to_dict):
+        return _serialize_result(value.to_dict())
+    if isinstance(value, enum.Enum):
+        return value.value
+    if isinstance(value, (list, tuple)):
+        return [_serialize_result(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _serialize_result(v) for k, v in value.items()}
+    return value
 
 
 class Capabilities:
@@ -155,6 +281,7 @@ def main():
     local = ThreadPoolExecutor(max_workers=4)
     model = ThreadPoolExecutor(max_workers=16)
     entries = {}
+    schema_mod = None
     load_error = None
     try:
         if MANIFEST['python'] and sys.version != MANIFEST['python']:
@@ -162,11 +289,14 @@ def main():
         sources = MANIFEST['files']
         trees = check_sources(sources)
         sys.meta_path.insert(0, Sources(sources))
-        for decision, binding in MANIFEST['decisions'].items():
+        schema_mod = importlib.import_module('ascout_policy.schema')
+        for decision_route, binding in MANIFEST['decisions'].items():
             try:
-                entries[decision] = load_binding(binding, trees[binding["file"]])
+                entries[decision_route] = load_binding(
+                    decision_route, binding, trees[binding["file"]], schema_mod
+                )
             except Exception as error:
-                raise ValueError(f'{decision} binding: {error}') from error
+                raise ValueError(f'{decision_route} binding: {error}') from error
     except BaseException as error:
         load_error = str(error)
 
@@ -177,13 +307,25 @@ def main():
             if load_error is not None:
                 raise ValueError(load_error)
             if request.get('check'):
-                result = sys.version
+                result = {
+                    'version': sys.version,
+                    'signatures': {
+                        route: entry[3] for route, entry in entries.items()
+                    },
+                }
             else:
-                function, config = entries[request['decision']]
-                # Each request owns its data and configuration.
-                result = function(request['data'], policy_config=copy.deepcopy(config), capabilities=capabilities)
-            if hasattr(result, 'to_dict') and callable(result.to_dict):
-                result = result.to_dict()
+                decision, function, config, param_names = entries[request['decision']]
+                data = request['data']
+                kwargs = {}
+                for name in param_names:
+                    if name == 'policy_config':
+                        kwargs[name] = copy.deepcopy(config)
+                    elif name == 'capabilities':
+                        kwargs[name] = capabilities
+                    else:
+                        kwargs[name] = schema_mod._unpack_param(decision, name, data)
+                result = function(**kwargs)
+            result = _serialize_result(result)
             json_value(result)
             send({'type': 'result', 'request_id': request_id, 'result': result})
         except BaseException as error:
@@ -195,10 +337,7 @@ def main():
             with lock:
                 pending.pop(request_id, None)
 
-    while line := sys.stdin.buffer.readline(LIMIT + 1):
-        if len(line) > LIMIT or not line.endswith(b'\n'):
-            raise ValueError('Policy input exceeds size limit')
-        request = json.loads(line)
+    while (request := _read_message(_input)) is not None:
         request_id = request['request_id']
         kind = request.get('type')
         with lock:

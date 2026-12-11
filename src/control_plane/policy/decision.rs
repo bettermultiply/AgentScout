@@ -332,7 +332,6 @@ impl Decision {
             Self::Dispose => &[
                 AuthoritySuffix,
                 AuthorityOutcome,
-                CandidateResults,
                 History,
                 ActionWrites,
                 ActionReads,
@@ -371,7 +370,54 @@ impl Decision {
         self.allowed_optional_context_fields().contains(&field)
     }
 
+    pub const ALL: [Self; 10] = [
+        Self::AdmitCheck,
+        Self::Select,
+        Self::Rebalance,
+        Self::Extent,
+        Self::Predict,
+        Self::Launch,
+        Self::Effect,
+        Self::Match,
+        Self::Dispose,
+        Self::OnTaskEnd,
+    ];
+
     pub fn has_default_field(self, field: ContextField) -> bool {
         self.default_context_fields().contains(&field)
+    }
+
+    pub fn allows_param(self, param: &str) -> bool {
+        if matches!(param, "policy_config" | "capabilities") {
+            return true;
+        }
+        if param != "context" && self.required_subject_fields().contains(&param) {
+            return true;
+        }
+        if self.scoped_context_fields().contains(&param) {
+            return true;
+        }
+        ContextField::from_key(param)
+            .is_some_and(|field| self.has_default_field(field) || self.allows_optional_field(field))
+    }
+
+    #[cfg(test)]
+    pub fn allowed_param_names(self) -> std::collections::BTreeSet<&'static str> {
+        let mut names = std::collections::BTreeSet::from(["policy_config", "capabilities"]);
+        for &f in self.required_subject_fields() {
+            if f != "context" {
+                names.insert(f);
+            }
+        }
+        for &f in self.default_context_fields() {
+            names.insert(f.as_str());
+        }
+        for &f in self.allowed_optional_context_fields() {
+            names.insert(f.as_str());
+        }
+        for &f in self.scoped_context_fields() {
+            names.insert(f);
+        }
+        names
     }
 }

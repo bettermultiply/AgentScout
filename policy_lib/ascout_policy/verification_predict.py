@@ -1,3 +1,6 @@
+from collections.abc import Mapping
+from typing import Any
+
 from .verification import verification_stage_index
 
 _OUTCOME_MAP = {
@@ -6,6 +9,19 @@ _OUTCOME_MAP = {
     'both': ('pass', 'fail'),
 }
 _SCRATCH_DIRS = frozenset({'.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache'})
+
+
+def _get(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, Mapping):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _status_str(entry: Any) -> str | None:
+    status = _get(entry, 'status')
+    return status.value if hasattr(status, 'value') else status
 
 
 def _is_scratch_write(path: str) -> bool:
@@ -18,18 +34,22 @@ def _is_scratch_write(path: str) -> bool:
 
 def predict_outcomes_by_edits(history, action_writes=None) -> tuple[str, ...]:
     """Return ('pass', 'fail') if any non-scratch write happened since the last verification."""
-    writes_by_action = {
-        item['action_id']: (item.get('paths') or (), bool(item.get('truncated')))
-        for item in (action_writes or {}).get('by_action') or []
-        if isinstance(item, dict) and item.get('action_id')
-    }
-    for entry in reversed(history or []):
-        tool = entry.get('tool_name')
-        if tool == 'bash' and entry.get('status') in ('succeeded', 'failed'):
-            command = (entry.get('arguments') or {}).get('command')
+    by_action = _get(action_writes, 'by_action') or ()
+    writes_by_action = {}
+    for item in by_action:
+        aid = _get(item, 'action_id')
+        if aid:
+            writes_by_action[aid] = (_get(item, 'paths') or (), bool(_get(item, 'truncated')))
+
+    for entry in reversed(history or ()):
+        tool = _get(entry, 'tool_name')
+        status = _status_str(entry)
+        args = _get(entry, 'arguments') or {}
+        if tool == 'bash' and status in ('succeeded', 'failed'):
+            command = args.get('command')
             if verification_stage_index(command) is not None:
                 return ('pass',)
-        action_id = entry.get('action_id')
+        action_id = _get(entry, 'action_id')
         record = writes_by_action.get(action_id)
         if record is not None:
             paths, truncated = record
@@ -37,8 +57,8 @@ def predict_outcomes_by_edits(history, action_writes=None) -> tuple[str, ...]:
                 return ('pass', 'fail')
             if truncated and tool in ('edit', 'write'):
                 return ('pass', 'fail')
-        elif tool in ('edit', 'write') and entry.get('status') == 'succeeded':
-            path = (entry.get('arguments') or {}).get('path') or ''
+        elif tool in ('edit', 'write') and status == 'succeeded':
+            path = args.get('path') or ''
             if not _is_scratch_write(path):
                 return ('pass', 'fail')
     return ('pass',)
@@ -46,14 +66,14 @@ def predict_outcomes_by_edits(history, action_writes=None) -> tuple[str, ...]:
 
 def _format_history_tail(history, limit: int = 8) -> str:
     lines = []
-    for entry in (history or [])[-limit:]:
-        tool = entry.get('tool_name')
+    for entry in list(history or ())[-limit:]:
+        tool = _get(entry, 'tool_name')
         if tool:
-            args = entry.get('arguments') or {}
+            args = _get(entry, 'arguments') or {}
             target = args.get('command') or args.get('path') or ''
-            lines.append(f"[{tool} ({entry.get('status', '?')})] {str(target)[:200]}")
-        elif text := entry.get('text') or entry.get('content'):
-            role = entry.get('role', 'assistant')
+            lines.append(f"[{tool} ({_status_str(entry) or '?'})] {str(target)[:200]}")
+        elif text := (_get(entry, 'output_text') or _get(entry, 'text') or _get(entry, 'content')):
+            role = _get(entry, 'role', 'assistant')
             lines.append(f"[{role}] {str(text)[:300]}")
     return '\n'.join(lines)
 

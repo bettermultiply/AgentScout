@@ -70,31 +70,50 @@ function prepareHandoffPolicy(root) {
     .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, '')
     .replace(/^      function: verify_command\n/m, '')
     .replace(/^(      include: \[\{kind: tool, name: bash, max_depth: 1\}\].*)$/m, '$1\n      function: handoff_verify_only')
-    .replaceAll('    extent:\n      inputs:', '    extent:\n      function: extent_handoff\n      inputs:')
+    .replaceAll('    extent:\n      max_steps:', '    extent:\n      function: extent_handoff\n      max_steps:')
     .replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_handoff\n      history:')
     .replaceAll('max_steps: 12', 'max_steps: 4');
   fs.writeFileSync(manifest, config);
 
   fs.appendFileSync(join(dir, 'decisions.py'), `
 
-def handoff_verify_only(data, *, policy_config, capabilities):
-    cmd = data['op'].get('arguments', {}).get('command', '')
+def handoff_verify_only(op: ap.AdmitOp) -> bool:
+    cmd = op.arguments.get('command', '')
     return cmd in ('./pytest promote', './pytest yield')
 
-def extent_handoff(data, *, policy_config, capabilities):
-    return 'continue'
+def extent_handoff() -> ap.Extent:
+    return ap.Extent.CONTINUE
 
-def dispose_handoff(data, *, policy_config, capabilities):
-    results = data['context'].get('candidate_results', [])
-    yield_write = next((item for item in results if item.get('action_id', '').startswith('yield-write')), None)
-    if yield_write is not None:
-        return {
-            'actions': [{
-                'intent': 'Yield',
-                'results': [{'id': yield_write['action_id'], 'notification': 'Yielded write artifact transferred.'}],
-            }]
-        }
-    return dispose(data, policy_config=policy_config, capabilities=capabilities)
+def dispose_handoff(
+    candidates: list[ap.DisposeCandidate],
+    history: ap.History,
+    authority_outcome,
+    authority_observations: Sequence[ap.ToolRecord],
+    authority_suffix: ap.AuthoritySuffix,
+    action_reads: ap.PerBranch[ap.ActionReads],
+    action_writes: ap.PerBranch[ap.ActionWrites],
+    unchanged_overlaps: ap.PerBranch[ap.UnchangedOverlaps],
+    workspace: str,
+    policy_state: ap.PolicyState,
+    policy_config: Mapping[str, Any],
+) -> ap.Dispose:
+    overrides = {}
+    rest = []
+    for entry in candidates:
+        yield_write = next((item for item in entry.candidate_results if item.action_id.startswith('yield-write')), None)
+        if yield_write is not None:
+            overrides[entry.branch_id] = ap.Yield(
+                results=[ap.DeliveredResult(id=yield_write.action_id, notification='Yielded write artifact transferred.')]
+            )
+        else:
+            rest.append(entry)
+    if rest:
+        base = dispose(
+            rest, history, authority_outcome, authority_observations, authority_suffix,
+            action_reads, action_writes, unchanged_overlaps, workspace, policy_state, policy_config,
+        )
+        overrides.update(base.dispositions)
+    return ap.Dispose(overrides)
 `);
   return manifest;
 }

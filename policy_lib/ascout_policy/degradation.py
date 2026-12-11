@@ -1,15 +1,21 @@
+from collections.abc import Mapping
 from .info_match import (_aligned_info, _normalized_calls, _search_covered, _uncovered,
                          extract_info_set)
 
 
 def should_stop_degraded(completed_tools, next_action=None, *, max_consecutive_errors=2,
                          max_repeated_actions=2, max_stagnant_steps=2) -> tuple[bool, str | None]:
+    def _get(entry, key, default=None):
+        return entry.get(key, default) if isinstance(entry, Mapping) else getattr(entry, key, default)
+
     def call(entry):
-        return {'name': entry.get('name') or entry.get('tool_name'),
-                'arguments': entry.get('arguments') or {}}
+        return {'name': _get(entry, 'name') or _get(entry, 'tool_name'),
+                'arguments': dict(_get(entry, 'arguments') or {})}
 
     def failed(entry):
-        return entry.get('status') != 'succeeded' or entry.get('is_error') is True
+        status = _get(entry, 'status')
+        status_val = status.value if hasattr(status, 'value') else status
+        return status_val != 'succeeded' or _get(entry, 'is_error') is True
 
     def identity(action):
         info = extract_info_set([action])

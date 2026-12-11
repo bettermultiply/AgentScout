@@ -1684,7 +1684,6 @@ impl SpeculationCoordinator {
             candidate_id: None,
         });
         let active_fields = policy.active_context_fields(Decision::Dispose, rule_name);
-        let want_results = active_fields.contains(&crate::control_plane::policy::ContextField::CandidateResults);
         let want_writes = active_fields.contains(&crate::control_plane::policy::ContextField::ActionWrites);
         let want_reads = active_fields.contains(&crate::control_plane::policy::ContextField::ActionReads);
         let want_overlaps = active_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
@@ -1749,6 +1748,16 @@ impl SpeculationCoordinator {
                 })
                 .to_owned();
 
+            let is_finished = matches!(
+                explicit_resolution.as_deref(),
+                Some("preempted" | "extent_reached" | "task_finished")
+            ) || matches!(
+                branch.status,
+                BranchStatus::Blocked(
+                    crate::control_plane::gateway::agent::protocol::BlockedReason::ExtentReached
+                        | crate::control_plane::gateway::agent::protocol::BlockedReason::EffectGate
+                ) | BranchStatus::Finished
+            ) || !branch.execution_state.turn_active;
             let mut entry = json!({
                 "branch_id": candidate_id,
                 "operation_id": operation_id,
@@ -1756,14 +1765,11 @@ impl SpeculationCoordinator {
                 "resolution": resolution,
                 "match": match_json,
                 "yielded": branch.yielded,
+                "is_finished": is_finished,
                 "candidate": candidate_facts,
+                "candidate_results": super::context::extract_candidate_results(tree, candidate_id, parent),
                 "usage": branch.usage_totals,
             });
-            if want_results {
-                entry["candidate_results"] = Value::Array(
-                    super::context::extract_candidate_results(tree, candidate_id, parent),
-                );
-            }
             if want_writes {
                 entry["action_writes"] = branch.progress.action_writes_json();
             }
@@ -1853,26 +1859,23 @@ impl SpeculationCoordinator {
             .and_then(|duration| u64::try_from(duration.as_millis()).ok());
         let builtin_dispose = policy.builtin_dispose(dispose.rule_name.as_deref());
         let disposition = self.evaluate(engine, policy, &mut dispose)?;
-        let dispositions = disposition["dispositions"]
+        let dispositions = disposition
             .as_object()
-            .ok_or("dispose output is missing dispositions map")?;
+            .ok_or("dispose output must be a branch disposition map")?;
         let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
+        let has_promote = dispositions
+            .values()
+            .any(|action| action["intent"].as_str() == Some("Promote"));
 
         let mut outcomes = Vec::with_capacity(candidates.len());
         for meta in candidates {
-            let branch_disp = dispositions
+            let action = dispositions
                 .get(&meta.branch_id)
                 .ok_or_else(|| format!("dispose output missing candidate {}", meta.branch_id))?;
-            let actions = branch_disp["actions"]
-                .as_array()
-                .ok_or_else(|| format!("dispose actions missing for candidate {}", meta.branch_id))?;
-            let action = actions.first().unwrap_or(&Value::Null);
-            let discard_follows = actions
-                .get(1)
-                .and_then(|next| next["intent"].as_str())
-                == Some("Discard");
             let notification = action["notification"].as_str().map(str::to_owned);
-            let accepted = meta.resolution == "accepted" && !discard_follows;
+            let intent_name = action["intent"].as_str();
+            let accepted = meta.resolution == "accepted"
+                && (intent_name == Some("Promote") || (!has_promote && intent_name == Some("Salvage")));
             let intent = match action["intent"].as_str() {
                 Some("Promote") => DispositionIntent::Promote { notification },
                 Some(intent @ ("Salvage" | "Yield")) => {
@@ -1982,9 +1985,21 @@ pub(super) fn candidate_results(
     let mut candidate_results: Vec<_> = completed
         .into_iter()
         .map(|fact| {
-            let mut entry = json!({"action_id": fact.action_id, "timestamp_ms": fact.timestamp_ms,
-                "action_kind": fact.action_kind, "started_at_ms": fact.started_at_ms,
-                "status": fact.status, "result": fact.result, "evidence": fact.evidence});
+            let result = fact.result.as_ref().unwrap_or(&Value::Null);
+            let output_text = crate::control_plane::extract_output_text(
+                result.get("content").unwrap_or(&result["payload"]),
+            );
+            let mut entry = json!({
+                "action_id": fact.action_id,
+                "timestamp_ms": fact.timestamp_ms,
+                "action_kind": fact.action_kind,
+                "started_at_ms": fact.started_at_ms,
+                "status": fact.status,
+                "exit_code": crate::control_plane::action_exit_code(result),
+                "output_text": output_text,
+                "result": fact.result,
+                "evidence": fact.evidence,
+            });
             for key in ["tool_name", "arguments", "details"] {
                 if let Some(value) = fact.result.as_ref().and_then(|result| result.get(key)) {
                     entry[key] = value.clone();
@@ -1997,7 +2012,10 @@ pub(super) fn candidate_results(
         candidate_results.extend(candidate_execution
             .iter()
             .filter(|entry| entry["role"] == "assistant" && entry["stopReason"] == "stop")
-            .map(|entry| json!({"result": entry["content"]})));
+            .map(|entry| json!({
+                "result": entry["content"],
+                "output_text": crate::control_plane::extract_output_text(&entry["content"]),
+            })));
     }
     candidate_results
 }
@@ -2126,10 +2144,12 @@ fn resolve_partial_acceptance(
 
 pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_plane::speculative_tree::BranchRecord) -> Value {
     let chance = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id));
+    let (status, blocked_reason) = branch.status.status_fields();
     json!({
         "branch_id": branch.branch_id,
         "chance_id": branch.chance_id,
-        "status": branch.status,
+        "status": status,
+        "blocked_reason": blocked_reason,
         "speculation_kind": chance.and_then(|chance| chance.speculation_kind),
         "proposal_provenance": tree.branch_proposal(&branch.branch_id).and_then(|proposal| proposal.provenance.as_ref()),
         "yielded": branch.yielded,
@@ -2162,11 +2182,14 @@ pub(super) fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, ma
 }
 
 pub(super) fn branch_history(tree: &SpeculativeTree, branch: &str, operation: &str, max_entries: usize) -> Vec<Value> {
-    let transcript = tree.recent_transcript(branch, max_entries).map(|entry| (
-        entry["timestamp"].as_u64().unwrap_or(0),
-        json!({"role": entry["role"].as_str().map(summary), "custom_type": entry["customType"].as_str().map(summary),
-            "content": content(&entry["content"])})
-    ));
+    let transcript = tree.recent_transcript(branch, max_entries).map(|entry| {
+        let text = content(&entry["content"]);
+        (
+            entry["timestamp"].as_u64().unwrap_or(0),
+            json!({"role": entry["role"].as_str().map(summary), "custom_type": entry["customType"].as_str().map(summary),
+                "output_text": text, "content": text}),
+        )
+    });
     let actions = recent_completed_actions(tree, branch, operation, max_entries);
     let mut history: Vec<_> = transcript.chain(actions.into_iter().rev().map(|entry| (entry["timestamp_ms"].as_u64().unwrap_or(0), entry))).collect();
     history.sort_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
@@ -2182,70 +2205,11 @@ pub(super) fn summary(text: &str) -> &str {
 }
 
 pub(super) fn content_with_truncated(value: &Value) -> (String, bool) {
-    const MAX_BYTES: usize = 8 * 1024;
-    if let Some(text) = value.as_str() {
-        let end = text.floor_char_boundary(MAX_BYTES);
-        return (text[..end].to_owned(), end < text.len());
-    }
-    let mut content = String::new();
-    let mut truncated = false;
-    let parts: Vec<&str> = value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|part| part["text"].as_str())
-        .collect();
-    if parts.len() > 16 {
-        truncated = true;
-    }
-    for (index, text) in parts.into_iter().take(16).enumerate() {
-        if content.len() == MAX_BYTES {
-            truncated = true;
-            break;
-        }
-        if index > 0 {
-            content.push('\n');
-        }
-        let remaining = MAX_BYTES - content.len();
-        let end = text.floor_char_boundary(remaining);
-        content.push_str(&text[..end]);
-        if end < text.len() {
-            truncated = true;
-            break;
-        }
-    }
-    (content, truncated)
+    crate::control_plane::extract_output_text_with_truncated(value)
 }
 
 fn content(value: &Value) -> String {
-    // Share the text budget across parts so multipart entries stay within the same limit.
-    const MAX_BYTES: usize = 8 * 1024;
-    if let Some(text) = value.as_str() {
-        return text[..text.floor_char_boundary(MAX_BYTES)].to_owned();
-    }
-    let mut content = String::new();
-    for (index, text) in value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(16)
-        .filter_map(|part| part["text"].as_str())
-        .enumerate()
-    {
-        if content.len() == MAX_BYTES {
-            break;
-        }
-        if index > 0 {
-            content.push('\n');
-        }
-        let remaining = MAX_BYTES - content.len();
-        let end = text.floor_char_boundary(remaining);
-        content.push_str(&text[..end]);
-        if end < text.len() {
-            break;
-        }
-    }
-    content
+    crate::control_plane::extract_output_text(value)
 }
 
 pub(super) fn recent_completed_actions(
@@ -2271,7 +2235,8 @@ pub(super) fn recent_completed_actions(
             "tool_name": result["tool_name"].as_str().map(summary),
             "arguments": result.get("arguments"), "is_error": result.get("is_error"),
             "exit_code": crate::control_plane::action_exit_code(result),
-            "content": content(result.get("content").unwrap_or(&result["payload"]))})
+            "output_text": crate::control_plane::extract_output_text(result.get("content").unwrap_or(&result["payload"])),
+            "content": crate::control_plane::extract_output_text(result.get("content").unwrap_or(&result["payload"]))})
     }).collect()
 }
 
@@ -2320,8 +2285,17 @@ fn match_facts(
         .and_then(|branch| branch.chance_id.as_ref())
         .and_then(|id| tree.chances.get(id))
         .and_then(|chance| chance.speculation_kind);
+    let branch_view = branch.map(|record| {
+        let mut value = json!(record);
+        let (status, blocked_reason) = record.status.status_fields();
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert("status".into(), json!(status));
+            obj.insert("blocked_reason".into(), json!(blocked_reason));
+        }
+        value
+    });
     json!({
-        "branch": branch,
+        "branch": branch_view,
         "yielded": branch.is_some_and(|branch| branch.yielded),
         "yielded_action_ids": branch.map(|branch| &branch.yielded_action_ids),
         "reused_source_actions": branch.map(|branch| &branch.reused_source_actions),

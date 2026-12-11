@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 import ast
 import posixpath
 import re
@@ -787,7 +788,7 @@ def verification_masks_exit(command):
 
 def verification_exit_code(result):
     code = result.get('exit_code')
-    if type(code) is not int and isinstance(result.get('details'), dict):
+    if type(code) is not int and isinstance(result.get('details'), Mapping):
         code = result['details'].get('exitCode')
     return code if type(code) is int else None
 
@@ -802,7 +803,7 @@ def verification_outcome(command, result):
     if _HEREDOC.search(command) or re.search(rf'\b{_PYTHON}\s+(?:-B\s+)?-c\s', command):
         return None
     details = result.get('details') or {}
-    if not isinstance(details, dict):
+    if not isinstance(details, Mapping):
         details = {}
     if result.get('subcommands_truncated') or details.get('subcommandsTruncated'):
         return None
@@ -814,7 +815,7 @@ def verification_outcome(command, result):
     observed = Counter()
     verdict = 0
     for record in records:
-        if not isinstance(record, dict) or not isinstance(source := record.get('command'), str):
+        if not isinstance(record, Mapping) or not isinstance(source := record.get('command'), str):
             return None
         # A DEBUG callback captures the redirected runner separately from its
         # log display. Admission of the full command already checked the log.
@@ -1032,3 +1033,99 @@ def split_verification(command):
     from .shell_split import split_by_predicate
 
     return split_by_predicate(command, lambda stmt: verification_stage_index(stmt) is not None)
+
+
+def tool_succeeded(entry) -> bool:
+    from .schema import ActionStatus
+
+    res = entry.result if isinstance(entry.result, Mapping) else {}
+    return entry.status is ActionStatus.SUCCEEDED and entry.is_error is not True and res.get('is_error') is not True
+
+
+def is_verification_call(tool_name, arguments) -> bool:
+    return tool_name == 'bash' and isinstance(arguments, Mapping) and is_verification_command(arguments.get('command'))
+
+
+def is_verification_entry(entry) -> bool:
+    return is_verification_call(entry.tool_name, entry.arguments)
+
+
+def workspace_verification(command: str | None, workspace: str | None = None) -> bool:
+    checks = verification_directories(command)
+    root = posixpath.normpath(workspace) if workspace else None
+    for directories in checks:
+        cwd: list[str] = []
+        for path in directories:
+            for variable in ('$PWD', '${PWD}'):
+                if path == variable or path.startswith(variable + '/'):
+                    path = '.' + path[len(variable):]
+                    break
+            if path.startswith('~') or any(char in path for char in '$*?[]{}'):
+                return False
+            if path.startswith('/'):
+                if root is None or not (path == root or path.startswith(root.rstrip('/') + '/')):
+                    return False
+                cwd = []
+                path = path[len(root):].lstrip('/')
+            for component in path.split('/'):
+                if component == '..':
+                    if not cwd:
+                        return False
+                    cwd.pop()
+                elif component and component != '.':
+                    cwd.append(component)
+    return bool(checks)
+
+
+def covers_verification(previous: str, command: str, workspace: str | None = None) -> bool:
+    return previous == command or match_verification_calls(
+        [{'name': 'bash', 'arguments': {'command': previous}}],
+        [{'name': 'bash', 'arguments': {'command': command}}],
+        workspace=workspace,
+    )['matched']
+
+
+def contains_verification(source: str) -> bool:
+    from .guards import bash_commands
+    from .shell_parse import iter_shell_tokens, split_shell_commands
+
+    if is_verification_command(source):
+        return True
+    commands = split_shell_commands(source)
+    if commands is None:
+        return True
+    for command in commands:
+        redirect = next(
+            (token.start() for token in iter_shell_tokens(command.source) if token['operator'] in ('>', '>>', '2>&1')),
+            len(command.source),
+        )
+        for words in bash_commands(command.source[:redirect]):
+            stage = _unwrap_timeout(words)
+            if stage and stage[1:3] == ['-B', '-m']:
+                stage = [stage[0], *stage[2:]]
+            if _is_verification_runner(stage):
+                return True
+    return False
+
+
+def stage_exit_code(command: str | None, outcome: Mapping) -> int | None:
+    from collections.abc import Sequence
+    from .shell_split import split_pipeline_stages, top_level_statements
+
+    stmts = top_level_statements(command)
+    if not stmts or len(stmts) != 1:
+        return None
+    stages = split_pipeline_stages(stmts[0][1])
+    idx = verification_stage_index(stmts[0][1])
+    if idx is None:
+        return None
+    if len(stages) > 1:
+        details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
+        records = outcome.get('subcommands', details.get('subcommands'))
+        if isinstance(records, Sequence) and records and isinstance(records[0], Mapping):
+            pipeline = records[0].get('pipestatus')
+            if isinstance(pipeline, Sequence) and idx < len(pipeline) and type(pipeline[idx]) is int:
+                return pipeline[idx] if pipeline[idx] in (0, 1) else None
+        return None
+    code = verification_exit_code(outcome)
+    return code if code in (0, 1) else None
