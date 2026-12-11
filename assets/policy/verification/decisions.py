@@ -303,7 +303,7 @@ def _safe_delivered_results(
         batch_chars += len(notification)
         if results and max_batch_chars and batch_chars > max_batch_chars:
             break
-        results.append(ap.DeliveredResult(id=aid, notification=notification))
+        results.append(ap.DeliveredResult(id=aid, notification=notification, files=()))
     return results
 
 

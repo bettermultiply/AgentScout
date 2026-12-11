@@ -84,6 +84,6 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
                 f"Command: {cmd}\nExit code: {item.exit_code}\nOutput:\n{item.output_text}"
             )
         by_branch[cand.branch_id] = ap.Salvage(
-            results=[ap.DeliveredResult(id=selected[0].action_id, notification='\n\n'.join(sections))],
+            results=[ap.DeliveredResult(id=selected[0].action_id, notification='\n\n'.join(sections), files=())],
         )
     return ap.Dispose(by_branch)

@@ -302,6 +302,7 @@ def _dispose_one(
             ap.DeliveredResult(
                 id=p.source_action_id,
                 notification='Fresh validated tool observation reused without re-execution.',
+                files=(),
             )
             for p in pairs
         ]
@@ -312,7 +313,7 @@ def _dispose_one(
         return ap.Yield()
     if policy_config.get('partial_acceptance') and safe:
         return ap.Salvage(results=[
-            ap.DeliveredResult(id=item.action_id, notification='Fresh read-only exploration result.')
+            ap.DeliveredResult(id=item.action_id, notification='Fresh read-only exploration result.', files=())
             for item in safe
         ])
     return ap.Discard()

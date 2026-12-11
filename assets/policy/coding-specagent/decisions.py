@@ -427,7 +427,7 @@ def _deliverable_results(
         batch_chars += len(notification)
         if results and max_batch_chars and batch_chars > max_batch_chars:
             break
-        results.append(ap.DeliveredResult(id=entry['action_id'], notification=notification))
+        results.append(ap.DeliveredResult(id=entry['action_id'], notification=notification, files=()))
     return results
 
 
@@ -475,7 +475,7 @@ def dispose(
                     f"Exit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
                 )
             raw[cand.branch_id] = ap.Salvage(
-                results=[ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice))]
+                results=[ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
             )
             continue
 

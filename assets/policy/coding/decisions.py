@@ -685,7 +685,7 @@ def _fixture_experiment(
     covered.update(item for item, _ in material[:count])
     if notification in known:
         return None, covered
-    return ap.DeliveredResult(id=action_id, notification=notification), covered
+    return ap.DeliveredResult(id=action_id, notification=notification, files=()), covered
 
 
 def _deliverable_results(
@@ -849,7 +849,7 @@ def _deliverable_results(
         batch_chars += len(notification)
         if results and max_batch_chars and batch_chars > max_batch_chars:
             break
-        results.append(ap.DeliveredResult(id=aid, notification=notification))
+        results.append(ap.DeliveredResult(id=aid, notification=notification, files=()))
     if experiment is not None:
         results.append(experiment)
     return results
@@ -890,7 +890,7 @@ def _dispose_one(
                 for p in pairs
             ],
             results=[
-                ap.DeliveredResult(id=p['mapping']['source_action_id'], notification='Matching tool result transferred.')
+                ap.DeliveredResult(id=p['mapping']['source_action_id'], notification='Matching tool result transferred.', files=())
                 for p in pairs
                 if p.get('file_dependency') is None
             ],
@@ -1099,6 +1099,6 @@ def baseline_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
                 f"Exit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
             )
         raw[entry.branch_id] = ap.Salvage(
-            results=[ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice))]
+            results=[ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
         )
     return ap.Dispose(raw)

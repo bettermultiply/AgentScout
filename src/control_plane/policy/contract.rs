@@ -678,9 +678,11 @@ fixtures = [
     ('dispose', {'candidates': [{'branch_id': 'b1', 'resolution': 'accepted'}, {'branch_id': 'b2', 'resolution': 'rejected'}]},
      schema._serialize_value({'b1': ap.Promote(), 'b2': ap.Discard()})),
     ('dispose', {'candidates': [{'branch_id': 'b1', 'resolution': 'rejected'}]},
-     schema._serialize_value({'b1': ap.Salvage(results=(ap.DeliveredResult(id='a1', notification='hi'),))})),
+     schema._serialize_value({'b1': ap.Salvage(results=(ap.DeliveredResult(id='a1', notification='hi', files=()),))})),
     ('on_task_end', {}, schema._serialize_value(None)),
 ]
+assert 'files' not in ap.DeliveredResult(id='a1', notification='hi').to_dict()
+assert ap.DeliveredResult(id='a1', notification='hi', files=()).to_dict()['files'] == []
 print(json.dumps({'enums': enums, 'allowed_params': allowed_params, 'fixtures': fixtures}))
 "#;
         let policy_lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policy_lib");

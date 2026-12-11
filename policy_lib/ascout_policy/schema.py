@@ -1121,11 +1121,11 @@ class Abstain:
 class DeliveredResult:
     id: str
     notification: str
-    files: Sequence[str] = ()
+    files: Sequence[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {'id': self.id, 'notification': self.notification}
-        if self.files:
+        if self.files is not None:
             out['files'] = list(self.files)
         return out
 
