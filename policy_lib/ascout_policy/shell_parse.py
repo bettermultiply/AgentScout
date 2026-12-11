@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 import re
 from dataclasses import dataclass
 

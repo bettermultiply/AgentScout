@@ -1,4 +1,4 @@
-from ._schema import (
+from .schema import (
     Abstain,
     ActionReadRecord,
     ActionReads,

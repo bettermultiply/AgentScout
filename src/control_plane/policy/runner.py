@@ -1,4 +1,4 @@
-# Shared by the control plane and Instrumentation. Policy source is trusted.
+# Control-plane Python policy worker. Policy source is trusted.
 import ast
 import copy
 import enum
@@ -289,7 +289,7 @@ def main():
         sources = MANIFEST['files']
         trees = check_sources(sources)
         sys.meta_path.insert(0, Sources(sources))
-        schema_mod = importlib.import_module('ascout_policy._schema')
+        schema_mod = importlib.import_module('ascout_policy.schema')
         for decision_route, binding in MANIFEST['decisions'].items():
             try:
                 entries[decision_route] = load_binding(

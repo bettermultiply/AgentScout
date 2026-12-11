@@ -3,87 +3,34 @@ from __future__ import annotations
 
 import shlex
 from collections.abc import Mapping, Sequence
-from posixpath import join, normpath, relpath
+from posixpath import join, normpath
 from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.freshness import FRESH, TAINTED, evaluate_freshness
-from ascout_policy.guards import bash_commands
+from ascout_policy.guards import is_scratch_write
 from ascout_policy.info_match import (
     filter_novel_readonly,
     is_readonly_action,
     normalize_verification_command,
 )
 from ascout_policy.shell_parse import entry_output, iter_shell_tokens
-from ascout_policy.shell_split import match_or_split, split_pipeline_stages, top_level_statements
+from ascout_policy.shell_split import match_or_split
 from ascout_policy.verification import (
-    _is_verification_runner,
-    _unwrap_timeout,
+    contains_verification,
+    covers_verification,
     history_verification_commands,
     is_verification_command,
-    match_verification_calls,
-    verification_directories,
-    verification_exit_code,
+    is_verification_entry,
+    stage_exit_code,
+    tool_succeeded,
     verification_outcome,
     verification_stage_index,
+    workspace_verification,
 )
 from ascout_policy.verification_predict import predict_outcomes_by_edits, predict_outcomes_by_model
 
 _REFERENCE_HEADER = 'Additional message for reference:'
-
-
-def _succeeded(entry: ap.ToolRecord) -> bool:
-    res = entry.result if isinstance(entry.result, Mapping) else {}
-    return entry.status is ap.ActionStatus.SUCCEEDED and entry.is_error is not True and res.get('is_error') is not True
-
-
-def _verification_entry(entry: ap.ToolRecord | Mapping[str, Any]) -> bool:
-    tool = entry.tool_name if isinstance(entry, ap.ToolRecord) else entry.get('tool_name')
-    args = entry.arguments if isinstance(entry, ap.ToolRecord) else (entry.get('arguments') or {})
-    return tool == 'bash' and is_verification_command(args.get('command'))
-
-
-def _workspace_verification(command: str | None, workspace: str | None = None) -> bool:
-    checks = verification_directories(command)
-    root = normpath(workspace) if workspace else None
-    for directories in checks:
-        cwd: list[str] = []
-        for path in directories:
-            for variable in ('$PWD', '${PWD}'):
-                if path == variable or path.startswith(variable + '/'):
-                    path = '.' + path[len(variable):]
-                    break
-            if path.startswith('~') or any(char in path for char in '$*?[]{}'):
-                return False
-            if path.startswith('/'):
-                if root is None or not (path == root or path.startswith(root.rstrip('/') + '/')):
-                    return False
-                cwd = []
-                path = path[len(root):].lstrip('/')
-            for component in path.split('/'):
-                if component == '..':
-                    if not cwd:
-                        return False
-                    cwd.pop()
-                elif component and component != '.':
-                    cwd.append(component)
-    return bool(checks)
-
-
-def _scratch_path(path: Any, workspace: str, directory: bool) -> bool:
-    if not isinstance(path, str) or any(char in path for char in '$`'):
-        return False
-    path = normpath(path)
-    if workspace and path.startswith('/'):
-        relative = relpath(path, workspace)
-        if relative != '..' and not relative.startswith('../'):
-            path = relative
-    first, sep, _ = path.partition('/')
-    return (
-        path == '/tmp'
-        or path.startswith('/tmp/')
-        or (first.startswith('.') and first not in ('.', '..') and bool(sep or directory))
-    )
 
 
 def _mutation_call(tool: str | None, args: Mapping[str, Any], status: ap.ActionStatus | str | None, succeeded: bool, workspace: str | None) -> bool:
@@ -94,12 +41,12 @@ def _mutation_call(tool: str | None, args: Mapping[str, Any], status: ap.ActionS
         tool in ('edit', 'write')
         and succeeded
         and isinstance(path, str)
-        and not _scratch_path(path, workspace or '', False)
+        and not is_scratch_write(path, workspace or '')
     )
 
 
 def _mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
-    return _mutation_call(entry.tool_name, entry.arguments, entry.status, _succeeded(entry), workspace)
+    return _mutation_call(entry.tool_name, entry.arguments, entry.status, tool_succeeded(entry), workspace)
 
 
 def _started_after(started: int | None, edited: int | None) -> bool:
@@ -110,16 +57,8 @@ def _history_verifications(entry: ap.ToolRecord, workspace: str | None):
     if entry.tool_name == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
         if entry.exit_code in (None, 0, 1):
             for command in history_verification_commands(entry.arguments.get('command')):
-                if _workspace_verification(command, workspace):
+                if workspace_verification(command, workspace):
                     yield (entry.started_at_ms, command)
-
-
-def _covers_verification(previous: str, command: str, workspace: str | None = None) -> bool:
-    return previous == command or match_verification_calls(
-        [{'name': 'bash', 'arguments': {'command': previous}}],
-        [{'name': 'bash', 'arguments': {'command': command}}],
-        workspace=workspace,
-    )['matched']
 
 
 def _authority_has_unverified_edits(history: Sequence[ap.ToolRecord], workspace: str | None) -> bool:
@@ -130,52 +69,9 @@ def _authority_has_unverified_edits(history: Sequence[ap.ToolRecord], workspace:
     checks = [check for entry in history for check in _history_verifications(entry, workspace)]
     previous = next((cmd for started, cmd in reversed(checks) if not _started_after(started, edited)), None)
     return not any(
-        _started_after(started, edited) and (previous is None or _covers_verification(cmd, previous, workspace))
+        _started_after(started, edited) and (previous is None or covers_verification(cmd, previous, workspace))
         for started, cmd in checks
     )
-
-
-def _contains_verification(source: str) -> bool:
-    if is_verification_command(source):
-        return True
-    commands = match_or_split(source, lambda _: True)
-    # Use split_shell_commands semantics via shell_parse
-    from ascout_policy.shell_parse import split_shell_commands
-    parsed = split_shell_commands(source)
-    if parsed is None:
-        return True
-    for cmd in parsed:
-        redirect = next(
-            (t.start() for t in iter_shell_tokens(cmd.source) if t['operator'] in ('>', '>>', '2>&1')),
-            len(cmd.source),
-        )
-        for words in bash_commands(cmd.source[:redirect]):
-            stage = _unwrap_timeout(words)
-            if stage and stage[1:3] == ['-B', '-m']:
-                stage = [stage[0], *stage[2:]]
-            if _is_verification_runner(stage):
-                return True
-    return False
-
-
-def _stage_exit_code(command: str | None, outcome: Mapping[str, Any]) -> int | None:
-    stmts = top_level_statements(command)
-    if not stmts or len(stmts) != 1:
-        return None
-    stages = split_pipeline_stages(stmts[0][1])
-    idx = verification_stage_index(stmts[0][1])
-    if idx is None:
-        return None
-    if len(stages) > 1:
-        details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
-        records = outcome.get('subcommands', details.get('subcommands'))
-        if isinstance(records, list) and records and isinstance(records[0], Mapping):
-            pipeline = records[0].get('pipestatus')
-            if isinstance(pipeline, list) and idx < len(pipeline) and type(pipeline[idx]) is int:
-                return pipeline[idx] if pipeline[idx] in (0, 1) else None
-        return None
-    code = verification_exit_code(outcome)
-    return code if code in (0, 1) else None
 
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
@@ -245,7 +141,7 @@ def match_proposal(
         return ap.Match(ap.MatchVerdict.INDETERMINATE)
     label = (proposal.provenance or {}).get('label')
     if isinstance(outcome, Mapping) and label in ('verification_pass', 'expected_test_failure'):
-        code = _stage_exit_code(authority.arguments.get('command'), outcome)
+        code = stage_exit_code(authority.arguments.get('command'), outcome)
         if label == 'verification_pass' and code == 0:
             return ap.Match(ap.MatchVerdict.COMPATIBLE)
         if label == 'expected_test_failure' and code == 1:
@@ -302,13 +198,13 @@ def _safe_delivered_results(
             for entry in actions:
                 cmd = entry.arguments.get('command')
                 res_obj = entry.result if isinstance(entry.result, Mapping) else {'exit_code': entry.exit_code, 'content': entry.output_text}
-                if not (_verification_entry(entry) and _workspace_verification(cmd, workspace)
+                if not (is_verification_entry(entry) and workspace_verification(cmd, workspace)
                         and verification_outcome(cmd, res_obj) is not None):
                     continue
                 status = freshness.status(entry.action_id) if freshness.available else None
                 if status == TAINTED or (status != FRESH and not _started_after(entry.started_at_ms, edited)):
                     continue
-                if any(_covers_verification(prev, cmd, workspace) for prev in covered):
+                if any(covers_verification(prev, cmd, workspace) for prev in covered):
                     continue
                 preserved.append(entry)
 
@@ -322,7 +218,7 @@ def _safe_delivered_results(
         started = entry.started_at_ms
         modified = isinstance(started, int) and any(ed <= started for ed in edits)
         command = str(entry.arguments.get('command') or '')
-        check = _contains_verification(command)
+        check = contains_verification(command)
         if check and not modified:
             for token in iter_shell_tokens(command):
                 if token['operator'] in ('>', '>>', '&>', '&>>'):
@@ -333,7 +229,7 @@ def _safe_delivered_results(
                     if words:
                         test_logs.add(normpath(join('.', words[0])))
         return (
-            _verification_entry(entry)
+            is_verification_entry(entry)
             or any(normpath(w) in test_logs for w in command.split())
             or (check and not modified)
         )
@@ -359,7 +255,7 @@ def _safe_delivered_results(
         aid = entry.action_id if isinstance(entry, ap.ToolRecord) else entry['action_id']
         name = entry.tool_name if isinstance(entry, ap.ToolRecord) else entry['tool_name']
         args = entry.arguments if isinstance(entry, ap.ToolRecord) else entry['arguments']
-        if _verification_entry(entry):
+        if is_verification_entry(entry):
             sig = normalize_verification_command(args['command'], directories=[])
             key: Any = ('verification', '.', sig or args['command'])
         else:

@@ -1,41 +1,33 @@
 """Initial read-only handoff and coding verification speculation."""
 from __future__ import annotations
 
-import shlex
 from collections.abc import Mapping, Sequence
-from posixpath import join, normpath, relpath
 from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.freshness import FRESH, TAINTED, evaluate_freshness
-from ascout_policy.guards import bash_commands, check_workspace_effect, workspace_shell_boundary
+from ascout_policy.freshness import evaluate_freshness
+from ascout_policy.guards import check_workspace_effect, is_scratch_write, workspace_shell_boundary
 from ascout_policy.info_match import (
     extract_info_set,
     filter_novel_readonly,
     is_readonly_action,
-    normalize_verification_command,
 )
-from ascout_policy.shell_parse import entry_output, iter_shell_tokens, may_expose_environment, split_shell_commands
-from ascout_policy.shell_split import match_or_split, split_pipeline_stages, top_level_statements
+from ascout_policy.shell_parse import entry_output
+from ascout_policy.shell_split import match_or_split
 from ascout_policy.verification import (
-    _is_verification_runner,
-    _unwrap_timeout,
+    contains_verification,
     history_verification_commands,
-    is_verification_command,
-    match_verification_calls,
-    verification_directories,
-    verification_exit_code,
+    is_verification_call,
+    is_verification_entry,
+    stage_exit_code,
+    tool_succeeded,
     verification_outcome,
     verification_stage_index,
+    workspace_verification,
 )
 
 _REFERENCE_HEADER = 'Additional message for reference:'
-
-
-def _succeeded(entry: ap.ToolRecord) -> bool:
-    res = entry.result if isinstance(entry.result, Mapping) else {}
-    return entry.status is ap.ActionStatus.SUCCEEDED and entry.is_error is not True and res.get('is_error') is not True
 
 
 def _readonly_action(tool: str | None, arguments: Mapping[str, Any]) -> bool:
@@ -128,68 +120,19 @@ def dispose_readonly_handoff(candidates: list[ap.DisposeCandidate]) -> ap.Dispos
     return ap.Dispose(dispositions)
 
 
-def _verification_entry(entry: ap.ToolRecord | Mapping[str, Any]) -> bool:
-    tool = entry.tool_name if isinstance(entry, ap.ToolRecord) else entry.get('tool_name')
-    args = entry.arguments if isinstance(entry, ap.ToolRecord) else (entry.get('arguments') or {})
-    return tool == 'bash' and is_verification_command(args.get('command'))
-
-
-def _workspace_verification(command: str | None, workspace: str | None = None) -> bool:
-    checks = verification_directories(command)
-    root = normpath(workspace) if workspace else None
-    for directories in checks:
-        cwd: list[str] = []
-        for path in directories:
-            for variable in ('$PWD', '${PWD}'):
-                if path == variable or path.startswith(variable + '/'):
-                    path = '.' + path[len(variable):]
-                    break
-            if path.startswith('~') or any(char in path for char in '$*?[]{}'):
-                return False
-            if path.startswith('/'):
-                if root is None or not (path == root or path.startswith(root.rstrip('/') + '/')):
-                    return False
-                cwd = []
-                path = path[len(root):].lstrip('/')
-            for component in path.split('/'):
-                if component == '..':
-                    if not cwd:
-                        return False
-                    cwd.pop()
-                elif component and component != '.':
-                    cwd.append(component)
-    return bool(checks)
-
-
-def _scratch_path(path: Any, workspace: str, directory: bool) -> bool:
-    if not isinstance(path, str) or any(char in path for char in '$`'):
-        return False
-    path = normpath(path)
-    if workspace and path.startswith('/'):
-        relative = relpath(path, workspace)
-        if relative != '..' and not relative.startswith('../'):
-            path = relative
-    first, sep, _ = path.partition('/')
-    return (
-        path == '/tmp'
-        or path.startswith('/tmp/')
-        or (first.startswith('.') and first not in ('.', '..') and bool(sep or directory))
-    )
-
-
 def _mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
     if entry.custom_type == 'delivered_verification':
         return False
     tool = entry.tool_name
     args = entry.arguments
     if tool == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return not is_readonly_action(tool, args) and not _verification_entry(entry)
+        return not is_readonly_action(tool, args) and not is_verification_entry(entry)
     path = args.get('path')
     return (
         tool in ('edit', 'write')
-        and _succeeded(entry)
+        and tool_succeeded(entry)
         and isinstance(path, str)
-        and not _scratch_path(path, workspace or '', False)
+        and not is_scratch_write(path, workspace or '')
     )
 
 
@@ -201,7 +144,7 @@ def _history_verifications(entry: ap.ToolRecord, workspace: str | None):
     if entry.tool_name == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
         if entry.exit_code in (None, 0, 1):
             for command in history_verification_commands(entry.arguments.get('command')):
-                if _workspace_verification(command, workspace):
+                if workspace_verification(command, workspace):
                     yield (entry.started_at_ms, command)
 
 
@@ -343,8 +286,8 @@ def verify_extent(
     if provenance.get('label') == 'baseline_verification':
         limit = (provenance.get('extra') or {}).get('max_steps', 4)
         done = any(
-            _verification_entry(entry)
-            and _workspace_verification(entry.arguments.get('command'), workspace)
+            is_verification_entry(entry)
+            and workspace_verification(entry.arguments.get('command'), workspace)
             and verification_outcome(entry.arguments.get('command'), entry.result if isinstance(entry.result, Mapping) else {'exit_code': entry.exit_code, 'content': entry.output_text}) is not None
             for entry in completed
         )
@@ -352,14 +295,14 @@ def verify_extent(
     if semantic_facts.yielded:
         return ap.Extent.STOP if model_boundary else ap.Extent.CONTINUE
     if semantic_facts.speculation_kind == 'tool_execution' and semantic_facts.next_action_kind == 'tool_execution':
-        if _verification_entry({'tool_name': semantic_facts.next_action_name, 'arguments': semantic_facts.arguments}):
+        if is_verification_call(semantic_facts.next_action_name, semantic_facts.arguments):
             for index in range(len(completed) - 1, -1, -1):
                 mutation = completed[index]
                 if _mutation(mutation, workspace):
                     verified = any(
                         _started_after(entry, mutation.get('timestamp_ms'))
-                        and _verification_entry(entry)
-                        and _workspace_verification((entry.get('arguments') or {}).get('command'), workspace)
+                        and is_verification_entry(entry)
+                        and workspace_verification((entry.get('arguments') or {}).get('command'), workspace)
                         and verification_outcome((entry.get('arguments') or {}).get('command'), entry.get('result') or entry) == 0
                         for entry in completed[index + 1:]
                     )
@@ -374,26 +317,6 @@ def effect(effect: ap.EffectAction) -> ap.Effect:
     return check_workspace_effect(effect)
 
 
-def _stage_exit_code(command: str | None, outcome: Mapping[str, Any]) -> int | None:
-    stmts = top_level_statements(command)
-    if not stmts or len(stmts) != 1:
-        return None
-    stages = split_pipeline_stages(stmts[0][1])
-    idx = verification_stage_index(stmts[0][1])
-    if idx is None:
-        return None
-    if len(stages) > 1:
-        details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
-        records = outcome.get('subcommands', details.get('subcommands'))
-        if isinstance(records, list) and records and isinstance(records[0], Mapping):
-            pipeline = records[0].get('pipestatus')
-            if isinstance(pipeline, list) and idx < len(pipeline) and type(pipeline[idx]) is int:
-                return pipeline[idx] if pipeline[idx] in (0, 1) else None
-        return None
-    code = verification_exit_code(outcome)
-    return code if code in (0, 1) else None
-
-
 def match_proposal(
     proposal: ap.ProposalView,
     authority: ap.CandidateFacts,
@@ -405,7 +328,7 @@ def match_proposal(
         return ap.Match(ap.MatchVerdict.INDETERMINATE)
     label = (proposal.provenance or {}).get('label')
     if isinstance(outcome, Mapping) and label in ('verification_pass', 'expected_test_failure'):
-        code = _stage_exit_code(authority.arguments.get('command'), outcome)
+        code = stage_exit_code(authority.arguments.get('command'), outcome)
         if label == 'verification_pass' and code == 0:
             return ap.Match(ap.MatchVerdict.COMPATIBLE)
         if label == 'expected_test_failure' and code == 1:
@@ -431,26 +354,6 @@ def _truncate_baseline_notification(text: str) -> str:
             head = remaining // 2
             return text[:head] + marker + text[-(remaining - head):]
         marker = next_marker
-
-
-def _contains_verification(source: str) -> bool:
-    if is_verification_command(source):
-        return True
-    parsed = split_shell_commands(source)
-    if parsed is None:
-        return True
-    for cmd in parsed:
-        redirect = next(
-            (t.start() for t in iter_shell_tokens(cmd.source) if t['operator'] in ('>', '>>', '2>&1')),
-            len(cmd.source),
-        )
-        for words in bash_commands(cmd.source[:redirect]):
-            stage = _unwrap_timeout(words)
-            if stage and stage[1:3] == ['-B', '-m']:
-                stage = [stage[0], *stage[2:]]
-            if _is_verification_runner(stage):
-                return True
-    return False
 
 
 def _deliverable_results(
@@ -490,8 +393,8 @@ def _deliverable_results(
         authority_summaries=observations is None,
         include_shell_references=True,
         mutation=lambda e: _mutation(e, workspace),
-        exclude_candidate=lambda e: _verification_entry(e) or (
-            e.tool_name == 'bash' and _contains_verification(str(e.arguments.get('command') or ''))
+        exclude_candidate=lambda e: is_verification_entry(e) or (
+            e.tool_name == 'bash' and contains_verification(str(e.arguments.get('command') or ''))
         ),
     )
     if freshness.available:
@@ -591,8 +494,8 @@ def dispose(
             continue
         safe = _deliverable_results(
             cand,
-            hist_dicts,
-            obs_dicts,
+            hist_recs,
+            authority_observations,
             authority_suffix,
             action_reads[cand.branch_id],
             action_writes[cand.branch_id],

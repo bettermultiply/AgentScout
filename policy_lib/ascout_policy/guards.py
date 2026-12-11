@@ -4,22 +4,33 @@ from __future__ import annotations
 import re
 import shlex
 from collections.abc import Iterator
+from posixpath import normpath, relpath
+from typing import Any
 
-from ascout_policy._schema import Effect, EffectAction
+from ascout_policy.schema import Effect, EffectAction
 from ascout_policy.shell_parse import iter_shell_tokens
 
 _SCRATCH_DIRS = frozenset({'.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache'})
 
 
-def is_scratch_write(path: str) -> bool:
+def is_scratch_write(path: Any, workspace: str = '', *, directory: bool = False) -> bool:
+    if not isinstance(path, str) or not path or any(char in path for char in '$`'):
+        return False
+    normalized = normpath(path)
+    if workspace and normalized.startswith('/'):
+        relative = relpath(normalized, workspace)
+        if relative != '..' and not relative.startswith('../'):
+            normalized = relative
+    first, sep, _ = normalized.partition('/')
     return (
-        path == '/tmp'
-        or path.startswith('/tmp/')
-        or any(part in _SCRATCH_DIRS for part in path.split('/'))
+        normalized == '/tmp'
+        or normalized.startswith('/tmp/')
+        or any(part in _SCRATCH_DIRS for part in normalized.split('/'))
+        or (first.startswith('.') and first not in ('.', '..') and bool(sep or directory))
     )
 
 
-def _words(segment: str) -> list[str]:
+def shell_words(segment: str) -> list[str]:
     try:
         words = shlex.split(segment, comments=True)
     except ValueError:
@@ -35,9 +46,9 @@ def bash_commands(command: str | None) -> Iterator[list[str]]:
     start = 0
     for match in iter_shell_tokens(command):
         if match['operator'] in (';', '&', '|', '(', ')', '\n', '`'):
-            yield _words(command[start:match.start()])
+            yield shell_words(command[start:match.start()])
             start = match.end()
-    yield _words(command[start:])
+    yield shell_words(command[start:])
 
 
 def _workspace_shell_path(path: str, directories: list[str] | None) -> tuple[bool, list[str] | None]:

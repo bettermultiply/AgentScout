@@ -1438,6 +1438,11 @@ impl PolicyEngine {
             let apply_sig = |route: &str, decision: Decision, python: &mut PythonBinding| -> io::Result<()> {
                 let params = signatures.get(route).ok_or_else(|| invalid(format!("missing signature for {route}")))?;
                 for param in params {
+                    if !decision.allows_param(param) {
+                        return Err(invalid(format!(
+                            "{route} declares unsupported parameter '{param}'"
+                        )));
+                    }
                     if param == "history" && python.history.is_none() {
                         return Err(invalid(format!(
                             "{route} declares 'history' parameter without explicit history: {{mode, max_entries}} in policy.yaml"

@@ -1,4 +1,4 @@
-"""Generated from Rust Control Plane policy contract (SSOT). Do not edit manually."""
+"""Typed Python policy contract schema (verified against Rust contract.rs by unit tests)."""
 from __future__ import annotations
 
 from collections.abc import Iterator, Mapping, Sequence

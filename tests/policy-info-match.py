@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 POLICIES = ROOT / 'assets/policy'
 sys.path.insert(0, str(ROOT / 'policy_lib'))
 
-from ascout_policy import _schema as schema_mod
+from ascout_policy import schema as schema_mod
 from ascout_policy.info_match import is_readonly_action, match_cumulative_info, match_tool_calls
 from ascout_policy.verification import match_verification_calls
 from ascout_policy.verification import split_verification

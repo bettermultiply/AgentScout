@@ -1,7 +1,7 @@
 import json
 from collections.abc import Mapping
 
-from . import _schema as ap
+from . import schema as ap
 from .info_match import is_readonly_action
 from .shell_parse import split_shell_commands as _commands
 from .verification import is_verification_command, match_verification_calls, verification_ran_all_commands
