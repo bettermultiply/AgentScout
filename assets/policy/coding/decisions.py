@@ -172,7 +172,7 @@ def rebalance(data, *, policy_config, capabilities):
     failed_limit = policy_config.get('preempt_failed_tools', 2)
     preempt = [branch for branch in active + paused if branch['tool_counts']['failed'] >= failed_limit
                or (branch.get('yielded', False) and branch.get('speculation_kind') == 'model_inference'
-                   and branch.get('environment_base') != 'initial' and last_edit > branch['started_at_ms'])]
+                   and branch.get('base_chance_id') != 'initial' and last_edit > branch['started_at_ms'])]
     removed = {branch['branch_id'] for branch in preempt}
     waiting = context.get('waiting_chance')
     limit = policy_config['max_active_candidates']
@@ -404,7 +404,7 @@ def baseline_predict(data, *, policy_config, capabilities):
         return {'abstain': True, 'reason': 'candidate_model_disabled'}
     result = {'generation': 'batch', 'proposals': [{
         **settings,
-        'environment_base': 'initial',
+        'base_chance_id': 'initial',
         'provenance': {'source': 'rule', 'label': 'baseline_verification', 'extra': {'max_steps': 4}},
     }]}
     if prompts and context.get('policy_state') is not None:

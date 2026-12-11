@@ -18,7 +18,6 @@ pub struct BackendContext {
     pub task_id: Option<String>,
     pub environment_id: String,
     pub parent_environment_id: Option<String>,
-    pub environment_base: crate::protocol::contract::EnvironmentBase,
     pub base_mark_id: Option<String>,
     pub target_mount_pid: Option<u32>,
     /// Match the recorded mount namespace before replay into `/proc/<pid>/root`.

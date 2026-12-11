@@ -2,6 +2,7 @@
 
 from ascout_policy import coding_verification as _cv
 from ascout_policy.protocol import PredictBatch, Proposal, Provenance, ToolOutput
+from ascout_policy.verification import is_verification_command
 from ascout_policy.verification_predict import predict_outcomes_by_edits, predict_outcomes_by_model
 
 
@@ -44,7 +45,14 @@ def predict(data, *, policy_config, capabilities):
 
 
 def extent(data, *, policy_config, capabilities):
-    return _cv.extent(data, policy_config=policy_config, capabilities=capabilities)
+    facts = (data.get('context') or {}).get('semantic_facts') or {}
+    if (facts.get('proposal_provenance') or {}).get('label') != 'expected_test_failure':
+        return 'continue'
+    next_action = facts.get('next_action') or {}
+    if next_action.get('kind') == 'tool_execution' and next_action.get('name') == 'bash':
+        if is_verification_command((next_action.get('arguments') or {}).get('command')):
+            return 'stop'
+    return 'continue'
 
 
 def effect(data, *, policy_config, capabilities):

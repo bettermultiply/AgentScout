@@ -31,7 +31,7 @@ rules:
             The command failed. Do not rerun it.
             Inspect the source code you think may have caused the test failure.
     extent:
-      inputs: [context.result_facts, context.semantic_facts]
+      inputs: [context.semantic_facts]
       max_steps: 12
     match:
       function: match_proposal

@@ -254,9 +254,7 @@ impl Backend for FilesystemBackend {
         parent: &str,
         child: &str,
     ) -> Result<(), BackendError> {
-        if context.environment_base == crate::protocol::contract::EnvironmentBase::Parent
-            && context.base_mark_id.is_none()
-        {
+        let Some(mark_id) = context.base_mark_id.as_deref() else {
             let scopes = {
                 let state = self.environment()?;
                 Self::resolve_environment(&state, parent)?.scopes
@@ -264,13 +262,8 @@ impl Backend for FilesystemBackend {
             return self
                 .with_quiesced_writers(parent, || self.fork(parent, child, &scopes))
                 .map(|_| ());
-        }
-        self.fork_from_base(
-            parent,
-            child,
-            context.environment_base,
-            context.base_mark_id.as_deref(),
-        )
+        };
+        self.fork_from_base(parent, child, mark_id)
     }
 
     fn drain_acceptance(&self, context: &BackendContext) -> Result<(), BackendError> {

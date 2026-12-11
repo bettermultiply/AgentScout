@@ -1,0 +1,42 @@
+version: 1
+language: python
+files: [decisions.py]
+
+select:
+  max_active_candidates: 1
+rebalance: false
+rules:
+  - name: baseline_verification
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      check:
+        file: decisions.py
+        function: admit
+        history: {mode: transcript_tail, max_entries: 64}
+        inputs: [context.action_writes]
+    launch: eager
+    predict:
+      file: decisions.py
+      function: predict
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          Based on the current task and edits, run baseline tests covering the files or modules
+          affected or likely to be affected. Cover relevant test files or modules rather than a
+          single narrow test case, without running the entire repository suite. Do not modify
+          repository files.
+    extent:
+      file: decisions.py
+      function: extent
+      inputs: [context.result_facts, context.semantic_facts]
+    effect:
+      file: decisions.py
+      function: effect
+    match:
+      file: decisions.py
+      function: match_proposal
+    dispose:
+      file: decisions.py
+      function: dispose
+      inputs: [context.candidate_results]

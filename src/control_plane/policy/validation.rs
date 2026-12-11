@@ -943,9 +943,9 @@ fn nonblank(value: &Value) -> bool {
 
 fn valid_proposal(value: &Value, nullable: bool) -> bool {
     value.as_object().is_some_and(|fields| fields.keys().all(|key|
-        ["payload", "provenance", "model", "thinking", "candidate_guidance", "environment_base"].contains(&key.as_str())))
+        ["payload", "provenance", "model", "thinking", "candidate_guidance", "base_chance_id"].contains(&key.as_str())))
         && value.get("payload").map_or_else(|| ["model", "thinking", "candidate_guidance"].iter().any(|key| value.get(*key).is_some()), |payload| !payload.is_null())
-        && matches!(value.get("environment_base").map(Value::as_str), None | Some(Some("parent" | "initial")))
+        && value.get("base_chance_id").is_none_or(nonblank)
         && value.get("provenance").is_none_or(|provenance| {
             provenance.as_object().is_some_and(|fields| fields.iter().all(|(key, value)| match key.as_str() {
                 "source" | "label" => nonblank(value),

@@ -61,11 +61,11 @@ impl SpeculativeTree {
             payload: proposal.get("payload").cloned(),
             provenance: proposal.get("provenance").cloned(),
             model_options: if model_options.is_empty() { Value::Null } else { Value::Object(model_options) },
-            environment_base: if proposal["environment_base"] == "initial" {
-                crate::protocol::contract::EnvironmentBase::Initial
-            } else {
-                crate::protocol::contract::EnvironmentBase::Parent
-            },
+            base_chance_id: proposal
+                .get("base_chance_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| Some(chance_id.to_string())),
         };
         let prediction = proposal.payload.clone().unwrap_or(Value::Null);
         let chance_record = self.chance_mut(chance_id)?;
@@ -113,7 +113,7 @@ impl SpeculativeTree {
             tool_name: chance.tool_name.clone(),
             workspace: self.workspace(),
             prediction,
-            environment_base: proposal.environment_base,
+            base_chance_id: proposal.base_chance_id.clone(),
             proposal_provenance: proposal.provenance.clone(),
             speculation_kind: chance.speculation_kind,
             model_options: proposal.model_options.clone(),
@@ -468,7 +468,7 @@ impl SpeculativeTree {
         }
         json!({"branch_id": branch.branch_id, "status": branch.status,
             "active": branch.status.is_live_candidate(), "yielded": branch.yielded,
-            "environment_base": proposal.map(|p| p.environment_base),
+            "base_chance_id": proposal.and_then(|p| p.base_chance_id.as_deref()),
             "proposal_provenance": proposal.and_then(|p| p.provenance.as_ref()),
             "tool_counts": counts})
     }
