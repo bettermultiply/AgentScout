@@ -60,6 +60,10 @@ pub struct NotifiedResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatchOutcome {
     pub verdict: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reusable_tools: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub salvageable_results: Vec<Value>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub details: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]

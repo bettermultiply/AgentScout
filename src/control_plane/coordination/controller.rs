@@ -749,7 +749,7 @@ impl SpeculationCoordinator {
         let Some(chance_id) = branch.chance_id.as_ref() else {
             return Ok(DispatchedOperation::Ready(ControlResult::Match(MatchOutcome {
                 verdict: "incompatible".into(),
-                details: Value::Null,
+                reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
                 audit: None,
                 validated_at_ms: None,
                 validation_duration_ms: None,
@@ -1636,6 +1636,16 @@ impl SpeculationCoordinator {
             .as_str()
             .unwrap_or("indeterminate")
             .to_owned();
+        let reusable_tools = result
+            .get("reusable_tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let salvageable_results = result
+            .get("salvageable_results")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
         let details = result.get("details").cloned().unwrap_or(Value::Null);
         let audit = result["details"]["audit"].as_str().map(|finding| {
             json!({
@@ -1648,6 +1658,8 @@ impl SpeculationCoordinator {
         let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
         Ok(MatchOutcome {
             verdict,
+            reusable_tools,
+            salvageable_results,
             details,
             audit,
             validated_at_ms,
@@ -1688,6 +1700,14 @@ impl SpeculationCoordinator {
         let want_reads = active_fields.contains(&crate::control_plane::policy::ContextField::ActionReads);
         let want_overlaps = active_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
 
+        let cohort_writes: Vec<(&str, &std::collections::BTreeSet<String>, bool)> = entries
+            .iter()
+            .filter_map(|(id, _)| {
+                let branch = tree.branch(id).ok()?;
+                let (paths, truncated) = branch.progress.write_summary()?;
+                Some((id.as_str(), paths, truncated))
+            })
+            .collect();
         let mut candidates_json = Vec::with_capacity(entries.len());
         let mut candidates_meta = Vec::with_capacity(entries.len());
         let mut overlap_checks = Vec::new();
@@ -1729,6 +1749,12 @@ impl SpeculationCoordinator {
                 .flatten();
             let match_json = cached.map_or(Value::Null, |m| {
                 let mut obj = json!({"verdict": m.verdict});
+                if !m.reusable_tools.is_empty() {
+                    obj["reusable_tools"] = json!(m.reusable_tools);
+                }
+                if !m.salvageable_results.is_empty() {
+                    obj["salvageable_results"] = json!(m.salvageable_results);
+                }
                 if !m.details.is_null() {
                     obj["details"] = m.details.clone();
                 }
@@ -1758,6 +1784,22 @@ impl SpeculationCoordinator {
                         | crate::control_plane::gateway::agent::protocol::BlockedReason::EffectGate
                 ) | BranchStatus::Finished
             ) || !branch.execution_state.turn_active;
+            let mut action_writer_conflicts: std::collections::BTreeMap<String, Vec<String>> =
+                std::collections::BTreeMap::new();
+            for &(writer_id, write_paths, writes_truncated) in &cohort_writes {
+                if writer_id == candidate_id.as_str() {
+                    continue;
+                }
+                for action_id in branch
+                    .progress
+                    .actions_conflicting_with_writes(write_paths, writes_truncated)
+                {
+                    action_writer_conflicts
+                        .entry(action_id)
+                        .or_default()
+                        .push(writer_id.to_owned());
+                }
+            }
             let mut entry = json!({
                 "branch_id": candidate_id,
                 "operation_id": operation_id,
@@ -1769,6 +1811,7 @@ impl SpeculationCoordinator {
                 "candidate": candidate_facts,
                 "candidate_results": super::context::extract_candidate_results(tree, candidate_id, parent),
                 "usage": branch.usage_totals,
+                "action_writer_conflicts": action_writer_conflicts,
             });
             if want_writes {
                 entry["action_writes"] = branch.progress.action_writes_json();

@@ -720,14 +720,39 @@ class ProposalView:
 @dataclass(frozen=True, slots=True)
 class MatchResult:
     verdict: MatchVerdict | str
+    reusable_tools: tuple[ToolReuse, ...] = ()
+    salvageable_results: tuple[DeliveredResult, ...] = ()
     details: Mapping[str, Any] | None = None
+
+    @property
+    def premise_compatible(self) -> bool:
+        return self.verdict == MatchVerdict.COMPATIBLE
 
     @classmethod
     def _from_raw(cls, raw: Any) -> MatchResult | None:
         if raw is None or isinstance(raw, MatchResult):
             return raw
+        reusable = tuple(
+            ToolReuse(
+                source_action_id=str(item['source_action_id']),
+                target_action_id=str(item['target_action_id']),
+                arguments=_freeze_map(item['arguments']) if item.get('arguments') is not None else None,
+                output_position=item.get('output_position'),
+            )
+            for item in (raw.get('reusable_tools') or ())
+        )
+        salvageable = tuple(
+            DeliveredResult(
+                id=str(item['id']),
+                notification=str(item['notification']),
+                files=tuple(item['files']) if 'files' in item and item['files'] is not None else None,
+            )
+            for item in (raw.get('salvageable_results') or ())
+        )
         return cls(
             verdict=_enum_opt(MatchVerdict, raw.get('verdict') or 'indeterminate'),
+            reusable_tools=reusable,
+            salvageable_results=salvageable,
             details=_freeze_map(raw.get('details')) if raw.get('details') is not None else None,
         )
 
@@ -798,11 +823,23 @@ class DisposeCandidate:
     candidate: CandidateFacts
     candidate_results: Sequence[ToolRecord]
     usage: Mapping[str, Any]
+    action_writer_conflicts: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAP)
+
+    def conflicts_with_writer(self, action_id: str, writer_branch_id: str | None) -> bool:
+        if not writer_branch_id:
+            return False
+        return writer_branch_id in (self.action_writer_conflicts.get(action_id) or ())
 
     @classmethod
     def _from_raw(cls, raw: Any) -> DisposeCandidate:
         if isinstance(raw, DisposeCandidate):
             return raw
+        raw_conflicts = raw.get('action_writer_conflicts')
+        conflicts = (
+            MappingProxyType({str(k): tuple(str(w) for w in v) for k, v in raw_conflicts.items()})
+            if isinstance(raw_conflicts, Mapping) and raw_conflicts
+            else _EMPTY_MAP
+        )
         return cls(
             branch_id=str(raw['branch_id']),
             operation_id=str(raw.get('operation_id') or ''),
@@ -814,6 +851,7 @@ class DisposeCandidate:
             candidate=CandidateFacts._from_raw(raw.get('candidate')),
             candidate_results=_LazySeq(raw.get('candidate_results') or (), ToolRecord._from_raw),
             usage=_freeze_map(raw.get('usage')),
+            action_writer_conflicts=conflicts,
         )
 
 
@@ -1019,29 +1057,68 @@ class Effect:
 @dataclass(frozen=True, slots=True)
 class Match:
     verdict: MatchVerdict
+    reusable_tools: Sequence[ToolReuse] = ()
+    salvageable_results: Sequence[DeliveredResult] = ()
     details: Mapping[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {'verdict': self.verdict.value}
+        if self.reusable_tools:
+            out['reusable_tools'] = [t.to_dict() for t in self.reusable_tools]
+        if self.salvageable_results:
+            out['salvageable_results'] = [r.to_dict() for r in self.salvageable_results]
         if self.details is not None:
             out['details'] = dict(self.details)
         return out
 
     @classmethod
-    def compatible(cls, details: Mapping[str, Any] | None = None) -> Match:
-        return cls(MatchVerdict.COMPATIBLE, details)
+    def compatible(
+        cls,
+        details: Mapping[str, Any] | None = None,
+        *,
+        reusable_tools: Sequence[ToolReuse] = (),
+        salvageable_results: Sequence[DeliveredResult] = (),
+    ) -> Match:
+        return cls(
+            MatchVerdict.COMPATIBLE,
+            reusable_tools=reusable_tools,
+            salvageable_results=salvageable_results,
+            details=details,
+        )
 
     @classmethod
-    def incompatible(cls, details: Mapping[str, Any] | None = None) -> Match:
-        return cls(MatchVerdict.INCOMPATIBLE, details)
+    def incompatible(
+        cls,
+        details: Mapping[str, Any] | None = None,
+        *,
+        reusable_tools: Sequence[ToolReuse] = (),
+        salvageable_results: Sequence[DeliveredResult] = (),
+    ) -> Match:
+        return cls(
+            MatchVerdict.INCOMPATIBLE,
+            reusable_tools=reusable_tools,
+            salvageable_results=salvageable_results,
+            details=details,
+        )
 
     @classmethod
-    def indeterminate(cls, details: Mapping[str, Any] | None = None) -> Match:
-        return cls(MatchVerdict.INDETERMINATE, details)
+    def indeterminate(
+        cls,
+        details: Mapping[str, Any] | None = None,
+        *,
+        reusable_tools: Sequence[ToolReuse] = (),
+        salvageable_results: Sequence[DeliveredResult] = (),
+    ) -> Match:
+        return cls(
+            MatchVerdict.INDETERMINATE,
+            reusable_tools=reusable_tools,
+            salvageable_results=salvageable_results,
+            details=details,
+        )
 
     @classmethod
     def error(cls, details: Mapping[str, Any] | None = None) -> Match:
-        return cls(MatchVerdict.ERROR, details)
+        return cls(MatchVerdict.ERROR, details=details)
 
 
 @dataclass(frozen=True, slots=True)

@@ -142,6 +142,10 @@ pub(super) enum MatchVerdict {
 pub(super) struct MatchOutput {
     pub verdict: MatchVerdict,
     #[serde(default)]
+    pub reusable_tools: Vec<ToolReuseOutput>,
+    #[serde(default)]
+    pub salvageable_results: Vec<DeliveredResultOutput>,
+    #[serde(default)]
     pub details: Option<serde_json::Map<String, Value>>,
 }
 
@@ -366,13 +370,53 @@ pub(super) fn validate_decision_result(
                     .all(|key| context.get(*key).is_some())
             });
             require(facts_valid, "invalid or currently unsupported match result")?;
-            let _: MatchOutput = serde_json::from_value(result.clone()).map_err(|_| invalid_err())?;
+            let parsed: MatchOutput =
+                serde_json::from_value(result.clone()).map_err(|_| invalid_err())?;
+            require(
+                validate_match_assets(&parsed),
+                "invalid or currently unsupported match result",
+            )?;
         }
         Decision::Dispose => {
             validate_cohort_dispose(data, result).map_err(|_| invalid_err())?;
         }
     }
     Ok(())
+}
+
+fn validate_tool_reuses(mappings: &[ToolReuseOutput]) -> bool {
+    let mut targets = BTreeSet::new();
+    for mapping in mappings {
+        if !nonblank_str(&mapping.source_action_id)
+            || !nonblank_str(&mapping.target_action_id)
+            || !targets.insert(mapping.target_action_id.as_str())
+        {
+            return false;
+        }
+        match (&mapping.arguments, mapping.output_position) {
+            (None, None) | (Some(_), Some(_)) => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn validate_delivered_results(results: &[DeliveredResultOutput]) -> bool {
+    let selections: Vec<crate::protocol::contract::PartResult> = results
+        .iter()
+        .map(|r| crate::protocol::contract::PartResult {
+            id: r.id.clone(),
+            files: r.files.clone(),
+        })
+        .collect();
+    PartSelection::valid_results(&selections)
+        && results.iter().all(|r| nonblank_str(&r.notification))
+}
+
+fn validate_match_assets(parsed: &MatchOutput) -> bool {
+    (parsed.reusable_tools.is_empty() || validate_tool_reuses(&parsed.reusable_tools))
+        && (parsed.salvageable_results.is_empty()
+            || validate_delivered_results(&parsed.salvageable_results))
 }
 
 fn validate_partial_fields(
@@ -382,21 +426,8 @@ fn validate_partial_fields(
     model_output: Option<&ModelOutputValue>,
 ) -> bool {
     if let Some(mappings) = reuse {
-        if mappings.is_empty() {
+        if mappings.is_empty() || !validate_tool_reuses(mappings) {
             return false;
-        }
-        let mut targets = BTreeSet::new();
-        for mapping in mappings {
-            if !nonblank_str(&mapping.source_action_id)
-                || !nonblank_str(&mapping.target_action_id)
-                || !targets.insert(mapping.target_action_id.as_str())
-            {
-                return false;
-            }
-            match (&mapping.arguments, mapping.output_position) {
-                (None, None) | (Some(_), Some(_)) => {}
-                _ => return false,
-            }
         }
     }
     if let Some(mo) = model_output {
@@ -420,15 +451,7 @@ fn validate_partial_fields(
     if results.is_empty() {
         return !is_salvage || has_handoff;
     }
-    let selections: Vec<crate::protocol::contract::PartResult> = results
-        .iter()
-        .map(|r| crate::protocol::contract::PartResult {
-            id: r.id.clone(),
-            files: r.files.clone(),
-        })
-        .collect();
-    PartSelection::valid_results(&selections)
-        && results.iter().all(|r| nonblank_str(&r.notification))
+    validate_delivered_results(results)
 }
 
 fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
@@ -440,6 +463,7 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
     }
 
     let mut has_promote = false;
+    let mut writer_branch: Option<&str> = None;
     let mut has_model_output = false;
     let mut reuse_targets: BTreeSet<&str> = BTreeSet::new();
     let mut delivered_files: BTreeSet<&str> = BTreeSet::new();
@@ -453,10 +477,14 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
                 if has_promote || resolution != "accepted" {
                     return Err(());
                 }
+                if writer_branch.is_some_and(|w| w != branch_id) {
+                    return Err(());
+                }
                 if notification.as_deref().is_some_and(|s| !nonblank_str(s)) {
                     return Err(());
                 }
                 has_promote = true;
+                writer_branch = Some(branch_id);
             }
             DispositionOutput::Salvage {
                 results,
@@ -479,6 +507,12 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
                     }
                 }
                 for r in results {
+                    if !r.files.is_empty() {
+                        if writer_branch.is_some_and(|w| w != branch_id) {
+                            return Err(());
+                        }
+                        writer_branch = Some(branch_id);
+                    }
                     for f in &r.files {
                         if !delivered_files.insert(f.as_str()) {
                             return Err(());
@@ -507,6 +541,12 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
                     }
                 }
                 for r in results {
+                    if !r.files.is_empty() {
+                        if writer_branch.is_some_and(|w| w != branch_id) {
+                            return Err(());
+                        }
+                        writer_branch = Some(branch_id);
+                    }
                     for f in &r.files {
                         if !delivered_files.insert(f.as_str()) {
                             return Err(());
@@ -533,6 +573,47 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
                     model_output: None,
                 } if results.iter().all(|r| r.files.is_empty()) => {}
                 _ => return Err(()),
+            }
+        }
+    }
+
+    if let Some(winner) = writer_branch {
+        for entry in candidates {
+            let branch_id = entry["branch_id"].as_str().ok_or(())?;
+            if branch_id == winner {
+                continue;
+            }
+            let Some(conflicts) = entry.get("action_writer_conflicts").and_then(Value::as_object)
+            else {
+                continue;
+            };
+            let conflicts_with_winner = |action_id: &str| {
+                conflicts
+                    .get(action_id)
+                    .and_then(Value::as_array)
+                    .is_some_and(|writers| writers.iter().any(|w| w.as_str() == Some(winner)))
+            };
+            match dispositions.get(branch_id).ok_or(())? {
+                DispositionOutput::Salvage {
+                    results,
+                    reuse_tool_result,
+                    ..
+                }
+                | DispositionOutput::Yield {
+                    results,
+                    reuse_tool_result,
+                } => {
+                    if results.iter().any(|r| conflicts_with_winner(&r.id)) {
+                        return Err(());
+                    }
+                    if reuse_tool_result
+                        .as_deref()
+                        .is_some_and(|ms| ms.iter().any(|m| conflicts_with_winner(&m.source_action_id)))
+                    {
+                        return Err(());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -674,6 +755,7 @@ fixtures = [
     ('effect', {}, schema._serialize_value(ap.Effect.allow())),
     ('effect', {}, schema._serialize_value(ap.Effect.block('hold'))),
     ('match', {'context': {'operation_id': 'op1', 'authority': {}, 'candidate': {}}}, schema._serialize_value(ap.Match.compatible())),
+    ('match', {'context': {'operation_id': 'op1', 'authority': {}, 'candidate': {}}}, schema._serialize_value(ap.Match.incompatible(salvageable_results=(ap.DeliveredResult(id='a1', notification='obs', files=()),), reusable_tools=(ap.ToolReuse(source_action_id='s1', target_action_id='t1'),)))),
     ('match', {'context': {'operation_id': 'op1', 'authority': {}, 'candidate': {}}}, schema._serialize_value(ap.Match.indeterminate())),
     ('dispose', {'candidates': [{'branch_id': 'b1', 'resolution': 'accepted'}, {'branch_id': 'b2', 'resolution': 'rejected'}]},
      schema._serialize_value({'b1': ap.Promote(), 'b2': ap.Discard()})),
@@ -757,7 +839,7 @@ print(json.dumps({'enums': enums, 'allowed_params': allowed_params, 'fixtures': 
         });
         assert!(validate_cohort_dispose(&data, &conflicting).is_err());
 
-        let disjoint = serde_json::json!({
+        let two_writers = serde_json::json!({
             "b1": {
                 "intent": "Yield",
                 "results": [{"id": "a1", "files": ["/a.txt"], "notification": "from yield"}]
@@ -767,7 +849,19 @@ print(json.dumps({'enums': enums, 'allowed_params': allowed_params, 'fixtures': 
                 "results": [{"id": "a2", "files": ["/b.txt"], "notification": "from salvage"}]
             }
         });
-        assert!(validate_cohort_dispose(&data, &disjoint).is_ok());
+        assert!(validate_cohort_dispose(&data, &two_writers).is_err());
+
+        let single_writer_with_readonly = serde_json::json!({
+            "b1": {
+                "intent": "Yield",
+                "results": [{"id": "a1", "files": ["/a.txt"], "notification": "from yield"}]
+            },
+            "b2": {
+                "intent": "Salvage",
+                "results": [{"id": "a2", "files": [], "notification": "readonly obs"}]
+            }
+        });
+        assert!(validate_cohort_dispose(&data, &single_writer_with_readonly).is_ok());
     }
 
     #[test]
@@ -775,5 +869,43 @@ print(json.dumps({'enums': enums, 'allowed_params': allowed_params, 'fixtures': 
         let with_null = serde_json::json!({"model": null, "payload": "ok"});
         assert!(!validate_proposal_value(&with_null, false));
         assert!(validate_proposal_value(&with_null, true));
+    }
+
+    #[test]
+    fn occ_invariants_enforced_in_dispose() {
+        use serde_json::json;
+
+        // Single-Writer: two Salvage branches delivering files must be rejected even if files are disjoint.
+        let data = json!({
+            "candidates": [
+                {"branch_id": "b1", "resolution": "rejected"},
+                {"branch_id": "b2", "resolution": "rejected"},
+            ]
+        });
+        let two_writers = json!({
+            "b1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["a.py"], "notification": "n1"}]},
+            "b2": {"intent": "Salvage", "results": [{"id": "a2", "files": ["b.py"], "notification": "n2"}]},
+        });
+        assert!(validate_cohort_dispose(&data, &two_writers).is_err());
+
+        // Cross-branch read-write conflict: sibling Salvage conflicting with Promote writer is rejected,
+        // while non-conflicting sibling Salvage is accepted.
+        let conflict_data = json!({
+            "candidates": [
+                {"branch_id": "w", "resolution": "accepted", "action_writer_conflicts": {}},
+                {"branch_id": "s", "resolution": "rejected", "action_writer_conflicts": {"r_stale": ["w"]}},
+            ]
+        });
+        let stale_salvage = json!({
+            "w": {"intent": "Promote"},
+            "s": {"intent": "Salvage", "results": [{"id": "r_stale", "files": [], "notification": "stale"}]},
+        });
+        assert!(validate_cohort_dispose(&conflict_data, &stale_salvage).is_err());
+
+        let fresh_salvage = json!({
+            "w": {"intent": "Promote"},
+            "s": {"intent": "Salvage", "results": [{"id": "r_fresh", "files": [], "notification": "fresh"}]},
+        });
+        assert!(validate_cohort_dispose(&conflict_data, &fresh_salvage).is_ok());
     }
 }

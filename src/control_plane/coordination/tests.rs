@@ -383,6 +383,8 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                     tree.complete_work(
                         match_id,
                         Ok(ControlResult::Match(MatchOutcome {
+                            reusable_tools: Vec::new(),
+                            salvageable_results: Vec::new(),
                             verdict: if accepted { "compatible" } else { "incompatible" }.into(),
                             details: Value::Null,
                             audit: None,
@@ -2417,7 +2419,7 @@ fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
         }).unwrap();
         tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
             verdict: "incompatible".into(),
-            details: Value::Null,
+            reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
             audit: None,
             validated_at_ms: Some(3),
             validation_duration_ms: None,

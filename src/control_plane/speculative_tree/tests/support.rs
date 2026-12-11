@@ -36,7 +36,7 @@ pub(super) fn complete_match_and_dispose(
     }).expect("candidate must be ready for match");
     tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
         verdict: verdict.into(),
-        details: Value::Null,
+        reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
         audit: None,
         validated_at_ms: None,
         validation_duration_ms: None,

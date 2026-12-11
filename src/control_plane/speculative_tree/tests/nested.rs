@@ -805,7 +805,7 @@ fn cross_boundary_tool_reuse_empty_yield_keeps_stopped_candidate_and_releases_on
         assert_eq!(evaluation.is_some(), waiting);
         if let Some(id) = evaluation {
             tree.complete_work(id, Ok(ControlResult::Match(MatchOutcome {
-                verdict: "incompatible".into(), details: Value::Null, audit: None,
+                verdict: "incompatible".into(), reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null, audit: None,
                 validated_at_ms: None, validation_duration_ms: None,
             }))).unwrap();
             let dispose = work_matching(&mut tree, |op| matches!(op,
@@ -916,7 +916,7 @@ fn check_stopped_yield_batch(finishing: bool) {
     assert!(!actions.commands.iter().any(|op| matches!(op, AgentCommand::ResolvePending { operation_id, .. } if operation_id == "next-model")));
     tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
         verdict: "incompatible".into(),
-        details: Value::Null,
+        reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
         audit: None,
         validated_at_ms: None,
         validation_duration_ms: None,
@@ -981,7 +981,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     let match_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Match(id) if id == &candidate)).unwrap().0;
     tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
         verdict: "incompatible".into(),
-        details: Value::Null,
+        reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
         audit: None,
         validated_at_ms: None,
         validation_duration_ms: None,

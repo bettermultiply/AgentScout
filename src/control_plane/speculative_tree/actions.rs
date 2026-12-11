@@ -1428,7 +1428,7 @@ impl SpeculativeTree {
             Ok(ControlResult::Match(outcome)) => outcome,
             Err(error) => MatchOutcome {
                 verdict: "error".into(),
-                details: json!({"error": error}),
+                reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: json!({"error": error}),
                 audit: None,
                 validated_at_ms: None,
                 validation_duration_ms: None,
