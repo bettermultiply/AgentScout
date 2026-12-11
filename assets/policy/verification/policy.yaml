@@ -35,7 +35,7 @@ rules:
     extent:
       file: decisions.py
       function: extent
-      inputs: [context.result_facts, context.semantic_facts]
+      inputs: [context.semantic_facts]
       max_steps: 12
     effect:
       file: decisions.py
