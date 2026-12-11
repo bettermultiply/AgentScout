@@ -516,7 +516,7 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
             }
             DispositionOutput::Discard => {}
             DispositionOutput::Wait => {
-                if !matches!(resolution, "indeterminate" | "error" | "extent_reached") {
+                if !matches!(resolution, "accepted" | "indeterminate" | "error" | "extent_reached") {
                     return Err(());
                 }
             }

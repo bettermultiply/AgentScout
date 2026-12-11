@@ -359,6 +359,7 @@ impl Decision {
                 "authority",
                 "candidate",
                 "sibling_candidate_count",
+                "authority_observations",
             ],
             Self::Dispose => &["authority_observations"],
             _ => &[],

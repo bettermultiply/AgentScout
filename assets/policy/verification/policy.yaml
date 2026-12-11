@@ -33,9 +33,8 @@ rules:
       max_steps: 12
     effect: allow
     match:
-      function: match_proposal
       outcome: tool_output
-    dispose:
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
+    dispose: dispose
