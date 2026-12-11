@@ -5,7 +5,7 @@ import { test } from 'node:test';
 import { controlFixture, waitFor } from './control-plane-fixture.mjs';
 
 const guess = 'predicted result';
-const entry = name => ({file: 'decisions.py', function: name});
+const entry = name => ({function: name});
 const rule = {
     name: 'bash',
     admit: {include: [{kind: 'tool', name: 'bash', max_depth: 1}]},

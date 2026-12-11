@@ -98,7 +98,7 @@ def predict(data, *, policy_config, capabilities):
     return _base_predict(data, policy_config=policy_config, capabilities=capabilities)
 
 
-def extent(data, *, policy_config, capabilities):
+def verify_extent(data, *, policy_config, capabilities):
     return _base_extent(data, policy_config=policy_config, capabilities=capabilities)
 
 

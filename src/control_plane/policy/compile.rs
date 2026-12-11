@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use super::decision::{ContextField, Decision};
 use super::engine::PolicyEngine;
 use super::validation::{
-    invalid, open_source, parse_yaml, read_limited, require, source_path, validate_binding,
+    invalid, open_source, parse_yaml_value, read_limited, require, source_path, validate_binding,
     validate_model_grant,
 };
 use super::worker::{Worker, runner_script};
@@ -519,7 +519,6 @@ enum RecordGrant {
 pub(super) struct Definition {
     pub(super) version: u32,
     pub(super) language: String,
-    pub(super) files: Vec<String>,
     #[serde(default)]
     pub(super) runtime: Option<String>,
     #[serde(default)]
@@ -562,6 +561,7 @@ pub(super) struct Requirements {
 #[serde(deny_unknown_fields)]
 pub(super) struct RuleDefinition {
     pub(super) name: String,
+    #[serde(default)]
     pub(super) admit: AdmitDefinition,
     #[serde(default)]
     pub(super) launch: LaunchBinding,
@@ -575,12 +575,23 @@ pub(super) struct RuleDefinition {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub(super) enum AdmitDefinition {
+    Builtin(AdmitFilters),
+    Python(WithPython<AdmitFilters>),
+}
+
+impl Default for AdmitDefinition {
+    fn default() -> Self { Self::Builtin(AdmitFilters::default()) }
+}
+
+#[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct AdmitDefinition {
+pub(super) struct AdmitFilters {
+    #[serde(default)]
     pub(super) include: Vec<AdmitFilter>,
     #[serde(default)]
     pub(super) exclude: Vec<AdmitFilter>,
-    pub(super) check: Option<PythonBinding>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1253,25 +1264,19 @@ impl PolicyEngine {
                 io::Error::new(e.kind(), format!("Policy YAML {}: {e}", path.display()))
             })?;
         let text = std::str::from_utf8(&text).map_err(invalid)?;
-        let definition: Definition = parse_yaml(text)?;
+        let mut raw = parse_yaml_value(text)?;
+        let declared_files: Vec<String> = raw
+            .as_object_mut()
+            .and_then(|root| root.remove("files"))
+            .ok_or_else(|| invalid("missing files list"))
+            .and_then(|value| serde_json::from_value(value).map_err(invalid))?;
         require(
-            definition.version == 1 && definition.language == "python",
-            "only version 1 / python is supported",
-        )?;
-        require(
-            definition
-                .runtime
-                .as_deref()
-                .is_none_or(|runtime| !runtime.trim().is_empty()),
-            "runtime must not be empty",
-        )?;
-        require(
-            !definition.files.is_empty() && definition.files.len() <= MAX_FILES,
+            !declared_files.is_empty() && declared_files.len() <= MAX_FILES,
             "invalid files list",
         )?;
         let mut files = BTreeMap::new();
         let mut total = 0;
-        for name in definition.files {
+        for name in declared_files {
             source_path(&name)?;
             reserve_builtin_path(&name)?;
             let source = open_source(&root, &name)
@@ -1286,6 +1291,20 @@ impl PolicyEngine {
             let source = String::from_utf8(source).map_err(invalid)?;
             require(files.insert(name, source).is_none(), "duplicate file")?;
         }
+        let index = FunctionIndex::scan(&self.python, &files)?;
+        normalize_definition(&mut raw, &index)?;
+        let definition: Definition = serde_json::from_value(raw).map_err(invalid)?;
+        require(
+            definition.version == 1 && definition.language == "python",
+            "only version 1 / python is supported",
+        )?;
+        require(
+            definition
+                .runtime
+                .as_deref()
+                .is_none_or(|runtime| !runtime.trim().is_empty()),
+            "runtime must not be empty",
+        )?;
         let mut decisions = BTreeMap::from([
             (Decision::Select, Binding::Select(definition.select)),
             (Decision::Rebalance, Binding::Rebalance(definition.rebalance)),
@@ -1327,7 +1346,11 @@ impl PolicyEngine {
                 (Decision::Extent, Binding::Extent(rule.extent)), (Decision::Effect, Binding::Effect(rule.effect)),
                 (Decision::Match, Binding::Match(rule.r#match)), (Decision::Dispose, Binding::Dispose(rule.dispose)),
             ]);
-            if let Some(check) = rule.admit.check {
+            let (filters, check) = match rule.admit {
+                AdmitDefinition::Builtin(filters) => (filters, None),
+                AdmitDefinition::Python(binding) => (binding.options, Some(binding.python)),
+            };
+            if let Some(check) = check {
                 decisions.insert(Decision::AdmitCheck, Binding::AdmitCheck(check));
             }
             for binding in decisions.values_mut() {
@@ -1335,7 +1358,7 @@ impl PolicyEngine {
                     normalize_python(python);
                 }
             }
-            Rule { name: rule.name, include: rule.admit.include, exclude: rule.admit.exclude, decisions }
+            Rule { name: rule.name, include: filters.include, exclude: filters.exclude, decisions }
         }).collect();
         let mut policy = CompiledPolicy {
             source: source_path_absolute,
@@ -1416,4 +1439,188 @@ fn expand_isolated_paths(mut specs: Vec<crate::protocol::contract::IsolatedPathS
         }
     }
     Ok(specs)
+}
+
+const AST_SCAN_SCRIPT: &str = r#"
+import ast, json, sys
+sources = json.load(sys.stdin)
+defs = {}
+for filename, source in sources.items():
+    if not filename.endswith('.py'):
+        continue
+    tree = ast.parse(source, filename='/policy/' + filename)
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and not node.decorator_list:
+            defs.setdefault(node.name, []).append(filename)
+json.dump(defs, sys.stdout)
+"#;
+
+struct FunctionIndex {
+    defs: BTreeMap<String, Vec<String>>,
+}
+
+impl FunctionIndex {
+    fn scan(python: &Path, files: &BTreeMap<String, String>) -> io::Result<Self> {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        if !files.keys().any(|name| name.ends_with(".py")) {
+            return Ok(Self { defs: BTreeMap::new() });
+        }
+        let mut child = Command::new(python)
+            .args(["-I", "-S", "-B", "-c", AST_SCAN_SCRIPT])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().unwrap().write_all(&serde_json::to_vec(files)?)?;
+        let output = child.wait_with_output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(invalid(format!("Policy Python AST scan failed: {}", stderr.trim())));
+        }
+        let defs = serde_json::from_slice(&output.stdout).map_err(invalid)?;
+        Ok(Self { defs })
+    }
+
+    fn resolve(&self, name: &str) -> io::Result<Option<String>> {
+        match self.defs.get(name).map(Vec::as_slice) {
+            None | Some([]) => Ok(None),
+            Some([file]) => Ok(Some(file.clone())),
+            Some(files) => Err(invalid(format!(
+                "ambiguous function '{name}' defined multiple times: {}",
+                files.join(", ")
+            ))),
+        }
+    }
+}
+
+fn normalize_definition(raw: &mut Value, index: &FunctionIndex) -> io::Result<()> {
+    let Some(root) = raw.as_object_mut() else {
+        return Ok(());
+    };
+    for (key, decision, opt_in) in [
+        ("select", Decision::Select, false),
+        ("rebalance", Decision::Rebalance, false),
+        ("effect", Decision::Effect, true),
+        ("on_task_end", Decision::OnTaskEnd, true),
+    ] {
+        normalize_field(root, key, decision, opt_in, index)?;
+    }
+    if let Some(rules) = root.get_mut("rules").and_then(Value::as_array_mut) {
+        for rule in rules {
+            let Some(obj) = rule.as_object_mut() else { continue };
+            for (key, decision) in [
+                ("admit", Decision::AdmitCheck),
+                ("launch", Decision::Launch),
+                ("predict", Decision::Predict),
+                ("extent", Decision::Extent),
+                ("effect", Decision::Effect),
+                ("match", Decision::Match),
+                ("dispose", Decision::Dispose),
+            ] {
+                normalize_field(obj, key, decision, false, index)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn normalize_field(
+    parent: &mut serde_json::Map<String, Value>,
+    key: &str,
+    decision: Decision,
+    opt_in: bool,
+    index: &FunctionIndex,
+) -> io::Result<()> {
+    let slot = parent.remove(key);
+    if let Some(normalized) = normalize_slot(decision, slot, opt_in, index)? {
+        parent.insert(key.into(), normalized);
+    }
+    Ok(())
+}
+
+fn is_builtin_impl(decision: Decision, value: &Value) -> bool {
+    match (decision, value) {
+        (Decision::Rebalance, Value::Bool(false)) => true,
+        (Decision::Launch, Value::String(s)) => matches!(s.as_str(), "eager" | "lazy" | "absent"),
+        (Decision::Predict, Value::Object(m)) => m.contains_key("draft"),
+        (Decision::Match, Value::Object(m)) => m.contains_key("exact"),
+        (Decision::Dispose, Value::String(s)) => s == "promote_or_discard",
+        (Decision::Dispose, Value::Object(m)) => m.contains_key("mode"),
+        _ => false,
+    }
+}
+
+fn normalize_slot(
+    decision: Decision,
+    slot: Option<Value>,
+    opt_in: bool,
+    index: &FunctionIndex,
+) -> io::Result<Option<Value>> {
+    if slot.is_none() && opt_in {
+        return Ok(None);
+    }
+    if let Some(Value::Object(map)) = &slot {
+        require(!map.contains_key("file"), "per-decision 'file' is not allowed; functions are resolved from top-level 'files'")?;
+        if decision == Decision::AdmitCheck {
+            require(!map.contains_key("check"), "admit.check is removed; place function/inputs/policy_config directly under admit")?;
+        }
+    }
+    if let Some(value) = &slot && is_builtin_impl(decision, value) {
+        return Ok(slot);
+    }
+    let omitted = slot.is_none();
+    let mut map = match slot {
+        None => serde_json::Map::new(),
+        Some(Value::String(s)) if decision == Decision::Effect && matches!(s.as_str(), "allow" | "simulate" | "block" | "deny") => {
+            serde_json::Map::from_iter([("default".into(), Value::String(s))])
+        }
+        Some(Value::String(s)) => {
+            let mut m = serde_json::Map::from_iter([("function".into(), Value::String(s))]);
+            if decision == Decision::AdmitCheck {
+                m.insert("include".into(), json!([{}]));
+            }
+            m
+        }
+        Some(Value::Object(m)) => m,
+        Some(other) => return Ok(Some(other)),
+    };
+    if let Some(func) = map.get("function") {
+        let Some(name) = func.as_str() else {
+            return Ok(Some(Value::Object(map)));
+        };
+        let file = index.resolve(name)?.ok_or_else(|| {
+            invalid(format!("{} binding: function '{name}' not found in declared files", decision.as_str()))
+        })?;
+        map.insert("file".into(), Value::String(file));
+        return Ok(Some(Value::Object(map)));
+    }
+    let canon = decision.canonical_function();
+    if let Some(file) = index.resolve(canon)? {
+        map.insert("file".into(), Value::String(file));
+        map.insert("function".into(), Value::String(canon.into()));
+        if decision == Decision::AdmitCheck && omitted {
+            map.insert("include".into(), json!([{}]));
+        }
+        return Ok(Some(Value::Object(map)));
+    }
+    let has_py = ["inputs", "history", "policy_config", "defaults", "independent", "outcome"]
+        .iter()
+        .any(|key| map.contains_key(*key));
+    let requires_py = matches!(decision, Decision::Predict | Decision::Match | Decision::OnTaskEnd);
+    if has_py || requires_py {
+        return Err(invalid(format!(
+            "{} binding: default function '{canon}' not found in declared files",
+            decision.as_str()
+        )));
+    }
+    if omitted {
+        return Ok(match decision {
+            Decision::Rebalance => Some(Value::Bool(false)),
+            _ => None,
+        });
+    }
+    Ok(Some(Value::Object(map)))
 }

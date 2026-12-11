@@ -15,15 +15,12 @@ rules:
       include: [{kind: nle_action}]
     launch: eager
     predict:
-      file: decisions.py
-      function: predict
       policy_config:
         value_type: enum
         enum_values: ["moved", "blocked"]
     extent: {max_steps: 20}
     effect: block
     match:
-      file: decisions.py
       function: match_proposal
       policy_config:
         value_type: enum

@@ -293,7 +293,7 @@ def finish(data, *, policy_config, capabilities):
 "#).unwrap();
         let engine = PolicyEngine::default();
         let compile = |record: &str, function: &str| {
-            fs::write(&yaml, format!("version: 1\nlanguage: python\nfiles: [entry.py]\nselect: {{max_active_candidates: 1}}\nrebalance: false\nrules: []\n{record}\non_task_end: {{file: entry.py, function: {function}, policy_config: {{value: [1, true]}}}}\npolicy_model_grant: {{decisions: [on_task_end], models: [mock/test], max_requests: 1, timeout_ms: 1000}}\n")).unwrap();
+            fs::write(&yaml, format!("version: 1\nlanguage: python\nfiles: [entry.py]\nselect: {{max_active_candidates: 1}}\nrebalance: false\nrules: []\n{record}\non_task_end: {{function: {function}, policy_config: {{value: [1, true]}}}}\npolicy_model_grant: {{decisions: [on_task_end], models: [mock/test], max_requests: 1, timeout_ms: 1000}}\n")).unwrap();
             engine.compile(&yaml)
         };
         let eval = |engine: &PolicyEngine, policy: &CompiledPolicy, op: &str, key: &str, model_proxy: bool| {
@@ -342,7 +342,7 @@ def finish(data, *, policy_config, capabilities):
             fs::write(&path, yaml).unwrap();
             engine.compile(&path)
         };
-        let py = "{file: decisions.py, function: decide}";
+        let py = "decide";
 
         // Rule 1: launch: absent conflicts with exact match and match.outcome, but allows plain Python match.
         let err = compile(
@@ -352,7 +352,7 @@ def finish(data, *, policy_config, capabilities):
         .to_string();
         assert!(err.contains("r1") && err.contains("launch: absent"), "{err}");
         let err = compile(
-            "  - name: r1_out\n    admit: {include: [{kind: tool}]}\n    launch: absent\n    predict: {draft: {thinking: low}}\n    extent: {max_steps: 1}\n    match: {file: decisions.py, function: decide, outcome: tool_output}\n",
+            "  - name: r1_out\n    admit: {include: [{kind: tool}]}\n    launch: absent\n    predict: {draft: {thinking: low}}\n    extent: {max_steps: 1}\n    match: {function: decide, outcome: tool_output}\n",
         )
         .unwrap_err()
         .to_string();
@@ -382,6 +382,108 @@ def finish(data, *, policy_config, capabilities):
         compile(&format!(
             "  - name: r4_first\n    admit: {{include: [{{kind: tool}}]}}\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n  - name: r4_last\n    admit: {{include: [{{}}]}}\n    predict: {{draft: {{thinking: low}}}}\n    extent: {{max_steps: 1}}\n    match: {py}\n"
         )).unwrap();
+    }
+
+
+    #[test]
+    fn compile_resolves_flat_namespace_same_name_defaults_and_rejects_invalid_bindings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.yaml");
+        let engine = PolicyEngine::default();
+        fs::write(dir.path().join("a.py"), r#"
+def rebalance(data, *, policy_config, capabilities): return []
+def admit(data, *, policy_config, capabilities): return True
+def predict(data, *, policy_config, capabilities): return {"abstain": True}
+def extent(data, *, policy_config, capabilities): return "continue"
+def effect(data, *, policy_config, capabilities): return {"mode": "allow"}
+def match(data, *, policy_config, capabilities): return {"verdict": "compatible"}
+def dispose(data, *, policy_config, capabilities): return {"dispositions": {}}
+def custom_match(data, *, policy_config, capabilities): return {"verdict": "compatible"}
+"#).unwrap();
+        fs::write(dir.path().join("b.py"), r#"
+def alt_effect(data, *, policy_config, capabilities): return {"mode": "block"}
+"#).unwrap();
+
+        // Same-name defaults across multi-file flat namespace + BuiltinImpl override + scalar shorthand + opt-in top-level effect.
+        fs::write(&path, r#"
+version: 1
+language: python
+files: [a.py, b.py]
+select: {max_active_candidates: 2}
+rules:
+  - name: implicit_all
+    admit: {include: [{kind: tool}]}
+    extent: {max_steps: 4}
+  - name: overrides
+    admit: {include: [{kind: model_inference}]}
+    launch: lazy
+    predict: {draft: {thinking: low}}
+    effect: alt_effect
+    match: custom_match
+    dispose: promote_or_discard
+"#).unwrap();
+        let compiled = engine.compile(&path).unwrap();
+        assert!(compiled.rebalance_enabled());
+        // Opt-in top-level effect stays unbound even though def effect exists in a.py.
+        assert!(!compiled.effect_rules(None, Default::default()).0.custom);
+        // Rule 1 binds all same-name functions automatically (including omitted effect/predict/match/dispose and flattened admit).
+        assert!(compiled.effect_rules(Some("implicit_all"), Default::default()).0.custom);
+        assert_eq!(compiled.before_action_extent("implicit_all", 0, crate::control_plane::gateway::agent::protocol::ActionKind::ModelInference), Some((false, true)));
+        assert!(!compiled.builtin_dispose(Some("implicit_all")));
+        // Rule 2 BuiltinImpl overrides do not bind Python rebalance/predict/dispose; scalar shorthand resolves across b.py.
+        assert!(compiled.builtin_dispose(Some("overrides")));
+        assert!(compiled.effect_rules(Some("overrides"), Default::default()).0.custom);
+
+        // Legacy per-decision `file:` and nested `admit.check:` are rejected.
+        fs::write(&path, "version: 1
+language: python
+files: [a.py]
+select: {max_active_candidates: 1}
+rules:
+  - name: r
+    admit: {include: [{kind: tool}]}
+    effect: {file: a.py, function: effect}
+").unwrap();
+        assert!(engine.compile(&path).is_err());
+        fs::write(&path, "version: 1
+language: python
+files: [a.py]
+select: {max_active_candidates: 1}
+rules:
+  - name: r
+    admit: {include: [{kind: tool}], check: admit}
+").unwrap();
+        assert!(engine.compile(&path).is_err());
+
+        // Ambiguous function across files is rejected.
+        fs::write(dir.path().join("b.py"), "def effect(data, *, policy_config, capabilities): return {'mode': 'block'}
+").unwrap();
+        fs::write(&path, "version: 1
+language: python
+files: [a.py, b.py]
+select: {max_active_candidates: 1}
+rules:
+  - name: r
+    admit: {include: [{kind: tool}]}
+").unwrap();
+        let err = engine.compile(&path).unwrap_err().to_string();
+        assert!(err.contains("ambiguous function 'effect'"), "{err}");
+
+        // Python fields without matching function are rejected.
+        fs::write(dir.path().join("c.py"), "def helper(): pass
+").unwrap();
+        fs::write(&path, "version: 1
+language: python
+files: [c.py]
+select: {max_active_candidates: 1}
+rules:
+  - name: r
+    admit: {include: [{kind: tool}], policy_config: {k: 1}}
+    predict: {draft: {thinking: low}}
+    extent: {max_steps: 1}
+    match: {exact: tool_output}
+").unwrap();
+        assert!(engine.compile(&path).unwrap_err().to_string().contains("admit"));
     }
 
     #[test]

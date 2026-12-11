@@ -24,13 +24,13 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
     const policyDir = new URL('../assets/policy/nle/', import.meta.url);
     let definition = fs.readFileSync(new URL('policy.yaml', policyDir), 'utf8');
     if (nested) definition = definition.replace('include: [{kind: nle_action}]',
-        'include: [{kind: nle_action, max_depth: 1}, {kind: tool, name: read, max_depth: 2}]\n      check: {file: decisions.py, function: check_nested_admission}');
+        'include: [{kind: nle_action, max_depth: 1}, {kind: tool, name: read, max_depth: 2}]\n      function: check_nested_admission');
     if (speculativeFirst) definition = definition.replace('launch: eager', 'launch: lazy')
-        .replace('dispose: promote_or_discard', 'dispose: {file: decisions.py, function: dispose, inputs: [context.candidate_results]}')
+        .replace('dispose: promote_or_discard', 'dispose: {inputs: [context.candidate_results]}')
         .replace('function: match_proposal', 'function: match_proposal\n      inputs: [context.candidate_results]');
     if (nested || selective) definition = definition.replace('effect: block', 'effect: allow');
     if (mode === 'part' || mode === 'full') {
-        definition = definition.replace('effect: block', 'effect: {file: decisions.py, function: effect}');
+        definition = definition.replace('effect: block', 'effect: {}');
     }
     fs.writeFileSync(root+'/policy/policy.yaml',definition);
     for (const path of ['decisions.py']) {

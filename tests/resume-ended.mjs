@@ -25,14 +25,13 @@ test('normal CLI resumes finished Pi history with a fresh workspace and selectab
     const policyFile = `${root}/policy/policy/policy.yaml`;
     const recorded = coding
         .replace(/^rebalance:\n(?:  [^\n]+\n)+/m, 'rebalance: false\n')
-        .replace(/    effect:\n(?:      [^\n]+\n)+/g, '    effect: {tools: {read: allow}, default: block}\n')
-        .replace(/    match:\n(?:      [^\n]+\n)+/g, '    match: {exact: tool_calls}\n')
+        .replace(/    match:(?: [^\n]+|\n(?:      [^\n]+\n)+)/g, '    effect: {tools: {read: allow}, default: block}\n    match: {exact: tool_calls}\n')
         .replace(/    dispose:\n(?:      [^\n]+\n)+/g, '    dispose: promote_or_discard\n');
     fs.writeFileSync(policyFile, recorded);
     fs.copyFileSync('assets/policy/coding/decisions.py', `${root}/policy/policy/decisions.py`);
     const override = coding.replace(/(name: bash_verification\n    admit:\n      include: )\[\]/, '$1[{kind: tool, name: bash, max_depth: 1}]')
         .replace('function: verify_command', 'function: allow')
-        .replaceAll('function: predict\n', 'function: predict_output\n')
+        .replaceAll('    predict:\n      history:', '    predict:\n      function: predict_output\n      history:')
         .replaceAll('function: launch', 'function: allow')
         .replaceAll('function: match_proposal', 'function: never_match');
     fs.writeFileSync(`${root}/policy/override/policy.yaml`, override);

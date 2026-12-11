@@ -68,10 +68,10 @@ function prepareHandoffPolicy(root) {
     .replaceAll('baseline_enabled: true', 'baseline_enabled: false')
     .replaceAll('deepseek/deepseek-flash', 'fixture/candidate')
     .replace(/policy_model_grant:\n(?:  [^\n]+\n)+/, '')
-    .replace(/^      check: .*function: verify_command.*\n/m, '')
-    .replace(/^(      include: \[\{kind: tool, name: bash, max_depth: 1\}\].*)$/m, '$1\n      check: {file: decisions.py, function: handoff_verify_only}')
-    .replaceAll('function: extent', 'function: extent_handoff')
-    .replaceAll('function: dispose', 'function: dispose_handoff')
+    .replace(/^      function: verify_command\n/m, '')
+    .replace(/^(      include: \[\{kind: tool, name: bash, max_depth: 1\}\].*)$/m, '$1\n      function: handoff_verify_only')
+    .replaceAll('    extent:\n      inputs:', '    extent:\n      function: extent_handoff\n      inputs:')
+    .replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_handoff\n      history:')
     .replaceAll('max_steps: 12', 'max_steps: 4');
   fs.writeFileSync(manifest, config);
 

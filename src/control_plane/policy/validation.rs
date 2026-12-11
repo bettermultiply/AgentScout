@@ -333,7 +333,7 @@ impl EventReceiver for YamlToJson {
     }
 }
 
-pub(super) fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
+pub(super) fn parse_yaml_value(text: &str) -> io::Result<Value> {
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -353,8 +353,12 @@ pub(super) fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> io::Resu
     if let Some(err) = receiver.error {
         return Err(err);
     }
-    let value = receiver.root.unwrap_or(Value::Null);
-    serde_json::from_value(value).map_err(invalid)
+    Ok(receiver.root.unwrap_or(Value::Null))
+}
+
+#[cfg(test)]
+pub(super) fn parse_yaml<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
+    serde_json::from_value(parse_yaml_value(text)?).map_err(invalid)
 }
 pub(super) fn check_json(value: &Value, depth: usize) -> io::Result<()> {
     require(depth <= 32, "JSON nesting exceeds 32")?;

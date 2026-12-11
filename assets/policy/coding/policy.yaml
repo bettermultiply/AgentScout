@@ -12,8 +12,6 @@ policy_model_grant:
 select:
   max_active_candidates: 6
 rebalance:
-  file: decisions.py
-  function: rebalance
   policy_config:
     max_active_candidates: 6
     preempt_failed_tools: 2
@@ -21,14 +19,11 @@ rules:
   - name: baseline_verification
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-      check:
-        file: decisions.py
-        function: baseline_admit
-        policy_config:
-          baseline_enabled: true
+      function: baseline_admit
+      policy_config:
+        baseline_enabled: true
     launch: eager
     predict:
-      file: decisions.py
       function: baseline_predict
       history: {mode: transcript_tail, max_entries: 30}
       defaults:
@@ -42,18 +37,11 @@ rules:
       policy_config:
         baseline_enabled: true
     extent:
-      file: decisions.py
       function: baseline_extent
       inputs: [context.result_facts, context.semantic_facts]
       max_steps: 4
-    effect:
-      file: decisions.py
-      function: effect
-    match:
-      file: decisions.py
-      function: baseline_match
+    match: baseline_match
     dispose:
-      file: decisions.py
       function: baseline_dispose
       inputs: [context.candidate_results]
       policy_config:
@@ -63,8 +51,6 @@ rules:
       include: [{kind: model_inference, max_depth: 1}]
     launch: eager
     predict:
-      file: decisions.py
-      function: predict
       history: {mode: transcript_tail, max_entries: 30}
       defaults:
         model: deepseek/deepseek-flash
@@ -77,21 +63,13 @@ rules:
         candidate_count: 1
         active_post_edit_test: true
     extent:
-      file: decisions.py
-      function: extent
       inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
-    effect:
-      file: decisions.py
-      function: effect
     match:
-      file: decisions.py
       function: match_proposal
       outcome: tool_output
       inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
     dispose:
-      file: decisions.py
-      function: dispose
       history: {mode: transcript_tail, max_entries: 30}
       inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:
@@ -99,11 +77,9 @@ rules:
   - name: bash_verification
     admit:
       include: [{kind: tool, name: bash, max_depth: 1}]
-      check: {file: decisions.py, function: verify_command}
+      function: verify_command
     launch: eager
     predict:
-      file: decisions.py
-      function: predict
       history: {mode: transcript_tail, max_entries: 30}
       defaults:
         model: deepseek/deepseek-flash
@@ -114,21 +90,13 @@ rules:
       policy_config:
         adaptive_dual_tool_speculation: true
     extent:
-      file: decisions.py
-      function: extent
       inputs: [context.result_facts, context.semantic_facts]
       max_steps: 12
-    effect:
-      file: decisions.py
-      function: effect
     match:
-      file: decisions.py
       function: match_proposal
       outcome: tool_output
       inputs: [context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
     dispose:
-      file: decisions.py
-      function: dispose
       history: {mode: transcript_tail, max_entries: 30}
       inputs: [context.authority_outcome, context.candidate_results, context.authority_suffix, context.action_reads, context.action_writes, context.unchanged_overlaps]
       policy_config:
