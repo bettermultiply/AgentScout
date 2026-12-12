@@ -156,7 +156,8 @@ struct ResultMetadata {
     kind: ActionKind,
     status: ActionStatus,
     has_result: bool,
-    files: Result<Vec<std::path::PathBuf>, &'static str>,
+    default_files: Result<Vec<std::path::PathBuf>, &'static str>,
+    allowed_files: Result<std::collections::BTreeSet<std::path::PathBuf>, &'static str>,
 }
 
 impl SpeculationCoordinator {
@@ -1751,7 +1752,7 @@ impl SpeculationCoordinator {
         let want_overlaps = active_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
         let want_freshness = active_fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness);
 
-        let cohort_writes: Vec<(&str, &std::collections::BTreeSet<String>, bool)> = entries
+        let cohort_writes: Vec<(&str, std::collections::BTreeSet<String>, bool)> = entries
             .iter()
             .filter_map(|(id, _)| {
                 let branch = tree.branch(id).ok()?;
@@ -1838,18 +1839,18 @@ impl SpeculationCoordinator {
             ) || !branch.execution_state.turn_active;
             let mut action_writer_conflicts: std::collections::BTreeMap<String, Vec<String>> =
                 std::collections::BTreeMap::new();
-            for &(writer_id, write_paths, writes_truncated) in &cohort_writes {
-                if writer_id == candidate_id.as_str() {
+            for (writer_id, write_paths, writes_truncated) in &cohort_writes {
+                if *writer_id == candidate_id.as_str() {
                     continue;
                 }
                 for action_id in branch
                     .progress
-                    .actions_conflicting_with_writes(write_paths, writes_truncated)
+                    .actions_conflicting_with_writes(write_paths, *writes_truncated)
                 {
                     action_writer_conflicts
                         .entry(action_id)
                         .or_default()
-                        .push(writer_id.to_owned());
+                        .push((*writer_id).to_owned());
                 }
             }
             let candidate_results = super::context::extract_candidate_results(tree, candidate_id, parent);
@@ -2138,33 +2139,46 @@ fn result_metadata(
     branch: &crate::control_plane::speculative_tree::BranchRecord,
     workspace: &std::path::Path,
 ) -> BTreeMap<String, ResultMetadata> {
+    let to_path = |path: &str| workspace.join(path.strip_prefix("./").unwrap_or(path));
     branch
         .action_facts
         .iter()
         .map(|(id, fact)| {
-            let files = fact.result.as_ref().ok_or("missing tool result").and_then(|result| {
-                if let Some(paths) = branch.progress.action_write_paths(id) {
-                    return Ok(paths
-                        .iter()
-                        .map(|path| workspace.join(path.strip_prefix("./").unwrap_or(path)))
-                        .collect());
-                }
-                match result["tool_name"].as_str() {
-                    Some("edit" | "write") => result["arguments"]["path"]
-                        .as_str()
-                        .ok_or("missing result file")
-                        .map(|path| vec![workspace.join(path.strip_prefix("./").unwrap_or(path))]),
-                    Some("read") => Ok(Vec::new()),
-                    _ => Err("cannot determine the file dependencies of the selected result"),
-                }
-            });
+            let (default_files, allowed_files) = match fact.result.as_ref() {
+                None => (Err("missing tool result"), Err("missing tool result")),
+                Some(result) => match branch.progress.action_write_selection(id) {
+                    Some(Ok((published, all))) => (
+                        Ok(published.iter().map(|p| to_path(p)).collect()),
+                        Ok(all.iter().map(|p| to_path(p)).collect()),
+                    ),
+                    Some(Err(reason)) => (Err(reason), Err(reason)),
+                    None => match result["tool_name"].as_str() {
+                        Some("edit" | "write") => match result["arguments"]["path"].as_str() {
+                            Some(path) => {
+                                let joined = to_path(path);
+                                (
+                                    Ok(vec![joined.clone()]),
+                                    Ok(std::collections::BTreeSet::from([joined])),
+                                )
+                            }
+                            None => (Err("missing result file"), Err("missing result file")),
+                        },
+                        Some("read") => (Ok(Vec::new()), Ok(std::collections::BTreeSet::new())),
+                        _ => (
+                            Err("cannot determine the file dependencies of the selected result"),
+                            Err("cannot determine the file dependencies of the selected result"),
+                        ),
+                    },
+                },
+            };
             (
                 id.clone(),
                 ResultMetadata {
                     kind: fact.action_kind,
                     status: fact.status,
                     has_result: fact.result.is_some(),
-                    files,
+                    default_files,
+                    allowed_files,
                 },
             )
         })
@@ -2207,17 +2221,20 @@ fn resolve_partial_acceptance(
             _ => false,
         }).ok_or("partial disposition references an ineligible action result")?;
         let files = match files {
+            Some(files) if files.is_empty() => files,
             Some(files) => {
-                if fact.kind == ActionKind::ToolExecution && !files.is_empty()
-                    && let Ok(expected) = &fact.files
-                    && (files.len() != expected.len()
-                        || !expected.iter().all(|path| files.iter().any(|file| path == std::path::Path::new(file))))
+                let allowed = fact.allowed_files.as_ref().map_err(|reason| *reason)?;
+                let mut seen = HashSet::with_capacity(files.len());
+                if fact.kind != ActionKind::ToolExecution
+                    || !files.iter().all(|file| {
+                        seen.insert(file.as_str()) && allowed.contains(std::path::Path::new(file))
+                    })
                 {
                     return Err("partial disposition file selection does not match the action");
                 }
                 files
             }
-            None => fact.files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
+            None => fact.default_files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
                 path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
             }).collect::<Result<_, _>>()?,
         };
@@ -2239,7 +2256,7 @@ fn resolve_partial_acceptance(
             }
             if !results.iter().any(|result| result.id == mapping.source_action_id) {
                 let fact = &facts[&mapping.source_action_id];
-                let files = fact.files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
+                let files = fact.default_files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
                     path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
                 }).collect::<Result<_, _>>()?;
                 results.push(NotifiedResult {
@@ -2480,9 +2497,12 @@ fn build_overlap_check(
         .and_then(|b| b.environment_id.as_deref())?;
     let source_env = branch.environment_id.as_deref()?;
     let suffix = super::context::extract_authority_suffix(tree, chance_id, parent, Some(branch.branch_id.as_str()));
-    let write_entries = suffix["action_writes"]["paths"].as_array()?;
-    let writes: Vec<&str> = write_entries.iter().filter_map(|v| v.as_str()).collect();
-    let (files, dirs) = compute_overlap_paths(read_paths, dir_listings, &writes);
+    let auth_writes = suffix.get("action_writes")?;
+    let writes: Vec<&str> = collect_record_paths(auth_writes).into_iter().collect();
+    if writes.is_empty() {
+        return None;
+    }
+    let (files, dirs) = compute_overlap_paths(&read_paths, &dir_listings, &writes);
     if files.is_empty() && dirs.is_empty() {
         return None;
     }
@@ -2570,6 +2590,26 @@ fn collect_str_set(value: Option<&Value>) -> HashSet<&str> {
         .unwrap_or_default()
 }
 
+fn collect_record_paths(section: &Value) -> HashSet<&str> {
+    let mut out = collect_str_set(section.get("paths"));
+    if let Some(mounts) = section.get("mounts").and_then(Value::as_object) {
+        for bucket in mounts.values() {
+            out.extend(collect_str_set(bucket.get("paths")));
+        }
+    }
+    out
+}
+
+fn collect_record_dir_listings(section: &Value) -> HashSet<&str> {
+    let mut out = collect_str_set(section.get("dir_listings"));
+    if let Some(mounts) = section.get("mounts").and_then(Value::as_object) {
+        for bucket in mounts.values() {
+            out.extend(collect_str_set(bucket.get("dir_listings")));
+        }
+    }
+    out
+}
+
 fn index_by_action(section: &Value) -> std::collections::HashMap<&str, &Value> {
     section
         .get("by_action")
@@ -2593,7 +2633,7 @@ fn compute_action_freshness(
     let Some(authority_writes) = inputs.authority_suffix.get("action_writes").filter(|v| v.is_object()) else {
         return json!({"available": false, "statuses": {}});
     };
-    let auth_writes_paths = collect_str_set(authority_writes.get("paths"));
+    let auth_writes_paths = collect_record_paths(authority_writes);
     let auth_writes_truncated = authority_writes
         .get("truncated")
         .and_then(Value::as_bool)
@@ -2637,8 +2677,8 @@ fn compute_action_freshness(
             Some(read_rec) if read_rec.get("truncated").and_then(Value::as_bool).unwrap_or(true) => "unknown",
             Some(_) if auth_writes_truncated || tainted_writes_truncated => "tainted",
             Some(read_rec) => {
-                let read_paths = collect_str_set(read_rec.get("paths"));
-                let read_dirs = collect_str_set(read_rec.get("dir_listings"));
+                let read_paths = collect_record_paths(read_rec);
+                let read_dirs = collect_record_dir_listings(read_rec);
                 let effective_read_dirs: HashSet<&str> = read_dirs
                     .iter()
                     .copied()
@@ -2663,7 +2703,7 @@ fn compute_action_freshness(
             if write_rec.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
                 tainted_writes_truncated = true;
             } else {
-                tainted_writes.extend(collect_str_set(write_rec.get("paths")));
+                tainted_writes.extend(collect_record_paths(write_rec));
             }
         }
     }
@@ -2721,7 +2761,9 @@ mod overlap_tests {
     fn explicit_empty_files_skip_side_products() {
         let facts = BTreeMap::from([("source".into(), ResultMetadata {
             kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
-            has_result: true, files: Ok(vec!["/work/cache".into()]),
+            has_result: true,
+            default_files: Ok(vec!["/work/cache".into()]),
+            allowed_files: Ok(BTreeSet::from(["/work/cache".into(), "/tmp/scratch".into()])),
         })]);
         let boundary = || Some(("model-2".into(), ["target".into()].into_iter().collect()));
         let mut action = json!({
@@ -2742,6 +2784,130 @@ mod overlap_tests {
         action["results"][0]["files"] = json!([]);
         let part = resolve_partial_acceptance(&facts, &action, false, boundary(), false).unwrap();
         assert!(part.results[0].files.is_empty());
+    }
+
+    #[test]
+    fn partial_acceptance_validates_subset_and_defaults_none_to_published_mounts() {
+        let facts = BTreeMap::from([
+            ("mixed".into(), ResultMetadata {
+                kind: ActionKind::ToolExecution,
+                status: ActionStatus::Succeeded,
+                has_result: true,
+                default_files: Ok(vec!["/work/a.rs".into(), "/work/b.rs".into()]),
+                allowed_files: Ok(BTreeSet::from([
+                    "/work/a.rs".into(),
+                    "/work/b.rs".into(),
+                    "/tmp/rustc/rmeta".into(),
+                ])),
+            }),
+            ("tmp_only".into(), ResultMetadata {
+                kind: ActionKind::ToolExecution,
+                status: ActionStatus::Succeeded,
+                has_result: true,
+                default_files: Ok(vec![]),
+                allowed_files: Ok(BTreeSet::from(["/tmp/out.json".into()])),
+            }),
+            ("truncated".into(), ResultMetadata {
+                kind: ActionKind::ToolExecution,
+                status: ActionStatus::Succeeded,
+                has_result: true,
+                default_files: Err("action write tracking was truncated"),
+                allowed_files: Err("action write tracking was truncated"),
+            }),
+        ]);
+
+        // files omitted -> strictly publish: true written files (tmp_only -> [])
+        let omitted = resolve_partial_acceptance(
+            &facts,
+            &json!({"results": [
+                {"id": "mixed", "notification": "ok"},
+                {"id": "tmp_only", "notification": "ok"}
+            ]}),
+            false,
+            None,
+            false,
+        ).unwrap();
+        assert_eq!(omitted.results[0].files, vec!["/work/a.rs", "/work/b.rs"]);
+        assert!(omitted.results[1].files.is_empty());
+
+        // Proper subset of published files OR explicit opt-in of /tmp file succeeds
+        let subset = resolve_partial_acceptance(
+            &facts,
+            &json!({"results": [
+                {"id": "mixed", "files": ["/work/a.rs"], "notification": "sub"},
+                {"id": "tmp_only", "files": ["/tmp/out.json"], "notification": "tmp"}
+            ]}),
+            false,
+            None,
+            false,
+        ).unwrap();
+        assert_eq!(subset.results[0].files, vec!["/work/a.rs"]);
+        assert_eq!(subset.results[1].files, vec!["/tmp/out.json"]);
+
+        // Non-subset or duplicate file is rejected
+        assert!(resolve_partial_acceptance(
+            &facts,
+            &json!({"results": [{"id": "mixed", "files": ["/work/unwritten.rs"], "notification": "bad"}]}),
+            false,
+            None,
+            false,
+        ).is_err());
+        assert!(resolve_partial_acceptance(
+            &facts,
+            &json!({"results": [{"id": "mixed", "files": ["/work/a.rs", "/work/a.rs"], "notification": "dup"}]}),
+            false,
+            None,
+            false,
+        ).is_err());
+
+        // Truncated action rejects non-empty files and None, but allows explicit []
+        assert!(resolve_partial_acceptance(
+            &facts,
+            &json!({"results": [{"id": "truncated", "files": ["/work/a.rs"], "notification": "bad"}]}),
+            false,
+            None,
+            false,
+        ).is_err());
+        let empty_on_truncated = resolve_partial_acceptance(
+            &facts,
+            &json!({"results": [{"id": "truncated", "files": [], "notification": "stdout only"}]}),
+            false,
+            None,
+            false,
+        ).unwrap();
+        assert!(empty_on_truncated.results[0].files.is_empty());
+    }
+
+    #[test]
+    fn action_freshness_taints_reads_of_unclosed_ephemeral_mount_writes() {
+        let inputs = FreshnessInputs {
+            action_ids: vec!["a1".into(), "a2".into()],
+            action_reads: json!({
+                "mounts": {
+                    "/tmp": {"publish": false, "paths": ["/tmp/out.json"]},
+                    "/work": {"publish": true, "paths": ["/work/clean.py"], "dir_listings": ["/work"]}
+                },
+                "by_action": [
+                    {"action_id": "a1", "mounts": {"/tmp": {"paths": ["/tmp/out.json"]}}, "truncated": false},
+                    {"action_id": "a2", "mounts": {"/work": {"paths": ["/work/clean.py"], "dir_listings": ["/work"]}}, "truncated": false}
+                ],
+                "truncated": false
+            }),
+            action_writes: json!({"mounts": {}, "by_action": [], "truncated": false}),
+            authority_suffix: json!({
+                "truncated": false,
+                "action_writes": {
+                    "mounts": {
+                        "/tmp": {"publish": false, "paths": ["/tmp/out.json"]}
+                    },
+                    "by_action": [],
+                    "truncated": false
+                }
+            }),
+        };
+        let out = compute_action_freshness(&inputs, &[], &[]);
+        assert_eq!(out["statuses"]["a1"], json!("tainted"));
+        assert_eq!(out["statuses"]["a2"], json!("fresh"));
     }
 
     #[test]

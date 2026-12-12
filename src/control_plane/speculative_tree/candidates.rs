@@ -276,7 +276,7 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn acceptance_target(&self, candidate: &BranchRecord) -> Option<&str> {
-        if candidate.yielded || !candidate.unclosed_ancestor_writes.is_empty() {
+        if candidate.yielded || !self.can_promote_unclosed(candidate) {
             return None;
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;

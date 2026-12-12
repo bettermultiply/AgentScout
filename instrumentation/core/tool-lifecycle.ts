@@ -1,5 +1,5 @@
 export type ActionWrites = { paths: string[]; truncated: boolean };
-export type ActionReads = { paths: string[]; truncated: boolean };
+export type ActionReads = { paths: string[]; dir_listings?: string[]; truncated: boolean };
 export type ActionNetAccesses = { accesses: unknown[]; truncated: boolean };
 
 export type ToolEvidence = {
@@ -334,8 +334,10 @@ export function createToolEvidenceTracker() {
             }
             if (watchReads) {
                 const prior = evidence.action_reads;
+                const dir_listings = [...new Set([...(prior?.dir_listings ?? []), ...(reads?.dir_listings ?? [])])].sort();
                 evidence.action_reads = {
                     paths: [...new Set([...(prior?.paths ?? []), ...(reads?.paths ?? [])])].sort(),
+                    ...(dir_listings.length > 0 ? { dir_listings } : {}),
                     truncated: Boolean(prior?.truncated || reads?.truncated !== false),
                 };
             }

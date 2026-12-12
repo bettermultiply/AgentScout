@@ -186,6 +186,7 @@ pub fn start(
     let workspace = tree.workspace();
     let run_dir = tree.workspace_root().canonicalize()?;
     let paths = isolated_paths(&workspace, &run_dir, policy)?;
+    tree.set_isolated_mounts(&paths);
     let established = runtime.establish(paths)?;
     let environment = established.environment_id;
     if !environment.is_empty() {

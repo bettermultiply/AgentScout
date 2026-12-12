@@ -516,7 +516,7 @@ pub(crate) fn extract_authority_suffix(
             .or_else(|| {
                 tree.metrics
                     .contains(&crate::control_plane::policy::PolicyMetric::ActionWrites)
-                    .then(|| json!({"by_action": [], "paths": [], "truncated": false}))
+                    .then(|| json!({"mounts": {}, "by_action": [], "truncated": false}))
             });
 
         let mut active: Vec<_> = branch
@@ -549,18 +549,59 @@ pub(crate) fn extract_authority_suffix(
     if let Some(extra_writes) = candidate_id
         .and_then(|id| tree.branches.get(id))
         .map(|b| &b.unclosed_ancestor_writes)
-        .filter(|set| !set.is_empty())
+        .filter(|u| u.has_paths_or_truncated())
     {
         let mut writes_obj = authority_action_writes
-            .unwrap_or_else(|| json!({"by_action": [], "paths": [], "truncated": false}));
-        let mut merged: std::collections::BTreeSet<String> = writes_obj["paths"]
-            .as_array()
+            .unwrap_or_else(|| json!({"mounts": {}, "by_action": [], "truncated": false}));
+        if extra_writes.truncated {
+            writes_obj["truncated"] = json!(true);
+        }
+        let resolver = tree.mount_resolver();
+        let mut mounts_map: std::collections::BTreeMap<String, (bool, std::collections::BTreeSet<String>)> =
+            std::collections::BTreeMap::new();
+        if let Some(existing) = writes_obj.get("mounts").and_then(Value::as_object) {
+            for (target, bucket) in existing {
+                let publish = bucket
+                    .get("publish")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| resolver.publish_for_mount(target));
+                let set = bucket
+                    .get("paths")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect();
+                mounts_map.insert(target.clone(), (publish, set));
+            }
+        }
+        for (paths, default_pub) in [
+            (&extra_writes.published, true),
+            (&extra_writes.ephemeral, false),
+        ] {
+            for path in paths {
+                let (target, publish) = resolver.attribute_single(path, default_pub);
+                mounts_map
+                    .entry(target)
+                    .or_insert_with(|| (publish, std::collections::BTreeSet::new()))
+                    .1
+                    .insert(path.clone());
+            }
+        }
+        let rendered: serde_json::Map<String, Value> = mounts_map
             .into_iter()
-            .flatten()
-            .filter_map(|v| v.as_str().map(str::to_owned))
+            .filter(|(_, (_, set))| !set.is_empty())
+            .map(|(target, (publish, set))| {
+                (
+                    target,
+                    json!({
+                        "publish": publish,
+                        "paths": set.into_iter().collect::<Vec<_>>(),
+                    }),
+                )
+            })
             .collect();
-        merged.extend(extra_writes.iter().cloned());
-        writes_obj["paths"] = json!(merged.into_iter().collect::<Vec<_>>());
+        writes_obj["mounts"] = Value::Object(rendered);
         authority_action_writes = Some(writes_obj);
     }
     if let Some(action_writes) = authority_action_writes {

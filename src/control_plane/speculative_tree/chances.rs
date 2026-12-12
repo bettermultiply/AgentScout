@@ -164,6 +164,8 @@ impl SpeculativeTree {
                 .env_fork_started_at_ms
                 .or_else(|| self.chances.get(&old_c1).and_then(|c| c.speculation_started_at_ms));
             let b1_prior_unclosed = self.branches[&b1_id].unclosed_ancestor_writes.clone();
+            let b1_ephemeral_tainted = !b1_prior_unclosed.ephemeral.is_empty()
+                && !self.can_promote_unclosed(&self.branches[&b1_id]);
             let children: Vec<_> = self
                 .pending_candidates()
                 .into_iter()
@@ -184,7 +186,10 @@ impl SpeculativeTree {
                     &b1.action_facts,
                     &b1.yielded_files,
                 );
-                inherited_unclosed.extend(b1_prior_unclosed.iter().cloned());
+                inherited_unclosed.extend(&b1_prior_unclosed);
+                if b1_ephemeral_tainted {
+                    inherited_unclosed.ephemeral_read_tainted = true;
+                }
                 let subtree = self.live_subtree_ids(&b2_id);
                 self.chance_mut(&c2_id)?.branch_ids.retain(|branch| branch != &b2_id);
                 let next_chance = self.chance_mut(next)?;
@@ -199,7 +204,7 @@ impl SpeculativeTree {
                         }
                     }
                     branch.env_fork_started_at_ms = b1_anchor.or(branch.env_fork_started_at_ms);
-                    branch.unclosed_ancestor_writes.extend(inherited_unclosed.iter().cloned());
+                    branch.unclosed_ancestor_writes.extend(&inherited_unclosed);
                 }
                 let branch = self.branch_mut(&b2_id)?;
                 branch.parent_branch_id = Some(authority.to_owned());

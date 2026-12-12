@@ -18,7 +18,7 @@ def _has_non_scratch_edit(history: ap.History, action_writes: ap.ActionWrites) -
     for entry in reversed(history):
         record = writes_by_action.get(entry.action_id)
         if record is not None:
-            if any(not is_scratch_write(p) for p in record.paths) or (
+            if any(not is_scratch_write(p) for p in record.published_paths) or (
                 record.truncated and entry.tool_name in ('edit', 'write')
             ):
                 return True
