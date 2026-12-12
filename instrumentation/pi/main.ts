@@ -11,6 +11,8 @@ import {
     inferToolSemantics,
     mergeReusedContent,
     parseBashCapturedState,
+    pendingSiblingCalls,
+    runTurnContinuation,
     shouldSkipSegment,
     spliceSplitSegments,
     validateSplitSegments,
@@ -234,7 +236,7 @@ if (modelPattern || modelsPath) {
     }
 }
 tree.initialize(model,thinkingLevel);
-const sessions = new Map(), checkpoints = new Map(), resultWaiters = new Map();
+const sessions = new Map(), checkpoints = new Map();
 const cancelled = new Set();
 const aborting = new Set();
 const modelActions = new Map();
@@ -243,7 +245,7 @@ const yieldCandidates = new Map();
 const transcriptQueues = new Map();
 const transcriptScans = new Map();
 const reportedEntries = new Set();
-const candidateWaiters = new Map();
+const continuations = new Map<string, AbortController>();
 const branchTasks = new Map();
 const parkedModels=new Set();
 const acceptanceInputs = new Map();
@@ -337,13 +339,15 @@ async function stopSession(branch) {
 function publishToolResult(resultKey: string, result: ToolResultMessage) {
     const checkpoint = checkpoints.get(resultKey);
     if (checkpoint) checkpoint.result = result;
-    for (const resolve of resultWaiters.get(resultKey) ?? []) resolve(result);
-    resultWaiters.delete(resultKey);
     return checkpoint;
 }
-function releaseCandidateWaiters(branch) {
-    for (const cancel of candidateWaiters.get(branch) ?? []) cancel();
-    candidateWaiters.delete(branch);
+function abortContinuation(branch?: string) {
+    for (const [id, controller] of continuations) {
+        if (branch === undefined || id === branch) {
+            controller.abort();
+            continuations.delete(id);
+        }
+    }
 }
 function syncTranscript(branch) {
     const manager=tree.branches.get(branch)?.manager;
@@ -1316,95 +1320,132 @@ async function handle(command) {
                 return;
             }
             const targetCallId = checkpoint.toolCallId ?? command.operation_id;
-            const checkpointMessage=checkpoint.saved.findLast(message=>message.role==='assistant'&&message.content?.some(p=>p.type==='toolCall'&&p.id===targetCallId&&p.name===command.tool_name));
-            if(!checkpointMessage)throw Error('Invalid pending checkpoint');
+            let checkpointIdx = -1;
+            for (let i = checkpoint.saved.length - 1; i >= 0; i--) {
+                const message = checkpoint.saved[i];
+                if (message.role === 'assistant' && message.content?.some(p => p.type === 'toolCall' && p.id === targetCallId && p.name === command.tool_name)) {
+                    checkpointIdx = i;
+                    break;
+                }
+            }
+            if (checkpointIdx < 0) throw Error('Invalid pending checkpoint');
+            const checkpointMessage = checkpoint.saved[checkpointIdx];
+            const calls: ToolCall[] = checkpointMessage.content.filter(p => p.type === 'toolCall');
+            const targetPart = calls.find(p => p.id === targetCallId)!;
+            const completedIds = new Set<string>();
+            for (let i = checkpointIdx + 1; i < checkpoint.saved.length; i++) {
+                if (checkpoint.saved[i].role === 'toolResult') completedIds.add(checkpoint.saved[i].toolCallId);
+            }
+            const pendingSiblings = pendingSiblingCalls(calls, targetCallId, part => part.id, completedIds);
+            const hasRemainingSegments = Boolean(checkpoint.bash?.remainingSegments?.length);
+            const predicted = predictionResult(targetPart, command.prediction);
+            const prefixOutput = checkpoint.bash?.prefix?.output;
+            if (prefixOutput) {
+                const first = predicted.content[0];
+                predicted.content = first?.type === 'text'
+                    ? [{type:'text', text:prefixOutput + first.text}, ...predicted.content.slice(1)]
+                    : [{type:'text', text:prefixOutput}, ...predicted.content];
+            }
             const manager=tree.branches.get(branch)?.manager??tree.createBranch(branch,command.workspace,source,checkpoint.treeTail,false);
-            const paired: ToolResultMessage[]=[];
-            let deferredPredictionPart: { part: ToolCall; predicted: ToolResultMessage } | undefined;
-            for(const part of checkpointMessage.content){
-                if(part.type!=='toolCall')continue;
-                if(part.id===targetCallId){
-                    const result = predictionResult(part, command.prediction);
-                    const output = checkpoint.bash?.prefix?.output;
-                    if (output) {
-                        const first = result.content[0];
-                        result.content = first?.type === 'text'
-                            ? [{type:'text', text:output + first.text}, ...result.content.slice(1)]
-                            : [{type:'text', text:output}, ...result.content];
-                    }
-                    if (checkpoint.bash?.remainingSegments?.length) {
-                        deferredPredictionPart = { part, predicted: result };
-                    } else {
-                        paired.push(result);
-                    }
-                }
-                else {
-                    const resultKey = key(command.parent_branch_id, part.id);
-                    const sibling = checkpoints.get(resultKey)?.result ?? parent.messages.findLast(
-                        message => message.role === 'toolResult' && message.toolCallId === part.id);
-                    if (sibling) {
-                        paired.push(structuredClone(sibling));
-                        continue;
-                    }
-                    paired.push(await new Promise<ToolResultMessage>((resolve, reject) => {
-                        const pending = resultWaiters.get(resultKey) ?? new Set();
-                        const cancels = candidateWaiters.get(branch) ?? new Set();
-                        const done = result => {
-                            cancels.delete(cancel);
-                            if (!cancels.size) candidateWaiters.delete(branch);
-                            resolve(result);
-                        };
-                        const cancel = () => {
-                            pending.delete(done);
-                            if (!pending.size) resultWaiters.delete(resultKey);
-                            reject(Error('Candidate cancelled while waiting for sibling result'));
-                        };
-                        if (host.closing || cancelled.has(branch)) {
-                            cancel();
-                            return;
-                        }
-                        pending.add(done);
-                        cancels.add(cancel);
-                        resultWaiters.set(resultKey, pending);
-                        candidateWaiters.set(branch, cancels);
-                    }));
-                }
-            }
             const session = await createCandidateSession(manager);
-            if (deferredPredictionPart && checkpoint.bash?.remainingSegments?.length) {
-                const predText = deferredPredictionPart.predicted.content
-                    .filter(block => block.type === 'text')
-                    .map(block => block.text)
-                    .join('');
-                const completed = await runPiBashSegments({
-                    branch,
-                    session,
-                    toolCallId: targetCallId,
-                    initialQueue: checkpoint.bash.remainingSegments,
-                    baseArgs: checkpoint.bash.baseArgs ?? {},
-                    initialOutput: predText,
-                    initialRc: deferredPredictionPart.predicted.isError ? 1 : 0,
-                    initialIsError: deferredPredictionPart.predicted.isError,
-                    initialStatePreamble: checkpoint.bash.statePreamble ?? '',
-                    startFromPrediction: true,
-                    idPrefix: 'cand-',
-                    signal: controller.signal,
-                });
-                paired.push({
-                    ...deferredPredictionPart.predicted,
-                    content: completed.result.content,
-                    isError: completed.isError,
-                    details: completed.details,
-                });
-            }
-            const pairedEntryIds=paired.map(entry=>tree.append(branch,entry));
-            tree.inputs.set(branch,{parent:command.parent_branch_id,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:pairedEntryIds[paired.findIndex(e=>e.toolCallId===targetCallId)],pairedTail:pairedEntryIds.at(-1),operations:paired.map(e=>e.toolCallId)});
             if(host.closing||cancelled.has(branch)){await stopSession(branch);return}
+            if (!hasRemainingSegments && pendingSiblings.length === 0) {
+                const entryId = tree.append(branch, predicted);
+                reportedEntries.add(entryId);
+                session.agent.state.messages = tree.context(branch).messages;
+                tree.inputs.set(branch,{parent:command.parent_branch_id,operation:command.operation_id,checkpoint:checkpoint.treeTail,prediction:entryId,pairedTail:entryId,operations:[targetCallId]});
+                await report({message:'branch_created',branch_id:branch});
+                await report({message:'transcript',branch_id:branch,entry:predicted,session_entry_id:entryId});
+                await report({message:'branch_started',branch_id:branch});
+                await report({message:'branch_ready',branch_id:branch});
+                executeTurn(session,branch,()=>continueSession(session));return;
+            }
             await report({message:'branch_created',branch_id:branch});
-            for(let i=0;i<paired.length;i++)await report({message:'transcript',branch_id:branch,entry:paired[i],session_entry_id:pairedEntryIds[i]});
             await report({message:'branch_started',branch_id:branch});
             await report({message:'branch_ready',branch_id:branch});
-            executeTurn(session,branch,()=>continueSession(session));return;
+            executeTurn(session, branch, async () => {
+                const {runToolCall} = require(resolve(root, 'packages/agent/src/index.ts'));
+                const contController = new AbortController();
+                continuations.set(branch, contController);
+                const pairedEntryIds: string[] = [];
+                const pairedOps: string[] = [];
+                try {
+                    await runTurnContinuation<ToolCall, ToolResultMessage>({
+                        targetCall: targetPart,
+                        hasRemainingSegments,
+                        pendingSiblings,
+                        signal: contController.signal,
+                        runRemainingSegments: hasRemainingSegments ? async () => {
+                            const predText = predicted.content
+                                .filter(block => block.type === 'text')
+                                .map(block => block.text)
+                                .join('');
+                            const completed = await runPiBashSegments({
+                                branch,
+                                session,
+                                toolCallId: targetCallId,
+                                initialQueue: checkpoint.bash!.remainingSegments,
+                                baseArgs: checkpoint.bash!.baseArgs ?? {},
+                                initialOutput: predText,
+                                initialRc: predicted.isError ? 1 : 0,
+                                initialIsError: predicted.isError,
+                                initialStatePreamble: checkpoint.bash!.statePreamble ?? '',
+                                startFromPrediction: true,
+                                idPrefix: 'cand-',
+                                signal: contController.signal,
+                            });
+                            return {
+                                ...predicted,
+                                content: completed.result.content,
+                                isError: completed.isError,
+                                details: completed.details,
+                            };
+                        } : undefined,
+                        predictedResult: () => predicted,
+                        runSiblingCall: async part => {
+                            const outcome = await runToolCall(part, {
+                                tools: session.agent.state.tools, assistantMessage: checkpointMessage,
+                                context: {messages: session.messages, tools: session.agent.state.tools},
+                                signal: contController.signal, beforeToolCall: session.agent.beforeToolCall,
+                                afterToolCall: session.agent.afterToolCall,
+                            });
+                            return {
+                                role: 'toolResult',
+                                toolCallId: part.id,
+                                toolName: part.name,
+                                content: outcome.result.content,
+                                isError: outcome.isError,
+                                timestamp: Date.now(),
+                            };
+                        },
+                        recordResult: async (part, message) => {
+                            const entryId = tree.append(branch, message);
+                            reportedEntries.add(entryId);
+                            session.agent.state.messages = tree.context(branch).messages;
+                            pairedEntryIds.push(entryId);
+                            pairedOps.push(part.id);
+                            await report({message: 'transcript', branch_id: branch, entry: message, session_entry_id: entryId});
+                        },
+                    });
+                    if (pairedEntryIds.length) {
+                        const predIdx = pairedOps.indexOf(targetCallId);
+                        tree.inputs.set(branch, {
+                            parent: command.parent_branch_id,
+                            operation: command.operation_id,
+                            checkpoint: checkpoint.treeTail,
+                            prediction: predIdx >= 0 ? pairedEntryIds[predIdx] : undefined,
+                            pairedTail: pairedEntryIds.at(-1),
+                            operations: pairedOps,
+                        });
+                    }
+                    if (!contController.signal.aborted && !cancelled.has(branch) && !host.closing) {
+                        await continueSession(session);
+                    }
+                } finally {
+                    if (continuations.get(branch) === contController) continuations.delete(branch);
+                }
+            });
+            return;
         }
         case 'pause':
         case 'resume':
@@ -1583,6 +1624,7 @@ async function handle(command) {
         }
         case 'abort':
             interaction.cancel(branch);
+            abortContinuation(branch);
             aborting.add(branch);
             try { const stopped=sessions.get(branch)?.abort();actions.cancel(branch);gate.clear(branch, 'result_arbitration');await ascProxy.cancel(branch);await stopped;await finishActions(branch,'cancelled');syncTranscript(branch);await completeTurn(branch); }
             finally { aborting.delete(branch); }
@@ -1590,14 +1632,14 @@ async function handle(command) {
         case 'discard': {
             yieldCandidates.delete(branch);
             modelForks.delete(branch);
-            interaction.cancel(branch);cancelled.add(branch);releaseCandidateWaiters(branch);
+            interaction.cancel(branch);cancelled.add(branch);abortContinuation(branch);
             await sessions.get(branch)?.abort();await finishActions(branch,'cancelled');return;
         }
         case 'cleanup':
             yieldCandidates.delete(branch);
             modelForks.delete(branch);
             interaction.cancel(branch);
-            cancelled.add(branch);releaseCandidateWaiters(branch);
+            cancelled.add(branch);abortContinuation(branch);
             await host.waitForSetup(branch);
             await stopSession(branch);
             await finishActions(branch,'cancelled');
@@ -1643,7 +1685,7 @@ const driver: ProductDriver = {
     cancelPending(branch) {
         interaction.cancel(branch);
         if (branch === undefined) {
-            for (const candidate of candidateWaiters.keys()) releaseCandidateWaiters(candidate);
+            abortContinuation();
         }
     },
     abortSessions: () => Promise.allSettled([...sessions.values()].map(session => session.abort())),
