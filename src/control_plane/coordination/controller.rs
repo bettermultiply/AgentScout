@@ -255,6 +255,10 @@ impl SpeculationCoordinator {
                     None => Ready(ControlResult::Completed),
                 },
             ),
+            ControlOperation::DiscardDeferredFork(env_id) => Ok(Runtime {
+                environment: env_id.clone(),
+                operation: Operation::CleanupEnvironment,
+            }),
         }
     }
 
@@ -647,6 +651,12 @@ impl SpeculationCoordinator {
             if request.admit {
                 let (admitted, recheck_after_ms) = parse_admit_result(&result);
                 if admitted {
+                    if let Some(raw_trigger) = result.get("fork_trigger")
+                        && let Ok(trigger) = serde_json::from_value::<crate::protocol::contract::ForkTrigger>(raw_trigger.clone())
+                        && trigger.is_valid()
+                    {
+                        return Ok(AdmitDeferred { rule_name: rule.into(), trigger });
+                    }
                     return Ok(Admit { rule_name: rule.into() });
                 }
                 if request.action_kind == ActionKind::ModelInference
@@ -828,15 +838,27 @@ impl SpeculationCoordinator {
         else {
             return Err("Establish requires a StartCandidate command".into());
         };
-        let parent = Self::environment_for(tree, parent_branch_id)?;
         let base_chance_id = tree.branch_proposal(branch_id).and_then(|proposal| proposal.base_chance_id.as_deref());
-        let base_mark_id = if base_chance_id == Some("initial") {
-            Some("initial".to_string())
+        let candidate_chance = tree
+            .branches
+            .get(branch_id)
+            .and_then(|branch| branch.chance_id.as_deref())
+            .and_then(|id| tree.chances.get(id));
+        let (parent, base_mark_id) = if base_chance_id.is_none()
+            && let Some(deferred_env) = candidate_chance.and_then(|c| c.deferred_fork_env_id.as_deref())
+        {
+            (deferred_env, None)
         } else {
-            base_chance_id
-                .or_else(|| tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_deref()))
-                .and_then(|id| tree.chances.get(id))
-                .and_then(|chance| chance.base_mark_id.clone())
+            let parent = Self::environment_for(tree, parent_branch_id)?;
+            let mark = if base_chance_id == Some("initial") {
+                Some("initial".to_string())
+            } else {
+                base_chance_id
+                    .or_else(|| tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_deref()))
+                    .and_then(|id| tree.chances.get(id))
+                    .and_then(|chance| chance.base_mark_id.clone())
+            };
+            (parent, mark)
         };
         let agent = tree.agent_launch_for(branch_id);
         Ok(DispatchedOperation::Establish {
@@ -1566,8 +1588,11 @@ impl SpeculationCoordinator {
             proposal.payload.as_ref(),
             candidate_fact,
         );
+        let deferred_can_promote = chance_id
+            .and_then(|cid| tree.deferred_fork_post_writes(cid))
+            .is_none_or(|(paths, complete)| complete && paths.is_empty());
         candidate_facts["full_acceptance_eligible"] =
-            json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
+            json!(!branch.reattached && tree.transfer_target(branch, false).is_some() && deferred_can_promote);
         candidate_facts["reattached"] = json!(branch.reattached);
         candidate_facts["tool_reuse_eligible"] = json!(reuse_boundary.is_some());
         candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
@@ -1759,6 +1784,10 @@ impl SpeculationCoordinator {
                 Some((id.as_str(), paths, truncated))
             })
             .collect();
+        let deferred_post = tree.deferred_fork_post_writes(chance_id);
+        let deferred_can_promote = deferred_post
+            .as_ref()
+            .is_none_or(|(paths, complete)| *complete && paths.is_empty());
         let mut candidates_json = Vec::with_capacity(entries.len());
         let mut candidates_meta = Vec::with_capacity(entries.len());
         let mut overlap_checks = Vec::new();
@@ -1789,7 +1818,7 @@ impl SpeculationCoordinator {
                 candidate_fact,
             );
             candidate_facts["full_acceptance_eligible"] =
-                json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
+                json!(!branch.reattached && tree.transfer_target(branch, false).is_some() && deferred_can_promote);
             candidate_facts["reattached"] = json!(branch.reattached);
             candidate_facts["tool_reuse_eligible"] =
                 json!(tree.tool_reuse_boundary(branch).is_some());
@@ -1902,6 +1931,27 @@ impl SpeculationCoordinator {
                     freshness_checks.insert(idx, inputs);
                 }
             }
+            let mut deferred_model_safe = true;
+            if let Some((ref w_post, complete_post)) = deferred_post {
+                let mut ordered: Vec<(u64, String, ActionKind)> = branch
+                    .action_facts
+                    .values()
+                    .map(|f| (f.timestamp_ms, f.action_id.clone(), f.action_kind))
+                    .collect();
+                ordered.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                let ordered_actions: Vec<(String, ActionKind)> =
+                    ordered.into_iter().map(|(_, id, kind)| (id, kind)).collect();
+                let unsalvageable = branch.progress.deferred_unsalvageable_actions(
+                    w_post,
+                    complete_post,
+                    &ordered_actions,
+                );
+                deferred_model_safe = branch
+                    .progress
+                    .deferred_model_output_safe(w_post, complete_post);
+                entry["deferred_unsalvageable_actions"] = json!(unsalvageable);
+                entry["deferred_model_output_safe"] = json!(deferred_model_safe);
+            }
             candidates_json.push(entry);
 
             let mut results = result_metadata(branch, &tree.workspace());
@@ -1923,7 +1973,7 @@ impl SpeculationCoordinator {
                         .collect(),
                 )
             });
-            let model_output_eligible = tree.model_output_boundary(branch).is_some();
+            let model_output_eligible = tree.model_output_boundary(branch).is_some() && deferred_model_safe;
             candidates_meta.push(CohortCandidateMeta {
                 branch_id: candidate_id.clone(),
                 explicit_resolution: explicit_resolution.is_some(),
@@ -1936,15 +1986,23 @@ impl SpeculationCoordinator {
             });
         }
 
+        let mut dispose_payload = json!({
+            "chance_id": chance_id,
+            "candidates": candidates_json,
+            "context": dispose_ctx,
+        });
+        if let Some((w_post, complete_post)) = deferred_post {
+            dispose_payload["deferred_fork_post_writes"] = json!({
+                "paths": w_post,
+                "complete": complete_post,
+                "empty": w_post.is_empty(),
+            });
+        }
         let dispose = PolicyInput::new(
             Decision::Dispose,
             parent,
             rule_name,
-            json!({
-                "chance_id": chance_id,
-                "candidates": candidates_json,
-                "context": dispose_ctx,
-            }),
+            dispose_payload,
         );
         Ok(CohortDisposeInput {
             dispose,

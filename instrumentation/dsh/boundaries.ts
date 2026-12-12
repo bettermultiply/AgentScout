@@ -72,6 +72,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
     const bypassCalls = new Set<string>();
     const splits = new WeakMap<ToolExecution['token'], { result: ToolExecutionResult }>();
     const simulatedTools = new Map<string, { op_id: string; adapter_id: string; result: unknown }>();
+    const pendingForkTriggers = new Map<string, unknown>();
     const reusedToolResults = new Map<string, ReusedToolEntry>();
     const actionKey = (branch: string, id: string) => `${branch}:${id}`;
 
@@ -219,12 +220,16 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
                 splits.set(exec.token, { result });
                 return await next();
             }
+            if (decision.kind === 'allow' && decision.fork_trigger) {
+                pendingForkTriggers.set(key, decision.fork_trigger);
+            }
             if (decision.kind === 'simulated') {
                 simulatedTools.set(key, decision.simulation);
             }
             return await next();
         } catch (error) {
             simulatedTools.delete(key);
+            pendingForkTriggers.delete(key);
             executionEvidence.delete(branch.id, id);
             throw error;
         } finally { access.actions.remove(branch.id, id); }
@@ -245,6 +250,8 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
             semantics: inferToolSemantics(exec.name, arguments_), checkpoint: entry?.token, timestamp_ms: started });
         let result: ToolExecutionResult | undefined;
         try {
+            const forkTrigger = pendingForkTriggers.get(key);
+            pendingForkTriggers.delete(key);
             result = await withAction(branch.id, exec.callId, async () => {
                 const simulation = simulatedTools.get(key);
                 if (simulation) {
@@ -279,7 +286,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
                     };
                 }
                 return next();
-            });
+            }, forkTrigger);
             return result;
         } finally {
             simulatedTools.delete(key);

@@ -654,6 +654,116 @@ impl BranchProgress {
             .collect()
     }
 
+    /// Returns the set of candidate tool action IDs that CANNOT be salvaged under
+    /// a mid-action deferred fork with post-fork authority write set `(w_post, complete_post)`.
+    /// Enforces Invariant 3:
+    /// `CanSalvageTool(c, j) => IsReadOnly(j) && complete_post && (R_{c,j} ∩ W_post = ∅) && (R_{c,j} ∩ W_{c,<j} = ∅)`.
+    pub(crate) fn deferred_unsalvageable_actions(
+        &self,
+        w_post: &BTreeSet<String>,
+        complete_post: bool,
+        ordered_actions: &[(String, ActionKind)],
+    ) -> BTreeSet<String> {
+        let mut unsalvageable = BTreeSet::new();
+        if !complete_post {
+            for (id, _) in ordered_actions {
+                unsalvageable.insert(id.clone());
+            }
+            return unsalvageable;
+        }
+        let reads_by_action: BTreeMap<&str, &PathRecord> = self
+            .action_reads
+            .as_deref()
+            .map(|r| r.0.by_action.iter().map(|rec| (rec.action_id.as_str(), rec)).collect())
+            .unwrap_or_default();
+        let writes_by_action: BTreeMap<&str, &PathRecord> = self
+            .action_writes
+            .as_deref()
+            .map(|w| w.0.by_action.iter().map(|rec| (rec.action_id.as_str(), rec)).collect())
+            .unwrap_or_default();
+
+        let mut own_writes_before = BTreeSet::new();
+        let mut own_writes_truncated = false;
+
+        for (action_id, kind) in ordered_actions {
+            let write_rec = writes_by_action.get(action_id.as_str()).copied();
+            if *kind != ActionKind::ToolExecution {
+                // Non-tool actions (e.g. model inference) are governed by Invariant 4, not Invariant 3.
+                if !self.deferred_model_output_safe(w_post, complete_post) {
+                    unsalvageable.insert(action_id.clone());
+                }
+                continue;
+            }
+            let is_read_only = match write_rec {
+                None => true,
+                Some(rec) => !rec.truncated && rec.paths.is_empty(),
+            };
+            let reads_safe = if !is_read_only {
+                false
+            } else {
+                let any_writes = !w_post.is_empty() || own_writes_truncated || !own_writes_before.is_empty();
+                match reads_by_action.get(action_id.as_str()).copied() {
+                    None => !any_writes,
+                    Some(read_rec) => {
+                        if !any_writes {
+                            true
+                        } else if read_rec.truncated || own_writes_truncated {
+                            false
+                        } else {
+                            let conflicts_post = paths_overlap(&read_rec.paths, w_post)
+                                || dir_listings_overlap(&read_rec.dir_listings, w_post);
+                            let conflicts_own = paths_overlap(&read_rec.paths, &own_writes_before)
+                                || dir_listings_overlap(&read_rec.dir_listings, &own_writes_before);
+                            !conflicts_post && !conflicts_own
+                        }
+                    }
+                }
+            };
+            if !reads_safe {
+                unsalvageable.insert(action_id.clone());
+            }
+            if let Some(rec) = write_rec {
+                if rec.truncated {
+                    own_writes_truncated = true;
+                } else {
+                    own_writes_before.extend(rec.paths.iter().cloned());
+                }
+            }
+        }
+        unsalvageable
+    }
+
+    /// Enforces Invariant 4:
+    /// `CanSalvageModelOutput(c) => complete_post && (⋃_i W_{c,i} = ∅) && (⋃_i R_{c,i} ∩ W_post = ∅)`.
+    pub(crate) fn deferred_model_output_safe(
+        &self,
+        w_post: &BTreeSet<String>,
+        complete_post: bool,
+    ) -> bool {
+        if !complete_post {
+            return false;
+        }
+        if let Some(writes) = self.action_writes.as_deref()
+            && (writes.0.truncated || !writes.0.paths.is_empty())
+        {
+            return false;
+        }
+        if w_post.is_empty() {
+            return true;
+        }
+        if let Some(reads) = self.action_reads.as_deref() {
+            if reads.0.truncated {
+                return false;
+            }
+            if paths_overlap(&reads.0.paths, w_post)
+                || dir_listings_overlap(&reads.0.dir_listings, w_post)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn action_net_accesses_json(&self) -> Value {
         json!(
             self.action_net_accesses

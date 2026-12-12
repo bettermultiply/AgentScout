@@ -266,12 +266,12 @@ class CodingPolicyTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.decide('verify_command', {'op': bash(command)}), admitted)
+        expected_trigger = {'admit': True, 'fork_trigger': {'patterns': [
+            {'program_basename': 'pytest', 'args_prefix': []},
+        ]}}
         self.assertEqual(
             self.decide('verify_command', {'op': bash('touch x && ' + CHECK)}),
-            {'admit': False, 'split': {'segments': [
-                {'op': None, 'command': 'touch x'},
-                {'op': '&&', 'command': CHECK},
-            ]}},
+            expected_trigger,
         )
         self.assertEqual(
             self.decide('verify_command', {'op': bash(CHECK)}),
@@ -279,18 +279,11 @@ class CodingPolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             self.decide('verify_command', {'op': bash('cd /tmp/sub || ' + CHECK)}),
-            {'admit': False, 'split': {'segments': [
-                {'op': None, 'command': 'cd /tmp/sub'},
-                {'op': '||', 'command': CHECK},
-            ]}},
+            expected_trigger,
         )
         self.assertEqual(
             self.decide('verify_command', {'op': bash('export X=$(pwd) && ' + CHECK + '; echo done')}),
-            {'admit': False, 'split': {'segments': [
-                {'op': None, 'command': 'export X=$(pwd)'},
-                {'op': '&&', 'command': CHECK},
-                {'op': ';', 'command': 'echo done'},
-            ]}},
+            expected_trigger,
         )
 
     def test_shell_history_exempts_only_reads_and_verification_from_mutation(self):

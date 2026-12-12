@@ -24,7 +24,7 @@ from ascout_policy.post_edit_test import (
 )
 from ascout_policy.shell_observations import is_literal_readonly, split_literal_and
 from ascout_policy.shell_parse import entry_output, iter_shell_tokens, may_expose_environment
-from ascout_policy.shell_split import match_or_split
+from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
     contains_verification,
     covers_verification,
@@ -974,11 +974,9 @@ def dispose(
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
     command = op.arguments.get('command')
-    result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, list):
-        return ap.Admit.split_command(
-            [ap.SplitSegment(command=s['command'], op=s.get('op')) for s in result]
-        )
+    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, ap.ForkTrigger):
+        return ap.Admit.deferred(result)
     return bool(result)
 
 

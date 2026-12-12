@@ -527,6 +527,11 @@ pub struct ForkTrigger {
 }
 
 impl ForkTrigger {
+    pub fn is_valid(&self) -> bool {
+        !self.patterns.is_empty()
+            && self.patterns.iter().all(|p| !p.program_basename.trim().is_empty())
+    }
+
     pub fn matches(&self, pathname: &str, argv: &[String]) -> bool {
         self.patterns.iter().any(|p| p.matches(pathname, argv))
     }

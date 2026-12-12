@@ -510,14 +510,50 @@ pub(crate) fn extract_authority_suffix(
                 "output": output,
             }));
         }
+        let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid));
+        let non_fork_ids: std::collections::HashSet<&str> = if deferred_post.is_some() {
+            suffix_action_ids
+                .iter()
+                .copied()
+                .filter(|id| Some(*id) != fork_operation_id)
+                .collect()
+        } else {
+            suffix_action_ids.clone()
+        };
         authority_action_writes = branch
             .progress
-            .action_writes_for_actions(&suffix_action_ids)
+            .action_writes_for_actions(&non_fork_ids)
             .or_else(|| {
-                tree.metrics
+                (tree
+                    .metrics
                     .contains(&crate::control_plane::policy::PolicyMetric::ActionWrites)
-                    .then(|| json!({"by_action": [], "paths": [], "truncated": false}))
+                    || deferred_post.is_some())
+                .then(|| json!({"by_action": [], "paths": [], "truncated": false}))
             });
+        if let Some((post_paths, complete_post)) = deferred_post {
+            let mut writes_obj = authority_action_writes
+                .unwrap_or_else(|| json!({"by_action": [], "paths": [], "truncated": false}));
+            let mut merged: std::collections::BTreeSet<String> = writes_obj["paths"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            merged.extend(post_paths.iter().cloned());
+            writes_obj["paths"] = json!(merged.into_iter().collect::<Vec<_>>());
+            let prev_trunc = writes_obj["truncated"].as_bool().unwrap_or(false);
+            writes_obj["truncated"] = json!(prev_trunc || !complete_post);
+            if let Some(op_id) = fork_operation_id
+                && let Some(arr) = writes_obj["by_action"].as_array_mut()
+            {
+                arr.push(json!({
+                    "action_id": op_id,
+                    "paths": post_paths,
+                    "truncated": !complete_post,
+                }));
+            }
+            authority_action_writes = Some(writes_obj);
+        }
 
         let mut active: Vec<_> = branch
             .active_actions

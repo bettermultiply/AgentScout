@@ -7,7 +7,7 @@ Policy / Speculative Tree / COW Runtime mechanisms:
        bash boundaries, supporting nested run-ahead chains up to depth K.
      - Action Drafter (D_act) guided by live mid-inference streaming sniffing
        (``in_flight_inference`` / ``in_flight_content`` + ``Admit.recheck``).
-  2. Compound shell splitting (``Admit.split_command`` via ``match_or_split``)
+  2. Mid-action deferred fork (``Admit.deferred`` via ``match_or_fork_trigger``)
      to isolate barrier prefixes from speculatable build/test/search suffixes.
   3. Latency-weighted out-of-order scheduling (``select_weighted`` & ``rebalance``)
      driven by online ``tool_latency`` metrics and tool-class priors.
@@ -37,7 +37,7 @@ from ascout_policy.guards import (
     shell_words,
     workspace_shell_boundary,
 )
-from ascout_policy.shell_split import match_or_split
+from ascout_policy.shell_split import match_or_fork_trigger
 
 TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
@@ -405,15 +405,12 @@ def admit_tool_runahead(
     if policy_config.get('enable_shell_split', True):
         command = op.arguments.get('command')
         if isinstance(command, str) and command.strip() and workspace_shell_boundary(command):
-            split_res = match_or_split(
+            trigger = match_or_fork_trigger(
                 command,
                 lambda stmt: not _command_barrier({'command': stmt}, skip_trivial=True),
             )
-            if isinstance(split_res, list) and len(split_res) >= 2:
-                return ap.Admit.split_command([
-                    ap.SplitSegment(command=seg['command'], op=seg.get('op'))
-                    for seg in split_res
-                ])
+            if isinstance(trigger, ap.ForkTrigger):
+                return ap.Admit.deferred(trigger)
     return False
 
 

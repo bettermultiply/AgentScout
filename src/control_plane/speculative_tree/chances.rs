@@ -74,6 +74,8 @@ impl SpeculativeTree {
                 continuation_released_by_yield: false,
                 launch_epoch: None,
                 base_mark_id: None,
+                deferred_fork_env_id: None,
+                deferred_forked: false,
                 wait: Some(ChanceWait {
                     requested_at,
                     deadline_at: requested_at + COMMAND_TIMEOUT_MS,
@@ -530,6 +532,27 @@ impl SpeculativeTree {
                 if self.branches.get(&parent).is_some_and(|branch| branch.environment_id.is_some()) {
                     self.schedule(ControlOperation::ReleaseMark(parent, mark), actions);
                 }
+            }
+            let chance = self.chance(&id)?;
+            let deferred_env_needed = !chance.stage.is_terminal()
+                && (chance.stage == ChanceStage::Pending
+                    || self.work_operations().any(|work| {
+                        work.chance_id() == Some(&id)
+                            || matches!(work, ControlOperation::Select(ids) if ids.iter().any(|cid| cid == &id))
+                            || matches!(work, ControlOperation::Establish(command) if matches!(
+                                command.as_ref(),
+                                AgentCommand::StartCandidate { branch_id, .. } if chance.branch_ids.contains(branch_id)
+                            ))
+                    })
+                    || chance.branch_ids.iter().any(|branch_id| {
+                        self.branches.get(branch_id).is_some_and(|branch| {
+                            (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
+                                && branch.environment_id.is_none()
+                        })
+                    }));
+            if !deferred_env_needed && chance.deferred_fork_env_id.is_some() {
+                let env_id = self.chance_mut(&id)?.deferred_fork_env_id.take().unwrap();
+                self.schedule(ControlOperation::DiscardDeferredFork(env_id), actions);
             }
             if let ChanceStage::Discarded(reason) = self.chance(&id)?.stage {
                 self.discard_chance_candidates(&id, reason, "Chance discarded", actions)?;

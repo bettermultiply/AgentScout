@@ -449,17 +449,28 @@ function predictionResult(call: ToolCall, prediction: unknown): ToolResultMessag
     }
     return message;
 }
+const pendingForkTriggers = new Map();
 const managedExecution = {
     operation: async (...args) => {
         const [branch, operation, name] = args;
-        const run = () => toolContext(branch, operation, () => ascProxy.operation(...args));
+        const callArgs = [...args];
+        if (name === 'exec') {
+            const triggerKey = key(branch, operation);
+            const trigger = pendingForkTriggers.get(triggerKey);
+            if (trigger) {
+                pendingForkTriggers.delete(triggerKey);
+                callArgs[3] = { ...(callArgs[3] ?? {}), fork_trigger: trigger };
+            }
+        }
+        const run = () => toolContext(branch, operation, () => ascProxy.operation(...callArgs));
         const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
         const watchReads = process.env.ASCOUT_ACTION_READS === '1' && READ_OPERATIONS.has(name);
         if (!watchWrites && !watchReads && name !== 'exec') return run();
-        let writes, reads, accesses;
+        let writes, writesPostFork, reads, accesses;
         try {
             const result = await run();
             writes = result?.action_writes;
+            writesPostFork = result?.action_writes_post_fork;
             reads = result?.action_reads;
             accesses = result?.action_net_accesses;
             return result;
@@ -467,7 +478,7 @@ const managedExecution = {
             accesses = error?.action_net_accesses;
             throw error;
         } finally {
-            executionResults.recordOperation(branch, operation, watchWrites, writes, accesses, watchReads, reads);
+            executionResults.recordOperation(branch, operation, watchWrites, writes, accesses, watchReads, reads, writesPostFork);
         }
     },
 };
@@ -981,6 +992,9 @@ function install(session,branch) {
         }
         await executionBoundary(branch, signal, 'tool');
         const tool = (context.context?.tools ?? session.agent.state?.tools)?.find(tool => tool.name === context.toolCall.name);
+        if (disposition.kind === 'allow' && disposition.fork_trigger) {
+            pendingForkTriggers.set(hookKey, disposition.fork_trigger);
+        }
         if (disposition.kind === 'simulated') {
             if (!tool) throw Error('Simulated tool is not present in the current tool loadout');
             simulatedTools.set(hookKey, disposition.simulation);
@@ -999,6 +1013,7 @@ function install(session,branch) {
             unregisterToolBranch(context.toolCall.id, branch, signal);
             executionResults.delete(branch, context.toolCall.id);
             simulatedTools.delete(hookKey);
+            pendingForkTriggers.delete(hookKey);
             throw error;
         }
     };
@@ -1006,6 +1021,7 @@ function install(session,branch) {
         const resultKey = key(branch,context.toolCall.id);
         unregisterToolBranch(context.toolCall.id, branch, signal);
         simulatedTools.delete(resultKey);
+        pendingForkTriggers.delete(resultKey);
         const previous=reusedToolResults.has(resultKey) ? undefined : await after?.(context,signal);
         const content=previous?.content??context.result.content,isError=previous?.isError??context.isError;
         const details=previous?.details??context.result.details;
@@ -1457,7 +1473,7 @@ async function handle(command) {
                 const actionKey=key(branch,command.operation_id);
                 const checkpoint=checkpoints.get(actionKey);
                 if(checkpoint&&command.outcome.speculation_skipped)checkpoint.speculationSkipped=true;
-                actions.release(branch, command.operation_id);
+                if(!command.outcome.fork_trigger)actions.release(branch, command.operation_id);
                 return;
             }
             if (command.outcome?.phase === 'continue' || command.outcome?.phase === 'notify') {

@@ -1055,10 +1055,41 @@ class SplitSegment:
         return {'op': self.op, 'command': self.command}
 
 
+@dataclass(frozen=True, slots=True)
+class ArgvPattern:
+    program_basename: str
+    args_prefix: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'program_basename': self.program_basename,
+            'args_prefix': list(self.args_prefix),
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ForkTrigger:
+    patterns: tuple[ArgvPattern, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            'patterns': [
+                p.to_dict() if hasattr(p, 'to_dict') else dict(p) for p in self.patterns
+            ]
+        }
+
+
 class Admit:
     @staticmethod
     def recheck(ms: int) -> dict[str, Any]:
         return {'admit': False, 'recheck_after_ms': ms}
+
+    @staticmethod
+    def deferred(trigger: ForkTrigger | Mapping[str, Any]) -> dict[str, Any]:
+        return {
+            'admit': True,
+            'fork_trigger': trigger.to_dict() if hasattr(trigger, 'to_dict') else dict(trigger),
+        }
 
     @staticmethod
     def split_command(segments: Sequence[SplitSegment | Mapping[str, Any]]) -> dict[str, Any]:

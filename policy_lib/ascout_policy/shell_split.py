@@ -247,3 +247,104 @@ def split_pipeline_stages(statement):
     if tail:
         stages.append(tail)
     return stages
+
+
+_WRAPPER_EXECUTABLES = frozenset({'env', 'timeout', 'nice', 'nohup', 'stdbuf', 'time', 'command', 'exec'})
+_SUBCOMMAND_RUNNERS = frozenset({'cargo', 'go', 'npm', 'pnpm', 'yarn', 'bun', 'uv', 'poetry', 'pipenv', 'conda', 'git', 'dotnet', 'mvn', 'gradle'})
+
+
+def _argv_pattern_for_stage(stage: str):
+    import shlex
+    from .schema import ArgvPattern
+
+    try:
+        tokens = shlex.split(stage)
+    except ValueError:
+        return None
+    idx = 0
+    # Skip leading VAR=val assignments and transparent wrapper commands.
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if '=' in tok and not tok.startswith('=') and tok.split('=', 1)[0].replace('_', '').isalnum():
+            idx += 1
+            continue
+        base = tok.rsplit('/', 1)[-1]
+        if base in _WRAPPER_EXECUTABLES:
+            idx += 1
+            # Skip wrapper flags and timeout duration argument.
+            if base == 'timeout':
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag in ('-k', '-s', '--kill-after', '--signal') and idx < len(tokens):
+                        idx += 1
+                if idx < len(tokens):
+                    idx += 1  # duration
+            elif base == 'env':
+                while idx < len(tokens) and (tokens[idx].startswith('-') or ('=' in tokens[idx] and not tokens[idx].startswith('='))):
+                    flag = tokens[idx]
+                    idx += 1
+                    if flag in ('-u', '-C', '--unset', '--chdir') and idx < len(tokens):
+                        idx += 1
+            else:
+                while idx < len(tokens) and tokens[idx].startswith('-'):
+                    idx += 1
+            continue
+        break
+    if idx >= len(tokens):
+        return None
+    prog = tokens[idx].rsplit('/', 1)[-1]
+    if not prog:
+        return None
+    rest = tokens[idx + 1:]
+    # Python `-m <module>` runner (e.g. `python3 -m pytest`, `python -u -m unittest`).
+    if prog.startswith('python') and all(c.isdigit() or c == '.' for c in prog[len('python'):]):
+        j = 0
+        while j < len(rest) and rest[j].startswith('-') and rest[j] != '-m':
+            j += 1
+        if j + 1 < len(rest) and rest[j] == '-m':
+            return ArgvPattern(program_basename='python3', args_prefix=('-m', rest[j + 1]))
+        if j < len(rest) and not rest[j].startswith('-'):
+            return ArgvPattern(program_basename='python3', args_prefix=(rest[j],))
+        return None
+    if prog in _SUBCOMMAND_RUNNERS:
+        j = 0
+        while j < len(rest) and (rest[j].startswith('-') or rest[j].startswith('+')):
+            j += 1
+        if j < len(rest):
+            return ArgvPattern(program_basename=prog, args_prefix=(rest[j],))
+        return ArgvPattern(program_basename=prog, args_prefix=())
+    return ArgvPattern(program_basename=prog, args_prefix=())
+
+
+def extract_fork_trigger(statement: str):
+    """Build a ForkTrigger for a target shell statement (including pipelines)."""
+    from .schema import ForkTrigger
+
+    stages = split_pipeline_stages(statement)
+    patterns = []
+    for stage in stages:
+        pat = _argv_pattern_for_stage(stage)
+        if pat is not None:
+            patterns.append(pat)
+            break
+    if not patterns:
+        return None
+    return ForkTrigger(patterns=tuple(patterns))
+
+
+def match_or_fork_trigger(command, predicate):
+    """Return True for immediate t0 fork, ForkTrigger for mid-action lazy fork, or False."""
+    spans = _statement_spans(command)
+    if not spans:
+        return False
+    if len(spans) == 1:
+        return bool(predicate(spans[0][3]))
+    flags = [bool(predicate(cmd)) for _, _, _, cmd in spans]
+    if not any(flags):
+        return False
+    if flags[0]:
+        return True
+    first_idx = flags.index(True)
+    trigger = extract_fork_trigger(spans[first_idx][3])
+    return trigger if trigger is not None else False

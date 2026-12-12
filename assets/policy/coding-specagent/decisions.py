@@ -13,7 +13,7 @@ from ascout_policy.info_match import (
     is_readonly_action,
 )
 from ascout_policy.shell_parse import entry_output
-from ascout_policy.shell_split import match_or_split
+from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
     contains_verification,
     history_verification_commands,
@@ -175,11 +175,9 @@ def _unverified_mutations(history: Sequence[ap.ToolRecord], verifications: Seque
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
     command = op.arguments.get('command')
-    result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, list):
-        return ap.Admit.split_command(
-            [ap.SplitSegment(command=s['command'], op=s.get('op')) for s in result]
-        )
+    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, ap.ForkTrigger):
+        return ap.Admit.deferred(result)
     return bool(result)
 
 

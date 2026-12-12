@@ -4,6 +4,7 @@ export type ActionNetAccesses = { accesses: unknown[]; truncated: boolean };
 
 export type ToolEvidence = {
     action_writes?: ActionWrites;
+    action_writes_post_fork?: ActionWrites;
     action_reads?: ActionReads;
     action_net_accesses?: ActionNetAccesses;
     reused_tool_result?: boolean;
@@ -320,8 +321,9 @@ export function createToolEvidenceTracker() {
             accesses?: ActionNetAccesses,
             watchReads = false,
             reads?: Partial<ActionReads>,
+            writesPostFork?: Partial<ActionWrites>,
         ): void {
-            if (!watchWrites && !watchReads && !accesses) return;
+            if (!watchWrites && !watchReads && !accesses && !writesPostFork) return;
             const key = id(branch, actionId);
             const previous = records.get(key);
             const evidence: ToolEvidence = { ...previous?.evidence };
@@ -345,6 +347,13 @@ export function createToolEvidenceTracker() {
                 evidence.action_net_accesses = {
                     accesses: [...new Map(merged.map(access => [JSON.stringify(access), access])).values()],
                     truncated: Boolean(prior?.truncated || accesses.truncated),
+                };
+            }
+            if (writesPostFork) {
+                const prior = evidence.action_writes_post_fork;
+                evidence.action_writes_post_fork = {
+                    paths: [...new Set([...(prior?.paths ?? []), ...(writesPostFork.paths ?? [])])].sort(),
+                    truncated: Boolean(prior?.truncated || writesPostFork.truncated !== false),
                 };
             }
             records.set(key, { ...previous, evidence });
