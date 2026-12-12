@@ -31,6 +31,14 @@ pub struct ProcessHandle {
 
 impl Processes {
     pub fn freeze(&self, environment_id: &str) -> Result<(), BackendError> {
+        self.freeze_with_timeout(environment_id, Duration::from_secs(1))
+    }
+
+    pub fn freeze_with_timeout(
+        &self,
+        environment_id: &str,
+        timeout: Duration,
+    ) -> Result<(), BackendError> {
         let process = self.process(environment_id)?;
         match self.freeze {
             FreezeMechanism::Cgroup => {
@@ -38,7 +46,7 @@ impl Processes {
                     .cgroup_path
                     .ok_or_else(|| BackendError::new("process has no cgroup path"))?;
                 fs::write(path.join("cgroup.freeze"), "1").map_err(error)?;
-                if let Err(value) = cgroup::wait_frozen(&path, Duration::from_secs(1)).map_err(error) {
+                if let Err(value) = cgroup::wait_frozen(&path, timeout).map_err(error) {
                     let _ = fs::write(path.join("cgroup.freeze"), "0");
                     return Err(value);
                 }

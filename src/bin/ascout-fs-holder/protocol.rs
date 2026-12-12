@@ -565,6 +565,7 @@ impl Holder {
         } else { None };
         let admission_fd = admission.as_ref().map(AsRawFd::as_raw_fd);
         let restrict_io_uring = enabled(request, "_fs_intercept");
+        let fork_trigger = enabled(request, "_fork_trigger");
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0 {
@@ -574,7 +575,10 @@ impl Holder {
                     deny_io_uring()?;
                 }
                 if let Some(fd) = admission_fd {
-                    ascout::runtime::process::handshake::await_admission(fd)?;
+                    ascout::runtime::process::handshake::await_admission_with_exec_notify(
+                        fd,
+                        fork_trigger,
+                    )?;
                 }
                 Ok(())
             });

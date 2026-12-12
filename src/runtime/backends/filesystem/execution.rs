@@ -450,6 +450,10 @@ impl FilesystemBackend {
             .ok_or_else(|| BackendError::new("invalid operation arguments"))?;
         fields.remove("_command_admission");
         fields.remove("_fs_intercept");
+        fields.remove("_fork_trigger");
+        let fork_trigger: Option<crate::protocol::contract::ForkTrigger> = fields
+            .remove("fork_trigger")
+            .and_then(|v| serde_json::from_value(v).ok());
         fields.insert("_record_writes".into(), Value::Bool(record));
         fields.insert("_record_reads".into(), Value::Bool(record_reads));
         let deadline = request["timeout"]
@@ -463,8 +467,19 @@ impl FilesystemBackend {
         } else {
             None
         };
+        let active_fork_trigger = if operation == "exec"
+            && command_groups.is_some()
+            && self.process.freeze_mechanism() != FreezeMechanism::None
+        {
+            fork_trigger
+        } else {
+            None
+        };
         if command_groups.is_some() {
             request["_command_admission"] = Value::Bool(true);
+        }
+        if active_fork_trigger.is_some() {
+            request["_fork_trigger"] = Value::Bool(true);
         }
         if let Some(watcher) = &watcher {
             watcher.lock().map_err(error)?.begin(watch_scope);
@@ -490,52 +505,142 @@ impl FilesystemBackend {
             }
             .write(&mut socket)
             .map_err(io_error)?;
+            let mut admitted_gate = None;
+            let mut listener_fd = None;
             if let Some(path) = &command_path {
-                crate::runtime::process::ProcessCgroupManager::admit(&socket, path, cancel, || {
-                    if let Some(network) = network {
-                        net_command = Some(network.register(id, path, cmd_id, context.execution_identity.clone())?);
-                    }
-                    if let Some(instance) = bpf {
-                        let (_, bg) = command_groups.as_ref().unwrap();
-                        let record_reads_mode = if !record_reads {
-                            0
-                        } else if self.config.action_reads_no_dedup {
-                            2
-                        } else {
-                            1
-                        };
-                        command = Some(instance.command(
-                            id,
-                            context.execution_identity.clone(),
-                            cmd_id,
-                            path.clone(),
-                            bg.clone(),
-                            record,
-                            record_reads_mode,
-                            cancel.clone(),
-                            deadline,
-                        )?);
-                        command_groups = None;
-                    }
-                    Ok(())
-                })?;
-            }
-            socket
-                .set_read_timeout(Some(std::time::Duration::from_millis(50)))
-                .map_err(io_error)?;
-            if command.is_some() || network.is_some() {
-                crate::runtime::execution_wire::operation_result_with_output(
+                let (lfd, gate) = crate::runtime::process::ProcessCgroupManager::admit_with_listener(
                     &socket,
-                    &socket,
+                    path,
                     cancel,
-                    |event| {
-                        buffered.push(event);
+                    active_fork_trigger.is_some(),
+                    || {
+                        if let Some(network) = network {
+                            net_command = Some(network.register(id, path, cmd_id, context.execution_identity.clone())?);
+                        }
+                        if let Some(instance) = bpf {
+                            let (_, bg) = command_groups.as_ref().unwrap();
+                            let record_reads_mode = if !record_reads {
+                                0
+                            } else if self.config.action_reads_no_dedup {
+                                2
+                            } else {
+                                1
+                            };
+                            command = Some(instance.command(
+                                id,
+                                context.execution_identity.clone(),
+                                cmd_id,
+                                path.clone(),
+                                bg.clone(),
+                                record,
+                                record_reads_mode,
+                                cancel.clone(),
+                                deadline,
+                            )?);
+                            command_groups = None;
+                        }
                         Ok(())
                     },
-                )
-            } else {
-                crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
+                )?;
+                listener_fd = lfd;
+                admitted_gate = Some(gate);
             }
+            std::thread::scope(|scope| {
+                let listener = if let (Some(lfd), Some(trigger)) = (listener_fd, active_fork_trigger) {
+                    let command_ref = command.as_ref();
+                    let watcher_ref = watcher.as_ref();
+                    let env_id = id.as_str();
+                    let exec_identity = context.execution_identity.clone();
+                    Some(
+                        crate::runtime::process::seccomp_notify::ScopedExecNotifyListener::spawn(
+                            scope,
+                            lfd,
+                            trigger,
+                            move |_, _| {
+                                use crate::runtime::process::seccomp_notify::TriggerBarrierOutcome;
+                                // Exact 5-step quiesced lazy-fork barrier:
+                                // 1. Freeze cgroup with 70ms fail-open timeout.
+                                if self
+                                    .process
+                                    .freeze_with_timeout(env_id, std::time::Duration::from_millis(70))
+                                    .is_err()
+                                {
+                                    return TriggerBarrierOutcome::AbortedFailOpen;
+                                }
+                                // 2. Rotate write epoch while frozen=1.
+                                if let Some(cmd) = command_ref {
+                                    let _ = cmd.rotate_write_epoch();
+                                }
+                                if let Some(w) = watcher_ref {
+                                    if let Ok(mut guard) = w.lock() {
+                                        guard.rotate_write_epoch();
+                                    }
+                                }
+                                // 3. Fork quiescent OverlayFS snapshot S_snap.
+                                let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+                                let forked_env_id = format!("{env_id}-lazy-{token}");
+                                let scopes = self
+                                    .lock()
+                                    .ok()
+                                    .and_then(|s| s.environments.get(env_id).map(|e| e.scopes.clone()))
+                                    .unwrap_or_default();
+                                let forked = self.fork(env_id, &forked_env_id, &scopes).is_ok();
+                                // 4. Thaw environment (kernel restarts execve via -ERESTARTSYS -> notif #2).
+                                let _ = self.process.thaw(env_id);
+                                // 5. Emit ForkPointReached asynchronously.
+                                if forked {
+                                    if let (Some(identity), Ok(guard)) =
+                                        (exec_identity.clone(), self.fork_point_sink.lock())
+                                    {
+                                        if let Some(sink) = guard.as_ref() {
+                                            sink(
+                                                env_id.to_owned(),
+                                                crate::protocol::contract::EventPayload::ForkPointReached {
+                                                    identity,
+                                                    forked_env_id,
+                                                },
+                                            );
+                                        }
+                                    }
+                                }
+                                TriggerBarrierOutcome::Forked
+                            },
+                        )
+                        .map_err(io_error)?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(gate) = admitted_gate {
+                    gate.release()?;
+                }
+                socket
+                    .set_read_timeout(Some(std::time::Duration::from_millis(50)))
+                    .map_err(io_error)?;
+                let op_result = if command.is_some() || network.is_some() {
+                    crate::runtime::execution_wire::operation_result_with_output(
+                        &socket,
+                        &socket,
+                        cancel,
+                        |event| {
+                            buffered.push(event);
+                            Ok(())
+                        },
+                    )
+                } else {
+                    crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
+                };
+                // Red line: on cancel/error, kill command cgroup FIRST so any racing NOTIF_RECV returns ENOENT.
+                if let Some(listener) = listener {
+                    if op_result.is_err() || cancel.is_cancelled() {
+                        if let Some(path) = &command_path {
+                            let _ = crate::runtime::process::cgroup::kill(path);
+                        }
+                    }
+                    listener.stop();
+                }
+                op_result
+            })
         })();
         let finalize = |rejected| {
             if let Some(command) = command {
@@ -592,9 +697,12 @@ impl FilesystemBackend {
             });
         }
         if let Some(watcher) = watcher {
-            let writes = watcher.lock().map_err(error)?.finish();
+            let (writes, post_fork) = watcher.lock().map_err(error)?.finish_epochs();
             if let Ok(message) = &mut result {
                 message.meta["action_writes"] = serde_json::json!(writes);
+                if let Some(post) = post_fork {
+                    message.meta["action_writes_post_fork"] = serde_json::json!(post);
+                }
             }
         }
         if bpf.is_none() && operation == "exec" && record_reads {

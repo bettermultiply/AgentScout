@@ -6,6 +6,74 @@ use std::time::{Duration, Instant};
 
 use crate::runtime::backend::{BackendError, CancelHandle};
 
+pub struct GoGate {
+    host: UnixStream,
+}
+
+impl GoGate {
+    pub fn release(self) -> Result<(), BackendError> {
+        (&self.host)
+            .write_all(&[1])
+            .map_err(|error| BackendError::new(error.to_string()))
+    }
+}
+
+pub(super) fn admit_with_listener(
+    socket: &UnixStream,
+    path: &Path,
+    cancel: &CancelHandle,
+    expect_listener: bool,
+    register: impl FnOnce() -> io::Result<()>,
+) -> Result<(Option<std::os::fd::OwnedFd>, GoGate), BackendError> {
+    let io_error = |error: io::Error| BackendError::new(error.to_string());
+    socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(io_error)?;
+    let mut ready = [0];
+    (&*socket).read_exact(&mut ready).map_err(io_error)?;
+    if ready != [1] {
+        return Err(BackendError::new("invalid command admission readiness"));
+    }
+    let (host, holder) = UnixStream::pair().map_err(io_error)?;
+    enable(&host).map_err(io_error)?;
+    host.set_read_timeout(Some(Duration::from_millis(20))).map_err(io_error)?;
+    crate::runtime::holder_control::send(socket, &holder).map_err(io_error)?;
+    drop(holder);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let child = loop {
+        if cancel.is_cancelled() {
+            return Err(BackendError::interrupted());
+        }
+        match pid(&host) {
+            Ok(pid) => break pid,
+            Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                && Instant::now() < deadline => continue,
+            Err(error) => return Err(io_error(error)),
+        }
+    };
+    std::fs::write(path.join("cgroup.procs"), child.to_string()).map_err(io_error)?;
+    register().map_err(io_error)?;
+    let listener_fd = if expect_listener {
+        let fd = loop {
+            if cancel.is_cancelled() {
+                return Err(BackendError::interrupted());
+            }
+            match super::seccomp_notify::recv_fd(host.as_raw_fd()) {
+                Ok(fd) => break fd,
+                Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                    && Instant::now() < deadline => continue,
+                Err(error) => return Err(io_error(error)),
+            }
+        };
+        Some(fd)
+    } else {
+        None
+    };
+    if cancel.is_cancelled() {
+        return Err(BackendError::interrupted());
+    }
+    Ok((listener_fd, GoGate { host }))
+}
+
+#[allow(dead_code)]
 pub(super) fn admit(
     socket: &UnixStream,
     path: &Path,
@@ -97,6 +165,40 @@ pub fn pid(socket: &UnixStream) -> io::Result<u32> {
         io::ErrorKind::InvalidData,
         "missing command process credentials",
     ))
+}
+
+/// Called from pre_exec, after the holder has consumed the full request.
+pub fn await_admission_with_exec_notify(fd: libc::c_int, install_notify: bool) -> io::Result<()> {
+    let mut byte = 1_u8;
+    loop {
+        let status = unsafe { libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_NOSIGNAL) };
+        if status == 1 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
+    if install_notify {
+        let lfd = super::seccomp_notify::install_exec_notify_filter()?;
+        let sent = super::seccomp_notify::send_fd_raw(fd, lfd);
+        unsafe { libc::close(lfd) };
+        sent?;
+    }
+    loop {
+        let status = unsafe { libc::read(fd, (&raw mut byte).cast(), 1) };
+        if status == 1 && byte == 1 {
+            return Ok(());
+        }
+        if status >= 0 {
+            return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EINTR) {
+            return Err(error);
+        }
+    }
 }
 
 /// Called from pre_exec, after the holder has consumed the full request.

@@ -1,5 +1,6 @@
 pub(crate) mod cgroup;
 pub mod handshake;
+pub mod seccomp_notify;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -178,6 +179,16 @@ impl ProcessCgroupManager {
         register: impl FnOnce() -> io::Result<()>,
     ) -> Result<(), crate::runtime::backend::BackendError> {
         handshake::admit(socket, path, cancel, register)
+    }
+
+    pub(crate) fn admit_with_listener(
+        socket: &std::os::unix::net::UnixStream,
+        path: &Path,
+        cancel: &crate::runtime::backend::CancelHandle,
+        expect_listener: bool,
+        register: impl FnOnce() -> io::Result<()>,
+    ) -> Result<(Option<std::os::fd::OwnedFd>, handshake::GoGate), crate::runtime::backend::BackendError> {
+        handshake::admit_with_listener(socket, path, cancel, expect_listener, register)
     }
 }
 

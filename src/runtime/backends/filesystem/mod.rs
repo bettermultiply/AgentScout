@@ -45,6 +45,7 @@ mod util;
 
 pub use config::{FilesystemConfig, FilesystemMechanism, ForkCost};
 pub use intercept::{FirstWriteSignal, FirstWriteSink};
+pub type ForkPointSink = Arc<dyn Fn(String, crate::protocol::contract::EventPayload) + Send + Sync>;
 use copy::*;
 use layer::*;
 use merge::*;
@@ -81,6 +82,7 @@ pub struct FilesystemBackend {
     delete_worker: Arc<DeleteWorker>,
     compactions: Arc<compact::CompactionManager>,
     intercept_policies: Arc<Mutex<HashMap<String, (u64, crate::protocol::contract::DomainEffectRules)>>>,
+    fork_point_sink: Mutex<Option<ForkPointSink>>,
 }
 
 impl FilesystemBackend {
@@ -150,6 +152,7 @@ impl FilesystemBackend {
             delete_worker: Arc::new(DeleteWorker::new(&config, false, false)),
             compactions: Arc::new(compact::CompactionManager::new()),
             intercept_policies: Arc::default(),
+            fork_point_sink: Mutex::default(),
         };
         let overlay_ok = probe.probe_overlay();
         let (btrfs_ok, fast_delete) = if overlay_ok && !config.force_overlay {
@@ -223,6 +226,7 @@ impl FilesystemBackend {
             delete_worker,
             compactions: Arc::new(compact::CompactionManager::new()),
             intercept_policies: Arc::default(),
+            fork_point_sink: Mutex::default(),
         };
         fs::create_dir_all(backend.environments_root()).map_err(error)?;
         fs::create_dir_all(backend.snapshots_root()).map_err(error)?;
@@ -247,6 +251,12 @@ impl FilesystemBackend {
 
     pub fn set_first_write_sink(&self, sink: Option<FirstWriteSink>) {
         if let Some(instance) = &self.process.intercept { instance.set_sink(sink); }
+    }
+
+    pub fn set_fork_point_sink(&self, sink: Option<ForkPointSink>) {
+        if let Ok(mut guard) = self.fork_point_sink.lock() {
+            *guard = sink;
+        }
     }
 
     fn fs_intercept(&self) -> bool {

@@ -114,6 +114,23 @@ impl BaseRuntime {
                     });
                 }
             })));
+            let runtime = Arc::downgrade(self);
+            self.set_fork_point_sink(Some(Arc::new(move |environment_id, payload| {
+                if let Some(runtime) = runtime.upgrade() {
+                    if let crate::protocol::contract::EventPayload::ForkPointReached {
+                        ref forked_env_id,
+                        ..
+                    } = payload
+                    {
+                        runtime.register_mid_action_fork(&environment_id, forked_env_id);
+                    }
+                    runtime.route_event(Event {
+                        environment_id,
+                        request_id: None,
+                        payload,
+                    });
+                }
+            })));
         });
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let mut sessions = self.sessions.lock().unwrap();
@@ -1009,6 +1026,31 @@ impl BaseRuntime {
     pub(super) fn set_first_write_sink(&self, sink: Option<super::backends::filesystem::FirstWriteSink>) {
         for connection in &self.connections {
             connection.backend.set_first_write_sink(sink.clone());
+        }
+    }
+
+    pub(super) fn set_fork_point_sink(&self, sink: Option<super::backends::filesystem::ForkPointSink>) {
+        for connection in &self.connections {
+            connection.backend.set_fork_point_sink(sink.clone());
+        }
+    }
+
+    fn register_mid_action_fork(&self, parent_env_id: &str, forked_env_id: &str) {
+        let owner = {
+            let mut sessions = self.sessions.lock().unwrap();
+            let owner = sessions.owners.get(parent_env_id).copied();
+            if let Some(id) = owner {
+                sessions.owners.insert(forked_env_id.to_owned(), id);
+                if let Some(session) = sessions.active.get_mut(&id) {
+                    session.environments.push(forked_env_id.to_owned());
+                }
+            }
+            owner
+        };
+        let _ = owner;
+        let _ = self.eec.fork(Some(parent_env_id), forked_env_id);
+        if let Some(participants) = self.participants_for(parent_env_id) {
+            let _ = self.record_participants(forked_env_id, &participants);
         }
     }
 
