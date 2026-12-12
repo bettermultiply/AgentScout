@@ -106,24 +106,18 @@ def match(
     return ap.Match.incompatible()
 
 
-def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+def dispose(candidates: list[ap.DisposeCandidate], authority_outcome: Any) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
-    winner_id: str | None = None
+    promoted = False
     for cand in candidates:
-        if cand.proposal.label == 'verification_pass' and cand.resolution == 'accepted' and winner_id is None:
-            winner_id = cand.branch_id
-            dispositions[cand.branch_id] = ap.Promote()
-    for cand in candidates:
-        if cand.branch_id in dispositions:
-            continue
-        if cand.resolution == 'indeterminate':
+        if cand.resolution in ('extent_reached', 'indeterminate') and authority_outcome is None:
             dispositions[cand.branch_id] = ap.Wait()
-            continue
-        if cand.proposal.label == 'expected_test_failure' and cand.resolution == 'accepted':
-            salvageable = cand.match.salvageable_results if cand.match is not None else ()
-            safe = [r for r in salvageable if not cand.conflicts_with_writer(r.id, winner_id)]
-            if safe:
-                dispositions[cand.branch_id] = ap.Salvage(results=safe)
-                continue
-        dispositions[cand.branch_id] = ap.Discard()
+        elif cand.proposal.label == 'verification_pass' and cand.resolution == 'accepted' and not promoted:
+            promoted = True
+            dispositions[cand.branch_id] = ap.Promote()
+        elif cand.proposal.label == 'expected_test_failure' and cand.resolution == 'accepted':
+            results = cand.match.salvageable_results if cand.match is not None else ()
+            dispositions[cand.branch_id] = ap.Salvage(results=results) if results else ap.Discard()
+        else:
+            dispositions[cand.branch_id] = ap.Discard()
     return ap.Dispose(dispositions)
