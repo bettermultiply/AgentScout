@@ -20,6 +20,7 @@ use crate::runtime::launch_plan::{LaunchFragment, MountEntry};
 mod action_writes;
 mod backend_impl;
 mod btrfs;
+mod compact;
 mod config;
 mod copy;
 mod execution;
@@ -74,10 +75,11 @@ pub struct FilesystemBackend {
     snapshot_copies: bool,
     reflink_available: bool,
     usable: bool,
-    state: Mutex<BackendState>,
+    state: Arc<Mutex<BackendState>>,
     overlay_targets: Mutex<Option<Vec<PathBuf>>>,
     next_token: AtomicU64,
     delete_worker: Arc<DeleteWorker>,
+    compactions: Arc<compact::CompactionManager>,
     intercept_policies: Arc<Mutex<HashMap<String, (u64, crate::protocol::contract::DomainEffectRules)>>>,
 }
 
@@ -138,14 +140,15 @@ impl FilesystemBackend {
             snapshot_copies: false,
             reflink_available: false,
             usable: false,
-            state: Mutex::new(BackendState {
+            state: Arc::new(Mutex::new(BackendState {
                 environments: HashMap::new(),
                 snapshots: HashMap::new(),
                 operations: BTreeMap::new(),
-            }),
+            })),
             overlay_targets: Mutex::new(None),
             next_token: AtomicU64::new(1),
             delete_worker: Arc::new(DeleteWorker::new(&config, false, false)),
+            compactions: Arc::new(compact::CompactionManager::new()),
             intercept_policies: Arc::default(),
         };
         let overlay_ok = probe.probe_overlay();
@@ -210,14 +213,15 @@ impl FilesystemBackend {
             snapshot_copies,
             reflink_available,
             usable: overlay_ok,
-            state: Mutex::new(BackendState {
+            state: Arc::new(Mutex::new(BackendState {
                 environments: HashMap::new(),
                 snapshots: HashMap::new(),
                 operations: BTreeMap::new(),
-            }),
+            })),
             overlay_targets: Mutex::new(None),
             next_token: AtomicU64::new(1),
             delete_worker,
+            compactions: Arc::new(compact::CompactionManager::new()),
             intercept_policies: Arc::default(),
         };
         fs::create_dir_all(backend.environments_root()).map_err(error)?;
@@ -488,6 +492,7 @@ impl Drop for FilesystemBackend {
         }
         self.process.stop_all();
         starts.clear();
+        self.compactions.wait_all();
         self.delete_worker.shutdown();
     }
 }

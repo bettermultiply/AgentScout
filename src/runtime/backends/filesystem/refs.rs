@@ -230,6 +230,7 @@ impl FilesystemBackend {
                 ));
             }
         }
+        tokens.extend(self.compactions.pinned_tokens(&path_to_id));
         // Count lower references only from reachable snapshots so dead chains can be reclaimed.
         let mut pending: Vec<String> = tokens.iter().map(|(id, _)| id.clone()).collect();
         let mut visited = BTreeSet::new();

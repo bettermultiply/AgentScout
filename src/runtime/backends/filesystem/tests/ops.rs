@@ -1249,3 +1249,77 @@ fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
 }
+
+#[test]
+fn mark_on_copy_backend_rotates_upper_and_compacts_layers() {
+    use compact::COMPACT_SOFT_DEPTH;
+
+    let root = temp();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let mut backend = layout_backend(root.path(), &workspace, 0);
+    backend.fork_cost = ForkCost::Copy;
+    backend.reflink_available = false;
+    let authority = BackendContext::new("authority");
+    backend.establish(&authority).unwrap();
+    let launch = crate::protocol::contract::AgentLaunch {
+        command: "/bin/true".into(),
+        args: Vec::new(),
+        cwd: workspace.clone(),
+        log: root.path().join("holder.log"),
+        instance_id: None,
+        env: BTreeMap::new(),
+    };
+    backend.start_holder(&authority, &launch).unwrap();
+
+    let rounds = COMPACT_SOFT_DEPTH + 4;
+    for round in 0..rounds {
+        let write_cmd = serde_json::json!({
+            "command": format!("printf 'v{round}' > step-{round}.txt")
+        });
+        let wrote = backend
+            .execute_environment_operation(&authority, "exec", &write_cmd.into(), &CancelHandle::default())
+            .unwrap();
+        assert_eq!(wrote.meta["exit_code"], 0);
+
+        let mark_id = format!("chance-{round}");
+        assert!(backend.mark_environment(&authority, &mark_id).unwrap());
+
+        let file = workspace.join(format!("step-{round}.txt"));
+        let mount = mount_for(&backend, "authority", &file);
+        assert!(upper_is_empty(&mount.upper), "round {round} should rotate upper");
+
+        let child = format!("child-{round}");
+        backend.fork_from_base("authority", &child, &mark_id).unwrap();
+        let child_mount = mount_for(&backend, &child, &file);
+        assert!(
+            resolve_path_in_environment(&child_mount, &format!("step-{round}.txt"))
+                .unwrap()
+                .is_some()
+        );
+        backend.terminate(&BackendContext::new(&child)).unwrap();
+        backend.discard(&child, &[]).unwrap();
+        backend.release_mark(&authority, &mark_id).unwrap();
+        if round == COMPACT_SOFT_DEPTH {
+            backend.compactions.wait_all();
+        }
+    }
+
+    let final_mount = mount_for(&backend, "authority", &workspace.join("step-0.txt"));
+    assert!(
+        final_mount.lower.len() < rounds,
+        "expected background compaction to shrink lower stack below {rounds}, got {}",
+        final_mount.lower.len()
+    );
+    let verify_cmd = serde_json::json!({
+        "command": format!(
+            "for i in $(seq 0 {}); do test \"$(cat step-$i.txt)\" = \"v$i\" || exit 1; done",
+            rounds - 1
+        )
+    });
+    let verified = backend
+        .execute_environment_operation(&authority, "exec", &verify_cmd.into(), &CancelHandle::default())
+        .unwrap();
+    assert_eq!(verified.meta["exit_code"], 0);
+    backend.terminate(&authority).unwrap();
+}
