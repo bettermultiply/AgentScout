@@ -50,7 +50,8 @@ export function runtimePath(branch: Branch, path: string) {
 }
 
 export async function operation(branch: Branch, name: string, args: unknown, signal?: AbortSignal,
-    output?: (value: { stream: 'stdout' | 'stderr'; bytes: Buffer }) => void) {
+    output?: (value: { stream: 'stdout' | 'stderr'; bytes: Buffer }) => void,
+    recordSubcommands = false) {
     const scope = actionScope.getStore();
     if (scope?.branch !== branch.id && gate?.has(branch.id, 'acceptance')) {
         await gate.waitUntilClear(branch.id, signal, undefined, NON_ACCEPTANCE_GATES);
@@ -66,10 +67,30 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
     let reads: Partial<ActionReads> | undefined;
     let accesses: ActionNetAccesses | undefined;
     try {
-        const result = await execute() as { action_writes?: Partial<ActionWrites>; action_reads?: Partial<ActionReads>; action_net_accesses?: ActionNetAccesses } | undefined;
+        const result = await execute() as {
+            action_writes?: Partial<ActionWrites>;
+            action_reads?: Partial<ActionReads>;
+            action_net_accesses?: ActionNetAccesses;
+            subcommands?: unknown[];
+            subcommands_truncated?: boolean;
+        } | undefined;
         writes = result?.action_writes;
         reads = result?.action_reads;
         accesses = result?.action_net_accesses;
+        if (recordSubcommands && (result?.subcommands !== undefined || result?.subcommands_truncated)) {
+            const previous = executionEvidence.get(branch.id, scope.action);
+            const priorResult = previous?.result && typeof previous.result === 'object' && !Array.isArray(previous.result)
+                ? previous.result as Record<string, unknown>
+                : {};
+            executionEvidence.set(branch.id, scope.action, {
+                ...previous,
+                result: {
+                    ...priorResult,
+                    ...(result.subcommands !== undefined ? { subcommands: result.subcommands } : {}),
+                    ...(result.subcommands_truncated ? { subcommands_truncated: true } : {}),
+                },
+            });
+        }
         return result;
     } catch (error) {
         accesses = (error as { action_net_accesses?: ActionNetAccesses } | undefined)?.action_net_accesses;
