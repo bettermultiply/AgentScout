@@ -1,7 +1,8 @@
 from collections.abc import Mapping
 from typing import Any
 
-from .verification import verification_stage_index
+from .shell_split import split_pipeline_stages
+from .verification import covers_verification, stage_exit_code, verification_stage_index
 
 _OUTCOME_MAP = {
     'pass': ('pass',),
@@ -32,8 +33,29 @@ def _is_scratch_write(path: str) -> bool:
     )
 
 
-def predict_outcomes_by_edits(history, action_writes=None) -> tuple[str, ...]:
-    """Return ('pass', 'fail') if any non-scratch write happened since the last verification."""
+def _verification_stage(command: str | None) -> str | None:
+    if not isinstance(command, str) or not command.strip():
+        return None
+    idx = verification_stage_index(command)
+    if idx is None:
+        return None
+    stages = split_pipeline_stages(command)
+    return stages[idx].strip() if stages and 0 <= idx < len(stages) else command
+
+
+def _verification_passed(entry: Any, command: str) -> bool:
+    if _status_str(entry) != 'succeeded':
+        return False
+    outcome = _get(entry, 'result') or _get(entry, 'outcome')
+    if isinstance(outcome, Mapping):
+        code = stage_exit_code(command, outcome)
+        if code is not None:
+            return code == 0
+    return True
+
+
+def predict_outcomes_by_edits(history, action_writes=None, *, command: str | None = None) -> tuple[str, ...]:
+    """Return ('pass', 'fail') if any non-scratch write happened since the last passing covering verification."""
     by_action = _get(action_writes, 'by_action') or ()
     writes_by_action = {}
     for item in by_action:
@@ -41,14 +63,17 @@ def predict_outcomes_by_edits(history, action_writes=None) -> tuple[str, ...]:
         if aid:
             writes_by_action[aid] = (_get(item, 'paths') or (), bool(_get(item, 'truncated')))
 
+    target_stage = _verification_stage(command)
     for entry in reversed(history or ()):
         tool = _get(entry, 'tool_name')
         status = _status_str(entry)
         args = _get(entry, 'arguments') or {}
         if tool == 'bash' and status in ('succeeded', 'failed'):
-            command = args.get('command')
-            if verification_stage_index(command) is not None:
-                return ('pass',)
+            prev_cmd = args.get('command')
+            prev_stage = _verification_stage(prev_cmd)
+            if prev_stage is not None and _verification_passed(entry, prev_cmd):
+                if target_stage is None or covers_verification(prev_stage, target_stage):
+                    return ('pass',)
         action_id = _get(entry, 'action_id')
         record = writes_by_action.get(action_id)
         if record is not None:

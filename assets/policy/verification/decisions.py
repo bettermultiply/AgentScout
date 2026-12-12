@@ -36,7 +36,7 @@ def predict(
             model_spec=policy_config['predictor_model'],
         )
     else:
-        outcomes = predict_outcomes_by_edits(history, action_writes)
+        outcomes = predict_outcomes_by_edits(history, action_writes, command=command)
 
     source = 'fast_model' if mode == 'model' else 'rule'
     on_failure = policy_config['on_failure']
