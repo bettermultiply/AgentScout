@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.freshness import FRESH, evaluate_freshness
 
 TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
@@ -187,26 +186,16 @@ def _effect_class(entry: ap.ToolRecord, writes_by_action: Mapping[str, ap.Action
 def _safe_actions(
     results: Sequence[ap.ToolRecord],
     candidate: ap.CandidateFacts,
-    action_reads: ap.ActionReads,
     action_writes: ap.ActionWrites,
-    authority_suffix: ap.AuthoritySuffix,
-    unchanged_overlaps: ap.UnchangedOverlaps,
+    action_freshness: ap.ActionFreshness,
 ) -> list[ap.ToolRecord]:
     consumed = set(candidate.reused_source_actions) | set(candidate.yielded_action_ids)
     actions = [e for e in results if e.kind == 'tool_execution' and e.action_id]
     writes_by_action = {r.action_id: r for r in action_writes.by_action}
-    report = evaluate_freshness(
-        actions,
-        action_reads=action_reads,
-        authority_suffix=authority_suffix,
-        action_writes=action_writes,
-        unchanged_overlaps=unchanged_overlaps,
-    )
-    statuses = report.statuses if report.available else {e.action_id: FRESH for e in actions}
     return [
         entry for entry in actions
         if entry.action_id not in consumed
-        and statuses.get(entry.action_id) == FRESH
+        and (not action_freshness.available or action_freshness.is_fresh(entry.action_id))
         and _observation_usable(entry)
         and _effect_class(entry, writes_by_action) in ('read', 'cache')
     ]
@@ -240,13 +229,11 @@ def match_runahead(
     candidate: ap.CandidateFacts,
     authority: ap.CandidateFacts,
     candidate_results: Sequence[ap.ToolRecord],
-    action_reads: ap.ActionReads,
     action_writes: ap.ActionWrites,
-    authority_suffix: ap.AuthoritySuffix,
-    unchanged_overlaps: ap.UnchangedOverlaps,
+    action_freshness: ap.ActionFreshness,
 ) -> ap.Match:
     safe = _safe_actions(
-        candidate_results, candidate, action_reads, action_writes, authority_suffix, unchanged_overlaps
+        candidate_results, candidate, action_writes, action_freshness
     )
     if candidate.yielded:
         pairs = _available_reuse(authority.tool_calls, authority.claimed_targets, safe) if candidate.tool_reuse_eligible else []
@@ -270,14 +257,12 @@ def match_runahead(
 def _dispose_one(
     entry: ap.DisposeCandidate,
     authority_outcome: Any,
-    authority_suffix: ap.AuthoritySuffix,
-    reads: ap.ActionReads,
     writes: ap.ActionWrites,
-    overlaps: ap.UnchangedOverlaps,
+    freshness: ap.ActionFreshness,
     policy_config: Mapping[str, Any],
 ) -> ap.Disposition:
     cand = entry.candidate
-    safe = _safe_actions(entry.candidate_results, cand, reads, writes, authority_suffix, overlaps)
+    safe = _safe_actions(entry.candidate_results, cand, writes, freshness)
     promotable = not cand.yielded
     eligible = cand.tool_reuse_eligible
     if entry.resolution == 'extent_reached':
@@ -322,10 +307,8 @@ def _dispose_one(
 def dispose_runahead(
     candidates: list[ap.DisposeCandidate],
     authority_outcome: Any,
-    authority_suffix: ap.AuthoritySuffix,
-    action_reads: ap.PerBranch[ap.ActionReads],
     action_writes: ap.PerBranch[ap.ActionWrites],
-    unchanged_overlaps: ap.PerBranch[ap.UnchangedOverlaps],
+    action_freshness: ap.PerBranch[ap.ActionFreshness],
     policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
     by_branch: dict[str, ap.Disposition] = {}
@@ -334,10 +317,8 @@ def dispose_runahead(
         disp = _dispose_one(
             entry,
             authority_outcome,
-            authority_suffix,
-            action_reads[entry.branch_id],
             action_writes[entry.branch_id],
-            unchanged_overlaps[entry.branch_id],
+            action_freshness[entry.branch_id],
             policy_config,
         )
         if isinstance(disp, ap.Salvage):

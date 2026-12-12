@@ -10,7 +10,7 @@ import type { CommandDescriptor } from '@deepseek-ai/dsh-commands';
 import type {} from '@deepseek-ai/dsh-user-approval';
 import type {} from '@deepseek-ai/dsh-session-persistence';
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
-import { createHost, type ProductDriver, type ToolReuseMapping } from '../core/index.ts';
+import { createHost, pendingSiblingCalls, runTurnContinuation, type ProductDriver, type ToolReuseMapping } from '../core/index.ts';
 import { recordPolicyModelUsage } from '../core/telemetry.ts';
 import type { ExecutionAccess } from '../core/asc-proxy.ts';
 import { dshModules } from './installation.ts';
@@ -60,7 +60,7 @@ const { SessionId, SessionSeq, SessionLogOffset, buildForkSeed } = sessions;
 const profile = 'ascout';
 const environment = loadLayeredEnv('dsh');
 initProfile(resolveProfileDir(profile), ['@deepseek-ai/dsh-base']);
-const overlay = executionProfile(ascProxy, taskId, modules, host.toolContext);
+const overlay = executionProfile(ascProxy, taskId, modules, host.toolContext, access.gate);
 type Profile = { ctx: Context; shutdown: { shutdown(code: number): Promise<void> } };
 const { ctx, shutdown }: Profile = await runProfile({ environment, profile, patchFiles: [overlay.path], args: [] })
     .catch((error: unknown) => { overlay.dispose(); throw error; });
@@ -69,6 +69,7 @@ const persistence = ctx.get('sessionPersistence')!;
 const branches = new Map<string, LiveBranch>();
 const bySession = new Map<string, LiveBranch>();
 const setups = new Map<string, AbortController>();
+const continuations = new Map<string, AbortController>();
 const cancelled = new Set<string>();
 const yieldCandidates = new Map<string, string>();
 const partialDeliveries = new Map<string, PartialDelivery[]>();
@@ -261,23 +262,6 @@ async function started(branch: LiveBranch) {
     for (const message of ['branch_created', 'branch_started', 'branch_ready']) await emit(branch.id, message);
 }
 
-function resultFor(agent: Agent, call: ToolCallBlock, signal: AbortSignal): Promise<ToolResult> {
-    signal.throwIfAborted();
-    const matches = (event: SessionEvent): event is ToolResult => event.type === 'tool/result' && event.data.message.source.callId === call.id;
-    const result = agent.session.snapshotEvents().findLast(matches);
-    if (result) return Promise.resolve(result);
-    return new Promise((resolve, reject) => {
-        const cleanup = () => { off(); signal.removeEventListener('abort', abort); };
-        const abort = () => { cleanup(); reject(signal.reason); };
-        const off = ctx.on('session/event', (session, event) => {
-            if (session !== agent.session) return;
-            if (matches(event)) { cleanup(); resolve(event); }
-            else if (event.type === 'turn/end') { cleanup(); reject(Error('Parent turn ended before its sibling tool result')); }
-        });
-        signal.addEventListener('abort', abort, { once: true });
-    });
-}
-
 function predictedResult(prediction: unknown): { content: ContentBlock[]; isError: boolean } {
     const body = prediction as { content?: unknown; isError?: boolean } | null;
     const raw = body?.content ?? (Array.isArray(prediction) ? prediction : [prediction]);
@@ -308,26 +292,46 @@ async function startCandidate(command: Command) {
         })) : undefined;
         if (prediction?.kind === 'predicted_tool_calls' && !predictedCalls?.length) throw Error('Missing predicted tool calls');
         const targetCallId = checkpoint.toolCallId ?? operation;
-        let deferredToolResult: { turn: number; step: number; callId: ToolCallBlock['id']; predicted: { content: ContentBlock[]; isError: boolean } } | undefined;
+        let continuation: {
+            turn: number;
+            step: number;
+            targetCall: ToolCallBlock;
+            predicted: { content: ContentBlock[]; isError: boolean };
+            hasRemainingSegments: boolean;
+            pendingSiblings: ToolCallBlock[];
+        } | undefined;
         if (prediction != null && !predictedCalls) {
             const assistant = log.findLast(event => event.type === 'assistant/message');
             if (!assistant) throw Error('Missing tool checkpoint');
             const calls = toolCalls(assistant.data.message.content);
-            if (!calls.some(call => call.id === targetCallId && call.name === command.tool_name)) throw Error('Invalid tool checkpoint');
-            const results = await Promise.all(calls.map(async call => {
-                if (log.some(event => event.type === 'tool/result' && event.seq > assistant.seq && event.data.message.source.callId === call.id)) return;
-                if (call.id !== targetCallId) return (await resultFor(agent, call, controller.signal)).data;
-                const result = predictedResult(prediction);
-                if (checkpoint.remainingSegments?.length) {
-                    deferredToolResult = { turn: assistant.data.turn, step: assistant.data.step, callId: call.id, predicted: result };
-                    return;
-                }
-                return { turn: assistant.data.turn, step: assistant.data.step, message: createToolResultMessage({
-                    ...result, callId: call.id, content: [...checkpoint.prefix?.content ?? [], ...result.content],
-                }) };
-            }));
-            for (const data of results) if (data) log.push({ type: 'tool/result', seq: SessionSeq(log.length),
-                time: Date.now(), data, surfaceOp: 'append' });
+            const targetCall = calls.find(call => call.id === targetCallId && call.name === command.tool_name);
+            if (!targetCall) throw Error('Invalid tool checkpoint');
+            const completedIds = new Set(
+                log.filter((event): event is ToolResult => event.type === 'tool/result' && event.seq > assistant.seq)
+                    .map(event => event.data.message.source.callId),
+            );
+            const pendingSiblings = pendingSiblingCalls(calls, targetCallId, call => call.id, completedIds);
+            const predicted = predictedResult(prediction);
+            const hasRemainingSegments = Boolean(checkpoint.remainingSegments?.length);
+            if (!hasRemainingSegments && pendingSiblings.length === 0) {
+                const data = {
+                    turn: assistant.data.turn,
+                    step: assistant.data.step,
+                    message: createToolResultMessage({
+                        ...predicted, callId: targetCall.id, content: [...checkpoint.prefix?.content ?? [], ...predicted.content],
+                    }),
+                };
+                log.push({ type: 'tool/result', seq: SessionSeq(log.length), time: Date.now(), data, surfaceOp: 'append' });
+            } else {
+                continuation = {
+                    turn: assistant.data.turn,
+                    step: assistant.data.step,
+                    targetCall,
+                    predicted,
+                    hasRemainingSegments,
+                    pendingSiblings,
+                };
+            }
         }
         const seed = buildForkSeed(log, SessionSeq(log.length - 1));
         const selection = agent.model.current()!;
@@ -335,32 +339,6 @@ async function startCandidate(command: Command) {
         const branch = await createBranch(command, { seed, inheritedEventCount: SessionLogOffset(log.length),
             agentOptions: selection, signal: controller.signal }, { continueStep: true,
             continuationAction: prediction == null ? operation : undefined, predictedCalls });
-        if (deferredToolResult && checkpoint.remainingSegments?.length) {
-            const initialContent = [...checkpoint.prefix?.content ?? [], ...deferredToolResult.predicted.content];
-            const finalResult = await boundaries.runCandidateSegments(
-                branch,
-                branch.handle.agent,
-                deferredToolResult.callId,
-                initialContent,
-                deferredToolResult.predicted.isError ? 1 : 0,
-                deferredToolResult.predicted.isError,
-                checkpoint.statePreamble ?? '',
-                checkpoint.remainingSegments,
-                checkpoint.bashArgs ?? {},
-                controller.signal,
-            );
-            const data = {
-                turn: deferredToolResult.turn,
-                step: deferredToolResult.step,
-                message: createToolResultMessage({
-                    content: finalResult.content,
-                    isError: finalResult.isError,
-                    callId: deferredToolResult.callId,
-                }),
-            };
-            const appended = branch.handle.agent.session.append({ type: 'tool/result', data, surfaceOp: 'append' });
-            log.push({ type: 'tool/result', seq: appended.seq, time: appended.time, data, surfaceOp: 'append' });
-        }
         if (options?.model || options?.thinking) {
             const next = modelSelection(options.model ?? `${selection.provider}/${selection.model}`,
                 options.thinking ?? selection.reasoningEffort);
@@ -368,12 +346,81 @@ async function startCandidate(command: Command) {
             if (!provider) throw Error(`dsh model unavailable: ${next.provider}/${next.model}`);
             branch.handle.agent.model.select({ ...next, provider });
         }
-        if (options?.candidate_guidance) appendNotification(branch, options.candidate_guidance);
+        if (!continuation && options?.candidate_guidance) appendNotification(branch, options.candidate_guidance);
         await started(branch);
         for (const event of log.slice(checkpoint.events.length)) if (event.type === 'tool/result') {
             await emit(id, 'transcript', { entry: event.data.message, session_entry_id: String(event.seq) });
         }
-        if (!controller.signal.aborted && !host.closing) branch.handle.agent.followup(placeholder);
+        if (continuation) {
+            const contController = new AbortController();
+            continuations.set(id, contController);
+            const cont = continuation;
+            host.track((async () => {
+                try {
+                    await runTurnContinuation<ToolCallBlock, Pick<ToolExecutionResult, 'content' | 'isError'>>({
+                        targetCall: cont.targetCall,
+                        hasRemainingSegments: cont.hasRemainingSegments,
+                        pendingSiblings: cont.pendingSiblings,
+                        signal: contController.signal,
+                        runRemainingSegments: cont.hasRemainingSegments ? async () => {
+                            const initialContent = [...checkpoint.prefix?.content ?? [], ...cont.predicted.content];
+                            return boundaries.runCandidateSegments(
+                                branch,
+                                branch.handle.agent,
+                                cont.targetCall.id,
+                                initialContent,
+                                cont.predicted.isError ? 1 : 0,
+                                cont.predicted.isError,
+                                checkpoint.statePreamble ?? '',
+                                checkpoint.remainingSegments!,
+                                checkpoint.bashArgs ?? {},
+                                contController.signal,
+                            );
+                        } : undefined,
+                        predictedResult: () => ({
+                            content: [...checkpoint.prefix?.content ?? [], ...cont.predicted.content],
+                            isError: cont.predicted.isError,
+                        }),
+                        runSiblingCall: async sibling => {
+                            const tools = ctx.get('tools')!;
+                            const batch = await tools.execute({
+                                agent: branch.handle.agent,
+                                signal: contController.signal,
+                                calls: [sibling],
+                            } as Parameters<typeof tools.execute>[0]);
+                            return batch.results[0].result;
+                        },
+                        recordResult: (call, result) => {
+                            branch.handle.agent.session.append({
+                                type: 'tool/result',
+                                data: {
+                                    turn: cont.turn,
+                                    step: cont.step,
+                                    message: createToolResultMessage({
+                                        content: result.content,
+                                        isError: result.isError,
+                                        callId: call.id,
+                                    }),
+                                },
+                                surfaceOp: 'append',
+                            });
+                        },
+                    });
+                    if (!contController.signal.aborted && !cancelled.has(id) && !host.closing) {
+                        if (options?.candidate_guidance) appendNotification(branch, options.candidate_guidance);
+                        branch.handle.agent.followup(placeholder);
+                    }
+                } catch (error) {
+                    if (!contController.signal.aborted && !cancelled.has(id) && !host.closing) {
+                        await emit(id, 'branch_failed', { reason: String(error instanceof Error ? error.message : error) });
+                    }
+                } finally {
+                    if (continuations.get(id) === contController) continuations.delete(id);
+                }
+            })());
+        } else if (!controller.signal.aborted && !host.closing) {
+            branch.handle.agent.followup(placeholder);
+        }
     } catch (error) {
         await closeBranch(id);
         await access.control({ command: 'cleanup', branch_id: id });
@@ -385,9 +432,11 @@ async function startCandidate(command: Command) {
 function cancelPending(id?: string, terminal = false) {
     if (id !== undefined && terminal) cancelled.add(id);
     for (const [branch, setup] of setups) if (id === undefined || id === branch) setup.abort();
+    for (const [branch, cont] of continuations) if (id === undefined || id === branch) cont.abort();
     for (const branch of branches.values()) if (id === undefined || id === branch.id) {
         branch.handle.agent.cancel({ kind: 'user' });
         access.actions.cancel(branch.id);
+        if (terminal) access.gate.clear(branch.id);
     }
     ui.cancel(id);
 }
@@ -396,6 +445,8 @@ async function closeBranch(id: string) {
     const branch = branches.get(id);
     if (!branch) return;
     cancelled.add(id);
+    continuations.get(id)?.abort();
+    continuations.delete(id);
     ui.cancel(id);
     try {
         await branch.handle.dispose();
@@ -432,11 +483,12 @@ const driver: ProductDriver = {
         signal.throwIfAborted();
         boundaries.bypassCalls.add(operation);
         try {
-            const batch = await ctx.get('tools')!.execute({
+            const tools = ctx.get('tools')!;
+            const batch = await tools.execute({
                 agent: branch.handle.agent,
                 signal,
                 calls: [{ id: operation as ToolCallBlock['id'], type: 'tool-call', name: toolName, arguments: JSON.stringify(args ?? {}) }],
-            } as Parameters<NonNullable<ReturnType<Context['get']<'tools'>>>['execute']>[0]);
+            } as Parameters<typeof tools.execute>[0]);
             signal.throwIfAborted();
             if (batch.results[0]?.result?.isError) throw Error('Host tool reported a replay error');
         } finally {

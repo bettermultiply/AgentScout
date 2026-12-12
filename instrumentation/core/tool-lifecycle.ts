@@ -366,3 +366,46 @@ export function createToolEvidenceTracker() {
         },
     };
 }
+
+export type TurnContinuationPlan<TCall, TResult> = {
+    targetCall: TCall;
+    hasRemainingSegments: boolean;
+    pendingSiblings: readonly TCall[];
+    runRemainingSegments?: () => Promise<TResult>;
+    predictedResult?: () => TResult;
+    runSiblingCall: (call: TCall) => Promise<TResult>;
+    recordResult: (call: TCall, result: TResult) => Promise<void> | void;
+    signal?: AbortSignal;
+};
+
+export function pendingSiblingCalls<TCall>(
+    calls: readonly TCall[],
+    targetId: string,
+    getId: (call: TCall) => string,
+    completedIds: ReadonlySet<string>,
+): TCall[] {
+    return calls.filter(call => {
+        const id = getId(call);
+        return id !== targetId && !completedIds.has(id);
+    });
+}
+
+export async function runTurnContinuation<TCall, TResult>(
+    plan: TurnContinuationPlan<TCall, TResult>,
+): Promise<void> {
+    if (plan.signal?.aborted) return;
+    if (plan.hasRemainingSegments) {
+        if (!plan.runRemainingSegments) throw Error('Missing runRemainingSegments for split turn continuation');
+        const targetResult = await plan.runRemainingSegments();
+        if (plan.signal?.aborted) return;
+        await plan.recordResult(plan.targetCall, targetResult);
+    } else if (plan.predictedResult) {
+        await plan.recordResult(plan.targetCall, plan.predictedResult());
+    }
+    for (const sibling of plan.pendingSiblings) {
+        if (plan.signal?.aborted) return;
+        const siblingResult = await plan.runSiblingCall(sibling);
+        if (plan.signal?.aborted) return;
+        await plan.recordResult(sibling, siblingResult);
+    }
+}

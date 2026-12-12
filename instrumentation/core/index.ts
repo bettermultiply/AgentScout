@@ -9,6 +9,8 @@ export {
     hasErrexit,
     mergeReusedContent,
     parseBashCapturedState,
+    pendingSiblingCalls,
+    runTurnContinuation,
     shouldSkipSegment,
     spliceSplitSegments,
     validateSplitSegments,
@@ -20,4 +22,5 @@ export {
     type ToolEvidence,
     type ToolExecutionRecord,
     type ToolReuseMapping,
+    type TurnContinuationPlan,
 } from './tool-lifecycle.ts';

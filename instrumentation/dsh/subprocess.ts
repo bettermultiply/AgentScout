@@ -12,6 +12,10 @@ const [{ SubprocessRuntime, SubprocessExecutableNotFoundError }, { OutputCollect
     modules.load(`${local}/output`) as Promise<typeof import('@deepseek-ai/dsh-subprocess-local/output')>,
 ]);
 const quote = (arg: string) => `'${arg.replaceAll("'", "'\\''")}'`;
+function unwrapBashCommand(argv: readonly string[]): string | undefined {
+    if (argv.length !== 3 || argv[1] !== '-c') return undefined;
+    return posix.basename(argv[0]) === 'bash' ? argv[2] : undefined;
+}
 
 function output(name: 'stdout' | 'stderr', mode: SubprocessOutputMode) {
     const pipe = mode === 'pipe' ? new PassThrough() : undefined;
@@ -75,12 +79,13 @@ export default class AscSubprocessRuntime extends SubprocessRuntime {
         signal.throwIfAborted();
         const streams = { stdout: output('stdout', spec.stdio.stdout), stderr: output('stderr', spec.stdio.stderr) };
         const env = spec.env && Object.fromEntries(Object.entries(spec.env).map(([name, value]) => [name, value ?? null]));
-        const command = `exec -- ${spec.argv.map(quote).join(' ')}`;
+        const bashScript = unwrapBashCommand(spec.argv);
+        const command = bashScript ?? `exec -- ${spec.argv.map(quote).join(' ')}`;
         let quiescent = false;
         const done: Promise<SubprocessOutcome> = operation(branch, 'exec', {
             command, cwd: runtimePath(branch, spec.cwd), env,
             input: typeof spec.stdio.stdin === 'object' ? Buffer.from(spec.stdio.stdin.data) : undefined,
-        }, signal, event => streams[event.stream]?.push(event.bytes)).then(({ exit_code, policy_denial }) => {
+        }, signal, event => streams[event.stream]?.push(event.bytes), bashScript !== undefined).then(({ exit_code, policy_denial }) => {
             quiescent = true;
             if (policy_denial) streams.stderr.push(Buffer.from(`\n${policy_denial}\n`));
             if (exit_code >= 0) return { exitCode: exit_code, signal: null };

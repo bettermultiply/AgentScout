@@ -112,12 +112,21 @@ pub(super) struct MidInferenceAdmitInput {
 pub(super) struct MatchWorkInput {
     matching: MatchInput,
     overlap_check: Option<OverlapCheck>,
+    freshness: Option<FreshnessInputs>,
 }
 
 pub(super) struct CohortDisposeInput {
     dispose: PolicyInput,
     candidates: Vec<CohortCandidateMeta>,
     overlap_checks: Vec<(usize, OverlapCheck)>,
+    freshness_checks: BTreeMap<usize, FreshnessInputs>,
+}
+
+pub(super) struct FreshnessInputs {
+    action_ids: Vec<String>,
+    action_reads: Value,
+    action_writes: Value,
+    authority_suffix: Value,
 }
 
 struct CohortCandidateMeta {
@@ -366,10 +375,20 @@ impl SpeculationCoordinator {
                         .and_then(|fs| fs.path_comparison)
                         .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
                 {
-                    input.matching.input.data["context"]["unchanged_overlaps"] = json!({
-                        "files": comp.unchanged_files,
-                        "dirs": comp.unchanged_dirs,
-                    });
+                    if input.matching.input.data["context"].get("unchanged_overlaps").is_some() {
+                        input.matching.input.data["context"]["unchanged_overlaps"] = json!({
+                            "files": comp.unchanged_files,
+                            "dirs": comp.unchanged_dirs,
+                        });
+                    }
+                    if let Some(freshness) = input.freshness.take() {
+                        input.matching.input.data["context"]["action_freshness"] =
+                            compute_action_freshness(
+                                &freshness,
+                                &comp.unchanged_files,
+                                &comp.unchanged_dirs,
+                            );
+                    }
                 }
                 self.perform_match(policy, engine, input.matching)
                     .map(ControlResult::Match)
@@ -390,10 +409,20 @@ impl SpeculationCoordinator {
                         .and_then(|fs| fs.path_comparison)
                         .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
                     {
-                        input.dispose.data["candidates"][idx]["unchanged_overlaps"] = json!({
-                            "files": comp.unchanged_files,
-                            "dirs": comp.unchanged_dirs,
-                        });
+                        if input.dispose.data["candidates"][idx].get("unchanged_overlaps").is_some() {
+                            input.dispose.data["candidates"][idx]["unchanged_overlaps"] = json!({
+                                "files": comp.unchanged_files,
+                                "dirs": comp.unchanged_dirs,
+                            });
+                        }
+                        if let Some(freshness) = input.freshness_checks.remove(&idx) {
+                            input.dispose.data["candidates"][idx]["action_freshness"] =
+                                compute_action_freshness(
+                                    &freshness,
+                                    &comp.unchanged_files,
+                                    &comp.unchanged_dirs,
+                                );
+                        }
                     }
                 }
                 self.perform_cohort_dispose(policy, engine, *input)
@@ -1573,6 +1602,25 @@ impl SpeculationCoordinator {
         match_ctx.insert("candidate".into(), candidate_facts);
         match_ctx.insert("sibling_candidate_count".into(), json!(sibling_candidate_count));
 
+        let want_freshness = policy
+            .active_context_fields(Decision::Match, rule_name)
+            .contains(&crate::control_plane::policy::ContextField::ActionFreshness);
+        let freshness_inputs = if want_freshness {
+            let candidate_results = super::context::extract_candidate_results(tree, candidate_id, parent);
+            let inputs = build_freshness_inputs(
+                branch,
+                &candidate_results,
+                super::context::extract_authority_suffix(tree, chance_id, parent, Some(candidate_id)),
+            );
+            match_ctx.insert(
+                "action_freshness".into(),
+                compute_action_freshness(&inputs, &[], &[]),
+            );
+            Some(inputs)
+        } else {
+            None
+        };
+
         let match_data = json!({
             "proposal": proposal_view,
             "evidence": evidence,
@@ -1600,12 +1648,14 @@ impl SpeculationCoordinator {
             rule_name,
             Decision::Match,
         );
+        let freshness = if overlap_check.is_some() { freshness_inputs } else { None };
         Ok(MatchWorkInput {
             matching: MatchInput {
                 input: PolicyInput::new(Decision::Match, parent, rule_name, match_data),
                 exact,
             },
             overlap_check,
+            freshness,
         })
     }
 
@@ -1699,6 +1749,7 @@ impl SpeculationCoordinator {
         let want_writes = active_fields.contains(&crate::control_plane::policy::ContextField::ActionWrites);
         let want_reads = active_fields.contains(&crate::control_plane::policy::ContextField::ActionReads);
         let want_overlaps = active_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
+        let want_freshness = active_fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness);
 
         let cohort_writes: Vec<(&str, &std::collections::BTreeSet<String>, bool)> = entries
             .iter()
@@ -1711,6 +1762,7 @@ impl SpeculationCoordinator {
         let mut candidates_json = Vec::with_capacity(entries.len());
         let mut candidates_meta = Vec::with_capacity(entries.len());
         let mut overlap_checks = Vec::new();
+        let mut freshness_checks = BTreeMap::new();
 
         for (idx, (candidate_id, explicit_resolution)) in entries.iter().enumerate() {
             let branch = tree.branch(candidate_id)?;
@@ -1800,6 +1852,7 @@ impl SpeculationCoordinator {
                         .push(writer_id.to_owned());
                 }
             }
+            let candidate_results = super::context::extract_candidate_results(tree, candidate_id, parent);
             let mut entry = json!({
                 "branch_id": candidate_id,
                 "operation_id": operation_id,
@@ -1809,7 +1862,7 @@ impl SpeculationCoordinator {
                 "yielded": branch.yielded,
                 "is_finished": is_finished,
                 "candidate": candidate_facts,
-                "candidate_results": super::context::extract_candidate_results(tree, candidate_id, parent),
+                "candidate_results": candidate_results,
                 "usage": branch.usage_totals,
                 "action_writer_conflicts": action_writer_conflicts,
             });
@@ -1819,9 +1872,22 @@ impl SpeculationCoordinator {
             if want_reads {
                 entry["action_reads"] = branch.progress.action_reads_json();
             }
+            let freshness_inputs = if want_freshness {
+                let inputs = build_freshness_inputs(
+                    branch,
+                    entry["candidate_results"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                    super::context::extract_authority_suffix(tree, Some(chance_id), parent, Some(candidate_id)),
+                );
+                entry["action_freshness"] = compute_action_freshness(&inputs, &[], &[]);
+                Some(inputs)
+            } else {
+                None
+            };
             if want_overlaps {
                 entry["unchanged_overlaps"] = json!({"files": [], "dirs": []});
-                if let Some(check) = build_overlap_check(
+            }
+            if (want_overlaps || want_freshness)
+                && let Some(check) = build_overlap_check(
                     policy,
                     tree,
                     branch,
@@ -1829,8 +1895,11 @@ impl SpeculationCoordinator {
                     Some(chance_id),
                     rule_name,
                     Decision::Dispose,
-                ) {
-                    overlap_checks.push((idx, check));
+                )
+            {
+                overlap_checks.push((idx, check));
+                if let Some(inputs) = freshness_inputs {
+                    freshness_checks.insert(idx, inputs);
                 }
             }
             candidates_json.push(entry);
@@ -1881,6 +1950,7 @@ impl SpeculationCoordinator {
             dispose,
             candidates: candidates_meta,
             overlap_checks,
+            freshness_checks,
         })
     }
 
@@ -1894,6 +1964,7 @@ impl SpeculationCoordinator {
             mut dispose,
             candidates,
             overlap_checks: _,
+            freshness_checks: _,
         } = input;
         let validation_started = Instant::now();
         let validated_at_ms = std::time::SystemTime::now()
@@ -2397,9 +2468,9 @@ fn build_overlap_check(
     rule_name: Option<&str>,
     decision: Decision,
 ) -> Option<OverlapCheck> {
-    if !policy
-        .active_context_fields(decision, rule_name)
-        .contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps)
+    let fields = policy.active_context_fields(decision, rule_name);
+    if !fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps)
+        && !fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness)
     {
         return None;
     }
@@ -2423,9 +2494,226 @@ fn build_overlap_check(
     })
 }
 
+fn build_freshness_inputs(
+    branch: &crate::control_plane::speculative_tree::BranchRecord,
+    candidate_results: &[Value],
+    authority_suffix: Value,
+) -> FreshnessInputs {
+    let action_ids = candidate_results
+        .iter()
+        .filter_map(|item| item.get("action_id").and_then(Value::as_str).map(str::to_owned))
+        .collect();
+    FreshnessInputs {
+        action_ids,
+        action_reads: branch.progress.action_reads_json(),
+        action_writes: branch.progress.action_writes_json(),
+        authority_suffix,
+    }
+}
+
+fn parent_dir_str(path: &str) -> Option<&str> {
+    let trimmed = path.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    std::path::Path::new(trimmed).parent().and_then(|p| p.to_str())
+}
+
+fn paths_overlap_set<'a>(
+    read_paths: &HashSet<&'a str>,
+    write_paths: &HashSet<&'a str>,
+) -> bool {
+    if read_paths.is_empty() || write_paths.is_empty() {
+        return false;
+    }
+    let mut prefixes = Vec::new();
+    for &path in read_paths {
+        if path.ends_with('/') {
+            prefixes.push(path);
+        } else if write_paths.contains(path) {
+            return true;
+        }
+    }
+    for prefix in prefixes {
+        if prefix == "/" {
+            return true;
+        }
+        let bare = &prefix[..prefix.len() - 1];
+        if write_paths.iter().any(|w| *w == bare || w.starts_with(prefix)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn dir_listings_overlap_set<'a>(
+    dir_listings: &HashSet<&'a str>,
+    write_paths: &HashSet<&'a str>,
+) -> bool {
+    if dir_listings.is_empty() || write_paths.is_empty() {
+        return false;
+    }
+    write_paths
+        .iter()
+        .any(|w| parent_dir_str(w).is_some_and(|parent| dir_listings.contains(parent)))
+}
+
+fn collect_str_set(value: Option<&Value>) -> HashSet<&str> {
+    value
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn index_by_action(section: &Value) -> std::collections::HashMap<&str, &Value> {
+    section
+        .get("by_action")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|rec| {
+                    let id = rec.get("action_id").and_then(Value::as_str)?;
+                    if id.is_empty() { None } else { Some((id, rec)) }
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn compute_action_freshness(
+    inputs: &FreshnessInputs,
+    unchanged_files: &[String],
+    unchanged_dirs: &[String],
+) -> Value {
+    let Some(authority_writes) = inputs.authority_suffix.get("action_writes").filter(|v| v.is_object()) else {
+        return json!({"available": false, "statuses": {}});
+    };
+    let auth_writes_paths = collect_str_set(authority_writes.get("paths"));
+    let auth_writes_truncated = authority_writes
+        .get("truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || inputs
+            .authority_suffix
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+    let unchanged_file_set: HashSet<&str> = unchanged_files.iter().map(String::as_str).collect();
+    let unchanged_dir_set: HashSet<&str> = unchanged_dirs.iter().map(String::as_str).collect();
+    let effective_auth_file_writes: HashSet<&str> = auth_writes_paths
+        .iter()
+        .copied()
+        .filter(|p| !unchanged_file_set.contains(p))
+        .collect();
+
+    let reads_by_action = index_by_action(&inputs.action_reads);
+    let writes_by_action = index_by_action(&inputs.action_writes);
+
+    let mut tainted_writes: HashSet<&str> = HashSet::new();
+    let mut tainted_writes_truncated = false;
+    let mut statuses: BTreeMap<String, &'static str> = BTreeMap::new();
+
+    for action_id in &inputs.action_ids {
+        if action_id.is_empty() {
+            continue;
+        }
+        let has_writes = auth_writes_truncated
+            || !auth_writes_paths.is_empty()
+            || tainted_writes_truncated
+            || !tainted_writes.is_empty();
+        if !has_writes {
+            statuses.insert(action_id.clone(), "fresh");
+            continue;
+        }
+
+        let status = match reads_by_action.get(action_id.as_str()) {
+            None => "unknown",
+            Some(read_rec) if read_rec.get("truncated").and_then(Value::as_bool).unwrap_or(true) => "unknown",
+            Some(_) if auth_writes_truncated || tainted_writes_truncated => "tainted",
+            Some(read_rec) => {
+                let read_paths = collect_str_set(read_rec.get("paths"));
+                let read_dirs = collect_str_set(read_rec.get("dir_listings"));
+                let effective_read_dirs: HashSet<&str> = read_dirs
+                    .iter()
+                    .copied()
+                    .filter(|d| !unchanged_dir_set.contains(d))
+                    .collect();
+                let auth_conflict = paths_overlap_set(&read_paths, &effective_auth_file_writes)
+                    || dir_listings_overlap_set(&effective_read_dirs, &auth_writes_paths);
+                let tainted_conflict = paths_overlap_set(&read_paths, &tainted_writes)
+                    || dir_listings_overlap_set(&read_dirs, &tainted_writes);
+                if auth_conflict || tainted_conflict {
+                    "tainted"
+                } else {
+                    "fresh"
+                }
+            }
+        };
+
+        statuses.insert(action_id.clone(), status);
+        if matches!(status, "tainted" | "unknown")
+            && let Some(write_rec) = writes_by_action.get(action_id.as_str())
+        {
+            if write_rec.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
+                tainted_writes_truncated = true;
+            } else {
+                tainted_writes.extend(collect_str_set(write_rec.get("paths")));
+            }
+        }
+    }
+
+    json!({
+        "available": true,
+        "statuses": statuses,
+    })
+}
+
 #[cfg(test)]
 mod overlap_tests {
-    use super::{ActionKind, ActionStatus, ResultMetadata, compute_overlap_paths, resolve_partial_acceptance};
+    use super::{
+        ActionKind, ActionStatus, FreshnessInputs, ResultMetadata, compute_action_freshness,
+        compute_overlap_paths, resolve_partial_acceptance,
+    };
+
+    #[test]
+    fn action_freshness_tracks_direct_unchanged_and_forward_taint() {
+        let inputs = FreshnessInputs {
+            action_ids: vec!["a1".into(), "a2".into(), "a3".into()],
+            action_reads: json!({
+                "by_action": [
+                    {"action_id": "a1", "paths": ["/work/a.py"], "dir_listings": [], "truncated": false},
+                    {"action_id": "a2", "paths": ["/work/b.py"], "dir_listings": [], "truncated": false},
+                    {"action_id": "a3", "paths": ["/work/c.py"], "dir_listings": [], "truncated": false}
+                ]
+            }),
+            action_writes: json!({
+                "by_action": [
+                    {"action_id": "a1", "paths": ["/work/b.py"], "truncated": false}
+                ]
+            }),
+            authority_suffix: json!({
+                "truncated": false,
+                "action_writes": {"paths": ["/work/a.py"], "truncated": false}
+            }),
+        };
+
+        let tainted = compute_action_freshness(&inputs, &[], &[]);
+        assert_eq!(tainted["available"], json!(true));
+        assert_eq!(tainted["statuses"]["a1"], json!("tainted"));
+        assert_eq!(tainted["statuses"]["a2"], json!("tainted"));
+        assert_eq!(tainted["statuses"]["a3"], json!("fresh"));
+
+        let cleared = compute_action_freshness(&inputs, &["/work/a.py".into()], &[]);
+        assert_eq!(cleared["statuses"]["a1"], json!("fresh"));
+        assert_eq!(cleared["statuses"]["a2"], json!("fresh"));
+        assert_eq!(cleared["statuses"]["a3"], json!("fresh"));
+    }
     use serde_json::json;
     use std::collections::{BTreeMap, BTreeSet};
 

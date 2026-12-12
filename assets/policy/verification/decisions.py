@@ -6,12 +6,8 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.readonly_salvage import collect_readonly_salvage
-from ascout_policy.shell_split import match_or_split
-from ascout_policy.verification import (
-    is_verification_command,
-    stage_exit_code,
-    verification_stage_index,
-)
+from ascout_policy.shell_split import match_or_split, top_level_statements
+from ascout_policy.verification import stage_exit_code, verification_stage_index
 from ascout_policy.verification_predict import predict_outcomes_by_edits, predict_outcomes_by_model
 
 
@@ -66,7 +62,8 @@ def extent(semantic_facts: ap.SemanticFacts) -> ap.Extent:
     if (semantic_facts.proposal_provenance or {}).get('label') != 'expected_test_failure':
         return ap.Extent.CONTINUE
     if semantic_facts.next_action_kind == 'tool_execution' and semantic_facts.next_action_name == 'bash':
-        if is_verification_command(semantic_facts.arguments.get('command')):
+        stmts = top_level_statements(semantic_facts.arguments.get('command'))
+        if any(verification_stage_index(stmt) is not None for _, stmt in stmts):
             return ap.Extent.STOP
     return ap.Extent.CONTINUE
 
@@ -74,65 +71,49 @@ def extent(semantic_facts: ap.SemanticFacts) -> ap.Extent:
 def match(
     proposal: ap.ProposalView,
     authority: ap.CandidateFacts,
-    candidate: ap.CandidateFacts,
+    authority_outcome: Any,
     candidate_results: Sequence[ap.ToolRecord],
     history: ap.History,
     authority_observations: Sequence[ap.ToolRecord],
-    authority_suffix: ap.AuthoritySuffix,
-    action_reads: ap.ActionReads,
-    action_writes: ap.ActionWrites,
-    unchanged_overlaps: ap.UnchangedOverlaps,
+    action_freshness: ap.ActionFreshness,
     workspace: str,
-    evidence: Any,
-    authority_outcome: Any,
     policy_config: Mapping[str, Any],
 ) -> ap.Match:
-    outcome = (evidence or {}).get('outcome', authority_outcome)
-    if outcome is None:
-        return ap.Match(ap.MatchVerdict.INDETERMINATE)
-    if not isinstance(outcome, Mapping):
-        return ap.Match(ap.MatchVerdict.INCOMPATIBLE)
+    if authority_outcome is None:
+        return ap.Match.indeterminate()
+    if not isinstance(authority_outcome, Mapping):
+        return ap.Match.incompatible()
 
-    label = (proposal.provenance or {}).get('label')
-    code = stage_exit_code(authority.arguments.get('command'), outcome)
-    if label == 'verification_pass' and code == 0:
-        return ap.Match(ap.MatchVerdict.COMPATIBLE)
+    code = stage_exit_code(authority.arguments.get('command'), authority_outcome)
+    if proposal.label == 'verification_pass':
+        return ap.Match.compatible() if code == 0 else ap.Match.incompatible()
 
-    verdict = (
-        ap.MatchVerdict.COMPATIBLE
-        if label == 'expected_test_failure' and code is not None and 1 <= code < 126
-        else ap.MatchVerdict.INCOMPATIBLE
-    )
-    salvageable = collect_readonly_salvage(
-        candidate_results=candidate_results,
-        candidate=candidate,
-        history=history,
-        authority_observations=authority_observations,
-        authority_suffix=authority_suffix,
-        action_reads=action_reads,
-        action_writes=action_writes,
-        unchanged_overlaps=unchanged_overlaps,
-        workspace=workspace,
-        config=policy_config,
-    )
-    return ap.Match(verdict, salvageable_results=salvageable)
+    if proposal.label == 'expected_test_failure' and code is not None and 1 <= code < 126:
+        salvageable = collect_readonly_salvage(
+            candidate_results=candidate_results,
+            history=history,
+            authority_observations=authority_observations,
+            action_freshness=action_freshness,
+            workspace=workspace,
+            config=policy_config,
+        )
+        return ap.Match.compatible(salvageable_results=salvageable)
+
+    return ap.Match.incompatible()
 
 
-def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+def dispose(candidates: list[ap.DisposeCandidate], authority_outcome: Any) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
-    winner_id: str | None = None
+    promoted = False
     for cand in candidates:
-        label = (cand.proposal.provenance or {}).get('label')
-        if label == 'verification_pass' and cand.resolution == 'accepted' and winner_id is None:
-            winner_id = cand.branch_id
+        if cand.resolution in ('extent_reached', 'indeterminate') and authority_outcome is None:
+            dispositions[cand.branch_id] = ap.Wait()
+        elif cand.proposal.label == 'verification_pass' and cand.resolution == 'accepted' and not promoted:
+            promoted = True
             dispositions[cand.branch_id] = ap.Promote()
-    for cand in candidates:
-        if cand.branch_id in dispositions:
-            continue
-        salvageable = cand.match.salvageable_results if cand.match is not None else ()
-        safe = [
-            result for result in salvageable
-            if not cand.conflicts_with_writer(result.id, winner_id)
-        ]
-        dispositions[cand.branch_id] = ap.Salvage(results=safe) if safe else ap.Discard()
+        elif cand.proposal.label == 'expected_test_failure' and cand.resolution == 'accepted':
+            results = cand.match.salvageable_results if cand.match is not None else ()
+            dispositions[cand.branch_id] = ap.Salvage(results=results) if results else ap.Discard()
+        else:
+            dispositions[cand.branch_id] = ap.Discard()
     return ap.Dispose(dispositions)

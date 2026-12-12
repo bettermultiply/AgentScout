@@ -21,7 +21,7 @@ rules:
     predict:
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        outcome_predictor: edits
+        outcome_predictor: model
         predictor_model: deepseek/deepseek-flash
         on_failure:
           model: deepseek/deepseek-flash
@@ -37,4 +37,3 @@ rules:
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
-    dispose: dispose

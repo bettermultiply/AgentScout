@@ -30,6 +30,7 @@ pub enum ContextField {
     InFlightContent,
     ModelUsage,
     UnchangedOverlaps,
+    ActionFreshness,
 }
 
 impl ContextField {
@@ -60,6 +61,7 @@ impl ContextField {
             Self::InFlightContent => "in_flight_content",
             Self::ModelUsage => "model_usage",
             Self::UnchangedOverlaps => "unchanged_overlaps",
+            Self::ActionFreshness => "action_freshness",
         }
     }
 
@@ -90,6 +92,7 @@ impl ContextField {
             Self::InFlightContent => "context.in_flight_content",
             Self::ModelUsage => "context.model_usage",
             Self::UnchangedOverlaps => "context.unchanged_overlaps",
+            Self::ActionFreshness => "context.action_freshness",
         }
     }
 
@@ -125,6 +128,7 @@ impl ContextField {
             "in_flight_content" => Some(Self::InFlightContent),
             "model_usage" => Some(Self::ModelUsage),
             "unchanged_overlaps" => Some(Self::UnchangedOverlaps),
+            "action_freshness" => Some(Self::ActionFreshness),
             _ => None,
         }
     }
@@ -328,6 +332,7 @@ impl Decision {
                 ActionWrites,
                 ActionReads,
                 UnchangedOverlaps,
+                ActionFreshness,
             ],
             Self::Dispose => &[
                 AuthoritySuffix,
@@ -336,6 +341,7 @@ impl Decision {
                 ActionWrites,
                 ActionReads,
                 UnchangedOverlaps,
+                ActionFreshness,
             ],
             Self::OnTaskEnd => &[],
         }

@@ -350,6 +350,40 @@ class UnchangedOverlaps:
 
 
 @dataclass(frozen=True, slots=True)
+class ActionFreshness:
+    available: bool
+    statuses: Mapping[str, str]
+
+    def status(self, action_id: str | None) -> str | None:
+        if not self.available or action_id is None:
+            return None
+        return self.statuses.get(action_id)
+
+    def is_fresh(self, action_id: str | None) -> bool:
+        return self.status(action_id) == 'fresh'
+
+    def is_tainted(self, action_id: str | None) -> bool:
+        return self.status(action_id) == 'tainted'
+
+    def is_unknown(self, action_id: str | None) -> bool:
+        return self.status(action_id) == 'unknown'
+
+    @classmethod
+    def _from_raw(cls, raw: Any) -> ActionFreshness:
+        if isinstance(raw, ActionFreshness):
+            return raw
+        if not isinstance(raw, Mapping):
+            return cls(False, _EMPTY_MAP)
+        raw_statuses = raw.get('statuses')
+        statuses = (
+            MappingProxyType({str(k): str(v) for k, v in raw_statuses.items()})
+            if isinstance(raw_statuses, Mapping) and raw_statuses
+            else _EMPTY_MAP
+        )
+        return cls(available=bool(raw.get('available', False)), statuses=statuses)
+
+
+@dataclass(frozen=True, slots=True)
 class UserTask:
     prompts: tuple[str, ...]
 
@@ -693,6 +727,10 @@ class ProposalView:
     base_chance_id: str | None
     model: str | None = None
     thinking: str | None = None
+
+    @property
+    def label(self) -> str | None:
+        return self.provenance.get('label') if isinstance(self.provenance, Mapping) else None
 
     @classmethod
     def _from_raw(cls, raw: Any) -> ProposalView:
@@ -1352,6 +1390,7 @@ _PARAM_TYPES: dict[str, Any] = {
     'in_flight_content': InFlightContent | None,
     'model_usage': ModelUsage,
     'unchanged_overlaps': UnchangedOverlaps,
+    'action_freshness': ActionFreshness,
     'observation': Any,
     'task_id': str,
     'active_branches': Sequence[CandidateSummary],
@@ -1375,6 +1414,7 @@ _DECISION_PARAM_OVERRIDES: dict[tuple[str, str], Any] = {
     ('dispose', 'action_writes'): PerBranch[ActionWrites],
     ('dispose', 'action_reads'): PerBranch[ActionReads],
     ('dispose', 'unchanged_overlaps'): PerBranch[UnchangedOverlaps],
+    ('dispose', 'action_freshness'): PerBranch[ActionFreshness],
 }
 
 _DECISION_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
@@ -1385,8 +1425,8 @@ _DECISION_ALLOWED_PARAMS: dict[str, frozenset[str]] = {
     'predict': frozenset({'action_counts', 'action_net_accesses', 'action_reads', 'action_writes', 'active_branches', 'assumption_set', 'authority_active_tools', 'branch', 'capabilities', 'chance', 'history', 'in_flight_content', 'in_flight_inference', 'inference_load', 'is_authority', 'model_usage', 'observation', 'policy_config', 'policy_state', 'runtime', 'runtime_backends', 'scheduling', 'steps_completed', 'task_branches', 'task_id', 'tool_latency', 'user_task', 'workspace'}),
     'launch': frozenset({'authority', 'branch', 'candidates', 'capabilities', 'chance', 'inference_load', 'model_usage', 'policy_config', 'policy_state', 'scheduling', 'tool_latency', 'user_task'}),
     'effect': frozenset({'action_counts', 'action_net_accesses', 'action_reads', 'action_writes', 'branch', 'capabilities', 'effect', 'history', 'policy_config', 'policy_state', 'runtime', 'user_task'}),
-    'match': frozenset({'action_reads', 'action_writes', 'authority', 'authority_observations', 'authority_outcome', 'authority_suffix', 'branch', 'candidate', 'candidate_results', 'capabilities', 'evidence', 'history', 'operation_id', 'policy_config', 'policy_state', 'proposal', 'sibling_candidate_count', 'unchanged_overlaps', 'user_task', 'workspace'}),
-    'dispose': frozenset({'action_reads', 'action_writes', 'authority_observations', 'authority_outcome', 'authority_suffix', 'candidates', 'capabilities', 'chance_id', 'history', 'policy_config', 'policy_state', 'unchanged_overlaps', 'user_task', 'workspace'}),
+    'match': frozenset({'action_freshness', 'action_reads', 'action_writes', 'authority', 'authority_observations', 'authority_outcome', 'authority_suffix', 'branch', 'candidate', 'candidate_results', 'capabilities', 'evidence', 'history', 'operation_id', 'policy_config', 'policy_state', 'proposal', 'sibling_candidate_count', 'unchanged_overlaps', 'user_task', 'workspace'}),
+    'dispose': frozenset({'action_freshness', 'action_reads', 'action_writes', 'authority_observations', 'authority_outcome', 'authority_suffix', 'candidates', 'capabilities', 'chance_id', 'history', 'policy_config', 'policy_state', 'unchanged_overlaps', 'user_task', 'workspace'}),
     'on_task_end': frozenset({'authority_actions', 'capabilities', 'meta', 'policy_config', 'speculations', 'task'}),
 }
 
@@ -1420,6 +1460,7 @@ _UNPACKERS: dict[str, Any] = {
     'in_flight_content': lambda val: InFlightContent._from_raw(val),
     'model_usage': lambda val: ModelUsage._from_raw(val),
     'unchanged_overlaps': lambda val: UnchangedOverlaps._from_raw(val),
+    'action_freshness': lambda val: ActionFreshness._from_raw(val),
     'active_branches': lambda val: _LazySeq(val or (), CandidateSummary._from_raw),
     'authority_active_tools': lambda val: _LazySeq(val or (), ToolRecord._from_raw),
     'task_branches': lambda val: _LazySeq(val or (), CandidateSummary._from_raw),
@@ -1430,11 +1471,12 @@ _UNPACKERS: dict[str, Any] = {
 
 
 def _unpack_param(decision: str, name: str, data: Mapping[str, Any]) -> Any:
-    if decision == 'dispose' and name in ('action_writes', 'action_reads', 'unchanged_overlaps'):
+    if decision == 'dispose' and name in ('action_writes', 'action_reads', 'unchanged_overlaps', 'action_freshness'):
         conv = {
             'action_writes': ActionWrites._from_raw,
             'action_reads': ActionReads._from_raw,
             'unchanged_overlaps': UnchangedOverlaps._from_raw,
+            'action_freshness': ActionFreshness._from_raw,
         }[name]
         return _PerBranchMap({c['branch_id']: c.get(name) for c in data['candidates']}, conv)
     val = data[name] if (name in data and name != 'context') else (data.get('context') or {}).get(name)
