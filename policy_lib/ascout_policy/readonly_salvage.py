@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.freshness import evaluate_freshness
 from ascout_policy.info_match import filter_novel_readonly
 from ascout_policy.shell_parse import entry_output
 from ascout_policy.verification import is_verification_command
@@ -80,10 +79,7 @@ def collect_readonly_salvage(
     candidate: ap.CandidateFacts | None,
     history: Sequence[ap.ToolRecord],
     authority_observations: Sequence[ap.ToolRecord] | None,
-    authority_suffix: ap.AuthoritySuffix | None,
-    action_reads: ap.ActionReads | None,
-    action_writes: ap.ActionWrites | None,
-    unchanged_overlaps: ap.UnchangedOverlaps | None,
+    action_freshness: ap.ActionFreshness | None,
     workspace: str | None,
     config: Mapping[str, Any] | None = None,
 ) -> list[ap.DeliveredResult]:
@@ -97,13 +93,6 @@ def collect_readonly_salvage(
             entry.arguments.get('command')
         )
 
-    freshness = evaluate_freshness(
-        actions,
-        action_reads=action_reads,
-        authority_suffix=authority_suffix,
-        action_writes=action_writes,
-        unchanged_overlaps=unchanged_overlaps,
-    )
     readonly = filter_novel_readonly(
         actions,
         authority_entries,
@@ -112,7 +101,7 @@ def collect_readonly_salvage(
         include_shell_references=True,
         exclude_candidate=exclude,
     )
-    if freshness.available:
-        readonly = [entry for entry in readonly if not freshness.is_tainted(entry.get('action_id'))]
+    if action_freshness is not None and action_freshness.available:
+        readonly = [entry for entry in readonly if not action_freshness.is_tainted(entry.get('action_id'))]
     yielded = set(candidate.yielded_action_ids) if candidate is not None else set()
     return _format_salvage(readonly, config or {}, yielded)

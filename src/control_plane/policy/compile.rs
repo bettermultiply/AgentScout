@@ -1398,17 +1398,20 @@ impl PolicyEngine {
                 let mut metrics = definition.metrics;
                 for binding in decisions.values().chain(rules.iter().flat_map(|r| r.decisions.values())) {
                     for input in binding.inputs() {
-                        let metric = match ContextField::parse_input(input) {
-                            Some(ContextField::ActionCounts) => Some(PolicyMetric::ActionCounts),
-                            Some(ContextField::ActionWrites) => Some(PolicyMetric::ActionWrites),
-                            Some(ContextField::ActionReads) => Some(PolicyMetric::ActionReads),
-                            Some(ContextField::ActionNetAccesses) => Some(PolicyMetric::ActionNetAccesses),
-                            Some(ContextField::ToolLatency) => Some(PolicyMetric::ToolLatency),
-                            Some(ContextField::InferenceLoad) => Some(PolicyMetric::InferenceLoad),
-                            _ => None,
+                        let derived: &[PolicyMetric] = match ContextField::parse_input(input) {
+                            Some(ContextField::ActionCounts) => &[PolicyMetric::ActionCounts],
+                            Some(ContextField::ActionWrites) => &[PolicyMetric::ActionWrites],
+                            Some(ContextField::ActionReads) => &[PolicyMetric::ActionReads],
+                            Some(ContextField::ActionFreshness) => &[PolicyMetric::ActionReads, PolicyMetric::ActionWrites],
+                            Some(ContextField::ActionNetAccesses) => &[PolicyMetric::ActionNetAccesses],
+                            Some(ContextField::ToolLatency) => &[PolicyMetric::ToolLatency],
+                            Some(ContextField::InferenceLoad) => &[PolicyMetric::InferenceLoad],
+                            _ => &[],
                         };
-                        if let Some(m) = metric && !metrics.contains(&m) {
-                            metrics.push(m);
+                        for &m in derived {
+                            if !metrics.contains(&m) {
+                                metrics.push(m);
+                            }
                         }
                     }
                 }
@@ -1474,17 +1477,20 @@ impl PolicyEngine {
             }
             for binding in policy.decisions.values().chain(policy.rules.iter().flat_map(|r| r.decisions.values())) {
                 for input in binding.inputs() {
-                    let metric = match ContextField::parse_input(input) {
-                        Some(ContextField::ActionCounts) => Some(PolicyMetric::ActionCounts),
-                        Some(ContextField::ActionWrites) => Some(PolicyMetric::ActionWrites),
-                        Some(ContextField::ActionReads) => Some(PolicyMetric::ActionReads),
-                        Some(ContextField::ActionNetAccesses) => Some(PolicyMetric::ActionNetAccesses),
-                        Some(ContextField::ToolLatency) => Some(PolicyMetric::ToolLatency),
-                        Some(ContextField::InferenceLoad) => Some(PolicyMetric::InferenceLoad),
-                        _ => None,
+                    let derived: &[PolicyMetric] = match ContextField::parse_input(input) {
+                        Some(ContextField::ActionCounts) => &[PolicyMetric::ActionCounts],
+                        Some(ContextField::ActionWrites) => &[PolicyMetric::ActionWrites],
+                        Some(ContextField::ActionReads) => &[PolicyMetric::ActionReads],
+                        Some(ContextField::ActionFreshness) => &[PolicyMetric::ActionReads, PolicyMetric::ActionWrites],
+                        Some(ContextField::ActionNetAccesses) => &[PolicyMetric::ActionNetAccesses],
+                        Some(ContextField::ToolLatency) => &[PolicyMetric::ToolLatency],
+                        Some(ContextField::InferenceLoad) => &[PolicyMetric::InferenceLoad],
+                        _ => &[],
                     };
-                    if let Some(m) = metric && !policy.metrics.contains(&m) {
-                        policy.metrics.push(m);
+                    for &m in derived {
+                        if !policy.metrics.contains(&m) {
+                            policy.metrics.push(m);
+                        }
                     }
                 }
             }

@@ -281,6 +281,11 @@ impl ContextBuilder {
                         ctx.insert(field.as_str().into(), json!({"files": [], "dirs": []}));
                     }
                 }
+                ContextField::ActionFreshness => {
+                    if scope.decision != Decision::Dispose {
+                        ctx.insert(field.as_str().into(), json!({"available": false, "statuses": {}}));
+                    }
+                }
                 ContextField::InFlightContent => {
                     let value = scope
                         .branch_id

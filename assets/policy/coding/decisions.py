@@ -8,7 +8,6 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.freshness import FRESH, TAINTED, evaluate_freshness
 from ascout_policy.guards import check_workspace_effect, is_scratch_write, shell_words
 from ascout_policy.info_match import (
     filter_novel_readonly,
@@ -692,10 +691,7 @@ def _deliverable_results(
     cand: ap.DisposeCandidate,
     history: Sequence[ap.ToolRecord],
     observations: Sequence[ap.ToolRecord] | None,
-    authority_suffix: ap.AuthoritySuffix,
-    reads: ap.ActionReads,
-    writes: ap.ActionWrites,
-    overlaps: ap.UnchangedOverlaps,
+    freshness: ap.ActionFreshness,
     workspace: str,
     outcome: Any,
     policy_config: Mapping[str, Any],
@@ -711,14 +707,6 @@ def _deliverable_results(
     merged_history = sorted(
         [*(entry for entry in history if entry.action_id not in observed_ids), *own_obs],
         key=lambda e: e.timestamp_ms,
-    )
-
-    freshness = evaluate_freshness(
-        actions,
-        action_reads=reads,
-        authority_suffix=authority_suffix,
-        action_writes=writes,
-        unchanged_overlaps=overlaps,
     )
 
     preserved: list[ap.ToolRecord] = []
@@ -740,7 +728,7 @@ def _deliverable_results(
                 if not (is_verification_entry(entry) and _workspace_verification_exit(entry, workspace) is not None):
                     continue
                 status = freshness.status(entry.action_id) if freshness.available else None
-                if status == TAINTED or (status != FRESH and not _started_after(entry.started_at_ms, edited)):
+                if status == 'tainted' or (status != 'fresh' and not _started_after(entry.started_at_ms, edited)):
                     continue
                 if any(covers_verification(prev, cmd, workspace) for prev in covered):
                     continue
@@ -859,10 +847,7 @@ def _dispose_one(
     entry: ap.DisposeCandidate,
     history: Sequence[ap.ToolRecord],
     observations: Sequence[ap.ToolRecord] | None,
-    authority_suffix: ap.AuthoritySuffix,
-    reads: ap.ActionReads,
-    writes: ap.ActionWrites,
-    overlaps: ap.UnchangedOverlaps,
+    freshness: ap.ActionFreshness,
     authority_outcome: Any,
     workspace: str,
     policy_config: Mapping[str, Any],
@@ -913,7 +898,7 @@ def _dispose_one(
 
     if provenance.get('label') == POST_EDIT_TEST:
         safe = _deliverable_results(
-            entry, history, observations, authority_suffix, reads, writes, overlaps,
+            entry, history, observations, freshness,
             workspace, authority_outcome, policy_config, references=False,
         )
         return ap.Salvage(results=safe) if safe else ap.Discard()
@@ -925,7 +910,7 @@ def _dispose_one(
         or cand.branch.execution_state.get('turn_active') is False
     )
     safe = _deliverable_results(
-        entry, history, observations, authority_suffix, reads, writes, overlaps,
+        entry, history, observations, freshness,
         workspace, authority_outcome, policy_config,
     )
     if not accepted and cand.speculation_kind == 'model_inference' and (not stopped or cand.round_boundary):
@@ -966,10 +951,7 @@ def dispose(
     history: ap.History,
     authority_outcome: Any,
     authority_observations: Sequence[ap.ToolRecord],
-    authority_suffix: ap.AuthoritySuffix,
-    action_reads: ap.PerBranch[ap.ActionReads],
-    action_writes: ap.PerBranch[ap.ActionWrites],
-    unchanged_overlaps: ap.PerBranch[ap.UnchangedOverlaps],
+    action_freshness: ap.PerBranch[ap.ActionFreshness],
     workspace: str,
     policy_state: ap.PolicyState,
     policy_config: Mapping[str, Any],
@@ -980,10 +962,7 @@ def dispose(
             entry,
             hist,
             authority_observations,
-            authority_suffix,
-            action_reads[entry.branch_id],
-            action_writes[entry.branch_id],
-            unchanged_overlaps[entry.branch_id],
+            action_freshness[entry.branch_id],
             authority_outcome,
             workspace,
             policy_config,

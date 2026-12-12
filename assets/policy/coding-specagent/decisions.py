@@ -6,7 +6,6 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.freshness import evaluate_freshness
 from ascout_policy.guards import check_workspace_effect, is_scratch_write, workspace_shell_boundary
 from ascout_policy.info_match import (
     extract_info_set,
@@ -360,10 +359,7 @@ def _deliverable_results(
     cand: ap.DisposeCandidate,
     history: Sequence[ap.ToolRecord],
     observations: Sequence[ap.ToolRecord] | None,
-    authority_suffix: ap.AuthoritySuffix,
-    reads: ap.ActionReads,
-    writes: ap.ActionWrites,
-    overlaps: ap.UnchangedOverlaps,
+    freshness: ap.ActionFreshness,
     workspace: str,
     outcome: Any,
     policy_config: Mapping[str, Any],
@@ -376,13 +372,6 @@ def _deliverable_results(
     merged_history = sorted(
         [*(entry for entry in history if entry.action_id not in observed_ids), *own_obs],
         key=lambda e: e.timestamp_ms,
-    )
-    freshness = evaluate_freshness(
-        actions,
-        action_reads=reads,
-        authority_suffix=authority_suffix,
-        action_writes=writes,
-        unchanged_overlaps=overlaps,
     )
     last_edit_ts = next((e.timestamp_ms for e in reversed(merged_history) if _mutation(e, workspace)), None)
     readonly = filter_novel_readonly(
@@ -436,10 +425,7 @@ def dispose(
     history: ap.History,
     authority_outcome: Any,
     authority_observations: Sequence[ap.ToolRecord],
-    authority_suffix: ap.AuthoritySuffix,
-    action_reads: ap.PerBranch[ap.ActionReads],
-    action_writes: ap.PerBranch[ap.ActionWrites],
-    unchanged_overlaps: ap.PerBranch[ap.UnchangedOverlaps],
+    action_freshness: ap.PerBranch[ap.ActionFreshness],
     workspace: str,
     policy_state: ap.PolicyState,
     policy_config: Mapping[str, Any],
@@ -496,10 +482,7 @@ def dispose(
             cand,
             hist_recs,
             authority_observations,
-            authority_suffix,
-            action_reads[cand.branch_id],
-            action_writes[cand.branch_id],
-            unchanged_overlaps[cand.branch_id],
+            action_freshness[cand.branch_id],
             workspace,
             authority_outcome,
             policy_config,

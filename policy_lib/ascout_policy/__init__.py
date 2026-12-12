@@ -57,6 +57,7 @@ from .schema import (
     ToolOutput,
     ToolRecord,
     ToolReuse,
+    ActionFreshness,
     UnchangedOverlaps,
     UserTask,
     Wait,
@@ -64,7 +65,6 @@ from .schema import (
     Yield,
 )
 from .embedding import EmbeddingVector, cosine_similarity, create_embedder, embed, top_k_search
-from .freshness import FRESH, TAINTED, UNKNOWN, FreshnessReport, evaluate_action_freshness
 
 __all__ = [
     "Abstain",
@@ -94,8 +94,6 @@ __all__ = [
     "EffectMode",
     "EmbeddingVector",
     "Extent",
-    "FRESH",
-    "FreshnessReport",
     "History",
     "InFlightContent",
     "InFlightInference",
@@ -123,13 +121,12 @@ __all__ = [
     "SchedulingView",
     "SemanticFacts",
     "SplitSegment",
-    "TAINTED",
     "TaskEndMeta",
     "TaskSummary",
     "ToolOutput",
     "ToolRecord",
     "ToolReuse",
-    "UNKNOWN",
+    "ActionFreshness",
     "UnchangedOverlaps",
     "UserTask",
     "Wait",
@@ -138,6 +135,5 @@ __all__ = [
     "cosine_similarity",
     "create_embedder",
     "embed",
-    "evaluate_action_freshness",
     "top_k_search",
 ]

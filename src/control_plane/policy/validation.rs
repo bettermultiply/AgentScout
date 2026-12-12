@@ -511,6 +511,7 @@ pub(super) fn validate_data(
                 ContextField::ActionWrites
                     | ContextField::ActionReads
                     | ContextField::UnchangedOverlaps
+                    | ContextField::ActionFreshness
             );
         if per_candidate {
             let present = data["candidates"].as_array().is_some_and(|list| {
@@ -561,6 +562,7 @@ pub(super) fn validate_data(
                 | ContextField::UserTask
                 | ContextField::PolicyState
                 | ContextField::AuthoritySuffix
+                | ContextField::ActionFreshness
         ) {
             require(value.is_object(), &format!("context.{key} must be an object"))?;
         }

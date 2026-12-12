@@ -74,65 +74,56 @@ def extent(semantic_facts: ap.SemanticFacts) -> ap.Extent:
 def match(
     proposal: ap.ProposalView,
     authority: ap.CandidateFacts,
-    candidate: ap.CandidateFacts,
+    authority_outcome: Any,
     candidate_results: Sequence[ap.ToolRecord],
     history: ap.History,
     authority_observations: Sequence[ap.ToolRecord],
-    authority_suffix: ap.AuthoritySuffix,
-    action_reads: ap.ActionReads,
-    action_writes: ap.ActionWrites,
-    unchanged_overlaps: ap.UnchangedOverlaps,
+    action_freshness: ap.ActionFreshness,
     workspace: str,
-    evidence: Any,
-    authority_outcome: Any,
     policy_config: Mapping[str, Any],
 ) -> ap.Match:
-    outcome = (evidence or {}).get('outcome', authority_outcome)
-    if outcome is None:
-        return ap.Match(ap.MatchVerdict.INDETERMINATE)
-    if not isinstance(outcome, Mapping):
-        return ap.Match(ap.MatchVerdict.INCOMPATIBLE)
+    if authority_outcome is None:
+        return ap.Match.indeterminate()
+    if not isinstance(authority_outcome, Mapping):
+        return ap.Match.incompatible()
 
-    label = (proposal.provenance or {}).get('label')
-    code = stage_exit_code(authority.arguments.get('command'), outcome)
-    if label == 'verification_pass' and code == 0:
-        return ap.Match(ap.MatchVerdict.COMPATIBLE)
+    code = stage_exit_code(authority.arguments.get('command'), authority_outcome)
+    if proposal.label == 'verification_pass':
+        return ap.Match.compatible() if code == 0 else ap.Match.incompatible()
 
-    verdict = (
-        ap.MatchVerdict.COMPATIBLE
-        if label == 'expected_test_failure' and code is not None and 1 <= code < 126
-        else ap.MatchVerdict.INCOMPATIBLE
-    )
-    salvageable = collect_readonly_salvage(
-        candidate_results=candidate_results,
-        candidate=candidate,
-        history=history,
-        authority_observations=authority_observations,
-        authority_suffix=authority_suffix,
-        action_reads=action_reads,
-        action_writes=action_writes,
-        unchanged_overlaps=unchanged_overlaps,
-        workspace=workspace,
-        config=policy_config,
-    )
-    return ap.Match(verdict, salvageable_results=salvageable)
+    if proposal.label == 'expected_test_failure' and code is not None and 1 <= code < 126:
+        salvageable = collect_readonly_salvage(
+            candidate_results=candidate_results,
+            candidate=None,
+            history=history,
+            authority_observations=authority_observations,
+            action_freshness=action_freshness,
+            workspace=workspace,
+            config=policy_config,
+        )
+        return ap.Match.compatible(salvageable_results=salvageable)
+
+    return ap.Match.incompatible()
 
 
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
     winner_id: str | None = None
     for cand in candidates:
-        label = (cand.proposal.provenance or {}).get('label')
-        if label == 'verification_pass' and cand.resolution == 'accepted' and winner_id is None:
+        if cand.proposal.label == 'verification_pass' and cand.resolution == 'accepted' and winner_id is None:
             winner_id = cand.branch_id
             dispositions[cand.branch_id] = ap.Promote()
     for cand in candidates:
         if cand.branch_id in dispositions:
             continue
-        salvageable = cand.match.salvageable_results if cand.match is not None else ()
-        safe = [
-            result for result in salvageable
-            if not cand.conflicts_with_writer(result.id, winner_id)
-        ]
-        dispositions[cand.branch_id] = ap.Salvage(results=safe) if safe else ap.Discard()
+        if cand.resolution == 'indeterminate':
+            dispositions[cand.branch_id] = ap.Wait()
+            continue
+        if cand.proposal.label == 'expected_test_failure' and cand.resolution == 'accepted':
+            salvageable = cand.match.salvageable_results if cand.match is not None else ()
+            safe = [r for r in salvageable if not cand.conflicts_with_writer(r.id, winner_id)]
+            if safe:
+                dispositions[cand.branch_id] = ap.Salvage(results=safe)
+                continue
+        dispositions[cand.branch_id] = ap.Discard()
     return ap.Dispose(dispositions)
