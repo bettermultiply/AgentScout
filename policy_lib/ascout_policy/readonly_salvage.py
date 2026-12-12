@@ -76,8 +76,8 @@ def _format_salvage(
 def collect_readonly_salvage(
     *,
     candidate_results: Sequence[ap.ToolRecord],
-    candidate: ap.CandidateFacts | None,
     history: Sequence[ap.ToolRecord],
+    candidate: ap.CandidateFacts | None = None,
     authority_observations: Sequence[ap.ToolRecord] | None,
     action_freshness: ap.ActionFreshness | None,
     workspace: str | None,

@@ -6,12 +6,8 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.readonly_salvage import collect_readonly_salvage
-from ascout_policy.shell_split import match_or_split
-from ascout_policy.verification import (
-    is_verification_command,
-    stage_exit_code,
-    verification_stage_index,
-)
+from ascout_policy.shell_split import match_or_split, top_level_statements
+from ascout_policy.verification import stage_exit_code, verification_stage_index
 from ascout_policy.verification_predict import predict_outcomes_by_edits, predict_outcomes_by_model
 
 
@@ -66,7 +62,8 @@ def extent(semantic_facts: ap.SemanticFacts) -> ap.Extent:
     if (semantic_facts.proposal_provenance or {}).get('label') != 'expected_test_failure':
         return ap.Extent.CONTINUE
     if semantic_facts.next_action_kind == 'tool_execution' and semantic_facts.next_action_name == 'bash':
-        if is_verification_command(semantic_facts.arguments.get('command')):
+        stmts = top_level_statements(semantic_facts.arguments.get('command'))
+        if any(verification_stage_index(stmt) is not None for _, stmt in stmts):
             return ap.Extent.STOP
     return ap.Extent.CONTINUE
 
@@ -94,7 +91,6 @@ def match(
     if proposal.label == 'expected_test_failure' and code is not None and 1 <= code < 126:
         salvageable = collect_readonly_salvage(
             candidate_results=candidate_results,
-            candidate=None,
             history=history,
             authority_observations=authority_observations,
             action_freshness=action_freshness,

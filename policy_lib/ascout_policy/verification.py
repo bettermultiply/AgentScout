@@ -1125,7 +1125,6 @@ def stage_exit_code(command: str | None, outcome: Mapping) -> int | None:
         if isinstance(records, Sequence) and records and isinstance(records[0], Mapping):
             pipeline = records[0].get('pipestatus')
             if isinstance(pipeline, Sequence) and idx < len(pipeline) and type(pipeline[idx]) is int:
-                return pipeline[idx] if pipeline[idx] in (0, 1) else None
+                return pipeline[idx]
         return None
-    code = verification_exit_code(outcome)
-    return code if code in (0, 1) else None
+    return verification_exit_code(outcome)
