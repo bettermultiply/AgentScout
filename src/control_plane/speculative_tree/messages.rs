@@ -1030,6 +1030,9 @@ impl SpeculativeTree {
                 }) = self.pending_acceptance.as_mut() {
                     *acknowledged = true;
                 }
+                if let Some(speculation) = self.branches.get_mut(branch_id).and_then(|branch| branch.speculation.as_mut()) {
+                    speculation.timing.begin_stall(std::time::Instant::now());
+                }
                 Ok(vec![])
             }
             (CommandOperation::PrepareAcceptance, status)

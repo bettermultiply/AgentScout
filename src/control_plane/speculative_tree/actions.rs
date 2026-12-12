@@ -1909,9 +1909,6 @@ impl SpeculativeTree {
             if let AcceptanceKind::Part(part) = &kind {
                 self.record_reused_tool_durations(&candidate, part);
             }
-            if let Some(speculation) = self.branches.get_mut(&candidate).and_then(|branch| branch.speculation.as_mut()) {
-                speculation.timing.begin_stall(std::time::Instant::now());
-            }
             self.pending_acceptance = Some(PendingAcceptance {
                 branch_id: candidate.clone(),
                 interrupted: false,
