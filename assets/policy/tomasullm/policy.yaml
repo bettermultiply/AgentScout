@@ -3,34 +3,54 @@ language: python
 files: [decisions.py]
 requires:
   models: [deepseek/deepseek-flash]
+metrics: [action_reads, action_writes, action_net_accesses, tool_latency]
+policy_model_grant:
+  decisions: [predict]
+  models: [deepseek/deepseek-flash]
+  max_requests: 1
+  timeout_ms: 8000
+
 select:
+  function: select_weighted
   max_active_candidates: 6
+  policy_config:
+    max_active_candidates: 6
 rebalance:
+  function: rebalance
   policy_config:
     max_active_candidates: 6
     preempt_failed_tools: 2
+
 rules:
   - name: tool_runahead
     admit:
-      include: [{kind: tool, name: bash, max_depth: 1}]
+      include: [{kind: tool, name: bash, max_depth: 3}]
       function: admit_tool_runahead
+      policy_config:
+        chain_depth: 3
+        enable_shell_split: true
     launch: eager
     predict:
       function: predict_tool_runahead
+      history: {mode: transcript_tail, max_entries: 20}
       defaults:
         model: deepseek/deepseek-flash
         thinking: low
         candidate_guidance: >-
-          Predict the next read-only tool chain. Do not edit files, delete files,
-          publish changes, or access the network.
+          Predict and execute the next inspection, build, check, or test tool calls in the workspace.
+          Do not use edit or write tools to invent source modifications, do not run destructive git or file
+          deletion commands, and do not access external networks.
       policy_config:
         chain_depth: 3
+        obs_drafter_model: deepseek/deepseek-flash
     extent:
       function: extent_runahead
-      max_steps: 12
+      max_steps: 6
       policy_config:
         chain_depth: 3
-    effect: effect_runahead
+    effect:
+      function: effect_runahead
+      fs_write: allow
     match:
       function: match_runahead
       outcome: tool_output
@@ -39,9 +59,15 @@ rules:
       policy_config:
         chain_depth: 3
         partial_acceptance: false
+
   - name: model_action_draft
     admit:
       include: [{kind: model_inference, max_depth: 1}]
+      function: admit_model_draft
+      policy_config:
+        sniff_delay_ms: 250
+        max_sniff_ms: 600
+        min_sniff_chars: 48
     launch: eager
     predict:
       function: predict_model_action
@@ -49,16 +75,20 @@ rules:
         model: deepseek/deepseek-flash
         thinking: low
         candidate_guidance: >-
-          Predict the next read-only tool calls. Do not edit files, delete files,
-          publish changes, or access the network.
+          Predict and execute the next inspection, build, check, or test tool calls in the workspace.
+          Do not use edit or write tools to invent source modifications, do not run destructive git or file
+          deletion commands, and do not access external networks.
       policy_config:
         chain_depth: 3
+        max_hint_chars: 600
     extent:
       function: extent_runahead
-      max_steps: 12
+      max_steps: 6
       policy_config:
         chain_depth: 3
-    effect: effect_runahead
+    effect:
+      function: effect_runahead
+      fs_write: allow
     match:
       function: match_runahead
       outcome: tool_output
