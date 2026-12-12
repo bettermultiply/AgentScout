@@ -8,6 +8,23 @@ use std::thread::JoinHandle;
 
 type HolderResult = Result<(), BackendError>;
 
+pub(super) enum HolderRotation {
+    NotRunning,
+    Busy,
+    Stopped(AgentLaunch),
+}
+
+pub(super) fn holder_is_idle(pid: u32) -> bool {
+    fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|tasks| {
+        tasks.into_iter().all(|task| {
+            task.is_ok_and(|task| {
+                fs::read_to_string(task.path().join("children"))
+                    .is_ok_and(|children| children.trim().is_empty())
+            })
+        })
+    })
+}
+
 pub(super) struct HolderStart {
     ready: Mutex<Receiver<HolderResult>>,
     result: std::sync::OnceLock<HolderResult>,
@@ -207,6 +224,49 @@ impl FilesystemBackend {
             (Err(error), _) | (Ok(_), Err(error)) => Err(error),
             (Ok(result), Ok(())) => Ok(result),
         }
+    }
+
+
+    pub(super) fn prepare_holder_for_rotation(
+        &self,
+        id: &str,
+    ) -> Result<HolderRotation, BackendError> {
+        self.wait_for_holder(id)?;
+        if !self.process.is_running(id)? {
+            return Ok(HolderRotation::NotRunning);
+        }
+        let Some(handle) = self.process.process_handle(id) else {
+            return Ok(HolderRotation::Busy);
+        };
+        if !holder_is_idle(handle.inner_pid) {
+            return Ok(HolderRotation::Busy);
+        }
+        let Some(launch) = self
+            .launches
+            .lock()
+            .map_err(error)?
+            .get(id)
+            .map(|(launch, _)| launch.clone())
+        else {
+            return Ok(HolderRotation::Busy);
+        };
+        self.process.cleanup(id)?;
+        self.holder_starts.lock().map_err(error)?.remove(id);
+        Ok(HolderRotation::Stopped(launch))
+    }
+
+    pub(super) fn restart_holder_after_rotation(
+        &self,
+        environment: &Environment,
+        launch: &AgentLaunch,
+    ) -> Result<(), BackendError> {
+        let context = BackendContext::new(&environment.id);
+        let fragment = self.fragment_for_environment(environment, launch, true)?;
+        Self::launch_holder(&self.process, &self.intercept_policies, &context, &fragment)?;
+        if environment.state == EnvironmentState::Suspended {
+            self.process.freeze(&environment.id)?;
+        }
+        Ok(())
     }
 
     pub(super) fn replace_suspended_holder(

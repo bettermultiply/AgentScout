@@ -204,14 +204,7 @@ impl FilesystemBackend {
             };
             // The Runtime has frozen the holder and drained command admissions.
             // Keep its namespace when any process still depends on it.
-            let idle = fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|tasks| {
-                tasks.into_iter().all(|task| {
-                    task.is_ok_and(|task| {
-                        fs::read_to_string(task.path().join("children"))
-                            .is_ok_and(|children| children.trim().is_empty())
-                    })
-                })
-            });
+            let idle = execution::holder_is_idle(pid);
             if !idle {
                 return Ok(false);
             }
