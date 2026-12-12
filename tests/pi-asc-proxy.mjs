@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {createServer} from 'node:net';
 import {rm} from 'node:fs/promises';
 import {AscProxy} from '../instrumentation/core/asc-proxy.ts';
+import {createToolEvidenceTracker} from '../instrumentation/core/tool-lifecycle.ts';
 import {createInterposer} from '../instrumentation/core/interposer.ts';
 import {createHost} from '../instrumentation/core/host.ts';
 import {environmentTools} from '../instrumentation/pi/tools.ts';
@@ -325,4 +326,30 @@ test('network terminal waits for a matching action resolution after promotion', 
     proxy.resolveActionEffect('branch', 'first', 0, {decision:'discard'});
     await assert.rejects(first, /discarded/);
     assert.deepEqual(output, []);
+});
+
+test('tool evidence tracker merges action_reads dir_listings across operations', () => {
+    const tracker = createToolEvidenceTracker();
+    tracker.recordOperation(
+        'cand-1', 'act-1', true,
+        {paths: ['/workspace/out.txt'], truncated: false},
+        undefined, true,
+        {paths: ['/workspace/src/a.rs'], dir_listings: ['/workspace/src'], truncated: false},
+    );
+    tracker.recordOperation(
+        'cand-1', 'act-1', false,
+        undefined,
+        undefined, true,
+        {paths: ['/tmp/meta'], dir_listings: ['/tmp', '/workspace/src'], truncated: false},
+    );
+    const taken = tracker.take('cand-1', 'act-1');
+    assert.deepEqual(taken?.evidence?.action_writes, {
+        paths: ['/workspace/out.txt'],
+        truncated: false,
+    });
+    assert.deepEqual(taken?.evidence?.action_reads, {
+        paths: ['/tmp/meta', '/workspace/src/a.rs'],
+        dir_listings: ['/tmp', '/workspace/src'],
+        truncated: false,
+    });
 });

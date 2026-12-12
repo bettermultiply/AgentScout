@@ -33,8 +33,8 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
 在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes, action_reads, action_net_accesses]` 或在具体 Decision 的 `inputs` 中声明 `context.action_counts` / `context.action_writes` / `context.action_reads` / `context.action_net_accesses` 按需开启指标；未启用时不收集、不注入对应 `context` 字段。指标按当前 Decision 对应的分支统计（`match` / `dispose` 中 `context.action_writes` 与 `context.action_reads` 指向候选分支），只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
 
 - `context.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
-- `context.action_writes` 包含 `by_action`（按结束顺序，每项含 `action_id`、`paths`、`truncated`）、累计去重排序的 `paths` 和累计 `truncated`。已写文件路径使用沙箱内规范化绝对路径。启用但没有完成动作时，计数和列表为空。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空路径解释成没有写入。它不是审核记录，也不授权提交路径。
-- `context.action_reads` 结构与 `context.action_writes` 对称，包含 `by_action`、`paths`、`dir_listings`（可选，空时省略）和 `truncated`。`paths` 中不带尾 `/` 的路径表示精确文件读取，以单个 `/` 结尾的路径（根目录为 `"/"`）表示自动折叠后的目录子树前缀（匹配该前缀下的任意路径）；`dir_listings` 为不带尾 `/`（根目录为 `"/"`）的目录路径列表，表示该动作列举了对应目录的直接子项（仅当写路径的直接父目录等于该目录时冲突，与 `paths` 中带尾 `/` 的折叠子树前缀区分）。无内核拦截能力或事件丢失/超限时标记 `truncated: true`。
+- `context.action_writes` 包含按受管隔离挂载根路径（`isolated_paths` 建立的沙箱内目标挂载点 `target`，如 `"/workspace"`、`"/tmp"`、`"/home/u/.cache"`）分桶的累计汇总 `mounts`（仅保留有记录写入的挂载点，每项含 `publish` 布尔标记与累计去重排序的 `paths`）、按结束顺序排列的 `by_action`（每项含 `action_id`、按挂载分桶的 `mounts: { "<target>": { "paths": [...] } }` 与 `truncated`）以及累计 `truncated`。嵌套子挂载按最内层（最长挂载根路径前缀）归属；所有路径统一使用沙箱内规范化绝对路径。启用但没有完成动作或未产生写入时 `mounts` 为空对象。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空 `mounts` 解释成没有写入。它不是审核记录，也不单独授权提交路径。
+- `context.action_reads` 结构与 `context.action_writes` 完全对称，包含按受管挂载根路径分桶的累计汇总 `mounts`（仅保留有记录读取或目录列举的挂载点，每项含 `publish`、`paths` 及非空时才出现的 `dir_listings`）、`by_action`（每项含 `action_id`、`mounts: { "<target>": { "paths": [...], "dir_listings"?: [...] } }`、`truncated`）和累计 `truncated`。`paths` 中不带尾 `/` 的路径表示精确文件读取，以单个 `/` 结尾的路径（根目录为 `"/"`）表示自动折叠后的目录子树前缀（匹配该前缀下的任意路径）；`dir_listings` 为不带尾 `/`（根目录为 `"/"`）的目录路径列表，表示该动作列举了对应目录的直接子项（仅当写路径的直接父目录等于该目录时冲突，与 `paths` 中带尾 `/` 的折叠子树前缀区分）。非受管只读系统路径不记入挂载桶；无内核拦截能力或事件丢失/超限时标记 `truncated: true`。
 
 ### 统一决策输入与共享 `context` 模型
 
@@ -47,7 +47,7 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
   - `context.runtime`：只读运行时能力描述（`tools`、`features`、`models`），与 Python 函数第三个可调用代理参数 `capabilities`（如 `capabilities.model_complete`）分离。
   - `context.policy_state`：树托管的可继承分支策略便签。
 - **按需声明上下文（`inputs: [context.<field>]`）**：仅当存在采集开销、较大传输体积或调度隔离语义时才通过各 Decision 独立的 `inputs` 白名单按需注入，互不跨 Decision 耦合：
-  - `context.authority_suffix`（开放给 `match` / `dispose`）：从分叉点起权威主线的完整后缀，包含 `fork_operation_id`、`completed_actions`、`active_actions`、`truncated`，以及启用 `action_writes` 时按后缀已完成动作切片的 `action_writes`。其中每条动作统一采用 `{ action_id, kind, name, status, input, output }` 格式（覆盖 `model_inference` 与 `tool_execution`，`active_actions` 省略 `status` 与 `output`）。
+  - `context.authority_suffix`（开放给 `match` / `dispose`）：从分叉点起权威主线的完整后缀，包含 `fork_operation_id`、`completed_actions`、`active_actions`、`truncated`，以及启用 `action_writes`（或存在过继继承的未闭合写入）时同构按挂载分桶的 `action_writes`（合并后缀已完成动作写入与过继继承的未闭合写入）。其中每条动作统一采用 `{ action_id, kind, name, status, input, output }` 格式（覆盖 `model_inference` 与 `tool_execution`，`active_actions` 省略 `status` 与 `output`）。
   - `context.authority_outcome`（开放给 `match` / `dispose`）：当前 Chance 对应权威操作的完整真实输出。
   - `context.candidate_results`（开放给 `match` / `dispose`）：候选分支已产出的动作与结果列表。
   - `context.history`（开放给 `admit.check` / `predict` / `effect` / `match` / `dispose`）：分支对话与动作尾部历史（支持独立配置 `history: {mode: transcript_tail, max_entries}`）。
@@ -170,7 +170,7 @@ dispose(chance_id, candidates, context) -> { dispositions: { branch_id: { action
 
 可组合的处置意图包括：
 - **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选的会话和在飞推理；环境交接不要求等模型返回。
-- **`Salvage`**：保留父会话，按候选动作 ID 移交已完成结果（`results: [{id, notification, files}]`）。需短路权威已发出的工具调用时，提供 `reuse_tool_result: [{source_action_id, target_action_id, arguments?, output_position?}]`；可同时为源动作提供 `results` 条目以指定文件，否则必须能从源动作推断。选中的文件经过三方检查；对复用源显式指定 `files: []` 可仅复用工具输出，不写回任何副产物。`accepted` 下占用唯一赢家名额并清理同级；非接受裁决须组合 `Discard`。
+- **`Salvage`**：保留父会话，按候选动作 ID 移交已完成结果（`results: [{id, notification, files?}]`）。需短路权威已发出的工具调用时，提供 `reuse_tool_result: [{source_action_id, target_action_id, arguments?, output_position?}]`；可同时为源动作提供 `results` 条目以指定文件，否则按省略 `files` 默认推断。`files` 支持三类取值：省略时要求源动作写追踪未截断，默认仅移交该动作在 `publish: true` 挂载下的全部已写路径（若仅写过 `/tmp`、`~/.cache` 等 `publish: false` 挂载则解析为空列表 `[]`）；显式 `files: []` 仅移交结果或复用工具输出，不写回任何文件；显式非空列表 `files: [...]` 要求源动作写追踪未截断，且所选路径无重复并为该动作跨全部受管挂载已写路径的子集（允许仅挑选部分 `publish: true` 产物，或按需显式移交 `publish: false` 挂载中的中间文件）。选中的文件经过三方冲突检查；`accepted` 下占用唯一赢家名额并清理同级，非接受裁决须组合 `Discard`。
 - **`Yield`**：单独返回，与 `Salvage` 使用相同的 `results` 和 `reuse_tool_result`。不选出赢家；候选可继续执行，在后续权威 Chance 或尚未执行工具调用的模型结果边界重新 `match` / `dispose`，不会再次交付已提交的动作 ID。跨边界复用时，`Match` 的 `context.authority` 提供当前模型动作 ID、`tool_calls` 和已占用目标 `claimed_targets`，`context.candidate.reused_source_actions` 列出已消费的源动作 ID。`Dispose` 通过各候选的 `match.details` 读取匹配结果，并结合该候选的读写与结果事实决定是否交付。
   - **去重与冲突边界**：按权威历史与已交付结果对实际请求和输出去重；若候选与权威对同一文件同路径同行号读到不同文本，屏蔽该候选本批次对该文件的全部交付。
   - **Bash 粒度**：以实际执行的 `;`、`&&`、`||` 子命令为单位核对，管道保留为整单元；无法拆分或缺少证据时不推断文件内容。

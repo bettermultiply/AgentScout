@@ -261,6 +261,50 @@ impl BranchProgress {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountSpec {
+    pub target: String,
+    pub publish: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnclosedAncestorWrites {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub published: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub ephemeral: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral_read_tainted: bool,
+}
+
+impl UnclosedAncestorWrites {
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.published.is_empty()
+            && self.ephemeral.is_empty()
+            && !self.truncated
+            && !self.ephemeral_read_tainted
+    }
+
+    pub(crate) fn has_paths_or_truncated(&self) -> bool {
+        !self.published.is_empty() || !self.ephemeral.is_empty() || self.truncated
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, path: &str) -> bool {
+        self.published.contains(path) || self.ephemeral.contains(path)
+    }
+
+    pub(crate) fn extend(&mut self, other: &Self) {
+        self.published.extend(other.published.iter().cloned());
+        self.ephemeral.extend(other.ephemeral.iter().cloned());
+        self.truncated |= other.truncated;
+        self.ephemeral_read_tainted |= other.ephemeral_read_tainted;
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BranchRecord {
     #[serde(default)]
@@ -290,7 +334,7 @@ pub struct BranchRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) env_fork_started_at_ms: Option<u64>,
     #[serde(default)]
-    pub(crate) unclosed_ancestor_writes: BTreeSet<String>,
+    pub(crate) unclosed_ancestor_writes: UnclosedAncestorWrites,
     #[serde(default)]
     pub(crate) yielded_action_ids: BTreeSet<String>,
     #[serde(default)]
@@ -648,6 +692,8 @@ pub struct SpeculativeTree {
     pending_commands: BTreeMap<String, PendingCommand>,
     #[serde(default)]
     queued_prompts: VecDeque<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) isolated_mounts: Vec<MountSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) workspace_path: Option<PathBuf>,
     #[serde(default)]
@@ -728,6 +774,7 @@ impl SpeculativeTree {
             local_policy_rules: BTreeMap::new(),
             pending_commands: BTreeMap::new(),
             queued_prompts: VecDeque::new(),
+            isolated_mounts: Vec::new(),
             workspace_root: PathBuf::new(),
             workspace_path: None,
             completed_work: BTreeMap::new(),
