@@ -302,6 +302,10 @@ class ActionReadRecord:
     dirs: tuple[str, ...]
     truncated: bool
 
+    @property
+    def dir_listings(self) -> tuple[str, ...]:
+        return self.dirs
+
     @classmethod
     def _from_raw(cls, raw: Any) -> ActionReadRecord:
         if isinstance(raw, ActionReadRecord):
@@ -309,7 +313,7 @@ class ActionReadRecord:
         return cls(
             action_id=str(raw.get('action_id') or ''),
             paths=tuple(raw.get('paths') or ()),
-            dirs=tuple(raw.get('dirs') or ()),
+            dirs=tuple(raw.get('dir_listings') or raw.get('dirs') or ()),
             truncated=bool(raw.get('truncated', False)),
         )
 
@@ -321,6 +325,10 @@ class ActionReads:
     dirs: tuple[str, ...]
     truncated: bool
 
+    @property
+    def dir_listings(self) -> tuple[str, ...]:
+        return self.dirs
+
     @classmethod
     def _from_raw(cls, raw: Any) -> ActionReads:
         if isinstance(raw, ActionReads):
@@ -330,7 +338,7 @@ class ActionReads:
         return cls(
             by_action=_LazySeq(raw.get('by_action') or (), ActionReadRecord._from_raw),
             paths=tuple(raw.get('paths') or ()),
-            dirs=tuple(raw.get('dirs') or ()),
+            dirs=tuple(raw.get('dir_listings') or raw.get('dirs') or ()),
             truncated=bool(raw.get('truncated', False)),
         )
 
