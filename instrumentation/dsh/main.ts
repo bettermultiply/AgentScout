@@ -60,7 +60,7 @@ const { SessionId, SessionSeq, SessionLogOffset, buildForkSeed } = sessions;
 const profile = 'ascout';
 const environment = loadLayeredEnv('dsh');
 initProfile(resolveProfileDir(profile), ['@deepseek-ai/dsh-base']);
-const overlay = executionProfile(ascProxy, taskId, modules, host.toolContext);
+const overlay = executionProfile(ascProxy, taskId, modules, host.toolContext, access.gate);
 type Profile = { ctx: Context; shutdown: { shutdown(code: number): Promise<void> } };
 const { ctx, shutdown }: Profile = await runProfile({ environment, profile, patchFiles: [overlay.path], args: [] })
     .catch((error: unknown) => { overlay.dispose(); throw error; });
@@ -388,6 +388,7 @@ function cancelPending(id?: string, terminal = false) {
     for (const branch of branches.values()) if (id === undefined || id === branch.id) {
         branch.handle.agent.cancel({ kind: 'user' });
         access.actions.cancel(branch.id);
+        if (terminal) access.gate.clear(branch.id);
     }
     ui.cancel(id);
 }
@@ -432,11 +433,12 @@ const driver: ProductDriver = {
         signal.throwIfAborted();
         boundaries.bypassCalls.add(operation);
         try {
-            const batch = await ctx.get('tools')!.execute({
+            const tools = ctx.get('tools')!;
+            const batch = await tools.execute({
                 agent: branch.handle.agent,
                 signal,
                 calls: [{ id: operation as ToolCallBlock['id'], type: 'tool-call', name: toolName, arguments: JSON.stringify(args ?? {}) }],
-            } as Parameters<NonNullable<ReturnType<Context['get']<'tools'>>>['execute']>[0]);
+            } as Parameters<typeof tools.execute>[0]);
             signal.throwIfAborted();
             if (batch.results[0]?.result?.isError) throw Error('Host tool reported a replay error');
         } finally {

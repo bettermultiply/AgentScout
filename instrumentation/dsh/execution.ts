@@ -8,12 +8,17 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-agent';
 import { READ_OPERATIONS, WRITE_OPERATIONS, createToolEvidenceTracker, type ActionNetAccesses, type ActionReads, type ActionWrites } from '../core/tool-lifecycle.ts';
 import type { AscProxy } from '../core/asc-proxy.ts';
+import type { BranchGate, GateReason } from '../core/waits.ts';
 import type { dshModules } from './installation.ts';
 
 type Branch = { id: string; cwd: string };
 const branches = new Map<string, Branch>();
 let proxy: Pick<AscProxy, 'operation'>;
 let toolContext: <T>(branch: string, action: string, operation: () => T) => T;
+let gate: Pick<BranchGate, 'has' | 'waitUntilClear'> | undefined;
+const NON_ACCEPTANCE_GATES: readonly GateReason[] = [
+    'rebalanced', 'extent_reached', 'effect_gate', 'effect_write_held', 'result_arbitration',
+];
 const actionScope = new AsyncLocalStorage<{ branch: string; action: string }>();
 
 export const executionEvidence = createToolEvidenceTracker();
@@ -47,6 +52,9 @@ export function runtimePath(branch: Branch, path: string) {
 export async function operation(branch: Branch, name: string, args: unknown, signal?: AbortSignal,
     output?: (value: { stream: 'stdout' | 'stderr'; bytes: Buffer }) => void) {
     const scope = actionScope.getStore();
+    if (scope?.branch !== branch.id && gate?.has(branch.id, 'acceptance')) {
+        await gate.waitUntilClear(branch.id, signal, undefined, NON_ACCEPTANCE_GATES);
+    }
     const run = () => proxy.operation(branch.id, randomUUID(), name, args, {
         task_id: taskId, ...(scope?.branch === branch.id ? { tool_call_id: scope.action } : {}),
     }, signal, output);
@@ -72,9 +80,10 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
 }
 
 export function executionProfile(runtime: Pick<AscProxy, 'operation'>, task: string, installation: ReturnType<typeof dshModules>,
-    context: typeof toolContext) {
+    context: typeof toolContext, branchGate?: Pick<BranchGate, 'has' | 'waitUntilClear'>) {
     proxy = runtime;
     toolContext = context;
+    gate = branchGate;
     taskId = task;
     modules = installation;
     const providers = ['fs', 'subprocess', 'sandbox'];
