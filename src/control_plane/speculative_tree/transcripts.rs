@@ -1,45 +1,12 @@
 use super::*;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(from = "TranscriptSnapshot")]
 struct Transcript {
     #[serde(skip_serializing_if = "Option::is_none")]
     inherited: Option<String>,
-    // Keep the fork boundary after materialization. Older snapshots lack it.
     #[serde(skip_serializing_if = "Option::is_none")]
     fork_len: Option<usize>,
     entries: Vec<Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum TranscriptSnapshot {
-    Segmented {
-        inherited: Option<String>,
-        fork_len: Option<usize>,
-        entries: Vec<Value>,
-    },
-    Flat(Vec<Value>),
-}
-
-impl From<TranscriptSnapshot> for Transcript {
-    fn from(snapshot: TranscriptSnapshot) -> Self {
-        match snapshot {
-            TranscriptSnapshot::Segmented {
-                inherited,
-                fork_len,
-                entries,
-            } => Self {
-                inherited,
-                fork_len,
-                entries,
-            },
-            TranscriptSnapshot::Flat(entries) => Self {
-                entries,
-                ..Self::default()
-            },
-        }
-    }
 }
 
 impl Transcript {

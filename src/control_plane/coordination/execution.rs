@@ -20,7 +20,6 @@ use tracing_opentelemetry::OpenTelemetrySpanExt;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
@@ -163,6 +162,7 @@ pub fn execute<Guard>(
 ) -> Vec<String> {
     let Prepared {
         run_dir,
+        driver_id,
         mut tree,
         policy,
         engine,
@@ -172,7 +172,7 @@ pub fn execute<Guard>(
     let mut execution = Execution::new(
         ledger,
         &tree,
-        &run_dir.join("session.jsonl"),
+        &driver_id,
         system_log,
         presentation,
     );
@@ -196,7 +196,7 @@ pub fn execute<Guard>(
             commands,
         )
     })();
-    execution.finish(runtime, capabilities, &mut tree, &run_dir, result)
+    execution.finish(runtime, capabilities, &mut tree, result)
 }
 
 pub struct Execution<'a> {
@@ -215,7 +215,7 @@ impl<'a> Execution<'a> {
     pub fn new(
         mut ledger: Ledger,
         tree: &SpeculativeTree,
-        session_file: &Path,
+        driver_id: &str,
         system_log: &'a SystemLog,
         presentation: &'a dyn PresentationUpdates,
     ) -> Self {
@@ -223,9 +223,9 @@ impl<'a> Execution<'a> {
         let run_id = tree.run_id().to_owned();
         if let Err(error) = ledger.record(json!({
             "source": "control_plane",
-            "message": "session_file",
+            "message": "run_metadata",
             "task_id": tree.execution_id(),
-            "session_file": session_file,
+            "driver": driver_id,
             "run_id": run_id,
             "workspace_path": tree.workspace(),
         })) {
@@ -280,7 +280,6 @@ impl<'a> Execution<'a> {
         runtime: &dyn Runtime,
         capabilities: &RuntimeCapabilities,
         tree: &mut SpeculativeTree,
-        run_dir: &Path,
         result: Result<(), Box<dyn std::error::Error>>,
     ) -> Vec<String> {
         if let Some(span) = self.trace.take() {
@@ -311,12 +310,6 @@ impl<'a> Execution<'a> {
         }
         if let Err(error) = runtime_result {
             errors.push(format!("Runtime cleanup: {error}"));
-        }
-        let final_state = serde_json::to_vec_pretty(tree)
-            .map_err(io::Error::other)
-            .and_then(|bytes| std::fs::write(run_dir.join("final-tree.json"), bytes));
-        if let Err(error) = final_state {
-            errors.push(format!("Final Tree recording: {error}"));
         }
         errors
     }
@@ -912,11 +905,10 @@ impl<'a> Task<'a, '_> {
                 ) {
                     let mut fact = serde_json::to_value(&message)?;
                     if let AgentMessage::Transcript { entry, .. } = &message {
-                        if let Value::Object(fields) = &mut fact {
-                            fields.remove("entry");
-                            if let Some(role) = entry.get("role").and_then(Value::as_str) {
-                                fields.insert("role".into(), json!(role));
-                            }
+                        if let Value::Object(fields) = &mut fact
+                            && let Some(role) = entry.get("role").and_then(Value::as_str)
+                        {
+                            fields.insert("role".into(), json!(role));
                         }
                     }
                     fact["source"] = json!("agent_adapter");
