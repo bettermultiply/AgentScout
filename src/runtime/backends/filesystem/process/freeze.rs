@@ -245,7 +245,7 @@ impl AgentProcessRef {
             let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<libc::pid_t>().ok()) else { continue };
             let read = |path| match fs::read_to_string(path) {
                 Ok(value) => Ok(Some(value)),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) => Ok(None),
                 Err(err) => Err(error(err)),
             };
             let Some(stat) = read(entry.path().join("stat"))? else { continue };
@@ -265,7 +265,7 @@ impl AgentProcessRef {
             }
             let tasks = match fs::read_dir(entry.path().join("task")) {
                 Ok(tasks) => tasks,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) => continue,
                 Err(err) => return Err(error(err)),
             };
             for task in tasks {

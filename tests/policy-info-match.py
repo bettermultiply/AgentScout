@@ -797,5 +797,12 @@ class MountPartitionedSchemaAndTomasuLLMTests(unittest.TestCase):
         self.assertEqual(by_id['test-tmp-only']['files'], [])
 
 
+    def test_verification_tail_handles_unparseable_commands(self):
+        from ascout_policy.verification import verification_tail
+
+        self.assertIsNone(verification_tail("echo 'unterminated"))
+        self.assertIsNone(verification_tail("echo ok\x00pytest"))
+        self.assertEqual(verification_tail("sed -i 's/a/b/' f && pytest -q"), "pytest -q")
+
 if __name__ == '__main__':
     unittest.main()

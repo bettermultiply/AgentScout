@@ -17,10 +17,7 @@ if {LOAD}; then
     if builtin fdflags -s +cloexec {fd} 2>/dev/null; then __ascout_trigger_enabled=1; fi
     {UNLOAD}
 fi
-if [[ ${{__ascout_trigger_enabled-}} != 1 ]]; then
-    exec {fd}>&-
-    builtin return 0
-fi"#
+"#
     )
 }
 

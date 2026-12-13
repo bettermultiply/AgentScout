@@ -478,6 +478,9 @@ impl Command<'_> {
         let mut commands = self.active.commands.lock().unwrap();
         if let Some(command) = commands.get_mut(&self.key) {
             command.writes.rotate_epoch(state.dropped != 0 || !drained);
+            if !drained {
+                command.writes.truncated = true;
+            }
             command.dropped_at_rotation = state.dropped;
         }
         Ok(())

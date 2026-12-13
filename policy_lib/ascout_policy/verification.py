@@ -1113,7 +1113,7 @@ def verification_tail(command: str | None) -> str | None:
     if is_verification_command(command):
         return command
     stmts = top_level_statements(command)
-    if len(stmts) <= 1:
+    if not stmts or len(stmts) <= 1:
         return None
     for _, stmt in stmts:
         if verification_stage_index(stmt) is not None:
