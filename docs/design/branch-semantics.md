@@ -41,7 +41,7 @@ AssumptionSet = frozenset[Assumption]
 
 - **`ChanceStage`**（Chance 从待选到收敛）：`Pending`（已 `admit`、等待 `select`）→ `Running`（已选中并推进）→ `Resolving`（按已有依据 `match` 与处置）→ `Accepted(proposal_id)` 或 `Discarded(reason)`，抛弃原因取 `MatchRejected`、`NotSelected`、`AncestorInvalidated`、`BudgetExhausted` 或 `Failed`。
 - **`AuthorityState`**（与 Chance 并行的真实结果取得状态）：`NotRequested`、`Fetching`、`Arrived`、`Unavailable`；由 `launch` 驱动，不取消已创建的 Proposal 或 Branch。
-- **`BranchStatus`**（Branch 生命周期与运行状态）：`Running`、`Blocked(reason)`（原因取 `ExtentReached`、`Rebalanced` 或 `EffectGate`，仅保留最近一次）、`Finished`（已跑完等待裁决）、`Promoting`（晋级过渡期，关闭新调用和写入准入）、`Promoted`、`Discarded`。`Blocked` 与 `Running` 可随决策切换；等待 Runtime 建环境不构成 Policy 阻塞。
+- **`BranchStatus`**（Branch 生命周期与运行状态）：`Running`、`Blocked(reason)`（原因取 `ExtentReached`、`Rebalanced`、`EffectGate` 或 `EffectWriteHeld`，仅保留最近一次）、`Finished`（已跑完等待裁决）、`Promoting`（晋级过渡期，关闭新调用和写入准入）、`Promoted`、`Discarded`。`Blocked` 与 `Running` 可随决策切换；等待 Runtime 建环境不构成 Policy 阻塞。
 - **`CleanupState`**（独立跟踪资源释放）：`NotNeeded`、`Pending`、`Done`、`Failed`。淘汰分支立即进入 `Discarded` 退出策略选择；释放 Agent 会话并清理 Environment 后进入 `Done`，失败保留原因并支持重试。胜者延续仍引用的源 Environment 保留至最后一个依赖释放，但其原 Agent 会话先释放。
 
 嵌套 Chance 依附于仍存活的父 Branch（可为全局权威，也可为另一候选）。内层 Proposal 确认后，仅向携带相同未决祖先引用的直接父级接受；向全局权威提交仍须外层依赖全部确认。父 Proposal 被否定时，其未收敛 Chance 以 `AncestorInvalidated` 结束，后代随抛弃流程取消和清理。

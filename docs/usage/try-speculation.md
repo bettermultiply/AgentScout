@@ -36,7 +36,7 @@ ascout ../pi --policy nle --web
 
 ## 3. 交互
 
-测试 prompt 见 `examples/nle-task.md`；把其中代码块作为首次消息发送。
+测试 prompt 见 [`examples/nle-task.md`](../../examples/nle-task.md)；把其中代码块作为首次消息发送。
 
 ```text
 /ascout      Tree

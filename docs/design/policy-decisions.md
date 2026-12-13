@@ -28,13 +28,14 @@ S = (admit, select, rebalance, extent, predict, launch, effect, match, dispose)
 
 Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全局共享参数），且依存关系必须显式声明。Policy 也可退化为纯顺序策略；启用 AScout 不承诺必然加速。
 
-### 可选分支指标
+### 可选分支与运行指标
 
-在 `policy.yaml` 顶层用 `metrics: [action_counts, action_writes, action_reads, action_net_accesses]` 或在具体 Decision 的 `inputs` 中声明 `context.action_counts` / `context.action_writes` / `context.action_reads` / `context.action_net_accesses` 按需开启指标；未启用时不收集、不注入对应 `context` 字段。指标按当前 Decision 对应的分支统计（`match` / `dispose` 中 `context.action_writes` 与 `context.action_reads` 指向候选分支），只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数。
+在 `policy.yaml` 顶层用 `metrics: [action_writes, action_reads, action_net_accesses, tool_latency, inference_load]` 或在具体 Decision 的 `inputs` 中声明对应 `context.<metric>`（声明 `context.action_freshness` 自动启用 `action_reads` 与 `action_writes`）按需开启指标；未启用时不收集、不注入对应 `context` 字段。分支级动作指标（`action_writes`、`action_reads`、`action_net_accesses`）按当前 Decision 对应的分支统计（`match` / `dispose` 中 `action_writes` 与 `action_reads` 指向候选分支），只包含该分支创建后已结束的动作，不继承祖先统计，也不因接受其它分支的结果而合并计数；延迟与推理负载指标（`tool_latency`、`inference_load`）在树范围内聚合。
 
-- `context.action_counts` 包含 `total`、`read`、`write`、`exec`、`other`、`model_inference`。一个动作只增加一次 `total`，每个命中类别各加一次。例如，`bash` 执行 `cat input > output` 可同时命中 `read`、`write`、`exec`。这是动作语义的粗分类，不证明动作真的读写过文件。
 - `context.action_writes` 包含按受管隔离挂载根路径（`isolated_paths` 建立的沙箱内目标挂载点 `target`，如 `"/workspace"`、`"/tmp"`、`"/home/u/.cache"`）分桶的累计汇总 `mounts`（仅保留有记录写入的挂载点，每项含 `publish` 布尔标记与累计去重排序的 `paths`）、按结束顺序排列的 `by_action`（每项含 `action_id`、按挂载分桶的 `mounts: { "<target>": { "paths": [...] } }` 与 `truncated`）以及累计 `truncated`。嵌套子挂载按最内层（最长挂载根路径前缀）归属；所有路径统一使用沙箱内规范化绝对路径。启用但没有完成动作或未产生写入时 `mounts` 为空对象。后端不能可靠归属或只得到部分路径时会标记 `truncated: true`，不能将空 `mounts` 解释成没有写入。它不是审核记录，也不单独授权提交路径。
 - `context.action_reads` 结构与 `context.action_writes` 完全对称，包含按受管挂载根路径分桶的累计汇总 `mounts`（仅保留有记录读取或目录列举的挂载点，每项含 `publish`、`paths` 及非空时才出现的 `dir_listings`）、`by_action`（每项含 `action_id`、`mounts: { "<target>": { "paths": [...], "dir_listings"?: [...] } }`、`truncated`）和累计 `truncated`。`paths` 中不带尾 `/` 的路径表示精确文件读取，以单个 `/` 结尾的路径（根目录为 `"/"`）表示自动折叠后的目录子树前缀（匹配该前缀下的任意路径）；`dir_listings` 为不带尾 `/`（根目录为 `"/"`）的目录路径列表，表示该动作列举了对应目录的直接子项（仅当写路径的直接父目录等于该目录时冲突，与 `paths` 中带尾 `/` 的折叠子树前缀区分）。非受管只读系统路径不记入挂载桶；无内核拦截能力或事件丢失/超限时标记 `truncated: true`。
+- `context.action_net_accesses` 按分支统计已结束动作受管网络访问的汇总与 `by_action` 明细及 `truncated` 标记。
+- `context.tool_latency` 与 `context.inference_load` 在树级统计：前者按工具名记录近期调用耗时样本与分位数（如 `last_ms`、`p50_ms`），后者汇总当前 `total_in_flight` 及按模型分桶的 `in_flight`、`max_in_flight_ms`、`recent_count`、`recent_failures` 与耗时分位数。
 
 ### 统一决策输入与共享 `context` 模型
 
@@ -52,8 +53,8 @@ Policy 可在 YAML 中为各 Decision 函数配置独立算法参数（不设全
   - `context.candidate_results`（开放给 `match` / `dispose`）：候选分支已产出的动作与结果列表。
   - `context.history`（开放给 `admit.check` / `predict` / `effect` / `match` / `dispose`）：分支对话与动作尾部历史（支持独立配置 `history: {mode: transcript_tail, max_entries}`）。
   - `context.scheduling`（`select` / `rebalance` 默认提供，`predict` / `launch` 按需开放）：全局调度视图。
-  - 细粒度进度与运行指标（`context.hook_count`、`context.active_time`、`context.resource_counters`、`context.result_facts`、`context.semantic_facts`、`context.action_counts`、`context.action_writes`、`context.action_reads`、`context.action_net_accesses`；其中 `context.action_writes` 与 `context.action_reads` 亦开放给 `match` / `dispose` 读取候选分支数据）。
-  - `context.unchanged_overlaps`（开放给 `match` / `dispose`）：声明后提供只读对象 `{"files": [], "dirs": []}`，两个列表默认为空。候选读集合与权威后缀写集合存在路径交集时，控制面按需调用 `ComparePaths`，分别填入内容未变化的文件路径和直接子项列表未变化的目录路径。
+  - 细粒度进度与运行指标（`context.hook_count`、`context.active_time`、`context.resource_counters`、`context.result_facts`、`context.semantic_facts`、`context.action_writes`、`context.action_reads`、`context.action_net_accesses`、`context.tool_latency`、`context.inference_load`；其中 `context.action_writes` 与 `context.action_reads` 亦开放给 `match` / `dispose` 读取候选分支数据）。
+  - `context.unchanged_overlaps` 与 `context.action_freshness`（开放给 `match` / `dispose`；在 `dispose` 中与 `action_writes`、`action_reads` 一并挂载在每个 `DisposeCandidate` 条目上）：前者默认 `{"files": [], "dirs": []}`，当候选读集合与权威后缀写集合相交时由控制面按需调用 `ComparePaths` 填入内容未变的文件和直接子项未变的目录；后者基于读写集合、过继未闭合写与 `unchanged_overlaps` 计算候选各动作的 `fresh` / `stale` 状态及依赖传播。
   - 在途模型推理观测（开放给 `admit.check` / `predict`）：`context.in_flight_inference` 含 `action_id`、`elapsed_ms`、`output_chars`、`output_tokens`、`approx_tokens`、`phase`（`thinking`、`text` 或 `toolcall`）和 `tool_names`（按工具名首次出现的顺序，每个调用块记录一次）。`context.in_flight_content` 含独立的 `thinking`、`text`、`toolcall` 字符串，任一字段被截断时 `truncated` 为 `true`。无进度时 `phase` 为 `null`、`tool_names` 为空列表，缺失的内容字段为空字符串；在推理尚未启动的 `BeforeAction` 边界（$t=0$）返回 `null`，推理途中唤醒与 `predict` 时返回同一时刻快照。
   - 模型累计消耗（开放给 `admit.check` / `select` / `rebalance` / `extent` / `predict` / `launch`）：`context.model_usage` 返回 `{"branch": UsageTotals, "tree": {"total", "authority", "speculative", "policy", "speculative_discarded"}}`；其中 `total = authority + speculative + policy`，`speculative_discarded` 为 `speculative` 中已进入 `Discarded` 分支的子集，每项 `UsageTotals` 含 `calls`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`total_tokens`、`cost_usd`、`cost_missing_calls`（`rebalance` 活跃/暂停候选与 `context.scheduling.active_branches` 复用同一 `usage` 子对象）。
 
@@ -84,8 +85,8 @@ extent(progress, context) -> stop | continue
 规则组可声明正整数 `max_steps`（已完成轮次硬上限）或 `stop_at`（指定动作前停止）。控制面以 Speculative Tree 维护的分支进度先校验声明边界，未命中且绑定自定义函数时再求值函数（无函数则 `continue`）。当运行已被 effect / rebalance 等阻塞时不再检查 `extent`。
 
 `progress` 必需字段与 `context` 可选指标包括：
-- **必需**：`steps_completed`（从 0 起算轮次：一次模型推理及其工具批次为一轮，纯文本推理或 `predicted_tool_calls` 批次各计一轮）、`phase`（`reasoning` / `input-wait` / `tool-call` / `result-processing`）。
-- **可选**：`active_time`、`resource_counters`、`result_facts`、`semantic_facts`（支持领域扩展为可观察事实）。
+- **必需**：`steps_completed`（从 0 起算轮次：一次模型推理及其工具批次为一轮，纯文本推理或 `predicted_tool_calls` 批次各计一轮）、`phase`（`model_inference` / `tool_execution` / `nle_action`）。
+- **可选**：`user_task`、`hook_count`、`active_time`、`resource_counters`、`result_facts`、`semantic_facts` 及启用的分支/树级运行指标与 `model_usage`。
 
 动态求值收敛为三类谓词的逻辑或：`extent_reached = progress_stop OR utility_stop OR semantic_stop`。到达 `extent` 表示暂停等待裁决，不直接等于丢弃。
 
@@ -95,7 +96,7 @@ extent(progress, context) -> stop | continue
 predict(predict_input) -> ProposalSet
 ```
 
-- **必需输入**：`chance`、`assumption_set`、`context`（默认含 `user_task`、`branch`、`workspace`、`runtime`、`policy_state`）；**可选**：`context.history`、`context.scheduling`。
+- **必需输入**：`chance`、`assumption_set`、`context`（默认含 `user_task`、`branch`、`workspace`、`runtime`、`policy_state`）；**可选**：`context.history`、`context.scheduling`、分支/树级运行指标、在途推理观测（`in_flight_inference` / `in_flight_content`）与 `context.model_usage`。
 - **声明式草稿（`predict.draft`）**：控制面直接生成不含 `payload` 的单条 Proposal（至少指定 `model`、`thinking` 或 `candidate_guidance` 之一，`provenance.source` 默认 `draft_model`）。
 - **输出（`ProposalSet`）**：`{ generation, proposals: [Proposal, ...] }` 或 `{ abstain: true, reason? }`（显式弃权使 Chance 收尾为 `Discarded(NotSelected)`；非弃权返回空列表视为 `policy_error`）。
 
@@ -222,9 +223,9 @@ Policy 可用顶层 `record` 授权跨任务持久记录，及 `on_task_end` 绑
 | 预测生成 | `predict` | 产出一个或多个不可变 Proposal |
 | 过程执行 | `extent`、`effect`、`rebalance` | 控制推进上限、外部效果纪律及在运行分支间调度 |
 | 验证 | `match` | 依据真实结果或 validator 判定兼容性或可接受性 |
-| 处置与提交 | `dispose` | 执行 `Promote` / `Salvage` / `Yield` / `Discard` / `Compensate` |
+| 处置与提交 | `dispose` | 执行 `Promote` / `Salvage` / `Yield` / `Wait` / `Discard` |
 
-阶段映射用于划分责任，不强制九类决策按死板线性顺序调用（如 `effect` 横跨执行与提交，`rebalance` 抢占进入 `dispose`）。
+阶段映射用于划分责任，不强制九类决策按死板线性顺序调用（如 `effect` 横跨执行与提交，`rebalance` 抢占后在父分支边界进入 `match -> dispose`）。
 
 ## 4. 组合与嵌套
 

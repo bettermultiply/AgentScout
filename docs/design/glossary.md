@@ -30,9 +30,9 @@
 - **agent supervisor**：Runtime 中在 Branch 隔离环境外启动、监视并回收 run 唯一 Agent 宿主的组件。（`runtime.md`）
 - **backend registry**：Runtime 内登记可用 backend 实现、接口与能力声明并汇集独立验证结果的组件。（`runtime.md`）
 - **base runtime**：根据登记项创建并管理 backend 实例、维护 Environment 关联与启停顺序的 Runtime 组件。（`runtime.md`）
-- **Guest Agent**：Runtime 在虚拟机 guest 内执行宿主命令的服务（`ascout-guest-agent`），非 Instrumentation 或 Agent。（`../development/runtime-adapter.md`）
+- **Guest Agent**：Runtime 在虚拟机 guest 内执行宿主命令的服务（`ascout-guest-agent`），非 Instrumentation 或 Agent。（`runtime.md`）
 - **交互接口**：Agent 侧声明、AScout 发现并转发的输入能力（命令清单、编辑器）与对话提示（confirm/select/input/editor）。（`agent-integration.md` §3.1）
-- **`/ascout`**：TUI 内打开当前 Session 投机树的只读观察命令，用于查看 Branch 关系与投机状态。（`../development/decisions.md`）
+- **`/ascout`**：TUI 内打开当前 Session 投机树的只读观察命令，用于查看 Branch 关系与投机状态。（`../../README.md`；`decisions.md`）
 
 ## 实体与抽象
 
@@ -46,7 +46,7 @@
 - **真实结果 / `validator`**：前者指父 Branch 真实调用或输入产生的结果；后者是无真实结果或辅助裁决时判断可接受性的独立验证器。（`policy-decisions.md` §2.4、§2.6）
 - **Predictor `S_u`**：`u` 的廉价实现或规则，产出 Proposal（由 `predict` 表达）。（`policy-decisions.md` §2.3）
 - **OutcomeSlot**：真实 outcome 的投递槽位。（`branch-semantics.md` §4.1）
-- **Disposition**：`dispose` 返回的处置意图，包括 `Promote`、`Salvage`、`Yield`、`Discard`、`Compensate`。（`policy-decisions.md` §2.7）
+- **Disposition**：`dispose` 返回的处置意图，包括 `Promote`、`Salvage`、`Yield`、`Wait`、`Discard`。（`policy-decisions.md` §2.7）
 - **notification**：Policy 在 `Promote`/`Salvage`/`Yield` 中可选构造的非空白上下文通知文本，缺省零记录。（`agent-integration.md` §3.3）
 - **Equivalence `≈`**：判定命中的可插拔同余关系，分 L0 语法相等 / L1 语义等价 / L2 效果同余 / L3 结果可接受四层。
 - **效果域与处置动作**：效果域表示访问的对象（`fs_write`、`net_access`）；处置动作表示访问应如何处理（`allow`、`simulate`、`block`、`deny`）。命中多条规则时取最严格的动作。见[效果管理设计](effect-management.md)。
@@ -61,7 +61,7 @@
 - **StartCandidate / ResolvePending**：control plane 分别要求启动候选续跑，或下发等待点裁决。（`agent-integration.md`）
 - **branch / commit / accept / discard**：分别指创建直接子分支、标记子树达提交条件、选出唯一赢家（Promote/Salvage）与淘汰子树。（`branch-semantics.md` §4）
 - **resolve**：使用真实结果或 validator 验证 Proposal、落实裁决并传播依赖变化。（`branch-semantics.md` §4.4）
-- **Yield**：候选非终止地向权威交付中间客观结果或信号，停止时以 `Salvage + Discard` 结算。（`policy-decisions.md` §2.7）
+- **Yield**：候选非终止地向权威交付中间客观结果或工具复用；后续在父分支静止边界或候选停止时再次经 `match -> dispose` 结算。（`policy-decisions.md` §2.7）
 - **Salvage**：保留父会话并移交选中的已验证成果或文件，随后丢弃候选。（`branch-semantics.md` §4.5）
 - **PublishOutcome**：真实 operation 完成后由机制自动将结果投递至 `OutcomeSlot` 的内部操作。（`branch-semantics.md` §5.3）
 
@@ -90,4 +90,4 @@
 - **规范化资源记账**：按“无论如何都要花 / 纯浪费 / 部分成本”三分口径记账，涵盖 token 之外的资源。
 - **Shadow / Replay**：前者为投机与串行同跑用于审计校准的影子模式；后者为在独立运行中用录制输出检验系统反应的外部验证工具。（`../../tools/replay/README.md`）
 - **透明嵌套 / 反射 gating / Speculation Contract**：分别为实例同构无感知嵌套、Policy 读取客观成本事实自主门控，以及三侧语义对齐契约。（`speculation-contract.md`）
-- **范围决策（engine plane 排除）**：仅强制要求 Agent Boundary 与 Isolation Boundary；推理引擎内部 KV cache / partial-token 调度不在当前范围。（`speculation-decisions.md` D-013/D-024）
+- **范围决策（engine plane 排除）**：仅强制要求 Agent Boundary 与 Isolation Boundary；推理引擎内部 KV cache / partial-token 调度不在当前范围。（`decisions.md` §2）

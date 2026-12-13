@@ -25,7 +25,7 @@ runtime proxy 负责把 control plane 经 Gateway 发来的环境操作映射到
 | `resume_environment` | 让静止环境恢复接受操作，原有状态与隔离边界保持不变。 |
 | `cleanup_environment` | 先停止环境内受管操作与进程，再回收环境资源、临时状态与租约；失败须如实报告残留并支持新请求 ID 重试。 |
 
-`isolated_paths` 条目可用字符串路径或 `{path, target?, publish?}`；`path` 是宿主源目录，`target` 默认为源路径，`publish` 默认为 `true`。节点规范化源路径，并在配置非空 `allowed_roots` 时拒绝不属于任何允许目录的请求。文件系统后端拒绝状态目录重叠；空清单回退到节点静态路径。旧请求 `{"operation":"establish_environment"}` 等同空清单。
+`isolated_paths` 条目可用字符串路径或 `{path, target?, publish?}`；`path` 是宿主源目录，`target` 默认为源路径，`publish` 默认为 `true`。节点规范化源路径，并在配置非空 `allowed_roots` 时拒绝不属于任何允许目录的请求。文件系统后端拒绝状态目录重叠；空清单回退到节点静态路径。省略 `isolated_paths` 等同空清单。
 
 基础状态闭环：`established(可用) ⇄ suspended(静止) → cleanup(清理)`。部分完成或失败时必须返回环境实际停留状态。
 

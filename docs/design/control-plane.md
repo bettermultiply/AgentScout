@@ -11,7 +11,7 @@ control plane 围绕三条基本原则运作：
 - **策略校验与翻译**：加载 Policy 时结合 Runtime 能力校验决策合法性；运行时把 Policy 决策意图翻译为受控的 Branch 状态转换与环境操作，并确保 Policy 无法绕过系统硬约束。
 - **外部工具直连执行**：工具执行由 control plane 授权交付执行访问信息，Instrumentation 经独立执行连接直连 Runtime，control plane 不代执行或中转真实工具结果；Candidate 验证必须以 Parent 真实 `operation` 的 outcome 或独立 validator 的裁决为依据（含无真实结果返回的跳过 / L3 路径），不得以 Candidate 自身结果冒充 Parent 真实结果。
 
-Policy 如需使用外部模型，由控制面在当次求值授权范围（`policy_model_grant`）内代理请求，求值结束或取消即撤销。模型提供方进程持有凭证。详见 [Policy Engine 设计](control-plane/policy-engine.md) 与 [Policy Decisions](policy-decisions.md) §6。
+Policy 如需使用外部模型，由控制面在当次求值授权范围（`policy_model_grant`）内代理请求，求值结束或取消即撤销。模型提供方进程持有凭证。详见 [Policy Engine 设计](control-plane/policy-engine.md) 与 [Policy Decisions](policy-decisions.md) §5。
 
 ## 2. 组件与状态
 
@@ -39,7 +39,7 @@ Speculation Coordinator 负责推动每棵树的事件循环、调用 Policy 决
 
 - **Environment 独占绑定**：Coordinator 先在树中登记无环境绑定的 Branch，向 Runtime 请求建立或派生（派生仅传父 Environment 身份与基准参数）；收到 Runtime 返回的 `environment_id` 后持久化写入 `BranchRecord` 并下发启动命令。创建失败若已产生残留环境，仍保存绑定以便清理。
 - **执行前合并求值**：Speculative Tree 统一维护分支进度，根据 action 生命周期和执行边界更新轮次、工具计数等事实。收到 `before_action_request` 后，Coordinator 基于树的快照异步检查适用的 `extent`、`effect` 和 `admit`，树接收结果后生成控制命令或登记 Chance。权威模型边界需要收集 `Yield` 时，先完成相应结算。
-- **待选集合与全局调度**：Tree 维护已 `admit` 但尚未启动的待选机会集合，向 `select` 与 `rebalance` 提供待选、运行与暂停工作及预算成本事实，并在硬约束复核通过后执行启动、暂停、恢复或抢占（抢占以 `preempted` 原因进入 `dispose`）。
+- **待选集合与全局调度**：Tree 维护已 `admit` 但尚未启动的待选机会集合，向 `select` 与 `rebalance` 提供待选、运行与暂停工作及预算成本事实，并在硬约束复核通过后执行启动、暂停、恢复或抢占（抢占暂停分支并释放并发槽位，待父分支静止于动作边界时经 `match -> dispose` 结算）。
 - **`resolve` 与异步执行**：每棵树顺序处理消息与状态转换，避免状态竞态；耗时的 Runtime 操作与 Policy 求值异步执行，不阻塞其他 Branch 推进，返回后须经树有效性复核方能应用（过期结果不得恢复已取消工作）。`task_started` 在向 Agent 交付 Prompt 前持久化，任务结束物化及失败语义见 [Runtime 设计](runtime.md) 与 [Agent 接入设计](agent-integration.md) §5。
 
 ### 2.5 效果处理的衔接

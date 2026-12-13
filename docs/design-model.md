@@ -31,7 +31,7 @@ Runtime（动作承载、状态派生、环境与效果边界）
 4. **预测生成（`predict`）**：产出一个或多个不可变 **Proposal**，作为候选推进的假定输入或推理配置。
 5. **过程执行（`launch` / `extent` / `effect`）**：在独立 Branch 中基于 Proposal 提前推进计算，按策略决定权威原调用何时发起（`eager` / `lazy` / `absent`），并控制候选步数与副作用边界。
 6. **验证（`match`）**：依据返回的真实结果或独立 validator 的直接裁决（含无真实结果返回的跳过 / L3 路径），检验 Proposal 是否兼容或达到可接受标准。
-7. **处置与提交（`dispose`）**：执行 `resolve`，落实胜者（`Promote` / `Salvage`）、中间交付（`Yield`）或淘汰清理（`Discard` / `Preempt` / `Compensate`），并沿依赖树传播结果。
+7. **处置与提交（`dispose`）**：执行 `resolve`，落实胜者（`Promote` / `Salvage`）、中间交付（`Yield`）、边界驻留等待（`Wait`）或淘汰清理（`Discard`），并沿依赖树传播结果。
 
 默认情况下 Agent 无需感知后台投机分支；面向协作型 Agent 的受控显式感知入口见 [Branch 语义设计](design/branch-semantics.md) §6。
 

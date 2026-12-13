@@ -35,7 +35,7 @@ default_policy = "coding"
 log_path = "~/.local/share/ascout/ascout.log"
 ```
 
-- **仓库内调试策略**：可将 `policy_dir` 设为本仓库 `assets/policy` 的绝对路径；每份 Policy 为包含 `policy.yaml` 和 `decisions.py` 的子目录（求值依赖 Linux 与 Python 3）。
+- **仓库内调试策略**：可将 `policy_dir` 设为本仓库 `assets/policy` 的绝对路径；每份 Policy 为包含 `policy.yaml`（或同目录变体清单如 `reenter.yaml`）及 Python 策略源码的子目录（求值依赖 Linux 与 Python 3）。
 - **模型配置**：通过 `--model <provider>/<model>` 指定模型，认证复用 Pi 配置目录（查找顺序：`PI_CODING_AGENT_DIR` → 配置项 `models` 所在目录 → `~/.pi/agent`；`--models <file>` 可追加 provider）。
 - **系统运行日志**：`log_path` 写入固定格式 UTF-8 逐行日志，启动时无法打开即拒绝启动，不做轮转。
 
@@ -69,7 +69,7 @@ ascout --resume <run-id>
 ```sh
 # 独立编译与求值 Policy
 cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
-printf '%s\n' '{"process_state":{"steps_completed":12,"phase":"model_inference","result_facts":{},"semantic_facts":{}}}' \
+printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
   | cargo run --example policy -- evaluate /tmp/opencode/policy.json model_explore/extent -
 
 # 从已有运行读取模型输出进行系统外回放（不调用真实模型）
