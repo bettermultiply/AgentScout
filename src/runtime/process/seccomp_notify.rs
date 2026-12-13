@@ -34,7 +34,7 @@ const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
 #[cfg(target_arch = "aarch64")]
 const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
 
-const MAX_ENV_COUNT: usize = 1024;
+const KCMP_FILE: libc::c_int = 0;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -157,78 +157,94 @@ pub fn install_exec_notify_filter() -> io::Result<RawFd> {
     Ok(fd as RawFd)
 }
 
-/// Async-signal-safe: sends a single file descriptor over a Unix domain socket via SCM_RIGHTS.
-pub fn send_fd_raw(sock_fd: RawFd, fd: RawFd) -> io::Result<()> {
-    let mut byte = 2_u8;
+/// Async-signal-safe: sends an exec listener and its action's observation file.
+/// A negative marker slot signals that the command does not need a listener.
+pub(super) fn send_admission(sock_fd: RawFd, marker: Option<(RawFd, RawFd, RawFd)>) -> io::Result<()> {
+    let mut slot = marker.map_or(-1, |(slot, _, _)| slot);
     let mut iov = libc::iovec {
-        iov_base: (&raw mut byte).cast(),
-        iov_len: 1,
+        iov_base: (&raw mut slot).cast(),
+        iov_len: size_of::<RawFd>(),
     };
     let mut control = [0_usize; 8];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
-    unsafe {
-        let header = libc::CMSG_FIRSTHDR(&msg);
-        (*header).cmsg_level = libc::SOL_SOCKET;
-        (*header).cmsg_type = libc::SCM_RIGHTS;
-        (*header).cmsg_len = libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize;
-        libc::CMSG_DATA(header).cast::<RawFd>().write(fd);
+    if let Some((_, listener, records)) = marker {
+        let fds = [listener, records];
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of_val(&fds) as u32) } as usize;
+        unsafe {
+            let header = libc::CMSG_FIRSTHDR(&msg);
+            (*header).cmsg_level = libc::SOL_SOCKET;
+            (*header).cmsg_type = libc::SCM_RIGHTS;
+            (*header).cmsg_len = libc::CMSG_LEN(size_of_val(&fds) as u32) as usize;
+            libc::CMSG_DATA(header).cast::<[RawFd; 2]>().write_unaligned(fds);
+        }
     }
     loop {
         let rc = unsafe { libc::sendmsg(sock_fd, &msg, libc::MSG_NOSIGNAL) };
-        if rc >= 0 {
+        if rc == size_of::<RawFd>() as isize {
             return Ok(());
         }
+        if rc >= 0 {
+            return Err(io::Error::from(io::ErrorKind::WriteZero));
+        }
         let err = io::Error::last_os_error();
-        if err.raw_os_error() != Some(libc::EINTR) {
+        if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
         }
     }
 }
 
-/// Receives a single file descriptor over a Unix domain socket via SCM_RIGHTS.
-pub fn recv_fd(sock_fd: RawFd) -> io::Result<OwnedFd> {
-    let mut byte = 0_u8;
+pub(crate) struct ExecAdmission {
+    listener: OwnedFd,
+    records: OwnedFd,
+    slot: RawFd,
+}
+
+pub(super) fn recv_admission(sock_fd: RawFd) -> io::Result<Option<ExecAdmission>> {
+    let mut slot: RawFd = -1;
     let mut iov = libc::iovec {
-        iov_base: (&raw mut byte).cast(),
-        iov_len: 1,
+        iov_base: (&raw mut slot).cast(),
+        iov_len: size_of::<RawFd>(),
     };
-    // Buffer must hold both SCM_CREDENTIALS (when SO_PASSCRED is set) and SCM_RIGHTS.
+    // SO_PASSCRED adds credentials to the same message.
     let mut control = [0_usize; 16];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen = size_of_val(&control);
-    let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC | libc::MSG_WAITALL) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
     }
     if rc == 0 {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
     }
-    if msg.msg_flags & libc::MSG_CTRUNC == 0 {
-        unsafe {
-            let mut header = libc::CMSG_FIRSTHDR(&msg);
-            while !header.is_null() {
-                if (*header).cmsg_level == libc::SOL_SOCKET
-                    && (*header).cmsg_type == libc::SCM_RIGHTS
-                    && (*header).cmsg_len == libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize
-                {
-                    let fd = libc::CMSG_DATA(header).cast::<RawFd>().read_unaligned();
-                    return Ok(OwnedFd::from_raw_fd(fd));
+    let mut rights = Vec::new();
+    unsafe {
+        let mut header = libc::CMSG_FIRSTHDR(&msg);
+        while !header.is_null() {
+            if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
+                let len = (*header).cmsg_len - libc::CMSG_LEN(0) as usize;
+                let fds = libc::CMSG_DATA(header).cast::<RawFd>();
+                for index in 0..len / size_of::<RawFd>() {
+                    rights.push(OwnedFd::from_raw_fd(fds.add(index).read_unaligned()));
                 }
-                header = libc::CMSG_NXTHDR(&msg, header);
             }
+            header = libc::CMSG_NXTHDR(&msg, header);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "missing seccomp listener fd in SCM_RIGHTS",
-    ))
+    if rc == size_of::<RawFd>() as isize && msg.msg_flags & libc::MSG_CTRUNC == 0 {
+        if slot == -1 && rights.is_empty() {
+            return Ok(None);
+        }
+        if slot >= 0 && let Ok([listener, records]) = <[OwnedFd; 2]>::try_from(rights) {
+            return Ok(Some(ExecAdmission { listener, records, slot }));
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::InvalidData, "invalid exec admission"))
 }
 
 fn notif_recv(listener_fd: RawFd) -> io::Result<SeccompNotif> {
@@ -263,58 +279,48 @@ fn notif_id_valid(listener_fd: RawFd, id: u64) -> bool {
     unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id_val) == 0 }
 }
 
-fn read_remote_bytes(pid: libc::pid_t, addr: u64, dst: &mut [u8]) -> io::Result<usize> {
-    if addr == 0 || dst.is_empty() {
-        return Ok(0);
-    }
-    let local = libc::iovec {
-        iov_base: dst.as_mut_ptr().cast(),
-        iov_len: dst.len(),
-    };
-    let remote = libc::iovec {
-        iov_base: addr as *mut libc::c_void,
-        iov_len: dst.len(),
-    };
-    let n = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
-    if n < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(n as usize)
-}
-
-fn marked_exec(listener_fd: RawFd, notif: &SeccompNotif, shell_pid: u32, marker: &[u8]) -> bool {
+fn marked_exec(
+    listener_fd: RawFd,
+    notif: &SeccompNotif,
+    shell_pid: u32,
+    slot: RawFd,
+    records: RawFd,
+) -> io::Result<bool> {
     // The authenticated admission PID names the outer Bash. A nested shell or
     // program may launch the same argv, but does not inherit this statement's
     // marker. Check parentage while the launching process is blocked in exec.
     if notif.pid != shell_pid {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", notif.pid)) else {
-            return false;
+            return Ok(false);
         };
         let parent = stat.rsplit_once(") ").and_then(|(_, fields)| {
             fields.split_ascii_whitespace().nth(1)?.parse::<u32>().ok()
         });
         if parent != Some(shell_pid) {
-            return false;
+            return Ok(false);
         }
     }
-    let pid = notif.pid as libc::pid_t;
-    let offset = usize::from(notif.data.nr as libc::c_long == libc::SYS_execveat);
-    let mut pointers = [0; MAX_ENV_COUNT * size_of::<usize>()];
-    let Ok(count) = read_remote_bytes(pid, notif.data.args[offset + 2], &mut pointers) else {
-        return false;
+    if !notif_id_valid(listener_fd, notif.id) {
+        return Ok(false);
+    }
+    let comparison = unsafe {
+        libc::syscall(
+            libc::SYS_kcmp,
+            libc::getpid(),
+            notif.pid as libc::pid_t,
+            KCMP_FILE,
+            records as libc::c_ulong,
+            slot as libc::c_ulong,
+        )
     };
-    let mut value = [0; 64];
-    for bytes in pointers[..count].chunks_exact(size_of::<usize>()) {
-        let address = usize::from_ne_bytes(bytes.try_into().unwrap());
-        if address == 0 {
-            break;
-        }
-        let read = read_remote_bytes(pid, address as u64, &mut value[..marker.len()]);
-        if read.ok() == Some(marker.len()) && &value[..marker.len()] == marker {
-            return notif_id_valid(listener_fd, notif.id);
-        }
+    if comparison < 0 {
+        let error = io::Error::last_os_error();
+        return match error.raw_os_error() {
+            Some(libc::EBADF | libc::ESRCH) => Ok(false),
+            _ => Err(error),
+        };
     }
-    false
+    Ok(comparison == 0 && notif_id_valid(listener_fd, notif.id))
 }
 
 /// Closing the stop channel wakes poll. The scope joins the worker before its
@@ -325,24 +331,22 @@ pub struct ExecNotifyListener<'scope> {
 }
 
 impl<'scope> ExecNotifyListener<'scope> {
-    pub fn spawn(
+    pub(crate) fn spawn(
         scope: &'scope thread::Scope<'scope, '_>,
-        listener: OwnedFd,
+        admission: ExecAdmission,
         shell_pid: u32,
-        token: &str,
         on_trigger: impl FnOnce() + Send + 'scope,
     ) -> io::Result<Self> {
-        if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid exec marker"));
-        }
-        let marker = format!("__ascout_exec_{token}=1\0");
         let (stop, wake) = UnixStream::pair()?;
         let worker = thread::Builder::new().name("ascout-exec-notify".into()).spawn_scoped(scope, move || {
+            let ExecAdmission { listener, records, slot } = admission;
             let fd = listener.as_raw_fd();
             let mut events = [fd, wake.as_raw_fd()].map(|fd| libc::pollfd {
                 fd, events: libc::POLLIN, revents: 0,
             });
             let mut armed = Some(on_trigger);
+            // The first exec starts Bash itself, before it can create a marker.
+            let mut starting_shell = true;
             loop {
                 if unsafe { libc::poll(events.as_mut_ptr(), 2, -1) } < 0 {
                     let err = io::Error::last_os_error();
@@ -358,10 +362,17 @@ impl<'scope> ExecNotifyListener<'scope> {
                     Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) => continue,
                     Err(err) => return Err(err),
                 };
-                if armed.is_some() && marked_exec(fd, &notif, shell_pid, marker.as_bytes())
-                    && let Some(callback) = armed.take()
-                {
-                    callback();
+                if starting_shell && notif.pid == shell_pid {
+                    starting_shell = false;
+                } else if armed.is_some() {
+                    match marked_exec(fd, &notif, shell_pid, slot, records.as_raw_fd()) {
+                        Ok(true) => armed.take().unwrap()(),
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(%error, "skipping mid-action fork: cannot compare exec marker file descriptions");
+                            armed = None;
+                        }
+                    }
                 }
                 // Freeze may have restarted execve; ENOENT on the old ID is benign.
                 notif_continue(fd, notif.id)?;
@@ -384,17 +395,30 @@ mod tests {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
+    const RUNNER: &str = r#"#!/bin/bash
+for fd in /proc/$$/fd/*; do
+    case $(readlink "$fd") in
+        '/memfd:ascout-bash (deleted)') exit 91 ;;
+    esac
+done
+if [[ -v BASH_ENV ]] || compgen -e | grep -q '^__ascout_exec_'; then
+    exit 92
+fi
+cat value
+"#;
+
     fn run(source: &str, offset: usize) -> (std::process::Output, Vec<String>) {
-        const TOKEN: &str = "e760310a887fb636eefbdf7b15fe6153";
         let temp = tempfile::tempdir().unwrap();
         let value = temp.path().join("value");
         std::fs::write(&value, "before\n").unwrap();
         // An actual exec under the same name and argv can happen before the
         // selected Bash statement. Read the file while exec is still blocked.
         use std::os::unix::fs::PermissionsExt;
-        let runner = temp.path().join("pytest");
-        std::fs::write(&runner, "#!/bin/sh\ncat value\n").unwrap();
-        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for program in ["pytest", "fdflags"] {
+            let runner = temp.path().join(program);
+            std::fs::write(&runner, RUNNER).unwrap();
+            std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let (host, mut holder) = UnixStream::pair().unwrap();
         let mut hits = Vec::new();
         let output = thread::scope(|scope| {
@@ -407,17 +431,20 @@ mod tests {
                     .current_dir(temp.path())
                     .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
                     .env_remove("BASH_ENV");
-                unsafe { cmd.pre_exec(move || handshake::await_admission(fd, true)); }
-                let _observation = BashObservation::attach(&mut cmd, source, Some((offset, TOKEN)));
+                let observation = BashObservation::attach(&mut cmd, source, Some(offset));
+                let marker = observation.as_ref().and_then(BashObservation::exec_marker);
+                unsafe { cmd.pre_exec(move || handshake::await_admission(fd, true, marker)); }
                 cmd.output().unwrap()
             });
             let (fd, gate) = handshake::admit(&host, None, &CancelHandle::default(), true, || Ok(())).unwrap();
-            let listener = ExecNotifyListener::spawn(scope, fd.unwrap(), gate.pid, TOKEN, || {
+            let listener = fd.map(|fd| ExecNotifyListener::spawn(scope, fd, gate.pid, || {
                 hits.push(std::fs::read_to_string(&value).unwrap());
-            }).unwrap();
+            }).unwrap());
             gate.release().unwrap();
             let output = child.join().unwrap();
-            listener.stop().unwrap();
+            if let Some(listener) = listener {
+                listener.stop().unwrap();
+            }
             output
         });
         (output, hits)
@@ -447,6 +474,15 @@ mod tests {
             assert!(output.status.success());
             assert!(hits.is_empty(), "{source}");
         }
+    }
+
+    #[test]
+    fn preserves_path_lookup_for_fdflags_and_marks_quoted_arguments() {
+        let source = "fdflags -q; sed -i 's/before/after/' value && fdflags 'two words'";
+        let (output, hits) = run(source, source.rfind("fdflags").unwrap());
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"before\nafter\n");
+        assert_eq!(hits, ["after\n"]);
     }
 
     #[test]

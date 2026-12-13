@@ -493,7 +493,7 @@ mod tests {
         let mut writes = CommandWrites::default();
         writes.record(make_event(EVT_FILE_WRITE, "/workspace/__pycache__/a.pyc"));
         writes.record(make_event(EVT_FILE_WRITE, "/workspace/.git/objects/ab/cd"));
-        let recorded: Vec<&str> = writes.paths().filter_map(|p| p.to_str()).collect();
+        let recorded: Vec<&str> = writes.total_paths().into_iter().filter_map(|p| p.to_str()).collect();
         assert_eq!(
             recorded,
             vec![

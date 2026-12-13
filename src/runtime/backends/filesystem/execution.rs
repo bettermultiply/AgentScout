@@ -2,7 +2,7 @@ use super::*;
 use crate::protocol::contract::AgentLaunch;
 use crate::runtime::backends::filesystem::process::FreezeMechanism;
 use serde_json::Value;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, Write};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
@@ -474,20 +474,15 @@ impl FilesystemBackend {
             && self.process.freeze_mechanism() == FreezeMechanism::Cgroup
             && request["command"].is_string()
         {
-            fork_trigger.filter(|trigger| trigger.is_valid()).and_then(|trigger| {
-                let mut bytes = [0; 16];
-                std::fs::File::open("/dev/urandom").ok()?.read_exact(&mut bytes).ok()?;
-                let token = u128::from_ne_bytes(bytes);
-                Some((trigger.statement_offset, format!("{token:032x}")))
-            })
+            fork_trigger.filter(|trigger| trigger.is_valid()).map(|trigger| trigger.statement_offset)
         } else {
             None
         };
         if command_groups.is_some() {
             request["_command_admission"] = Value::Bool(true);
         }
-        if let Some((offset, token)) = &active_fork_trigger {
-            request["_fork_trigger"] = serde_json::json!([offset, token]);
+        if let Some(offset) = active_fork_trigger {
+            request["_fork_trigger"] = serde_json::json!(offset);
         }
         if let Some(watcher) = &watcher {
             watcher.lock().map_err(error)?.begin(watch_scope);
@@ -557,12 +552,12 @@ impl FilesystemBackend {
             }
             let mut barrier_failure = None;
             let output = std::thread::scope(|scope| {
-                let listener = if let (Some(lfd), Some((_, token)), Some(gate)) = (listener_fd, active_fork_trigger, admitted_gate.as_ref()) {
+                let listener = if let (Some(lfd), Some(gate)) = (listener_fd, admitted_gate.as_ref()) {
                     let command_ref = command.as_ref();
                     let watcher_ref = watcher.as_ref();
                     let failure = &mut barrier_failure;
                     Some(crate::runtime::process::seccomp_notify::ExecNotifyListener::spawn(
-                        scope, lfd, gate.pid, &token, move || {
+                        scope, lfd, gate.pid, move || {
                             let Some(sink) = self.fork_point_sink.lock().unwrap().clone() else { return };
                             let result = sink(context, cancel, &mut |child| {
                                 let scopes = Self::resolve_environment(&*self.lock()?, id)?.scopes;

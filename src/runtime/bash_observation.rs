@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
@@ -11,10 +11,13 @@ const LIMIT: usize = 64;
 // Keep worst-case JSON escaping below the one-MiB execution header limit.
 const MAX_BYTES: u64 = 128 * 1024;
 
-pub struct BashObservation(File);
+pub struct BashObservation {
+    records: File,
+    marker_fd: Option<RawFd>,
+}
 
 impl BashObservation {
-    pub fn attach(command: &mut Command, source: &str, fork: Option<(usize, &str)>) -> Option<Self> {
+    pub fn attach(command: &mut Command, source: &str, fork: Option<usize>) -> Option<Self> {
         if !source.contains([';', '|', '\n']) && !source.contains("&&") {
             return None;
         }
@@ -32,17 +35,28 @@ impl BashObservation {
             key.as_encoded_bytes().starts_with(b"BASH_FUNC_")
                 || matches!(key.to_str(), Some("BASHOPTS" | "SHELLOPTS" | "POSIXLY_CORRECT"))
         };
-        let trap = fork
-            .filter(|_| {
-                !command.get_envs().any(|(key, value)| value.is_some() && unsuitable(key))
-                    && !std::env::vars_os().any(|(key, _)| unsuitable(&key))
-            })
-            .and_then(|(offset, token)| trigger::trap(source, offset, token));
-        Self::install(command, trap.unwrap_or_default()).ok()
+        if fork.is_some()
+            && (command.get_envs().any(|(key, value)| value.is_some() && unsuitable(key))
+                || std::env::vars_os().any(|(key, _)| unsuitable(&key)))
+        {
+            return None;
+        }
+        let trap = fork.and_then(|offset| trigger::trap(source, offset));
+        Self::install(command, trap, fork.is_some()).ok()
     }
 
-    fn install(command: &mut Command, (setup, mark): (String, String)) -> io::Result<Self> {
+    pub fn exec_marker(&self) -> Option<(RawFd, RawFd)> {
+        self.marker_fd.map(|fd| (fd, self.records.as_raw_fd()))
+    }
+
+    fn install(
+        command: &mut Command,
+        trap: Option<(String, String)>,
+        protect_records: bool,
+    ) -> io::Result<Self> {
         let mut script = memfd()?;
+        let armed = trap.is_some();
+        let (setup, mark) = trap.unwrap_or_default();
         let records_writer = high_fd(&memfd()?)?;
         let records = records_writer.try_clone()?;
         let script_reader = high_fd(&File::open(format!(
@@ -54,13 +68,20 @@ impl BashObservation {
         // Bash emits one extra DEBUG event immediately before the EXIT trap's
         // printf. Keep one lookahead so that event cannot truncate a 64-command run.
         let cutoff = LIMIT + 2;
-        let mark = mark.replace('\'', "'\\''");
+        let protection = protect_records
+            .then(|| trigger::protect_records(records_fd))
+            .unwrap_or_default();
+        let mark = mark
+            .replace("\0script_fd", &script_fd.to_string())
+            .replace("\0records_fd", &records_fd.to_string())
+            .replace('\'', "'\\''");
         write!(
             script,
             r#"declare -a __ascout_start=("$_")
 unset BASH_ENV
 exec {script_fd}<&-
 declare -a __ascout_previous __ascout_count=(0)
+{protection}
 {setup}
 trap '{{ builtin printf "%s\0" X "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}" >&{records_fd} || :; }} 2>/dev/null' EXIT
 trap '{{ __ascout_line=$LINENO __ascout_previous=("$_" "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}")
@@ -94,15 +115,15 @@ trap '{{ __ascout_line=$LINENO __ascout_previous=("$_" "$?" "$BASH_COMMAND" "$EP
                 Ok(())
             });
         }
-        Ok(Self(records))
+        Ok(Self { records, marker_fd: armed.then_some(script_fd) })
     }
 
     pub fn add_to(mut self, event: &mut Value) {
         let mut bytes = Vec::new();
         let result = self
-            .0
+            .records
             .seek(SeekFrom::Start(0))
-            .and_then(|_| self.0.take(MAX_BYTES + 1).read_to_end(&mut bytes));
+            .and_then(|_| self.records.take(MAX_BYTES + 1).read_to_end(&mut bytes));
         let parsed = if result.is_ok() && bytes.len() as u64 <= MAX_BYTES {
             parse(&bytes, event["exit_code"].as_i64())
         } else {

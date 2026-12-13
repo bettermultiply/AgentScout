@@ -4,10 +4,27 @@ use std::collections::BTreeSet;
 
 use super::LIMIT;
 
-pub(super) fn trap(source: &str, offset: usize, token: &str) -> Option<(String, String)> {
-    if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
+// Load fdflags only around the operations that need it. Command lookup must
+// see a PATH program named fdflags, even when it is the selected statement.
+// help checks Bash's builtin table without searching PATH or spawning a process.
+const LOAD: &str = "[[ -f /usr/lib/bash/fdflags ]] && ! builtin help -d fdflags >/dev/null 2>&1 && builtin enable -f /usr/lib/bash/fdflags fdflags 2>/dev/null";
+const UNLOAD: &str = "builtin enable -d fdflags || builtin enable -n fdflags";
+
+pub(super) fn protect_records(fd: i32) -> String {
+    format!(
+        r#"builtin unset -v __ascout_trigger_enabled __ascout_trigger_marked
+if {LOAD}; then
+    if builtin fdflags -s +cloexec {fd} 2>/dev/null; then __ascout_trigger_enabled=1; fi
+    {UNLOAD}
+fi
+if [[ ${{__ascout_trigger_enabled-}} != 1 ]]; then
+    exec {fd}>&-
+    builtin return 0
+fi"#
+    )
+}
+
+pub(super) fn trap(source: &str, offset: usize) -> Option<(String, String)> {
     let mut rest = source.trim_start_matches([' ', '\t', '\n']);
     let mut statements = Vec::new();
     while !rest.is_empty() {
@@ -68,7 +85,6 @@ pub(super) fn trap(source: &str, offset: usize, token: &str) -> Option<(String, 
     {
         return None;
     }
-    let marker = format!("__ascout_exec_{token}");
     let mut checks = BTreeSet::new();
     for (start, _, words) in &statements {
         let safe_builtin = *start != offset
@@ -89,20 +105,31 @@ pub(super) fn trap(source: &str, offset: usize, token: &str) -> Option<(String, 
         ));
     }
     let checks = checks.into_iter().collect::<Vec<_>>().join(" && ");
-    // Set the marker while Bash is still running the DEBUG trap, before it
-    // forks. Only this statement's exec receives it. Every other outer DEBUG
-    // event removes it, including after a failed attempt to launch the program.
     let target = target.join(" ").replace('\'', "'\\''");
+    let script_fd = "\0script_fd";
+    let records_fd = "\0records_fd";
+    // Bash keeps descriptor changes made by exec. Invoking it through `builtin`
+    // would restore the old descriptors when that wrapper returns.
     Some((
-        format!(
-            "builtin unset -v __ascout_trigger_enabled {marker}\nif {checks}; then __ascout_trigger_enabled=1; fi"
-        ),
+        format!("if ! {{ {checks}; }}; then builtin unset -v __ascout_trigger_enabled; fi"),
         format!(
             r#"
     if [[ ${{__ascout_trigger_enabled-}} == 1 && $BASH_SUBSHELL == 0 && $BASHPID == $$ ]]; then
-        builtin unset -v {marker}
-        if [[ $__ascout_line == {line} ]] && builtin test "${{__ascout_previous[2]}}" = '{target}'; then
-            builtin export {marker}=1
+        if [[ ${{__ascout_trigger_marked-}} == 1 ]]; then
+            if [[ /proc/self/fd/{script_fd} -ef /proc/self/fd/{records_fd} ]]; then
+                exec {script_fd}>&-
+            fi
+            builtin unset -v __ascout_trigger_marked
+        fi
+        if [[ $__ascout_line == {line} ]] && builtin test "${{__ascout_previous[2]}}" = '{target}' && [[ ! -L /proc/self/fd/{script_fd} ]] && {LOAD}; then
+            if exec {script_fd}>&{records_fd}; then
+                if builtin fdflags -s +cloexec {script_fd}; then
+                    __ascout_trigger_marked=1
+                else
+                    exec {script_fd}>&-
+                fi
+            fi
+            {UNLOAD}
         fi
     fi"#
         ),

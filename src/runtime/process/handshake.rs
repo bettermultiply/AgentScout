@@ -25,7 +25,7 @@ pub(crate) fn admit(
     cancel: &CancelHandle,
     expect_listener: bool,
     register: impl FnOnce() -> io::Result<()>,
-) -> Result<(Option<std::os::fd::OwnedFd>, GoGate), BackendError> {
+) -> Result<(Option<super::seccomp_notify::ExecAdmission>, GoGate), BackendError> {
     let io_error = |error: io::Error| BackendError::new(error.to_string());
     socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(io_error)?;
     let mut ready = [0];
@@ -59,14 +59,14 @@ pub(crate) fn admit(
             if cancel.is_cancelled() {
                 return Err(BackendError::interrupted());
             }
-            match super::seccomp_notify::recv_fd(host.as_raw_fd()) {
+            match super::seccomp_notify::recv_admission(host.as_raw_fd()) {
                 Ok(fd) => break fd,
                 Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
                     && Instant::now() < deadline => continue,
                 Err(error) => return Err(io_error(error)),
             }
         };
-        Some(fd)
+        fd
     } else {
         None
     };
@@ -132,7 +132,11 @@ pub fn pid(socket: &UnixStream) -> io::Result<u32> {
 }
 
 /// Called from pre_exec, after the holder has consumed the full request.
-pub fn await_admission(fd: libc::c_int, install_notify: bool) -> io::Result<()> {
+pub fn await_admission(
+    fd: libc::c_int,
+    expect_listener: bool,
+    marker: Option<(libc::c_int, libc::c_int)>,
+) -> io::Result<()> {
     let mut byte = 1_u8;
     loop {
         let status = unsafe { libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_NOSIGNAL) };
@@ -144,11 +148,18 @@ pub fn await_admission(fd: libc::c_int, install_notify: bool) -> io::Result<()> 
             return Err(error);
         }
     }
-    if install_notify {
-        let lfd = super::seccomp_notify::install_exec_notify_filter()?;
-        let sent = super::seccomp_notify::send_fd_raw(fd, lfd);
-        unsafe { libc::close(lfd) };
-        sent?;
+    if expect_listener {
+        use super::seccomp_notify::{install_exec_notify_filter, send_admission};
+
+        if let Some((slot, records, listener)) = marker.and_then(|(slot, records)| {
+            install_exec_notify_filter().ok().map(|listener| (slot, records, listener))
+        }) {
+            let sent = send_admission(fd, Some((slot, listener, records)));
+            unsafe { libc::close(listener) };
+            sent?;
+        } else {
+            send_admission(fd, None)?;
+        }
     }
     loop {
         let status = unsafe { libc::read(fd, (&raw mut byte).cast(), 1) };
