@@ -457,11 +457,19 @@ pub(crate) fn extract_authority_write_summary(
         branch
             .progress
             .action_writes_summary_for_actions(&suffix_action_ids, replacement)
-            .unwrap_or_else(|| AuthorityWriteSummary {
-                available: tree
-                    .metrics
-                    .contains(&crate::control_plane::policy::PolicyMetric::ActionWrites),
-                ..AuthorityWriteSummary::default()
+            .unwrap_or_else(|| {
+                let mut fallback = AuthorityWriteSummary {
+                    available: tree
+                        .metrics
+                        .contains(&crate::control_plane::policy::PolicyMetric::ActionWrites)
+                        || replacement.is_some(),
+                    ..AuthorityWriteSummary::default()
+                };
+                if let Some((_, rep_paths, rep_truncated)) = replacement {
+                    fallback.paths.extend(rep_paths.iter().cloned());
+                    fallback.truncated |= rep_truncated;
+                }
+                fallback
             })
     } else {
         AuthorityWriteSummary::default()

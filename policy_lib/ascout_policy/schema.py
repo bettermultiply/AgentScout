@@ -592,12 +592,12 @@ class ActionFreshness:
         return bool(self.available and action_id is not None and action_id in self.waw_conflicts)
 
     def raw_deps_for(self, action_id: str | None) -> tuple[str, ...]:
-        if not self.available or action_id is None:
+        if action_id is None:
             return ()
         return self.raw_deps.get(action_id, ())
 
     def waw_deps_for(self, action_id: str | None) -> tuple[str, ...]:
-        if not self.available or action_id is None:
+        if action_id is None:
             return ()
         return self.waw_deps.get(action_id, ())
 

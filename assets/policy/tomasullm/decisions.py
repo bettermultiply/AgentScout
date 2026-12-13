@@ -885,6 +885,9 @@ def _safe_actions(
 
     for entry in actions:
         aid = entry.action_id
+        if aid in consumed:
+            continue
+
         effect_kind, non_cache_writes = _classify_effect_and_writes(
             entry,
             writes_by_action,
@@ -895,10 +898,6 @@ def _safe_actions(
         )
         rec_write = writes_by_action.get(aid)
         rec_read = reads_by_action.get(aid)
-
-        if aid in consumed:
-            unconsumed_writers.discard(aid)
-            continue
 
         reads_poisoned = poisoned_truncated or any(
             dep in poisoned_actions for dep in action_freshness.raw_deps_for(aid)

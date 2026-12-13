@@ -112,22 +112,21 @@ pub(crate) fn compute_action_freshness(
     unchanged_dirs: &[String],
     ignore_globs: &[String],
 ) -> Value {
-    if !inputs.authority_writes.available {
-        return json!({"available": false, "statuses": {}});
-    }
-
     let is_ignored = |path: &str| {
         !ignore_globs.is_empty()
             && crate::control_plane::policy::path_matches_any_glob(path, ignore_globs)
     };
-    let auth_writes_paths: BTreeSet<String> = inputs
-        .authority_writes
-        .paths
-        .iter()
-        .filter(|p| !is_ignored(p))
-        .cloned()
-        .collect();
-    let auth_writes_truncated = inputs.authority_writes.truncated;
+    let filter_paths = |paths: &BTreeSet<String>| -> BTreeSet<String> {
+        paths.iter().filter(|p| !is_ignored(p)).cloned().collect()
+    };
+
+    let auth_available = inputs.authority_writes.available;
+    let auth_writes_paths = if auth_available {
+        filter_paths(&inputs.authority_writes.paths)
+    } else {
+        BTreeSet::new()
+    };
+    let auth_writes_truncated = auth_available && inputs.authority_writes.truncated;
 
     let unchanged_file_set: HashSet<&str> = unchanged_files.iter().map(String::as_str).collect();
     let unchanged_dir_set: HashSet<&str> = unchanged_dirs.iter().map(String::as_str).collect();
@@ -156,7 +155,7 @@ pub(crate) fn compute_action_freshness(
     let mut waw_conflicts: BTreeSet<String> = BTreeSet::new();
     let mut raw_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut waw_deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut prior_writers: Vec<(&str, &BTreeSet<String>)> = Vec::new();
+    let mut prior_writers: Vec<(&str, BTreeSet<String>)> = Vec::new();
 
     for action_id in &inputs.action_ids {
         if action_id.is_empty() {
@@ -165,20 +164,25 @@ pub(crate) fn compute_action_freshness(
         let read_rec = reads_by_action.get(action_id.as_str()).copied();
         let write_rec = writes_by_action.get(action_id.as_str()).copied();
 
-        if let Some(w) = write_rec
-            && !w.published_paths.is_empty()
+        let filtered_reads = read_rec.map(|r| (filter_paths(&r.paths), filter_paths(&r.dir_listings)));
+        let filtered_published = write_rec
+            .map(|w| filter_paths(&w.published_paths))
+            .unwrap_or_default();
+
+        if auth_available
+            && !filtered_published.is_empty()
             && (auth_writes_truncated
-                || paths_overlap(&w.published_paths, &effective_auth_file_writes))
+                || paths_overlap(&filtered_published, &effective_auth_file_writes))
         {
             waw_conflicts.insert(action_id.clone());
         }
 
-        if let Some(r) = read_rec {
+        if let Some((read_paths, read_dirs)) = &filtered_reads {
             let deps: Vec<String> = prior_writers
                 .iter()
                 .filter(|(_, prior_paths)| {
-                    paths_overlap(&r.paths, prior_paths)
-                        || dir_listings_overlap(&r.dir_listings, prior_paths)
+                    paths_overlap(read_paths, prior_paths)
+                        || dir_listings_overlap(read_dirs, prior_paths)
                 })
                 .map(|(prior_id, _)| (*prior_id).to_owned())
                 .collect();
@@ -187,12 +191,10 @@ pub(crate) fn compute_action_freshness(
             }
         }
 
-        if let Some(w) = write_rec
-            && !w.published_paths.is_empty()
-        {
+        if !filtered_published.is_empty() {
             let deps: Vec<String> = prior_writers
                 .iter()
-                .filter(|(_, prior_paths)| paths_overlap(&w.published_paths, prior_paths))
+                .filter(|(_, prior_paths)| paths_overlap(&filtered_published, prior_paths))
                 .map(|(prior_id, _)| (*prior_id).to_owned())
                 .collect();
             if !deps.is_empty() {
@@ -200,57 +202,57 @@ pub(crate) fn compute_action_freshness(
             }
         }
 
-        let has_writes = auth_writes_truncated
-            || !auth_writes_paths.is_empty()
-            || tainted_writes_truncated
-            || !tainted_writes.is_empty();
-        let status = if !has_writes {
-            "fresh"
-        } else {
-            match read_rec {
-                None => "unknown",
-                Some(r) if r.truncated => "unknown",
-                Some(_) if auth_writes_truncated || tainted_writes_truncated => "tainted",
-                Some(r) => {
-                    let effective_read_dirs: BTreeSet<String> = r
-                        .dir_listings
-                        .iter()
-                        .filter(|d| !unchanged_dir_set.contains(d.as_str()))
-                        .cloned()
-                        .collect();
-                    let auth_conflict = paths_overlap(&r.paths, &effective_auth_file_writes)
-                        || dir_listings_overlap(&effective_read_dirs, &auth_writes_paths);
-                    let tainted_conflict = paths_overlap(&r.paths, &tainted_writes)
-                        || dir_listings_overlap(&r.dir_listings, &tainted_writes);
-                    if auth_conflict || tainted_conflict {
-                        "tainted"
-                    } else {
-                        "fresh"
-                    }
-                }
-            }
-        };
-
-        statuses.insert(action_id.clone(), status);
-        if matches!(status, "tainted" | "unknown")
-            && let Some(w) = write_rec
-        {
-            if w.truncated {
-                tainted_writes_truncated = true;
+        if auth_available {
+            let has_writes = auth_writes_truncated
+                || !auth_writes_paths.is_empty()
+                || tainted_writes_truncated
+                || !tainted_writes.is_empty();
+            let status = if !has_writes {
+                "fresh"
             } else {
-                tainted_writes.extend(w.paths.iter().filter(|p| !is_ignored(p)).cloned());
+                match (read_rec, &filtered_reads) {
+                    (None, _) => "unknown",
+                    (Some(r), _) if r.truncated => "unknown",
+                    (Some(_), _) if auth_writes_truncated || tainted_writes_truncated => "tainted",
+                    (Some(_), Some((read_paths, read_dirs))) => {
+                        let effective_read_dirs: BTreeSet<String> = read_dirs
+                            .iter()
+                            .filter(|d| !unchanged_dir_set.contains(d.as_str()))
+                            .cloned()
+                            .collect();
+                        let auth_conflict = paths_overlap(read_paths, &effective_auth_file_writes)
+                            || dir_listings_overlap(&effective_read_dirs, &auth_writes_paths);
+                        let tainted_conflict = paths_overlap(read_paths, &tainted_writes)
+                            || dir_listings_overlap(read_dirs, &tainted_writes);
+                        if auth_conflict || tainted_conflict {
+                            "tainted"
+                        } else {
+                            "fresh"
+                        }
+                    }
+                    (Some(_), None) => "unknown",
+                }
+            };
+
+            statuses.insert(action_id.clone(), status);
+            if matches!(status, "tainted" | "unknown")
+                && let Some(w) = write_rec
+            {
+                if w.truncated {
+                    tainted_writes_truncated = true;
+                } else {
+                    tainted_writes.extend(w.paths.iter().filter(|p| !is_ignored(p)).cloned());
+                }
             }
         }
 
-        if let Some(w) = write_rec
-            && !w.published_paths.is_empty()
-        {
-            prior_writers.push((action_id.as_str(), &w.published_paths));
+        if !filtered_published.is_empty() {
+            prior_writers.push((action_id.as_str(), filtered_published));
         }
     }
 
     json!({
-        "available": true,
+        "available": auth_available,
         "statuses": statuses,
         "waw_conflicts": waw_conflicts,
         "raw_deps": raw_deps,

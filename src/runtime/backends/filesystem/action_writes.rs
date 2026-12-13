@@ -32,7 +32,7 @@ const HASH_GUARD_MAX_BYTES: u64 = 1024 * 1024; // 1 MiB
 
 #[derive(Default, Serialize, Clone, Debug, PartialEq, Eq)]
 pub(super) struct Writes {
-    pub(super) paths: BTreeSet<PathBuf>,
+    pub(super) paths: BTreeSet<String>,
     pub(super) truncated: bool,
 }
 
@@ -44,8 +44,12 @@ impl Writes {
         }
     }
 
-    fn insert(&mut self, path: PathBuf) {
-        self.paths.insert(path);
+    fn insert(&mut self, path: &Path) {
+        let Some(path) = path.to_str() else {
+            self.truncated = true;
+            return;
+        };
+        self.paths.insert(path.to_owned());
     }
 
     fn merge(&mut self, other: &Self) {
@@ -61,6 +65,7 @@ struct FileMeta {
     mode: u32,
     ctime_ns: i128,
     is_regular: bool,
+    is_dir: bool,
     is_whiteout: bool,
     /// Optional content digest captured only for small regular files whose `ctime`
     /// is close enough to the snapshot start to risk a same-tick same-size overwrite.
@@ -71,6 +76,7 @@ impl FileMeta {
     fn from_path(path: &Path, meta: &fs::Metadata, hash_if_recent: bool, cutoff_ns: i128) -> Self {
         let ft = meta.file_type();
         let is_regular = ft.is_file();
+        let is_dir = ft.is_dir();
         // OverlayFS whiteout: char device 0:0
         let is_whiteout = ft.is_char_device() && meta.rdev() == 0;
         let ctime_ns = (meta.ctime() as i128) * 1_000_000_000 + (meta.ctime_nsec() as i128);
@@ -86,16 +92,26 @@ impl FileMeta {
             mode: meta.mode(),
             ctime_ns,
             is_regular,
+            is_dir,
             is_whiteout,
             content_hash,
         }
     }
 
     fn meta_unchanged(&self, other: &Self) -> bool {
+        if self.is_dir && other.is_dir {
+            // Directory ctime/size changes whenever children are added or removed;
+            // child entries are tracked directly, so only treat directory-level
+            // identity/mode changes as writes to the directory itself.
+            return self.ino == other.ino
+                && self.mode == other.mode
+                && self.is_whiteout == other.is_whiteout;
+        }
         self.ino == other.ino
             && self.size == other.size
             && self.mode == other.mode
             && self.ctime_ns == other.ctime_ns
+            && self.is_dir == other.is_dir
             && self.is_whiteout == other.is_whiteout
     }
 }
@@ -239,11 +255,11 @@ fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> Writes {
         match before.entries.get(target_path) {
             None => {
                 // Newly created file, directory, symlink, or whiteout in upperdir.
-                result.insert(target_path.clone());
+                result.insert(target_path);
             }
             Some((_, before_meta)) => {
                 if !before_meta.meta_unchanged(after_meta) {
-                    result.insert(target_path.clone());
+                    result.insert(target_path);
                 } else if after_meta.is_regular && after_meta.ctime_ns >= before_cutoff_ns {
                     // Same coarse clock tick window: verify content hash for small files,
                     // otherwise conservatively treat as modified.
@@ -256,7 +272,7 @@ fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> Writes {
                         _ => false,
                     };
                     if !unchanged {
-                        result.insert(target_path.clone());
+                        result.insert(target_path);
                     }
                 }
             }
@@ -266,7 +282,7 @@ fn diff_snapshots(before: &Snapshot, after: &Snapshot) -> Writes {
     // Entries present in `before` upperdir that vanished in `after` were deleted/moved.
     for target_path in before.entries.keys() {
         if !after.entries.contains_key(target_path) {
-            result.insert(target_path.clone());
+            result.insert(target_path);
         }
     }
 
@@ -379,9 +395,9 @@ mod tests {
         let (writes, post) = watch.finish_epochs();
         assert!(post.is_none());
         assert!(!writes.truncated);
-        assert!(writes.paths.contains(&PathBuf::from("/workspace/created.txt")));
-        assert!(writes.paths.contains(&PathBuf::from("/workspace/existing.txt")));
-        assert!(writes.paths.contains(&PathBuf::from("/workspace/removed.txt")));
+        assert!(writes.paths.contains("/workspace/created.txt"));
+        assert!(writes.paths.contains("/workspace/existing.txt"));
+        assert!(writes.paths.contains("/workspace/removed.txt"));
     }
 
     #[test]
@@ -398,7 +414,7 @@ mod tests {
 
         let (writes, _) = watch.finish_epochs();
         assert!(!writes.truncated);
-        assert!(writes.paths.contains(&PathBuf::from("/workspace/data.bin")));
+        assert!(writes.paths.contains("/workspace/data.bin"));
     }
 
     #[test]
@@ -418,7 +434,9 @@ mod tests {
     #[test]
     fn transient_file_created_and_deleted_in_same_command_is_omitted() {
         let upper = tempfile::TempDir::new().unwrap();
-        let tmp = upper.path().join("ephemeral.tmp");
+        let sub = upper.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let tmp = sub.join("ephemeral.tmp");
 
         let mut watch = Watch::new();
         watch.begin(vec![(upper.path().to_path_buf(), PathBuf::from("/workspace"))]);
@@ -481,11 +499,11 @@ mod tests {
         let post = post.expect("post_fork writes present");
         assert!(!total.truncated);
         assert!(!post.truncated);
-        assert!(total.paths.contains(&PathBuf::from("/workspace/app.py")));
-        assert!(total.paths.contains(&PathBuf::from("/workspace/pre_only.py")));
-        assert!(total.paths.contains(&PathBuf::from("/workspace/post_only.py")));
-        assert!(post.paths.contains(&PathBuf::from("/workspace/app.py")));
-        assert!(post.paths.contains(&PathBuf::from("/workspace/post_only.py")));
-        assert!(!post.paths.contains(&PathBuf::from("/workspace/pre_only.py")));
+        assert!(total.paths.contains("/workspace/app.py"));
+        assert!(total.paths.contains("/workspace/pre_only.py"));
+        assert!(total.paths.contains("/workspace/post_only.py"));
+        assert!(post.paths.contains("/workspace/app.py"));
+        assert!(post.paths.contains("/workspace/post_only.py"));
+        assert!(!post.paths.contains("/workspace/pre_only.py"));
     }
 }

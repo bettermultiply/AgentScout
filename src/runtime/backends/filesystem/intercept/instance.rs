@@ -192,6 +192,7 @@ impl Instance {
                     notified: false,
                     killed: false,
                     writes: Default::default(),
+                    write_epoch: 0,
                     dropped_at_rotation: 0,
                     reads: Default::default(),
                     outside_path: None,
@@ -263,6 +264,7 @@ struct CmdState {
 #[derive(Clone, Copy)]
 struct Maps {
     command: i32,
+    write_epoch: i32,
     holder: i32,
     bg: i32,
     managed: i32,
@@ -272,7 +274,11 @@ impl Maps {
     fn state(self, key: u64) -> io::Result<CmdState> {
         unsafe { lsm::lookup(self.command, &key) }
     }
+    fn set_write_epoch(self, key: u64, epoch: u32) -> io::Result<()> {
+        lsm::update(self.write_epoch, &key, &epoch, 0)
+    }
     fn remove_command(self, key: u64) -> io::Result<()> {
+        let _ = lsm::delete(self.write_epoch, &key);
         lsm::delete(self.command, &key)
     }
     fn remove_groups(self, [env, holder, bg]: [u64; 3]) -> io::Result<()> {
@@ -293,6 +299,7 @@ struct RunningCommand {
     notified: bool,
     killed: bool,
     writes: ringbuf::CommandWrites,
+    write_epoch: u32,
     dropped_at_rotation: u32,
     reads: ringbuf::CommandReads,
     outside_path: Option<PathBuf>,
@@ -340,6 +347,7 @@ impl Active {
         let fd = |name| lsm.map_fd(name);
         let maps = Maps {
             command: fd(c"cmd_state_map")?,
+            write_epoch: fd(c"write_epoch_map")?,
             holder: fd(c"trusted_holder_cgroups")?,
             bg: fd(c"bg_cgroup_map")?,
             managed: fd(c"managed_env_cgroups")?,
@@ -481,8 +489,14 @@ impl Command<'_> {
         let state = self.active.maps.state(self.key)?;
         let mut commands = self.active.commands.lock().unwrap();
         if let Some(command) = commands.get_mut(&self.key) {
+            command.write_epoch = command.write_epoch.wrapping_add(1);
+            let epoch_updated = self
+                .active
+                .maps
+                .set_write_epoch(self.key, command.write_epoch)
+                .is_ok();
             command.writes.rotate_epoch(state.dropped != 0 || !drained);
-            if !drained {
+            if !drained || !epoch_updated {
                 command.writes.truncated = true;
             }
             command.dropped_at_rotation = state.dropped;
