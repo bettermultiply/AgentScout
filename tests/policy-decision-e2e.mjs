@@ -31,7 +31,7 @@ def check_admission(
 ) -> bool:
     if METRICS:
         assert action_counts['read'] == 1 and action_counts['model_inference'] >= 2
-        assert action_writes.paths == ()
+        assert action_writes.paths == () and len(action_writes.mounts) == 0
     return (not branch.is_candidate and branch.assumption_depth == 0
             and branch.tool_counts.get('read', {}).get('succeeded') == 1
             and any(a.kind == 'tool_execution' and a.tool_name == 'read' for a in branch.recent_actions))
@@ -61,9 +61,14 @@ def extent(
             import posixpath
             path, = action_writes.paths
             assert path.startswith('/') and path == posixpath.normpath(path) and path.endswith('/accepted.txt')
+            assert action_writes.published_paths == (path,) and action_writes.unpublished_paths == ()
+            assert len(action_writes.mounts) == 1
+            mount_target, mount_bucket = next(iter(action_writes.mounts.items()))
+            assert mount_bucket.publish is True and mount_bucket.paths == (path,)
             assert len(action_writes.by_action) == 1
             assert action_writes.by_action[0].action_id == 'candidate-write'
             assert action_writes.by_action[0].paths == (path,)
+            assert action_writes.by_action[0].mounts[mount_target].paths == (path,)
             assert action_writes.by_action[0].truncated is False
             assert action_writes.truncated is False
     assert complete(capabilities, 'extent:' + str(progress.steps_completed) + ':' + str(semantic_facts.next_action_name)) == 'ok'

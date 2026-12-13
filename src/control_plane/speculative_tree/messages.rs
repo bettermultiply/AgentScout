@@ -438,6 +438,8 @@ impl SpeculativeTree {
         if let Some(model) = failed_model {
             self.runtime_metrics.inference_load.record_failure(&model);
         }
+        let io_mounts = ((writes || reads) && action_kind == ActionKind::ToolExecution)
+            .then(|| (self.isolated_mounts.clone(), self.workspace()));
         let branch = self.branch_mut(&branch_id)?;
         branch.progress.pending_hooks.remove(&action_id);
         if let Some(action) = branch.active_actions.get(&action_id) {
@@ -447,13 +449,16 @@ impl SpeculativeTree {
                 progress.action_counts.get_or_insert_with(Default::default)
                     .record(action_kind, &action.semantics);
             }
-            if writes && action_kind == ActionKind::ToolExecution {
-                progress.action_writes.get_or_insert_with(Default::default)
-                    .record(&action_id, &action.semantics, evidence.as_ref());
-            }
-            if reads && action_kind == ActionKind::ToolExecution {
-                progress.action_reads.get_or_insert_with(Default::default)
-                    .record(&action_id, &action.semantics, evidence.as_ref());
+            if let Some((mounts, workspace)) = &io_mounts {
+                let resolver = metrics::MountResolver::new(mounts, workspace);
+                if writes {
+                    progress.action_writes.get_or_insert_with(Default::default)
+                        .record(&action_id, &action.semantics, evidence.as_ref(), &resolver);
+                }
+                if reads {
+                    progress.action_reads.get_or_insert_with(Default::default)
+                        .record(&action_id, &action.semantics, evidence.as_ref(), &resolver);
+                }
             }
             if net && action_kind == ActionKind::ToolExecution
                 && let Some(net_evidence) = evidence.as_ref().and_then(|v| v.get("action_net_accesses"))

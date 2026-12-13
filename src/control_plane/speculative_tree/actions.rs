@@ -1638,7 +1638,7 @@ impl SpeculativeTree {
         let branch = self.branch(&candidate)?;
         let yielded = branch.yielded;
         let unbound = branch.environment_id.is_none();
-        let compatible = compatible && !yielded && branch.unclosed_ancestor_writes.is_empty();
+        let compatible = compatible && !yielded && self.can_promote_unclosed(branch);
         let stopped = self.yield_candidate_stopped(branch)
             && branch.yield_boundary_results.as_ref().is_none_or(|ids| {
                 branch.action_facts.values().all(|fact| {

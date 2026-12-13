@@ -260,70 +260,261 @@ History = _LazySeq[ToolRecord]
 
 
 @dataclass(frozen=True, slots=True)
-class ActionWriteRecord:
-    action_id: str
+class MountWrites:
     paths: tuple[str, ...]
-    truncated: bool
+    publish: bool | None = None
 
     @classmethod
-    def _from_raw(cls, raw: Any) -> ActionWriteRecord:
+    def _from_raw(cls, raw: Any, default_publish: bool | None = None) -> MountWrites:
+        if isinstance(raw, MountWrites):
+            return raw
+        if not isinstance(raw, Mapping):
+            return cls((), default_publish)
+        pub = raw.get('publish')
+        return cls(
+            paths=tuple(raw.get('paths') or ()),
+            publish=bool(pub) if pub is not None else default_publish,
+        )
+
+
+def _merge_mount_paths(
+    mounts: Mapping[str, Any],
+    fallback: tuple[str, ...],
+    *,
+    publish_filter: bool | None = None,
+) -> tuple[str, ...]:
+    if not mounts:
+        return fallback if publish_filter is not False else ()
+    selected = [
+        m.paths
+        for m in mounts.values()
+        if (
+            publish_filter is None
+            or (publish_filter is True and m.publish is not False)
+            or (publish_filter is False and m.publish is False)
+        )
+    ]
+    if not selected:
+        return ()
+    if len(selected) == 1:
+        return selected[0]
+    return tuple(sorted({p for group in selected for p in group}))
+
+
+def _merge_mount_dirs(mounts: Mapping[str, Any], fallback: tuple[str, ...]) -> tuple[str, ...]:
+    if not mounts:
+        return fallback
+    selected = [m.dirs for m in mounts.values() if m.dirs]
+    if not selected:
+        return ()
+    if len(selected) == 1:
+        return selected[0]
+    return tuple(sorted({d for group in selected for d in group}))
+
+
+@dataclass(frozen=True, slots=True)
+class ActionWriteRecord:
+    action_id: str
+    mounts: Mapping[str, MountWrites] = field(default_factory=lambda: _EMPTY_MAP)
+    truncated: bool = False
+    _legacy_paths: tuple[str, ...] = ()
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths)
+
+    @property
+    def published_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+
+    @property
+    def unpublished_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
+
+    @classmethod
+    def _from_raw(
+        cls,
+        raw: Any,
+        mount_publish: Mapping[str, bool] | None = None,
+    ) -> ActionWriteRecord:
         if isinstance(raw, ActionWriteRecord):
             return raw
+        if not isinstance(raw, Mapping):
+            return cls('')
+        raw_mounts = raw.get('mounts')
+        mounts: Mapping[str, MountWrites] = _EMPTY_MAP
+        if isinstance(raw_mounts, Mapping) and raw_mounts:
+            mounts = MappingProxyType({
+                str(k): MountWrites._from_raw(
+                    v,
+                    mount_publish.get(str(k)) if mount_publish is not None else None,
+                )
+                for k, v in raw_mounts.items()
+            })
+        legacy = tuple(raw.get('paths') or ()) if not mounts else ()
         return cls(
             action_id=str(raw.get('action_id') or ''),
-            paths=tuple(raw.get('paths') or ()),
+            mounts=mounts,
             truncated=bool(raw.get('truncated', False)),
+            _legacy_paths=legacy,
         )
 
 
 @dataclass(frozen=True, slots=True)
 class ActionWrites:
-    by_action: Sequence[ActionWriteRecord]
-    paths: tuple[str, ...]
-    truncated: bool
+    mounts: Mapping[str, MountWrites] = field(default_factory=lambda: _EMPTY_MAP)
+    by_action: Sequence[ActionWriteRecord] = ()
+    truncated: bool = False
+    _legacy_paths: tuple[str, ...] = ()
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths)
+
+    @property
+    def published_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+
+    @property
+    def unpublished_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
 
     @classmethod
     def _from_raw(cls, raw: Any) -> ActionWrites:
         if isinstance(raw, ActionWrites):
             return raw
         if not isinstance(raw, Mapping):
-            return cls((), (), False)
+            return cls()
+        raw_mounts = raw.get('mounts')
+        mounts: Mapping[str, MountWrites] = _EMPTY_MAP
+        mount_publish: dict[str, bool] = {}
+        if isinstance(raw_mounts, Mapping) and raw_mounts:
+            parsed: dict[str, MountWrites] = {}
+            for k, v in raw_mounts.items():
+                mk = str(k)
+                mw = MountWrites._from_raw(v)
+                parsed[mk] = mw
+                if mw.publish is not None:
+                    mount_publish[mk] = mw.publish
+            mounts = MappingProxyType(parsed)
+        legacy = tuple(raw.get('paths') or ()) if not mounts else ()
         return cls(
-            by_action=_LazySeq(raw.get('by_action') or (), ActionWriteRecord._from_raw),
-            paths=tuple(raw.get('paths') or ()),
+            mounts=mounts,
+            by_action=_LazySeq(
+                raw.get('by_action') or (),
+                lambda item: ActionWriteRecord._from_raw(item, mount_publish),
+            ),
             truncated=bool(raw.get('truncated', False)),
+            _legacy_paths=legacy,
         )
 
 
 @dataclass(frozen=True, slots=True)
-class ActionReadRecord:
-    action_id: str
+class MountReads:
     paths: tuple[str, ...]
-    dirs: tuple[str, ...]
-    truncated: bool
+    dirs: tuple[str, ...] = ()
+    publish: bool | None = None
 
     @property
     def dir_listings(self) -> tuple[str, ...]:
         return self.dirs
 
     @classmethod
-    def _from_raw(cls, raw: Any) -> ActionReadRecord:
-        if isinstance(raw, ActionReadRecord):
+    def _from_raw(cls, raw: Any, default_publish: bool | None = None) -> MountReads:
+        if isinstance(raw, MountReads):
             return raw
+        if not isinstance(raw, Mapping):
+            return cls((), (), default_publish)
+        pub = raw.get('publish')
         return cls(
-            action_id=str(raw.get('action_id') or ''),
             paths=tuple(raw.get('paths') or ()),
             dirs=tuple(raw.get('dir_listings') or raw.get('dirs') or ()),
+            publish=bool(pub) if pub is not None else default_publish,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ActionReadRecord:
+    action_id: str
+    mounts: Mapping[str, MountReads] = field(default_factory=lambda: _EMPTY_MAP)
+    truncated: bool = False
+    _legacy_paths: tuple[str, ...] = ()
+    _legacy_dirs: tuple[str, ...] = ()
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths)
+
+    @property
+    def published_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+
+    @property
+    def unpublished_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
+
+    @property
+    def dirs(self) -> tuple[str, ...]:
+        return _merge_mount_dirs(self.mounts, self._legacy_dirs)
+
+    @property
+    def dir_listings(self) -> tuple[str, ...]:
+        return self.dirs
+
+    @classmethod
+    def _from_raw(
+        cls,
+        raw: Any,
+        mount_publish: Mapping[str, bool] | None = None,
+    ) -> ActionReadRecord:
+        if isinstance(raw, ActionReadRecord):
+            return raw
+        if not isinstance(raw, Mapping):
+            return cls('')
+        raw_mounts = raw.get('mounts')
+        mounts: Mapping[str, MountReads] = _EMPTY_MAP
+        if isinstance(raw_mounts, Mapping) and raw_mounts:
+            mounts = MappingProxyType({
+                str(k): MountReads._from_raw(
+                    v,
+                    mount_publish.get(str(k)) if mount_publish is not None else None,
+                )
+                for k, v in raw_mounts.items()
+            })
+        legacy_paths = tuple(raw.get('paths') or ()) if not mounts else ()
+        legacy_dirs = tuple(raw.get('dir_listings') or raw.get('dirs') or ()) if not mounts else ()
+        return cls(
+            action_id=str(raw.get('action_id') or ''),
+            mounts=mounts,
             truncated=bool(raw.get('truncated', False)),
+            _legacy_paths=legacy_paths,
+            _legacy_dirs=legacy_dirs,
         )
 
 
 @dataclass(frozen=True, slots=True)
 class ActionReads:
-    by_action: Sequence[ActionReadRecord]
-    paths: tuple[str, ...]
-    dirs: tuple[str, ...]
-    truncated: bool
+    mounts: Mapping[str, MountReads] = field(default_factory=lambda: _EMPTY_MAP)
+    by_action: Sequence[ActionReadRecord] = ()
+    truncated: bool = False
+    _legacy_paths: tuple[str, ...] = ()
+    _legacy_dirs: tuple[str, ...] = ()
+
+    @property
+    def paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths)
+
+    @property
+    def published_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+
+    @property
+    def unpublished_paths(self) -> tuple[str, ...]:
+        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
+
+    @property
+    def dirs(self) -> tuple[str, ...]:
+        return _merge_mount_dirs(self.mounts, self._legacy_dirs)
 
     @property
     def dir_listings(self) -> tuple[str, ...]:
@@ -334,12 +525,30 @@ class ActionReads:
         if isinstance(raw, ActionReads):
             return raw
         if not isinstance(raw, Mapping):
-            return cls((), (), (), False)
+            return cls()
+        raw_mounts = raw.get('mounts')
+        mounts: Mapping[str, MountReads] = _EMPTY_MAP
+        mount_publish: dict[str, bool] = {}
+        if isinstance(raw_mounts, Mapping) and raw_mounts:
+            parsed: dict[str, MountReads] = {}
+            for k, v in raw_mounts.items():
+                mk = str(k)
+                mr = MountReads._from_raw(v)
+                parsed[mk] = mr
+                if mr.publish is not None:
+                    mount_publish[mk] = mr.publish
+            mounts = MappingProxyType(parsed)
+        legacy_paths = tuple(raw.get('paths') or ()) if not mounts else ()
+        legacy_dirs = tuple(raw.get('dir_listings') or raw.get('dirs') or ()) if not mounts else ()
         return cls(
-            by_action=_LazySeq(raw.get('by_action') or (), ActionReadRecord._from_raw),
-            paths=tuple(raw.get('paths') or ()),
-            dirs=tuple(raw.get('dir_listings') or raw.get('dirs') or ()),
+            mounts=mounts,
+            by_action=_LazySeq(
+                raw.get('by_action') or (),
+                lambda item: ActionReadRecord._from_raw(item, mount_publish),
+            ),
             truncated=bool(raw.get('truncated', False)),
+            _legacy_paths=legacy_paths,
+            _legacy_dirs=legacy_dirs,
         )
 
 

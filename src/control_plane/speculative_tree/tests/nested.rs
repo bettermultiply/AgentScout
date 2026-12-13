@@ -1151,13 +1151,10 @@ fn reattached_candidate_preserves_original_authority_fork_suffix() {
     let suffix = crate::control_plane::coordination::extract_authority_suffix(
         &tree, Some(&next), Some("authority"), Some(&parent),
     );
-    let paths: Vec<&str> = suffix["action_writes"]["paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(paths, vec!["/work/auth.py"]);
+    assert_eq!(
+        suffix["action_writes"]["mounts"]["/work"],
+        json!({"publish": true, "paths": ["/work/auth.py"]})
+    );
 }
 
 #[test]
@@ -1287,13 +1284,10 @@ fn yielded_parent_carries_unclosed_writes_into_validation_and_forbids_promote() 
     let suffix = crate::control_plane::coordination::extract_authority_suffix(
         &tree, Some(&next), Some("authority"), Some(&b2),
     );
-    let paths: Vec<&str> = suffix["action_writes"]["paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|v| v.as_str())
-        .collect();
-    assert_eq!(paths, vec!["/work/private.log"]);
+    assert_eq!(
+        suffix["action_writes"]["mounts"]["/work"],
+        json!({"publish": true, "paths": ["/work/private.log"]})
+    );
 }
 
 #[test]
@@ -1351,4 +1345,245 @@ fn retired_yielded_parent_is_discarded_on_progress_while_live_yield_survives() {
     assert!(actions.commands.iter().any(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == &b1)));
     assert_eq!(tree.branches[&b1].status, BranchStatus::Discarded);
     assert_eq!(tree.pending_candidates(), vec![b2.clone()]);
+}
+
+#[test]
+fn mount_partitioned_writes_and_reads_attribute_nested_submounts_and_omit_empty_mounts() {
+    use crate::protocol::contract::IsolatedPathSpec;
+    let mut tree = tree();
+    tree.execution_id = "task-mounts".into();
+    tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionWrites);
+    tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionReads);
+    tree.set_isolated_mounts(&[
+        IsolatedPathSpec { path: "/workspace".into(), target: None, publish: true },
+        IsolatedPathSpec { path: "/host/subcache".into(), target: Some("/workspace/cache".into()), publish: false },
+        IsolatedPathSpec { path: "/tmp".into(), target: None, publish: false },
+        IsolatedPathSpec { path: "/home/u/.config".into(), target: None, publish: false },
+    ]);
+    tree.create_authority("authority", "").unwrap();
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+
+    tree.handle_message(AgentMessage::ActionStarted {
+        task_id: "task-mounts".into(),
+        branch_id: "authority".into(),
+        action_id: "act-1".into(),
+        action_kind: ActionKind::ToolExecution,
+        name: "bash".into(),
+        arguments: json!({"command": "cargo build"}),
+        semantics: Vec::new(),
+        parent_action_id: None,
+        checkpoint: None,
+        timestamp_ms: 10,
+    }).unwrap();
+    tree.handle_message(AgentMessage::ActionFinished {
+        task_id: "task-mounts".into(),
+        branch_id: "authority".into(),
+        action_id: "act-1".into(),
+        action_kind: ActionKind::ToolExecution,
+        status: ActionStatus::Succeeded,
+        result: json!({"tool_name": "bash", "payload": "ok"}),
+        evidence: Some(json!({
+            "action_writes": {
+                "paths": [
+                    "/workspace/target/app",
+                    "/workspace/cache/index.bin",
+                    "/tmp/rustc_abc/rmeta"
+                ],
+                "truncated": false
+            },
+            "action_reads": {
+                "paths": [
+                    "/workspace/src/main.rs",
+                    "/workspace/cache/meta",
+                    "/etc/hosts"
+                ],
+                "dir_listings": ["/workspace/src"],
+                "truncated": false
+            }
+        })),
+        timestamp_ms: 20,
+    }).unwrap();
+
+    let auth = &tree.branches["authority"];
+    let writes_json = auth.progress.action_writes_json();
+    assert_eq!(
+        writes_json,
+        json!({
+            "mounts": {
+                "/tmp": { "publish": false, "paths": ["/tmp/rustc_abc/rmeta"] },
+                "/workspace": { "publish": true, "paths": ["/workspace/target/app"] },
+                "/workspace/cache": { "publish": false, "paths": ["/workspace/cache/index.bin"] }
+            },
+            "by_action": [
+                {
+                    "action_id": "act-1",
+                    "mounts": {
+                        "/tmp": { "paths": ["/tmp/rustc_abc/rmeta"] },
+                        "/workspace": { "paths": ["/workspace/target/app"] },
+                        "/workspace/cache": { "paths": ["/workspace/cache/index.bin"] }
+                    },
+                    "truncated": false
+                }
+            ],
+            "truncated": false
+        })
+    );
+
+    let reads_json = auth.progress.action_reads_json();
+    assert_eq!(
+        reads_json,
+        json!({
+            "mounts": {
+                "/workspace": {
+                    "publish": true,
+                    "paths": ["/workspace/src/main.rs"],
+                    "dir_listings": ["/workspace/src"]
+                },
+                "/workspace/cache": {
+                    "publish": false,
+                    "paths": ["/workspace/cache/meta"]
+                }
+            },
+            "by_action": [
+                {
+                    "action_id": "act-1",
+                    "mounts": {
+                        "/workspace": {
+                            "paths": ["/workspace/src/main.rs"],
+                            "dir_listings": ["/workspace/src"]
+                        },
+                        "/workspace/cache": {
+                            "paths": ["/workspace/cache/meta"]
+                        }
+                    },
+                    "truncated": false
+                }
+            ],
+            "truncated": false
+        })
+    );
+
+    let (published, all) = auth.progress.action_write_selection("act-1").unwrap().unwrap();
+    assert_eq!(published, BTreeSet::from(["/workspace/target/app".to_owned()]));
+    assert_eq!(
+        all,
+        BTreeSet::from([
+            "/tmp/rustc_abc/rmeta".to_owned(),
+            "/workspace/cache/index.bin".to_owned(),
+            "/workspace/target/app".to_owned(),
+        ])
+    );
+}
+
+#[test]
+fn ephemeral_unclosed_ancestor_writes_allow_promote_iff_descendant_reads_disjoint() {
+    use crate::protocol::contract::IsolatedPathSpec;
+    let setup = |b2_read_path: &str| {
+        let (mut tree, b1, b2) = nested_tree();
+        tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionWrites);
+        tree.metrics.push(crate::control_plane::policy::PolicyMetric::ActionReads);
+        tree.set_isolated_mounts(&[
+            IsolatedPathSpec { path: "/work".into(), target: None, publish: true },
+            IsolatedPathSpec { path: "/tmp".into(), target: None, publish: false },
+        ]);
+        tree.chances.get_mut("chance-1").unwrap().speculation_started_at_ms = Some(100);
+        tree.chances.get_mut("chance-2").unwrap().speculation_started_at_ms = Some(120);
+        tree.branch_mut(&b1).unwrap().env_fork_started_at_ms = Some(100);
+
+        // B1 writes /tmp/out.json (publish: false) before C2 and yields only its stdout (files: []).
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(),
+            branch_id: b1.clone(),
+            action_id: "b1-tmp".into(),
+            action_kind: ActionKind::ToolExecution,
+            name: "bash".into(),
+            arguments: json!({}),
+            semantics: Vec::new(),
+            parent_action_id: None,
+            checkpoint: None,
+            timestamp_ms: 105,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: b1.clone(),
+            action_id: "b1-tmp".into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_name": "bash", "payload": "ok"}),
+            evidence: Some(json!({
+                "action_writes": {"paths": ["/tmp/out.json"], "truncated": false},
+                "action_reads": {"paths": [], "truncated": false}
+            })),
+            timestamp_ms: 110,
+        }).unwrap();
+        {
+            let b1_rec = tree.branch_mut(&b1).unwrap();
+            b1_rec.yielded = true;
+            b1_rec.yielded_action_ids.insert("b1-tmp".into());
+            b1_rec.execution_state.turn_active = false;
+        }
+
+        // B2 performs a tracked read of `b2_read_path`.
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(),
+            branch_id: b2.clone(),
+            action_id: "b2-read".into(),
+            action_kind: ActionKind::ToolExecution,
+            name: "bash".into(),
+            arguments: json!({}),
+            semantics: Vec::new(),
+            parent_action_id: None,
+            checkpoint: None,
+            timestamp_ms: 125,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: b2.clone(),
+            action_id: "b2-read".into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_name": "bash", "payload": "ok"}),
+            evidence: Some(json!({
+                "action_writes": {"paths": [], "truncated": false},
+                "action_reads": {"paths": [b2_read_path], "truncated": false}
+            })),
+            timestamp_ms: 130,
+        }).unwrap();
+
+        tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
+            task_id: "task-1".into(),
+            policy_digest: Some("test-policy".into()),
+            rule_name: Some("default".into()),
+            branch_id: "authority".into(),
+            action_id: "op-next".into(),
+            action_kind: ActionKind::ToolExecution,
+            parent_action_id: None,
+            name: "tool".into(),
+            arguments: json!({}),
+            checkpoint: None,
+            timestamp_ms: 200,
+        }).unwrap();
+        let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
+        (tree, b2, next)
+    };
+
+    // Case 1: B2 read /work/lib.rs (disjoint from U_eph = {/tmp/out.json}) -> Promote IS allowed!
+    let (tree_disjoint, b2_disjoint, next_disjoint) = setup("/work/lib.rs");
+    let rec_disjoint = &tree_disjoint.branches[&b2_disjoint];
+    assert!(rec_disjoint.unclosed_ancestor_writes.published.is_empty());
+    assert!(rec_disjoint.unclosed_ancestor_writes.ephemeral.contains("/tmp/out.json"));
+    assert_eq!(tree_disjoint.acceptance_target(rec_disjoint), Some("authority"));
+    let suffix = crate::control_plane::coordination::extract_authority_suffix(
+        &tree_disjoint, Some(&next_disjoint), Some("authority"), Some(&b2_disjoint),
+    );
+    assert_eq!(
+        suffix["action_writes"]["mounts"]["/tmp"],
+        json!({"publish": false, "paths": ["/tmp/out.json"]})
+    );
+
+    // Case 2: B2 read /tmp/out.json (overlaps U_eph) -> Promote is FORBIDDEN!
+    let (tree_overlap, b2_overlap, _) = setup("/tmp/out.json");
+    let rec_overlap = &tree_overlap.branches[&b2_overlap];
+    assert!(rec_overlap.unclosed_ancestor_writes.ephemeral.contains("/tmp/out.json"));
+    assert_eq!(tree_overlap.acceptance_target(rec_overlap), None);
 }

@@ -100,6 +100,7 @@ class _SafeAction:
     record: ap.ToolRecord
     effect_kind: str  # 'read' | 'cache' | 'deferrable_write'
     prereqs: frozenset[str]
+    transfer_files: tuple[str, ...] = ()
 
 
 def _canonical_arguments(arguments: Any) -> str | None:
@@ -823,17 +824,9 @@ def _classify_effect_and_writes(
         return 'unsafe', set()
 
     paths: list[str] = []
+    published_candidates: list[str] = []
     has_write_tracking = False
-    ev_writes = evidence.get('action_writes')
-    if ev_writes is not None:
-        if (
-            not isinstance(ev_writes, Mapping)
-            or ev_writes.get('truncated') is not False
-            or not isinstance(ev_writes.get('paths'), list)
-        ):
-            return 'unsafe', set()
-        has_write_tracking = True
-        paths.extend(p for p in ev_writes['paths'] if isinstance(p, str))
+    has_mount_metadata = False
 
     rec_writes = writes_by_action.get(entry.action_id)
     if rec_writes is not None:
@@ -841,24 +834,52 @@ def _classify_effect_and_writes(
             return 'unsafe', set()
         has_write_tracking = True
         paths.extend(rec_writes.paths)
+        if rec_writes.mounts:
+            has_mount_metadata = True
+            published_candidates.extend(rec_writes.published_paths)
+        else:
+            published_candidates.extend(rec_writes.paths)
+
+    ev_writes = evidence.get('action_writes')
+    if ev_writes is not None:
+        if not isinstance(ev_writes, Mapping) or ev_writes.get('truncated') is not False:
+            return 'unsafe', set()
+        ev_mounts = ev_writes.get('mounts')
+        ev_paths = ev_writes.get('paths')
+        if isinstance(ev_mounts, Mapping):
+            has_write_tracking = True
+            for bucket in ev_mounts.values():
+                if not isinstance(bucket, Mapping) or not isinstance(bucket.get('paths'), list):
+                    return 'unsafe', set()
+                bpaths = [p for p in bucket['paths'] if isinstance(p, str)]
+                paths.extend(bpaths)
+                if not has_mount_metadata and bucket.get('publish') is not False:
+                    published_candidates.extend(bpaths)
+        elif isinstance(ev_paths, list):
+            has_write_tracking = True
+            epaths = [p for p in ev_paths if isinstance(p, str)]
+            paths.extend(epaths)
+            if not has_mount_metadata:
+                published_candidates.extend(epaths)
+        else:
+            return 'unsafe', set()
 
     if not paths:
         return 'read', set()
 
-    non_cache = {p for p in paths if not _is_cache_path(p, workspace)}
+    non_cache = {p for p in published_candidates if not _is_cache_path(p, workspace)}
     if not non_cache:
         return 'cache', set()
 
     if rec_writes is None or not has_write_tracking or entry.status is not ap.ActionStatus.SUCCEEDED:
         return 'unsafe', non_cache
 
-    if any(not _inside_managed_mounts(p, workspace) for p in paths):
+    if not has_mount_metadata and any(not _inside_managed_mounts(p, workspace) for p in paths):
         return 'unsafe', non_cache
     if any(not _inside_workspace(p, workspace) for p in non_cache):
         return 'unsafe', non_cache
 
-    all_written_set = set(paths)
-    if auth_writes_truncated or _paths_conflict(all_written_set, effective_auth_writes):
+    if auth_writes_truncated or _paths_conflict(non_cache, effective_auth_writes):
         return 'unsafe', non_cache
 
     return 'deferrable_write', non_cache
@@ -949,7 +970,14 @@ def _safe_actions(
             if (rec_read is None or rec_read.truncated) and writer_paths:
                 prereqs.update(unconsumed_writers.values())
 
-        safe_out.append(_SafeAction(record=entry, effect_kind=effect_kind, prereqs=frozenset(prereqs)))
+        safe_out.append(
+            _SafeAction(
+                record=entry,
+                effect_kind=effect_kind,
+                prereqs=frozenset(prereqs),
+                transfer_files=tuple(sorted(non_cache_writes)) if effect_kind == 'deferrable_write' else (),
+            )
+        )
         if effect_kind == 'deferrable_write':
             for wp in non_cache_writes:
                 unconsumed_writers[wp] = aid
@@ -1173,7 +1201,7 @@ def _dispose_one(
                         if needs_file_transfer
                         else 'Fresh validated tool observation reused without re-execution.'
                     ),
-                    files=None if needs_file_transfer else (),
+                    files=safe_item.transfer_files if needs_file_transfer else (),
                 )
             )
             accepted_sources.add(src_id)

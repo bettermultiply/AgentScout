@@ -302,6 +302,55 @@ impl SpeculativeTree {
         self.workspace_path.as_deref()
     }
 
+    pub fn set_isolated_mounts(&mut self, specs: &[crate::protocol::contract::IsolatedPathSpec]) {
+        let mut by_target = std::collections::BTreeMap::new();
+        for spec in specs {
+            let raw = spec.target.as_deref().unwrap_or(spec.path.as_path());
+            if let Some(target) = raw.to_str().and_then(metrics::normalize_mount_target) {
+                by_target.insert(target, spec.publish);
+            }
+        }
+        let mut mounts: Vec<MountSpec> = by_target
+            .into_iter()
+            .map(|(target, publish)| MountSpec { target, publish })
+            .collect();
+        mounts.sort_by(|a, b| {
+            metrics::mount_specificity_key(&b.target)
+                .cmp(&metrics::mount_specificity_key(&a.target))
+                .then_with(|| a.target.cmp(&b.target))
+        });
+        self.isolated_mounts = mounts;
+    }
+
+    pub(crate) fn mount_resolver(&self) -> metrics::MountResolver<'_> {
+        metrics::MountResolver::new(&self.isolated_mounts, &self.workspace())
+    }
+
+    pub(crate) fn can_promote_unclosed(&self, branch: &BranchRecord) -> bool {
+        let u = &branch.unclosed_ancestor_writes;
+        if !u.published.is_empty() || u.truncated || u.ephemeral_read_tainted {
+            return false;
+        }
+        if u.ephemeral.is_empty() {
+            return true;
+        }
+        if branch
+            .active_actions
+            .values()
+            .any(|action| action.action_kind == ActionKind::ToolExecution)
+        {
+            return false;
+        }
+        match branch.progress.action_reads.as_deref() {
+            Some(reads) => !reads.is_truncated() && !reads.overlaps_writes(&u.ephemeral),
+            None => {
+                self.metrics
+                    .contains(&crate::control_plane::policy::PolicyMetric::ActionReads)
+                    || branch.progress.tool_executions == 0
+            }
+        }
+    }
+
     pub fn can_invoke_tool(&self, branch_id: &str) -> bool {
         self.authority_branch_id.as_deref() == Some(branch_id)
             && self.branches.get(branch_id).is_some_and(|branch| {
@@ -405,7 +454,7 @@ impl SpeculativeTree {
                 proposal_id: None,
                 assumption_set: Vec::new(),
                 env_fork_started_at_ms: None,
-                unclosed_ancestor_writes: BTreeSet::new(),
+                unclosed_ancestor_writes: UnclosedAncestorWrites::default(),
                 yielded_action_ids: BTreeSet::new(),
                 yielded_files: BTreeSet::new(),
                 reused_source_actions: BTreeSet::new(),
@@ -568,7 +617,7 @@ impl SpeculativeTree {
         part: bool,
     ) -> io::Result<AgentCommand> {
         let branch = self.branch(branch_id)?;
-        if (branch.yielded || !branch.unclosed_ancestor_writes.is_empty()) && !part {
+        if (branch.yielded || !self.can_promote_unclosed(branch)) && !part {
             return Err(invalid_input("Branch cannot be promoted"));
         }
         let generation = branch.generation;
