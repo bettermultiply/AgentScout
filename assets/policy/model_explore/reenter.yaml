@@ -35,9 +35,10 @@ rules:
       function: extent
       max_steps: 4
     effect: effect
-    match: indeterminate
-    dispose:
-      function: dispose
+    match:
+      function: match
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
+    dispose:
+      function: dispose

@@ -20,7 +20,6 @@ pub enum ContextField {
     ResourceCounters,
     ResultFacts,
     SemanticFacts,
-    ActionCounts,
     ActionWrites,
     ActionReads,
     ActionNetAccesses,
@@ -51,7 +50,6 @@ impl ContextField {
             Self::ResourceCounters => "resource_counters",
             Self::ResultFacts => "result_facts",
             Self::SemanticFacts => "semantic_facts",
-            Self::ActionCounts => "action_counts",
             Self::ActionWrites => "action_writes",
             Self::ActionReads => "action_reads",
             Self::ActionNetAccesses => "action_net_accesses",
@@ -82,7 +80,6 @@ impl ContextField {
             Self::ResourceCounters => "context.resource_counters",
             Self::ResultFacts => "context.result_facts",
             Self::SemanticFacts => "context.semantic_facts",
-            Self::ActionCounts => "context.action_counts",
             Self::ActionWrites => "context.action_writes",
             Self::ActionReads => "context.action_reads",
             Self::ActionNetAccesses => "context.action_net_accesses",
@@ -118,7 +115,6 @@ impl ContextField {
             "resource_counters" => Some(Self::ResourceCounters),
             "result_facts" => Some(Self::ResultFacts),
             "semantic_facts" => Some(Self::SemanticFacts),
-            "action_counts" => Some(Self::ActionCounts),
             "action_writes" => Some(Self::ActionWrites),
             "action_reads" => Some(Self::ActionReads),
             "action_net_accesses" => Some(Self::ActionNetAccesses),
@@ -135,7 +131,6 @@ impl ContextField {
 
     pub const fn from_metric(metric: PolicyMetric) -> Self {
         match metric {
-            PolicyMetric::ActionCounts => Self::ActionCounts,
             PolicyMetric::ActionWrites => Self::ActionWrites,
             PolicyMetric::ActionReads => Self::ActionReads,
             PolicyMetric::ActionNetAccesses => Self::ActionNetAccesses,
@@ -147,8 +142,7 @@ impl ContextField {
     pub const fn is_metric(self) -> bool {
         matches!(
             self,
-            Self::ActionCounts
-                | Self::ActionWrites
+            Self::ActionWrites
                 | Self::ActionReads
                 | Self::ActionNetAccesses
                 | Self::ToolLatency
@@ -158,7 +152,6 @@ impl ContextField {
 
     pub const fn required_metrics(self) -> &'static [PolicyMetric] {
         match self {
-            Self::ActionCounts => &[PolicyMetric::ActionCounts],
             Self::ActionWrites => &[PolicyMetric::ActionWrites],
             Self::ActionReads => &[PolicyMetric::ActionReads],
             Self::ActionFreshness => &[PolicyMetric::ActionReads, PolicyMetric::ActionWrites],
@@ -214,7 +207,6 @@ impl Decision {
         Self::Match,
         Self::Dispose,
     ];
-    pub const INSTRUMENTATION: [Self; 3] = [Self::AdmitCheck, Self::Extent, Self::Effect];
 
     pub(super) fn route(self, rule_name: Option<&str>) -> String {
         match rule_name {
@@ -263,7 +255,7 @@ impl Decision {
     pub const fn default_context_fields(self) -> &'static [ContextField] {
         use ContextField::*;
         match self {
-            Self::AdmitCheck => &[UserTask, Branch, Runtime, PolicyState],
+            Self::AdmitCheck => &[UserTask, Branch, Workspace, Runtime, PolicyState],
             Self::Select => &[Branch, Scheduling, PolicyState],
             Self::Rebalance => &[Branch, Scheduling, PolicyState],
             Self::Extent => &[Branch, PolicyState],
@@ -281,7 +273,6 @@ impl Decision {
         match self {
             Self::AdmitCheck => &[
                 History,
-                ActionCounts,
                 ActionWrites,
                 ActionReads,
                 ActionNetAccesses,
@@ -293,7 +284,6 @@ impl Decision {
             ],
             Self::Select => &[
                 UserTask,
-                ActionCounts,
                 ActionWrites,
                 ActionReads,
                 ActionNetAccesses,
@@ -303,7 +293,6 @@ impl Decision {
             ],
             Self::Rebalance => &[
                 UserTask,
-                ActionCounts,
                 ActionWrites,
                 ActionReads,
                 ActionNetAccesses,
@@ -318,7 +307,6 @@ impl Decision {
                 ResourceCounters,
                 ResultFacts,
                 SemanticFacts,
-                ActionCounts,
                 ActionWrites,
                 ActionReads,
                 ActionNetAccesses,
@@ -329,7 +317,6 @@ impl Decision {
             Self::Predict => &[
                 History,
                 Scheduling,
-                ActionCounts,
                 ActionWrites,
                 ActionReads,
                 ActionNetAccesses,
@@ -342,7 +329,6 @@ impl Decision {
             Self::Launch => &[Scheduling, UserTask, ToolLatency, InferenceLoad, ModelUsage],
             Self::Effect => &[
                 History,
-                ActionCounts,
                 ActionWrites,
                 ActionReads,
                 ActionNetAccesses,

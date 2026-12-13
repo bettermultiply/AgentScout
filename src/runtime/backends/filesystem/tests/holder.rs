@@ -67,7 +67,7 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     success(authority.request("authority").unwrap(), "printf parent > /app/from-parent");
     assert!(!workspace.join("from-parent").exists());
     backend
-        .fork("authority", "candidate", &[PathScope::Workspace])
+        .fork("authority", "candidate")
         .unwrap();
     let candidate = launch(&backend, "candidate", &workspace);
 

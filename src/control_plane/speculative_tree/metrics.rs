@@ -1,4 +1,4 @@
-use super::{ActionKind, ActionSemantic, BranchProgress, Value};
+use super::{BranchProgress, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::cell::RefCell;
@@ -7,41 +7,6 @@ use std::collections::{BTreeMap, BTreeSet};
 const RING_CAP: usize = 32;
 const MAX_TOOL_BUCKETS: usize = 32;
 const MAX_MODEL_BUCKETS: usize = 16;
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub(super) struct ActionCounts {
-    total: usize,
-    read: usize,
-    write: usize,
-    exec: usize,
-    other: usize,
-    model_inference: usize,
-}
-
-impl ActionCounts {
-    pub(super) fn record(&mut self, kind: ActionKind, semantics: &[ActionSemantic]) {
-        use ActionSemantic::*;
-        self.total += 1;
-        let mut add = |category| {
-            *match category {
-                Read => &mut self.read,
-                Write => &mut self.write,
-                Exec => &mut self.exec,
-                Other => &mut self.other,
-                ModelInference => &mut self.model_inference,
-            } += 1;
-        };
-        if kind == ActionKind::ModelInference {
-            add(ModelInference);
-        } else if semantics.is_empty() {
-            add(Other);
-        } else {
-            for &category in semantics {
-                add(category);
-            }
-        }
-    }
-}
 
 pub(crate) fn normalize_mount_target(path: &str) -> Option<String> {
     if !valid_path(path, true) {
@@ -293,58 +258,7 @@ impl ActionPaths {
             .unwrap_or(true);
         let mut action_mounts: BTreeMap<String, MountActionBucket> = BTreeMap::new();
 
-        if let Some(mounts_obj) = evidence.and_then(|v| v.get("mounts")).and_then(Value::as_object) {
-            for (raw_target, bucket) in mounts_obj {
-                let Some(target) = normalize_mount_target(raw_target) else {
-                    truncated = true;
-                    continue;
-                };
-                let publish = bucket
-                    .get("publish")
-                    .and_then(Value::as_bool)
-                    .unwrap_or_else(|| resolver.publish_for_mount(&target));
-                if let Some(entries) = bucket.get("paths").and_then(Value::as_array) {
-                    for entry in entries {
-                        if let Some(path) = entry
-                            .as_str()
-                            .filter(|p| valid_path(p, allow_trailing_slash) && mount_matches(&target, p))
-                        {
-                            Self::insert_path(
-                                &mut self.mounts,
-                                &mut action_mounts,
-                                target.clone(),
-                                publish,
-                                path.to_owned(),
-                            );
-                        } else {
-                            truncated = true;
-                        }
-                    }
-                } else {
-                    truncated = true;
-                }
-                if allow_trailing_slash
-                    && let Some(entries) = bucket.get("dir_listings").and_then(Value::as_array)
-                {
-                    for entry in entries {
-                        if let Some(dir) = entry
-                            .as_str()
-                            .filter(|p| valid_path(p, false) && mount_matches(&target, p))
-                        {
-                            Self::insert_dir_listing(
-                                &mut self.mounts,
-                                &mut action_mounts,
-                                target.clone(),
-                                publish,
-                                dir.to_owned(),
-                            );
-                        } else {
-                            truncated = true;
-                        }
-                    }
-                }
-            }
-        } else if let Some(entries) = evidence.and_then(|v| v["paths"].as_array()) {
+        if let Some(entries) = evidence.and_then(|v| v["paths"].as_array()) {
             for entry in entries {
                 if let Some(path) = entry
                     .as_str()
@@ -927,10 +841,6 @@ impl RuntimeMetrics {
 
 
 impl BranchProgress {
-    pub(crate) fn action_counts_json(&self) -> Value {
-        json!(self.action_counts.as_deref().unwrap_or(&ActionCounts::default()))
-    }
-
     pub(crate) fn action_writes_json(&self) -> Value {
         json!(self.action_writes.as_deref().unwrap_or(&ActionWrites::default()))
     }

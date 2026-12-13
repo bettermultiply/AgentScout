@@ -70,7 +70,7 @@ pub enum ControlOperation {
     Dispose(String, Vec<String>),
     SuspendAcceptance(String),
     ResumeAcceptance(String),
-    Promote(String, Promotion),
+    Promote(String, Box<AcceptanceRequest>),
     Cleanup(String),
     DiscardDeferredFork(String),
     Rebalance,
@@ -401,10 +401,7 @@ impl SpeculativeTree {
         if self.has_pending_yield(parent) { return Ok(()) }
         let (_, _, request) = self.pending_model_admission.take().unwrap();
         self.clear_yield_boundaries();
-        match request {
-            AgentMessage::BeforeActionRequest(request) => self.schedule_before_action(request, actions),
-            legacy => self.admit_action(legacy, actions),
-        }
+        self.schedule_before_action(request, actions)
     }
 
     pub fn before_action(&mut self, request: BeforeActionRequest) -> io::Result<ControlActions> {
@@ -426,7 +423,7 @@ impl SpeculativeTree {
                 return Err(invalid_input("Authority already has a pending model admission"));
             }
             self.collect_completed_yield(&request.branch_id);
-            self.pending_model_admission = Some((request.branch_id.clone(), request.action_id.clone(), AgentMessage::BeforeActionRequest(request)));
+            self.pending_model_admission = Some((request.branch_id.clone(), request.action_id.clone(), request));
             self.flush_model_admission(&mut actions)?;
         } else {
             self.schedule_before_action(request, &mut actions)?;
@@ -469,7 +466,7 @@ impl SpeculativeTree {
                     return Ok(());
                 }
                 self.register_action(&branch_id, action_id.clone(), ActionRecord {
-                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, semantics: Vec::new(), started_at_ms: None, progress: None,
+                    action_kind, name: name.clone(), parent_action_id: None, arguments: None, started_at_ms: None, progress: None,
                 })?;
                 self.admit_chance(&branch_id, &action_id, &name, Some(rule_name), arguments, checkpoint, Some(timestamp_ms))?;
                 return Ok(());
@@ -486,7 +483,6 @@ impl SpeculativeTree {
                     name: name.clone(),
                     parent_action_id: None,
                     arguments: Some(arguments.clone()),
-                    semantics: Vec::new(),
                     started_at_ms: None,
                     progress: None,
                 })?;
@@ -509,7 +505,7 @@ impl SpeculativeTree {
                     && !self.chances.values().any(|chance| chance.parent_branch_id == branch_id && chance.operation_id == action_id)
                 {
                     self.register_action(&branch_id, action_id.clone(), ActionRecord {
-                        action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), semantics: Vec::new(), started_at_ms: None, progress: None,
+                        action_kind, name: name.clone(), parent_action_id: None, arguments: Some(arguments), started_at_ms: None, progress: None,
                     })?;
                     self.deferred_admits.insert(
                         (branch_id.clone(), action_id.clone()),
@@ -781,76 +777,6 @@ impl SpeculativeTree {
 
     fn has_fresh_match(&self, candidate: &str) -> bool {
         self.cached_match(candidate).is_some()
-    }
-
-    pub fn speculative_admission(&mut self, message: AgentMessage) -> io::Result<ControlActions> {
-        let AgentMessage::SpeculativeAdmissionRequest { task_id, branch_id, action_id, action_kind, policy_digest, rule_name, .. } = &message else {
-            return Err(invalid_input("expected speculative admission request"));
-        };
-        if task_id != &self.execution_id {
-            return Err(invalid_input("action task does not match tree"));
-        }
-        let authority_model = *action_kind == ActionKind::ModelInference
-            && self.authority_branch_id.as_deref() == Some(branch_id);
-        match (policy_digest, rule_name) {
-            (Some(digest), Some(name)) if self.local_policy_digest.as_ref() == Some(digest)
-                && self.local_policy_rules.contains_key(name) => {},
-            (None, None) if authority_model => {},
-            _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied,
-                "speculative admission does not use the delivered local Policy")),
-        }
-        let mut actions = ControlActions::default();
-        if self.is_stopping() {
-            return Ok(actions);
-        }
-        if authority_model {
-            if let Some((owner, pending, _)) = &self.pending_model_admission
-                && owner == branch_id {
-                if pending == action_id { return Ok(actions); }
-                return Err(invalid_input("Authority already has a pending model admission"));
-            }
-            self.collect_completed_yield(branch_id);
-            self.pending_model_admission = Some((branch_id.clone(), action_id.clone(), message));
-            self.flush_model_admission(&mut actions)?;
-        } else {
-            self.admit_action(message, &mut actions)?;
-        }
-        Ok(actions)
-    }
-
-    fn admit_action(&mut self, message: AgentMessage, actions: &mut ControlActions) -> io::Result<()> {
-        let AgentMessage::SpeculativeAdmissionRequest {
-            branch_id, policy_digest, rule_name, action_id: operation_id, name: tool_name, arguments,
-            checkpoint, action_kind, parent_action_id, timestamp_ms, ..
-        } = message else { unreachable!() };
-        self.register_action(&branch_id, operation_id.clone(), ActionRecord {
-            action_kind, name: tool_name.clone(), parent_action_id, arguments: None, semantics: Vec::new(), started_at_ms: None, progress: None,
-        })?;
-        let branch = self.branch(&branch_id)?;
-        // Admission can cross the acceptance pause in transit. The Agent
-        // still waits for acceptance before executing this action.
-        if policy_digest.is_none() || branch.yielded || branch.status == BranchStatus::Promoting {
-            return self.release_authority(&branch_id, &operation_id, None, actions);
-        }
-        let branch_live = self.branches.get(&branch_id).is_some_and(|branch| {
-            branch.status.is_live_authority() || branch.status.is_live_candidate()
-        });
-        if self.is_stopping()
-            || !branch_live
-            || self.chances.values().any(|chance| chance.parent_branch_id == branch_id && chance.operation_id == operation_id)
-        {
-            return Ok(());
-        }
-        self.admit_chance(
-            &branch_id,
-            &operation_id,
-            &tool_name,
-            rule_name,
-            arguments,
-            checkpoint,
-            Some(timestamp_ms),
-        )?;
-        Ok(())
     }
 
     pub fn complete_work(
@@ -1642,7 +1568,7 @@ impl SpeculativeTree {
             matches!(
                 res,
                 Ok(ValidationOutcome {
-                    intent: DispositionIntent::Promote { .. } | DispositionIntent::LegacyPromote { .. },
+                    intent: DispositionIntent::Promote { .. },
                     ..
                 })
             )
@@ -1804,11 +1730,11 @@ impl SpeculativeTree {
             && !preempted
             && (part.reuse.is_some() || part.results.iter().any(|result| !result.files.is_empty()))
             && part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse))
-            && !unbound && self.can_accept(&candidate, true, Some(false))
+            && !unbound && self.can_accept(&candidate, true, false)
         {
             record.accepted = false;
             return self.request_candidate_acceptance(candidate, &chance_id, None,
-                Some(AcceptanceKind::Part(part.clone())), true, record, actions);
+                AcceptanceKind::Part(part.clone()), true, record, actions);
         }
         if let DispositionIntent::Yield(part) = &intent
             && (!self.task_finishing() || yielded)
@@ -1916,7 +1842,7 @@ impl SpeculativeTree {
             && part.results.is_empty()
             && let Some(model_output) = part.model_output.clone()
             && self.model_output_boundary(self.branch(&candidate)?).is_some()
-            && self.can_accept(&candidate, true, Some(false))
+            && self.can_accept(&candidate, true, false)
         {
             let mut ledger = json!(record);
             ledger["disposition"] = json!("Salvage");
@@ -1933,19 +1859,21 @@ impl SpeculativeTree {
             return Ok(());
         }
         let branch = self.branch(&candidate)?;
-        let (kind, notification) = match intent {
+        let requested = match intent {
             // Reattachment changes arbitration, not the Runtime fork base or Pi history.
-            DispositionIntent::Promote { .. } if branch.reattached => (None, None),
-            DispositionIntent::Promote { notification } => (Some(AcceptanceKind::Full), notification),
-            DispositionIntent::Salvage(part) => (Some(AcceptanceKind::Part(part)), None),
-            DispositionIntent::LegacyPromote { notification } => (None, notification),
-            DispositionIntent::Wait | DispositionIntent::Discard | DispositionIntent::Yield(_) => (None, None),
+            DispositionIntent::Promote { .. } if branch.reattached => None,
+            DispositionIntent::Promote { notification } => Some((AcceptanceKind::Full, notification)),
+            DispositionIntent::Salvage(part) => Some((AcceptanceKind::Part(part), None)),
+            DispositionIntent::Wait | DispositionIntent::Discard | DispositionIntent::Yield(_) => None,
         };
-        let transfer = kind.as_ref().map(|kind| matches!(kind, AcceptanceKind::Full));
-        let ancestor_unresolved = (salvage || (compatible && transfer.is_none()))
-            && self.ancestor_assumptions_unresolved(branch);
-        if !(self.branch(&candidate)?.reattached && compatible && !salvage && transfer.is_none())
-            && self.can_accept(&candidate, compatible || (salvage && !ancestor_unresolved), transfer) {
+        let ancestor_unresolved = salvage && self.ancestor_assumptions_unresolved(branch);
+        if let Some((kind, notification)) = requested
+            && self.can_accept(
+                &candidate,
+                compatible || (salvage && !ancestor_unresolved),
+                matches!(kind, AcceptanceKind::Full),
+            )
+        {
             record.notification = notification;
             return self.request_candidate_acceptance(
                 candidate,
@@ -1956,17 +1884,6 @@ impl SpeculativeTree {
                 record,
                 actions,
             );
-        }
-        if compatible && transfer.is_none() && ancestor_unresolved {
-            // A matching nested Proposal waits for ancestor validation before it can commit.
-            actions.records.push(json!({
-                "branch_id": candidate,
-                "hypothesis": proposal.payload,
-                "verdict": verdict.as_str(),
-                "disposition": "Wait",
-                "reason": "ancestor Proposal is not confirmed"
-            }));
-            return Ok(());
         }
         self.discard_after_validation(
             &candidate,
@@ -1981,7 +1898,7 @@ impl SpeculativeTree {
         candidate: String,
         chance_id: &str,
         validation_id: Option<u64>,
-        kind: Option<AcceptanceKind>,
+        kind: AcceptanceKind,
         keep_candidate: bool,
         record: ValidationRecord,
         actions: &mut ControlActions,
@@ -1989,7 +1906,7 @@ impl SpeculativeTree {
         let branch = self.branch(&candidate)?;
         let previous_status = branch.status;
         let unbound_local = branch.environment_id.is_none();
-        let partial = matches!(&kind, Some(AcceptanceKind::Part(_)));
+        let partial = matches!(&kind, AcceptanceKind::Part(_));
         if unbound_local && partial {
             return self.discard_candidate_and_release(&candidate, DiscardedReason::MatchRejected,
                 "Candidate has no Environment from which to transfer files", actions);
@@ -2042,7 +1959,7 @@ impl SpeculativeTree {
             });
             actions.records.push(record);
             actions.commands.push(command);
-        } else if let Some(kind) = kind {
+        } else {
             if let AcceptanceKind::Part(part) = &kind {
                 self.record_reused_tool_durations(&candidate, part);
             }
@@ -2055,8 +1972,6 @@ impl SpeculativeTree {
                 },
             });
             actions.commands.push(self.make_prepare_acceptance(&candidate, false, partial)?);
-        } else {
-            self.schedule(ControlOperation::Promote(candidate, Promotion::Legacy(Box::new(record))), actions);
         }
         Ok(())
     }
@@ -2208,7 +2123,7 @@ impl SpeculativeTree {
     fn complete_promote(
         &mut self,
         candidate: String,
-        promotion: Promotion,
+        request: Box<AcceptanceRequest>,
         result: Result<ControlResult, String>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
@@ -2222,43 +2137,17 @@ impl SpeculativeTree {
             }
             result => result,
         };
-        let metadata = match promotion {
-            Promotion::Legacy(record) => record,
-            Promotion::Suspended(request) => {
-                self.pending_acceptance = None;
-                if let Err(error) = self.complete_acceptance(candidate.clone(), *request, result, actions) {
-                    // An uncertain transfer cannot select a winner. The failed-event
-                    // path preserves Discard commands and aborts the current Authority.
-                    actions.commands.extend(self.discard_candidate_subtree(
-                        &candidate,
-                        DiscardedReason::Failed,
-                        &error.to_string(),
-                        true,
-                    )?);
-                    return Err(error);
-                }
-                return Ok(());
-            }
-        };
-        let succeeded = result.is_ok();
-        self.record_runtime_state(
-            &candidate,
-            if succeeded {
-                RuntimeExecutionState::Promoted
-            } else {
-                RuntimeExecutionState::Failed
-            },
-        )?;
-        if !self.is_stopping() && self.branches[&candidate].status == BranchStatus::Promoting {
-            actions.commands.extend(self.finish_runtime_promotion(
+        self.pending_acceptance = None;
+        if let Err(error) = self.complete_acceptance(candidate.clone(), *request, result, actions) {
+            // An uncertain transfer cannot select a winner. The failed-event
+            // path preserves Discard commands and aborts the current Authority.
+            actions.commands.extend(self.discard_candidate_subtree(
                 &candidate,
-                succeeded,
-                metadata.notification.clone(),
+                DiscardedReason::Failed,
+                &error.to_string(),
+                true,
             )?);
-            let mut record = json!(metadata);
-            record["disposition"] = json!(if succeeded { "Promote" } else { "Discard" });
-            record["runtime_promote_error"] = json!(result.err());
-            actions.records.push(record);
+            return Err(error);
         }
         Ok(())
     }
@@ -2443,7 +2332,7 @@ impl SpeculativeTree {
             }
             AcceptanceStage::Preparing { request, acknowledged: true } => {
                 pending.stage = AcceptanceStage::Applying;
-                self.schedule(ControlOperation::Promote(candidate.clone(), Promotion::Suspended(request)), actions);
+                self.schedule(ControlOperation::Promote(candidate.clone(), request), actions);
             }
             AcceptanceStage::Parking { request, acknowledged: true } => {
                 pending.stage = AcceptanceStage::Suspending(request);

@@ -283,13 +283,13 @@ fn run_case(
         let mark = format!("mark-{iteration}");
         let fork_start = Instant::now();
         backend
-            .fork("root", &child, &[])
+            .fork("root", &child)
             .map_err(|e| e.to_string())?;
         total.entry("fork").or_default().push(fork_start.elapsed());
         let base = FilesystemBackend::base_snapshot_id_for_child(&child);
         let mark_start = Instant::now();
         backend
-            .mark(&child, &mark, &[])
+            .mark(&child, &mark)
             .map_err(|e| e.to_string())?;
         total.entry("mark").or_default().push(mark_start.elapsed());
         let child_upper = workspace_upper(&backend, &child, cwd)?;
@@ -298,7 +298,7 @@ fn run_case(
         }
         let diff_start = Instant::now();
         backend
-            .diff(&base, &child, &[])
+            .diff(&base, &child)
             .map_err(|e| e.to_string())?;
         total.entry("diff").or_default().push(diff_start.elapsed());
         backend
@@ -306,7 +306,7 @@ fn run_case(
             .map_err(|e| e.to_string())?;
         let accept_start = Instant::now();
         let accepted = backend
-            .accept(&base, &child, "root", &[], None, None)
+            .accept(&base, &child, "root", None, None)
             .map_err(|e| e.to_string())?;
         total
             .entry("accept")
@@ -322,7 +322,7 @@ fn run_case(
             .terminate(&BackendContext::new(&child))
             .map_err(|e| e.to_string())?;
         let discard_start = Instant::now();
-        backend.discard(&child, &[]).map_err(|e| e.to_string())?;
+        backend.discard(&child).map_err(|e| e.to_string())?;
         total
             .entry("discard")
             .or_default()

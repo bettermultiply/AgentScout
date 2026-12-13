@@ -186,9 +186,7 @@ fn t3_same_path_double_write_blocks_promote_yield_and_conflicting_salvage() {
             action_id: aid.into(),
             action_kind: ActionKind::ToolExecution,
             name: "read".into(),
-            arguments: json!({"path": path}),
-            semantics: vec![ActionSemantic::Read],
-            parent_action_id: None,
+            arguments: json!({"path": path}), parent_action_id: None,
             checkpoint: None,
             timestamp_ms: ts - 10,
         })
@@ -356,12 +354,12 @@ fn t6_candidate_self_write_self_read_salvage_boundary_and_yield_guard() {
     // a3: read /memory/scratch.py (reads own uncommitted write W_{c,<3} -> unsalvageable!)
     // a4: read /memory/unrelated.py (read-only, disjoint from W_post and W_{c,<4} -> safe!)
     let steps = [
-        ("a1", "read", vec![ActionSemantic::Read], json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/clean.py"], "truncated": false}}), 1100),
-        ("a2", "write", vec![ActionSemantic::Write], json!({"action_writes": {"paths": ["/memory/scratch.py"], "truncated": false}}), 1200),
-        ("a3", "read", vec![ActionSemantic::Read], json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/scratch.py"], "truncated": false}}), 1300),
-        ("a4", "read", vec![ActionSemantic::Read], json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/unrelated.py"], "truncated": false}}), 1400),
+        ("a1", "read", json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/clean.py"], "truncated": false}}), 1100),
+        ("a2", "write", json!({"action_writes": {"paths": ["/memory/scratch.py"], "truncated": false}}), 1200),
+        ("a3", "read", json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/scratch.py"], "truncated": false}}), 1300),
+        ("a4", "read", json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/unrelated.py"], "truncated": false}}), 1400),
     ];
-    for (aid, name, sem, ev, ts) in steps {
+    for (aid, name, ev, ts) in steps {
         t.handle_message(AgentMessage::ActionStarted {
             task_id: t.execution_id().to_owned(),
             branch_id: cand.clone(),
@@ -369,7 +367,6 @@ fn t6_candidate_self_write_self_read_salvage_boundary_and_yield_guard() {
             action_kind: ActionKind::ToolExecution,
             name: name.into(),
             arguments: json!({}),
-            semantics: sem,
             parent_action_id: None,
             checkpoint: None,
             timestamp_ms: ts - 10,

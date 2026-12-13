@@ -48,8 +48,7 @@ export type RuntimeExecutionState =
   | 'ready'
   | 'promotion_requested'
   | 'promoted'
-  | 'termination_requested'
-  | 'terminated'
+  | 'cleanup_requested'
   | 'cleaned'
   | 'failed'
 
@@ -150,7 +149,8 @@ export interface ProposalAddedEvent extends EventBase {
   chance_id: string
   proposal_id: string
   payload?: unknown
-  environment_base: 'parent' | 'initial'
+  base_chance_id?: string | null
+  model_options?: unknown
   provenance?: { source?: string; label?: string; confidence?: number; extra?: Record<string, unknown> }
 }
 

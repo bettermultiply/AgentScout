@@ -150,7 +150,7 @@ impl PolicyEngine {
             return Ok(Arc::clone(worker));
         }
         Self::clear_worker(&mut slot)?;
-        let worker = Arc::new(Worker::start(&policy.manifest(false), &self.python)?);
+        let worker = Arc::new(Worker::start(&policy.manifest(), &self.python)?);
         *slot = Some((policy.digest.clone(), Arc::clone(&worker)));
         Ok(worker)
     }

@@ -21,17 +21,9 @@ pub struct BackendImplementation {
     pub create: Arc<dyn Fn() -> Result<Arc<dyn Backend>, BackendError> + Send + Sync>,
 }
 
-#[derive(Clone, Debug, Default)]
-pub struct BackendVerification {
-    pub interface_checks: Vec<BackendInterface>,
-    pub capabilities: Option<RuntimeCapabilities>,
-    pub error: Option<String>,
-}
-
 struct BackendRegistration {
     id: String,
     implementation: BackendImplementation,
-    verification: BackendVerification,
 }
 
 #[derive(Default)]
@@ -46,14 +38,6 @@ impl BackendRegistry {
 
     pub fn ids(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().map(|entry| entry.id.as_str())
-    }
-
-    pub fn declared_capabilities(&self, id: &str) -> Option<&RuntimeCapabilities> {
-        Some(&self.entry(id)?.implementation.capabilities)
-    }
-
-    pub fn verification(&self, id: &str) -> Option<&BackendVerification> {
-        Some(&self.entry(id)?.verification)
     }
 
     pub fn instantiate(&self, id: &str) -> Result<Arc<dyn Backend>, BackendError> {
@@ -88,11 +72,6 @@ impl BackendRegistry {
         }
         self.entries.push(BackendRegistration {
             id: id.to_owned(),
-            verification: BackendVerification {
-                interface_checks: required.to_vec(),
-                capabilities: None,
-                error: None,
-            },
             implementation,
         });
         Ok(())

@@ -22,9 +22,6 @@ class Command:
     lines: list[int]
     before: str | None
     start: int
-    stdout: str = ''
-    stderr: str = ''
-    exit_code: int | None = None
 
 
 def iter_shell_tokens(command):

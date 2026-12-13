@@ -976,28 +976,3 @@ def _match_info(candidate, authority):
     if ratio:
         return dict(matched=False, kind='partial_info', score=round(float(ratio), 3), coverage=float(ratio), details=details)
     return dict(matched=False, kind='mismatch', score=0.0, coverage=0.0, details=details)
-
-
-def _verification_words(command, *, allow_setup=True, directories=None):
-    from .verification import _verification_words
-    return _verification_words(command, allow_setup=allow_setup, directories=directories)
-
-
-def verification_masks_exit(command):
-    from .verification import verification_masks_exit
-    return verification_masks_exit(command)
-
-
-def is_verification_command(command):
-    from .verification import is_verification_command
-    return is_verification_command(command)
-
-
-def normalize_verification_command(command, *, directories=None):
-    from .verification import normalize_verification_command
-    return normalize_verification_command(command, directories=directories)
-
-
-def match_verification_calls(candidate_calls, authority_calls):
-    from .verification import match_verification_calls
-    return match_verification_calls(candidate_calls, authority_calls)

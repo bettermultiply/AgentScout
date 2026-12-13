@@ -6,8 +6,7 @@ use std::time::Duration;
 fn compiled_policy_fake_provider_schema_and_revocation() {
     let directory = tempfile::tempdir().unwrap();
     let yaml = include_str!("../assets/policy/coding/policy.yaml")
-        .replacen("  - name: model_explore\n", "  - name: model_explore\n    effect: provider_test_effect\n", 1)
-        .replacen("    predict:\n      history:", "    predict:\n      function: predict_from_history\n      history:", 1);
+        .replacen("  - name: model_explore\n", "  - name: model_explore\n    effect: provider_test_effect\n", 1);
     std::fs::write(directory.path().join("policy.yaml"), yaml).unwrap();
     let source = concat!(
         include_str!("../assets/policy/coding/decisions.py"),
@@ -66,7 +65,7 @@ def provider_test_effect(capabilities: ap.Capabilities | None) -> ap.Effect:
     });
     let result = engine.evaluate(&policy, Decision::Predict, Some("model_explore"), &predict, Some(ModelCapability {
         models: &["deepseek/deepseek-flash".into()], requests: 1,
-        complete: &mut |_, _| Ok(json!({"text": null})),
+        complete: &mut |_, _| Ok(json!({"text": "\"pytest tests\""})),
         cancelled: None, timeout: Some(Duration::from_secs(10)),
     })).unwrap();
     assert_eq!(result["proposals"][0]["payload"]["tool_calls"][0]["arguments"]["command"], "pytest tests");

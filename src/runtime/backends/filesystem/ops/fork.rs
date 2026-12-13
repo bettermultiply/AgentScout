@@ -72,9 +72,7 @@ impl FilesystemBackend {
         &self,
         parent: &str,
         child: &str,
-        scope: &[PathScope],
     ) -> Result<FilesystemResult, BackendError> {
-        let scopes = normalize_scopes(scope)?;
         validate_component(child)?;
         let mut profile = Profile::new("fork");
         let (parent_environment, existing, existing_snapshot) =
@@ -93,7 +91,6 @@ impl FilesystemBackend {
 
         let plan = self.plan_fork(
             &parent_environment,
-            &scopes,
             child,
             &child_root,
             &layer_path,
@@ -145,7 +142,7 @@ impl FilesystemBackend {
         let environment = Environment {
             id: child.into(), root: root.clone(), state: EnvironmentState::Available,
             snapshot_id: Self::snapshot_id_for_child(child), parent_snapshot_id: Some(parent.snapshot_id),
-            base_snapshot_id: mark.map(|mark| mark.snapshot_id.clone()), scopes: parent.scopes,
+            base_snapshot_id: mark.map(|mark| mark.snapshot_id.clone()),
             mounts, marks: BTreeMap::new(), workspace_root: parent.workspace_root,
         };
         if state.environments.contains_key(child) || path_exists(&root) {
@@ -258,13 +255,12 @@ impl FilesystemBackend {
     fn plan_fork(
         &self,
         parent_environment: &Environment,
-        scopes: &[PathScope],
         child: &str,
         child_root: &Path,
         layer_path: &Path,
         profile: &mut Profile,
     ) -> Result<ForkPlan, BackendError> {
-        let selected = profile.run("scan", || parent_environment.selected_mounts(scopes))?;
+        let selected = profile.run("scan", || parent_environment.managed_mounts())?;
         let produced = profile.run("plan", || self.fork_producers(&selected));
         let layouts = profile.run("plan", || self.fork_layouts(&selected, &produced))?;
         let child_mounts = profile.run("plan", || {
@@ -312,7 +308,6 @@ impl FilesystemBackend {
             snapshot_id: Self::snapshot_id_for_child(child),
             parent_snapshot_id: Some(parent_environment.snapshot_id.clone()),
             base_snapshot_id: Some(Self::base_snapshot_id_for_child(child)),
-            scopes: scopes.to_vec(),
             mounts: child_mounts,
             marks: BTreeMap::new(),
             workspace_root: parent_environment.workspace_root.clone(),

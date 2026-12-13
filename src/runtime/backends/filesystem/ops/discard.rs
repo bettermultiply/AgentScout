@@ -5,7 +5,6 @@ impl FilesystemBackend {
     pub fn discard(
         &self,
         snapshot: &str,
-        _scope: &[PathScope],
     ) -> Result<FilesystemResult, BackendError> {
         let (mark, garbage) = {
             let mut state = self.lock()?;

@@ -6,16 +6,14 @@ impl FilesystemBackend {
         &self,
         base: &str,
         source: &str,
-        scope: &[PathScope],
     ) -> Result<FilesystemResult, BackendError> {
-        let scopes = normalize_scopes(scope)?;
         let (base_record, source_environment) = {
             let state = self.lock()?;
             let base = Self::resolve_snapshot(&state, base)?;
             let source = Self::resolve_environment(&state, source)?;
             (base, source)
         };
-        let mounts = source_environment.selected_mounts(&scopes)?;
+        let mounts = source_environment.managed_mounts()?;
         let mut changes = Vec::new();
         for mount in &mounts {
             let in_lower = mount.lower.iter().any(|layer| layer == &base_record.path);

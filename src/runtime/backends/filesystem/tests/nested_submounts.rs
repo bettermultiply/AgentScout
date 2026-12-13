@@ -21,9 +21,8 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
 
     let selected = {
         let state = backend.environment().unwrap();
-        let mut env = state.environments.get("authority").unwrap().clone();
-        env.workspace_root = Some(workspace.clone());
-        env.selected_mounts(&[PathScope::Workspace]).unwrap()
+        let env = state.environments.get("authority").unwrap().clone();
+        env.managed_mounts().unwrap()
     };
     let targets: Vec<PathBuf> = selected.into_iter().map(|m| m.target).collect();
     assert!(targets.contains(&workspace), "missing parent mount: {targets:?}");
@@ -40,7 +39,7 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
     assert_eq!(fs::read_to_string(submount.join("child.txt")).unwrap(), "host-child");
 
     let mark = backend
-        .mark("authority", "m1", &[PathScope::Workspace])
+        .mark("authority", "m1")
         .unwrap();
     backend
         .fork_from_base("authority", "candidate", "m1")
@@ -57,7 +56,6 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
         .diff(
             mark.snapshot_id.as_deref().unwrap(),
             "candidate",
-            &[PathScope::Workspace],
         )
         .unwrap();
     let diff_json = fs::read_to_string(diff.diff_ref.unwrap()).unwrap();
@@ -81,7 +79,7 @@ fn nested_submounts_isolate_fork_accept_and_materialize_without_host_leak() {
     assert_eq!(fs::read_to_string(submount.join("added.txt")).unwrap(), "new-sub");
 
     backend.terminate(&BackendContext::new("candidate")).unwrap();
-    backend.discard("candidate", &[]).unwrap();
+    backend.discard("candidate").unwrap();
     backend.terminate(&authority).unwrap();
     backend.cleanup(&authority).unwrap();
 }

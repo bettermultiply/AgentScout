@@ -50,20 +50,26 @@ fn task() -> (SpeculativeTree, tempfile::TempDir) {
     (tree, root)
 }
 
-fn waiting() -> AgentMessage {
-    AgentMessage::SpeculativeAdmissionRequest {
+fn waiting() -> crate::control_plane::gateway::agent::protocol::BeforeActionRequest {
+    crate::control_plane::gateway::agent::protocol::BeforeActionRequest {
         task_id: String::new(),
-        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
-        parent_action_id: None,
+        policy_digest: Some("test-policy".into()),
         action_kind: crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution,
         branch_id: "authority".into(),
         action_id: "op".into(),
         name: "tool".into(),
         arguments: json!({}),
         checkpoint: None,
+        workspace: None,
+        collect_yield: false,
+        admit: true,
         timestamp_ms: 0,
     }
 }
+
+use crate::control_plane::speculative_tree::tests::support::{
+    admit_request, advance_to_runtime_promote,
+};
 
 fn observations(tree: &mut SpeculativeTree) -> Vec<crate::control_plane::observation::ObservationContent> {
     use crate::control_plane::speculative_tree::TreeEvent;
@@ -128,7 +134,7 @@ def custom_select(pending_chances, scheduling):
     return [c.chance_id for c in reversed(pending_chances)]
 "#).unwrap();
     let (mut tree, _workspace) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else { unreachable!() };
@@ -186,8 +192,8 @@ fn held_authority_prediction_failure_or_abstention_releases_tool_and_model_once(
         for failure in [false, true] {
             let (mut tree, _root) = task();
             let mut message = waiting();
-            if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut message { *action_kind = kind; }
-            tree.speculative_admission(message).unwrap();
+            message.action_kind = kind;
+            admit_request(&mut tree, message);
             let select = tree
                 .progress(&RuntimeCapabilities::default())
                 .unwrap()
@@ -242,8 +248,8 @@ fn held_authority_candidate_can_be_validated_without_parent_result() {
     for kind in [ActionKind::ToolExecution, ActionKind::ModelInference] {
         let (mut tree, _root) = task();
         let mut message = waiting();
-        if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut message { *action_kind = kind; }
-        tree.speculative_admission(message).unwrap();
+        message.action_kind = kind;
+        admit_request(&mut tree, message);
         tree.change_chance_stage("chance-1", ChanceStage::Running, "selected")
             .unwrap();
         let command = if kind == ActionKind::ModelInference {
@@ -271,8 +277,7 @@ fn held_authority_candidate_can_be_validated_without_parent_result() {
                 action_kind: kind,
                 parent_action_id: None,
                 name: "model".into(),
-                arguments: json!({}), semantics: Vec::new(),
-                checkpoint: None,
+                arguments: json!({}), checkpoint: None,
                 timestamp_ms: 1,
             })
             .unwrap();
@@ -316,8 +321,8 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                 let (mut tree, _root) = task();
                 tree.bind_local_policy("test-policy", [("default".into(), Launch::Builtin(mode))].into());
                 let mut message = waiting();
-                if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut message { *action_kind = kind; }
-                tree.speculative_admission(message).unwrap();
+                message.action_kind = kind;
+                admit_request(&mut tree, message);
                 tree.change_chance_stage("chance-1", ChanceStage::Running, "selected")
                     .unwrap();
                 let command = if kind == ActionKind::ModelInference {
@@ -342,8 +347,7 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                         action_kind: kind,
                         parent_action_id: None,
                         name: "model".into(),
-                        arguments: json!({}), semantics: Vec::new(),
-                        checkpoint: None,
+                        arguments: json!({}), checkpoint: None,
                         timestamp_ms: 1,
                     })
                     .unwrap();
@@ -414,20 +418,26 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
                             .into(),
                             policy_error: None,
                             validated_at_ms: Some(3), validation_duration_ms: None,
-                            intent: DispositionIntent::LegacyPromote { notification: None },
+                            intent: DispositionIntent::Promote { notification: None },
                             audit: None,
                         })),
                     )
                     .unwrap();
                 if accepted {
-                    let promotion = actions
-                        .operations
-                        .iter()
-                        .find(|(_, work)| matches!(work, ControlOperation::Promote(..)))
-                        .unwrap()
-                        .0;
+                    let promotion = advance_to_runtime_promote(&mut tree, &branch_id, &actions.commands);
                     let actions = tree
-                        .complete_work(promotion, Ok(ControlResult::Completed))
+                        .complete_work(
+                            promotion,
+                            Ok(ControlResult::Acceptance(
+                                Some(crate::protocol::contract::Acceptance::Full),
+                                Some(crate::protocol::contract::ExecutionAccess {
+                            environment_id: "runtime-authority".into(),
+                            transport: "unix".into(),
+                            address: "/tmp/fake.sock".into(),
+                        }),
+                                None,
+                            )),
+                        )
                         .unwrap();
                     let command = actions
                         .commands
@@ -473,7 +483,7 @@ fn held_authority_launch_modes_promote_or_fallback_once() {
 #[test]
 fn select_result_cannot_select_a_chance_outside_original_request() {
     let (mut tree, _root) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let mut actions = ControlActions::default();
     tree.schedule(ControlOperation::Select(vec![]), &mut actions);
     let result = tree
@@ -489,7 +499,7 @@ fn select_result_cannot_select_a_chance_outside_original_request() {
 #[test]
 fn rebalance_ignores_changed_branch_but_keeps_unrelated_result() {
     let (mut tree, _root) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let command = tree
         .start_candidate("chance-1", json!({"result": "x"}))
         .unwrap();
@@ -791,7 +801,7 @@ fn prompt_during_shutdown_is_rejected() {
 fn promoting_branch_keeps_its_inflight_model_waiting_point_live() {
     use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus};
     let (mut tree, _root) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else {
@@ -802,20 +812,11 @@ fn promoting_branch_keeps_its_inflight_model_waiting_point_live() {
     })
     .unwrap();
     let mut model = waiting();
-    if let AgentMessage::SpeculativeAdmissionRequest {
-        branch_id: owner,
-        action_id,
-        action_kind,
-        name,
-        ..
-    } = &mut model
-    {
-        *owner = branch_id.clone();
-        *action_id = "inflight-model".into();
-        *action_kind = ActionKind::ModelInference;
-        *name = "model".into();
-    }
-    tree.speculative_admission(model).unwrap();
+    model.branch_id = branch_id.clone();
+    model.action_id = "inflight-model".into();
+    model.action_kind = ActionKind::ModelInference;
+    model.name = "model".into();
+    admit_request(&mut tree, model);
     tree.change_authority_state("chance-2", AuthorityState::Fetching)
         .unwrap();
     tree.branches.get_mut(&branch_id).unwrap().status = BranchStatus::Promoting;
@@ -844,7 +845,7 @@ fn promoting_branch_keeps_its_inflight_model_waiting_point_live() {
 #[test]
 fn interrupt_invalidates_a_prediction_already_in_flight() {
     let (mut tree, _root) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let select = tree
         .progress(&RuntimeCapabilities::default())
         .unwrap()
@@ -869,22 +870,20 @@ fn interrupt_invalidates_a_prediction_already_in_flight() {
 #[test]
 fn next_model_admission_does_not_expire_tool_validation() {
     let (mut tree, _root) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } = tree.start_candidate("chance-1", json!("guess")).unwrap() else { unreachable!() };
     let mut model = waiting();
-    if let AgentMessage::SpeculativeAdmissionRequest { action_id, action_kind, name, .. } = &mut model {
-        *action_id = "next-model".into();
-        *action_kind = crate::control_plane::gateway::agent::protocol::ActionKind::ModelInference;
-        *name = "model".into();
-    }
-    tree.speculative_admission(model).unwrap();
+    model.action_id = "next-model".into();
+    model.action_kind = crate::control_plane::gateway::agent::protocol::ActionKind::ModelInference;
+    model.name = "model".into();
+    admit_request(&mut tree, model);
     assert!(!tree.authority_advanced_past(&tree.branches[&branch_id]));
 }
 
 #[test]
 fn validation_cannot_promote_after_parent_enters_a_later_operation() {
     let (mut tree, _root) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let command = tree.start_candidate("chance-1", json!("guess")).unwrap();
     let AgentCommand::StartCandidate { branch_id, .. } = command else {
         unreachable!()
@@ -898,29 +897,9 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
     let mut actions = ControlActions::default();
     tree.schedule(ControlOperation::Dispose("authority".into(), vec![branch_id.clone()]), &mut actions);
     let validation = actions.operations[0].0;
-    let AgentMessage::SpeculativeAdmissionRequest {
-        branch_id: parent,
-        name: tool_name,
-        arguments,
-        checkpoint,
-        ..
-    } = waiting()
-    else {
-        unreachable!()
-    };
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: String::new(),
-        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
-        parent_action_id: None,
-        action_kind: crate::control_plane::gateway::agent::protocol::ActionKind::ToolExecution,
-        branch_id: parent,
-        action_id: "later".into(),
-        name: tool_name,
-        arguments,
-        checkpoint,
-        timestamp_ms: 0,
-    })
-    .unwrap();
+    let mut later = waiting();
+    later.action_id = "later".into();
+    admit_request(&mut tree, later);
     let actions = tree
         .complete_work(
             validation,
@@ -929,7 +908,7 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
                 verdict: "compatible".into(),
                 policy_error: None,
                 validated_at_ms: Some(123), validation_duration_ms: None,
-                intent: DispositionIntent::LegacyPromote { notification: None },
+                intent: DispositionIntent::Promote { notification: None },
                 audit: None,
             })),
         )
@@ -949,7 +928,7 @@ fn validation_cannot_promote_after_parent_enters_a_later_operation() {
 fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consumed() {
     for success in [false, true] {
         let (mut tree, _root) = task();
-        tree.speculative_admission(waiting()).unwrap();
+        admit_request(&mut tree, waiting());
         let AgentCommand::StartCandidate { branch_id, .. } =
             tree.start_candidate("chance-1", json!("guess")).unwrap()
         else {
@@ -965,7 +944,7 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
         let mut actions = ControlActions::default();
         tree.schedule(ControlOperation::Dispose("authority".into(), vec![branch_id.clone()]), &mut actions);
         let validation = actions.operations.pop().unwrap().0;
-        let mut actions = tree
+        let actions = tree
             .complete_work(
                 validation,
                 Ok(single_dispose(&branch_id, ValidationOutcome {
@@ -973,7 +952,7 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
                     verdict: "compatible".into(),
                     policy_error: None,
                     validated_at_ms: Some(123), validation_duration_ms: None,
-                    intent: DispositionIntent::LegacyPromote { notification: Some("Policy text".into()) },
+                    intent: DispositionIntent::Promote { notification: Some("Policy text".into()) },
                     audit: None,
                 })),
             )
@@ -984,14 +963,26 @@ fn notification_reaches_agent_only_after_runtime_success_and_completion_is_consu
                 .iter()
                 .any(|c| matches!(c, AgentCommand::Promote { .. }))
         );
-        let promotion = actions.operations.pop().unwrap().0;
+        let promotion = advance_to_runtime_promote(&mut tree, &branch_id, &actions.commands);
         let actions = tree
             .complete_work(
                 promotion,
                 if success {
-                    Ok(ControlResult::Completed)
+                    Ok(ControlResult::Acceptance(
+                        Some(crate::protocol::contract::Acceptance::Full),
+                        Some(crate::protocol::contract::ExecutionAccess {
+                            environment_id: "runtime-authority".into(),
+                            transport: "unix".into(),
+                            address: "/tmp/fake.sock".into(),
+                        }),
+                        None,
+                    ))
                 } else {
-                    Err("Runtime failed".into())
+                    Ok(ControlResult::Acceptance(
+                        None,
+                        None,
+                        Some("Runtime failed".into()),
+                    ))
                 },
             )
             .unwrap();
@@ -1163,7 +1154,7 @@ def dispose(candidates, authority_outcome):
         .unwrap();
     let engine = PolicyEngine::default();
     let (mut tree, _workspace) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else {
@@ -1252,7 +1243,7 @@ def dispose(candidates, unchanged_overlaps):
         .unwrap();
     let engine = PolicyEngine::default();
     let (mut tree, _workspace) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else {
@@ -1336,7 +1327,7 @@ def dispose(candidates, history, authority_observations):
         .unwrap();
     let engine = PolicyEngine::default();
     let (mut tree, _workspace) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else {
@@ -1655,7 +1646,7 @@ fn text_prompts_wait_for_authority_and_cached_commands_survive_authority_change(
     use crate::control_plane::observation::ObservationContent;
     use serde_json::json;
     let (mut tree, _root) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id: candidate, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else { unreachable!() };
@@ -1868,7 +1859,7 @@ def dispose_without_suffix(candidates, user_task):
     let engine = PolicyEngine::default();
     let policy = engine.compile(&root.path().join("policy.yaml")).unwrap();
     let (mut tree, _workspace) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else {
@@ -1882,8 +1873,7 @@ def dispose_without_suffix(candidates, user_task):
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model_inference".into(),
-        arguments: json!({}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({}), checkpoint: None,
         timestamp_ms: 105,
     })
     .unwrap();
@@ -1905,8 +1895,7 @@ def dispose_without_suffix(candidates, user_task):
         action_kind: ActionKind::ToolExecution,
         parent_action_id: Some("m1".into()),
         name: "read".into(),
-        arguments: json!({"path": "a.rs"}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({"path": "a.rs"}), checkpoint: None,
         timestamp_ms: 115,
     })
     .unwrap();
@@ -1934,8 +1923,7 @@ def dispose_without_suffix(candidates, user_task):
         action_kind: ActionKind::ToolExecution,
         parent_action_id: Some("m1".into()),
         name: "bash".into(),
-        arguments: json!({"command": "cargo test"}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({"command": "cargo test"}), checkpoint: None,
         timestamp_ms: 125,
     })
     .unwrap();
@@ -2035,7 +2023,7 @@ rules:
     .unwrap();
     let policy = engine.compile(&root.path().join("good.yaml")).unwrap();
     let (mut tree, _workspace) = task();
-    tree.speculative_admission(waiting()).unwrap();
+    admit_request(&mut tree, waiting());
     let AgentCommand::StartCandidate { branch_id, .. } =
         tree.start_candidate("chance-1", json!("guess")).unwrap()
     else {
@@ -2181,8 +2169,7 @@ def predict_mid(in_flight_inference, in_flight_content):
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "test/model"}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({"model": "test/model"}), checkpoint: None,
         timestamp_ms: 100,
     }).unwrap();
     let pending = tree.progress(&caps).unwrap();
@@ -2390,10 +2377,8 @@ fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
         let (mut tree, _root) = task();
         tree.bind_local_policy("test-policy", [("default".into(), Launch::Builtin(LaunchMode::Lazy))].into());
         let mut msg = waiting();
-        if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut msg {
-            *action_kind = ActionKind::ModelInference;
-        }
-        tree.speculative_admission(msg).unwrap();
+        msg.action_kind = ActionKind::ModelInference;
+        admit_request(&mut tree, msg);
         tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
         let AgentCommand::StartCandidate { branch_id: cand, .. } =
             tree.create_candidate("chance-1", &json!({"model": "draft"})).unwrap()
@@ -2408,8 +2393,7 @@ fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: String::new(), branch_id: cand.clone(), action_id: "op".into(),
             action_kind: ActionKind::ModelInference, parent_action_id: None,
-            name: "model".into(), arguments: json!({}), semantics: Vec::new(),
-            checkpoint: None, timestamp_ms: 1,
+            name: "model".into(), arguments: json!({}), checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: String::new(), branch_id: cand.clone(), action_id: "op".into(),
@@ -2420,8 +2404,7 @@ fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: String::new(), branch_id: cand.clone(), action_id: "step-1".into(),
             action_kind: ActionKind::ToolExecution, parent_action_id: None,
-            name: "read".into(), arguments: json!({"path": "a.rs"}), semantics: Vec::new(),
-            checkpoint: None, timestamp_ms: 1,
+            name: "read".into(), arguments: json!({"path": "a.rs"}), checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: String::new(), branch_id: cand.clone(), action_id: "step-1".into(),
@@ -2476,32 +2459,7 @@ fn lazy_model_salvage_with_model_output_fulfills_authority_without_fallback() {
         out_commands.extend(step.commands);
 
         if with_prefix {
-            let (prep1, gen1) = out_commands.iter().find_map(|c| match c {
-                AgentCommand::PrepareAcceptance { command_id, generation, target_suspended: false, .. } => Some((command_id.clone(), *generation)),
-                _ => None,
-            }).expect("j >= 1 must prepare acceptance");
-            let cmds = tree.handle_message(AgentMessage::CommandResult {
-                branch_id: cand.clone(), command_id: prep1, operation: CommandOperation::PrepareAcceptance,
-                operation_id: None, status: CommandStatus::Applied, reason: None, generation: gen1,
-            }).unwrap();
-            assert!(cmds.is_empty());
-            let step = tree.progress(&RuntimeCapabilities::default()).unwrap();
-            let suspend_op = step.operations.iter().find_map(|(id, op)| {
-                matches!(op, ControlOperation::SuspendAcceptance(_)).then_some(*id)
-            }).unwrap();
-            let step = tree.complete_work(suspend_op, Ok(ControlResult::Completed)).unwrap();
-            let (prep2, gen2) = step.commands.iter().find_map(|c| match c {
-                AgentCommand::PrepareAcceptance { command_id, generation, target_suspended: true, .. } => Some((command_id.clone(), *generation)),
-                _ => None,
-            }).unwrap();
-            tree.handle_message(AgentMessage::CommandResult {
-                branch_id: cand.clone(), command_id: prep2, operation: CommandOperation::PrepareAcceptance,
-                operation_id: None, status: CommandStatus::Applied, reason: None, generation: gen2,
-            }).unwrap();
-            let step = tree.progress(&RuntimeCapabilities::default()).unwrap();
-            let accept_op = step.operations.iter().find_map(|(id, op)| {
-                matches!(op, ControlOperation::Promote(..)).then_some(*id)
-            }).unwrap();
+            let accept_op = advance_to_runtime_promote(&mut tree, &cand, &out_commands);
             let step = tree.complete_work(
                 accept_op,
                 Ok(ControlResult::Acceptance(Some(Acceptance::PartResults { results: vec!["step-1".into()] }), None, None)),
@@ -2551,10 +2509,8 @@ fn model_output_boundary_rejects_fetched_model_and_tool_chances() {
         let (mut tree, _root) = task();
         tree.bind_local_policy("test-policy", [("default".into(), Launch::Builtin(mode))].into());
         let mut msg = waiting();
-        if let AgentMessage::SpeculativeAdmissionRequest { action_kind, .. } = &mut msg {
-            *action_kind = kind;
-        }
-        tree.speculative_admission(msg).unwrap();
+        msg.action_kind = kind;
+        admit_request(&mut tree, msg);
         tree.change_chance_stage("chance-1", ChanceStage::Running, "selected").unwrap();
         let AgentCommand::StartCandidate { branch_id: cand, .. } = (if kind == ActionKind::ModelInference {
             tree.create_candidate("chance-1", &json!({"model": "draft"})).unwrap()
@@ -2665,8 +2621,7 @@ rules:
         tree.handle_message(AgentMessage::BranchStarted { branch_id: cid.clone() }).unwrap();
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: String::new(), branch_id: cid.clone(), action_id: aid.into(),
-            action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({"path":"a.rs"}),
-            semantics: Vec::new(), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+            action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({"path":"a.rs"}), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: String::new(), branch_id: cid.clone(), action_id: aid.into(),
@@ -2821,8 +2776,7 @@ fn cross_rule_parent_cohort_mechanical_pruning_enforces_single_winner_waw_raw_an
     let run_tool = |tree: &mut SpeculativeTree, branch: &str, aid: &str, tool: &str, evidence: Option<Value>| {
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: String::new(), branch_id: branch.into(), action_id: aid.into(),
-            action_kind: ActionKind::ToolExecution, name: tool.into(), arguments: json!({}),
-            semantics: Vec::new(), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+            action_kind: ActionKind::ToolExecution, name: tool.into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: String::new(), branch_id: branch.into(), action_id: aid.into(),

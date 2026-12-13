@@ -299,14 +299,12 @@ def _estimate_weight(
     cmd = (arguments or {}).get('command') if isinstance(arguments, Mapping) else None
 
     prior = 1.0
-    subkey: str | None = None
     if tool_name == 'bash':
         prior = 5.0
         if isinstance(cmd, str):
             words = shell_words(cmd)
             if words:
                 base = words[0].rsplit('/', 1)[-1]
-                subkey = f'bash:{base}'
                 if base in HIGH_LATENCY_BINARIES or any(
                     w.rsplit('/', 1)[-1] in HIGH_LATENCY_BINARIES
                     for seg in bash_commands(cmd)
@@ -316,7 +314,7 @@ def _estimate_weight(
     elif tool_name == 'model_inference':
         prior = 8.0
 
-    bucket = (latency_map.get(subkey) if subkey else None) or latency_map.get(tool_name)
+    bucket = latency_map.get(tool_name)
     if isinstance(bucket, Mapping) and int(bucket.get('count') or 0) > 0:
         p50_ms = float(bucket.get('p50_ms') or bucket.get('last_ms') or 0.0)
         measured = max(1.0, min(60.0, p50_ms / 250.0))

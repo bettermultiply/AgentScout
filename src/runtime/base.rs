@@ -456,7 +456,7 @@ impl BaseRuntime {
                 "acceptance in place requires full acceptance without a suspended target",
             ));
         }
-        if let Some(PartSelection::Results { results }) = part
+        if let Some(PartSelection { results }) = part
             && !PartSelection::valid_results(results)
         {
             return Err(BackendError::new("invalid part result dependencies"));

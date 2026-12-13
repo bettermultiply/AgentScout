@@ -314,12 +314,7 @@ enum ReceiptKind {
 }
 
 fn read_receipts(package: &Path) -> Result<(Receipts, fs::File), BackendError> {
-    let legacy = package.join("receipts.json");
-    let mut receipts = if legacy.try_exists().map_err(error)? {
-        load(&legacy)?
-    } else {
-        Receipts::default()
-    };
+    let mut receipts = Receipts::default();
     let log = fs::OpenOptions::new()
         .read(true)
         .append(true)

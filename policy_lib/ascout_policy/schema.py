@@ -274,12 +274,11 @@ class MountWrites:
 
 def _merge_mount_paths(
     mounts: Mapping[str, Any],
-    fallback: tuple[str, ...],
     *,
     publish_filter: bool | None = None,
 ) -> tuple[str, ...]:
     if not mounts:
-        return fallback if publish_filter is not False else ()
+        return ()
     selected = [
         m.paths
         for m in mounts.values()
@@ -296,9 +295,9 @@ def _merge_mount_paths(
     return tuple(sorted({p for group in selected for p in group}))
 
 
-def _merge_mount_dirs(mounts: Mapping[str, Any], fallback: tuple[str, ...]) -> tuple[str, ...]:
+def _merge_mount_dirs(mounts: Mapping[str, Any]) -> tuple[str, ...]:
     if not mounts:
-        return fallback
+        return ()
     selected = [m.dirs for m in mounts.values() if m.dirs]
     if not selected:
         return ()
@@ -312,19 +311,18 @@ class ActionWriteRecord:
     action_id: str
     mounts: Mapping[str, MountWrites] = field(default_factory=lambda: _EMPTY_MAP)
     truncated: bool = False
-    _legacy_paths: tuple[str, ...] = ()
 
     @property
     def paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths)
+        return _merge_mount_paths(self.mounts)
 
     @property
     def published_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+        return _merge_mount_paths(self.mounts, publish_filter=True)
 
     @property
     def unpublished_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
+        return _merge_mount_paths(self.mounts, publish_filter=False)
 
     @classmethod
     def _from_raw(
@@ -346,12 +344,10 @@ class ActionWriteRecord:
                 )
                 for k, v in raw_mounts.items()
             })
-        legacy = tuple(raw.get('paths') or ()) if not mounts else ()
         return cls(
             action_id=str(raw.get('action_id') or ''),
             mounts=mounts,
             truncated=bool(raw.get('truncated', False)),
-            _legacy_paths=legacy,
         )
 
 
@@ -360,19 +356,18 @@ class ActionWrites:
     mounts: Mapping[str, MountWrites] = field(default_factory=lambda: _EMPTY_MAP)
     by_action: Sequence[ActionWriteRecord] = ()
     truncated: bool = False
-    _legacy_paths: tuple[str, ...] = ()
 
     @property
     def paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths)
+        return _merge_mount_paths(self.mounts)
 
     @property
     def published_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+        return _merge_mount_paths(self.mounts, publish_filter=True)
 
     @property
     def unpublished_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
+        return _merge_mount_paths(self.mounts, publish_filter=False)
 
     @classmethod
     def _from_raw(cls, raw: Any) -> ActionWrites:
@@ -392,7 +387,6 @@ class ActionWrites:
                 if mw.publish is not None:
                     mount_publish[mk] = mw.publish
             mounts = MappingProxyType(parsed)
-        legacy = tuple(raw.get('paths') or ()) if not mounts else ()
         return cls(
             mounts=mounts,
             by_action=_LazySeq(
@@ -400,7 +394,6 @@ class ActionWrites:
                 lambda item: ActionWriteRecord._from_raw(item, mount_publish),
             ),
             truncated=bool(raw.get('truncated', False)),
-            _legacy_paths=legacy,
         )
 
 
@@ -423,7 +416,7 @@ class MountReads:
         pub = raw.get('publish')
         return cls(
             paths=tuple(raw.get('paths') or ()),
-            dirs=tuple(raw.get('dir_listings') or raw.get('dirs') or ()),
+            dirs=tuple(raw.get('dir_listings') or ()),
             publish=bool(pub) if pub is not None else default_publish,
         )
 
@@ -433,24 +426,22 @@ class ActionReadRecord:
     action_id: str
     mounts: Mapping[str, MountReads] = field(default_factory=lambda: _EMPTY_MAP)
     truncated: bool = False
-    _legacy_paths: tuple[str, ...] = ()
-    _legacy_dirs: tuple[str, ...] = ()
 
     @property
     def paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths)
+        return _merge_mount_paths(self.mounts)
 
     @property
     def published_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+        return _merge_mount_paths(self.mounts, publish_filter=True)
 
     @property
     def unpublished_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
+        return _merge_mount_paths(self.mounts, publish_filter=False)
 
     @property
     def dirs(self) -> tuple[str, ...]:
-        return _merge_mount_dirs(self.mounts, self._legacy_dirs)
+        return _merge_mount_dirs(self.mounts)
 
     @property
     def dir_listings(self) -> tuple[str, ...]:
@@ -476,14 +467,10 @@ class ActionReadRecord:
                 )
                 for k, v in raw_mounts.items()
             })
-        legacy_paths = tuple(raw.get('paths') or ()) if not mounts else ()
-        legacy_dirs = tuple(raw.get('dir_listings') or raw.get('dirs') or ()) if not mounts else ()
         return cls(
             action_id=str(raw.get('action_id') or ''),
             mounts=mounts,
             truncated=bool(raw.get('truncated', False)),
-            _legacy_paths=legacy_paths,
-            _legacy_dirs=legacy_dirs,
         )
 
 
@@ -492,24 +479,22 @@ class ActionReads:
     mounts: Mapping[str, MountReads] = field(default_factory=lambda: _EMPTY_MAP)
     by_action: Sequence[ActionReadRecord] = ()
     truncated: bool = False
-    _legacy_paths: tuple[str, ...] = ()
-    _legacy_dirs: tuple[str, ...] = ()
 
     @property
     def paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths)
+        return _merge_mount_paths(self.mounts)
 
     @property
     def published_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=True)
+        return _merge_mount_paths(self.mounts, publish_filter=True)
 
     @property
     def unpublished_paths(self) -> tuple[str, ...]:
-        return _merge_mount_paths(self.mounts, self._legacy_paths, publish_filter=False)
+        return _merge_mount_paths(self.mounts, publish_filter=False)
 
     @property
     def dirs(self) -> tuple[str, ...]:
-        return _merge_mount_dirs(self.mounts, self._legacy_dirs)
+        return _merge_mount_dirs(self.mounts)
 
     @property
     def dir_listings(self) -> tuple[str, ...]:
@@ -533,8 +518,6 @@ class ActionReads:
                 if mr.publish is not None:
                     mount_publish[mk] = mr.publish
             mounts = MappingProxyType(parsed)
-        legacy_paths = tuple(raw.get('paths') or ()) if not mounts else ()
-        legacy_dirs = tuple(raw.get('dir_listings') or raw.get('dirs') or ()) if not mounts else ()
         return cls(
             mounts=mounts,
             by_action=_LazySeq(
@@ -542,8 +525,6 @@ class ActionReads:
                 lambda item: ActionReadRecord._from_raw(item, mount_publish),
             ),
             truncated=bool(raw.get('truncated', False)),
-            _legacy_paths=legacy_paths,
-            _legacy_dirs=legacy_dirs,
         )
 
 
@@ -663,8 +644,8 @@ class BranchView:
             return cls('', False, 0, 0, _EMPTY_MAP, ())
         return cls(
             branch_id=str(raw.get('branch_id') or ''),
-            is_candidate=bool(raw.get('is_candidate', raw.get('role') == 'candidate')),
-            assumption_depth=int(raw.get('assumption_depth', len(raw.get('assumption_set') or ()))),
+            is_candidate=bool(raw.get('is_candidate', False)),
+            assumption_depth=int(raw.get('assumption_depth', 0)),
             steps_completed=int(raw.get('steps_completed', 0)),
             tool_counts=_freeze_map(raw.get('tool_counts')),
             recent_actions=_LazySeq(raw.get('recent_actions') or (), ToolRecord._from_raw),
@@ -748,12 +729,11 @@ class SchedulingView:
         if isinstance(raw, SchedulingView):
             return raw
         raw = raw or {}
-        branches_raw = raw.get('active_branches') if 'active_branches' in raw else raw.get('branches')
         return cls(
             active_candidate_count=int(raw.get('active_candidate_count', 0)),
             blocked_candidate_count=int(raw.get('blocked_candidate_count', 0)),
             pending_chance_count=int(raw.get('pending_chance_count', 0)),
-            active_branches=_LazySeq(branches_raw or (), CandidateSummary._from_raw),
+            active_branches=_LazySeq(raw.get('active_branches') or (), CandidateSummary._from_raw),
             waiting_chance=bool(raw.get('waiting_chance', False)),
             authority_recent_actions=_LazySeq(raw.get('authority_recent_actions') or (), ToolRecord._from_raw),
             authority_active_tools=_LazySeq(raw.get('authority_active_tools') or (), ToolRecord._from_raw),

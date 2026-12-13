@@ -155,30 +155,31 @@ def effect(effect: ap.EffectAction) -> ap.Effect:
     return ap.Effect.deny('readonly_model_explore')
 
 
-def dispose(
-    candidates: list[ap.DisposeCandidate],
+def match(
+    candidate: ap.CandidateFacts,
+    candidate_results: Sequence[ap.ToolRecord],
     history: ap.History,
-    authority_outcome: Any,
     authority_observations: Sequence[ap.ToolRecord],
-    action_freshness: ap.PerBranch[ap.ActionFreshness],
+    action_freshness: ap.ActionFreshness,
     workspace: str,
     policy_config: Mapping[str, Any],
-) -> ap.Dispose:
+) -> ap.Match:
+    safe = collect_readonly_salvage(
+        candidate_results=candidate_results,
+        history=history,
+        candidate=candidate,
+        authority_observations=authority_observations,
+        action_freshness=action_freshness,
+        workspace=workspace,
+        config=policy_config,
+    )
+    return ap.Match.incompatible(salvageable_results=safe)
+
+
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
     for cand in candidates:
-        if cand.resolution in ('extent_reached', 'indeterminate') and authority_outcome is None and not cand.yielded:
-            dispositions[cand.branch_id] = ap.Wait()
-            continue
-
-        safe = collect_readonly_salvage(
-            candidate_results=cand.candidate_results,
-            history=history,
-            candidate=cand.candidate,
-            authority_observations=authority_observations,
-            action_freshness=action_freshness[cand.branch_id],
-            workspace=workspace,
-            config=policy_config,
-        )
+        safe = list(cand.match.salvageable_results)
         if not cand.is_finished:
             dispositions[cand.branch_id] = ap.Yield(results=safe)
         else:

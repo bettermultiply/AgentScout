@@ -28,7 +28,7 @@ impl Drop for Worker {
     }
 }
 
-pub(super) fn runner_script(manifest: &Value) -> io::Result<String> {
+fn runner_script(manifest: &Value) -> io::Result<String> {
     Ok(format!("import json\nMANIFEST = json.loads({})\n{RUNNER}",
         serde_json::to_string(&manifest.to_string())?))
 }

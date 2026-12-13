@@ -234,7 +234,7 @@ mod tests {
             operation: Operation::AcceptEnvironment {
                 source_environment_id: environment.clone(),
                 full: false,
-                part: Some(PartSelection::Results {
+                part: Some(PartSelection {
                     results: vec![PartResult {
                         id: "notification".into(),
                         files: Vec::new(),
@@ -297,7 +297,7 @@ mod tests {
             (true, None),
             (
                 false,
-                Some(PartSelection::Results {
+                Some(PartSelection {
                     results: vec![PartResult {
                         id: "file".into(),
                         files: vec!["/file".into()],

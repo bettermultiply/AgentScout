@@ -5,8 +5,8 @@ DATADIR ?= $(HOME)/.local/share/ascout
 CONFIGDIR ?= $(HOME)/.config/ascout
 PI_ROOT ?= $(shell if test -d "$(abspath ../pi)"; then printf '%s' "$(abspath ../pi)"; fi)
 
-NODE_UNIT_TESTS = tests/pi-asc-proxy.mjs tests/pi-eec.mjs tests/pi-access.mjs tests/pi-notification-adapter.mjs tests/pi-notification.mjs tests/pi-history-regressions.mjs tests/pi-standalone-continuation.mjs tests/pi-prediction-result.mjs
-NODE_PORTABLE_E2E = tests/pi-filesystem-tools.mjs tests/executable-backend-cancellation.mjs tests/coding-policy-e2e.mjs tests/policy-decision-e2e.mjs tests/policy-requirements-e2e.mjs tests/pi-fast-speculation.mjs tests/pi-post-ascout-handoff.mjs
+NODE_UNIT_TESTS = tests/pi-asc-proxy.mjs tests/pi-eec.mjs tests/pi-access.mjs tests/pi-notification-adapter.mjs tests/pi-notification.mjs tests/pi-history-regressions.mjs tests/pi-standalone-continuation.mjs tests/pi-prediction-result.mjs tests/pi-action-progress.mjs tests/pi-salvage-model-output.mjs
+NODE_PORTABLE_E2E = tests/pi-filesystem-tools.mjs tests/executable-backend-cancellation.mjs tests/coding-policy-e2e.mjs tests/policy-decision-e2e.mjs tests/policy-requirements-e2e.mjs tests/pi-fast-speculation.mjs tests/pi-post-ascout-handoff.mjs tests/dsh-resume.mjs
 REPLAY_VERIFY = tools/replay/verify/b1.ts tools/replay/verify/native.ts tools/replay/verify/b1-pi.ts
 
 all: frontend pi-deps
@@ -27,7 +27,7 @@ instrumentation/core/node_modules/.install-stamp: instrumentation/core/package.j
 
 # Fast deterministic checks: no Runtime, filesystem privilege, NLE, or real model.
 test-fast:
-	python3 -B -m unittest tests/policy-info-match.py
+	PYTHONPATH=policy_lib:. python3 -B -m unittest tests/policy-info-match.py tests/test_embedding.py
 	node --test $(NODE_UNIT_TESTS)
 	@for file in $(REPLAY_VERIFY); do node "$$file"; done
 
@@ -81,7 +81,7 @@ check-active-runs:
 	if test -f "$(CONFIGDIR)/config.toml"; then configured=$$(sed -n 's|^[[:space:]]*runs_dir[[:space:]]*=[[:space:]]*"\([^"]*\)".*|\1|p' "$(CONFIGDIR)/config.toml" | head -n1); \
 		test -z "$$configured" || runs="$$configured"; fi; \
 	case "$$runs" in ~/*) runs="$(HOME)/$${runs#~/}";; esac; \
-	if test -d "$$runs"; then for lock in "$$runs"/run-*/run.lock "$$runs"/session-*/run.lock; do \
+	if test -d "$$runs"; then for lock in "$$runs"/run-*/run.lock; do \
 		test -e "$$lock" || continue; \
 		if flock -n "$$lock" -c true 2>/dev/null; then :; else echo "Active AScout run holds $$lock" >&2; exit 1; fi; \
 	done; fi

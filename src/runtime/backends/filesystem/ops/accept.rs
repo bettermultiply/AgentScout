@@ -97,13 +97,12 @@ impl FilesystemBackend {
             }
             Ok(handle.map(|handle| (handle.inner_pid, handle.mount_namespace)))
         };
-        let merge = |scopes: &[PathScope]| {
+        let merge = || {
             let mount = target_mount()?;
             self.accept(
                 base,
                 source,
                 &target.environment_id,
-                scopes,
                 mount.map(|(pid, _)| pid),
                 mount.map(|(_, namespace)| namespace),
             )
@@ -113,13 +112,12 @@ impl FilesystemBackend {
                 base,
                 source,
                 &target.environment_id,
-                &[],
                 target_mount()?,
                 Some(files),
                 preflight,
             )
         };
-        if let Some(PartSelection::Results { results }) = part {
+        if let Some(PartSelection { results }) = part {
             if !PartSelection::valid_results(results) {
                 return Err(BackendError::new("invalid part result dependencies"));
             }
@@ -129,7 +127,7 @@ impl FilesystemBackend {
         }
         let mut report = FilesystemResult::default();
         if full {
-            match merge(&[]) {
+            match merge() {
                 Ok(mut result) if result.confirmation.published => {
                     result.acceptance = Some(Acceptance::Full);
                     return Ok(result);
@@ -147,7 +145,7 @@ impl FilesystemBackend {
                 Err(error) => return Err(error),
             }
         }
-        if let Some(PartSelection::Results { results }) = part {
+        if let Some(PartSelection { results }) = part {
             let mut committed = Vec::new();
             for result in results {
                 if result.files.is_empty() {
@@ -182,7 +180,6 @@ impl FilesystemBackend {
         base: &str,
         source: &str,
         target: &str,
-        scope: &[PathScope],
         target_mount_pid: Option<u32>,
         target_mount_namespace: Option<u64>,
     ) -> Result<FilesystemResult, BackendError> {
@@ -191,7 +188,7 @@ impl FilesystemBackend {
             (None, _) => None,
             _ => return Err(BackendError::new("target environment has no recorded sandbox mount namespace")),
         };
-        self.accept_selection(base, source, target, scope, mount, None, false)
+        self.accept_selection(base, source, target, mount, None, false)
     }
 
     fn accept_selection(
@@ -199,12 +196,10 @@ impl FilesystemBackend {
         base: &str,
         source: &str,
         target: &str,
-        scope: &[PathScope],
         target_mount: Option<(u32, u64)>,
         files: Option<&[String]>,
         preflight: bool,
     ) -> Result<FilesystemResult, BackendError> {
-        let scopes = normalize_scopes(scope)?;
         let target_environment = {
             let state = self.lock()?;
             Self::resolve_environment(&state, target)?
@@ -287,9 +282,9 @@ impl FilesystemBackend {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         } else {
-            source_environment.selected_mounts(&scopes)?
+            source_environment.managed_mounts()?
         };
-        let overwrite = files.is_none() && scopes.is_empty();
+        let overwrite = files.is_none();
         let mut conflicts = Vec::new();
         let mut prepared = Vec::new();
         for mount in &mounts {
@@ -344,12 +339,6 @@ impl FilesystemBackend {
                     }
                 }
                 delta.append(&mut parents);
-            } else {
-                conflicts.extend(
-                    merge_delta_layers(&delta, &redirects, &base_layers, target_mount, &target_mount.upper)?
-                        .into_iter()
-                        .map(|conflict| prefix_conflict(&mount.target, conflict)),
-                );
             }
             let needs_source_maps =
                 !redirects.is_empty() || delta.values().any(|node| node.metacopy);

@@ -14,7 +14,7 @@ use super::validation::{
     invalid, open_source, parse_yaml_value, read_limited, require, source_path, validate_binding,
     validate_model_grant,
 };
-use super::worker::{Worker, runner_script};
+use super::worker::Worker;
 use crate::control_plane::gateway::agent::protocol::ActionKind;
 use crate::protocol::contract::{DomainEffectRules, EffectProtection};
 pub(crate) use crate::protocol::contract::EffectMode;
@@ -438,7 +438,7 @@ impl Binding {
     fn apply_parameters(&mut self, parameters: &Parameters) -> io::Result<()> {
         match self {
             Self::Select(SelectBinding::Builtin { max_active_candidates, order }) => {
-                if let Some(max) = parameters.get("max_active_candidates").or_else(|| parameters.get("max_chances")) {
+                if let Some(max) = parameters.get("max_active_candidates") {
                     *max_active_candidates = serde_json::from_value(max.clone())?;
                 }
                 if let Some(saved) = parameters.get("order") {
@@ -473,10 +473,6 @@ impl Binding {
                     } else {
                         require(config.is_empty(), "declarative extent does not accept policy_config")?;
                     }
-                } else if limits.max_steps.is_some() && parameters.len() == 1
-                    && let Some(max) = parameters.get("max_steps") {
-                    // Older built-ins stored the round cap in the function parameters.
-                    limits.max_steps = Some(serde_json::from_value(max.clone())?);
                 } else if let Some(python) = python {
                     python.policy_config.clone_from(parameters);
                 } else {
@@ -536,7 +532,6 @@ pub(super) struct Definition {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PolicyMetric {
-    ActionCounts,
     ActionWrites,
     ActionReads,
     ActionNetAccesses,
@@ -710,33 +705,7 @@ impl PolicyRecord {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        let record: Value = serde_json::from_slice(&bytes)?;
-        if record.get("name").is_some() {
-            return Ok(Some(serde_json::from_value(record)?));
-        }
-        // Older runs wrote the entire compiled Policy. Read its metadata only.
-        let source = record["source"].as_str().map(std::path::PathBuf::from)
-            .ok_or_else(|| invalid("missing saved Policy source"))?;
-        #[derive(Deserialize)]
-        struct Parameters {
-            #[serde(default)]
-            policy_config: BTreeMap<String, Value>,
-        }
-        let decisions: BTreeMap<String, Parameters> =
-            serde_json::from_value(record["decisions"].clone())?;
-        Ok(Some(Self {
-            name: policy_name(&source)?,
-            source: Some(source),
-            record_dir: record.get("record_dir").map(|value| serde_json::from_value(value.clone())).transpose()?,
-            parameters: decisions.into_iter().map(|(decision, binding)| (decision, binding.policy_config)).collect(),
-            launch_modes: BTreeMap::new(),
-            rebalance_disabled: false,
-            effects: BTreeMap::new(),
-            exact_matches: BTreeMap::new(),
-            predict_defaults: BTreeMap::new(),
-            dispose_modes: BTreeMap::new(),
-            global_dispose_mode: None,
-        }))
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 
     pub(crate) fn save(&self, run_dir: &std::path::Path) -> io::Result<()> {
@@ -863,7 +832,6 @@ impl CompiledPolicy {
             .chain(record.predict_defaults.keys()).chain(record.dispose_modes.keys()) {
             require(self.rules.iter().any(|rule| &rule.name == key), &format!("missing saved Policy rule {key}"))?;
         }
-        let has_top_level = |d: Decision, top: &BTreeMap<Decision, Binding>| top.contains_key(&d);
         for rule in &mut self.rules {
             if let Some(&mode) = record.launch_modes.get(&rule.name) {
                 rule.decisions.insert(Decision::Launch, Binding::Launch(LaunchBinding::Mode(mode)));
@@ -898,11 +866,7 @@ impl CompiledPolicy {
                 rule.decisions.insert(Decision::Match, Binding::Match(MatchBinding::Exact { exact }));
             }
             for (&decision, binding) in &mut rule.decisions {
-                if let Some(parameters) = record.parameters.get(&decision.route(Some(&rule.name))).or_else(|| {
-                    (!has_top_level(decision, &self.decisions))
-                        .then(|| record.parameters.get(decision.as_str()))
-                        .flatten()
-                }) {
+                if let Some(parameters) = record.parameters.get(&decision.route(Some(&rule.name))) {
                     binding.apply_parameters(parameters)?;
                 }
             }
@@ -1144,11 +1108,10 @@ impl CompiledPolicy {
         self.runtime.as_deref()
     }
 
-    pub(super) fn manifest(&self, local: bool) -> Value {
+    pub(super) fn manifest(&self) -> Value {
         let mut sources = self.files.clone();
         sources.extend(self.builtin_files.clone());
         let decisions: BTreeMap<_, _> = self.bindings()
-            .filter(|(_, decision, _)| !local || Decision::INSTRUMENTATION.contains(decision))
             .filter_map(|(name, decision, binding)| Some((decision.route(name), binding.python()?))).collect();
         let allowed_params: BTreeMap<_, _> = Decision::ALL
             .iter()
@@ -1160,14 +1123,6 @@ impl CompiledPolicy {
             "decisions": decisions,
             "allowed_params": allowed_params,
         })
-    }
-
-    pub fn shared_script(&self) -> io::Result<String> {
-        if !self.bindings().any(|(_, decision, binding)|
-            Decision::INSTRUMENTATION.contains(&decision) && binding.python().is_some()) {
-            return Ok(String::new());
-        }
-        runner_script(&self.manifest(true))
     }
 
     fn content_digest(&self) -> io::Result<String> {
@@ -1464,7 +1419,7 @@ impl PolicyEngine {
         let mut slot = self.worker.lock().unwrap();
         Self::clear_worker(&mut slot)?;
         let worker = if policy.bindings().any(|(_, _, binding)| binding.python().is_some()) {
-            let worker = Worker::start(&policy.manifest(false), &self.python)?;
+            let worker = Worker::start(&policy.manifest(), &self.python)?;
             let check = worker.evaluate(
                 json!({"check": true}),
                 Instant::now() + self.timeout,

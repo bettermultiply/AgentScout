@@ -28,11 +28,10 @@ def complete(capabilities: ap.Capabilities | None, prompt: str) -> str:
 
 def check_admission(
     branch: ap.BranchView,
-    action_counts: Mapping[str, Any],
     action_writes: ap.ActionWrites,
 ) -> bool:
     if METRICS:
-        assert action_counts['read'] == 1 and action_counts['model_inference'] >= 2
+        assert branch.tool_counts.get('read', {}).get('succeeded') == 1
         assert action_writes.paths == () and len(action_writes.mounts) == 0
     return (not branch.is_candidate and branch.assumption_depth == 0
             and branch.tool_counts.get('read', {}).get('succeeded') == 1
@@ -50,7 +49,7 @@ def rebalance() -> list[ap.RebalanceAction]:
 def extent(
     progress: ap.Progress,
     semantic_facts: ap.SemanticFacts,
-    action_counts: Mapping[str, Any],
+    result_facts: ap.ResultFacts,
     action_writes: ap.ActionWrites,
     capabilities: ap.Capabilities | None,
 ) -> ap.Extent:
@@ -58,8 +57,8 @@ def extent(
     assert semantic_facts.next_action_kind == phase
     if METRICS:
         if progress.steps_completed == 0:
-            assert action_counts['read'] == 0 and action_counts['write'] == 0 and action_writes.by_action == ()
-        if action_counts['write']:
+            assert tuple(result_facts.completed_tools) == () and action_writes.by_action == ()
+        if action_writes.paths:
             import posixpath
             path, = action_writes.paths
             assert path.startswith('/') and path == posixpath.normpath(path) and path.endswith('/accepted.txt')
@@ -139,7 +138,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
         write('input.txt', 'fixture input');
         const config = {
             version: 1, language: 'python', files: ['decisions.py'], select: entry('select'), rebalance: entry('rebalance'), rules: [{name: 'bash', ...bindings}],
-            ...(nativeModels ? {metrics: ['action_counts', 'action_writes']} : {}),
+            ...(nativeModels ? {metrics: ['action_writes']} : {}),
             policy_model_grant: { decisions: ['predict', 'match', 'extent'], models: [`${provider}/policy`], max_requests: 1, timeout_ms: 10000 },
         };
         const policyPath = join(root, 'policy/policy.yaml');
