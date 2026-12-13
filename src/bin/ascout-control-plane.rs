@@ -1,11 +1,13 @@
 use ascout::control_plane::{coordination::{resume::EndedRun, session}, policy::PolicyRecord};
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 #[path = "ascout-control-plane/config.rs"]
 mod config;
+#[path = "ascout-control-plane/driver.rs"]
+mod driver;
 #[path = "ascout-control-plane/execution.rs"]
 mod execution;
 #[path = "ascout-control-plane/foreground.rs"]
@@ -70,56 +72,6 @@ fn take_option(
     }
 }
 
-fn resolve_pi_root(
-    config: &config::Config,
-    positional: Option<String>,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let candidate = positional
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("ASCOUT_PI_ROOT").map(PathBuf::from))
-        .or_else(|| config.pi_root.clone())
-        .or_else(|| {
-            let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pi");
-            path.is_dir().then_some(path)
-        })
-        .ok_or(
-            "Pi root was not found. Set ASCOUT_PI_ROOT, configure pi_root, or run make install",
-        )?;
-    fs::canonicalize(&candidate)
-        .map_err(|e| format!("Pi root {} cannot be opened: {e}", candidate.display()).into())
-}
-
-fn resolve_pi_agent_dir(
-    config: &config::Config,
-) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
-    if let Some(value) = env::var_os("PI_CODING_AGENT_DIR").filter(|value| !value.is_empty()) {
-        let path = PathBuf::from(value);
-        // The Agent runs from the workspace, while the Policy provider runs from the launcher cwd.
-        if path.is_absolute()
-            || path.starts_with("~")
-            || path.as_os_str().as_encoded_bytes().starts_with(b"file://")
-        {
-            return Ok(Some(path));
-        }
-        return Ok(Some(env::current_dir()?.join(path)));
-    }
-    let Some(path) = &config.models else {
-        return Ok(None);
-    };
-    if path.file_name().and_then(|name| name.to_str()) != Some("models.json") {
-        return Err("AScout config `models` must point to Pi's main models.json. Use --models for an additional provider file.".into());
-    }
-    if !path.is_file() {
-        return Err(format!("Pi models file {} cannot be opened", path.display()).into());
-    }
-    // Resolve the directory, preserving models.json as the lookup name even if it is a symlink.
-    let directory = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    Ok(Some(fs::canonicalize(directory)?))
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _telemetry = ascout::telemetry::init("ascout-control");
     let mut args: Vec<String> = env::args().skip(1).collect();
@@ -128,11 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     execution::install_shutdown_handlers()?;
-    let agent = match take_option(&mut args, "--agent", false)?.as_deref() {
-        None | Some("pi") => foreground::Agent::Pi,
-        Some("dsh") => foreground::Agent::Dsh,
-        Some(value) => return Err(format!("Unknown Agent {value:?}. Expected pi or dsh").into()),
-    };
+    let requested_agent = take_option(&mut args, "--agent", false)?;
     let model = take_option(&mut args, "--model", false)?;
     let thinking = take_option(&mut args, "--thinking", false)?;
     let web_value = take_option(&mut args, "--web", true)?;
@@ -168,27 +116,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     if args.len() > 1 {
         return Err("Usage: ascout [pi-root] [options]. See ascout --help.".into());
     }
-    let (pi_root, pi_agent_dir) = match agent {
-        foreground::Agent::Pi => (
-            Some(resolve_pi_root(&config, args.pop())?),
-            resolve_pi_agent_dir(&config)?,
-        ),
-        foreground::Agent::Dsh => {
-            if resume || !args.is_empty() || explicit_models.is_some() || thinking.is_some() {
-                return Err("--resume, pi-root, --models and --thinking are only supported by the Pi driver".into());
-            }
-            (None, None)
-        }
-    };
     let (run_id, run_dir) = config.run(resume_id.as_deref())?;
     let run_lock = foreground::lock_run(&run_id, &run_dir)?;
     let ended = resume.then(|| EndedRun::open(&run_dir)).transpose()?;
-    if ended
-        .as_ref()
-        .is_some_and(|run| run.session["driver"] == "dsh")
-    {
-        return Err("Resuming a dsh run is not supported".into());
-    }
+    let driver_id = requested_agent
+        .as_deref()
+        .or_else(|| ended.as_ref().and_then(|run| run.driver.as_deref()))
+        .unwrap_or("pi");
+    let manifest = driver::lookup(driver_id)?;
+    let driver_context = driver::DriverContext::from_config(&config, args.pop());
+    let resolved_driver = manifest.resolve(&driver_context)?;
     let workspace = fs::canonicalize(
         cwd.map(PathBuf::from)
             .or_else(|| ended.as_ref().and_then(|ended| ended.workspace.clone()))
@@ -203,8 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let policy_name = policy_name
         .or_else(|| saved_policy.as_ref().map(|record| record.name.clone()))
         .or_else(|| {
-            (matches!(agent, foreground::Agent::Dsh) && !config.default_policy_configured)
-                .then(|| "serial-baseline".into())
+            (!config.default_policy_configured)
+                .then_some(manifest.default_policy)
+                .flatten()
+                .map(str::to_owned)
         });
     let selected_policy = config.select_policy(policy_name)?;
     if run_dir.starts_with(&workspace) {
@@ -218,11 +157,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Err("No Runtime selected. Configure runtime_config, use --runtime-config, or select filesystem backend".into());
     }
     let _run_notice = RunNotice::new(&run_id);
-    let effective_model = model.or_else(|| pi_root.as_ref().and(config.default_model));
-    let effective_thinking = thinking.or_else(|| pi_root.as_ref().and(config.default_thinking));
+    let effective_model = model.or_else(|| {
+        resolved_driver
+            .use_config_model_defaults
+            .then_some(config.default_model)
+            .flatten()
+    });
+    let effective_thinking = thinking.or_else(|| {
+        resolved_driver
+            .use_config_model_defaults
+            .then_some(config.default_thinking)
+            .flatten()
+    });
     let prepared = session::Prepared::new(
         run_id.clone(),
         run_dir,
+        resolved_driver.id.to_owned(),
         ended,
         selected_policy.clone(),
         saved_policy,
@@ -249,9 +199,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             runs_dir: config.runs_dir,
             policy_dir: config.policy_dir,
             default_policy_path: selected_policy,
-            agent,
-            pi_root,
-            pi_agent_dir,
+            default_driver: resolved_driver,
+            driver_context,
             default_workspace: workspace,
             runtime_option: runtime_option_resolved,
             runtime_endpoint,
@@ -266,9 +215,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let _run_lock = run_lock;
         foreground::run(
             prepared,
-            agent,
-            pi_root.as_deref(),
-            pi_agent_dir.as_deref(),
+            &resolved_driver,
             &system_log,
             config.runtime_adapter.as_deref(),
         )

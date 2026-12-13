@@ -1,4 +1,4 @@
-use super::{execution, tui, ui};
+use super::{driver::ResolvedDriver, execution, tui, ui};
 use ascout::control_plane::{
     coordination::{execution as coordinator, session::Prepared},
     gateway::{agent, runtime::ControlSession},
@@ -41,27 +41,7 @@ fn resolve_node() -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
     })
 }
 
-#[derive(Clone, Copy)]
-pub enum Agent {
-    Pi,
-    Dsh,
-}
 
-fn resolve_agent_entry(agent: Agent) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let entry = match agent {
-        Agent::Pi => "instrumentation/pi/main.ts",
-        Agent::Dsh => "instrumentation/dsh/main.ts",
-    };
-    let installed = env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/share/ascout").join(entry));
-    let path = installed
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(entry));
-    if !path.is_file() {
-        return Err(format!("Agent entry point not found at {}", path.display()).into());
-    }
-    Ok(path)
-}
 
 fn start_adapter(
     endpoint: Option<&str>,
@@ -241,22 +221,12 @@ fn build_agent_launch(
     prepared: &mut Prepared,
     capabilities: &RuntimeCapabilities,
     socket: &Path,
-    agent: Agent,
-    pi_root: Option<&Path>,
-    pi_agent_dir: Option<&Path>,
+    driver: &ResolvedDriver,
 ) -> Result<ascout::protocol::contract::AgentLaunch, Box<dyn std::error::Error>> {
-    let agent_entry = resolve_agent_entry(agent)?;
-    let mut agent_args = Vec::new();
-    if let Some(root) = pi_root {
-        agent_args.push(format!(
-            "--import={}",
-            root.join("packages/coding-agent/src/experimental/source-resolver.ts")
-                .display()
-        ));
-    }
+    let mut agent_args = driver.node_args.clone();
     agent_args.extend([
         "--experimental-strip-types".into(),
-        agent_entry.display().to_string(),
+        driver.entry.display().to_string(),
         socket.display().to_string(),
         "agent".into(),
     ]);
@@ -271,25 +241,14 @@ fn build_agent_launch(
         agent_args.extend(["--thinking".into(), thinking.clone()]);
     }
     let node = resolve_node()?;
-    let mut env = std::collections::BTreeMap::new();
-    if let Some(pi_root) = pi_root {
-        env.insert("ASCOUT_PI_ROOT".into(), pi_root.display().to_string());
-        if let Some(directory) = pi_agent_dir {
-            let directory = directory
-                .to_str()
-                .ok_or("Pi agent directory must be UTF-8")?;
-            env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
-        }
-    }
+    let env = driver.env.clone();
     prepared.bind_runtime(capabilities)?;
     Ok(prepared.agent_launch(capabilities, node.display().to_string(), agent_args, env)?)
 }
 
 fn run_with<F>(
     mut prepared: Prepared,
-    agent: Agent,
-    pi_root: Option<&Path>,
-    pi_agent_dir: Option<&Path>,
+    driver: &ResolvedDriver,
     adapter_override: Option<&Path>,
     on_handshake_shutdown: impl FnOnce(),
     execute_fn: F,
@@ -320,14 +279,7 @@ where
         );
     }
     let result = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let launch = build_agent_launch(
-            &mut prepared,
-            &capabilities,
-            &socket,
-            agent,
-            pi_root,
-            pi_agent_dir,
-        )?;
+        let launch = build_agent_launch(&mut prepared, &capabilities, &socket, driver)?;
         execute_fn(prepared, listener, &session, &capabilities, launch)
     })();
     finish_adapter(adapter, session, result)
@@ -339,18 +291,14 @@ pub fn run_headless(
     ledger: Ledger,
     interface: ui::Interface,
     channel: (mpsc::Sender<coordinator::Event>, mpsc::Receiver<coordinator::Event>),
-    agent: Agent,
-    pi_root: Option<&Path>,
-    pi_agent_dir: Option<&Path>,
+    driver: &ResolvedDriver,
     system_log: &SystemLog,
     adapter_override: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let disconnect_ledger = ledger.clone();
     run_with(
         prepared,
-        agent,
-        pi_root,
-        pi_agent_dir,
+        driver,
         adapter_override,
         move || disconnect_ledger.disconnect_readers(),
         move |prepared, listener, session, capabilities, launch| {
@@ -374,17 +322,13 @@ pub fn run_headless(
 
 pub fn run(
     prepared: Prepared,
-    agent: Agent,
-    pi_root: Option<&Path>,
-    pi_agent_dir: Option<&Path>,
+    driver: &ResolvedDriver,
     system_log: &SystemLog,
     adapter_override: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     run_with(
         prepared,
-        agent,
-        pi_root,
-        pi_agent_dir,
+        driver,
         adapter_override,
         || {},
         move |prepared, listener, session, capabilities, launch| {

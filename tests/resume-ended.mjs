@@ -133,7 +133,8 @@ def never_match(data, *, policy_config, capabilities):
     const run = `${root}/runs/${runId}`;
     const events = () => readJsonl(`${run}/events.jsonl`);
     const count = message => events().filter(event => event.message === message).length;
-    const history = () => fs.readFileSync(`${run}/session.jsonl`, 'utf8');
+    const sessionFile = () => events().findLast(e => e.message === 'agent_released')?.session?.file;
+    const history = () => fs.readFileSync(sessionFile(), 'utf8');
     await post('prompt', 'first prompt');
     await wait(child, () => count('task_completed') === 1, 'first task completed');
     await shutdown(child);
@@ -152,16 +153,12 @@ def never_match(data, *, policy_config, capabilities):
         .replaceAll('launch: eager', 'launch: lazy').replaceAll('thinking: "low"', 'thinking: "high"'));
     fs.writeFileSync(`${root}/workspace/changed.txt`, 'workspace changed after shutdown');
     const original = history();
-    const originalFile = fs.realpathSync(`${run}/session.jsonl`);
+    const originalFile = sessionFile();
     const rootSessionId = JSON.parse(original.split('\n')[0]).id;
     assert.match(original, /old-tool-output/);
-    // Simulate legacy records with only final-tree bindings and a native session link.
+    assert.equal(fs.existsSync(`${run}/session.jsonl`), false, 'control plane must not create session.jsonl');
+    assert.equal(fs.existsSync(`${run}/final-tree.json`), false, 'control plane must not create final-tree.json');
     const ledgerPath = `${run}/events.jsonl`;
-    const historicalLedger = fs.readFileSync(ledgerPath);
-    fs.writeFileSync(ledgerPath, events().filter(event => event.message !== 'agent_released').map(event => {
-        if (event.message === 'session_file') delete event.workspace_path;
-        return JSON.stringify(event);
-    }).join('\n') + '\n');
     child = start(runId);
     await wait(child, () => events().some(event => event.request_id === historyBarrier), 'Pi history held');
     const reopenedBranch = await currentAuthority();
@@ -183,13 +180,9 @@ def never_match(data, *, policy_config, capabilities):
     assert.equal(history(), original);
     await shutdown(child);
     assert.equal(history(), original);
-    assert.equal(fs.realpathSync(`${run}/session.jsonl`), originalFile);
-    fs.writeFileSync(ledgerPath, historicalLedger);
-    fs.unlinkSync(`${run}/session.jsonl`);
-    fs.symlinkSync(`${root}/missing-compatibility-link`, `${run}/session.jsonl`);
+    assert.equal(sessionFile(), originalFile);
     child = start(runId);
     await ready(child);
-    assert.equal(fs.realpathSync(`${run}/session.jsonl`), originalFile);
     assert.equal(requests.length, 2);
     await post('prompt', 'second prompt');
     await wait(child, () => count('task_completed') === 2, 'second task completed');

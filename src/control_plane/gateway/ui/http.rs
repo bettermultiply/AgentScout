@@ -696,18 +696,9 @@ mod tests {
         fs::create_dir_all(&past_dir).unwrap();
 
         fs::write(
-            past_dir.join("session.jsonl"),
-            format!(
-                "{}\n{}\n",
-                json!({"type": "session", "id": "s1"}),
-                json!({"type": "message", "id": "m1", "parentId": null, "message": {"role": "user", "content": "past question"}}),
-            ),
-        )
-        .unwrap();
-        fs::write(
             past_dir.join("events.jsonl"),
             format!(
-                "{}\n{}\n",
+                "{}\n{}\n{}\n",
                 json!({
                     "message": "observation",
                     "observation": {
@@ -723,7 +714,18 @@ mod tests {
                         "speculation_started_at_ms": null,
                     }
                 }),
-                json!({"message": "transcript", "branch_id": "auth-past", "session_entry_id": "m1", "role": "user"}),
+                json!({
+                    "message": "transcript",
+                    "branch_id": "auth-past",
+                    "session_entry_id": "m1",
+                    "role": "user",
+                    "entry": {"role": "user", "content": "past question"},
+                }),
+                json!({
+                    "message": "agent_released",
+                    "task_id": "t-past",
+                    "session": {"driver": "pi", "id": "s1"},
+                }),
             ),
         )
         .unwrap();

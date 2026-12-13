@@ -107,7 +107,7 @@ ${source(root)}
         });
     });
     child = spawn(process.execPath, ['--no-warnings', '--import', resolver, join(projectRoot, 'instrumentation/pi/main.ts'), socketPath, 'agent'], {
-        env: {...process.env, PI_CODING_AGENT_DIR: join(root, 'agent-dir'), ...env, ASCOUT_PI_ROOT: root, ASCOUT_SESSION_FILE: join(root, 'session.jsonl'), ASCOUT_RUNTIME_TOOLS: JSON.stringify(tools)},
+        env: {...process.env, PI_CODING_AGENT_DIR: join(root, 'agent-dir'), ...env, ASCOUT_PI_ROOT: root, ASCOUT_RUNTIME_TOOLS: JSON.stringify(tools)},
         stdio: ['ignore', 'ignore', 'pipe'],
     });
     child.stderr.on('data', chunk => { stderr += chunk; });
