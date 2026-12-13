@@ -24,6 +24,7 @@
 #define S_IFMT 0170000
 #define S_IFCHR 0020000
 #define S_IFDIR 0040000
+#define S_IFREG 0100000
 
 // ia_valid bits from Linux include/linux/fs.h.
 #define ATTR_MODE      (1U << 0)
@@ -77,6 +78,7 @@ struct cmd_state {
     __u64 cmd_id, first_epoch, block_epoch;
 };
 struct inode_dedup_key { __u64 cgroup_id, mnt_id, ino; };
+struct inode_epoch_key { __u64 cgroup_id, ino; };
 struct dentry_create_key { __u64 cgroup_id, dentry_ptr; };
 
 enum {
@@ -142,6 +144,12 @@ struct {
     __type(key, struct dentry_create_key);
     __type(value, __u8);
 } created_dentry_map SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct inode_epoch_key);
+    __type(value, __u32);
+} recorded_inode_map SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 4 << 20); } events_rb SEC(".maps");
 
 static __always_inline struct mount *path_mount(const struct path *path)
@@ -239,6 +247,39 @@ static __always_inline void read_path(const struct path *path, struct dentry *le
                 event->len = start + len;
         }
     }
+}
+
+static __always_inline __u32 current_write_epoch(__u64 cgroup_id)
+{
+    __u32 *ep = bpf_map_lookup_elem(&write_epoch_map, &cgroup_id);
+    return ep ? *ep : 0;
+}
+
+static __always_inline void mark_inode_recorded(__u64 cgroup_id, const struct path *path, struct dentry *leaf)
+{
+    struct dentry *d = leaf ? leaf : (path ? BPF_CORE_READ(path, dentry) : NULL);
+    struct inode *inode = d ? BPF_CORE_READ(d, d_inode) : NULL;
+    if (!inode)
+        return;
+    struct inode_epoch_key key = {
+        .cgroup_id = cgroup_id,
+        .ino = BPF_CORE_READ(inode, i_ino),
+    };
+    __u32 cur_epoch = current_write_epoch(cgroup_id);
+    bpf_map_update_elem(&recorded_inode_map, &key, &cur_epoch, BPF_ANY);
+}
+
+static __always_inline int inode_already_recorded(__u64 cgroup_id, struct dentry *d)
+{
+    struct inode *inode = d ? BPF_CORE_READ(d, d_inode) : NULL;
+    if (!inode)
+        return 0;
+    struct inode_epoch_key key = {
+        .cgroup_id = cgroup_id,
+        .ino = BPF_CORE_READ(inode, i_ino),
+    };
+    __u32 *seen = bpf_map_lookup_elem(&recorded_inode_map, &key);
+    return seen && *seen == current_write_epoch(cgroup_id);
 }
 
 static __always_inline int write_paths(const struct path *path, struct dentry *leaf,
@@ -342,14 +383,20 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
             event->len = -1;
             if (allow_d_path && (record || kind == EVT_OUTSIDE_DENIED))
                 read_path(path, leaf, event);
-            if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0) && record)
+            if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0) && record) {
                 __sync_fetch_and_add(&cmd->dropped, 1);
+            } else if (allow_d_path && record && event->len > 0) {
+                mark_inode_recorded(id, path, leaf);
+            }
             if (allow_d_path && record && other) {
                 event->kind = EVT_FILE_WRITE;
                 event->len = -1;
                 read_path(other, other_leaf, event);
-                if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0))
+                if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0)) {
                     __sync_fetch_and_add(&cmd->dropped, 1);
+                } else if (event->len > 0) {
+                    mark_inode_recorded(id, other, other_leaf);
+                }
             }
         }
     } else if (record) {
@@ -362,7 +409,13 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
 
 #define write_path(path, leaf, allow_d_path, record_kind) \
     write_paths(path, leaf, NULL, NULL, MOUNT_CHECK_PATH, allow_d_path, record_kind)
-#define write_inode() write_paths(NULL, NULL, NULL, NULL, MOUNT_CHECK_NONE, 0, EVT_FILE_WRITE)
+
+static __always_inline int write_inode(struct dentry *d)
+{
+    __u64 id = bpf_get_current_cgroup_id();
+    __u32 record_kind = inode_already_recorded(id, d) ? 0 : EVT_FILE_WRITE;
+    return write_paths(NULL, NULL, NULL, NULL, MOUNT_CHECK_NONE, 0, record_kind);
+}
 
 static __always_inline int record_read(struct file *file, struct dentry *dentry)
 {
@@ -495,8 +548,7 @@ static __always_inline int record_write_file(struct file *file, int allow_d_path
     if (!inode)
         return 0;
     __u64 ino = BPF_CORE_READ(inode, i_ino);
-    __u32 *ep = bpf_map_lookup_elem(&write_epoch_map, &id);
-    __u32 cur_epoch = ep ? *ep : 0;
+    __u32 cur_epoch = current_write_epoch(id);
     struct inode_dedup_key key = { .cgroup_id = id, .mnt_id = mnt, .ino = ino };
     __u32 *seen_epoch = bpf_map_lookup_elem(&write_dedup_map, &key);
     if (seen_epoch && *seen_epoch == cur_epoch)
@@ -525,6 +577,10 @@ static __always_inline int record_write_file(struct file *file, int allow_d_path
         __sync_fetch_and_add(&cmd->dropped, 1);
     } else {
         bpf_map_update_elem(&write_dedup_map, &key, &cur_epoch, BPF_ANY);
+        if (event->len > 0) {
+            struct inode_epoch_key ikey = { .cgroup_id = id, .ino = ino };
+            bpf_map_update_elem(&recorded_inode_map, &ikey, &cur_epoch, BPF_ANY);
+        }
     }
     return 0;
 }
@@ -599,7 +655,15 @@ HOOK(mmap_file, struct file *file, unsigned long reqprot, unsigned long prot, un
     return record_write_file(file, 1);
 }
 HOOK(path_mknod, const struct path *dir, struct dentry *d, unsigned short mode, unsigned int dev, int ret)
-{ CHAIN; return write_path(dir, d, 0, EVT_FILE_WRITE); }
+{
+    CHAIN;
+    // Regular file creation via open(O_CREAT) proceeds to inode_create + file_open,
+    // which emits EVT_FILE_CREATE with a full bpf_d_path. Keep enforcement here without
+    // emitting a pathless write event that would force truncated=true on every new file.
+    unsigned int ftype = mode & S_IFMT;
+    __u32 record_kind = (ftype == 0 || ftype == S_IFREG) ? 0 : EVT_FILE_WRITE;
+    return write_path(dir, d, 0, record_kind);
+}
 HOOK(path_mkdir, const struct path *dir, struct dentry *d, unsigned short mode, int ret)
 { CHAIN; return write_path(dir, d, 1, EVT_FILE_WRITE); }
 HOOK(path_rmdir, const struct path *dir, struct dentry *d, int ret)
@@ -630,13 +694,13 @@ HOOK(inode_setattr, struct mnt_idmap *idmap, struct dentry *d, struct iattr *att
         !(valid & (ATTR_MODE | ATTR_UID | ATTR_GID | ATTR_SIZE | ATTR_ATIME_SET |
                    ATTR_MTIME_SET | ATTR_TIMES_SET | ATTR_TOUCH)))
         return 0;
-    return write_inode();
+    return write_inode(d);
 }
 HOOK(inode_setxattr, struct mnt_idmap *idmap, struct dentry *d, const char *name,
      const void *value, unsigned long size, int flags, int ret)
-{ CHAIN; return write_inode(); }
+{ CHAIN; return write_inode(d); }
 HOOK(inode_removexattr, struct mnt_idmap *idmap, struct dentry *d, const char *name, int ret)
-{ CHAIN; return write_inode(); }
+{ CHAIN; return write_inode(d); }
 HOOK(bprm_check_security, struct linux_binprm *bprm, int ret)
 {
     CHAIN;
