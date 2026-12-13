@@ -20,12 +20,7 @@ async function listen(server) {
     await once(server, 'listening');
     return server.address().port;
 }
-async function freePort() {
-    const server = http.createServer();
-    const port = await listen(server);
-    await new Promise(done => server.close(done));
-    return port;
-}
+
 async function until(check, description, timeout = 12000) {
     const end = Date.now() + timeout;
     while (Date.now() < end) {
@@ -154,10 +149,9 @@ async function scenario(mode) {
     });
     const collector = http.createServer((req) => { collectorRequests++; req.resume(); });
     const modelPort = await listen(fake);
-    const port = await freePort();
     const localEndpoint = mode === 'stalled' || mode === 'disabled' || mode === 'stopped' ? `http://127.0.0.1:${await listen(collector)}` : endpoint;
     if (mode === 'stopped') await new Promise(done => collector.close(done));
-    const address = `127.0.0.1:${port}`, url = `http://${address}`;
+    let url = '';
     const models = join(root,'models.json'), runtime = join(root,'runtime.toml');
     fs.writeFileSync(models, encode({providers:{fixture:{baseUrl:`http://127.0.0.1:${modelPort}/v1`,api:'openai-completions',apiKey:'fake',
         models:[{id:'agent',reasoning:false,input:['text'],contextWindow:32768,maxTokens:256,cost:{input:2,output:5,cacheRead:1,cacheWrite:1}}]}}}));
@@ -190,13 +184,20 @@ async function scenario(mode) {
             OTEL_EXPORTER_OTLP_ENDPOINT:localEndpoint, OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:'', OTEL_EXPORTER_OTLP_HEADERS:'',
             OTEL_SDK_DISABLED:mode === 'disabled' ? 'true' : 'false'};
         if (mode === 'no-endpoint') delete env.OTEL_EXPORTER_OTLP_ENDPOINT;
-        child = spawnControl(resolve('target/debug/ascout-control-plane'), [root,pi,policy,'--web',address,'--model','fixture/agent','--models',models,'--thinking','off'], {
+        child = spawnControl(resolve('target/debug/ascout-control-plane'), [root,pi,policy,'--web','127.0.0.1:0','--model','fixture/agent','--models',models,'--thinking','off'], {
             env, stdio:['ignore','pipe','pipe'],
         });
-        for (const stream of [child.stdout,child.stderr]) stream.on('data',data => { logs += data; });
+        for (const stream of [child.stdout,child.stderr]) stream.on('data',data => {
+            logs += data;
+            if (!url) {
+                const match = /AScout browser UI: (http:\/\/127\.0\.0\.1:\d+)/.exec(logs);
+                if (match) url = match[1];
+            }
+        });
         exit = once(child,'exit');
         await until(async () => {
             assert.equal(child.exitCode,null,logs);
+            if (!url) return false;
             try { const id = await resolveRunId(); return Boolean(id) && (await fetch(`${url}/api/runs/${encodeURIComponent(id)}/state-event-set`)).ok && rows().some(row => row.message === 'branch_ready'); }
             catch { return false; }
         }, 'ready');

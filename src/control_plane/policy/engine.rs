@@ -632,7 +632,7 @@ rules:
                 Some("r"),
                 &json!({
                     "chance_id": "c1",
-                    "candidates": [{"branch_id": "b1", "branch": {}, "resolution": "rejected", "candidate": {}, "proposal": {}, "candidate_results": [], "action_writes": {"paths": [], "by_action": [], "truncated": false}}],
+                    "candidates": [{"branch_id": "b1", "branch": {}, "resolution": "rejected", "candidate": {}, "proposal": {}, "candidate_results": [], "action_writes": {"mounts": {}, "by_action": [], "truncated": false}}],
                     "context": {"history": []}
                 }),
                 None,

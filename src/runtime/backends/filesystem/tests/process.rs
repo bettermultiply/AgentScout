@@ -21,7 +21,7 @@ fn process_freeze_thaw_stops_and_resumes_writer() {
         &backend,
         "root",
         &base,
-        "i=0; while :; do i=$((i+1)); echo $i > counter; sleep 0.02; done",
+        "i=0; while :; do i=$((i+1)); printf '%s\n' $i > counter.tmp && mv counter.tmp counter; sleep 0.02; done",
     );
     let counter = upper_at(&backend, "root", &base.join("counter"));
     wait_until_for(|| counter.exists(), 3000);
@@ -33,7 +33,10 @@ fn process_freeze_thaw_stops_and_resumes_writer() {
     let still = fs::read_to_string(&counter).unwrap();
     assert_eq!(frozen, still, "frozen process kept writing");
     process.thaw("root").unwrap();
-    thread::sleep(std::time::Duration::from_millis(150));
+    wait_until_for(
+        || fs::read_to_string(&counter).ok().as_deref() != Some(still.as_str()),
+        3000,
+    );
     let resumed = fs::read_to_string(&counter).unwrap();
     assert_ne!(still, resumed, "thawed process did not resume");
     process.stop("root").unwrap();
@@ -54,7 +57,7 @@ fn process_group_fallback_freezes_and_reports_mechanism() {
     report_freeze(&process, "process_group_fallback_freezes_and_reports_mechanism");
     let (process, _, _) = spawn_holder_command(
         &backend, "root", &base,
-        "i=0; while :; do i=$((i+1)); echo $i > counter; sleep 0.02; done",
+        "i=0; while :; do i=$((i+1)); printf '%s\n' $i > counter.tmp && mv counter.tmp counter; sleep 0.02; done",
         BTreeMap::new(), process,
     );
     let counter = upper_at(&backend, "root", &base.join("counter"));
@@ -65,7 +68,10 @@ fn process_group_fallback_freezes_and_reports_mechanism() {
     let still = fs::read_to_string(&counter).unwrap();
     assert_eq!(frozen, still);
     process.thaw("root").unwrap();
-    thread::sleep(std::time::Duration::from_millis(150));
+    wait_until_for(
+        || fs::read_to_string(&counter).ok().as_deref() != Some(still.as_str()),
+        3000,
+    );
     assert_ne!(still, fs::read_to_string(&counter).unwrap());
     process.stop("root").unwrap();
     process.cleanup("root").unwrap();

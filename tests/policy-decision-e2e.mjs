@@ -7,7 +7,7 @@ import {controlFixture, runPath} from './control-plane-fixture.mjs';
 const bindings = {
     admit: { include: [{kind: 'tool', name: 'bash', max_depth: 1}], function: 'check_admission' },
     extent: {},
-    predict: {}, launch: {}, effect: {},
+    predict: { history: { mode: 'transcript_tail', max_entries: 30 } }, launch: {}, effect: {},
     match: { function: 'match_result' },
     dispose: {},
 };
@@ -17,26 +17,28 @@ for (const [name, binding] of Object.entries(bindings)) {
 }
 const policy = `
 from __future__ import annotations
+from collections.abc import Mapping
+from typing import Any
 import ascout_policy as ap
 
 METRICS = False
 
-def complete(capabilities: ap.Capabilities, prompt: str) -> str:
+def complete(capabilities: ap.Capabilities | None, prompt: str) -> str:
     return capabilities.model_complete({'provider': 'fixture', 'model': 'policy', 'prompt': prompt, 'max_tokens': 16})['text']
 
 def check_admission(
     branch: ap.BranchView,
-    action_counts: ap.ActionCounts,
+    action_counts: Mapping[str, Any],
     action_writes: ap.ActionWrites,
 ) -> bool:
     if METRICS:
         assert action_counts['read'] == 1 and action_counts['model_inference'] >= 2
-        assert action_writes.paths == ()
+        assert action_writes.paths == () and len(action_writes.mounts) == 0
     return (not branch.is_candidate and branch.assumption_depth == 0
             and branch.tool_counts.get('read', {}).get('succeeded') == 1
             and any(a.kind == 'tool_execution' and a.tool_name == 'read' for a in branch.recent_actions))
 
-def select(pending_chances: list[ap.ChanceInfo], scheduling: ap.SchedulingView) -> list[str]:
+def select(pending_chances: list[ap.PendingChance], scheduling: ap.SchedulingView) -> list[str]:
     assert scheduling.pending_chance_count >= len(pending_chances)
     assert scheduling.active_candidate_count == len(scheduling.active_branches)
     assert scheduling.blocked_candidate_count <= scheduling.active_candidate_count
@@ -48,9 +50,9 @@ def rebalance() -> list[ap.RebalanceAction]:
 def extent(
     progress: ap.Progress,
     semantic_facts: ap.SemanticFacts,
-    action_counts: ap.ActionCounts,
+    action_counts: Mapping[str, Any],
     action_writes: ap.ActionWrites,
-    capabilities: ap.Capabilities,
+    capabilities: ap.Capabilities | None,
 ) -> ap.Extent:
     phase = progress.phase.value if isinstance(progress.phase, ap.Phase) else progress.phase
     assert semantic_facts.next_action_kind == phase
@@ -61,22 +63,27 @@ def extent(
             import posixpath
             path, = action_writes.paths
             assert path.startswith('/') and path == posixpath.normpath(path) and path.endswith('/accepted.txt')
+            assert action_writes.published_paths == (path,) and action_writes.unpublished_paths == ()
+            assert len(action_writes.mounts) == 1
+            mount_target, mount_bucket = next(iter(action_writes.mounts.items()))
+            assert mount_bucket.publish is True and mount_bucket.paths == (path,)
             assert len(action_writes.by_action) == 1
             assert action_writes.by_action[0].action_id == 'candidate-write'
             assert action_writes.by_action[0].paths == (path,)
+            assert action_writes.by_action[0].mounts[mount_target].paths == (path,)
             assert action_writes.by_action[0].truncated is False
             assert action_writes.truncated is False
     assert complete(capabilities, 'extent:' + str(progress.steps_completed) + ':' + str(semantic_facts.next_action_name)) == 'ok'
     return ap.Extent.CONTINUE
 
-def predict(chance: ap.ChanceInfo, history: ap.History, capabilities: ap.Capabilities) -> ap.PredictBatch:
+def predict(chance: ap.ChanceInfo, history: ap.History, capabilities: ap.Capabilities | None) -> ap.PredictBatch:
     assert 0 < len(history) <= 30
     assert any(item.role == 'user' for item in history)
     payload = complete(capabilities, 'predict:' + chance.arguments['command'])
     return ap.PredictBatch([ap.Proposal(payload=payload)])
 
-def launch(authority: ap.BranchSummary, candidates: list[ap.CandidateSummary]) -> bool:
-    assert authority.branch_id == 'authority' and authority.turn_active
+def launch(authority: Mapping[str, Any], candidates: list[ap.CandidateSummary]) -> bool:
+    assert authority['branch_id'] == 'authority' and authority['turn_active']
     for branch in candidates:
         assert isinstance(branch.branch_id, str)
     return True
@@ -89,7 +96,7 @@ def match_result(
     proposal: ap.ProposalView,
     candidate: ap.CandidateFacts,
     authority_outcome,
-    capabilities: ap.Capabilities,
+    capabilities: ap.Capabilities | None,
 ) -> ap.Match:
     outcome = authority_outcome
     assert outcome['tool_name'] == 'bash' and 'details' in outcome

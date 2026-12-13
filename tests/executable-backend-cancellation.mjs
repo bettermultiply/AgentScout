@@ -87,8 +87,8 @@ async function start(t) {
         assert.fail(`missing ${event} in ${environment} for ${operation_id}`);
     }
     const close = () => socket.end();
-    async function done() {
-        assert.deepEqual(await exited, [0, null]);
+    async function done(expectedCode = 0) {
+        assert.deepEqual(await exited, [expectedCode, null]);
         return stderr;
     }
     return {root, a:a.environment_id, b:b.environment_id, proxy, call, trace, wait, close, done};
@@ -189,7 +189,7 @@ test('executable tool cancellation preserves the shared instance, frames, and cl
     const final = await trace();
     assert.deepEqual(final.slice(-4).map(row => row.event), ['terminal','terminate','cleanup','shutdown']);
     assert.ok(final.every(row => row.pid === pid));
-    assert.deepEqual((await readdir(root)).sort(), ['config.json','finish-current','finish-stop','finish-upload','trace.jsonl']);
+    assert.deepEqual((await readdir(root)).sort(), ['config.toml','finish-current','finish-stop','finish-upload','trace.jsonl']);
     assert.throws(() => process.kill(pid, 0), {code:'ESRCH'});
 });
 
@@ -203,5 +203,5 @@ test('executable process failure during cancel reports transport failure', {time
     await wait('cancel', a, 'fault');
     await failure;
     close();
-    assert.match(await done(), /shutdown incomplete/);
+    assert.match(await done(1), /shutdown incomplete/);
 });

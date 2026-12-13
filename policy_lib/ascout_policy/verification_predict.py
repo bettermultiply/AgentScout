@@ -32,14 +32,36 @@ def _is_scratch_write(path: str) -> bool:
     )
 
 
+def _published_paths_for_item(item: Any, summary_mounts: Any) -> tuple[str, ...]:
+    pub = _get(item, 'published_paths')
+    if pub is not None:
+        return tuple(pub)
+    raw_mounts = _get(item, 'mounts')
+    if isinstance(raw_mounts, Mapping):
+        out: list[str] = []
+        for mk, bucket in raw_mounts.items():
+            sm = summary_mounts.get(mk) if isinstance(summary_mounts, Mapping) else None
+            is_pub = _get(bucket, 'publish')
+            if is_pub is None:
+                is_pub = _get(sm, 'publish', True)
+            if is_pub is not False:
+                out.extend(_get(bucket, 'paths') or ())
+        return tuple(out)
+    return tuple(_get(item, 'paths') or ())
+
+
 def predict_outcomes_by_edits(history, action_writes=None) -> tuple[str, ...]:
     """Return ('pass', 'fail') if any non-scratch write happened since the last verification."""
     by_action = _get(action_writes, 'by_action') or ()
+    summary_mounts = _get(action_writes, 'mounts')
     writes_by_action = {}
     for item in by_action:
         aid = _get(item, 'action_id')
         if aid:
-            writes_by_action[aid] = (_get(item, 'paths') or (), bool(_get(item, 'truncated')))
+            writes_by_action[aid] = (
+                _published_paths_for_item(item, summary_mounts),
+                bool(_get(item, 'truncated')),
+            )
 
     for entry in reversed(history or ()):
         tool = _get(entry, 'tool_name')

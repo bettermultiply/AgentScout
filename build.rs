@@ -26,6 +26,12 @@ fn main() {
     let out = Path::new(&out);
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
         println!("cargo:rustc-link-lib=bpf");
+        let multiarch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+            Ok("x86_64") => Some("/usr/include/x86_64-linux-gnu"),
+            Ok("aarch64") => Some("/usr/include/aarch64-linux-gnu"),
+            _ => None,
+        }
+        .filter(|dir| Path::new(dir).is_dir());
         for source in [
             "src/runtime/backends/filesystem/intercept/bpf/fs_lsm.bpf.c",
             "src/runtime/backends/network/bpf/net_redirect.bpf.c",
@@ -33,7 +39,11 @@ fn main() {
             println!("cargo:rerun-if-changed={source}");
             let name = Path::new(source).file_name().unwrap().to_string_lossy();
             let object = name.strip_suffix(".c").unwrap();
-            let status = Command::new("/usr/bin/clang")
+            let mut cmd = Command::new("/usr/bin/clang");
+            if let Some(dir) = multiarch {
+                cmd.arg(format!("-I{dir}"));
+            }
+            let status = cmd
                 .args(["-O2", "-g", "-target", "bpf", "-mcpu=v3", "-c", source, "-o"])
                 .arg(out.join(format!("{object}.o")))
                 .status()

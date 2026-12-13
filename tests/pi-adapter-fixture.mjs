@@ -24,6 +24,7 @@ export async function piAdapter(t, source, {execution, tools = [], env = {}} = {
         } finally { await rm(root, {recursive: true, force: true}); }
     });
     await mkdir(join(root, 'packages/coding-agent/src'), {recursive: true});
+    await mkdir(join(root, 'agent-dir'), {recursive: true});
     await mkdir(join(root, 'packages/agent/src'), {recursive: true});
     await writeFile(join(root, 'packages/agent/src/index.ts'), `export {runToolCall} from '${join(piRoot, 'packages/agent/src/agent-loop.ts')}';\n`);
     await mkdir(join(root, 'node_modules/typebox'), {recursive: true});
@@ -106,7 +107,7 @@ ${source(root)}
         });
     });
     child = spawn(process.execPath, ['--no-warnings', '--import', resolver, join(projectRoot, 'instrumentation/pi/main.ts'), socketPath, 'agent'], {
-        env: {...process.env, ...env, ASCOUT_PI_ROOT: root, ASCOUT_SESSION_FILE: join(root, 'session.jsonl'), ASCOUT_RUNTIME_TOOLS: JSON.stringify(tools)},
+        env: {...process.env, PI_CODING_AGENT_DIR: join(root, 'agent-dir'), ...env, ASCOUT_PI_ROOT: root, ASCOUT_SESSION_FILE: join(root, 'session.jsonl'), ASCOUT_RUNTIME_TOOLS: JSON.stringify(tools)},
         stdio: ['ignore', 'ignore', 'pipe'],
     });
     child.stderr.on('data', chunk => { stderr += chunk; });

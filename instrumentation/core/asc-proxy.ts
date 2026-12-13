@@ -340,7 +340,7 @@ export class AscProxy {
         } finally {
             try {
                 try { if (terminal) await cancellation; }
-                finally { if (terminal) await this.request(access,operation,'confirm'); }
+                finally { if (terminal) await this.request(access,operation,'confirm').catch(() => {}); }
             } finally {
                 signal?.removeEventListener('abort',abort);
                 this.active.delete(identity);

@@ -100,9 +100,9 @@ control plane 可在 candidate 尚未达到提交条件时因 `dispose`、资源
 
 $$U = (W_1@C_2 \setminus W_1^{\text{yield}}) \cup (W_1^{\text{post-}C_2} \cap W_1^{\text{yield}}) \cup W_1^{\text{straddle-}C_2}$$
 
-过继时剥离已满足的 $(C_1, P_1)$ 前提（`assumption_depth` 减 1），继承权威分叉锚点 $t_0$ 与累积差集 $U_{\text{acc}}$，存储层通过引用计数维持只读底层、控制面可立即回收 $B_1$：
-- 后续校验（`match` / `dispose`）统一将 $W_A[t_0, t_2] \cup U_{\text{acc}}$ 作为有效写集，只要求最终读集与其不相交（$R_k \cap (W_A[t_0, t_2] \cup U_{\text{acc}}) = \varnothing$，或经 `ComparePaths` 确认内容一致），无需在过继时刻要求差集为空；
-- 若 $U_{\text{acc}} \neq \varnothing$，因物理底层与权威存在未物化差异，控制面禁止 `Promote`，仅允许工具结果复用（`Yield` / `Salvage`）；若前提被证伪，则拒绝过继并按子树清理。
+过继时剥离已满足的 $(C_1, P_1)$ 前提（`assumption_depth` 减 1），继承权威分叉锚点 $t_0$，并按挂载 `publish` 属性将累积未闭合写差集拆分为持久化挂载未闭合写 $U_{\text{pub}}$（`publish: true`）与临时挂载未闭合写 $U_{\text{eph}}$（`publish: false`，如 `/tmp`、`~/.cache`）；存储层通过引用计数维持只读底层，控制面可立即回收 $B_1$：
+- 后续新鲜度与部分接受校验（`match` / `dispose`）统一将 $W_A[t_0, t_2] \cup U_{\text{pub}} \cup U_{\text{eph}}$ 作为有效写集，要求动作读集与其不相交（$R_k \cap (W_A[t_0, t_2] \cup U_{\text{pub}} \cup U_{\text{eph}}) = \varnothing$，或经 `ComparePaths` 确认内容一致），防止后代复用曾读取退休父分支未移交临时产物的动作，且无需在过继时刻要求差集为空；
+- 全量接受（`Promote`）：当 $U_{\text{pub}} \neq \varnothing$（或祖先写追踪截断）时，因持久化挂载底层与权威存在未物化差异，控制面禁止 `Promote`，仅允许部分接受（`Yield` / `Salvage`）；当 $U_{\text{pub}} = \varnothing$ 且 $U_{\text{eph}} \neq \varnothing$ 时，当且仅当候选累计读集未截断且与 $U_{\text{eph}}$ 不相交（$R_{B_2} \cap U_{\text{eph}} = \varnothing$）才允许 `Promote`。若前提被证伪，则拒绝过继并按子树清理。
 
 无需创建新 Chance：若原父级仍是权威，后台候选没有未决祖先假设，权威模型产出工具调用且尚未执行时，Policy 可通过 `Yield` 或 `Salvage` 复用候选已完成的工具结果。`Yield` 保留候选，后续轮次仍可选择尚未交付的结果；同一源动作不能再次复用，同一目标调用只能接受一次结果。
 

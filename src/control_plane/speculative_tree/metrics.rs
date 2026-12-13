@@ -43,81 +43,410 @@ impl ActionCounts {
     }
 }
 
+pub(crate) fn normalize_mount_target(path: &str) -> Option<String> {
+    if !valid_path(path, true) {
+        return None;
+    }
+    if path == "/" {
+        Some("/".to_owned())
+    } else {
+        Some(path.trim_end_matches('/').to_owned())
+    }
+}
+
+pub(crate) fn mount_specificity_key(target: &str) -> (bool, usize, usize) {
+    (target != "/", target.matches('/').count(), target.len())
+}
+
+pub(crate) fn mount_matches(target: &str, path: &str) -> bool {
+    let clean = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    if target == "/" {
+        clean.starts_with('/')
+    } else {
+        clean == target
+            || (clean.starts_with(target) && clean.as_bytes().get(target.len()) == Some(&b'/'))
+    }
+}
+
+pub(crate) struct MountResolver<'a> {
+    mounts: &'a [super::MountSpec],
+    default_workspace: String,
+}
+
+impl<'a> MountResolver<'a> {
+    pub(crate) fn new(mounts: &'a [super::MountSpec], workspace: &std::path::Path) -> Self {
+        let default_workspace = workspace
+            .to_str()
+            .and_then(normalize_mount_target)
+            .unwrap_or_default();
+        Self {
+            mounts,
+            default_workspace,
+        }
+    }
+
+    fn default_mounts(&self) -> Vec<(&str, bool)> {
+        let mut defaults = Vec::with_capacity(2);
+        if !self.default_workspace.is_empty() && self.default_workspace != "/tmp" {
+            defaults.push((self.default_workspace.as_str(), true));
+        }
+        defaults.push((
+            "/tmp",
+            self.default_workspace == "/tmp",
+        ));
+        defaults.sort_by(|a, b| mount_specificity_key(b.0).cmp(&mount_specificity_key(a.0)));
+        defaults
+    }
+
+    fn synthetic_target(path: &str, is_dir_entry: bool) -> String {
+        let clean = if path.len() > 1 {
+            path.trim_end_matches('/')
+        } else {
+            path
+        };
+        match clean.strip_prefix('/') {
+            Some(rest) if !rest.is_empty() => match rest.split_once('/') {
+                Some((first, _)) => format!("/{first}"),
+                None if is_dir_entry => format!("/{rest}"),
+                None => "/".to_owned(),
+            },
+            _ => "/".to_owned(),
+        }
+    }
+
+    pub(crate) fn publish_for_mount(&self, target: &str) -> bool {
+        if let Some(m) = self.mounts.iter().find(|m| m.target == target) {
+            return m.publish;
+        }
+        for (default_target, publish) in self.default_mounts() {
+            if default_target == target {
+                return publish;
+            }
+        }
+        target != "/tmp"
+    }
+
+    pub(crate) fn attribute_single(&self, path: &str, default_publish: bool) -> (String, bool) {
+        if !self.mounts.is_empty()
+            && let Some(m) = self.mounts.iter().find(|m| mount_matches(&m.target, path))
+        {
+            return (m.target.clone(), m.publish);
+        }
+        for (target, publish) in self.default_mounts() {
+            if mount_matches(target, path) {
+                return (target.to_owned(), publish);
+            }
+        }
+        (
+            Self::synthetic_target(path, path.ends_with('/')),
+            default_publish,
+        )
+    }
+
+    fn attribute_entry(
+        &self,
+        path: &str,
+        is_read: bool,
+        is_dir_entry: bool,
+    ) -> Result<Vec<(String, bool, String)>, ()> {
+        if !self.mounts.is_empty() {
+            if let Some(m) = self.mounts.iter().find(|m| mount_matches(&m.target, path)) {
+                return Ok(vec![(m.target.clone(), m.publish, path.to_owned())]);
+            }
+            if is_read && path.ends_with('/') {
+                let covered = self
+                    .mounts
+                    .iter()
+                    .filter(|m| path == "/" || m.target.starts_with(path))
+                    .map(|m| {
+                        let projected = if m.target == "/" {
+                            "/".to_owned()
+                        } else {
+                            format!("{}/", m.target)
+                        };
+                        (m.target.clone(), m.publish, projected)
+                    })
+                    .collect();
+                return Ok(covered);
+            }
+            if is_read {
+                return Ok(Vec::new());
+            }
+            return Err(());
+        }
+
+        for (target, publish) in self.default_mounts() {
+            if mount_matches(target, path) {
+                return Ok(vec![(target.to_owned(), publish, path.to_owned())]);
+            }
+        }
+        Ok(vec![(
+            Self::synthetic_target(path, is_dir_entry),
+            true,
+            path.to_owned(),
+        )])
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MountSummaryBucket {
+    pub publish: bool,
+    pub paths: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dir_listings: BTreeSet<String>,
+}
+
+impl MountSummaryBucket {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.dir_listings.is_empty()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct MountActionBucket {
+    pub paths: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub dir_listings: BTreeSet<String>,
+}
+
+impl MountActionBucket {
+    fn is_empty(&self) -> bool {
+        self.paths.is_empty() && self.dir_listings.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct ActionPaths {
+    #[serde(default)]
+    mounts: BTreeMap<String, MountSummaryBucket>,
+    #[serde(default)]
     by_action: Vec<PathRecord>,
-    paths: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    dir_listings: BTreeSet<String>,
+    #[serde(default)]
     truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct PathRecord {
     action_id: String,
-    paths: BTreeSet<String>,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    dir_listings: BTreeSet<String>,
+    #[serde(default)]
+    mounts: BTreeMap<String, MountActionBucket>,
+    #[serde(default)]
     truncated: bool,
 }
 
 impl ActionPaths {
-    fn record(&mut self, action_id: &str, evidence: Option<&Value>, allow_trailing_slash: bool) {
+    fn insert_path(
+        summary: &mut BTreeMap<String, MountSummaryBucket>,
+        per_action: &mut BTreeMap<String, MountActionBucket>,
+        target: String,
+        publish: bool,
+        path: String,
+    ) {
+        per_action.entry(target.clone()).or_default().paths.insert(path.clone());
+        summary
+            .entry(target)
+            .or_insert_with(|| MountSummaryBucket {
+                publish,
+                paths: BTreeSet::new(),
+                dir_listings: BTreeSet::new(),
+            })
+            .paths
+            .insert(path);
+    }
+
+    fn insert_dir_listing(
+        summary: &mut BTreeMap<String, MountSummaryBucket>,
+        per_action: &mut BTreeMap<String, MountActionBucket>,
+        target: String,
+        publish: bool,
+        dir: String,
+    ) {
+        per_action
+            .entry(target.clone())
+            .or_default()
+            .dir_listings
+            .insert(dir.clone());
+        summary
+            .entry(target)
+            .or_insert_with(|| MountSummaryBucket {
+                publish,
+                paths: BTreeSet::new(),
+                dir_listings: BTreeSet::new(),
+            })
+            .dir_listings
+            .insert(dir);
+    }
+
+    fn record(
+        &mut self,
+        action_id: &str,
+        evidence: Option<&Value>,
+        allow_trailing_slash: bool,
+        resolver: &MountResolver<'_>,
+    ) {
         let mut truncated = evidence
             .and_then(|v| v["truncated"].as_bool())
             .unwrap_or(true);
-        let mut paths = BTreeSet::new();
-        if let Some(entries) = evidence.and_then(|v| v["paths"].as_array()) {
+        let mut action_mounts: BTreeMap<String, MountActionBucket> = BTreeMap::new();
+
+        if let Some(mounts_obj) = evidence.and_then(|v| v.get("mounts")).and_then(Value::as_object) {
+            for (raw_target, bucket) in mounts_obj {
+                let Some(target) = normalize_mount_target(raw_target) else {
+                    truncated = true;
+                    continue;
+                };
+                let publish = bucket
+                    .get("publish")
+                    .and_then(Value::as_bool)
+                    .unwrap_or_else(|| resolver.publish_for_mount(&target));
+                if let Some(entries) = bucket.get("paths").and_then(Value::as_array) {
+                    for entry in entries {
+                        if let Some(path) = entry
+                            .as_str()
+                            .filter(|p| valid_path(p, allow_trailing_slash) && mount_matches(&target, p))
+                        {
+                            Self::insert_path(
+                                &mut self.mounts,
+                                &mut action_mounts,
+                                target.clone(),
+                                publish,
+                                path.to_owned(),
+                            );
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                } else {
+                    truncated = true;
+                }
+                if allow_trailing_slash
+                    && let Some(entries) = bucket.get("dir_listings").and_then(Value::as_array)
+                {
+                    for entry in entries {
+                        if let Some(dir) = entry
+                            .as_str()
+                            .filter(|p| valid_path(p, false) && mount_matches(&target, p))
+                        {
+                            Self::insert_dir_listing(
+                                &mut self.mounts,
+                                &mut action_mounts,
+                                target.clone(),
+                                publish,
+                                dir.to_owned(),
+                            );
+                        } else {
+                            truncated = true;
+                        }
+                    }
+                }
+            }
+        } else if let Some(entries) = evidence.and_then(|v| v["paths"].as_array()) {
             for entry in entries {
                 if let Some(path) = entry
                     .as_str()
                     .filter(|path| valid_path(path, allow_trailing_slash))
                 {
-                    paths.insert(path.to_owned());
+                    match resolver.attribute_entry(path, allow_trailing_slash, path.ends_with('/')) {
+                        Ok(attributed) => {
+                            for (target, publish, resolved_path) in attributed {
+                                Self::insert_path(
+                                    &mut self.mounts,
+                                    &mut action_mounts,
+                                    target,
+                                    publish,
+                                    resolved_path,
+                                );
+                            }
+                        }
+                        Err(()) => truncated = true,
+                    }
                 } else {
                     truncated = true;
+                }
+            }
+            if allow_trailing_slash
+                && let Some(dir_entries) = evidence.and_then(|v| v["dir_listings"].as_array())
+            {
+                for entry in dir_entries {
+                    if let Some(dir) = entry.as_str().filter(|path| valid_path(path, false)) {
+                        match resolver.attribute_entry(dir, true, true) {
+                            Ok(attributed) => {
+                                for (target, publish, resolved_dir) in attributed {
+                                    Self::insert_dir_listing(
+                                        &mut self.mounts,
+                                        &mut action_mounts,
+                                        target,
+                                        publish,
+                                        resolved_dir,
+                                    );
+                                }
+                            }
+                            Err(()) => truncated = true,
+                        }
+                    } else {
+                        truncated = true;
+                    }
                 }
             }
         } else {
             truncated = true;
         }
-        let mut dir_listings = BTreeSet::new();
-        if allow_trailing_slash
-            && let Some(entries) = evidence.and_then(|v| v["dir_listings"].as_array())
-        {
-            for entry in entries {
-                if let Some(dir) = entry.as_str().filter(|path| valid_path(path, false)) {
-                    dir_listings.insert(dir.to_owned());
-                } else {
-                    truncated = true;
-                }
-            }
-        }
-        self.paths.extend(paths.iter().cloned());
-        self.dir_listings.extend(dir_listings.iter().cloned());
+
+        action_mounts.retain(|_, b| !b.is_empty());
+        self.mounts.retain(|_, b| !b.is_empty());
         self.truncated |= truncated;
         self.by_action.push(PathRecord {
             action_id: action_id.to_owned(),
-            paths,
-            dir_listings,
+            mounts: action_mounts,
             truncated,
         });
     }
 
+    fn all_paths(&self) -> BTreeSet<String> {
+        self.mounts
+            .values()
+            .flat_map(|b| b.paths.iter().cloned())
+            .collect()
+    }
+
+    fn all_dir_listings(&self) -> BTreeSet<String> {
+        self.mounts
+            .values()
+            .flat_map(|b| b.dir_listings.iter().cloned())
+            .collect()
+    }
+
     fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>) -> Value {
         let mut filtered = Vec::new();
-        let mut paths = BTreeSet::new();
+        let mut mounts: BTreeMap<String, MountSummaryBucket> = BTreeMap::new();
         let mut truncated = false;
         for record in &self.by_action {
             if action_ids.contains(record.action_id.as_str()) {
-                paths.extend(record.paths.iter().cloned());
+                for (target, bucket) in &record.mounts {
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    let publish = self.mounts.get(target).is_none_or(|m| m.publish);
+                    let entry = mounts.entry(target.clone()).or_insert_with(|| MountSummaryBucket {
+                        publish,
+                        paths: BTreeSet::new(),
+                        dir_listings: BTreeSet::new(),
+                    });
+                    entry.paths.extend(bucket.paths.iter().cloned());
+                    entry.dir_listings.extend(bucket.dir_listings.iter().cloned());
+                }
                 truncated |= record.truncated;
                 filtered.push(record);
             }
         }
+        mounts.retain(|_, b| !b.is_empty());
         json!({
+            "mounts": mounts,
             "by_action": filtered,
-            "paths": paths,
             "truncated": truncated,
         })
     }
@@ -141,19 +470,44 @@ fn valid_path(path: &str, allow_trailing_slash: bool) -> bool {
 pub(super) struct ActionWrites(ActionPaths);
 
 impl ActionWrites {
-    pub(super) fn record(&mut self, action_id: &str, semantics: &[ActionSemantic], evidence: Option<&Value>) {
+    pub(super) fn record(
+        &mut self,
+        action_id: &str,
+        semantics: &[ActionSemantic],
+        evidence: Option<&Value>,
+        resolver: &MountResolver<'_>,
+    ) {
         let writes = evidence.and_then(|e| e.get("action_writes"));
-        if writes.is_some() || semantics.contains(&ActionSemantic::Write) || semantics.contains(&ActionSemantic::Exec) {
-            self.0.record(action_id, writes, false);
+        if writes.is_some()
+            || semantics.contains(&ActionSemantic::Write)
+            || semantics.contains(&ActionSemantic::Exec)
+        {
+            self.0.record(action_id, writes, false, resolver);
         }
     }
 
-    pub(crate) fn untruncated_paths(&self, action_id: &str) -> Option<&BTreeSet<String>> {
-        self.0
+    pub(crate) fn selection_for_action(
+        &self,
+        action_id: &str,
+    ) -> Option<Result<(BTreeSet<String>, BTreeSet<String>), &'static str>> {
+        let entry = self
+            .0
             .by_action
             .iter()
-            .find(|entry| entry.action_id == action_id && !entry.truncated)
-            .map(|entry| &entry.paths)
+            .rfind(|entry| entry.action_id == action_id)?;
+        if entry.truncated {
+            return Some(Err("action write tracking was truncated"));
+        }
+        let mut published = BTreeSet::new();
+        let mut all = BTreeSet::new();
+        for (target, bucket) in &entry.mounts {
+            let is_published = self.0.mounts.get(target).is_none_or(|m| m.publish);
+            if is_published {
+                published.extend(bucket.paths.iter().cloned());
+            }
+            all.extend(bucket.paths.iter().cloned());
+        }
+        Some(Ok((published, all)))
     }
 
     pub(crate) fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>) -> Value {
@@ -166,19 +520,38 @@ impl ActionWrites {
 pub(super) struct ActionReads(ActionPaths);
 
 impl ActionReads {
-    pub(super) fn record(&mut self, action_id: &str, semantics: &[ActionSemantic], evidence: Option<&Value>) {
+    pub(super) fn record(
+        &mut self,
+        action_id: &str,
+        semantics: &[ActionSemantic],
+        evidence: Option<&Value>,
+        resolver: &MountResolver<'_>,
+    ) {
         let reads = evidence.and_then(|e| e.get("action_reads"));
-        if reads.is_some() || semantics.contains(&ActionSemantic::Read) || semantics.contains(&ActionSemantic::Exec) {
-            self.0.record(action_id, reads, true);
+        if reads.is_some()
+            || semantics.contains(&ActionSemantic::Read)
+            || semantics.contains(&ActionSemantic::Exec)
+        {
+            self.0.record(action_id, reads, true, resolver);
         }
     }
 
-    pub(crate) fn paths(&self) -> &BTreeSet<String> {
-        &self.0.paths
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.0.truncated
     }
 
-    pub(crate) fn dir_listings(&self) -> &BTreeSet<String> {
-        &self.0.dir_listings
+    pub(crate) fn all_paths_and_dirs(&self) -> (BTreeSet<String>, BTreeSet<String>) {
+        (self.0.all_paths(), self.0.all_dir_listings())
+    }
+
+    pub(crate) fn overlaps_writes(&self, write_paths: &BTreeSet<String>) -> bool {
+        if write_paths.is_empty() {
+            return false;
+        }
+        self.0.mounts.values().any(|bucket| {
+            paths_overlap(&bucket.paths, write_paths)
+                || dir_listings_overlap(&bucket.dir_listings, write_paths)
+        })
     }
 }
 
@@ -569,11 +942,13 @@ impl BranchProgress {
         json!(self.action_writes.as_deref().unwrap_or(&ActionWrites::default()))
     }
 
-    pub(crate) fn action_write_paths(
+    pub(crate) fn action_write_selection(
         &self,
         action_id: &str,
-    ) -> Option<&std::collections::BTreeSet<String>> {
-        self.action_writes.as_deref()?.untruncated_paths(action_id)
+    ) -> Option<Result<(BTreeSet<String>, BTreeSet<String>), &'static str>> {
+        self.action_writes
+            .as_deref()?
+            .selection_for_action(action_id)
     }
 
     pub(crate) fn action_writes_for_actions(
@@ -594,39 +969,68 @@ impl BranchProgress {
         cutoff_ms: Option<u64>,
         facts: &std::collections::BTreeMap<String, super::ActionFinishedFact>,
         yielded_files: &BTreeSet<String>,
-    ) -> BTreeSet<String> {
+    ) -> super::UnclosedAncestorWrites {
         let Some(writes) = self.action_writes.as_deref() else {
-            return BTreeSet::new();
+            return super::UnclosedAncestorWrites::default();
         };
-        let mut unclosed = BTreeSet::new();
+        let mut unclosed = super::UnclosedAncestorWrites::default();
         for record in &writes.0.by_action {
-            match (cutoff_ms, facts.get(&record.action_id)) {
-                // Finished before fork: visible in child lowerdir; unclosed if never yielded.
-                (Some(cutoff), Some(fact)) if fact.timestamp_ms <= cutoff => {
-                    unclosed.extend(record.paths.iter().filter(|p| !yielded_files.contains(*p)).cloned());
+            let started_after_fork = match (cutoff_ms, facts.get(&record.action_id)) {
+                (Some(cutoff), Some(fact)) => fact.started_at_ms.is_some_and(|s| s > cutoff),
+                _ => false,
+            };
+            if record.truncated && !started_after_fork {
+                unclosed.truncated = true;
+            }
+            for (target, bucket) in &record.mounts {
+                let publish = writes.0.mounts.get(target).is_none_or(|m| m.publish);
+                let dest = if publish {
+                    &mut unclosed.published
+                } else {
+                    &mut unclosed.ephemeral
+                };
+                match (cutoff_ms, facts.get(&record.action_id)) {
+                    // Finished before fork: visible in child lowerdir; unclosed if never yielded.
+                    (Some(cutoff), Some(fact)) if fact.timestamp_ms <= cutoff => {
+                        dest.extend(
+                            bucket
+                                .paths
+                                .iter()
+                                .filter(|p| !yielded_files.contains(*p))
+                                .cloned(),
+                        );
+                    }
+                    // Started after fork: invisible to child; unclosed if yielded to authority.
+                    (Some(cutoff), Some(fact))
+                        if fact.started_at_ms.is_some_and(|s| s > cutoff) =>
+                    {
+                        dest.extend(
+                            bucket
+                                .paths
+                                .iter()
+                                .filter(|p| yielded_files.contains(*p))
+                                .cloned(),
+                        );
+                    }
+                    // Straddles fork (started <= cutoff < finished) or unknown timing: unconditionally unclosed.
+                    _ => dest.extend(bucket.paths.iter().cloned()),
                 }
-                // Started after fork: invisible to child; unclosed if yielded to authority.
-                (Some(cutoff), Some(fact)) if fact.started_at_ms.is_some_and(|s| s > cutoff) => {
-                    unclosed.extend(record.paths.iter().filter(|p| yielded_files.contains(*p)).cloned());
-                }
-                // Straddles fork (started <= cutoff < finished) or unknown timing: unconditionally unclosed.
-                _ => unclosed.extend(record.paths.iter().cloned()),
             }
         }
         unclosed
     }
 
-    pub(crate) fn action_reads(&self) -> Option<(&BTreeSet<String>, &BTreeSet<String>)> {
+    pub(crate) fn action_reads(&self) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
         self.action_reads
             .as_deref()
-            .map(|r| (r.paths(), r.dir_listings()))
+            .map(ActionReads::all_paths_and_dirs)
     }
 
-    pub(crate) fn write_summary(&self) -> Option<(&BTreeSet<String>, bool)> {
-        self.action_writes
-            .as_deref()
-            .filter(|w| !w.0.paths.is_empty() || w.0.truncated)
-            .map(|w| (&w.0.paths, w.0.truncated))
+    pub(crate) fn write_summary(&self) -> Option<(BTreeSet<String>, bool)> {
+        self.action_writes.as_deref().and_then(|w| {
+            let paths = w.0.all_paths();
+            (!paths.is_empty() || w.0.truncated).then_some((paths, w.0.truncated))
+        })
     }
 
     pub(crate) fn actions_conflicting_with_writes(
@@ -647,8 +1051,10 @@ impl BranchProgress {
             .filter(|rec| {
                 writes_truncated
                     || rec.truncated
-                    || paths_overlap(&rec.paths, write_paths)
-                    || dir_listings_overlap(&rec.dir_listings, write_paths)
+                    || rec.mounts.values().any(|bucket| {
+                        paths_overlap(&bucket.paths, write_paths)
+                            || dir_listings_overlap(&bucket.dir_listings, write_paths)
+                    })
             })
             .map(|rec| rec.action_id.clone())
             .collect()
