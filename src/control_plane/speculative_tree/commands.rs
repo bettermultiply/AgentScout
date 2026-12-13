@@ -195,11 +195,12 @@ impl SpeculativeTree {
     }
 
     pub(super) fn acceptance_in_flight(&self) -> bool {
-        self.work_operations().any(|work| match work {
-            ControlOperation::Promote(_, Promotion::Suspended(_)) => true,
-            ControlOperation::SuspendAcceptance(_) | ControlOperation::ResumeAcceptance(_) => true,
-            _ => false,
-        })
+        self.work_operations().any(|work| matches!(
+            work,
+            ControlOperation::Promote(_, _)
+                | ControlOperation::SuspendAcceptance(_)
+                | ControlOperation::ResumeAcceptance(_)
+        ))
             || self.pending_acceptance.as_ref().is_some_and(|pending| matches!(pending.stage, AcceptanceStage::Committing { .. }))
     }
 

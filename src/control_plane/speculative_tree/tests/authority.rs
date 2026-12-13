@@ -4,19 +4,12 @@ use crate::protocol::contract::RuntimeCapabilities;
 use serde_json::json;
 
 fn admit(tree: &mut SpeculativeTree, operation: &str, kind: ActionKind) {
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
-        branch_id: "authority".into(),
-        action_id: operation.into(),
-        action_kind: kind,
-        name: "test".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        parent_action_id: None,
-        timestamp_ms: 1,
-    })
-    .unwrap();
+    admit_request(tree, BeforeActionRequest {
+        task_id: "task-1".into(), policy_digest: Some("test-policy".into()),
+        branch_id: "authority".into(), action_id: operation.into(), action_kind: kind,
+        name: "test".into(), arguments: json!({}), checkpoint: None, workspace: None,
+        collect_yield: false, admit: true, timestamp_ms: 1,
+    });
 }
 
 fn selection_tree() -> SpeculativeTree {
@@ -59,8 +52,7 @@ fn independent_launch_releases_authority_once_when_predict_produces_no_candidate
                 assert_eq!(tree.chances["chance-1"].authority, AuthorityState::Fetching);
                 tree.handle_message(AgentMessage::ActionStarted {
                     task_id: "task-1".into(), branch_id: "authority".into(), action_id: "op".into(),
-                    action_kind: kind, name: "test".into(), arguments: json!({}), semantics: Vec::new(),
-                    parent_action_id: None, checkpoint: None, timestamp_ms: 2,
+                    action_kind: kind, name: "test".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 2,
                 }).unwrap();
                 let finish = |tree: &mut SpeculativeTree| tree.handle_message(AgentMessage::ActionFinished {
                     task_id: "task-1".into(), branch_id: "authority".into(), action_id: "op".into(),
@@ -111,8 +103,7 @@ fn held_model_draft_is_validated_only_once_execution_stops() {
         tree.handle_message(AgentMessage::BranchStarted { branch_id: candidate.clone() }).unwrap();
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
-            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
-            parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
@@ -169,8 +160,7 @@ fn late_model_candidate_is_validated_after_authority_continues() {
     tree.change_authority_state("chance-1", AuthorityState::Fetching).unwrap();
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
-        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
-        parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
@@ -183,8 +173,7 @@ fn late_model_candidate_is_validated_after_authority_continues() {
     assert!(!tree.candidate_due(&candidate));
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
-        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
-        parent_action_id: None, checkpoint: None, timestamp_ms: 3,
+        action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 3,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "model-op".into(),
@@ -232,7 +221,7 @@ fn terminal_model_inference_retires_its_deadline() {
         let started = |id: &str| AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: id.into(),
             action_kind: ActionKind::ModelInference, name: "model".into(),
-            arguments: json!({}), semantics: Vec::new(), parent_action_id: None, checkpoint: None, timestamp_ms: 36_899,
+            arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 36_899,
         };
         tree.handle_message(started("model-23")).unwrap();
         let finished = AgentMessage::ActionFinished {
@@ -513,8 +502,7 @@ fn model_result_does_not_wait_for_yielded_candidates() {
         tree.change_authority_state("chance-1", AuthorityState::Fetching).unwrap();
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
-            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), semantics: Vec::new(),
-            parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
         }).unwrap();
         let mut commands = tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: "model-op".into(),
@@ -841,8 +829,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ToolExecution,
         parent_action_id: None,
         name: "bash".into(),
-        arguments: json!({"command": "cargo test && git status"}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({"command": "cargo test && git status"}), checkpoint: None,
         timestamp_ms: 1000,
     })
     .unwrap();
@@ -872,8 +859,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "anthropic/claude-sonnet-4"}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}), checkpoint: None,
         timestamp_ms: 3000,
     })
     .unwrap();
@@ -915,8 +901,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "anthropic/claude-sonnet-4"}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}), checkpoint: None,
         timestamp_ms: 5000,
     })
     .unwrap();
@@ -938,8 +923,7 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: json!({"model": "anthropic/claude-sonnet-4"}), semantics: Vec::new(),
-        checkpoint: None,
+        arguments: json!({"model": "anthropic/claude-sonnet-4"}), checkpoint: None,
         timestamp_ms: 6000,
     })
     .unwrap();
@@ -1029,8 +1013,7 @@ fn promote_executes_first_then_delivers_sibling_notification_salvage_to_post_pro
     }
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: c2.clone(), action_id: "info".into(),
-        action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({"path":"a.rs"}),
-        semantics: Vec::new(), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
+        action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({"path":"a.rs"}), parent_action_id: None, checkpoint: None, timestamp_ms: 1,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: "task-1".into(), branch_id: c2.clone(), action_id: "info".into(),
@@ -1060,7 +1043,7 @@ fn promote_executes_first_then_delivers_sibling_notification_salvage_to_post_pro
             branch_id: c1.clone(),
             outcome: ValidationOutcome {
                 compatible: true, verdict: "compatible".into(), policy_error: None, validated_at_ms: Some(10), validation_duration_ms: None,
-                intent: DispositionIntent::LegacyPromote { notification: None }, audit: None,
+                intent: DispositionIntent::Promote { notification: None }, audit: None,
             },
         },
         BranchDispositionOutcome {
@@ -1078,10 +1061,19 @@ fn promote_executes_first_then_delivers_sibling_notification_salvage_to_post_pro
     // Before Promote completes, NO notification is sent to the old authority.
     assert!(!step.commands.iter().any(|cmd| matches!(cmd, AgentCommand::ResolvePending { outcome: Some(o), .. } if o["phase"] == "notify")),
         "sibling Salvage must not be delivered before Promote completes");
-    let promote_op = step.operations.iter().find_map(|(id, op)| {
-        matches!(op, ControlOperation::Promote(b, _) if b == &c1).then_some(*id)
-    }).expect("Promote operation must be requested first for winner c1");
-    let promoted_cmds = tree.complete_work(promote_op, Ok(ControlResult::Completed)).unwrap().commands;
+    let promote_op = advance_to_runtime_promote(&mut tree, &c1, &step.commands);
+    let promoted_cmds = tree.complete_work(
+        promote_op,
+        Ok(ControlResult::Acceptance(
+            Some(crate::protocol::contract::Acceptance::Full),
+            Some(crate::protocol::contract::ExecutionAccess {
+                environment_id: tree.branches["authority"].environment_id().unwrap_or("env-authority").into(),
+                transport: "unix".into(),
+                address: "/tmp/fake.sock".into(),
+            }),
+            None,
+        )),
+    ).unwrap().commands;
     let (promote_cmd_id, generation) = promoted_cmds.iter().find_map(|cmd| match cmd {
         AgentCommand::Promote { command_id, branch_id, generation, .. } if branch_id == &c1 => Some((command_id.clone(), *generation)),
         _ => None,
@@ -1135,9 +1127,7 @@ fn boundary_anchored_settlement_defers_while_parent_in_flight_and_routes_preempt
         action_id: "op-1".into(),
         action_kind: ActionKind::ToolExecution,
         name: "bash".into(),
-        arguments: json!({"command": "pytest"}),
-        semantics: Vec::new(),
-        parent_action_id: None,
+        arguments: json!({"command": "pytest"}), parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 10,
     })

@@ -10,7 +10,7 @@ use std::thread;
 use sha2::{Digest, Sha256};
 
 use crate::protocol::contract::{
-    EnvironmentState, FilesystemResult, PathScope, RuntimeCapabilities,
+    EnvironmentState, FilesystemResult, RuntimeCapabilities,
 };
 use crate::runtime::backend::{
     Backend, BackendAction, BackendActionResult, BackendContext, BackendError, CancelHandle,
@@ -48,7 +48,6 @@ pub use intercept::{FirstWriteSignal, FirstWriteSink};
 pub type ForkPointSink = Arc<dyn Fn(&BackendContext, &CancelHandle, &mut dyn FnMut(&str) -> Result<(), BackendError>) -> Result<(), BackendError> + Send + Sync>;
 use copy::*;
 use layer::*;
-use merge::*;
 use profile::Profile;
 use refs::{DeleteWorker, spawn_delete_worker};
 use replay::*;

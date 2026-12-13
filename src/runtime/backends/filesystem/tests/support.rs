@@ -151,7 +151,7 @@ pub(super) fn layout_diff_accept_scenario(
         parent.lower
     );
 
-    backend.fork("root", "child", &[]).unwrap();
+    backend.fork("root", "child").unwrap();
     let child = mount_for(backend, "child", base);
     if expect_chain {
         assert_eq!(
@@ -206,7 +206,7 @@ pub(super) fn layout_diff_accept_scenario(
         "child process could not exercise the {layout_name} layout (limit={flatten_entry_limit})"
     );
 
-    let diff = backend.diff(&base_id, "child", &[]).unwrap();
+    let diff = backend.diff(&base_id, "child").unwrap();
     let document: DiffDocument =
         serde_json::from_slice(&fs::read(diff.diff_ref.unwrap()).unwrap()).unwrap();
     let changes: BTreeSet<(String, String)> = document
@@ -249,7 +249,7 @@ pub(super) fn layout_diff_accept_scenario(
 
     backend.suspend(&BackendContext::new("root")).unwrap();
     let accepted = backend
-        .accept(&base_id, "child", "root", &[], None, None)
+        .accept(&base_id, "child", "root", None, None)
         .unwrap();
     assert!(
         accepted.conflicts.is_empty(),
@@ -270,11 +270,11 @@ pub(super) fn layout_diff_accept_scenario(
     );
 
     backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[]).unwrap();
+    backend.discard("child").unwrap();
     wait_until_for(|| !child_root.exists() && !layer_path.exists(), 1500);
     backend.terminate(&BackendContext::new("root")).unwrap();
     let root_root = backend.paths("root");
-    backend.discard("root", &[]).unwrap();
+    backend.discard("root").unwrap();
     wait_until_for(
         || !root_root.exists() && trash_is_empty(&backend.trash_root()),
         1500,
@@ -297,7 +297,7 @@ pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Pat
         );
     }
 
-    backend.fork("root", "child1", &[]).unwrap();
+    backend.fork("root", "child1").unwrap();
     let child1 = mount_for(backend, "child1", base);
     assert_eq!(
         child1.lower.len(),
@@ -311,7 +311,7 @@ pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Pat
     );
     write_upper(backend, "child1", &base.join("child1-only"), "child1-only");
 
-    backend.fork("child1", "grandchild", &[]).unwrap();
+    backend.fork("child1", "grandchild").unwrap();
     let grandchild = mount_for(backend, "grandchild", base);
     assert_eq!(
         grandchild.lower, child1.lower,
@@ -339,7 +339,7 @@ pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Pat
 
     let base_id = FilesystemBackend::base_snapshot_id_for_child("grandchild");
     let grandchild_root = backend.paths("grandchild");
-    let diff = backend.diff(&base_id, "grandchild", &[]).unwrap();
+    let diff = backend.diff(&base_id, "grandchild").unwrap();
     let document: DiffDocument =
         serde_json::from_slice(&fs::read(diff.diff_ref.unwrap()).unwrap()).unwrap();
     let changes: BTreeSet<(String, String)> = document
@@ -382,7 +382,7 @@ pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Pat
 
     backend.suspend(&BackendContext::new("child1")).unwrap();
     let accepted = backend
-        .accept(&base_id, "grandchild", "child1", &[], None, None)
+        .accept(&base_id, "grandchild", "child1", None, None)
         .unwrap();
     assert!(accepted.conflicts.is_empty(), "{:?}", accepted.conflicts);
     assert!(accepted.confirmation.published);
@@ -408,11 +408,11 @@ pub(super) fn mixed_generations_scenario(backend: &FilesystemBackend, base: &Pat
     );
 
     backend.terminate(&BackendContext::new("grandchild")).unwrap();
-    backend.discard("grandchild", &[]).unwrap();
+    backend.discard("grandchild").unwrap();
     backend.terminate(&BackendContext::new("child1")).unwrap();
-    backend.discard("child1", &[]).unwrap();
+    backend.discard("child1").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
-    backend.discard("root", &[]).unwrap();
+    backend.discard("root").unwrap();
     wait_until_for(
         || !grandchild_root.exists() && trash_is_empty(&backend.trash_root()),
         1500,

@@ -42,8 +42,7 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
         ActionRecord {
             action_kind: ActionKind::ToolExecution,
             name: "write".into(),
-            arguments: Some(args.clone()), semantics: Vec::new(),
-            parent_action_id: None,
+            arguments: Some(args.clone()), parent_action_id: None,
             started_at_ms: Some(3),
             progress: None,
         },
@@ -77,10 +76,20 @@ fn tool_reuse_requires_completed_source_and_current_authority_call() {
     assert!(tree.valid_tool_reuse(&tree.branches[&child], &mappings));
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &[ToolReuse { target_action_id: "unknown".into(), ..mappings[0].clone() }]));
     tree.register_action("authority", "authority-write".into(), ActionRecord {
-        action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args), semantics: Vec::new(),
-        parent_action_id: None, started_at_ms: Some(5), progress: None,
+        action_kind: ActionKind::ToolExecution, name: "write".into(), arguments: Some(args), parent_action_id: None, started_at_ms: Some(5), progress: None,
     }).unwrap();
     assert!(!tree.valid_tool_reuse(&tree.branches[&child], &mappings));
+}
+
+fn admit_before_action(
+    tree: &mut SpeculativeTree, branch: &str, action: &str, kind: ActionKind, name: &str, timestamp_ms: u64,
+) {
+    admit_request(tree, BeforeActionRequest {
+        task_id: "task-1".into(), policy_digest: Some("test-policy".into()),
+        branch_id: branch.into(), action_id: action.into(), action_kind: kind,
+        name: name.into(), arguments: json!({}), checkpoint: None, workspace: None,
+        collect_yield: branch == "authority" && kind == ActionKind::ModelInference, admit: true, timestamp_ms,
+    });
 }
 
 fn nested_tree() -> (SpeculativeTree, String, String) {
@@ -92,19 +101,7 @@ fn nested_tree() -> (SpeculativeTree, String, String) {
         branch_id: "authority".into(),
     })
     .unwrap();
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
-        branch_id: "authority".into(),
-        action_id: "op-1".into(),
-        action_kind: ActionKind::ToolExecution,
-        parent_action_id: None,
-        name: "tool".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        timestamp_ms: 0,
-    })
-    .unwrap();
+    admit_before_action(&mut tree, "authority", "op-1", ActionKind::ToolExecution, "tool", 0);
     let ancestor = "chance-1".to_string();
     let AgentCommand::StartCandidate { branch_id, .. } = tree
         .start_candidate(&ancestor, json!("ancestor guess"))
@@ -117,19 +114,7 @@ fn nested_tree() -> (SpeculativeTree, String, String) {
     })
     .unwrap();
 
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
-        branch_id: branch_id.clone(),
-        action_id: "op-2".into(),
-        action_kind: ActionKind::ToolExecution,
-        parent_action_id: None,
-        name: "tool".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        timestamp_ms: 1,
-    })
-    .unwrap();
+    admit_before_action(&mut tree, &branch_id, "op-2", ActionKind::ToolExecution, "tool", 1);
     let nested = "chance-2";
     assert!(
         tree.chances.contains_key(nested),
@@ -183,7 +168,7 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
             verdict: "compatible".into(),
             policy_error: None,
             validated_at_ms: Some(123), validation_duration_ms: None,
-            intent: DispositionIntent::LegacyPromote { notification: None },
+            intent: DispositionIntent::Wait,
             audit: None,
         },
     );
@@ -662,8 +647,7 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
     tree.chance_mut("chance-1").unwrap().tool_continuation_pending = true;
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "verify".into(),
-        action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({"command":"pytest"}), semantics: Vec::new(),
-        parent_action_id: None, checkpoint: None, timestamp_ms: 10,
+        action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({"command":"pytest"}), parent_action_id: None, checkpoint: None, timestamp_ms: 10,
     }).unwrap();
     let mut actions = ControlActions::default();
     tree.schedule(ControlOperation::Dispose("authority".into(), vec![candidate.clone()]), &mut actions);
@@ -720,8 +704,7 @@ fn cross_boundary_tool_reuse_yields_then_salvages() {
     for (i, model, source, target) in [(2, "model-2", "source-2", "target-2"), (3, "model-3", "source-3", "target-3")] {
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
-            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
-            semantics: vec![], parent_action_id: None, checkpoint: None, timestamp_ms: i,
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: i,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
@@ -790,8 +773,7 @@ fn cross_boundary_tool_reuse_empty_yield_keeps_stopped_candidate_and_releases_on
         } if operation_id == model && outcome["phase"] == "continue");
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
-            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}),
-            semantics: vec![], parent_action_id: None, checkpoint: None, timestamp_ms: 3,
+            action_kind: ActionKind::ModelInference, name: "model".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 3,
         }).unwrap();
         let finished = tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: "authority".into(), action_id: model.into(),
@@ -855,15 +837,28 @@ fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     let actions = tree.progress(&capabilities).unwrap();
     assert!(!actions.operations.iter().any(|(_, operation)|
         matches!(operation, ControlOperation::Match(id) if id == &candidate)));
-    assert!(actions.commands.iter().any(|command|
+    let (eval_id, _) = actions.operations.iter()
+        .find(|(_, op)| matches!(op, ControlOperation::EvaluateBeforeAction(_)))
+        .expect("Yield flush must schedule EvaluateBeforeAction for next-model");
+    let resolved = tree.complete_work(*eval_id, Ok(ControlResult::BeforeAction(BeforeActionOutcome::Allow))).unwrap();
+    assert!(resolved.commands.iter().any(|command|
         matches!(command, AgentCommand::ResolvePending { operation_id, .. } if operation_id == "next-model")));
 }
 
 fn request_model_boundary(tree: &mut SpeculativeTree) {
-    let actions = tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(), branch_id: "authority".into(), action_id: "next-model".into(),
-        policy_digest: None, rule_name: None, action_kind: ActionKind::ModelInference, name: "model".into(),
-        arguments: json!({}), checkpoint: None, parent_action_id: None, timestamp_ms: 12,
+    let actions = tree.before_action(BeforeActionRequest {
+        task_id: "task-1".into(),
+        policy_digest: None,
+        branch_id: "authority".into(),
+        action_id: "next-model".into(),
+        action_kind: ActionKind::ModelInference,
+        name: "model".into(),
+        arguments: json!({}),
+        checkpoint: None,
+        workspace: None,
+        collect_yield: true,
+        admit: false,
+        timestamp_ms: 12,
     }).unwrap();
     assert!(actions.commands.is_empty());
 }
@@ -888,8 +883,7 @@ fn check_stopped_yield_batch(finishing: bool) {
     ] {
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: id.into(),
-            action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}), semantics: Vec::new(),
-            parent_action_id: None, checkpoint: None, timestamp_ms: 10,
+            action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 10,
         }).unwrap();
         tree.handle_message(AgentMessage::ActionFinished {
             task_id: "task-1".into(), branch_id: candidate.clone(), action_id: id.into(),
@@ -950,9 +944,13 @@ fn check_stopped_yield_batch(finishing: bool) {
         if outcome["results"].as_array().unwrap().iter().map(|result| result["id"].as_str().unwrap()).eq(["first", "second", "third"])));
     assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::Discard { branch_id, .. }
         if branch_id == &candidate)));
-    // The salvaged candidate was the last pending yield, so its discard releases
-    // Authority in the same batch instead of waiting for the discard receipt.
-    assert_eq!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::ResolvePending {
+    let mut release_cmds = delivery.commands.clone();
+    if let Some((eval_id, _)) = delivery.operations.iter().find(|(_, op)| matches!(op, ControlOperation::EvaluateBeforeAction(_))) {
+        release_cmds.extend(tree.complete_work(*eval_id, Ok(ControlResult::BeforeAction(BeforeActionOutcome::Allow))).unwrap().commands);
+    }
+    // The salvaged candidate was the last pending yield, so its discard flushes
+    // Authority's parked model before_action in the same batch instead of waiting for the discard receipt.
+    assert_eq!(release_cmds.iter().any(|command| matches!(command, AgentCommand::ResolvePending {
         operation_id, outcome: Some(outcome), .. }
         if operation_id == "next-model" && *outcome == json!({"phase":"execute", "speculation_skipped":true}))), !finishing);
     let actions = tree.progress(&capabilities).unwrap();
@@ -967,21 +965,14 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     tree.branches.get_mut(&candidate).unwrap().yielded = true;
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "read".into(),
-        action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({}), semantics: Vec::new(),
-        parent_action_id: None, checkpoint: None, timestamp_ms: 10,
+        action_kind: ActionKind::ToolExecution, name: "read".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 10,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: "task-1".into(), branch_id: candidate.clone(), action_id: "read".into(),
         action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
         result: json!("new output"), evidence: None, timestamp_ms: 11,
     }).unwrap();
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(), policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
-        branch_id: "authority".into(), action_id: "next-model".into(),
-        action_kind: ActionKind::ModelInference, parent_action_id: None,
-        name: "model_inference".into(), arguments: json!({}), checkpoint: None,
- timestamp_ms: 12,
-    }).unwrap();
+    admit_before_action(&mut tree, "authority", "next-model", ActionKind::ModelInference, "model_inference", 12);
     let capabilities = RuntimeCapabilities::default();
     let actions = tree.progress(&capabilities).unwrap();
     assert!(!tree.chances.contains_key("chance-3"));
@@ -1007,6 +998,13 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     }))).unwrap();
     assert!(matches!(delivery.commands.as_slice(), [AgentCommand::ResolvePending { outcome: Some(outcome), .. }]
         if outcome["results"][0]["notification"] == "new output"));
+    let flushed = tree.progress(&capabilities).unwrap();
+    let (eval_id, _) = flushed.operations.iter().find(|(_, op)| matches!(op, ControlOperation::EvaluateBeforeAction(_)))
+        .expect("Yield flush must schedule EvaluateBeforeAction for next-model");
+    tree.complete_work(
+        *eval_id,
+        Ok(ControlResult::BeforeAction(BeforeActionOutcome::Admit { rule_name: "default".into() })),
+    ).unwrap();
     let progressed = tree.progress(&capabilities).unwrap();
     assert!(progressed.commands.is_empty());
     assert!(tree.chances.contains_key("chance-3"));
@@ -1022,8 +1020,7 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     assert!(tree.chances.get("chance-3").is_none_or(|chance| chance.wait.is_none()));
     tree.handle_message(AgentMessage::ActionStarted {
         task_id: "task-1".into(), branch_id: "authority".into(), action_id: "next-model".into(),
-        action_kind: ActionKind::ModelInference, name: "model_inference".into(), arguments: json!({}), semantics: Vec::new(),
-        parent_action_id: None, checkpoint: None, timestamp_ms: 13,
+        action_kind: ActionKind::ModelInference, name: "model_inference".into(), arguments: json!({}), parent_action_id: None, checkpoint: None, timestamp_ms: 13,
     }).unwrap();
     tree.handle_message(AgentMessage::ActionFinished {
         task_id: "task-1".into(), branch_id: "authority".into(), action_id: "next-model".into(),
@@ -1051,8 +1048,7 @@ fn nested_transfer_uses_its_parent_outcome_and_progress() {
         action_id: "op-2".into(),
         action_kind: ActionKind::ToolExecution,
         name: "tool".into(),
-        arguments: json!({}), semantics: Vec::new(),
-        parent_action_id: None,
+        arguments: json!({}), parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 10,
     })
@@ -1075,31 +1071,19 @@ fn nested_transfer_uses_its_parent_outcome_and_progress() {
     );
     assert!(tree.candidate_due(&child));
     assert!(tree.acceptance_progress_compatible(&tree.branches[&child]));
-    assert!(!tree.can_accept(&child, false, Some(true)));
-    assert!(tree.can_accept(&child, true, Some(true)));
+    assert!(!tree.can_accept(&child, false, true));
+    assert!(tree.can_accept(&child, true, true));
     tree.branch_mut(&child).unwrap().assumption_set[0].proposal_id = "different proposal".into();
-    assert!(!tree.can_accept(&child, true, Some(true)));
+    assert!(!tree.can_accept(&child, true, true));
     tree.branch_mut(&child).unwrap().assumption_set[0] =
         tree.branches[&parent].assumption_set[0].clone();
     admit(&mut tree, &parent, "later-tool");
     assert!(!tree.acceptance_progress_compatible(&tree.branches[&child]));
-    assert!(!tree.can_accept(&child, true, Some(true)));
+    assert!(!tree.can_accept(&child, true, true));
 }
 
 fn admit(tree: &mut SpeculativeTree, branch: &str, action: &str) -> String {
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()), rule_name: Some("default".into()),
-        branch_id: branch.into(),
-        action_id: action.into(),
-        action_kind: ActionKind::ToolExecution,
-        parent_action_id: None,
-        name: "tool".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        timestamp_ms: 2,
-    })
-    .unwrap();
+    admit_before_action(tree, branch, action, ActionKind::ToolExecution, "tool", 2);
     tree.chances
         .values()
         .find(|chance| chance.operation_id == action)
@@ -1124,9 +1108,7 @@ fn reattached_candidate_preserves_original_authority_fork_suffix() {
         action_id: "auth-write".into(),
         action_kind: ActionKind::ToolExecution,
         name: "edit".into(),
-        arguments: json!({}),
-        semantics: Vec::new(),
-        parent_action_id: None,
+        arguments: json!({}), parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 140,
     }).unwrap();
@@ -1141,19 +1123,7 @@ fn reattached_candidate_preserves_original_authority_fork_suffix() {
         timestamp_ms: 150,
     }).unwrap();
 
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
-        rule_name: Some("default".into()),
-        branch_id: "authority".into(),
-        action_id: "op-next".into(),
-        action_kind: ActionKind::ToolExecution,
-        parent_action_id: None,
-        name: "tool".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        timestamp_ms: 200,
-    }).unwrap();
+    admit_before_action(&mut tree, "authority", "op-next", ActionKind::ToolExecution, "tool", 200);
     let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
     assert_eq!(tree.branches[&parent].chance_id.as_deref(), Some(next.as_str()));
     assert_eq!(tree.branches[&parent].env_fork_started_at_ms, Some(100));
@@ -1182,9 +1152,7 @@ fn yielded_parent_reparents_nested_child_when_unclosed_writes_empty() {
         action_id: "b1-write".into(),
         action_kind: ActionKind::ToolExecution,
         name: "edit".into(),
-        arguments: json!({}),
-        semantics: Vec::new(),
-        parent_action_id: None,
+        arguments: json!({}), parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 105,
     }).unwrap();
@@ -1206,19 +1174,7 @@ fn yielded_parent_reparents_nested_child_when_unclosed_writes_empty() {
         b1_rec.execution_state.turn_active = false;
     }
 
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
-        rule_name: Some("default".into()),
-        branch_id: "authority".into(),
-        action_id: "op-next".into(),
-        action_kind: ActionKind::ToolExecution,
-        parent_action_id: None,
-        name: "tool".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        timestamp_ms: 200,
-    }).unwrap();
+    admit_before_action(&mut tree, "authority", "op-next", ActionKind::ToolExecution, "tool", 200);
     let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
     let b2_rec = &tree.branches[&b2];
     assert_eq!(b2_rec.parent_branch_id.as_deref(), Some("authority"));
@@ -1248,9 +1204,7 @@ fn yielded_parent_carries_unclosed_writes_into_validation_and_forbids_promote() 
         action_id: "b1-priv".into(),
         action_kind: ActionKind::ToolExecution,
         name: "bash".into(),
-        arguments: json!({}),
-        semantics: Vec::new(),
-        parent_action_id: None,
+        arguments: json!({}), parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 105,
     }).unwrap();
@@ -1271,19 +1225,7 @@ fn yielded_parent_carries_unclosed_writes_into_validation_and_forbids_promote() 
         b1_rec.execution_state.turn_active = false;
     }
 
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
-        rule_name: Some("default".into()),
-        branch_id: "authority".into(),
-        action_id: "op-next".into(),
-        action_kind: ActionKind::ToolExecution,
-        parent_action_id: None,
-        name: "tool".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        timestamp_ms: 200,
-    }).unwrap();
+    admit_before_action(&mut tree, "authority", "op-next", ActionKind::ToolExecution, "tool", 200);
     let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
     let b2_rec = &tree.branches[&b2];
     assert_eq!(b2_rec.parent_branch_id.as_deref(), Some("authority"));
@@ -1315,9 +1257,7 @@ fn retired_yielded_parent_is_discarded_on_progress_while_live_yield_survives() {
         action_id: "b1-step".into(),
         action_kind: ActionKind::ToolExecution,
         name: "read".into(),
-        arguments: json!({}),
-        semantics: Vec::new(),
-        parent_action_id: None,
+        arguments: json!({}), parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 105,
     }).unwrap();
@@ -1338,19 +1278,7 @@ fn retired_yielded_parent_is_discarded_on_progress_while_live_yield_survives() {
         b1_rec.execution_state.turn_active = false;
     }
 
-    tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-        task_id: "task-1".into(),
-        policy_digest: Some("test-policy".into()),
-        rule_name: Some("default".into()),
-        branch_id: "authority".into(),
-        action_id: "op-next".into(),
-        action_kind: ActionKind::ToolExecution,
-        parent_action_id: None,
-        name: "tool".into(),
-        arguments: json!({}),
-        checkpoint: None,
-        timestamp_ms: 200,
-    }).unwrap();
+    admit_before_action(&mut tree, "authority", "op-next", ActionKind::ToolExecution, "tool", 200);
     let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
     assert!(actions.commands.iter().any(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == &b1)));
     assert_eq!(tree.branches[&b1].status, BranchStatus::Discarded);
@@ -1379,9 +1307,7 @@ fn mount_partitioned_writes_and_reads_attribute_nested_submounts_and_omit_empty_
         action_id: "act-1".into(),
         action_kind: ActionKind::ToolExecution,
         name: "bash".into(),
-        arguments: json!({"command": "cargo build"}),
-        semantics: Vec::new(),
-        parent_action_id: None,
+        arguments: json!({"command": "cargo build"}), parent_action_id: None,
         checkpoint: None,
         timestamp_ms: 10,
     }).unwrap();
@@ -1507,9 +1433,7 @@ fn ephemeral_unclosed_ancestor_writes_allow_promote_iff_descendant_reads_disjoin
             action_id: "b1-tmp".into(),
             action_kind: ActionKind::ToolExecution,
             name: "bash".into(),
-            arguments: json!({}),
-            semantics: Vec::new(),
-            parent_action_id: None,
+            arguments: json!({}), parent_action_id: None,
             checkpoint: None,
             timestamp_ms: 105,
         }).unwrap();
@@ -1540,9 +1464,7 @@ fn ephemeral_unclosed_ancestor_writes_allow_promote_iff_descendant_reads_disjoin
             action_id: "b2-read".into(),
             action_kind: ActionKind::ToolExecution,
             name: "bash".into(),
-            arguments: json!({}),
-            semantics: Vec::new(),
-            parent_action_id: None,
+            arguments: json!({}), parent_action_id: None,
             checkpoint: None,
             timestamp_ms: 125,
         }).unwrap();
@@ -1560,19 +1482,7 @@ fn ephemeral_unclosed_ancestor_writes_allow_promote_iff_descendant_reads_disjoin
             timestamp_ms: 130,
         }).unwrap();
 
-        tree.speculative_admission(AgentMessage::SpeculativeAdmissionRequest {
-            task_id: "task-1".into(),
-            policy_digest: Some("test-policy".into()),
-            rule_name: Some("default".into()),
-            branch_id: "authority".into(),
-            action_id: "op-next".into(),
-            action_kind: ActionKind::ToolExecution,
-            parent_action_id: None,
-            name: "tool".into(),
-            arguments: json!({}),
-            checkpoint: None,
-            timestamp_ms: 200,
-        }).unwrap();
+        admit_before_action(&mut tree, "authority", "op-next", ActionKind::ToolExecution, "tool", 200);
         let next = tree.chances.values().find(|c| c.operation_id == "op-next").unwrap().chance_id.clone();
         (tree, b2, next)
     };

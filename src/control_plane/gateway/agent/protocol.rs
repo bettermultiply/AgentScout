@@ -48,16 +48,6 @@ pub enum CommandStatus {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ActionSemantic {
-    Read,
-    Write,
-    Exec,
-    Other,
-    ModelInference,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ActionKind {
     ModelInference,
     ToolExecution,
@@ -399,31 +389,11 @@ pub enum AgentMessage {
         parent_action_id: Option<String>,
         name: String,
         arguments: Value,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        semantics: Vec<ActionSemantic>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<Value>,
         timestamp_ms: u64,
     },
     BeforeActionRequest(BeforeActionRequest),
-    SpeculativeAdmissionRequest {
-        task_id: String,
-        /// Omitted for an Authority model boundary that only collects Yield.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        policy_digest: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        rule_name: Option<String>,
-        branch_id: String,
-        action_id: String,
-        action_kind: ActionKind,
-        #[serde(default)]
-        parent_action_id: Option<String>,
-        name: String,
-        arguments: Value,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        checkpoint: Option<Value>,
-        timestamp_ms: u64,
-    },
     Transcript {
         branch_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

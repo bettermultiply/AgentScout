@@ -22,8 +22,8 @@ use serde_json::Value;
 use super::observation::ObservationContent;
 
 use crate::control_plane::gateway::agent::protocol::{
-    ActionKind, ActionSemantic, ActionStatus, AgentCommand, AgentMessage, BlockedReason, BranchRole,
-    CommandOperation, CommandStatus,
+    ActionKind, ActionStatus, AgentCommand, AgentMessage, BeforeActionRequest, BlockedReason,
+    BranchRole, CommandOperation, CommandStatus,
 };
 
 use crate::control_plane::policy::{Launch, LaunchMode};
@@ -31,8 +31,8 @@ use crate::control_plane::policy::{Launch, LaunchMode};
 use acceptance::{AcceptanceStage, PendingAcceptance};
 pub use acceptance::{
     AcceptanceKind, AcceptanceRequest, BranchDispositionOutcome, DispositionIntent, MatchOutcome,
-    NotifiedResult, PartialDisposition, PostPromoteFollowup, Promotion, ToolReuse,
-    ValidationOutcome, ValidationVerdict,
+    NotifiedResult, PartialDisposition, PostPromoteFollowup, ToolReuse, ValidationOutcome,
+    ValidationVerdict,
 };
 
 pub use actions::{BeforeActionOutcome, ControlActions, ControlOperation, ControlResult, MidInferenceAdmitOutcome, ToolPending};
@@ -40,13 +40,11 @@ pub use actions::{BeforeActionOutcome, ControlActions, ControlOperation, Control
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BranchStatus {
-    #[serde(alias = "created")]
     Running,
     Blocked(BlockedReason),
     Finished,
     Promoting,
     Promoted,
-    #[serde(alias = "discarding", alias = "cleaning", alias = "cleaned")]
     Discarded,
 }
 
@@ -156,8 +154,6 @@ pub struct ActionRecord {
     pub name: String,
     #[serde(default)]
     pub arguments: Option<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub semantics: Vec<ActionSemantic>,
     pub parent_action_id: Option<String>,
     #[serde(default)]
     pub started_at_ms: Option<u64>,
@@ -234,17 +230,13 @@ pub enum RuntimeExecutionState {
     Ready,
     PromotionRequested,
     Promoted,
-    #[serde(alias = "termination_requested")]
     CleanupRequested,
-    Terminated,
     Cleaned,
     Failed,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct BranchProgress {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    action_counts: Option<Box<metrics::ActionCounts>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     action_writes: Option<Box<metrics::ActionWrites>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -724,7 +716,7 @@ pub struct SpeculativeTree {
     retained_source_environments: BTreeSet<String>,
     // The Authority model request remains parked until completed candidate results are settled.
     #[serde(default)]
-    pending_model_admission: Option<(String, String, AgentMessage)>,
+    pending_model_admission: Option<(String, String, BeforeActionRequest)>,
     #[serde(default)]
     pending_tool_reuse: Option<PendingToolReuse>,
     #[serde(default)]
@@ -948,7 +940,7 @@ fn first_id() -> u64 {
 }
 
 #[cfg(test)]
-mod tests;
+pub(in crate::control_plane) mod tests;
 
 // Keep lifecycle changes and tool outcomes ordered with the observations they accompany.
 #[derive(Debug, Clone, PartialEq)]

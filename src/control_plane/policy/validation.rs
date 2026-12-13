@@ -548,7 +548,6 @@ pub(super) fn validate_data(
             ContextField::ResourceCounters
                 | ContextField::ResultFacts
                 | ContextField::SemanticFacts
-                | ContextField::ActionCounts
                 | ContextField::ActionWrites
                 | ContextField::ActionReads
                 | ContextField::ActionNetAccesses

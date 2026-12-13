@@ -369,7 +369,7 @@ impl SpeculativeTree {
     }
 
     pub fn can_promote(&self, candidate: &str, compatible: bool) -> bool {
-        self.can_accept(candidate, compatible, None)
+        self.can_accept(candidate, compatible, true)
     }
 
     fn can_promote_after_fork(&self, candidate: &BranchRecord) -> bool {
@@ -478,20 +478,15 @@ impl SpeculativeTree {
             || self.branches.values().any(|branch| branch.status == BranchStatus::Promoting)
     }
 
-    pub(super) fn can_accept(&self, candidate: &str, compatible: bool, transfer: Option<bool>) -> bool {
+    pub(super) fn can_accept(&self, candidate: &str, compatible: bool, full: bool) -> bool {
         compatible
             && !self.acceptance_busy()
             && self.branch_proposal(candidate).is_some()
             && self.branches.get(candidate).is_some_and(|branch| {
                 branch.role == BranchRole::Candidate
                     && branch.is_decidable()
-                    && match transfer {
-                        Some(full) => self.transfer_target(branch, !full).is_some(),
-                        None => self.can_promote_after_fork(branch) && !self.authority_advanced_past(branch)
-                            && self.acceptance_target(branch).is_some_and(|parent| Some(parent) == self.authority_branch_id.as_deref()),
-                    }
+                    && self.transfer_target(branch, !full).is_some()
             })
-
     }
 
     pub fn evictable_branches(&self) -> Vec<String> {

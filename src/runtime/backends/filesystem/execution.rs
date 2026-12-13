@@ -408,7 +408,7 @@ impl FilesystemBackend {
             });
             let watch_scope = if watcher.is_some() || (bpf.is_some() && record) {
                 environment
-                    .selected_mounts(&environment.scopes)?
+                    .managed_mounts()?
                     .into_iter()
                     .map(|mount| (mount.upper, mount.target))
                     .collect()
@@ -561,7 +561,7 @@ impl FilesystemBackend {
                         scope, lfd, gate.pid, move || {
                             let Some(sink) = self.fork_point_sink.lock().unwrap().clone() else { return };
                             let result = sink(context, cancel, &mut |child| {
-                                let scopes = Self::resolve_environment(&*self.lock()?, id)?.scopes;
+                                Self::resolve_environment(&*self.lock()?, id)?;
                                 self.process.freeze_with_timeout(id, std::time::Duration::from_millis(70))?;
                                 let snapshot = (|| {
                                     if cancel.is_cancelled() { return Err(BackendError::interrupted()) }
@@ -571,7 +571,7 @@ impl FilesystemBackend {
                                     if let Some(w) = watcher_ref {
                                         w.lock().map_err(error)?.rotate_write_epoch();
                                     }
-                                    self.fork(id, child, &scopes).map(|_| ())
+                                    self.fork(id, child).map(|_| ())
                                 })();
                                 if let Err(thaw) = self.process.thaw(id) {
                                     let mut failure = snapshot.err().unwrap_or_else(|| BackendError::new("failed to resume Environment"));

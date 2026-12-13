@@ -559,10 +559,8 @@ export function runtimeStateLabel(state: RuntimeExecutionState): string {
       return '已请求晋级'
     case 'promoted':
       return '环境已晋级'
-    case 'termination_requested':
-      return '已请求终止'
-    case 'terminated':
-      return '已终止'
+    case 'cleanup_requested':
+      return '已请求清理'
     case 'cleaned':
       return '已结束'
     case 'failed':

@@ -261,7 +261,7 @@ impl FilesystemBackend {
         fragment
             .mounts
             .extend(crate::runtime::launch_plan::base_mount_entries());
-        let mut mounts = environment.selected_mounts(&environment.scopes)?;
+        let mut mounts = environment.managed_mounts()?;
         // A later parent overlay would hide a child mounted first.
         mounts.sort_by_key(|mount| mount.target.components().count());
         let mut covered: BTreeSet<PathBuf> = BTreeSet::new();

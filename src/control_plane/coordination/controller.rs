@@ -6,7 +6,7 @@ use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
     AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
-    BranchDispositionOutcome, MatchOutcome, Promotion, ToolReuse, ValidationOutcome,
+    BranchDispositionOutcome, MatchOutcome, ToolReuse, ValidationOutcome,
     ValidationVerdict,
 };
 use crate::protocol::contract::{
@@ -31,7 +31,6 @@ pub(super) enum DispatchedOperation {
         environment: String,
         operation: Operation,
     },
-    LegacyPromote { environment: String, branch: String, effect: crate::protocol::contract::DomainEffectRules, commit: bool },
     Mark {
         environment: String,
         mark_id: String,
@@ -240,17 +239,8 @@ impl SpeculationCoordinator {
             ControlOperation::ResumeAcceptance(parent) => {
                 call(parent, Operation::ResumeEnvironment)
             }
-            ControlOperation::Promote(candidate, Promotion::Suspended(request)) => {
+            ControlOperation::Promote(candidate, request) => {
                 Self::prepare_accept(tree, policy, candidate, &request.kind, capabilities.effect_protection.eec)
-            }
-            ControlOperation::Promote(candidate, Promotion::Legacy(_)) => {
-                let source_environment_id = Self::environment_for(tree, candidate)?.to_owned();
-                Ok(LegacyPromote {
-                    environment: source_environment_id,
-                    branch: candidate.clone(),
-                    effect: policy.domain_effect_rules(None),
-                    commit: capabilities.effect_protection.eec && Self::promotes_to_authority(tree, candidate),
-                })
             }
             ControlOperation::Cleanup(branch) => Ok(
                 match tree
@@ -307,16 +297,6 @@ impl SpeculationCoordinator {
             } => super::execution::runtime_call(runtime, &environment, operation)
                 .map(|_| ControlResult::Completed)
                 .map_err(|error| error.to_string()),
-            LegacyPromote { environment, branch, effect, commit } => {
-                super::execution::runtime_call(runtime, &environment, Operation::AcceptEnvironment {
-                    source_environment_id: environment.clone(), full: true, part: None, target_suspended: false,
-                }).map_err(|error| error.to_string())?;
-                if commit && let Some(report) = self.commit_effects(runtime, &environment, &branch) {
-                    return Ok(ControlResult::EffectCommitFailed(report));
-                }
-                runtime.bind_effect_rules(&environment, &branch, effect).map_err(|error| error.to_string())?;
-                Ok(ControlResult::Completed)
-            }
             Mark {
                 environment,
                 mark_id,
@@ -953,7 +933,7 @@ impl SpeculationCoordinator {
                 return Ok(AcceptanceTransfer::Ineligible);
             }
             let part = part.map(PartialDisposition::runtime_selection);
-            if matches!(&part, Some(PartSelection::Results { results }) if !PartSelection::valid_results(results)) {
+            if matches!(&part, Some(PartSelection { results }) if !PartSelection::valid_results(results)) {
                 return Err("invalid part result dependencies".into());
             }
             Ok(AcceptanceTransfer::Eligible {
@@ -1041,7 +1021,7 @@ impl SpeculationCoordinator {
                         return Err("Runtime returned unapproved full acceptance".into());
                     }
                     Some(Acceptance::PartResults { results })
-                        if !matches!(&part, Some(PartSelection::Results { results: approved })
+                        if !matches!(&part, Some(PartSelection { results: approved })
                             if !results.is_empty()
                                 && results.iter().collect::<std::collections::BTreeSet<_>>().len() == results.len()
                                 && results.iter().all(|id| approved.iter().any(|result| &result.id == id))) =>
@@ -1609,7 +1589,7 @@ impl SpeculationCoordinator {
             .active_context_fields(Decision::Match, rule_name)
             .contains(&crate::control_plane::policy::ContextField::ActionFreshness);
         let freshness_inputs = if want_freshness {
-            let candidate_results = super::context::extract_candidate_results(tree, candidate_id, parent);
+            let candidate_results = super::context::extract_candidate_results(tree, candidate_id);
             let inputs = build_freshness_inputs(
                 branch,
                 &candidate_results,
@@ -1853,7 +1833,7 @@ impl SpeculationCoordinator {
                 "is_finished": tree.is_candidate_finished(branch),
                 "yielded": branch.yielded,
                 "candidate": candidate_facts,
-                "candidate_results": super::context::extract_candidate_results(tree, candidate_id, parent),
+                "candidate_results": super::context::extract_candidate_results(tree, candidate_id),
                 "usage": branch.usage_totals,
                 "action_writer_conflicts": action_writer_conflicts,
             });
@@ -2086,7 +2066,7 @@ impl SpeculationCoordinator {
                     if p.reuse.is_some() || p.results.iter().any(|r| !r.files.is_empty()) => 2,
                 DispositionIntent::Salvage(_) | DispositionIntent::Yield(_) => 3,
                 DispositionIntent::Wait => 4,
-                DispositionIntent::Discard | DispositionIntent::LegacyPromote { .. } => 5,
+                DispositionIntent::Discard => 5,
             }
         };
         let mut order: Vec<usize> = (0..resolved.len()).collect();
@@ -2229,7 +2209,6 @@ fn completed_rounds(tree: &SpeculativeTree, branch: &str) -> usize {
 pub(super) fn candidate_results(
     tree: &SpeculativeTree,
     candidate_id: &str,
-    candidate_execution: &[Value],
 ) -> Vec<Value> {
     let mut completed: Vec<_> = tree
         .branches
@@ -2243,9 +2222,7 @@ pub(super) fn candidate_results(
         })
         .collect();
     completed.sort_by(|a, b| (a.timestamp_ms, &a.action_id).cmp(&(b.timestamp_ms, &b.action_id)));
-    let legacy_transcript = !completed.iter().any(|fact| fact.action_kind == ActionKind::ModelInference
-        && fact.result.as_ref().is_some_and(|result| result.get("content").is_some()));
-    let mut candidate_results: Vec<_> = completed
+    completed
         .into_iter()
         .map(|fact| {
             let result = fact.result.as_ref().unwrap_or(&Value::Null);
@@ -2270,17 +2247,7 @@ pub(super) fn candidate_results(
             }
             entry
         })
-        .collect();
-    if legacy_transcript {
-        candidate_results.extend(candidate_execution
-            .iter()
-            .filter(|entry| entry["role"] == "assistant" && entry["stopReason"] == "stop")
-            .map(|entry| json!({
-                "result": entry["content"],
-                "output_text": crate::control_plane::extract_output_text(&entry["content"]),
-            })));
-    }
-    candidate_results
+        .collect()
 }
 
 fn result_metadata(
@@ -2440,7 +2407,7 @@ pub(super) fn candidate_summary(tree: &SpeculativeTree, branch: &crate::control_
 
 pub(super) fn dispose_authority_history(tree: &SpeculativeTree, parent: &str, max_entries: usize) -> (Vec<Value>, Vec<Value>) {
     let mut history = branch_history(tree, parent, "", max_entries);
-    let mut observations = candidate_results(tree, parent, &[]);
+    let mut observations = candidate_results(tree, parent);
     let observed_ids: HashSet<_> = observations.iter()
         .filter_map(|entry| entry["action_id"].as_str())
         .collect();

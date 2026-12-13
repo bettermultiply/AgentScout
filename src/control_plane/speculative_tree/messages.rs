@@ -59,7 +59,6 @@ impl SpeculativeTree {
                 name,
                 parent_action_id,
                 arguments,
-                semantics,
                 timestamp_ms,
                 ..
             } => self.handle_action_started(
@@ -70,7 +69,6 @@ impl SpeculativeTree {
                 name,
                 parent_action_id,
                 arguments,
-                semantics,
                 timestamp_ms,
             ),
             AgentMessage::ActionProgress {
@@ -143,9 +141,8 @@ impl SpeculativeTree {
                 started_at_ms,
                 finished_at_ms,
             ),
-            AgentMessage::BeforeActionRequest(_)
-            | AgentMessage::SpeculativeAdmissionRequest { .. } => Err(invalid_input(
-                "speculative admission must be handled by the coordinator",
+            AgentMessage::BeforeActionRequest(_) => Err(invalid_input(
+                "before_action request must be handled by the coordinator",
             )),
             AgentMessage::BranchReleased { branch_id } => self.handle_branch_released(&branch_id),
             AgentMessage::AgentSessionReleased { branch_id } => {
@@ -390,7 +387,6 @@ impl SpeculativeTree {
             .get(&action_id)
             .and_then(|action| action.started_at_ms);
         use crate::control_plane::policy::PolicyMetric;
-        let count = self.metrics.contains(&PolicyMetric::ActionCounts);
         let writes = self.metrics.contains(&PolicyMetric::ActionWrites);
         let reads = self.metrics.contains(&PolicyMetric::ActionReads);
         let net = self.metrics.contains(&PolicyMetric::ActionNetAccesses);
@@ -444,10 +440,6 @@ impl SpeculativeTree {
         if let Some(action) = branch.active_actions.get(&action_id) {
             use serde_json::json;
             let progress = &mut branch.progress;
-            if count {
-                progress.action_counts.get_or_insert_with(Default::default)
-                    .record(action_kind, &action.semantics);
-            }
             if let Some((mounts, workspace)) = &io_mounts {
                 let resolver = metrics::MountResolver::new(mounts, workspace);
                 if writes {
@@ -780,7 +772,6 @@ impl SpeculativeTree {
         name: String,
         parent_action_id: Option<String>,
         arguments: Value,
-        semantics: Vec<ActionSemantic>,
         timestamp_ms: u64,
     ) -> io::Result<Vec<AgentCommand>> {
         if task_id != self.execution_id {
@@ -795,7 +786,7 @@ impl SpeculativeTree {
             }
         }
         let result = self.register_action(branch_id, action_id, ActionRecord {
-            action_kind, name, parent_action_id, arguments: Some(arguments), semantics, started_at_ms: Some(timestamp_ms), progress: None,
+            action_kind, name, parent_action_id, arguments: Some(arguments), started_at_ms: Some(timestamp_ms), progress: None,
         });
         if result.is_ok() {
             let chance_admitted = self
@@ -1186,19 +1177,6 @@ impl SpeculativeTree {
                 }
                 Ok(commands)
             }
-            (CommandOperation::Promote, CommandStatus::Applied)
-                if branch_status == BranchStatus::Promoting =>
-            {
-                self.apply_promote(branch_id)
-            }
-            (CommandOperation::Promote, _) if branch_status == BranchStatus::Promoting => self
-                .apply_promote_failure(
-                    branch_id,
-                    &format!(
-                        "Agent promotion {status:?}: {}",
-                        reason.unwrap_or("no reason reported")
-                    ),
-                ),
             (CommandOperation::Discard, CommandStatus::Applied)
                 if branch_status == BranchStatus::Discarded =>
             {
@@ -1470,17 +1448,6 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    fn apply_promote_failure(
-        &mut self,
-        branch_id: &str,
-        reason: &str,
-    ) -> io::Result<Vec<AgentCommand>> {
-        self.pending_post_promote.remove(branch_id);
-        self.change_status(branch_id, BranchStatus::Discarded, reason)?;
-        self.settle_branch_chance(branch_id, reason)?;
-        Ok(vec![self.make_discard_command(branch_id)?])
-    }
-
     fn apply_discard(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         self.branch_mut(branch_id)?.execution_state.agent = AgentExecutionState::Stopped;
         self.branch_mut(branch_id)?.execution_state.turn_active = false;
@@ -1497,25 +1464,5 @@ impl SpeculativeTree {
             .retain(|_, command| command.branch_id != branch_id);
         self.refresh_cleanup(branch_id)?;
         Ok(vec![])
-    }
-
-    pub(crate) fn finish_runtime_promotion(
-        &mut self,
-        candidate: &str,
-        success: bool,
-        notification: Option<String>,
-    ) -> io::Result<Vec<AgentCommand>> {
-        if success {
-            Ok(vec![self.make_promote_command(candidate, notification, false)?])
-        } else {
-            self.pending_post_promote.remove(candidate);
-            self.change_status(
-                candidate,
-                BranchStatus::Discarded,
-                "Runtime promotion failed",
-            )?;
-            self.settle_branch_chance(candidate, "Runtime promotion failed")?;
-            Ok(vec![self.make_discard_command(candidate)?])
-        }
     }
 }

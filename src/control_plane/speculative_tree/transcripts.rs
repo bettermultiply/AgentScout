@@ -4,14 +4,14 @@ use super::*;
 struct Transcript {
     #[serde(skip_serializing_if = "Option::is_none")]
     inherited: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    fork_len: Option<usize>,
+    #[serde(default)]
+    fork_len: usize,
     entries: Vec<Value>,
 }
 
 impl Transcript {
     fn inherited_len(&self) -> usize {
-        self.inherited.as_ref().and(self.fork_len).unwrap_or(0)
+        if self.inherited.is_some() { self.fork_len } else { 0 }
     }
 
     fn len(&self) -> usize {
@@ -30,7 +30,7 @@ impl Transcripts {
             branch.into(),
             Transcript {
                 inherited: (len > 0).then(|| parent.into()),
-                fork_len: Some(len),
+                fork_len: len,
                 entries: Vec::new(),
             },
         );
@@ -111,25 +111,12 @@ impl SpeculativeTree {
             .take(max_entries)
     }
 
-    pub(crate) fn transcript_delta(&self, branch: &str, parent: Option<&str>) -> &[Value] {
+    #[cfg(test)]
+    pub(crate) fn transcript_delta(&self, branch: &str) -> &[Value] {
         let Some(history) = self.transcripts.0.get(branch) else {
             return &[];
         };
-        let start = match history.fork_len {
-            _ if history.inherited.is_some() => 0,
-            Some(fork_len) => fork_len,
-            // Preserve the old comparison for flat checkpoints without a fork boundary.
-            None => history
-                .entries
-                .iter()
-                .zip(
-                    parent
-                        .into_iter()
-                        .flat_map(|id| self.transcripts.history(id)),
-                )
-                .take_while(|(entry, parent_entry)| entry == parent_entry)
-                .count(),
-        };
+        let start = if history.inherited.is_some() { 0 } else { history.fork_len };
         &history.entries[start..]
     }
 }
@@ -201,7 +188,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            tree.transcript_delta(&child, None),
+            tree.transcript_delta(&child),
             [json!("child entry"), json!("late child")]
         );
     }

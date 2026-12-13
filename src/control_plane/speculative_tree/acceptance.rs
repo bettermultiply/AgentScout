@@ -41,7 +41,7 @@ impl PartialDisposition {
     }
 
     pub fn runtime_selection(&self) -> PartSelection {
-        PartSelection::Results {
+        PartSelection {
             results: self.results.iter().map(|result| PartResult {
                 id: result.id.clone(),
                 files: result.files.clone(),
@@ -134,7 +134,6 @@ pub enum DispositionIntent {
     Yield(PartialDisposition),
     Wait,
     Discard,
-    LegacyPromote { notification: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,12 +159,6 @@ pub struct AcceptanceRequest {
     pub(super) previous_status: BranchStatus,
     pub(super) keep_candidate: bool,
     pub(super) record: ValidationRecord,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Promotion {
-    Legacy(Box<ValidationRecord>),
-    Suspended(Box<AcceptanceRequest>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

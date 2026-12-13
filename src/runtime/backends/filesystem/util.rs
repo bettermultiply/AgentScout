@@ -5,21 +5,10 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::layer::View;
-use crate::protocol::contract::PathScope;
 use crate::runtime::backend::BackendError;
 
 pub(super) fn error(value: impl std::fmt::Display) -> BackendError {
     BackendError::new(value.to_string())
-}
-
-pub(super) fn normalize_scopes(scope: &[PathScope]) -> Result<Vec<PathScope>, BackendError> {
-    let mut scopes = Vec::new();
-    for value in scope {
-        if !scopes.contains(value) {
-            scopes.push(*value);
-        }
-    }
-    Ok(scopes)
 }
 
 pub(super) fn validate_component(id: &str) -> Result<(), BackendError> {

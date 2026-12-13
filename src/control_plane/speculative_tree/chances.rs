@@ -450,13 +450,6 @@ impl SpeculativeTree {
         Ok(())
     }
 
-    pub(super) fn settle_branch_chance(&mut self, branch_id: &str, text: &str) -> io::Result<()> {
-        if let Some(chance_id) = self.branch(branch_id)?.chance_id.clone() {
-            self.settle_discarded_chance(&chance_id, DiscardedReason::Failed, text)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn record_validation(
         &mut self,
         chance_id: &str,

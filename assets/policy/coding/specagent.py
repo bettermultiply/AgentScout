@@ -197,15 +197,18 @@ def verify_extent(
                 mutation = completed[index]
                 if _mutation(mutation, workspace):
                     verified = any(
-                        _started_after(entry, mutation.get('timestamp_ms'))
+                        _started_after(entry.started_at_ms, mutation.timestamp_ms)
                         and is_verification_entry(entry)
-                        and workspace_verification((entry.get('arguments') or {}).get('command'), workspace)
-                        and verification_outcome((entry.get('arguments') or {}).get('command'), entry.get('result') or entry) == 0
+                        and workspace_verification(entry.arguments.get('command'), workspace)
+                        and verification_outcome(
+                            entry.arguments.get('command'),
+                            entry.result if isinstance(entry.result, Mapping) and entry.result else {'exit_code': entry.exit_code, 'content': entry.output_text},
+                        ) == 0
                         for entry in completed[index + 1:]
                     )
                     return ap.Extent.STOP if verified else ap.Extent.CONTINUE
             return ap.Extent.STOP
-    if completed and should_stop_degraded(completed, dict(semantic_facts.next_action or {}))[0]:
+    if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
         return ap.Extent.STOP
     return ap.Extent.CONTINUE
 

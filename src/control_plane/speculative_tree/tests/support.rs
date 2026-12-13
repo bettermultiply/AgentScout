@@ -49,19 +49,73 @@ pub(super) fn complete_match_and_dispose(
     tree.complete_work(dispose_id, Ok(single_dispose(candidate, outcome))).unwrap()
 }
 
+pub(in crate::control_plane) fn admit_request(tree: &mut SpeculativeTree, request: BeforeActionRequest) {
+    let actions = tree.before_action(request).unwrap();
+    if let Some((eval_id, _)) = actions.operations.first() {
+        tree.complete_work(
+            *eval_id,
+            Ok(ControlResult::BeforeAction(BeforeActionOutcome::Admit { rule_name: "default".into() })),
+        ).unwrap();
+    }
+}
+
+pub(in crate::control_plane) fn advance_to_runtime_promote(
+    tree: &mut SpeculativeTree,
+    candidate: &str,
+    commands: &[AgentCommand],
+) -> u64 {
+    let capabilities = crate::protocol::contract::RuntimeCapabilities::default();
+    let ack = |tree: &mut SpeculativeTree, cmds: &[AgentCommand], suspended: bool| {
+        let (command_id, generation) = cmds.iter().find_map(|cmd| match cmd {
+            AgentCommand::PrepareAcceptance { branch_id, command_id, generation, target_suspended, .. }
+                if branch_id == candidate && *target_suspended == suspended => Some((command_id.clone(), *generation)),
+            _ => None,
+        }).expect("expected PrepareAcceptance command");
+        tree.handle_message(AgentMessage::CommandResult {
+            branch_id: candidate.to_owned(), command_id, generation, operation_id: None,
+            operation: CommandOperation::PrepareAcceptance, status: CommandStatus::Applied, reason: None,
+        }).unwrap();
+    };
+    ack(tree, commands, false);
+    let suspend_op = tree.progress(&capabilities).unwrap().operations.into_iter().find_map(|(id, op)| {
+        matches!(op, ControlOperation::SuspendAcceptance(ref b) if b == candidate).then_some(id)
+    }).expect("Parking receipt must schedule SuspendAcceptance");
+    let step2 = tree.complete_work(suspend_op, Ok(ControlResult::Completed)).unwrap();
+    ack(tree, &step2.commands, true);
+    tree.progress(&capabilities).unwrap().operations.into_iter().find_map(|(id, op)| {
+        matches!(op, ControlOperation::Promote(ref b, _) if b == candidate).then_some(id)
+    }).expect("Preparing receipt must schedule ControlOperation::Promote")
+}
+
 pub(super) fn request_promotion(tree: &mut SpeculativeTree, candidate: &str) -> AgentCommand {
     let actions = complete_match_and_dispose(tree, candidate, "compatible", ValidationOutcome {
         compatible: true,
         verdict: "compatible".into(),
         policy_error: None,
         validated_at_ms: None, validation_duration_ms: None,
-        intent: DispositionIntent::LegacyPromote { notification: None },
+        intent: DispositionIntent::Promote { notification: None },
         audit: None,
     });
-    let promotion = actions.operations.iter().find_map(|(id, operation)| {
-        matches!(operation, ControlOperation::Promote(branch, _) if branch == candidate).then_some(*id)
-    }).expect("validation must request Runtime promotion");
-    tree.complete_work(promotion, Ok(ControlResult::Completed)).unwrap().commands.into_iter()
+    if tree.branches[candidate].environment_id.is_none() {
+        return actions.commands.into_iter()
+            .find(|command| matches!(command, AgentCommand::Promote { branch_id, .. } if branch_id == candidate))
+            .expect("unbound promotion must request Agent promotion");
+    }
+    let parent_id = tree.branches[candidate].parent_branch_id.as_deref().unwrap();
+    let parent_env = tree.branches[parent_id].environment_id().unwrap_or("environment-parent").to_owned();
+    let promotion = advance_to_runtime_promote(tree, candidate, &actions.commands);
+    tree.complete_work(
+        promotion,
+        Ok(ControlResult::Acceptance(
+            Some(crate::protocol::contract::Acceptance::Full),
+            Some(crate::protocol::contract::ExecutionAccess {
+                environment_id: parent_env,
+                transport: "unix".into(),
+                address: "/tmp/fake.sock".into(),
+            }),
+            None,
+        )),
+    ).unwrap().commands.into_iter()
         .find(|command| matches!(command, AgentCommand::Promote { branch_id, .. } if branch_id == candidate))
         .expect("Runtime receipt must request Agent promotion")
 }

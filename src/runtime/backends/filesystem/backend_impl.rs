@@ -178,7 +178,6 @@ impl Backend for FilesystemBackend {
             ));
         }
         let root = self.paths(id);
-        let scopes = vec![PathScope::Workspace, PathScope::Tmp];
         {
             let state = self.environment()?;
             if state.environments.contains_key(id) {
@@ -232,7 +231,6 @@ impl Backend for FilesystemBackend {
             snapshot_id: Self::snapshot_id_for_child(id),
             parent_snapshot_id: None,
             base_snapshot_id: None,
-            scopes,
             mounts,
             marks: BTreeMap::new(),
             workspace_root: None,
@@ -259,12 +257,8 @@ impl Backend for FilesystemBackend {
         child: &str,
     ) -> Result<(), BackendError> {
         let Some(mark_id) = context.base_mark_id.as_deref() else {
-            let scopes = {
-                let state = self.environment()?;
-                Self::resolve_environment(&state, parent)?.scopes
-            };
             return self
-                .with_quiesced_writers(parent, || self.fork(parent, child, &scopes))
+                .with_quiesced_writers(parent, || self.fork(parent, child))
                 .map(|_| ());
         };
         self.fork_from_base(parent, child, mark_id)
@@ -410,7 +404,7 @@ impl Backend for FilesystemBackend {
             return Ok(record.result.confirmation.metadata_durable);
         }
         let result = self.with_quiesced_writers(&context.environment_id, || {
-            self.mark(&context.environment_id, mark_id, &[])
+            self.mark(&context.environment_id, mark_id)
         });
         match result {
             Ok(result) => {
@@ -447,7 +441,7 @@ impl Backend for FilesystemBackend {
             .and_then(|environment| environment.marks.get(mark_id))
             .cloned();
         if let Some(snapshot) = snapshot {
-            self.discard(&snapshot, &[])?;
+            self.discard(&snapshot)?;
         }
         Ok(())
     }

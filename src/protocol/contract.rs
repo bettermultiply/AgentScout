@@ -256,17 +256,10 @@ pub enum Operation {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PathScope {
-    Workspace,
-    Tmp,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum PartSelection {
-    Results { results: Vec<PartResult> },
+#[serde(deny_unknown_fields)]
+pub struct PartSelection {
+    pub results: Vec<PartResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -282,9 +275,7 @@ impl PartSelection {
     }
 
     pub fn results_only(&self) -> bool {
-        match self {
-            Self::Results { results } => results.iter().all(|result| result.files.is_empty()),
-        }
+        self.results.iter().all(|result| result.files.is_empty())
     }
 
     pub fn valid_results(results: &[PartResult]) -> bool {
@@ -302,11 +293,9 @@ impl PartSelection {
     }
 
     pub fn results_only_receipt(&self) -> Acceptance {
-        match self {
-            Self::Results { results } => Acceptance::PartResults {
-                results: results.iter().filter(|result| result.files.is_empty())
-                    .map(|result| result.id.clone()).collect(),
-            },
+        Acceptance::PartResults {
+            results: self.results.iter().filter(|result| result.files.is_empty())
+                .map(|result| result.id.clone()).collect(),
         }
     }
 }

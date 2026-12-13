@@ -5,9 +5,7 @@ impl FilesystemBackend {
         &self,
         snapshot: &str,
         mark_id: &str,
-        scope: &[PathScope],
     ) -> Result<FilesystemResult, BackendError> {
-        let scopes = normalize_scopes(scope)?;
         let mut profile = Profile::new("mark");
         let (environment, existing, existing_snapshot) = profile.run("resolve", || {
             let state = self.lock()?;
@@ -46,7 +44,7 @@ impl FilesystemBackend {
             )));
         }
 
-        let selected = profile.run("scan", || environment.selected_mounts(&scopes))?;
+        let selected = profile.run("scan", || environment.managed_mounts())?;
         let produced = profile.run("plan", || self.fork_producers(&selected));
         let mut updated = environment.clone();
         let can_rotate = self.mechanism == FilesystemMechanism::Overlay

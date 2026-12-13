@@ -160,8 +160,8 @@ fn materialize_changes_unreadable_directory_mode_and_retries_without_following_s
     fs::write(package.join("nodes.json"), r#"{"restricted":{"kind":"directory","mode":493,"subtree":false},"zlink":{"kind":"directory","mode":493,"subtree":false}}"#).unwrap();
     fs::write(package.join("root.json"), r#"{"mode":493}"#).unwrap();
     fs::write(
-        package.join("receipts.json"),
-        r#"{"paths":["zlink"],"modes":[],"published":false}"#,
+        package.join("receipts.jsonl"),
+        "[\"path\",\"zlink\"]\n",
     )
     .unwrap();
     assert!(super::super::materialize::publish(&host, &package).is_err(),
@@ -266,7 +266,7 @@ fn candidate_continues_after_parent_cleanup_and_publishes_without_old_delta_repl
     backend.establish(&BackendContext::new("parent")).unwrap();
     let run = |id, script| assert!(run_in_environment(&backend, id, &workspace, script));
     run("parent", "echo inherited > a");
-    backend.fork("parent", "candidate", &[]).unwrap();
+    backend.fork("parent", "candidate").unwrap();
     run("candidate", "echo candidate > b");
     backend.terminate(&BackendContext::new("parent")).unwrap();
     backend.cleanup(&BackendContext::new("parent")).unwrap();

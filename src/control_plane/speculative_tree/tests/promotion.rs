@@ -124,7 +124,7 @@ fn failed_promotion_discards_without_switching_authority() {
         } => (command_id, generation),
         _ => unreachable!(),
     };
-    let commands = tree
+    let err = tree
         .handle_message(AgentMessage::CommandResult {
             command_id,
             branch_id: candidate.clone(),
@@ -134,12 +134,8 @@ fn failed_promotion_discards_without_switching_authority() {
             generation,
             reason: Some("failed".into()),
         })
-        .unwrap();
-    assert!(
-        commands
-            .iter()
-            .any(|command| matches!(command, AgentCommand::Discard { .. }))
-    );
+        .unwrap_err();
+    assert!(err.to_string().contains("Agent could not apply committed Runtime acceptance"));
     assert_eq!(tree.authority_branch_id.as_deref(), Some("parent"));
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
 }
@@ -207,7 +203,7 @@ fn late_promote_result_after_failed_promotion_is_ignored() {
         reason: "429".into(),
     })
     .unwrap();
-    tree.handle_message(AgentMessage::CommandResult {
+    let err = tree.handle_message(AgentMessage::CommandResult {
         command_id: command_id.clone(),
         branch_id: candidate.clone(),
         operation_id: None,
@@ -216,7 +212,8 @@ fn late_promote_result_after_failed_promotion_is_ignored() {
         generation,
         reason: Some("promote rejected".into()),
     })
-    .unwrap();
+    .unwrap_err();
+    assert!(err.to_string().contains("Agent could not apply committed Runtime acceptance"));
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
     assert_eq!(tree.authority_branch_id.as_deref(), Some("parent"));
 
@@ -250,8 +247,7 @@ fn candidate_completion_only_marks_readiness_and_cleanup_failure_is_not_cleaned(
         action_kind: ActionKind::ModelInference,
         parent_action_id: None,
         name: "model".into(),
-        arguments: Value::Null, semantics: Vec::new(),
-        checkpoint: None,
+        arguments: Value::Null, checkpoint: None,
         timestamp_ms: 0,
     })
     .unwrap();

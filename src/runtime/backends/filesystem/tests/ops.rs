@@ -16,7 +16,7 @@ fn branch_from_mark_uses_immutable_layers_and_keeps_the_base_live() {
     let parent_file = upper_at(&backend, "root", &base.join("a.txt"));
     fs::create_dir_all(parent_file.parent().unwrap()).unwrap();
     fs::write(&parent_file, "before").unwrap();
-    let mark = backend.mark("root", "chance-1", &[]).unwrap().snapshot_id.unwrap();
+    let mark = backend.mark("root", "chance-1").unwrap().snapshot_id.unwrap();
     fs::write(&parent_file, "after").unwrap();
     backend.fork_from_base("root", "marked", "chance-1").unwrap();
     backend.fork_from_base("root", "initial", "initial").unwrap();
@@ -64,7 +64,7 @@ fn full_accept_replays_small_writes_and_compacts_large_write_layers() {
 
     for round in 0..=ACCEPT_LOWER_DEPTH + 1 {
         let child = format!("child-{round}");
-        backend.mark("authority", &child, &[]).unwrap();
+        backend.mark("authority", &child).unwrap();
         backend.fork_from_base("authority", &child, &child).unwrap();
         backend.release_mark(&authority, &child).unwrap();
         let file_count = if round == 0 || round > ACCEPT_LOWER_DEPTH { 1 } else { ACCEPT_FILES };
@@ -90,12 +90,12 @@ fn full_accept_replays_small_writes_and_compacts_large_write_layers() {
         }
         if round == ACCEPT_LOWER_DEPTH {
             before_compaction = current.lower;
-            backend.mark("authority", "observer", &[]).unwrap();
+            backend.mark("authority", "observer").unwrap();
             backend.fork_from_base("authority", "observer", "observer").unwrap();
             backend.release_mark(&authority, "observer").unwrap();
         }
         backend.terminate(&BackendContext::new(&child)).unwrap();
-        backend.discard(&child, &[]).unwrap();
+        backend.discard(&child).unwrap();
     }
     let observer = mount_for(&backend, "observer", &keep);
     assert!(observer.lower.starts_with(&before_compaction));
@@ -176,7 +176,7 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
     let parent_dir = upper_at(&backend, "root", &base.join("xattr-dir"));
     fs::create_dir_all(&parent_dir).unwrap();
     set_test_xattr(&parent_dir, "user.overlay.opaque", b"y");
-    backend.fork("root", "child", &[]).unwrap();
+    backend.fork("root", "child").unwrap();
     let child_dir = upper_at(&backend, "child", &base.join("xattr-dir"));
     assert!(
         get_xattr(&child_dir, "user.overlay.opaque").is_some(),
@@ -213,7 +213,7 @@ fn btrfs_snapshot_copy_fork_is_end_to_end() {
     wait_until(|| parent_upper.join("late.txt").exists());
     let child_root = backend.paths("child");
     backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[]).unwrap();
+    backend.discard("child").unwrap();
     wait_until(|| !child_root.exists());
     assert!(!child_root.exists(), "discard left btrfs child subvolumes");
     let trash = root.path().join("state/trash");
@@ -243,14 +243,14 @@ fn partial_accept_checks_all_files_in_an_action_before_replay() {
     let shared = PathBuf::from("/tmp/ascout-result-conflict.txt");
     backend.lock().unwrap().environments.get_mut("root").unwrap().workspace_root = Some(workspace.clone());
     write_upper(&backend, "root", &old, "old");
-    backend.fork("root", "child", &[]).unwrap();
+    backend.fork("root", "child").unwrap();
     write_upper(&backend, "child", &report, "report");
     write_upper(&backend, "child", &shared, "child change");
     write_upper(&backend, "root", &shared, "authority change");
     backend.suspend(&BackendContext::new("root")).unwrap();
 
     let target = BackendContext::new("root");
-    let selection = PartSelection::Results { results: vec![PartResult {
+    let selection = PartSelection { results: vec![PartResult {
         id: "report".into(),
         files: vec![report.display().to_string(), shared.display().to_string()],
     }] };
@@ -288,7 +288,7 @@ fn full_accept_overwrites_candidate_delta_and_preserves_target_only_paths() {
     backend.establish(&BackendContext::new("root")).unwrap();
     write_upper(&backend, "root", &workspace.join("shared"), "base");
     write_upper(&backend, "root", &workspace.join(".pytest-work/base"), "base");
-    backend.fork("root", "child", &[]).unwrap();
+    backend.fork("root", "child").unwrap();
     write_upper(&backend, "root", &workspace.join("shared"), "authority version");
     write_upper(&backend, "root", &workspace.join(".pytest-work/old"), "old");
     write_upper(&backend, "root", &workspace.join("authority-only"), "keep");
@@ -297,11 +297,7 @@ fn full_accept_overwrites_candidate_delta_and_preserves_target_only_paths() {
     set_test_xattr(&upper_at(&backend, "child", &workspace.join(".pytest-work")), "user.overlay.opaque", b"y");
     backend.suspend(&BackendContext::new("root")).unwrap();
     let base = FilesystemBackend::base_snapshot_id_for_child("child");
-    let partial = backend.accept(&base, "child", "root", &[PathScope::Workspace], None, None).unwrap();
-    assert!(!partial.confirmation.published);
-    assert!(partial.conflicts.iter().any(|c| c.path.ends_with("/shared")));
-    assert!(partial.conflicts.iter().any(|c| c.kind == "opaque_replace" && c.path.ends_with("/.pytest-work")));
-    let full = backend.accept(&base, "child", "root", &[], None, None).unwrap();
+    let full = backend.accept(&base, "child", "root", None, None).unwrap();
     assert!(full.confirmation.published);
     let target = |path: &str| upper_at(&backend, "root", &workspace.join(path));
     assert_eq!(fs::read(target("shared")).unwrap(), b"candidate");
@@ -373,7 +369,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
     write_upper(&backend, "root", &workspace.join("parent.txt"), "parent");
 
     let fork = backend
-        .fork("root", "child", &[PathScope::Workspace])
+        .fork("root", "child")
         .unwrap();
     assert!(fork.confirmation.snapshot_created);
     assert!(fork.confirmation.metadata_durable);
@@ -382,17 +378,17 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
     write_upper(&backend, "child", &workspace.join("child.txt"), "child");
 
     if expect_btrfs {
-        let diff = backend.diff(&base, "child", &[PathScope::Workspace]);
+        let diff = backend.diff(&base, "child");
         assert!(
             diff.is_err(),
             "btrfs diff must fail explicitly without generation privileges"
         );
         assert!(diff.unwrap_err().message.contains("btrfs incremental diff"));
-        let accept = backend.accept(&base, "child", "root", &[PathScope::Workspace], None, None);
+        let accept = backend.accept(&base, "child", "root", None, None);
         assert!(accept.is_err());
     } else {
         let diff = backend
-            .diff(&base, "child", &[PathScope::Workspace])
+            .diff(&base, "child")
             .unwrap();
         assert!(diff.confirmation.metadata_durable);
         let document: DiffDocument =
@@ -406,7 +402,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
         );
 
         let mark = backend
-            .mark("child", "before-more", &[PathScope::Workspace])
+            .mark("child", "before-more")
             .unwrap();
         assert!(mark.confirmation.snapshot_created);
         write_upper(
@@ -419,7 +415,6 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
             .diff(
                 mark.snapshot_id.as_deref().unwrap(),
                 "child",
-                &[PathScope::Workspace],
             )
             .unwrap();
         let mark_document: DiffDocument =
@@ -470,7 +465,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
         write_upper(&backend, "root", &conflicting_path, "authority wins");
         let target = BackendContext::new("root");
         let rejected = backend
-            .accept_environment_state(&target, "child", false, Some(&crate::protocol::contract::PartSelection::Results {
+            .accept_environment_state(&target, "child", false, Some(&crate::protocol::contract::PartSelection {
                 results: vec![crate::protocol::contract::PartResult {
                     id: "selected".into(), files: vec![conflicting_path.display().to_string()],
                 }],
@@ -485,7 +480,7 @@ fn round_trip(root: ScratchDir, expect_btrfs: bool) {
     }
 
     backend.terminate(&BackendContext::new("child")).unwrap();
-    let discard = backend.discard("child", &[PathScope::Workspace]).unwrap();
+    let discard = backend.discard("child").unwrap();
     assert!(discard.confirmation.refs_released);
     assert!(discard.confirmation.gc_eligible);
     assert!(backend.state("child").is_none());
@@ -509,7 +504,7 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
     let backend = new_overlay_backend(root.path());
     backend.establish(&BackendContext::new("root")).unwrap();
     backend
-        .fork("root", "child", &[PathScope::Workspace])
+        .fork("root", "child")
         .unwrap();
 
     assert!(run_in_environment(&backend, "child", &base, "rm -f x"));
@@ -520,7 +515,7 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
 
     let base_snapshot = FilesystemBackend::base_snapshot_id_for_child("child");
     let diff = backend
-        .diff(&base_snapshot, "child", &[PathScope::Workspace])
+        .diff(&base_snapshot, "child")
         .unwrap();
     let document: DiffDocument =
         serde_json::from_slice(&fs::read(diff.diff_ref.unwrap()).unwrap()).unwrap();
@@ -538,7 +533,6 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
             &base_snapshot,
             "child",
             "root",
-            &[PathScope::Workspace],
             None,
             None,
         )
@@ -552,7 +546,7 @@ fn real_overlay_whiteout_survives_fork_diff_and_accept() {
     assert_eq!(fs::read(base.join("x")).unwrap(), b"base");
 
     backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[PathScope::Workspace]).unwrap();
+    backend.discard("child").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
     wait_until(|| trash_is_empty(&root.path().join("trash")));
@@ -593,7 +587,7 @@ fn btrfs_mount_copy_up_rename_stays_within_subvolume() {
             backend.lock()?.environments["root"].mounts.len(),
             targets.len()
         );
-        backend.fork("root", "empty", &[])?;
+        backend.fork("root", "empty")?;
         let empty_mounts = backend.lock()?.environments["empty"].mounts.clone();
         for mount in empty_mounts.values() {
             assert!(upper_is_empty(&mount.upper));
@@ -623,7 +617,7 @@ fn btrfs_mount_copy_up_rename_stays_within_subvolume() {
                 )?;
             }
             backend.config.fork_flatten_entry_limit = limit;
-            backend.fork(parent, child, &[])?;
+            backend.fork(parent, child)?;
             let mounts = backend.lock()?.environments[child].mounts.clone();
             for mount in mounts.values() {
                 assert_eq!(upper_is_empty(&mount.upper), limit == 0);
@@ -635,7 +629,7 @@ fn btrfs_mount_copy_up_rename_stays_within_subvolume() {
             fs::write(mount.work.join("copy-up"), b"last").map_err(error)?;
             fs::rename(mount.work.join("copy-up"), mount.upper.join("keep")).map_err(error)?;
         }
-        backend.mark("flatten", "rename-domain", &[])?;
+        backend.mark("flatten", "rename-domain")?;
         Ok(())
     })();
     let cleanup = remove_path(
@@ -655,7 +649,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
     let backend = new_overlay_backend(root.path());
     backend.establish(&BackendContext::new("root")).unwrap();
     backend
-        .fork("root", "child", &[PathScope::Workspace])
+        .fork("root", "child")
         .unwrap();
     assert!(run_in_environment(&backend, "child", &base, "rm -f x; printf candidate > zz"));
     let base_snapshot = FilesystemBackend::base_snapshot_id_for_child("child");
@@ -691,7 +685,6 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
             &base_snapshot,
             "child",
             "root",
-            &[PathScope::Workspace],
             Some(outer),
             Some(target_ns),
         )
@@ -706,7 +699,6 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
             &base_snapshot,
             "child",
             "root",
-            &[PathScope::Workspace],
             Some(target_pid),
             Some(target_ns),
         )
@@ -745,7 +737,7 @@ fn live_target_accept_replays_through_inner_sandbox_pid() {
     assert!(target.wait());
     assert_eq!(fs::read(base.join("x")).unwrap(), b"base");
     backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[PathScope::Workspace]).unwrap();
+    backend.discard("child").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
 }
@@ -800,7 +792,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
         parent_file.display()
     );
     assert!(!parent_file.exists(), "parent write reached the host");
-    backend.fork("root", "child", &[]).unwrap();
+    backend.fork("root", "child").unwrap();
 
     assert!(
         run_in_environment(
@@ -822,7 +814,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
     assert!(lower_file.exists(), "child deleted the host lower file");
 
     let base_snapshot = FilesystemBackend::base_snapshot_id_for_child("child");
-    let diff = backend.diff(&base_snapshot, "child", &[]).unwrap();
+    let diff = backend.diff(&base_snapshot, "child").unwrap();
     let document: DiffDocument =
         serde_json::from_slice(&fs::read(diff.diff_ref.unwrap()).unwrap()).unwrap();
     assert!(
@@ -844,7 +836,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
 
     backend.suspend(&BackendContext::new("root")).unwrap();
     let accept = backend
-        .accept(&base_snapshot, "child", "root", &[], None, None)
+        .accept(&base_snapshot, "child", "root", None, None)
         .unwrap();
     assert!(accept.conflicts.is_empty(), "{:?}", accept.conflicts);
     assert!(accept.confirmation.published);
@@ -867,7 +859,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
     assert!(!child_file.exists(), "accept wrote the host target mount");
     assert!(lower_file.exists(), "accept deleted the host lower file");
 
-    let mark = backend.mark("child", "extra-mark", &[]).unwrap();
+    let mark = backend.mark("child", "extra-mark").unwrap();
     let mark_file = fixture.path().join("mark");
     assert!(run_in_environment(
         &backend,
@@ -876,7 +868,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
         &format!("echo marked > {}", mark_file.display()),
     ));
     let mark_diff = backend
-        .diff(mark.snapshot_id.as_deref().unwrap(), "child", &[])
+        .diff(mark.snapshot_id.as_deref().unwrap(), "child")
         .unwrap();
     let mark_document: DiffDocument =
         serde_json::from_slice(&fs::read(mark_diff.diff_ref.unwrap()).unwrap()).unwrap();
@@ -911,7 +903,7 @@ fn extra_mount_fork_diff_accept_discard_round_trip() {
         "child upper did not contain the write"
     );
     backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[]).unwrap();
+    backend.discard("child").unwrap();
     wait_until(|| !child_upper.exists());
     assert!(!child_upper.exists(), "discard left extra-mount upper data");
     backend.terminate(&BackendContext::new("root")).unwrap();
@@ -935,7 +927,7 @@ fn overlay_fork_isolates_parent_writes_after_the_copy() {
     wait_until_for(|| parent_upper.join("ready").exists(), 3000);
 
     backend
-        .fork("root", "child", &[PathScope::Workspace])
+        .fork("root", "child")
         .unwrap();
     wait_until_for(|| parent_upper.join("after.txt").exists(), 3000);
 
@@ -946,7 +938,7 @@ fn overlay_fork_isolates_parent_writes_after_the_copy() {
 
     let _ = parent.stop("root");
     backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[PathScope::Workspace]).unwrap();
+    backend.discard("child").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
     wait_until(|| trash_is_empty(&root.path().join("trash")));
@@ -983,12 +975,12 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
         );
     }
 
-    backend.fork("root", "child1", &[]).unwrap();
+    backend.fork("root", "child1").unwrap();
     let child1 = mount_for(&backend, "child1", &base);
     assert_eq!(child1.lower.len(), 1, "root upper is large: child1 chains");
     write_upper(&backend, "child1", &base.join("child1-only"), "child1-only");
 
-    backend.fork("child1", "grandchild", &[]).unwrap();
+    backend.fork("child1", "grandchild").unwrap();
     let grandchild = mount_for(&backend, "grandchild", &base);
     assert_eq!(
         grandchild.lower, child1.lower,
@@ -1015,7 +1007,7 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
     );
 
     let grandchild_base = FilesystemBackend::base_snapshot_id_for_child("grandchild");
-    let diff = backend.diff(&grandchild_base, "grandchild", &[]).unwrap();
+    let diff = backend.diff(&grandchild_base, "grandchild").unwrap();
     let document: DiffDocument =
         serde_json::from_slice(&fs::read(diff.diff_ref.unwrap()).unwrap()).unwrap();
     let changes: BTreeSet<(String, String)> = document
@@ -1046,7 +1038,7 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
 
     backend.suspend(&BackendContext::new("child1")).unwrap();
     let accepted = backend
-        .accept(&grandchild_base, "grandchild", "child1", &[], None, None)
+        .accept(&grandchild_base, "grandchild", "child1", None, None)
         .unwrap();
     assert!(accepted.conflicts.is_empty(), "{:?}", accepted.conflicts);
     assert!(accepted.confirmation.published);
@@ -1072,9 +1064,9 @@ fn mixed_chain_and_flatten_layout_diff_and_accept_preserve_parent_view() {
     );
 
     backend.terminate(&BackendContext::new("grandchild")).unwrap();
-    backend.discard("grandchild", &[]).unwrap();
+    backend.discard("grandchild").unwrap();
     backend.terminate(&BackendContext::new("child1")).unwrap();
-    backend.discard("child1", &[]).unwrap();
+    backend.discard("child1").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
 }
@@ -1095,9 +1087,9 @@ fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
             "filler",
         );
     }
-    backend.fork("root", "child1", &[]).unwrap();
+    backend.fork("root", "child1").unwrap();
     write_upper(&backend, "child1", &base.join("child1-only"), "child1-only");
-    backend.fork("child1", "grandchild", &[]).unwrap();
+    backend.fork("child1", "grandchild").unwrap();
     write_upper(
         &backend,
         "grandchild",
@@ -1107,10 +1099,22 @@ fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
     write_upper(&backend, "grandchild", &base.join("newfile"), "new");
     write_upper(&backend, "child1", &base.join("keep"), "target-keep");
 
-    let grandchild_base = FilesystemBackend::base_snapshot_id_for_child("grandchild");
     backend.suspend(&BackendContext::new("child1")).unwrap();
     let accepted = backend
-        .accept(&grandchild_base, "grandchild", "child1", &[PathScope::Workspace], None, None)
+        .accept_environment_state(
+            &BackendContext::new("child1"),
+            "grandchild",
+            false,
+            Some(&crate::protocol::contract::PartSelection {
+                results: vec![crate::protocol::contract::PartResult {
+                    id: "salvage".into(),
+                    files: vec![
+                        base.join("keep").display().to_string(),
+                        base.join("newfile").display().to_string(),
+                    ],
+                }],
+            }),
+        )
         .unwrap();
     assert!(
         accepted
@@ -1135,9 +1139,9 @@ fn mixed_layout_salvage_reports_conflict_and_writes_nothing() {
     );
     backend.resume(&BackendContext::new("child1")).unwrap();
     backend.terminate(&BackendContext::new("grandchild")).unwrap();
-    backend.discard("grandchild", &[]).unwrap();
+    backend.discard("grandchild").unwrap();
     backend.terminate(&BackendContext::new("child1")).unwrap();
-    backend.discard("child1", &[]).unwrap();
+    backend.discard("child1").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
 }
@@ -1169,7 +1173,7 @@ fn fork_refuses_chain_deeper_than_max_lower_depth_before_creating_anything() {
     assert_eq!(parent_depth, MAX_LOWER_DEPTH);
 
     let error = backend
-        .fork("root", "chain-overflow", &[])
+        .fork("root", "chain-overflow")
         .expect_err("fork beyond MAX_LOWER_DEPTH must fail");
     assert!(
         error.message.contains("lower"),
@@ -1219,12 +1223,12 @@ fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
     fs::create_dir_all(&base).unwrap();
     let backend = new_overlay_backend(root.path());
     backend.establish(&BackendContext::new("root")).unwrap();
-    backend.fork("root", "child", &[]).unwrap();
+    backend.fork("root", "child").unwrap();
     let late = base.join("late.txt");
     write_upper(&backend, "child", &late, "late");
 
     let base_snapshot = FilesystemBackend::base_snapshot_id_for_child("child");
-    let diff = backend.diff(&base_snapshot, "child", &[]).unwrap();
+    let diff = backend.diff(&base_snapshot, "child").unwrap();
     let document: crate::runtime::backends::filesystem::DiffDocument =
         serde_json::from_slice(&fs::read(diff.diff_ref.unwrap()).unwrap()).unwrap();
     assert!(
@@ -1237,7 +1241,7 @@ fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
 
     backend.suspend(&BackendContext::new("root")).unwrap();
     backend
-        .accept(&base_snapshot, "child", "root", &[], None, None)
+        .accept(&base_snapshot, "child", "root", None, None)
         .unwrap();
     assert_eq!(
         fs::read_to_string(upper_at(&backend, "root", &late)).unwrap(),
@@ -1245,7 +1249,7 @@ fn empty_upper_fork_base_is_treated_as_empty_during_diff_and_accept() {
     );
     backend.resume(&BackendContext::new("root")).unwrap();
     backend.terminate(&BackendContext::new("child")).unwrap();
-    backend.discard("child", &[]).unwrap();
+    backend.discard("child").unwrap();
     backend.terminate(&BackendContext::new("root")).unwrap();
     backend.cleanup(&BackendContext::new("root")).unwrap();
 }
@@ -1298,7 +1302,7 @@ fn mark_on_copy_backend_rotates_upper_and_compacts_layers() {
                 .is_some()
         );
         backend.terminate(&BackendContext::new(&child)).unwrap();
-        backend.discard(&child, &[]).unwrap();
+        backend.discard(&child).unwrap();
         backend.release_mark(&authority, &mark_id).unwrap();
         if round == COMPACT_SOFT_DEPTH {
             backend.compactions.wait_all();

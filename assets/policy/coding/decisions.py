@@ -12,7 +12,6 @@ from ascout_policy.guards import check_workspace_effect, is_scratch_write, shell
 from ascout_policy.info_match import (
     filter_novel_readonly,
     is_readonly_action,
-    normalize_verification_command,
 )
 from ascout_policy.post_edit_test import (
     POST_EDIT_TEST,
@@ -22,8 +21,13 @@ from ascout_policy.post_edit_test import (
     verification_proposal,
     verification_running,
 )
-from ascout_policy.shell_observations import is_literal_readonly, split_literal_and
-from ascout_policy.shell_parse import entry_output, iter_shell_tokens, may_expose_environment
+from ascout_policy.shell_parse import (
+    entry_output,
+    is_literal_readonly,
+    iter_shell_tokens,
+    may_expose_environment,
+    split_literal_and,
+)
 from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
     contains_verification,
@@ -32,6 +36,7 @@ from ascout_policy.verification import (
     is_verification_call,
     is_verification_command,
     is_verification_entry,
+    normalize_verification_command,
     tool_succeeded,
     verification_exit_code,
     verification_outcome,
@@ -266,40 +271,6 @@ def predict(
     policy_config: Mapping[str, Any],
     capabilities: ap.Capabilities | None,
 ) -> ap.PredictBatch | ap.Abstain:
-    return _predict(
-        chance, history, workspace, active_branches, authority_active_tools,
-        policy_state, policy_config, capabilities, use_history=False,
-    )
-
-
-def predict_from_history(
-    chance: ap.ChanceInfo,
-    history: ap.History,
-    workspace: str,
-    active_branches: Sequence[ap.CandidateSummary],
-    authority_active_tools: Sequence[ap.ToolRecord],
-    policy_state: ap.PolicyState,
-    policy_config: Mapping[str, Any],
-    capabilities: ap.Capabilities | None,
-) -> ap.PredictBatch | ap.Abstain:
-    return _predict(
-        chance, history, workspace, active_branches, authority_active_tools,
-        policy_state, policy_config, capabilities, use_history=True,
-    )
-
-
-def _predict(
-    chance: ap.ChanceInfo,
-    history: ap.History,
-    workspace: str,
-    active_branches: Sequence[ap.CandidateSummary],
-    authority_active_tools: Sequence[ap.ToolRecord],
-    policy_state: ap.PolicyState,
-    policy_config: Mapping[str, Any],
-    capabilities: ap.Capabilities | None,
-    *,
-    use_history: bool,
-) -> ap.PredictBatch | ap.Abstain:
     hist = _with_delivered_results(history, policy_state, workspace)
     mutations: list[ap.ToolRecord] = []
     stage, main_command, edits = _detect_stage(
@@ -323,15 +294,10 @@ def _predict(
         test_enabled = policy_config.get('active_post_edit_test', True)
         modify_enabled = policy_config.get('speculate_early_modify', False)
         if test_enabled or modify_enabled:
-            command = main_command if use_history and test_enabled and workspace_verification(main_command, workspace) else None
-            simple_remaining = False
-            if not use_history or (command is None and modify_enabled):
-                predicted_command, simple_remaining = _predict_verification(
-                    hist, mutations, main_command, workspace, capabilities,
-                    allow_simple_remaining=modify_enabled, edit_only=use_history or not test_enabled,
-                )
-                if not use_history:
-                    command = predicted_command
+            command, simple_remaining = _predict_verification(
+                hist, mutations, main_command, workspace, capabilities,
+                allow_simple_remaining=modify_enabled, edit_only=not test_enabled,
+            )
             if test_enabled and command:
                 return ap.PredictBatch([verification_proposal(command)])
             if (
@@ -393,11 +359,6 @@ def extent(
     ):
         return ap.Extent.STOP
 
-    provenance = semantic_facts.proposal_provenance or {}
-    if provenance.get('label') == 'baseline_verification':
-        limit = (provenance.get('extra') or {}).get('max_steps', 4)
-        done = any(_completed_verification(entry, semantic_facts.workspace) for entry in completed)
-        return ap.Extent.STOP if model_boundary and (progress.steps_completed >= limit or done) else ap.Extent.CONTINUE
     if semantic_facts.yielded:
         return ap.Extent.STOP if model_boundary else ap.Extent.CONTINUE
     if semantic_facts.speculation_kind == 'tool_execution' and kind == 'tool_execution':

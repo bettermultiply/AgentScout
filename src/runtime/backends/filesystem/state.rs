@@ -2,7 +2,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-use crate::protocol::contract::{EnvironmentState, FilesystemResult, PathScope};
+use crate::protocol::contract::{EnvironmentState, FilesystemResult};
 use crate::runtime::backend::BackendError;
 
 #[derive(Clone, Debug)]
@@ -41,8 +41,6 @@ pub(crate) struct Environment {
     pub(crate) snapshot_id: String,
     pub(crate) parent_snapshot_id: Option<String>,
     pub(crate) base_snapshot_id: Option<String>,
-    /// An empty filter or both legacy scopes select every mount.
-    pub(crate) scopes: Vec<PathScope>,
     pub(crate) mounts: BTreeMap<String, MountUnit>,
     pub(crate) marks: BTreeMap<String, String>,
     pub(crate) workspace_root: Option<PathBuf>,
@@ -68,64 +66,13 @@ impl Environment {
         self.mounts.get(&target.display().to_string())
     }
 
-    pub(crate) fn scope_target(&self, scope: PathScope) -> Option<PathBuf> {
-        match scope {
-            PathScope::Workspace => self
-                .workspace_root
-                .as_deref()
-                .and_then(|path| self.mount_for_path(path))
-                .map(|mount| mount.target.clone()),
-            PathScope::Tmp => self
-                .mount_for_path(Path::new("/tmp"))
-                .or_else(|| self.mount_by_target(Path::new("/tmp")))
-                .map(|mount| mount.target.clone()),
-        }
-    }
-
-    pub(crate) fn selected_mounts(
-        &self,
-        scopes: &[PathScope],
-    ) -> Result<Vec<MountUnit>, BackendError> {
+    pub(crate) fn managed_mounts(&self) -> Result<Vec<MountUnit>, BackendError> {
         if self.mounts.is_empty() {
             return Err(BackendError::new(
                 "filesystem environment has no recorded mount units; launch it once or recreate it",
             ));
         }
-        let all = scopes.is_empty()
-            || (scopes.contains(&PathScope::Workspace) && scopes.contains(&PathScope::Tmp));
-        if all {
-            let mut mounts: Vec<_> = self.mounts.values().cloned().collect();
-            mounts.sort_by(|left, right| left.target.cmp(&right.target));
-            return Ok(mounts);
-        }
-        let mut mounts = Vec::new();
-        for scope in scopes {
-            let Some(target) = self.scope_target(*scope) else {
-                continue;
-            };
-            for mount in self.mounts.values() {
-                let under_scope = mount.target == target
-                    || mount.target.starts_with(&target)
-                    || (*scope == PathScope::Workspace
-                        && self
-                            .workspace_root
-                            .as_deref()
-                            .is_some_and(|ws| mount.target.starts_with(ws)));
-                if under_scope
-                    && !mounts
-                        .iter()
-                        .any(|unit: &MountUnit| unit.target == mount.target)
-                {
-                    mounts.push(mount.clone());
-                }
-            }
-        }
-        if mounts.is_empty() {
-            // An unresolved filter selects all mounts to avoid losing requested writes.
-            let mut mounts: Vec<_> = self.mounts.values().cloned().collect();
-            mounts.sort_by(|left, right| left.target.cmp(&right.target));
-            return Ok(mounts);
-        }
+        let mut mounts: Vec<_> = self.mounts.values().cloned().collect();
         mounts.sort_by(|left, right| left.target.cmp(&right.target));
         Ok(mounts)
     }

@@ -117,7 +117,7 @@ impl ContextBuilder {
                         let results = scope
                             .candidate_id
                             .map(|cid| {
-                                extract_candidate_results(scope.tree, cid, scope.parent_branch_id)
+                                extract_candidate_results(scope.tree, cid)
                             })
                             .unwrap_or_default();
                         ctx.insert(field.as_str().into(), Value::Array(results));
@@ -199,12 +199,6 @@ impl ContextBuilder {
                                 "arguments": req.map(|r| &r.arguments),
                             }),
                         );
-                    }
-                }
-                ContextField::ActionCounts => {
-                    if let Some(branch) = scope.branch_id.and_then(|id| scope.tree.branches.get(id))
-                    {
-                        ctx.insert(field.as_str().into(), branch.progress.action_counts_json());
                     }
                 }
                 ContextField::ActionWrites => {
@@ -685,14 +679,12 @@ pub(crate) fn extract_authority_suffix(
 pub(super) fn extract_candidate_results(
     tree: &SpeculativeTree,
     candidate_id: &str,
-    parent: Option<&str>,
 ) -> Vec<Value> {
     let Some(branch) = tree.branches.get(candidate_id) else {
         return Vec::new();
     };
-    let candidate_execution = tree.transcript_delta(candidate_id, parent);
     let boundary = branch.yield_boundary_results.as_ref();
-    candidate_results(tree, candidate_id, candidate_execution)
+    candidate_results(tree, candidate_id)
         .into_iter()
         .filter(|entry| {
             boundary.is_none_or(|ids| {

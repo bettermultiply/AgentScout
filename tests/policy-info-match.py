@@ -960,52 +960,66 @@ class ModelExplorePolicyTests(unittest.TestCase):
     def test_dispose_yields_novel_reads_then_salvages_or_discards(self):
         novel = action('c1', read('src/b.py'), 'def b(): pass', timestamp_ms=20)
         fresh = {'available': True, 'statuses': {'c1': 'fresh'}}
+        match_ctx = {
+            'candidate': {'speculation_kind': 'model_inference', 'yielded_action_ids': [], 'yielded': False},
+            'candidate_results': [novel],
+            'history': [],
+            'authority_observations': [],
+            'action_freshness': fresh,
+            'workspace': '/ws',
+        }
+        match_out = _invoke(self.decisions, 'match', 'match', {
+            'proposal': {'provenance': {'label': 'model_explore'}},
+            'evidence': {'outcome': {'tool_calls': [read('src/a.py')]}},
+            'context': match_ctx,
+        })
+        self.assertEqual(match_out['verdict'], 'incompatible')
+        self.assertEqual([r['id'] for r in match_out['salvageable_results']], ['c1'])
+
         base_cand = {
             'branch_id': 'b1',
             'proposal': {'provenance': {'label': 'model_explore'}},
+            'match': match_out,
             'candidate': {'speculation_kind': 'model_inference', 'yielded_action_ids': [], 'yielded': False},
             'candidate_results': [novel],
             'action_freshness': fresh,
         }
-        ctx = {
-            'history': [],
-            'authority_observations': [],
-            'workspace': '/ws',
-            'authority_outcome': {'tool_calls': [read('src/a.py')]},
-        }
-
-        waiting = _invoke(self.decisions, 'dispose', 'dispose', {
-            'chance_id': 'ch1',
-            'candidates': [{**base_cand, 'resolution': 'extent_reached', 'is_finished': True}],
-            'context': {**ctx, 'authority_outcome': None},
-        })
-        self.assertEqual(waiting['b1']['intent'], 'Wait')
 
         yielding = _invoke(self.decisions, 'dispose', 'dispose', {
-            'chance_id': 'ch1',
-            'candidates': [{**base_cand, 'resolution': 'indeterminate', 'is_finished': False}],
-            'context': ctx,
+            'parent_branch_id': 'authority',
+            'candidates': [{**base_cand, 'is_finished': False}],
+            'context': {},
         })
         self.assertEqual(yielding['b1']['intent'], 'Yield')
         self.assertEqual([r['id'] for r in yielding['b1']['results']], ['c1'])
 
         salvaging = _invoke(self.decisions, 'dispose', 'dispose', {
-            'chance_id': 'ch1',
-            'candidates': [{**base_cand, 'resolution': 'extent_reached', 'is_finished': True}],
-            'context': ctx,
+            'parent_branch_id': 'authority',
+            'candidates': [{**base_cand, 'is_finished': True}],
+            'context': {},
         })
         self.assertEqual(salvaging['b1']['intent'], 'Salvage')
         self.assertEqual([r['id'] for r in salvaging['b1']['results']], ['c1'])
 
+        yielded_match = _invoke(self.decisions, 'match', 'match', {
+            'proposal': {'provenance': {'label': 'model_explore'}},
+            'evidence': {'outcome': {'tool_calls': [read('src/a.py')]}},
+            'context': {
+                **match_ctx,
+                'candidate': {'speculation_kind': 'model_inference', 'yielded_action_ids': ['c1'], 'yielded': True},
+            },
+        })
+        self.assertEqual(yielded_match.get('salvageable_results', []), [])
+
         discarding = _invoke(self.decisions, 'dispose', 'dispose', {
-            'chance_id': 'ch1',
+            'parent_branch_id': 'authority',
             'candidates': [{
                 **base_cand,
-                'resolution': 'extent_reached',
+                'match': yielded_match,
                 'is_finished': True,
                 'candidate': {'speculation_kind': 'model_inference', 'yielded_action_ids': ['c1'], 'yielded': True},
             }],
-            'context': ctx,
+            'context': {},
         })
         self.assertEqual(discarding['b1']['intent'], 'Discard')
 
