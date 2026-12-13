@@ -700,11 +700,13 @@ fn run_listener_loop<F>(
                         let matched =
                             read_exec_args(lfd, &notif).filter(|(p, a)| trigger.matches(p, a));
                         if let Some((pathname, argv)) = matched {
-                            let outcome = on_trigger(&pathname, &argv);
+                            let _outcome = on_trigger(&pathname, &argv);
                             state = ListenerState::Disarmed;
-                            if outcome == TriggerBarrierOutcome::AbortedFailOpen {
-                                let _ = notif_continue(lfd, notif.id);
-                            }
+                            // Always attempt CONTINUE on notif #1: if cgroup.freeze cancelled it
+                            // with -ERESTARTSYS, the kernel returns ENOENT (benign no-op) and the
+                            // restarted notif #2 is continued in Disarmed; otherwise this releases
+                            // the waiting execve without deadlocking.
+                            let _ = notif_continue(lfd, notif.id);
                         } else {
                             let _ = notif_continue(lfd, notif.id);
                         }
@@ -847,6 +849,39 @@ mod tests {
         let (output, hits) = run_bash_with_trigger("false && /bin/true", trigger);
         assert!(!output.status.success());
         assert!(hits.is_empty());
+    }
+
+
+    #[test]
+    fn t1_native_shell_semantics_readonly_trap_cd_stderr_zero_stdout_injection() {
+        let trigger = ForkTrigger {
+            patterns: vec![ArgvPattern {
+                program_basename: "true".into(),
+                args_prefix: vec![],
+            }],
+        };
+        let script = r#"
+set -e
+readonly TOKEN="native_ok"
+trap 'echo TRAP_RAN_EXACTLY_ONCE' EXIT
+cd /tmp
+echo "STDERR_LINE" >&2
+/bin/true
+printf 'PWD=%s TOKEN=%s
+' "$(pwd -P)" "$TOKEN"
+"#;
+        let (output, hits) = run_bash_with_trigger(script, trigger);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "bash failed: stderr={stderr}");
+        assert_eq!(hits.len(), 1, "expected 1 trigger hit on /bin/true, got {hits:?}");
+        assert!(stderr.contains("STDERR_LINE"), "stderr lost: {stderr}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(
+            lines,
+            vec!["PWD=/tmp TOKEN=native_ok", "TRAP_RAN_EXACTLY_ONCE"],
+            "stdout must have zero injected markers and exact native EXIT trap order: {stdout:?}"
+        );
     }
 
     #[test]

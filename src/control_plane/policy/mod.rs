@@ -1,6 +1,6 @@
 
 mod compile;
-mod contract;
+pub(crate) mod contract;
 mod decision;
 mod engine;
 mod record;

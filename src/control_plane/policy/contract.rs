@@ -282,7 +282,7 @@ fn validate_proposal_output(prop: &ProposalOutput) -> bool {
     valid_text(&prop.model) && valid_text(&prop.thinking) && valid_text(&prop.candidate_guidance)
 }
 
-pub(super) fn validate_decision_result(
+pub(crate) fn validate_decision_result(
     decision: Decision,
     data: &Value,
     result: &Value,
