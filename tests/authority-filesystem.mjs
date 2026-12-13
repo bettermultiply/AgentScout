@@ -1,4 +1,4 @@
-import {writeNleRuntime, controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
+import {writeNleRuntime, controlApi, fakeOpenAI, manageControl, piRoot, projectRoot, readJsonl, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
 import fs from 'node:fs';
 import {once} from 'node:events';
 import assert from 'node:assert/strict';
@@ -18,15 +18,14 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
   fs.appendFileSync(root+'/requests.jsonl',JSON.stringify(body)+'\n');const index=requests++,command=commands[index];
   return command?{tool_calls:[{index:0,id:'shell'+index,type:'function',function:{name:typeof command==='string'?'bash':command.name,arguments:JSON.stringify(typeof command==='string'?{command}:command.args)}}]}:{content:'done'};
  },{models:['fixture']});
- const port=await freePort();
  writeModels(root+'/models.json',fake.port,{models:['fixture']});
  const serialPolicy = new URL('../assets/policy/serial-baseline/', import.meta.url);
  for (const name of ['policy.yaml','decisions.py']) fs.copyFileSync(new URL(name, serialPolicy), root+'/policy/'+name);
  writeNleRuntime(root+'/runtime.toml', {python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7}, {passthrough_rw:[root]});
- const p=spawnControl(testBinary,[root,piRoot,root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.toml',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
- const api=controlApi(port);
+ const api=controlApi();
+ const p=spawnControl(testBinary,[root,piRoot,root+'/policy/policy.yaml','--web',api.address,'--model','fixture/fixture','--models',root+'/models.json'],{env:{...process.env,TMPDIR:root+'/tmp',ASCOUT_RUNTIME_CONFIG:root+'/runtime.toml',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','ignore','pipe']});
  control=manageControl(p,api);
- const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').filter(Boolean).map(s=>JSON.parse(s)):[];
+ const events=()=>readJsonl(runPath(root, 'events.jsonl'));
  const wait=(predicate,label)=>waitFor(()=>{assert.equal(p.exitCode,null,control.logs());return predicate()},label,30000);
  const post=({action,...fields})=>api.post(action,fields);
  const completed=()=>events().filter(e=>e.message==='task_completed');
@@ -65,7 +64,7 @@ test('Authority reports tool exits, publishes across tasks, retries failures and
   assert.equal(completed().length,3,'failure cannot announce success');
   // Report the public API check separately so a failure still exercises retry and shutdown.
   await t.test('publication failure is visible in the public state',async()=>{
-    const response=await fetch(`http://127.0.0.1:${port}/api/runs/${encodeURIComponent(await api.runId())}/state-event-set`);
+    const response=await fetch(`http://${api.address}/api/runs/${encodeURIComponent(await api.runId())}/state-event-set`);
     assert.equal(response.status,200);
     assert.match(JSON.stringify(await response.json()),/Materialization failed/);
   });

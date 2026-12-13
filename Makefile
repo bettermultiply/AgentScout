@@ -32,7 +32,7 @@ test-fast:
 	@for file in $(REPLAY_VERIFY); do node "$$file"; done
 
 # Portable repository validation. NLE, privileged btrfs, and Firecracker are explicit targets.
-test:
+test: frontend pi-deps
 	cargo build
 	cargo test --lib
 	cargo test --tests

@@ -16,7 +16,7 @@ const implementations = [
     "from __future__ import annotations",
     "import ascout_policy as ap",
     "",
-    "def select(pending_chances: list[ap.ChanceInfo]) -> list[str]:",
+    "def select(pending_chances: list[ap.PendingChance]) -> list[str]:",
     "    return [chance.chance_id for chance in pending_chances]",
     "",
     "def launch() -> bool:",
@@ -35,7 +35,7 @@ const implementations = [
     "    return []",
     "",
     "def match(authority_outcome) -> ap.Match:",
-    "    return ap.Match(ap.MatchVerdict.VERDICT)",
+    "    return ap.Match.VERDICT()",
     "",
     "def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:",
     "    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Discard() for c in candidates})",
@@ -49,7 +49,7 @@ for (const scenario of ['hit', 'miss', 'bind']) test('candidate environment ' + 
         const dir = join(root, 'policy');
         fs.mkdirSync(dir);
         write('a.txt', 'before\n');
-        fs.writeFileSync(join(dir, 'decisions.py'), implementations.replace('VERDICT', hit ? 'COMPATIBLE' : 'INCOMPATIBLE'));
+        fs.writeFileSync(join(dir, 'decisions.py'), implementations.replace('VERDICT', hit ? 'compatible' : 'incompatible'));
         const policy = join(dir, 'policy.yaml');
         fs.writeFileSync(policy, JSON.stringify({version:1, language:'python', files:['decisions.py'], select:entry('select'), rebalance:entry('rebalance'), rules:[rule]}));
         return policy;

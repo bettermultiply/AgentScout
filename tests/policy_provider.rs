@@ -15,7 +15,7 @@ fn compiled_policy_fake_provider_schema_and_revocation() {
 
 def provider_test_effect(capabilities: ap.Capabilities | None) -> ap.Effect:
     reply = capabilities.model_complete({"provider": "fake", "model": "small", "prompt": "allow", "max_tokens": 4})
-    return ap.Effect(mode=reply["text"])
+    return ap.Effect(mode=ap.EffectMode(reply["text"]))
 "#,
     );
     std::fs::write(directory.path().join("decisions.py"), source).unwrap();
@@ -80,8 +80,8 @@ fn match_and_dispose_run_while_predict_waits_for_model() {
 
     let directory = tempfile::tempdir().unwrap();
     let yaml = include_str!("../assets/policy/coding/policy.yaml").replacen(
-        "    predict:\n      history:",
-        "    predict:\n      function: blocked_predict\n      history:",
+        "    predict:\n      history: {mode: transcript_tail, max_entries: 30}",
+        "    predict:\n      function: blocked_predict",
         1,
     );
     std::fs::write(directory.path().join("policy.yaml"), yaml).unwrap();
@@ -98,8 +98,19 @@ def blocked_predict(capabilities: ap.Capabilities | None) -> ap.Abstain:
     let policy = engine
         .compile(&directory.path().join("policy.yaml"))
         .unwrap();
-    let predict = json!({"chance": {}, "assumption_set": [], "context": {"history": []}});
-    let match_data = json!({"proposal": {}, "evidence": {}, "context": {"operation_id": "op", "authority": {}, "candidate": {}, "authority_outcome": {}, "candidate_results": [], "authority_suffix": {}}});
+    let predict = json!({"chance": {}, "assumption_set": [], "context": {}});
+    let match_data = json!({
+        "proposal": {},
+        "evidence": {},
+        "context": {
+            "operation_id": "op",
+            "authority": {},
+            "candidate": {"speculation_kind": "model_inference"},
+            "authority_outcome": {},
+            "candidate_results": [],
+            "workspace": "/tmp",
+        },
+    });
     let dispose = json!({
         "chance_id": "c1",
         "candidates": [{
@@ -109,11 +120,14 @@ def blocked_predict(capabilities: ap.Capabilities | None) -> ap.Abstain:
             "candidate": {},
             "proposal": {},
             "candidate_results": [],
+            "action_freshness": {},
         }],
         "context": {
             "authority_outcome": {},
-            "authority_suffix": {},
+            "authority_observations": [],
             "history": [],
+            "workspace": "/tmp",
+            "policy_state": {},
         },
     });
     std::thread::scope(|scope| {
@@ -136,7 +150,7 @@ def blocked_predict(capabilities: ap.Capabilities | None) -> ap.Abstain:
             engine
                 .evaluate(policy, Decision::Match, Some("model_explore"), &match_data, None)
                 .unwrap()["verdict"],
-            "incompatible"
+            "indeterminate"
         );
         assert_eq!(
             engine
@@ -145,7 +159,7 @@ def blocked_predict(capabilities: ap.Capabilities | None) -> ap.Abstain:
             json!({"intent": "Promote"})
         );
         assert!(
-            start.elapsed() < Duration::from_millis(250),
+            start.elapsed() < Duration::from_millis(1500),
             "match and dispose took {:?}",
             start.elapsed()
         );

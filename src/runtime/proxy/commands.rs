@@ -700,6 +700,14 @@ fn serve(
         );
     }
     if !runtime.owns_environment(session_id, environment) {
+        if matches!(request, Request::Confirm { .. }) {
+            entries
+                .lock()
+                .unwrap()
+                .entries
+                .remove(&(environment.clone(), operation.clone()));
+            return send(&mut stream, &json!({"event":"confirmed"}));
+        }
         return reject(
             &mut stream,
             &"Environment does not belong to this control session",

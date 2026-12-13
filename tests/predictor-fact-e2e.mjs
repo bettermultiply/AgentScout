@@ -158,15 +158,14 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             else if(multistep&&!speculativeFirst) await delay(1600);
             return delta;
     },{models:['fixture']});
-    const port=await freePort();
     writeModels(root+'/models.json',fake.port,{models:['fixture']});
     const filesystem=speculativeFirst
         ?{passthrough_rw:[root]}
         :undefined;
     writeNleRuntime(root+'/runtime.toml', {python:project+'/../.venv-nle/bin/python',bridge:project+'/examples/nle-runtime-bridge.py',guidebook:project+'/examples/nle/Guidebook.txt',seed:7,action_delay_seconds:1,env_id:'NetHackScore-v0'}, filesystem);
-    const argv=[root,piRoot,root+'/policy/policy.yaml','--web',`127.0.0.1:${port}`,'--model','fixture/fixture','--models',root+'/models.json','--thinking','off'];
+    const api=controlApi();
+    const argv=[root,piRoot,root+'/policy/policy.yaml','--web',api.address,'--model','fixture/fixture','--models',root+'/models.json','--thinking','off'];
     const p=spawnControl(testBinary,argv,{env:{...process.env,ASCOUT_RUNTIME_CONFIG:root+'/runtime.toml',PI_CODING_AGENT_DIR:root+'/pi'},stdio:['ignore','pipe','pipe']});
-    const api=controlApi(port);
     const post=({action,...fields})=>api.post(action,fields);
     control=manageControl(p,api);
     const events=()=>fs.existsSync(runPath(root, 'events.jsonl'))?fs.readFileSync(runPath(root, 'events.jsonl'),'utf8').split('\n').slice(0,-1).filter(Boolean).map(JSON.parse):[];

@@ -82,10 +82,24 @@ export function writeModels(file, port, {models = ['agent'], responses = false, 
   }}}));
 }
 
-export function controlApi(port) {
-  const address = `127.0.0.1:${port}`, web = `http://${address}`;
+export function readJsonl(file) {
+  if (!fs.existsSync(file)) return [];
+  return fs.readFileSync(file, 'utf8').split('\n').slice(0, -1).filter(Boolean).map(JSON.parse);
+}
+
+export function controlApi(port = 0) {
+  let boundPort = port;
   let cachedRunId = null;
+  const requireWeb = () => {
+    if (!boundPort) {
+      const error = Error('Control plane web listener not bound yet');
+      error.cause = {code: 'ECONNREFUSED'};
+      throw error;
+    }
+    return `http://127.0.0.1:${boundPort}`;
+  };
   const get = async route => {
+    const web = requireWeb();
     const response = await fetch(`${web}${route}`, {signal: AbortSignal.timeout(1500)});
     if (!response.ok) throw Error(`${route}: HTTP ${response.status}`);
     return response.json();
@@ -98,6 +112,7 @@ export function controlApi(port) {
     return cachedRunId;
   };
   const post = async (action, fields = {}) => {
+    const web = requireWeb();
     if (action === 'shutdown') {
       return fetch(`${web}/api/shutdown`, {method: 'POST',
         headers: {origin: web, 'content-type': 'application/json'}, body: '{}', signal: AbortSignal.timeout(1500)});
@@ -107,7 +122,12 @@ export function controlApi(port) {
       headers: {origin: web, 'content-type': 'application/json'}, body: JSON.stringify({action, ...fields}), signal: AbortSignal.timeout(1500)});
   };
   return {
-    address,
+    get port() { return boundPort; },
+    get address() { return `127.0.0.1:${boundPort}`; },
+    bind(nextPort) {
+      boundPort = nextPort;
+      if (!nextPort) cachedRunId = null;
+    },
     runId,
     post,
     input: async () => get(`/api/runs/${encodeURIComponent(await runId())}/input-status`),
@@ -127,7 +147,13 @@ export async function waitFor(predicate, label, timeout = 15000) {
 
 export function manageControl(child, api) {
   let logs = '';
-  for (const stream of [child.stdout, child.stderr]) stream?.on('data', bytes => { logs += bytes; });
+  for (const stream of [child.stdout, child.stderr]) stream?.on('data', bytes => {
+    logs += bytes;
+    if (api && !api.port) {
+      const match = /AScout browser UI: http:\/\/127\.0\.0\.1:(\d+)/.exec(logs);
+      if (match) api.bind(Number(match[1]));
+    }
+  });
   const exit = once(child, 'exit');
   exit.catch(() => {});
   const shutdown = async () => {
@@ -153,7 +179,7 @@ export async function controlFixture(t, prepare, respond, {
   const workspace = path.join(root, 'workspace');
   for (const dir of [workspace, path.join(root, 'pi')]) fs.mkdirSync(dir);
   const write = (file, content, executable = false) => fs.writeFileSync(path.join(workspace, file), content, {mode: executable ? 0o755 : 0o644});
-  const api = controlApi(await freePort());
+  const api = controlApi();
   const observation = async predicate => (await api.events()).findLast(predicate);
   const policy = await prepare(root, write);
   fake = await fakeOpenAI((messages, body, onAbort) => respond(messages, body.model, root,
