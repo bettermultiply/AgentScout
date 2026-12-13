@@ -492,7 +492,10 @@ pub(super) fn validate_data(
         "missing Decision input",
     )?;
     require(
-        map.keys().all(|k| required.contains(&k.as_str())),
+        map.keys().all(|k| {
+            required.contains(&k.as_str())
+                || (decision == Decision::Dispose && k == "deferred_fork_post_writes")
+        }),
         "input is outside this Decision's declared data",
     )?;
 

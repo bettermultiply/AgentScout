@@ -638,8 +638,16 @@ impl<'a> Task<'a, '_> {
                     }
                 }
                 crate::protocol::contract::EventPayload::ForkPointReached { identity, forked_env_id } => {
+                    let branch_id = if identity.branch_id.is_empty() {
+                        self.tree
+                            .branch_id_for_environment(&event.environment_id)
+                            .unwrap_or("")
+                            .to_owned()
+                    } else {
+                        identity.branch_id.clone()
+                    };
                     let triggered = self.tree.on_fork_point_reached(
-                        &identity.branch_id,
+                        &branch_id,
                         &identity.action_id,
                         forked_env_id.clone(),
                     )?;

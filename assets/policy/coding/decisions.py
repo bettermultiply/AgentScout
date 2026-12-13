@@ -37,6 +37,7 @@ from ascout_policy.verification import (
     verification_exit_code,
     verification_outcome,
     verification_stage_index,
+    verification_tail,
     workspace_verification,
 )
 
@@ -307,7 +308,8 @@ def _predict(
     )
     if stage == 'verify':
         command = chance.arguments.get('command')
-        if not workspace_verification(command, workspace):
+        verify_cmd = verification_tail(command) or command
+        if not workspace_verification(verify_cmd, workspace):
             return ap.Abstain('non_workspace_verification')
         phase, failures = ('post_edit' if edits else 'pre_edit'), [False]
         if edits and policy_config.get('adaptive_dual_tool_speculation', True):

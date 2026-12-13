@@ -1108,23 +1108,63 @@ def contains_verification(source: str) -> bool:
     return False
 
 
+def verification_tail(command: str | None) -> str | None:
+    """Return the verification statement (or command itself) for single or compound Bash commands."""
+    from .shell_split import top_level_statements
+
+    if not isinstance(command, str) or not command.strip():
+        return None
+    if is_verification_command(command):
+        return command
+    stmts = top_level_statements(command)
+    if len(stmts) <= 1:
+        return None
+    for _, stmt in stmts:
+        if verification_stage_index(stmt) is not None:
+            return stmt
+    return None
+
+
 def stage_exit_code(command: str | None, outcome: Mapping) -> int | None:
     from collections.abc import Sequence
     from .shell_split import split_pipeline_stages, top_level_statements
 
     stmts = top_level_statements(command)
-    if not stmts or len(stmts) != 1:
+    if not stmts:
         return None
-    stages = split_pipeline_stages(stmts[0][1])
-    idx = verification_stage_index(stmts[0][1])
-    if idx is None:
+    target_stmt_idx = None
+    target_stage_idx = None
+    for i, (_, stmt) in enumerate(stmts):
+        idx = verification_stage_index(stmt)
+        if idx is not None:
+            target_stmt_idx = i
+            target_stage_idx = idx
+            break
+    if target_stmt_idx is None or target_stage_idx is None:
         return None
-    if len(stages) > 1:
-        details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
-        records = outcome.get('subcommands', details.get('subcommands'))
-        if isinstance(records, Sequence) and records and isinstance(records[0], Mapping):
-            pipeline = records[0].get('pipestatus')
-            if isinstance(pipeline, Sequence) and idx < len(pipeline) and type(pipeline[idx]) is int:
-                return pipeline[idx]
-        return None
-    return verification_exit_code(outcome)
+    stages = split_pipeline_stages(stmts[target_stmt_idx][1])
+    overall = verification_exit_code(outcome)
+    if len(stmts) == 1:
+        if len(stages) > 1:
+            details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
+            records = outcome.get('subcommands', details.get('subcommands'))
+            if isinstance(records, Sequence) and records and isinstance(records[0], Mapping):
+                pipeline = records[0].get('pipestatus')
+                if isinstance(pipeline, Sequence) and target_stage_idx < len(pipeline) and type(pipeline[target_stage_idx]) is int:
+                    return pipeline[target_stage_idx]
+            return None
+        return overall
+    # Compound Bash command (atomic boundary): verify via subcommand records if available,
+    # and require overall command exit code == 0 to report pass (fail-closed against failing tail).
+    details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
+    records = outcome.get('subcommands', details.get('subcommands'))
+    if isinstance(records, Sequence) and target_stmt_idx < len(records) and isinstance(records[target_stmt_idx], Mapping):
+        pipeline = records[target_stmt_idx].get('pipestatus')
+        if isinstance(pipeline, Sequence) and target_stage_idx < len(pipeline) and type(pipeline[target_stage_idx]) is int:
+            stage_code = pipeline[target_stage_idx]
+            if stage_code == 0 and overall is not None and overall != 0:
+                return overall
+            return stage_code
+    if len(stages) == 1 and target_stmt_idx == len(stmts) - 1:
+        return overall
+    return None

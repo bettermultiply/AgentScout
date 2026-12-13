@@ -912,6 +912,10 @@ impl CompiledPolicy {
         }
     }
 
+    pub(crate) fn has_admit_check(&self) -> bool {
+        self.rules.iter().any(|rule| rule.decisions.contains_key(&Decision::AdmitCheck))
+    }
+
     pub(crate) fn dispose_gathers(&self) -> BTreeMap<String, DisposeGather> {
         self.rules
             .iter()

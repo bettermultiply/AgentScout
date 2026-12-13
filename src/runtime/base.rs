@@ -1220,9 +1220,11 @@ impl BaseRuntime {
             .coordination
             .enter(&context.environment_id, generation, cancel)
             .map_err(BackendError::new)?;
-        context.execution_identity = context.execution_identity.take().and_then(|mut identity| {
-            identity.branch_id = self.effect_branches.lock().unwrap().get(&context.environment_id)?.clone();
-            Some(identity)
+        context.execution_identity = context.execution_identity.take().map(|mut identity| {
+            if let Some(branch_id) = self.effect_branches.lock().unwrap().get(&context.environment_id) {
+                identity.branch_id = branch_id.clone();
+            }
+            identity
         });
         Ok(ExecutionAdmission {
             _action: action,

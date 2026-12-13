@@ -118,6 +118,13 @@ impl SpeculativeTree {
                         && self.has_live_environment_dependents(&branch.branch_id))
             })
     }
+    pub fn branch_id_for_environment(&self, env_id: &str) -> Option<&str> {
+        self.branches
+            .values()
+            .find(|b| b.environment_id.as_deref() == Some(env_id))
+            .map(|b| b.branch_id.as_str())
+    }
+
     pub(crate) fn drain_events(&mut self) -> Vec<TreeEvent> {
         std::mem::take(&mut self.pending_events)
     }

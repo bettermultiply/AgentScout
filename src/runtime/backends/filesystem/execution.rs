@@ -551,7 +551,23 @@ impl FilesystemBackend {
                     let command_ref = command.as_ref();
                     let watcher_ref = watcher.as_ref();
                     let env_id = id.as_str();
-                    let exec_identity = context.execution_identity.clone();
+                    let exec_identity = context
+                        .execution_identity
+                        .clone()
+                        .map(|mut id| {
+                            if let Some(tool_call_id) = &context.tool_call_id {
+                                id.action_id = tool_call_id.clone();
+                            }
+                            id
+                        })
+                        .or_else(|| {
+                            context.tool_call_id.clone().map(|action_id| {
+                                crate::protocol::contract::ExecutionIdentity {
+                                    branch_id: String::new(),
+                                    action_id,
+                                }
+                            })
+                        });
                     Some(
                         crate::runtime::process::seccomp_notify::ScopedExecNotifyListener::spawn(
                             scope,
@@ -588,9 +604,9 @@ impl FilesystemBackend {
                                 let forked = self.fork(env_id, &forked_env_id, &scopes).is_ok();
                                 // 4. Thaw environment (kernel restarts execve via -ERESTARTSYS -> notif #2).
                                 let _ = self.process.thaw(env_id);
-                                // 5. Emit ForkPointReached asynchronously.
+                                // 5. Emit ForkPointReached asynchronously (zero-leak discard if unroutable).
                                 if forked {
-                                    if let (Some(identity), Ok(guard)) =
+                                    let emitted = if let (Some(identity), Ok(guard)) =
                                         (exec_identity.clone(), self.fork_point_sink.lock())
                                     {
                                         if let Some(sink) = guard.as_ref() {
@@ -598,10 +614,18 @@ impl FilesystemBackend {
                                                 env_id.to_owned(),
                                                 crate::protocol::contract::EventPayload::ForkPointReached {
                                                     identity,
-                                                    forked_env_id,
+                                                    forked_env_id: forked_env_id.clone(),
                                                 },
                                             );
+                                            true
+                                        } else {
+                                            false
                                         }
+                                    } else {
+                                        false
+                                    };
+                                    if !emitted {
+                                        let _ = self.discard(&forked_env_id, &scopes);
                                     }
                                 }
                                 TriggerBarrierOutcome::Forked

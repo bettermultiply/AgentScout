@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from . import schema as ap
 from .info_match import is_readonly_action
 from .shell_parse import split_shell_commands as _commands
-from .verification import is_verification_command, match_verification_calls, verification_ran_all_commands
+from .verification import is_verification_command, match_verification_calls, verification_ran_all_commands, verification_tail
 
 
 POST_EDIT_TEST = 'active_post_edit_test'
@@ -27,7 +27,7 @@ def detect_stage(history, current_op, readonly_reset_steps, workspace, *,
         None,
     )
     unverified = list(unverified_mutations(history, verifications, workspace))
-    if is_verification_command(command):
+    if is_verification_command(command) or verification_tail(command) is not None:
         return 'verify', main_command, unverified
     if not unverified:
         return 'explore', main_command, unverified

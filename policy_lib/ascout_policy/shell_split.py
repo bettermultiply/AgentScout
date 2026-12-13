@@ -251,7 +251,7 @@ def _argv_pattern_for_stage(stage: str):
     try:
         tokens = shlex.split(stage)
     except ValueError:
-        return None
+        return []
     idx = 0
     # Skip leading VAR=val assignments and transparent wrapper commands.
     while idx < len(tokens):
@@ -283,10 +283,10 @@ def _argv_pattern_for_stage(stage: str):
             continue
         break
     if idx >= len(tokens):
-        return None
+        return []
     prog = tokens[idx].rsplit('/', 1)[-1]
     if not prog:
-        return None
+        return []
     rest = tokens[idx + 1:]
     # Python `-m <module>` runner (e.g. `python3 -m pytest`, `python -u -m unittest`).
     if prog.startswith('python') and all(c.isdigit() or c == '.' for c in prog[len('python'):]):
@@ -294,18 +294,23 @@ def _argv_pattern_for_stage(stage: str):
         while j < len(rest) and rest[j].startswith('-') and rest[j] != '-m':
             j += 1
         if j + 1 < len(rest) and rest[j] == '-m':
-            return ArgvPattern(program_basename='python3', args_prefix=('-m', rest[j + 1]))
-        if j < len(rest) and not rest[j].startswith('-'):
-            return ArgvPattern(program_basename='python3', args_prefix=(rest[j],))
-        return None
+            args = ('-m', rest[j + 1])
+        elif j < len(rest) and not rest[j].startswith('-'):
+            args = (rest[j],)
+        else:
+            return []
+        out = [ArgvPattern(program_basename=prog, args_prefix=args)]
+        if prog != 'python3':
+            out.append(ArgvPattern(program_basename='python3', args_prefix=args))
+        return out
     if prog in _SUBCOMMAND_RUNNERS:
         j = 0
         while j < len(rest) and (rest[j].startswith('-') or rest[j].startswith('+')):
             j += 1
         if j < len(rest):
-            return ArgvPattern(program_basename=prog, args_prefix=(rest[j],))
-        return ArgvPattern(program_basename=prog, args_prefix=())
-    return ArgvPattern(program_basename=prog, args_prefix=())
+            return [ArgvPattern(program_basename=prog, args_prefix=(rest[j],))]
+        return [ArgvPattern(program_basename=prog, args_prefix=())]
+    return [ArgvPattern(program_basename=prog, args_prefix=())]
 
 
 def extract_fork_trigger(statement: str):
@@ -315,9 +320,9 @@ def extract_fork_trigger(statement: str):
     stages = split_pipeline_stages(statement)
     patterns = []
     for stage in stages:
-        pat = _argv_pattern_for_stage(stage)
-        if pat is not None:
-            patterns.append(pat)
+        pats = _argv_pattern_for_stage(stage)
+        if pats:
+            patterns.extend(pats)
             break
     if not patterns:
         return None

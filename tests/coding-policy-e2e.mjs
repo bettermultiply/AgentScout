@@ -293,11 +293,11 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
             assert.match(last.content, /value = 2/);
             return {content: 'done'};
         }
-        assert.match(last.content, /^EDIT_COMPLETE\n/);
         if (last.content.includes('All tests passed.')) {
             sawPrediction = true;
             return tool('candidate-read', 'bash', {command: 'echo PROBE; ./pytest'});
         }
+        assert.match(last.content, /^EDIT_COMPLETE\n/);
         return {content: 'done'};
     }, (root, write) => {
         write('a.py', 'value = 1\n');

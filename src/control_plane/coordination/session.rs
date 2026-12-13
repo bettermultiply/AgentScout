@@ -112,7 +112,9 @@ impl Prepared {
         mut env: BTreeMap<String, String>,
     ) -> Result<AgentLaunch, Box<dyn std::error::Error>> {
         env.remove("ASCOUT_ACTION_WRITES");
-        if self.policy.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionWrites) {
+        if self.policy.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionWrites)
+            || self.policy.has_admit_check()
+        {
             env.insert("ASCOUT_ACTION_WRITES".into(), "1".into());
         }
         env.remove("ASCOUT_ACTION_READS");
