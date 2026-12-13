@@ -6,6 +6,17 @@ from .shell_parse import SHELL_TOKEN_RE, split_shell_commands
 from .schema import ArgvPattern, ForkTrigger
 
 
+_LITERAL_WORD = r'''(?:[\w./:=,+@%-]|'[^'\n]*'|"[^"$`\\\n]*")+'''
+_LITERAL_ASSIGNMENT = r'[a-zA-Z_]\w*=[\w./:=,+@%-]+[ \t]+'
+_LITERAL_INVOCATION = re.compile(rf'(?:{_LITERAL_ASSIGNMENT})*({_LITERAL_WORD}(?:[ \t]+{_LITERAL_WORD})*)')
+# These builtins need no child exec. Limit printf to a string format so it
+# cannot assign variables or evaluate array subscripts.
+_NO_EXEC = re.compile(
+    rf"(?:(?:cd|echo|:|true|false)|printf[ \t]+(?:'%s(?:\\n)?'|%s))"
+    rf'(?:[ \t]+{_LITERAL_WORD})*(?:[ \t]*>>?[ \t]*{_LITERAL_WORD})*'
+)
+
+
 def top_level_statements(command):
     if not isinstance(command, str) or '\0' in command:
         return None
@@ -37,12 +48,20 @@ def match_or_fork_trigger(command, predicate):
             continue
         if not index:
             return True
-        # Pipelines start concurrently. A statement predicate cannot identify
-        # which stage to wait for. Expansions and redirects also change argv.
-        if not re.fullmatch(r'''(?:[\w./:=,+@% -]|\t|'[^']*'|"[^"$`\\]*")+''', source):
+        # The listener cannot tell which statement produced a matching exec.
+        # An opaque program can run the exact same invocation, even if its own
+        # argv looks unrelated. A later match can also fire if Bash skips the
+        # selected statement. Arm only when every other statement is a literal
+        # builtin (including simple output redirections).
+        if any(not _NO_EXEC.fullmatch(other) for other_index, (_, other) in enumerate(statements)
+               if other_index != index):
             return False
-        words = shlex.split(re.sub(r'^(?:[a-zA-Z_]\w*=[\w./:=,+@%-]+[ \t]+)*', '', source))
-        if not words or not (name := words[0].rsplit('/', 1)[-1]):
+        # Pipelines, expansions and redirects do not identify one literal argv.
+        invocation = _LITERAL_INVOCATION.fullmatch(source)
+        if not invocation:
+            return False
+        words = shlex.split(invocation[1])
+        if not (name := words[0].rsplit('/', 1)[-1]):
             return False
         return ForkTrigger(patterns=(ArgvPattern(program_basename=name, args=tuple(words[1:])),))
     return False

@@ -166,6 +166,15 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
 
 #[test]
 fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
+    check_mid_action_lazy_fork(false);
+}
+
+#[test]
+fn mid_action_exec_continues_without_a_snapshot_on_process_group_fallback() {
+    check_mid_action_lazy_fork(true);
+}
+
+fn check_mid_action_lazy_fork(force_process_group: bool) {
     use crate::protocol::contract::{EventPayload, ExecutionIdentity};
     use crate::runtime::backend::{BackendAction, BackendActionResult, CancelHandle};
     use std::sync::Mutex;
@@ -180,8 +189,15 @@ fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
     config.allow_overlapping_state_directory = true;
     config.isolated_paths = Some(vec![workspace.clone()]);
     config.isolated_targets = vec![(workspace.clone(), PathBuf::from("/app"))];
-    let backend = Arc::new(FilesystemBackend::new(config).unwrap());
+    let mut backend = FilesystemBackend::new(config).unwrap();
     assert!(backend.usable, "native overlay probe failed");
+    if force_process_group {
+        backend.process = Arc::new(process::Processes::new_process_group());
+    } else if backend.process.freeze_mechanism() != process::FreezeMechanism::Cgroup {
+        eprintln!("skipping mid-action snapshot checks: no delegated cgroup freezer");
+        return;
+    }
+    let backend = Arc::new(backend);
 
     let fork_events: Arc<Mutex<Vec<(String, EventPayload)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink_events = Arc::clone(&fork_events);
@@ -235,6 +251,14 @@ fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
         panic!("expected Environment result");
     };
     assert_eq!(clean_msg.meta["exit_code"], 0, "clean exec failed: {:?}", clean_msg.meta);
+    if force_process_group {
+        assert!(fork_events.lock().unwrap().is_empty(), "an unconfirmed freeze must not publish a snapshot");
+        let upper = super::support::upper_at(&backend, "authority", Path::new("/app/app.py"));
+        assert_eq!(fs::read_to_string(upper).unwrap(), "v2\n");
+        backend.terminate(&auth_ctx).unwrap();
+        backend.cleanup(&auth_ctx).unwrap();
+        return;
+    }
     assert_eq!(clean_msg.meta["action_writes_post_fork"]["truncated"], false);
     assert_eq!(
         clean_msg.meta["action_writes_post_fork"]["paths"].as_array().unwrap().len(),

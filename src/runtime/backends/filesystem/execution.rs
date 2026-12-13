@@ -467,8 +467,11 @@ impl FilesystemBackend {
         } else {
             None
         };
-        let active_fork_trigger = if operation == "exec"
-            && self.process.freeze_mechanism() != FreezeMechanism::None
+        // A /proc scan is not a freeze barrier: it can miss new descendants,
+        // and processes outside the group may have an unreadable or different
+        // mount namespace. Only the cgroup freezer can confirm this snapshot.
+        let active_fork_trigger = if command_groups.is_some()
+            && self.process.freeze_mechanism() == FreezeMechanism::Cgroup
         {
             fork_trigger
         } else {

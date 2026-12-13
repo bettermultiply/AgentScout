@@ -136,13 +136,23 @@ class InfoMatchTests(unittest.TestCase):
 
     def test_fork_trigger_preserves_literal_invocation(self):
         for program in ('custom-check', 'pytest'):
-            source = f'{program} --version && sed -i s/a/b/ app.py && {program} -q'
+            source = f"printf '%s\\n' value > app.py && {program} -q"
             trigger = match_or_fork_trigger(source, lambda stmt: stmt.endswith(' -q'))
             self.assertEqual(trigger.to_dict(), {'patterns': [
                 {'program_basename': program, 'args': ['-q']},
             ]})
         for source in ('check "$FLAGS"', 'check *', 'check | tail'):
-            self.assertFalse(match_or_fork_trigger('touch x; ' + source, lambda stmt: stmt == source))
+            self.assertFalse(match_or_fork_trigger('cd sub; ' + source, lambda stmt: stmt == source))
+
+    def test_fork_trigger_skips_ambiguous_execs(self):
+        for command, target in (
+            ("bash -c 'pytest -q' && touch edited && pytest -q", 'pytest -q'),
+            ('./first/pytest -q && cd sub && ./second/pytest -q', './second/pytest -q'),
+            ('helper && pytest -q', 'pytest -q'),
+            ('cd sub && pytest -q || ./second/pytest -q', 'pytest -q'),
+        ):
+            with self.subTest(command=command):
+                self.assertFalse(match_or_fork_trigger(command, lambda stmt: stmt == target))
 
 
 class CodingPolicyTests(unittest.TestCase):
@@ -228,7 +238,7 @@ class CodingPolicyTests(unittest.TestCase):
             {'program_basename': 'pytest', 'args': ['tests']},
         ]}}
         self.assertEqual(
-            self.decide('verify_command', {'op': bash('touch x && ' + CHECK)}),
+            self.decide('verify_command', {'op': bash("printf '%s\\n' value > x && " + CHECK)}),
             expected_trigger,
         )
         self.assertEqual(

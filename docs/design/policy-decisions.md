@@ -71,7 +71,7 @@ control plane 在待决边界按规则组声明顺序检查完整过滤条件：
 
 完整过滤条件通过后，若未配置 `admit.check` 则直接准入。Python 策略可返回布尔值（或 `{"admit": bool}`）立即准入或跳过，也可返回 `{"admit": false, "recheck_after_ms": <int>}` 对运行中的模型推理续约复查。复查不暂停权威推理；首次准入后不再续约，迟到的决策不再生效。
 
-对于 Bash，策略还可返回 `{"admit": true, "fork_trigger": {"patterns": [...]}}`。Bash 源码原样运行，一次工具调用仍只产生一个 Action。每个模式指定程序 basename 和完整参数列表，匹配由 Runtime 在程序启动前完成，不包含任何策略特定规则。Runtime 确认写入者静止后创建一致快照；未匹配、无法确认静止或无法投递的快照不产生 Chance。触发后沿用已有 Chance 和结算流程，候选能否推理、读、写由策略决定。晋升要求权威自快照起的写集完整且为空；依赖读写证据的结果复用遇到缺失证据或冲突时不得执行。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期校验。
+对于 Bash，策略还可返回 `{"admit": true, "fork_trigger": {"patterns": [...]}}`。Bash 源码原样运行，一次工具调用仍只产生一个 Action。每个模式指定程序 basename 和完整参数列表，匹配由 Runtime 在程序启动前根据这些字段完成。策略只在能用这些字段区分目标调用时设置触发器。Runtime 确认写入者静止后创建一致快照。未匹配、无法确认静止或无法投递的快照不产生 Chance，原命令继续执行。触发后沿用已有 Chance 和结算流程，候选能否推理、读、写由策略决定。晋升要求权威自快照起的写集完整且为空。依赖读写证据的结果复用遇到缺失证据或冲突时不得执行。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期校验。
 
 Instrumentation 使用 `kind` 和 `name` / `names` 保守筛选上报；`max_depth` 与首个通过的规则组由控制面根据树中事实判定。
 

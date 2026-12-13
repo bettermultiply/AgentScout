@@ -314,7 +314,7 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
     const python = pytest ? resolve(pytest, '../python') : 'python';
     try { execFileSync(python, ['-m', 'pytest', '--version']); }
     catch { t.skip('Local pytest is required. Set ASCOUT_TEST_PYTEST to its executable.'); return; }
-    const prefix = "sed -i 's/= 1/= 2/' a.py\nsed -i 's/= 1/= 2/' b.py\necho EDIT_COMPLETE";
+    const prefix = "printf '%s\\n' 'value = 2' > a.py\nprintf '%s\\n' 'value = 2' > b.py\necho EDIT_COMPLETE";
     const verification = `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ${python} -m pytest -q -s -p no:cacheprovider test_values.py`;
     const command = prefix + '\n' + verification;
     let sawPrediction = false;
@@ -337,8 +337,8 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
         write('pytest', '#!/bin/sh\ncat a.py\n', true);
         write('test_values.py', 'import time\nimport a, b\ndef test_edited():\n    time.sleep(1.5)\n    assert a.value == b.value == 2\n');
         const manifest = modelPolicy(root, write, {fast: false, tools: true});
-        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_split(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Wait() for c in candidates})\n`);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_split\n      history:')
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_compound_verification(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Wait() for c in candidates})\n`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_compound_verification\n      history:')
             .replaceAll('max_steps: 12', 'max_steps: 1'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
