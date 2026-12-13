@@ -20,12 +20,12 @@ runtime proxy 负责把 control plane 经 Gateway 发来的环境操作映射到
 |---|---|
 | `establish_environment` | 按请求的 `isolated_paths` 建立可用的初始隔离环境并返回 `environment_id`。 |
 | `launch_agent` | 由 `agent supervisor` 在 Branch 隔离环境外的可信宿主启动、监视并回收 run 唯一的 Agent 与 Instrumentation 宿主（control plane 只指定产品与版本，不下发 shell 命令）。 |
-| `accept_environment` | 指定 `SpB` 来源环境与授权方式向直接父级移交：Runtime 暂停目标、等待来源写者并按能力合并；Full 允许直接接替来源环境并在回执标明后续身份与执行地址，Part 仅移交获准成果且保证文件级依赖完整。 |
+| `accept_environment` | 指定候选来源环境与授权方式向直接父环境移交：Runtime 暂停目标、等待来源写者并按能力合并；Full 允许直接接替来源环境并在回执标明后续身份与执行地址，Part 仅移交获准成果且保证文件级依赖完整。 |
 | `suspend_environment` | 阻止新操作，促使在飞操作完成或返回明确未完成状态（`preserved` 保持状态）。 |
 | `resume_environment` | 让静止环境恢复接受操作，原有状态与隔离边界保持不变。 |
 | `cleanup_environment` | 先停止环境内受管操作与进程，再回收环境资源、临时状态与租约；失败须如实报告残留并支持新请求 ID 重试。 |
 
-`isolated_paths` 条目可用字符串路径或 `{path, target?, publish?}`；`path` 是宿主源目录，`target` 默认为源路径，`publish` 默认为 `true`。节点规范化源路径，并在配置非空 `allowed_roots` 时拒绝不属于任何允许目录的请求。文件系统后端拒绝状态目录重叠；空清单回退到节点静态路径。旧请求 `{"operation":"establish_environment"}` 等同空清单。
+`isolated_paths` 条目可用字符串路径或 `{path, target?, publish?}`；`path` 是宿主源目录，`target` 默认为源路径，`publish` 默认为 `true`。节点规范化源路径，并在配置非空 `allowed_roots` 时拒绝不属于任何允许目录的请求。文件系统后端拒绝状态目录重叠；空清单回退到节点静态路径。省略 `isolated_paths` 等同空清单。
 
 基础状态闭环：`established(可用) ⇄ suspended(静止) → cleanup(清理)`。部分完成或失败时必须返回环境实际停留状态。
 
@@ -63,63 +63,18 @@ Runtime 可在能力声明中登记环境工具（含 `name`、`description`、`
 
 请求超时由 control plane 掌握。超时后 control plane 可用原 `request_id` 安全重试等待结果，或直接转向清理；runtime proxy 不自行判定调用方超时。
 
-## 4. 隔离声明
+## 4. 能力握手与准入校验
 
-runtime proxy 须针对以下 7 类环境内容逐一提交隔离声明（不承担某类时显式标为 `not_applicable`）：
+runtime proxy 在控制会话建立时向 control plane 报告当前实例实际可用的 `RuntimeCapabilities`（已登记后端、文件系统 COW / 实时读写拦截 / 网络拦截 / 效果模拟等隔离特性、运行时功能特性与环境工具清单），禁止将未生效或探测失败的隔离机制声称为可用。
 
-| 环境内容 | 关注对象 |
-|---|---|
-| `process` | 环境内进程、进程树关系与环境级执行 |
-| `workspace` | 环境可见的文件、目录与临时工作区 |
-| `memory` | 环境内存、共享内存与可访问执行状态 |
-| `I/O` | 文件描述符、标准输入输出、本地 IPC 通道 |
-| `network` | 网络命名空间、端口、socket 与环境间网络访问 |
-| `resource` | CPU、内存额度、进程数、句柄与临时存储 |
-| `environment-local control surface` | 环境操作控制入口及权限（宿外 Instrumentation 不在内） |
+control plane 在加载 Policy 与创建任务时对照 `requires` 与 `effect` 约束一次性校验能力匹配，不足时拒绝启动或按效果门控规则显式降级（如置入 `EffectGate`），运行期节点配置保持不可变。
 
-每项声明使用同一组属性，**禁止使用“未知”取值**（无法担保时诚实取最弱值 `full` / `residual`）：
-- `visibility` / `modification` / `interference`：`none`（强） > `scoped` > `full`（弱）
-- `lifetime`（静止/恢复期间保持）：`preserved` > `reset`
-- `cleanup`（清理后残留）：`none` > `residual`
-- `scope` 与 `limitations`：使用受控词表的结构化条目（自由文本仅作补充，不参与比较）
+## 5. 结果、事件与失败收敛
 
-## 5. 能力声明与解析
-
-runtime proxy 提交反映当前实例与实际配置的 **`AdapterDeclaration`**（含 `contract_version`、`adapter_instance`、`runtime_configuration`、`environment_contents`、`non_interference`、`environment_tools` 与 `deployment_conditions`）。
-
-`backend registry` 经以下流程生成带有独立验证证据的 **`CapabilityView`**：
-
-```text
-AdapterDeclaration
-    -> 结构解析与完整性/冲突检查
-    -> 检查所需标准接口是否存在且可解析
-    -> 结合独立验证结果与证据
-    -> CapabilityView（供 Policy Engine 匹配、拒绝或降级）
-```
-
-- **验证身份独立**：`validation_status` 与 `validation_evidence` 仅能由 Registry 生成，runtime proxy 不得自填；接口可解析只代表可接入，不自动把环境保证标为已验证。
-- **比较规则**：`non_interference` 不按机制名称排序，仅按覆盖范围与限制的包含关系比较；`deployment_conditions` 或配置变化必须产生新声明并重新经过 Registry。
-
-## 6. 验证状态
-
-- **已验证**：独立主动验证证明在声明范围内兑现保证。
-- **未验证（`unverified`）**：尚无充分证明但未失败；默认不按已验证能力使用，仅在部署方显式确认后受限使用（确认不改变其未验证状态）。
-- **验证失败（`verification_failed`）**：主动验证证明声明不成立，不可通过配置确认绕过。
-
-## 7. 结果、事件与失败收敛
-
-### 7.1 操作结果与异步事件
-
-- **操作结果**：禁止仅返回布尔 `success`；必须包含操作状态（已接受 / 进行中 / 完成 / 失败 / 部分完成 / 不适用 / 不支持）、环境实际停留状态、按内容归类的已处理与未完成资源、是否仍需后续操作、是否可接受新操作及失败原因。
-- **异步事件**：主动上报异步操作完成与非操作直接导致的环境状态变化（如意外退出），作通知辅助，权威确认仍以请求结果为准。
-
-### 7.2 失败收敛与配置变化
-
-- **诚实收敛**：环境未建完、清理仅删 metadata、命令仅发出、或依赖拦截却未覆盖入口等情况，严禁报告为成功。环境回执不得冒充 Branch 裁决。
-- **运行期偏差与降级**：runtime proxy 配置在运行期保持不可变；一旦证据显示实际行为与声明不符，Registry 立即将 `CapabilityView` 收缩到仍成立的已验证范围，control plane 停止并清理依赖失效能力的投机活动，后续重新验证通过亦不自动恢复已停止分支。
+- **结构化操作回执**：回执必须如实区分完成、失败、不支持与清理残留状态；环境未建完、清理仅删元数据、命令仅发出或拦截未覆盖入口，严禁报告为成功，且环境回执不得冒充 Branch 裁决。
+- **异步事件辅助**：Runtime 可主动上报环境异常退出、延迟分叉触发或首次写入信号，作为控制面推进辅助，权威生命周期确认仍以对应操作回执为准。
 
 ## 相关文档
 
-- [Speculation Contract 设计](speculation-contract.md)：Policy 与 runtime proxy 之间的总体契约
-- [Runtime 设计](runtime.md#runtime-的组件职责)：backend registry 的归属与整体责任
-- [control plane 设计](control-plane.md)：control plane 如何使用能力视图与处理结果
+- [Runtime 设计](runtime.md)：Runtime 组件职责、状态移交与物化条件
+- [control plane 设计](control-plane.md)：control plane 如何校验能力与处理环境回执

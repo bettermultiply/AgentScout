@@ -9,9 +9,7 @@ control plane 是 AScout 中 **Mechanism** 与 **Speculation Contract** 的控�
 control plane 围绕三条基本原则运作：
 - **事实分源更新**：Agent action 事实（区分 task、Branch 与 action identity）、Agent 元事件、命令回执与 Runtime 结果分别更新对应状态，不相互冒充完成。
 - **策略校验与翻译**：加载 Policy 时结合 Runtime 能力校验决策合法性；运行时把 Policy 决策意图翻译为受控的 Branch 状态转换与环境操作，并确保 Policy 无法绕过系统硬约束。
-- **外部工具直连执行**：工具执行由 control plane 授权交付执行访问信息，Instrumentation 经独立执行连接直连 Runtime，control plane 不代执行或中转真实工具结果；Candidate 验证必须以 Parent 真实 `operation` 的 outcome 或独立 validator 的裁决为依据（含无真实结果返回的跳过 / L3 路径），不得以 Candidate 自身结果冒充 Parent 真实结果。
-
-Policy 如需使用外部模型，由控制面在当次求值授权范围（`policy_model_grant`）内代理请求，求值结束或取消即撤销。模型提供方进程持有凭证。详见 [Policy Engine 设计](control-plane/policy-engine.md) 与 [Policy Decisions](policy-decisions.md) §6。
+- **外部工具直连执行**：工具执行由 control plane 授权交付执行访问信息，Instrumentation 经独立执行连接直连 Runtime，control plane 不代执行或中转真实工具结果；Candidate 验证必须以父分支真实 outcome 或独立 validator 的裁决为依据，不得以候选自身结果冒充父分支真实结果。
 
 ## 2. 组件与状态
 
@@ -27,7 +25,11 @@ Gateway 属于 control plane，由 control plane 统一启停（不独立部署�
 
 ### 2.2 Policy Engine
 
-Policy Engine 是 Policy 进入 control plane 的唯一固定入口，只承担两项职责：**编译 Policy** 与 **对已编译 Decision 求值**。控制面统一求值全部九类 Decision。Gateway 仅向 Instrumentation 交付无状态静态过滤表用于筛选执行边界上报。策略源码与模型授权由控制面保管。详细接口见 [Policy Engine 设计](control-plane/policy-engine.md)。
+Policy Engine 是 Policy 进入 control plane 的唯一固定入口，只承担**编译 Policy** 与**对已编译 Decision 求值**，不持有树状态或执行裁决权（决策语义见 [Policy Decisions](policy-decisions.md)）：
+
+- **加载期静态自洽与能力校验**：解析 DSL、固定策略源码依赖，联合 Runtime 握手能力一次性校验顶层 `requires` 及规则内/规则间组合自洽性（缺失必需能力时拒绝启动），并生成供 Instrumentation 筛选执行前上报的无状态静态过滤表。
+- **求值隔离与受管状态**：声明式条件与内建模式由控制面在内存求值；自定义函数交由常驻多线程 Python 求值进程执行，禁止用模块全局变量承载跨请求状态。跨轮分支便签由树托管（`policy_state`，按状态版本校验写回）；跨任务持久键值记录（`record`）与任务终态异步回调（`on_task_end`）不参与树状态转换。
+- **单次求值模型授权（`policy_model_grant`）**：模型凭证由提供方进程持有，控制面仅在当次求值的 Decision 白名单、配额与超时边界内代理 `model_complete` 请求，求值结束、超时或取消即刻撤销。
 
 ### 2.3 与 Runtime 内 backend registry 的协作
 
@@ -39,7 +41,7 @@ Speculation Coordinator 负责推动每棵树的事件循环、调用 Policy 决
 
 - **Environment 独占绑定**：Coordinator 先在树中登记无环境绑定的 Branch，向 Runtime 请求建立或派生（派生仅传父 Environment 身份与基准参数）；收到 Runtime 返回的 `environment_id` 后持久化写入 `BranchRecord` 并下发启动命令。创建失败若已产生残留环境，仍保存绑定以便清理。
 - **执行前合并求值**：Speculative Tree 统一维护分支进度，根据 action 生命周期和执行边界更新轮次、工具计数等事实。收到 `before_action_request` 后，Coordinator 基于树的快照异步检查适用的 `extent`、`effect` 和 `admit`，树接收结果后生成控制命令或登记 Chance。权威模型边界需要收集 `Yield` 时，先完成相应结算。
-- **待选集合与全局调度**：Tree 维护已 `admit` 但尚未启动的待选机会集合，向 `select` 与 `rebalance` 提供待选、运行与暂停工作及预算成本事实，并在硬约束复核通过后执行启动、暂停、恢复或抢占（抢占以 `preempted` 原因进入 `dispose`）。
+- **待选集合与全局调度**：Tree 维护已 `admit` 但尚未启动的待选机会集合，向 `select` 与 `rebalance` 提供待选、运行与暂停工作及预算成本事实，并在硬约束复核通过后执行启动、暂停、恢复或抢占（抢占暂停分支并释放并发槽位，待父分支静止于动作边界时经 `match -> dispose` 结算）。
 - **`resolve` 与异步执行**：每棵树顺序处理消息与状态转换，避免状态竞态；耗时的 Runtime 操作与 Policy 求值异步执行，不阻塞其他 Branch 推进，返回后须经树有效性复核方能应用（过期结果不得恢复已取消工作）。`task_started` 在向 Agent 交付 Prompt 前持久化，任务结束物化及失败语义见 [Runtime 设计](runtime.md) 与 [Agent 接入设计](agent-integration.md) §5。
 
 ### 2.5 效果处理的衔接
@@ -84,6 +86,6 @@ control plane 对外提供只读观察事件（经初次全量折叠列表 + 携
 
 - [架构](../architecture.md)：三侧全局结构与模块划分
 - [Branch 语义设计](branch-semantics.md)：Tree、Branch 与 Chance 状态机定义
-- [Policy Engine 设计](control-plane/policy-engine.md)：DSL 编译与求值边界
+- [Policy Decisions](policy-decisions.md)：九类决策语义与单调结算管道
 - [Instrumentation 设计](agent-integration.md)：接入侧事实采集、交互接口与历史整理
 - [runtime proxy 契约设计](runtime-adapter-contract.md)：Runtime 能力声明与线上操作契约

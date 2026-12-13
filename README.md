@@ -35,7 +35,7 @@ default_policy = "coding"
 log_path = "~/.local/share/ascout/ascout.log"
 ```
 
-- **仓库内调试策略**：可将 `policy_dir` 设为本仓库 `assets/policy` 的绝对路径；每份 Policy 为包含 `policy.yaml` 和 `decisions.py` 的子目录（求值依赖 Linux 与 Python 3）。
+- **仓库内调试策略**：可将 `policy_dir` 设为本仓库 `assets/policy` 的绝对路径；每份 Policy 为包含 `policy.yaml`（或同目录变体清单如 `reenter.yaml`）及 Python 策略源码的子目录（求值依赖 Linux 与 Python 3）。
 - **模型配置**：通过 `--model <provider>/<model>` 指定模型，认证复用 Pi 配置目录（查找顺序：`PI_CODING_AGENT_DIR` → 配置项 `models` 所在目录 → `~/.pi/agent`；`--models <file>` 可追加 provider）。
 - **系统运行日志**：`log_path` 写入固定格式 UTF-8 逐行日志，启动时无法打开即拒绝启动，不做轮转。
 
@@ -69,7 +69,7 @@ ascout --resume <run-id>
 ```sh
 # 独立编译与求值 Policy
 cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
-printf '%s\n' '{"process_state":{"steps_completed":12,"phase":"model_inference","result_facts":{},"semantic_facts":{}}}' \
+printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
   | cargo run --example policy -- evaluate /tmp/opencode/policy.json model_explore/extent -
 
 # 从已有运行读取模型输出进行系统外回放（不调用真实模型）
@@ -84,8 +84,8 @@ node tools/replay/verify/b1-pi.ts
 
 文档以 [心智模型](docs/mental-model.md) 为唯一概念根文档，其余仅保留高层设计与使用命令（具体实现以源码为准）：
 
-- [心智模型](docs/mental-model.md)：项目定位、核心动机、工作与支撑模型鸟瞰
-- [设计模型](docs/design-model.md)：Policy / Mechanism / Runtime 抽象分层与跨领域约束
+- [心智模型](docs/mental-model.md)：项目定位、抽象分层、工作模型与跨领域不变量
 - [一级架构](docs/architecture.md)：三侧责任边界与控制闭环
-- [Branch 语义设计](docs/design/branch-semantics.md)：树结构、状态机与裁决语义
-- [设计决策](docs/design/decisions.md) · [术语表](docs/design/glossary.md)
+- [Branch 语义设计](docs/design/branch-semantics.md)：树结构、状态机、过继与裁决语义
+- [Policy Decisions](docs/design/policy-decisions.md)：九类策略决策与结算管道
+- [设计决策](docs/design/decisions.md)：关键架构取舍与理由
