@@ -7,7 +7,6 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
 use std::path::{Path, PathBuf};
 
-use super::util::is_cache_noise_path;
 
 
 const CHANGES: u32 = libc::IN_CREATE
@@ -161,9 +160,6 @@ impl Reader {
     fn scan(&mut self, relative: PathBuf, output: &mut Writes) {
         let mut pending = vec![relative];
         while let Some(path) = pending.pop() {
-            if is_cache_noise_path(&path) {
-                continue;
-            }
             let Ok(directory) = self.open(&path) else {
                 output.truncated = true;
                 continue;
@@ -205,9 +201,6 @@ impl Reader {
     }
 
     fn record(&self, path: &Path, output: &mut Writes) {
-        if is_cache_noise_path(path) {
-            return;
-        }
         output.insert(&self.target.join(path));
     }
 

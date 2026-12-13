@@ -1,6 +1,13 @@
 version: 1
 language: python
 files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
 requires:
   models: [deepseek/deepseek-flash]
 metrics: [action_reads, action_writes, action_net_accesses, tool_latency]
