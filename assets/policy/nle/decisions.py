@@ -60,7 +60,7 @@ def _actual_outcome(evidence: dict[str, Any]) -> str | None:
 
 def match_proposal(proposal: ap.ProposalView, evidence: Any, policy_config: dict[str, Any]) -> ap.Match:
     if evidence is None:
-        return ap.Match.indeterminate()
+        return ap.Match.incompatible()
     if evidence.get("is_error", False):
         return ap.Match.incompatible()
     if "before" in evidence and "after" in evidence:
@@ -70,7 +70,7 @@ def match_proposal(proposal: ap.ProposalView, evidence: Any, policy_config: dict
     else:
         actual = evidence.get("payload")
     if actual is None:
-        return ap.Match.indeterminate()
+        return ap.Match.incompatible()
     if policy_config["value_type"] == "boolean" and actual in ("true", "false"):
         actual = actual == "true"
     elif policy_config["value_type"] == "enum":

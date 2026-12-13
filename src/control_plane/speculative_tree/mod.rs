@@ -357,6 +357,8 @@ pub struct BranchRecord {
     #[serde(default)]
     pub(crate) reattached: bool,
     #[serde(default)]
+    pub(crate) preempted: bool,
+    #[serde(default)]
     pub(crate) startup_deadline: Option<u64>,
     #[serde(default)]
     pub(crate) cleanup_state: CleanupState,
@@ -384,24 +386,23 @@ pub struct BranchRecord {
     deferred_validation: Option<actions::DeferredValidation>,
     #[serde(skip)]
     cached_match: Option<actions::CachedMatch>,
-    #[serde(skip)]
-    pub(crate) extent_disposed: bool,
 }
 
 impl BranchRecord {
-    fn is_pending_candidate(&self) -> bool {
+    pub(super) fn is_pending_candidate(&self) -> bool {
         self.role == BranchRole::Candidate && self.status.is_live_candidate() && self.chance_id.is_some()
     }
 
     pub(crate) fn is_decidable(&self) -> bool {
-        self.execution_state.agent != AgentExecutionState::StartRequested && self.status.is_decidable()
+        self.execution_state.agent != AgentExecutionState::StartRequested
+            && (self.status.is_decidable() || (self.preempted && self.status.is_live_candidate()))
     }
 
-    pub(crate) fn is_running_candidate(&self) -> bool {
-        self.role == BranchRole::Candidate
+    pub(crate) fn is_rebalanceable_active(&self) -> bool {
+        self.is_pending_candidate()
+            && !self.preempted
             && self.execution_state.agent != AgentExecutionState::StartRequested
-            && (self.status == BranchStatus::Running
-                || self.status == BranchStatus::Finished && self.execution_state.turn_active)
+            && self.status != BranchStatus::Blocked(BlockedReason::Rebalanced)
     }
 }
 
@@ -745,6 +746,10 @@ pub struct SpeculativeTree {
     #[serde(skip)]
     pub(crate) dispose_gather: BTreeMap<String, crate::control_plane::policy::DisposeGather>,
     #[serde(skip)]
+    pub(crate) has_global_dispose: bool,
+    #[serde(skip)]
+    pub(crate) rule_order: BTreeMap<String, usize>,
+    #[serde(skip)]
     pub(super) pending_post_promote: BTreeMap<String, Vec<PostPromoteFollowup>>,
     #[serde(skip)]
     pub(crate) retired_yield_parents: Vec<String>,
@@ -809,6 +814,8 @@ impl SpeculativeTree {
             select_epoch: None,
             rebalance_disabled: false,
             dispose_gather: BTreeMap::new(),
+            has_global_dispose: false,
+            rule_order: BTreeMap::new(),
             pending_post_promote: BTreeMap::new(),
             retired_yield_parents: Vec::new(),
             rebalance_epoch: None,

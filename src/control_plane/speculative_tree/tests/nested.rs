@@ -181,6 +181,7 @@ fn nested_chance_waits_on_a_live_candidate_and_is_invalidated_with_it() {
         ValidationOutcome {
             compatible: true,
             verdict: "compatible".into(),
+            policy_error: None,
             validated_at_ms: Some(123), validation_duration_ms: None,
             intent: DispositionIntent::LegacyPromote { notification: None },
             audit: None,
@@ -296,6 +297,7 @@ fn park_transfer(
         ValidationOutcome {
             compatible: true,
             verdict: "compatible".into(),
+            policy_error: None,
             validated_at_ms: Some(cutoff), validation_duration_ms: None,
             intent,
             audit: None,
@@ -447,7 +449,7 @@ fn yielded_candidate_reattaches_twice_and_discards_on_mismatch() {
             json!({"id":id,"files":[],"notification":id})
         }).collect::<Vec<_>>();
         let delivery = complete_match_and_dispose(&mut tree, &candidate, "incompatible", ValidationOutcome {
-            compatible:false, verdict:"incompatible".into(), validated_at_ms:None, validation_duration_ms: None, audit:None,
+            compatible:false, verdict:"incompatible".into(), policy_error:None, validated_at_ms:None, validation_duration_ms: None, audit:None,
             intent:DispositionIntent::Yield(partial_disposition(json!({"results":results}))),
         });
         assert!(delivery.commands.iter().any(|command| matches!(command, AgentCommand::ResolvePending { outcome:Some(outcome), .. }
@@ -462,7 +464,7 @@ fn yielded_candidate_reattaches_twice_and_discards_on_mismatch() {
     tree.chance_mut(&current).unwrap().authority_outcome = Some(json!("different"));
     tree.change_authority_state(&current, AuthorityState::Arrived).unwrap();
     complete_match_and_dispose(&mut tree, &candidate, "incompatible", ValidationOutcome {
-        compatible:false, verdict:"discard".into(), validated_at_ms:None, validation_duration_ms: None, audit:None, intent:DispositionIntent::Discard,
+        compatible:false, verdict:"incompatible".into(), policy_error:None, validated_at_ms:None, validation_duration_ms: None, audit:None, intent:DispositionIntent::Discard,
     });
     assert_eq!(tree.branches[&candidate].status, BranchStatus::Discarded);
     assert_eq!(tree.branches[&child].status, BranchStatus::Discarded);
@@ -664,11 +666,12 @@ fn yield_preserves_active_work_and_task_end_discards_candidate() {
         parent_action_id: None, checkpoint: None, timestamp_ms: 10,
     }).unwrap();
     let mut actions = ControlActions::default();
-    tree.schedule(ControlOperation::Dispose("chance-1".into(), vec![(candidate.clone(), None)]), &mut actions);
+    tree.schedule(ControlOperation::Dispose("authority".into(), vec![candidate.clone()]), &mut actions);
     let id = actions.operations[0].0;
     let delivery = tree.complete_work(id, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
+        policy_error: None,
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield", "results":[]}))),
         audit: None,
@@ -701,7 +704,7 @@ fn cross_boundary_tool_reuse_yields_then_salvages() {
     tree.record_authority_outcome("chance-1", json!("mismatched T1"), None).unwrap();
     tree.chance_mut("chance-1").unwrap().tool_continuation_pending = true;
     let verdict = |intent| ValidationOutcome {
-        compatible: false, verdict: "incompatible".into(), validated_at_ms: None,
+        compatible: false, verdict: "incompatible".into(), policy_error: None, validated_at_ms: None,
         validation_duration_ms: None, intent, audit: None,
     };
     complete_match_and_dispose(&mut tree, &candidate, "incompatible",
@@ -800,18 +803,19 @@ fn cross_boundary_tool_reuse_empty_yield_keeps_stopped_candidate_and_releases_on
         let capabilities = RuntimeCapabilities::default();
         let progress = tree.progress(&capabilities).unwrap();
         assert!(!progress.commands.iter().any(|cmd| is_continue(&cmd)));
+        assert_eq!(tree.pending_tool_reuse.is_some(), waiting);
         let evaluation = progress.operations.iter().find_map(|(id, op)| matches!(op,
             ControlOperation::Match(branch) if branch == &candidate).then_some(*id));
-        assert_eq!(evaluation.is_some(), waiting);
-        if let Some(id) = evaluation {
+        assert!(evaluation.is_some(), "stopped yielded candidate must run Match at stationary boundary");
+        if let Some(id) = evaluation.filter(|_| waiting) {
             tree.complete_work(id, Ok(ControlResult::Match(MatchOutcome {
-                verdict: "incompatible".into(), reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null, audit: None,
+                verdict: "incompatible".into(), policy_error: None, reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null, audit: None,
                 validated_at_ms: None, validation_duration_ms: None,
             }))).unwrap();
             let dispose = work_matching(&mut tree, |op| matches!(op,
-                ControlOperation::Dispose(_, entries) if entries == &[(candidate.clone(), None)]));
+                ControlOperation::Dispose(_, entries) if entries == std::slice::from_ref(&candidate)));
             tree.complete_work(dispose, Ok(single_dispose(&candidate, ValidationOutcome {
-                compatible: false, verdict: "incompatible".into(), validated_at_ms: None,
+                compatible: false, verdict: "incompatible".into(), policy_error: None, validated_at_ms: None,
                 validation_duration_ms: None,
                 intent: DispositionIntent::Yield(partial_disposition(json!({"results":[]}))), audit: None,
             }))).unwrap();
@@ -840,6 +844,7 @@ fn model_output_triggers_yield_once_even_when_policy_has_no_notification() {
     let delivery = complete_match_and_dispose(&mut tree, &candidate, "incompatible", ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
+        policy_error: None,
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Yield(partial_disposition(json!({"intent": "Yield", "results": []}))),
         audit: None,
@@ -896,10 +901,11 @@ fn check_stopped_yield_batch(finishing: bool) {
     tree.branches.get_mut(&candidate).unwrap().execution_state.turn_active = false;
     assert!(!tree.candidate_due(&candidate));
     let mut actions = ControlActions::default();
-    tree.schedule(ControlOperation::Dispose("chance-1".into(), vec![(candidate.clone(), Some("preempted".into()))]), &mut actions);
+    tree.schedule(ControlOperation::Dispose("authority".into(), vec![candidate.clone()]), &mut actions);
     let delivery = tree.complete_work(actions.operations[0].0, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
+        policy_error: None,
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage", "results":[{"id":"first", "files":[], "notification":"first output"}]}))),
         audit: None,
@@ -916,16 +922,18 @@ fn check_stopped_yield_batch(finishing: bool) {
     assert!(!actions.commands.iter().any(|op| matches!(op, AgentCommand::ResolvePending { operation_id, .. } if operation_id == "next-model")));
     tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
         verdict: "incompatible".into(),
+        policy_error: None,
         reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
         audit: None,
         validated_at_ms: None,
         validation_duration_ms: None,
     }))).unwrap();
     let actions = tree.progress(&capabilities).unwrap();
-    let dispose_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &candidate))).unwrap().0;
+    let dispose_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|b| b == &candidate))).unwrap().0;
     let delivery = tree.complete_work(dispose_id, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
+        policy_error: None,
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Salvage(partial_disposition(json!({"intent":"Salvage", "results":[
             {"id":"first", "files":[], "notification":"Tool reference\nfirst\noutput"},
@@ -981,16 +989,18 @@ fn abstaining_model_chance_releases_authority_after_yield() {
     let match_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Match(id) if id == &candidate)).unwrap().0;
     tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
         verdict: "incompatible".into(),
+        policy_error: None,
         reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
         audit: None,
         validated_at_ms: None,
         validation_duration_ms: None,
     }))).unwrap();
     let actions = tree.progress(&capabilities).unwrap();
-    let dispose_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == &candidate))).unwrap().0;
+    let dispose_id = actions.operations.iter().find(|(_, op)| matches!(op, ControlOperation::Dispose(_, entries) if entries.iter().any(|b| b == &candidate))).unwrap().0;
     let delivery = tree.complete_work(dispose_id, Ok(single_dispose(&candidate, ValidationOutcome {
         compatible: false,
         verdict: "incompatible".into(),
+        policy_error: None,
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::Yield(partial_disposition(json!({"intent":"Yield", "results":[{"id":"read", "files":[], "notification":"new output"}]}))),
         audit: None,

@@ -113,6 +113,10 @@ impl Prepared {
         self.tree.bind_local_policy(self.policy.digest(), self.policy.launch_modes());
         self.tree.rebalance_disabled = !self.policy.rebalance_enabled();
         self.tree.dispose_gather = self.policy.dispose_gathers();
+        self.tree.has_global_dispose = self.policy.has_global_dispose();
+        self.tree.rule_order = self.policy.launch_modes().keys()
+            .map(|name| (name.clone(), self.policy.rule_order(Some(name))))
+            .collect();
         Ok(())
     }
 

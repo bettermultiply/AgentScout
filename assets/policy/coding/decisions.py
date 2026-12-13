@@ -557,6 +557,7 @@ def _match_model(
     candidate: ap.CandidateFacts,
     candidate_results: Sequence[ap.ToolRecord],
     workspace: str,
+    salvageable: Sequence[ap.DeliveredResult],
 ) -> ap.Match:
     calls = outcome.get('tool_calls') if isinstance(outcome, Mapping) else None
     actions = [entry for entry in candidate_results if entry.tool_name]
@@ -566,9 +567,36 @@ def _match_model(
     proactive = (proposal.provenance or {}).get('label') == POST_EDIT_TEST
     pairs, running = _matched_tool_pairs(calls, actions, candidate, workspace)
     if pairs:
-        return ap.Match.compatible({'matched_tool_pairs': pairs})
+        reusable = [
+            ap.ToolReuse(
+                source_action_id=p['mapping']['source_action_id'],
+                target_action_id=p['mapping']['target_action_id'],
+                arguments=p['mapping'].get('arguments'),
+                output_position=p['mapping'].get('output_position'),
+            )
+            for p in pairs
+        ]
+        pair_results = [
+            ap.DeliveredResult(
+                id=p['mapping']['source_action_id'],
+                notification='Matching tool result transferred.',
+                files=(),
+            )
+            for p in pairs
+            if p.get('file_dependency') is None
+        ]
+        seen_ids = {r.id for r in pair_results}
+        combined_results = [*pair_results, *(r for r in salvageable if r.id not in seen_ids)]
+        return ap.Match.incompatible(
+            {'matched_tool_pairs': pairs},
+            reusable_tools=reusable,
+            salvageable_results=combined_results,
+        )
     if running:
-        return ap.Match.indeterminate({'matching_tool_running': True, 'audit': 'waiting for matching candidate tool result'})
+        return ap.Match.incompatible(
+            {'matching_tool_running': True, 'audit': 'waiting for matching candidate tool result'},
+            salvageable_results=salvageable,
+        )
     sole_check = (
         len(predicted) == 1
         and predicted[0].get('name') == 'bash'
@@ -577,37 +605,37 @@ def _match_model(
     )
     if proactive or sole_check:
         if len(calls or ()) > 1:
-            return ap.Match.incompatible()
+            return ap.Match.incompatible(salvageable_results=salvageable)
         verdict = match_verification(
             predicted, outcome, actions, candidate, workspace,
             mutation=_mutation, verification_exit=_workspace_verification_exit,
         )
         if proactive or verdict.verdict is not ap.MatchVerdict.INCOMPATIBLE:
-            return verdict
+            return ap.Match(
+                verdict=verdict.verdict,
+                reusable_tools=verdict.reusable_tools,
+                salvageable_results=salvageable,
+                details=verdict.details,
+            )
 
-    if not candidate.yielded and calls:
-        return ap.Match.indeterminate()
-    if isinstance(outcome, Mapping) and calls == []:
-        return ap.Match.incompatible()
-    return ap.Match.indeterminate()
+    return ap.Match.incompatible(salvageable_results=salvageable)
 
 
 def _match_tool(
     proposal: ap.ProposalView,
     authority: ap.CandidateFacts,
     outcome: Any,
+    salvageable: Sequence[ap.DeliveredResult],
 ) -> ap.Match:
-    if outcome is None:
-        return ap.Match.indeterminate()
     if isinstance(outcome, Mapping):
         kind = (proposal.provenance or {}).get('label')
         if kind in ('verification_pass', 'expected_test_failure'):
             code = verification_outcome(authority.arguments.get('command'), outcome, compound=True)
             if kind == 'verification_pass' and code == 0:
-                return ap.Match.compatible()
+                return ap.Match.compatible(salvageable_results=salvageable)
             if kind == 'expected_test_failure' and code == 1:
-                return ap.Match.compatible()
-    return ap.Match.incompatible()
+                return ap.Match.compatible(salvageable_results=salvageable)
+    return ap.Match.incompatible(salvageable_results=salvageable)
 
 
 def match_proposal(
@@ -618,11 +646,30 @@ def match_proposal(
     authority_outcome: Any,
     evidence: Any,
     workspace: str,
+    history: ap.History = (),
+    authority_observations: Sequence[ap.ToolRecord] | None = None,
+    action_freshness: ap.ActionFreshness | None = None,
+    policy_state: ap.PolicyState | None = None,
+    policy_config: Mapping[str, Any] | None = None,
 ) -> ap.Match:
     outcome = (evidence or {}).get('outcome', authority_outcome) if isinstance(evidence, Mapping) else authority_outcome
+    state = policy_state if policy_state is not None else ap.PolicyState({})
+    hist = _with_delivered_results(history, state, workspace)
+    fresh = action_freshness if action_freshness is not None else ap.ActionFreshness._from_raw(None)
+    salvageable = _salvageable_results(
+        candidate,
+        candidate_results,
+        hist,
+        authority_observations,
+        fresh,
+        workspace,
+        outcome,
+        policy_config or {},
+        references=(proposal.label != POST_EDIT_TEST),
+    )
     if candidate.speculation_kind == 'model_inference':
-        return _match_model(proposal, outcome, candidate, candidate_results, workspace)
-    return _match_tool(proposal, authority, outcome)
+        return _match_model(proposal, outcome, candidate, candidate_results, workspace, salvageable)
+    return _match_tool(proposal, authority, outcome, salvageable)
 
 
 def _fixture_experiment(
@@ -688,8 +735,9 @@ def _fixture_experiment(
     return ap.DeliveredResult(id=action_id, notification=notification, files=()), covered
 
 
-def _deliverable_results(
-    cand: ap.DisposeCandidate,
+def _salvageable_results(
+    candidate: ap.CandidateFacts,
+    candidate_results: Sequence[ap.ToolRecord],
     history: Sequence[ap.ToolRecord],
     observations: Sequence[ap.ToolRecord] | None,
     freshness: ap.ActionFreshness,
@@ -699,7 +747,7 @@ def _deliverable_results(
     *,
     references: bool = True,
 ) -> list[ap.DeliveredResult]:
-    actions = [entry for entry in cand.candidate_results if entry.tool_name]
+    actions = [entry for entry in candidate_results if entry.tool_name]
     if not actions:
         return []
 
@@ -738,7 +786,7 @@ def _deliverable_results(
     experiment: ap.DeliveredResult | None = None
     experiment_ids: set[str] = set()
     if references:
-        experiment, experiment_ids = _fixture_experiment(actions, cand.candidate, own_obs, workspace)
+        experiment, experiment_ids = _fixture_experiment(actions, candidate, own_obs, workspace)
 
     readonly: list[Any] = []
     if references:
@@ -778,7 +826,7 @@ def _deliverable_results(
         if freshness.available:
             readonly = [e for e in readonly if not freshness.is_tainted(e.get('action_id'))]
 
-    yielded = set(cand.candidate.yielded_action_ids)
+    yielded = set(candidate.yielded_action_ids)
     latest: dict[Any, Any] = {}
     seen: set[Any] = set()
     filtered_readonly = [
@@ -846,50 +894,47 @@ def _deliverable_results(
 
 def _dispose_one(
     entry: ap.DisposeCandidate,
-    history: Sequence[ap.ToolRecord],
-    observations: Sequence[ap.ToolRecord] | None,
-    freshness: ap.ActionFreshness,
     authority_outcome: Any,
-    workspace: str,
-    policy_config: Mapping[str, Any],
 ) -> ap.Disposition:
     cand = entry.candidate
     provenance = entry.proposal.provenance or {}
-    details = (entry.match.details if entry.match else None) or {}
+    details = entry.match.details or {}
     model = entry.proposal.model or (
         entry.proposal.payload.get('model') if isinstance(entry.proposal.payload, Mapping) else None
     )
     authority_model = authority_outcome.get('model') if isinstance(authority_outcome, Mapping) else None
     fast = model != authority_model if model else bool((provenance.get('extra') or {}).get('uses_candidate_model'))
-    accepted = entry.resolution == 'accepted'
+    compatible = entry.match.verdict == ap.MatchVerdict.COMPATIBLE
 
-    if accepted and details.get('matched_tool_pairs'):
+    if details.get('matched_tool_pairs') and entry.match.reusable_tools:
         pairs = details['matched_tool_pairs']
+        non_file_ids = {
+            p['mapping']['source_action_id']
+            for p in pairs
+            if p.get('file_dependency') is None
+        }
         return ap.Salvage(
-            reuse_tool_result=[
-                ap.ToolReuse(
-                    source_action_id=p['mapping']['source_action_id'],
-                    target_action_id=p['mapping']['target_action_id'],
-                    arguments=p['mapping'].get('arguments'),
-                    output_position=p['mapping'].get('output_position'),
-                )
-                for p in pairs
-            ],
-            results=[
-                ap.DeliveredResult(id=p['mapping']['source_action_id'], notification='Matching tool result transferred.', files=())
-                for p in pairs
-                if p.get('file_dependency') is None
-            ],
+            reuse_tool_result=list(entry.match.reusable_tools),
+            results=[r for r in entry.match.salvageable_results if r.id in non_file_ids],
         )
 
-    if accepted and (not fast or details.get('matched_tool_calls')):
-        return ap.Promote()
-    if details.get('verification_running') or details.get('matching_tool_running'):
-        return ap.Wait()
-    if entry.resolution in ('extent_reached', 'indeterminate') and authority_outcome is None and not entry.yielded:
-        return ap.Wait()
     if (
-        entry.resolution == 'indeterminate'
+        compatible
+        and not entry.yielded
+        and cand.full_acceptance_eligible
+        and (not fast or details.get('matched_tool_calls'))
+    ):
+        return ap.Promote()
+    if not entry.is_finished and (details.get('verification_running') or details.get('matching_tool_running')):
+        return ap.Wait()
+
+    safe = list(entry.match.salvageable_results)
+    if proposal_label := entry.proposal.label:
+        if proposal_label == POST_EDIT_TEST:
+            return ap.Salvage(results=safe) if safe else ap.Discard()
+
+    if (
+        not entry.is_finished
         and cand.speculation_kind == 'model_inference'
         and not entry.yielded
         and isinstance(authority_outcome, Mapping)
@@ -897,80 +942,19 @@ def _dispose_one(
     ):
         return ap.Yield()
 
-    if provenance.get('label') == POST_EDIT_TEST:
-        safe = _deliverable_results(
-            entry, history, observations, freshness,
-            workspace, authority_outcome, policy_config, references=False,
-        )
-        return ap.Salvage(results=safe) if safe else ap.Discard()
-
-    stopped = (
-        entry.is_finished
-        or entry.resolution in ('preempted', 'extent_reached')
-        or (cand.branch.status is ap.BranchStatusKind.BLOCKED and cand.branch.blocked_reason is ap.BlockedReason.EXTENT_REACHED)
-        or cand.branch.execution_state.get('turn_active') is False
-    )
-    safe = _deliverable_results(
-        entry, history, observations, freshness,
-        workspace, authority_outcome, policy_config,
-    )
-    if not accepted and cand.speculation_kind == 'model_inference' and (not stopped or cand.round_boundary):
+    if not compatible and not entry.is_finished and cand.speculation_kind == 'model_inference':
         return ap.Yield(results=safe)
     return ap.Salvage(results=safe) if safe else ap.Discard()
 
 
-def _notification_only_salvage(disp: ap.Salvage) -> bool:
-    return not disp.reuse_tool_result and disp.model_output is None and all(not r.files for r in disp.results)
-
-
-def _finalize_dispose(candidates: list[ap.DisposeCandidate], raw: dict[str, ap.Disposition]) -> ap.Dispose:
-    promote_winner = next((c.branch_id for c in candidates if isinstance(raw[c.branch_id], ap.Promote)), None)
-    if promote_winner is None:
-        return ap.Dispose(raw)
-    out: dict[str, ap.Disposition] = {}
-    for c in candidates:
-        bid = c.branch_id
-        disp = raw[bid]
-        if bid == promote_winner:
-            out[bid] = disp
-        elif isinstance(disp, (ap.Wait, ap.Promote)):
-            out[bid] = ap.Discard()
-        elif isinstance(disp, ap.Salvage):
-            out[bid] = disp if _notification_only_salvage(disp) else ap.Discard()
-        elif isinstance(disp, ap.Yield):
-            if disp.results and not disp.reuse_tool_result and all(not r.files for r in disp.results):
-                out[bid] = ap.Salvage(results=disp.results)
-            else:
-                out[bid] = ap.Discard()
-        else:
-            out[bid] = disp
-    return ap.Dispose(out)
-
-
 def dispose(
     candidates: list[ap.DisposeCandidate],
-    history: ap.History,
     authority_outcome: Any,
-    authority_observations: Sequence[ap.ToolRecord],
-    action_freshness: ap.PerBranch[ap.ActionFreshness],
-    workspace: str,
-    policy_state: ap.PolicyState,
-    policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
-    hist = _with_delivered_results(history, policy_state, workspace)
-    raw = {
-        entry.branch_id: _dispose_one(
-            entry,
-            hist,
-            authority_observations,
-            action_freshness[entry.branch_id],
-            authority_outcome,
-            workspace,
-            policy_config,
-        )
+    return ap.Dispose({
+        entry.branch_id: _dispose_one(entry, authority_outcome)
         for entry in candidates
-    }
-    return _finalize_dispose(candidates, raw)
+    })
 
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
@@ -1050,33 +1034,54 @@ def _truncate_baseline_notification(text: str) -> str:
     return text[:_BASELINE_MAX_CHARS]
 
 
+def _baseline_salvageable(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.DeliveredResult]:
+    outputs = [
+        (item, item.exit_code, item.output_text)
+        for item in candidate_results
+        if item.tool_name == 'bash'
+        and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
+        and (item.output_text or item.exit_code is not None)
+    ]
+    outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
+    if not outputs:
+        return []
+    notice = (
+        'Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
+        'so it does not reflect your edits and does not touch your workspace.\n'
+    )
+    for item, code, text in outputs:
+        notice += (
+            f"\nCommand: {item.arguments.get('command', '')}\n"
+            f"Exit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
+        )
+    return [ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
+
+
+def baseline_match(candidate_results: Sequence[ap.ToolRecord]) -> ap.Match:
+    return ap.Match.incompatible(salvageable_results=_baseline_salvageable(candidate_results))
+
+
 def baseline_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     raw: dict[str, ap.Disposition] = {}
     for entry in candidates:
-        if not entry.is_finished and entry.resolution not in ('preempted', 'extent_reached', 'task_finished'):
+        if not entry.is_finished:
             raw[entry.branch_id] = ap.Yield()
             continue
-        outputs = [
-            (item, item.exit_code, item.output_text)
-            for item in entry.candidate_results
-            if item.tool_name == 'bash'
-            and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
-            and (item.output_text or item.exit_code is not None)
-        ]
-        outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
-        if not outputs:
-            raw[entry.branch_id] = ap.Discard()
-            continue
-        notice = (
-            'Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
-            'so it does not reflect your edits and does not touch your workspace.\n'
-        )
-        for item, code, text in outputs:
-            notice += (
-                f"\nCommand: {item.arguments.get('command', '')}\n"
-                f"Exit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
-            )
-        raw[entry.branch_id] = ap.Salvage(
-            results=[ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
-        )
+        results = list(entry.match.salvageable_results)
+        raw[entry.branch_id] = ap.Salvage(results=results) if results else ap.Discard()
     return ap.Dispose(raw)
+
+
+def global_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    seen: set[str] = set()
+    out: dict[str, ap.Disposition] = {}
+    for c in candidates:
+        disp = c.local_disposition if c.local_disposition is not None else ap.Discard()
+        is_pure_salvage = isinstance(disp, ap.Salvage) and not disp.reuse_tool_result and disp.model_output is None
+        is_pure_yield = isinstance(disp, ap.Yield) and not disp.reuse_tool_result
+        if (is_pure_salvage or is_pure_yield) and all(not r.files for r in disp.results):
+            kept = [r for r in disp.results if not (r.notification in seen or seen.add(r.notification))]
+            out[c.branch_id] = (ap.Salvage(results=kept) if kept else ap.Discard()) if is_pure_salvage else ap.Yield(results=kept)
+        else:
+            out[c.branch_id] = disp
+    return ap.Dispose(out)

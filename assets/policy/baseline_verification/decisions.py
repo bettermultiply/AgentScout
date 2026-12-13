@@ -60,30 +60,34 @@ def effect(effect: ap.EffectAction) -> ap.Effect:
     return check_workspace_effect(effect)
 
 
+def _baseline_salvage(candidate_results: list[ap.ToolRecord]) -> list[ap.DeliveredResult]:
+    bash_results = [
+        item for item in candidate_results
+        if item.tool_name == 'bash'
+        and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
+    ]
+    selected = [item for item in bash_results if _is_completed_verification(item)] or bash_results
+    if not selected:
+        return []
+    sections = ['Initial baseline verification (unmodified initial-repository snapshot):']
+    for item in selected:
+        cmd = str(item.arguments.get('command') or '')
+        sections.append(
+            f"Command: {cmd}\nExit code: {item.exit_code}\nOutput:\n{item.output_text}"
+        )
+    return [ap.DeliveredResult(id=selected[0].action_id, notification='\n\n'.join(sections), files=())]
+
+
+def match(candidate_results: list[ap.ToolRecord]) -> ap.Match:
+    return ap.Match.incompatible(salvageable_results=_baseline_salvage(candidate_results))
+
+
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     by_branch: dict[str, ap.Disposition] = {}
     for cand in candidates:
         if not cand.is_finished:
             by_branch[cand.branch_id] = ap.Yield()
             continue
-
-        bash_results = [
-            item for item in cand.candidate_results
-            if item.tool_name == 'bash'
-            and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
-        ]
-        selected = [item for item in bash_results if _is_completed_verification(item)] or bash_results
-        if not selected:
-            by_branch[cand.branch_id] = ap.Discard()
-            continue
-
-        sections = ['Initial baseline verification (unmodified initial-repository snapshot):']
-        for item in selected:
-            cmd = str(item.arguments.get('command') or '')
-            sections.append(
-                f"Command: {cmd}\nExit code: {item.exit_code}\nOutput:\n{item.output_text}"
-            )
-        by_branch[cand.branch_id] = ap.Salvage(
-            results=[ap.DeliveredResult(id=selected[0].action_id, notification='\n\n'.join(sections), files=())],
-        )
+        results = list(cand.match.salvageable_results)
+        by_branch[cand.branch_id] = ap.Salvage(results=results) if results else ap.Discard()
     return ap.Dispose(by_branch)

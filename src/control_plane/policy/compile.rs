@@ -1,4 +1,3 @@
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::{
     borrow::Cow,
@@ -226,27 +225,10 @@ impl EffectOptions {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(try_from = "String", into = "&'static str")]
-pub(super) struct IndeterminateMatch;
-
-impl TryFrom<String> for IndeterminateMatch {
-    type Error = &'static str;
-
-    fn try_from(value: String) -> Result<Self, Self::Error> {
-        if value == "indeterminate" { Ok(Self) } else { Err("expected 'indeterminate'") }
-    }
-}
-
-impl From<IndeterminateMatch> for &'static str {
-    fn from(_: IndeterminateMatch) -> Self { "indeterminate" }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum MatchBinding {
     Exact { exact: ExactMatch },
-    Indeterminate(IndeterminateMatch),
     Python(WithPython<MatchOptions>),
 }
 
@@ -353,7 +335,7 @@ impl ExactMatch {
     ) -> Value {
         let failed = action_failed || [evidence, outcome].into_iter().any(|value| value["is_error"] == true);
         let matches = if failed {
-            Some(false)
+            false
         } else {
             match self {
                 Self::ToolCalls => {
@@ -362,27 +344,21 @@ impl ExactMatch {
                     };
                     let actual = [outcome.get("tool_calls"), evidence.get("tool_calls"), Some(authority_calls)]
                         .into_iter().flatten().find(|calls| !calls.is_null()).unwrap_or(&Value::Null);
-                    if expected.is_null() || actual.is_null() { None } else {
-                        Some(expected.as_array().zip(actual.as_array()).is_some_and(|(expected, actual)| {
-                            expected.len() == actual.len() && expected.iter().zip(actual).all(|(left, right)| {
-                                left["name"].as_str().is_some() && left["name"] == right["name"]
-                                    && left.get("arguments").is_some_and(|args| right.get("arguments") == Some(args))
-                            })
-                        }))
-                    }
+                    !expected.is_null() && !actual.is_null() && expected.as_array().zip(actual.as_array()).is_some_and(|(expected, actual)| {
+                        expected.len() == actual.len() && expected.iter().zip(actual).all(|(left, right)| {
+                            left["name"].as_str().is_some() && left["name"] == right["name"]
+                                && left.get("arguments").is_some_and(|args| right.get("arguments") == Some(args))
+                        })
+                    })
                 }
                 Self::ToolOutput => {
                     let actual = [evidence.get("payload"), outcome.get("payload"), Some(outcome)]
                         .into_iter().flatten().find(|value| !value.is_null());
-                    actual.filter(|_| !payload.is_null()).map(|actual| payload == actual)
+                    actual.filter(|_| !payload.is_null()).is_some_and(|actual| payload == actual)
                 }
             }
         };
-        json!({"verdict": match matches {
-            Some(true) => "compatible",
-            Some(false) => "incompatible",
-            None => "indeterminate",
-        }})
+        json!({"verdict": if matches { "compatible" } else { "incompatible" }})
     }
 }
 
@@ -548,6 +524,7 @@ pub(super) struct Definition {
     on_task_end: Option<PythonBinding>,
     pub(super) select: SelectBinding,
     pub(super) effect: Option<EffectBinding>,
+    pub(super) dispose: Option<DisposeBinding>,
     pub(super) rebalance: RebalanceBinding,
     pub(super) rules: Vec<RuleDefinition>,
     #[serde(default)]
@@ -708,6 +685,8 @@ pub struct PolicyRecord {
     predict_defaults: BTreeMap<String, BTreeMap<String, Value>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     dispose_modes: BTreeMap<String, SavedDisposeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    global_dispose_mode: Option<SavedDisposeMode>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -756,6 +735,7 @@ impl PolicyRecord {
             exact_matches: BTreeMap::new(),
             predict_defaults: BTreeMap::new(),
             dispose_modes: BTreeMap::new(),
+            global_dispose_mode: None,
         }))
     }
 
@@ -848,11 +828,29 @@ impl CompiledPolicy {
                 };
                 (rule.name.clone(), mode)
             }).collect(),
+            global_dispose_mode: self.decisions.get(&Decision::Dispose).map(|binding| {
+                if binding.python().is_some() {
+                    SavedDisposeMode::Custom
+                } else {
+                    SavedDisposeMode::PromoteOrDiscard
+                }
+            }),
         })
     }
 
     pub(crate) fn apply_parameters(&mut self, record: &PolicyRecord) -> io::Result<()> {
         self.record_dir.clone_from(&record.record_dir);
+        if let Some(mode) = record.global_dispose_mode {
+            match mode {
+                SavedDisposeMode::PromoteOrDiscard => {
+                    self.decisions.insert(Decision::Dispose, Binding::Dispose(DisposeBinding::default()));
+                }
+                SavedDisposeMode::Custom => require(
+                    self.decisions.get(&Decision::Dispose).is_some_and(|b| b.python().is_some()),
+                    "missing saved global dispose function",
+                )?,
+            }
+        }
         for (&decision, binding) in &mut self.decisions {
             if let Some(parameters) = record.parameters.get(decision.as_str()) {
                 binding.apply_parameters(parameters)?;
@@ -865,6 +863,7 @@ impl CompiledPolicy {
             .chain(record.predict_defaults.keys()).chain(record.dispose_modes.keys()) {
             require(self.rules.iter().any(|rule| &rule.name == key), &format!("missing saved Policy rule {key}"))?;
         }
+        let has_top_level = |d: Decision, top: &BTreeMap<Decision, Binding>| top.contains_key(&d);
         for rule in &mut self.rules {
             if let Some(&mode) = record.launch_modes.get(&rule.name) {
                 rule.decisions.insert(Decision::Launch, Binding::Launch(LaunchBinding::Mode(mode)));
@@ -899,8 +898,11 @@ impl CompiledPolicy {
                 rule.decisions.insert(Decision::Match, Binding::Match(MatchBinding::Exact { exact }));
             }
             for (&decision, binding) in &mut rule.decisions {
-                if let Some(parameters) = record.parameters.get(&decision.route(Some(&rule.name)))
-                    .or_else(|| record.parameters.get(decision.as_str())) {
+                if let Some(parameters) = record.parameters.get(&decision.route(Some(&rule.name))).or_else(|| {
+                    (!has_top_level(decision, &self.decisions))
+                        .then(|| record.parameters.get(decision.as_str()))
+                        .flatten()
+                }) {
                     binding.apply_parameters(parameters)?;
                 }
             }
@@ -912,6 +914,16 @@ impl CompiledPolicy {
         self.validate()?;
         self.digest = self.content_digest()?;
         Ok(())
+    }
+
+    pub(crate) fn has_global_dispose(&self) -> bool {
+        self.decisions.contains_key(&Decision::Dispose)
+    }
+
+    pub(crate) fn rule_order(&self, rule_name: Option<&str>) -> usize {
+        rule_name
+            .and_then(|name| self.rules.iter().position(|rule| rule.name == name))
+            .unwrap_or(self.rules.len())
     }
 
     pub(crate) fn builtin_dispose(&self, rule_name: Option<&str>) -> bool {
@@ -1182,7 +1194,7 @@ impl CompiledPolicy {
         require(self.record_dir.as_ref().is_none_or(|dir| dir.is_absolute()), "record directory must be absolute")?;
         require(self.version == 1, "unsupported compiled Policy version")?;
         require(
-            self.decisions.keys().copied().filter(|decision| !matches!(decision, Decision::Effect | Decision::OnTaskEnd)).collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
+            self.decisions.keys().copied().filter(|decision| !matches!(decision, Decision::Effect | Decision::Dispose | Decision::OnTaskEnd)).collect::<BTreeSet<_>>() == Decision::GLOBAL.into(),
             "incomplete global Decision bindings",
         )?;
         require(
@@ -1357,6 +1369,9 @@ impl PolicyEngine {
         ]);
         if let Some(effect) = definition.effect {
             decisions.insert(Decision::Effect, Binding::Effect(effect));
+        }
+        if let Some(dispose) = definition.dispose {
+            decisions.insert(Decision::Dispose, Binding::Dispose(dispose));
         }
         if let Some(callback) = definition.on_task_end {
             decisions.insert(Decision::OnTaskEnd, Binding::OnTaskEnd(callback));
@@ -1597,6 +1612,7 @@ fn normalize_definition(raw: &mut Value, index: &FunctionIndex) -> io::Result<()
         ("select", Decision::Select, false),
         ("rebalance", Decision::Rebalance, false),
         ("effect", Decision::Effect, true),
+        ("dispose", Decision::Dispose, true),
         ("on_task_end", Decision::OnTaskEnd, true),
     ] {
         normalize_field(root, key, decision, opt_in, index)?;
@@ -1639,7 +1655,6 @@ fn is_builtin_impl(decision: Decision, value: &Value) -> bool {
         (Decision::Rebalance, Value::Bool(false)) => true,
         (Decision::Launch, Value::String(s)) => matches!(s.as_str(), "eager" | "lazy" | "absent"),
         (Decision::Predict, Value::Object(m)) => m.contains_key("draft"),
-        (Decision::Match, Value::String(s)) => s == "indeterminate",
         (Decision::Match, Value::Object(m)) => m.contains_key("exact"),
         (Decision::Dispose, Value::String(s)) => s == "promote_or_discard",
         (Decision::Dispose, Value::Object(m)) => m.contains_key("mode"),

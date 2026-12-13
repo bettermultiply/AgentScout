@@ -38,7 +38,7 @@ const implementations = [
     "    return ap.Match.VERDICT()",
     "",
     "def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:",
-    "    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Discard() for c in candidates})",
+    "    return ap.Dispose({c.branch_id: ap.Promote() if (c.match.verdict == ap.MatchVerdict.COMPATIBLE and not c.yielded and c.candidate.full_acceptance_eligible) else ap.Discard() for c in candidates})",
 ].join('\n') + '\n';
 
 for (const scenario of ['hit', 'miss', 'bind']) test('candidate environment ' + scenario, {timeout:30000}, async t => {

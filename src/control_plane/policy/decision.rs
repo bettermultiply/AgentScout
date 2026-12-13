@@ -255,7 +255,7 @@ impl Decision {
             Self::Launch => &["chance", "authority", "candidates", "context"],
             Self::Effect => &["effect", "context"],
             Self::Match => &["proposal", "evidence", "context"],
-            Self::Dispose => &["chance_id", "candidates", "context"],
+            Self::Dispose => &["parent_branch_id", "candidates", "context"],
             Self::OnTaskEnd => &["task", "authority_actions", "speculations", "meta"],
         }
     }

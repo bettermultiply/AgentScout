@@ -116,8 +116,11 @@ pub(super) struct MatchWorkInput {
 }
 
 pub(super) struct CohortDisposeInput {
-    dispose: PolicyInput,
+    parent_branch_id: String,
+    candidates_json: Vec<Value>,
     candidates: Vec<CohortCandidateMeta>,
+    rule_groups: Vec<(Option<String>, Vec<usize>, serde_json::Map<String, Value>)>,
+    global_ctx: Option<serde_json::Map<String, Value>>,
     overlap_checks: Vec<(usize, OverlapCheck)>,
     freshness_checks: BTreeMap<usize, FreshnessInputs>,
 }
@@ -126,13 +129,24 @@ use crate::control_plane::speculative_tree::conflict::{self, FreshnessInputs, co
 
 struct CohortCandidateMeta {
     branch_id: String,
-    explicit_resolution: bool,
-    resolution: String,
+    chance_id: String,
+    rule_name: Option<String>,
     verdict: String,
+    match_policy_error: Option<String>,
     yielded: bool,
+    full_acceptance_eligible: bool,
+    action_writer_conflicts: BTreeMap<String, Vec<String>>,
     results: BTreeMap<String, ResultMetadata>,
     tool_reuse: Option<(String, HashSet<String>)>,
     model_output_eligible: bool,
+}
+
+impl CohortCandidateMeta {
+    fn conflicts_with(&self, action_id: &str, writer_branch_id: &str) -> bool {
+        self.action_writer_conflicts
+            .get(action_id)
+            .is_some_and(|writers| writers.iter().any(|w| w == writer_branch_id))
+    }
 }
 
 pub(super) struct OverlapCheck {
@@ -210,8 +224,8 @@ impl SpeculationCoordinator {
             ControlOperation::Match(candidate) => {
                 Self::prepare_match_work(tree, policy, candidate)
             }
-            ControlOperation::Dispose(chance_id, entries) => {
-                Self::prepare_cohort_dispose(tree, policy, chance_id, entries)
+            ControlOperation::Dispose(parent_branch_id, entries) => {
+                Self::prepare_cohort_dispose(tree, policy, parent_branch_id, entries)
             }
             ControlOperation::Establish(command) => {
                 Self::prepare_establish(tree, policy, capabilities, command)
@@ -410,14 +424,14 @@ impl SpeculationCoordinator {
                         .and_then(|fs| fs.path_comparison)
                         .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
                     {
-                        if input.dispose.data["candidates"][idx].get("unchanged_overlaps").is_some() {
-                            input.dispose.data["candidates"][idx]["unchanged_overlaps"] = json!({
+                        if input.candidates_json[idx].get("unchanged_overlaps").is_some() {
+                            input.candidates_json[idx]["unchanged_overlaps"] = json!({
                                 "files": comp.unchanged_files,
                                 "dirs": comp.unchanged_dirs,
                             });
                         }
                         if let Some(freshness) = input.freshness_checks.remove(&idx) {
-                            input.dispose.data["candidates"][idx]["action_freshness"] =
+                            input.candidates_json[idx]["action_freshness"] =
                                 compute_action_freshness(
                                     &freshness,
                                     &comp.unchanged_files,
@@ -777,6 +791,7 @@ impl SpeculationCoordinator {
                 verdict: "incompatible".into(),
                 reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
                 audit: None,
+                policy_error: None,
                 validated_at_ms: None,
                 validation_duration_ms: None,
             })));
@@ -799,10 +814,10 @@ impl SpeculationCoordinator {
     fn prepare_cohort_dispose(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
-        chance_id: &str,
-        entries: &[(String, Option<String>)],
+        parent_branch_id: &str,
+        entries: &[String],
     ) -> Result<DispatchedOperation, String> {
-        Self::prepare_dispose(policy, tree, chance_id, entries)
+        Self::prepare_dispose(policy, tree, parent_branch_id, entries)
             .map(|input| DispatchedOperation::Dispose(Box::new(input)))
             .map_err(|error| error.to_string())
     }
@@ -1151,7 +1166,7 @@ impl SpeculationCoordinator {
             if let Some(items) = value.as_array() { span.record("result_count", items.len()); }
             let outcome = value["actions"][0]["intent"].as_str()
                 .or_else(|| value["verdict"].as_str()).or_else(|| value.as_str());
-            if let Some(outcome @ ("Promote" | "PartialPromote" | "Discard" | "Retain" | "compatible" | "incompatible" | "indeterminate" | "continue" | "stop")) = outcome {
+            if let Some(outcome @ ("Promote" | "Salvage" | "Yield" | "Wait" | "Discard" | "compatible" | "incompatible" | "continue" | "stop")) = outcome {
                 span.record("result", outcome);
             }
         }
@@ -1215,7 +1230,7 @@ impl SpeculationCoordinator {
         let depth = |chance: &crate::control_plane::speculative_tree::ChanceRecord| {
             tree.branches[&chance.parent_branch_id].assumption_set.len()
         };
-        let active = tree.pending_candidates();
+        let active = tree.active_candidates();
         if policy.declarative_select(active.len()).is_some() {
             let frontier = frontier
                 .into_iter()
@@ -1418,11 +1433,11 @@ impl SpeculationCoordinator {
                 .filter(|branch| branch.role == BranchRole::Candidate && branch.chance_id.is_some())
         };
         let active: Vec<_> = candidates()
-            .filter(|branch| branch.is_running_candidate())
+            .filter(|branch| branch.is_rebalanceable_active())
             .map(view)
             .collect();
         let paused: Vec<_> = candidates()
-            .filter(|branch| branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
+            .filter(|branch| !branch.preempted && branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
             .map(view)
             .collect();
         let authority = tree.authority_branch_id.as_deref();
@@ -1511,20 +1526,10 @@ impl SpeculationCoordinator {
             .as_ref()
             .and_then(|id| tree.chances.get(id))
             .and_then(|chance| chance.rule_name.as_deref());
-        let proposal_view = json!({
-            "id": proposal.proposal_id,
-            "payload": proposal.payload,
-            "provenance": proposal.provenance,
-            "model_options": proposal.model_options,
-            "base_chance_id": proposal.base_chance_id,
-        });
-        let candidate_fact = proposal
-            .payload
-            .is_none()
-            .then(|| tree.candidate_model_fact(candidate_id))
-            .flatten();
         let chance_id = branch.chance_id.as_deref();
         let reuse_boundary = tree.tool_reuse_boundary(branch);
+        let (proposal_view, candidate_fact, candidate_facts, ..) =
+            build_candidate_facts_view(tree, branch, chance_id, operation_id, proposal);
         let cross_boundary = reuse_boundary.filter(|_| branch.yielded);
         let authority_action = cross_boundary.map_or(operation_id, |(id, _)| id);
         let reuse_outcome = cross_boundary.map(|(id, calls)| {
@@ -1568,18 +1573,7 @@ impl SpeculationCoordinator {
                 authority_facts["active_tools"] = json!(active_tools(tree, Some(p)));
             }
         }
-        let mut candidate_facts = match_facts(
-            tree,
-            Some(candidate_id),
-            operation_id,
-            proposal.payload.as_ref(),
-            candidate_fact,
-        );
-        candidate_facts["full_acceptance_eligible"] =
-            json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
-        candidate_facts["reattached"] = json!(branch.reattached);
-        candidate_facts["tool_reuse_eligible"] = json!(reuse_boundary.is_some());
-        candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
+
 
         let sibling_candidate_count = tree
             .pending_candidates()
@@ -1648,15 +1642,10 @@ impl SpeculationCoordinator {
                 failed,
             )
         });
-        let overlap_check = build_overlap_check(
-            policy,
-            tree,
-            branch,
-            parent,
-            chance_id,
-            rule_name,
-            Decision::Match,
-        );
+        let match_fields = policy.active_context_fields(Decision::Match, rule_name);
+        let need_overlap = match_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps)
+            || match_fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness);
+        let overlap_check = build_overlap_check_if(need_overlap, policy, tree, branch, parent, chance_id);
         let freshness = if overlap_check.is_some() { freshness_inputs } else { None };
         Ok(MatchWorkInput {
             matching: MatchInput {
@@ -1693,7 +1682,7 @@ impl SpeculationCoordinator {
         };
         let verdict = result["verdict"]
             .as_str()
-            .unwrap_or("indeterminate")
+            .unwrap_or("incompatible")
             .to_owned();
         let reusable_tools = result
             .get("reusable_tools")
@@ -1721,6 +1710,7 @@ impl SpeculationCoordinator {
             salvageable_results,
             details,
             audit,
+            policy_error: None,
             validated_at_ms,
             validation_duration_ms,
         })
@@ -1729,150 +1719,141 @@ impl SpeculationCoordinator {
     pub(super) fn prepare_dispose(
         policy: &CompiledPolicy,
         tree: &SpeculativeTree,
-        chance_id: &str,
-        entries: &[(String, Option<String>)],
+        parent_or_chance_id: &str,
+        entries: &[String],
     ) -> Result<CohortDisposeInput, Box<dyn std::error::Error>> {
-        let chance = tree
-            .chances
-            .get(chance_id)
-            .ok_or("candidate Chance is missing")?;
-        let parent = Some(chance.parent_branch_id.as_str());
-        let rule_name = chance.rule_name.as_deref();
-        let operation_id = chance.operation_id.as_str();
-        let outcome = chance.authority_outcome.as_ref().unwrap_or(&Value::Null);
-        let dispose_ctx = ContextBuilder::build(&ContextScope {
-            tree,
-            policy,
-            decision: Decision::Dispose,
-            rule_name,
-            branch_id: parent,
-            parent_branch_id: parent,
-            chance_id: Some(chance_id),
-            operation_id: Some(operation_id),
-            request: None,
-            runtime_capabilities: None,
-            authority_outcome: Some(outcome),
-            candidate_id: None,
+        if entries.is_empty() {
+            return Err("dispose cohort must contain at least one candidate".into());
+        }
+        let mut ordered_ids: Vec<String> = entries.to_vec();
+        ordered_ids.sort_by_key(|bid| {
+            let branch = tree.branches.get(bid);
+            let rule_name = branch
+                .and_then(|b| b.chance_id.as_ref())
+                .and_then(|cid| tree.chances.get(cid))
+                .and_then(|c| c.rule_name.as_deref());
+            (policy.rule_order(rule_name), branch.map_or(u64::MAX, |b| b.generation))
         });
-        let active_fields = policy.active_context_fields(Decision::Dispose, rule_name);
-        let want_writes = active_fields.contains(&crate::control_plane::policy::ContextField::ActionWrites);
-        let want_reads = active_fields.contains(&crate::control_plane::policy::ContextField::ActionReads);
-        let want_overlaps = active_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
-        let want_freshness = active_fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness);
 
-        let cohort_writes: Vec<(&str, std::collections::BTreeSet<String>, bool)> = entries
-            .iter()
-            .filter_map(|(id, _)| {
-                let branch = tree.branch(id).ok()?;
-                let (paths, truncated) = branch.progress.write_summary()?;
-                Some((id.as_str(), paths, truncated))
-            })
-            .collect();
-        let deferred_post = tree.deferred_fork_post_writes(chance_id);
-        let mut candidates_json = Vec::with_capacity(entries.len());
-        let mut candidates_meta = Vec::with_capacity(entries.len());
+        let first_chance_id = tree.branch(&ordered_ids[0])?.chance_id.as_deref().ok_or("candidate Chance ID is missing")?;
+        let first_chance = tree.chances.get(first_chance_id).ok_or("candidate Chance is missing")?;
+        let parent_branch_id = if tree.branches.contains_key(parent_or_chance_id) {
+            parent_or_chance_id.to_owned()
+        } else {
+            first_chance.parent_branch_id.clone()
+        };
+        let parent = Some(parent_branch_id.as_str());
+
+        let mut union_fields = if policy.has_global_dispose() {
+            policy.active_context_fields(Decision::Dispose, None)
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        let workspace = tree.workspace();
+        let mut all_meta = Vec::with_capacity(ordered_ids.len());
+        let mut cohort_writes = Vec::with_capacity(ordered_ids.len());
+
+        for cid_branch in &ordered_ids {
+            let branch = tree.branch(cid_branch)?;
+            let chance_id = branch.chance_id.as_deref().ok_or("candidate Chance ID is missing")?;
+            let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
+            if chance.parent_branch_id != parent_branch_id {
+                return Err("all candidates in a Dispose cohort must share parent_branch_id".into());
+            }
+            union_fields.extend(policy.active_context_fields(Decision::Dispose, chance.rule_name.as_deref()));
+            let meta = result_metadata(branch, &workspace);
+            let write_summary = branch.progress.write_summary().or_else(|| {
+                let paths: std::collections::BTreeSet<String> = meta
+                    .values()
+                    .filter_map(|rm| rm.allowed_files.as_ref().ok())
+                    .flatten()
+                    .filter_map(|p| p.to_str().map(str::to_owned))
+                    .collect();
+                (!paths.is_empty()).then_some((paths, false))
+            });
+            if let Some((paths, truncated)) = write_summary {
+                cohort_writes.push((cid_branch.as_str(), paths, truncated));
+            }
+            all_meta.push(meta);
+        }
+
+        let want_writes = union_fields.contains(&crate::control_plane::policy::ContextField::ActionWrites);
+        let want_reads = union_fields.contains(&crate::control_plane::policy::ContextField::ActionReads);
+        let want_overlaps = union_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps);
+        let want_freshness = union_fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness);
+
+        let mut candidates_json = Vec::with_capacity(ordered_ids.len());
+        let mut candidates_meta = Vec::with_capacity(ordered_ids.len());
         let mut overlap_checks = Vec::new();
         let mut freshness_checks = BTreeMap::new();
+        let mut rule_group_indices: Vec<(Option<String>, Vec<usize>, String)> = Vec::new();
 
-        for (idx, (candidate_id, explicit_resolution)) in entries.iter().enumerate() {
+        for (idx, (candidate_id, mut results)) in ordered_ids.iter().zip(all_meta).enumerate() {
             let branch = tree.branch(candidate_id)?;
-            let proposal = tree
-                .branch_proposal(candidate_id)
-                .ok_or("candidate Proposal is missing")?;
-            let proposal_view = json!({
-                "id": proposal.proposal_id,
-                "payload": proposal.payload,
-                "provenance": proposal.provenance,
-                "model_options": proposal.model_options,
-                "base_chance_id": proposal.base_chance_id,
-            });
-            let candidate_fact = proposal
-                .payload
-                .is_none()
-                .then(|| tree.candidate_model_fact(candidate_id))
-                .flatten();
-            let mut candidate_facts = match_facts(
-                tree,
-                Some(candidate_id),
-                operation_id,
-                proposal.payload.as_ref(),
-                candidate_fact,
-            );
-            candidate_facts["full_acceptance_eligible"] =
-                json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
-            candidate_facts["reattached"] = json!(branch.reattached);
-            candidate_facts["tool_reuse_eligible"] =
-                json!(tree.tool_reuse_boundary(branch).is_some());
-            candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
+            let chance_id = branch.chance_id.as_deref().ok_or("candidate Chance ID is missing")?;
+            let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
+            let rule_name = chance.rule_name.as_deref();
+            let proposal = tree.branch_proposal(candidate_id).ok_or("candidate Proposal is missing")?;
+            let cached = tree.cached_match(candidate_id).ok_or("candidate Match outcome is missing before Dispose")?;
 
-            let cached = explicit_resolution
-                .is_none()
-                .then(|| tree.cached_match(candidate_id))
-                .flatten();
-            let match_json = cached.map_or(Value::Null, |m| {
-                let mut obj = json!({"verdict": m.verdict});
-                if !m.reusable_tools.is_empty() {
-                    obj["reusable_tools"] = json!(m.reusable_tools);
-                }
-                if !m.salvageable_results.is_empty() {
-                    obj["salvageable_results"] = json!(m.salvageable_results);
-                }
-                if !m.details.is_null() {
-                    obj["details"] = m.details.clone();
-                }
-                obj
-            });
-            let verdict = cached
-                .map(|m| m.verdict.clone())
-                .unwrap_or_else(|| "indeterminate".to_owned());
-            let resolution = explicit_resolution
-                .as_deref()
-                .unwrap_or(match (branch.yielded, verdict.as_str()) {
-                    (true, _) => "rejected",
-                    (_, "compatible") => "accepted",
-                    (_, "indeterminate") => "indeterminate",
-                    (_, "error") => "error",
-                    _ => "rejected",
-                })
-                .to_owned();
+            let (
+                proposal_view,
+                _,
+                candidate_facts,
+                full_acceptance_eligible,
+                model_output_eligible,
+                deferred_post,
+                deferred_unsalvageable,
+                deferred_model_safe,
+            ) = build_candidate_facts_view(tree, branch, Some(chance_id), &chance.operation_id, proposal);
 
-            let is_finished = matches!(
-                explicit_resolution.as_deref(),
-                Some("preempted" | "extent_reached" | "task_finished")
-            ) || matches!(
-                branch.status,
-                BranchStatus::Blocked(
-                    crate::control_plane::gateway::agent::protocol::BlockedReason::ExtentReached
-                        | crate::control_plane::gateway::agent::protocol::BlockedReason::EffectGate
-                ) | BranchStatus::Finished
-            ) || !branch.execution_state.turn_active;
-            let mut action_writer_conflicts: std::collections::BTreeMap<String, Vec<String>> =
-                std::collections::BTreeMap::new();
+            let mut match_json = json!({"verdict": cached.verdict});
+            if !cached.reusable_tools.is_empty() {
+                match_json["reusable_tools"] = json!(cached.reusable_tools);
+            }
+            if !cached.salvageable_results.is_empty() {
+                match_json["salvageable_results"] = json!(cached.salvageable_results);
+            }
+            if !cached.details.is_null() {
+                match_json["details"] = cached.details.clone();
+            }
+
+            let mut action_writer_conflicts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            let no_tracked_writes = branch.progress.write_summary().is_none();
             for (writer_id, write_paths, writes_truncated) in &cohort_writes {
                 if *writer_id == candidate_id.as_str() {
                     continue;
                 }
-                for action_id in branch
-                    .progress
-                    .actions_conflicting_with_writes(write_paths, *writes_truncated)
-                {
-                    action_writer_conflicts
-                        .entry(action_id)
-                        .or_default()
-                        .push((*writer_id).to_owned());
+                for action_id in branch.progress.actions_conflicting_with_writes(write_paths, *writes_truncated) {
+                    action_writer_conflicts.entry(action_id).or_default().push((*writer_id).to_owned());
+                }
+                if no_tracked_writes {
+                    for (aid, rm) in &results {
+                        if let Ok(allowed) = &rm.allowed_files {
+                            let paths: std::collections::BTreeSet<String> =
+                                allowed.iter().filter_map(|p| p.to_str().map(str::to_owned)).collect();
+                            if (*writes_truncated && !paths.is_empty()) || conflict::paths_overlap(&paths, write_paths) {
+                                let list = action_writer_conflicts.entry(aid.clone()).or_default();
+                                if !list.iter().any(|w| w == *writer_id) {
+                                    list.push((*writer_id).to_owned());
+                                }
+                            }
+                        }
+                    }
                 }
             }
-            let candidate_results = super::context::extract_candidate_results(tree, candidate_id, parent);
+
             let mut entry = json!({
                 "branch_id": candidate_id,
-                "operation_id": operation_id,
+                "chance_id": chance_id,
+                "rule_name": chance.rule_name,
+                "operation_id": chance.operation_id,
                 "proposal": proposal_view,
-                "resolution": resolution,
                 "match": match_json,
+                "is_finished": tree.is_candidate_finished(branch),
                 "yielded": branch.yielded,
-                "is_finished": is_finished,
                 "candidate": candidate_facts,
-                "candidate_results": candidate_results,
+                "candidate_results": super::context::extract_candidate_results(tree, candidate_id, parent),
                 "usage": branch.usage_totals,
                 "action_writer_conflicts": action_writer_conflicts,
             });
@@ -1882,50 +1863,52 @@ impl SpeculationCoordinator {
             if want_reads {
                 entry["action_reads"] = branch.progress.action_reads_json();
             }
-            let freshness_inputs = if want_freshness {
+            let freshness_inputs = want_freshness.then(|| {
                 let inputs = build_freshness_inputs(
                     branch,
                     entry["candidate_results"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                     super::context::extract_authority_write_summary(tree, Some(chance_id), parent, Some(candidate_id)),
                 );
                 entry["action_freshness"] = compute_action_freshness(&inputs, &[], &[], &policy.ignore_globs);
-                Some(inputs)
-            } else {
-                None
-            };
+                inputs
+            });
             if want_overlaps {
                 entry["unchanged_overlaps"] = json!({"files": [], "dirs": []});
             }
-            if (want_overlaps || want_freshness)
-                && let Some(check) = build_overlap_check(
-                    policy,
-                    tree,
-                    branch,
-                    parent,
-                    Some(chance_id),
-                    rule_name,
-                    Decision::Dispose,
-                )
-            {
+            let mut rule_fields = policy.active_context_fields(Decision::Dispose, rule_name);
+            if policy.has_global_dispose() {
+                rule_fields.extend(policy.active_context_fields(Decision::Dispose, None));
+            }
+            let need_overlap = rule_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps)
+                || rule_fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness);
+            if let Some(check) = build_overlap_check_if(need_overlap, policy, tree, branch, parent, Some(chance_id)) {
                 overlap_checks.push((idx, check));
                 if let Some(inputs) = freshness_inputs {
                     freshness_checks.insert(idx, inputs);
                 }
             }
-            let mut deferred_model_safe = true;
-            if let Some((ref w_post, complete_post)) = deferred_post {
-                let (unsalvageable, model_safe) = branch.progress.deferred_reuse(w_post, complete_post);
-                deferred_model_safe = model_safe && branch.active_actions.is_empty();
-                entry["deferred_unsalvageable_actions"] = json!(unsalvageable);
+            if let Some((w_post, complete_post)) = deferred_post {
+                entry["deferred_fork_post_writes"] = json!({
+                    "paths": w_post,
+                    "complete": complete_post,
+                    "empty": w_post.is_empty(),
+                });
+                if let Some(unsalvageable) = deferred_unsalvageable {
+                    entry["deferred_unsalvageable_actions"] = json!(unsalvageable);
+                }
                 entry["deferred_model_output_safe"] = json!(deferred_model_safe);
             }
             candidates_json.push(entry);
 
-            let mut results = result_metadata(branch, &tree.workspace());
+            if let Some((_, indices, _)) = rule_group_indices.iter_mut().find(|(r, _, _)| *r == chance.rule_name) {
+                indices.push(idx);
+            } else {
+                rule_group_indices.push((chance.rule_name.clone(), vec![idx], chance_id.to_owned()));
+            }
+
             results.retain(|id, _| !branch.reused_source_actions.contains(id));
             let tool_reuse = tree.tool_reuse_boundary(branch).map(|(id, calls)| {
-                let mut targets = HashSet::new();
-                let mut repeated = HashSet::new();
+                let (mut targets, mut repeated) = (HashSet::new(), HashSet::new());
                 for target in calls.iter().filter_map(|call| call["id"].as_str()) {
                     if !targets.insert(target) {
                         repeated.insert(target);
@@ -1940,40 +1923,56 @@ impl SpeculationCoordinator {
                         .collect(),
                 )
             });
-            let model_output_eligible = tree.model_output_boundary(branch).is_some() && deferred_model_safe;
             candidates_meta.push(CohortCandidateMeta {
                 branch_id: candidate_id.clone(),
-                explicit_resolution: explicit_resolution.is_some(),
-                resolution,
-                verdict,
+                chance_id: chance_id.to_owned(),
+                rule_name: chance.rule_name.clone(),
+                verdict: cached.verdict.clone(),
+                match_policy_error: cached.policy_error.clone(),
                 yielded: branch.yielded,
+                full_acceptance_eligible,
+                action_writer_conflicts,
                 results,
                 tool_reuse,
                 model_output_eligible,
             });
         }
 
-        let mut dispose_payload = json!({
-            "chance_id": chance_id,
-            "candidates": candidates_json,
-            "context": dispose_ctx,
-        });
-        if let Some((w_post, complete_post)) = deferred_post {
-            dispose_payload["deferred_fork_post_writes"] = json!({
-                "paths": w_post,
-                "complete": complete_post,
-                "empty": w_post.is_empty(),
-            });
+        let build_dispose_ctx = |r_name: Option<&str>, cid: &str| -> Result<serde_json::Map<String, Value>, Box<dyn std::error::Error>> {
+            let ch = tree.chances.get(cid).ok_or("candidate Chance is missing")?;
+            Ok(ContextBuilder::build(&ContextScope {
+                tree,
+                policy,
+                decision: Decision::Dispose,
+                rule_name: r_name,
+                branch_id: parent,
+                parent_branch_id: parent,
+                chance_id: Some(cid),
+                operation_id: Some(ch.operation_id.as_str()),
+                request: None,
+                runtime_capabilities: None,
+                authority_outcome: Some(ch.authority_outcome.as_ref().unwrap_or(&Value::Null)),
+                candidate_id: None,
+            }))
+        };
+
+        let mut rule_groups = Vec::with_capacity(rule_group_indices.len());
+        for (rule_name, indices, rep_chance_id) in rule_group_indices {
+            let ctx = build_dispose_ctx(rule_name.as_deref(), &rep_chance_id)?;
+            rule_groups.push((rule_name, indices, ctx));
         }
-        let dispose = PolicyInput::new(
-            Decision::Dispose,
-            parent,
-            rule_name,
-            dispose_payload,
-        );
+        let global_ctx = if policy.has_global_dispose() {
+            Some(build_dispose_ctx(None, first_chance_id)?)
+        } else {
+            None
+        };
+
         Ok(CohortDisposeInput {
-            dispose,
+            parent_branch_id,
+            candidates_json,
             candidates: candidates_meta,
+            rule_groups,
+            global_ctx,
             overlap_checks,
             freshness_checks,
         })
@@ -1986,83 +1985,208 @@ impl SpeculationCoordinator {
         input: CohortDisposeInput,
     ) -> Result<Vec<BranchDispositionOutcome>, Box<dyn std::error::Error>> {
         let CohortDisposeInput {
-            mut dispose,
+            parent_branch_id,
+            candidates_json,
             candidates,
-            overlap_checks: _,
-            freshness_checks: _,
+            rule_groups,
+            global_ctx,
+            ..
         } = input;
         let validation_started = Instant::now();
         let validated_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
-            .and_then(|duration| u64::try_from(duration.as_millis()).ok());
-        let builtin_dispose = policy.builtin_dispose(dispose.rule_name.as_deref());
-        let disposition = self.evaluate(engine, policy, &mut dispose)?;
-        let dispositions = disposition
-            .as_object()
-            .ok_or("dispose output must be a branch disposition map")?;
-        let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
-        let has_promote = dispositions
-            .values()
-            .any(|action| action["intent"].as_str() == Some("Promote"));
+            .and_then(|d| u64::try_from(d.as_millis()).ok());
 
-        let mut outcomes = Vec::with_capacity(candidates.len());
-        for meta in candidates {
-            let action = dispositions
+        // Stage 1: Evaluate rule.dispose per rule group (rule.match >= rule.dispose).
+        let mut local_dispositions = serde_json::Map::new();
+        for (rule_name, indices, rule_ctx) in rule_groups {
+            let group_candidates: Vec<Value> = indices.iter().map(|&idx| candidates_json[idx].clone()).collect();
+            let mut rule_input = PolicyInput::new(
+                Decision::Dispose,
+                Some(&parent_branch_id),
+                rule_name.as_deref(),
+                json!({"parent_branch_id": parent_branch_id, "candidates": group_candidates, "context": rule_ctx}),
+            );
+            let out = self.evaluate(engine, policy, &mut rule_input)?;
+            for (bid, val) in out.as_object().ok_or("rule dispose output must be a branch disposition map")? {
+                local_dispositions.insert(bid.clone(), val.clone());
+            }
+        }
+
+        // Stage 2: Optional top-level global dispose (rule.dispose >= global.dispose).
+        let raw_dispositions = if let Some(g_ctx) = global_ctx {
+            let mut global_candidates = candidates_json;
+            for entry in &mut global_candidates {
+                let bid = entry["branch_id"].as_str().ok_or("dispose candidate missing branch_id")?;
+                entry["local_disposition"] = local_dispositions
+                    .get(bid)
+                    .ok_or_else(|| format!("rule dispose output missing candidate {bid}"))?
+                    .clone();
+            }
+            let mut global_input = PolicyInput::new(
+                Decision::Dispose,
+                Some(&parent_branch_id),
+                None,
+                json!({"parent_branch_id": parent_branch_id, "candidates": global_candidates, "context": g_ctx}),
+            );
+            self.evaluate(engine, policy, &mut global_input)?
+                .as_object()
+                .ok_or("global dispose output must be a branch disposition map")?
+                .clone()
+        } else {
+            local_dispositions
+        };
+
+        let validation_duration_ms = u64::try_from(validation_started.elapsed().as_millis()).ok();
+
+        let mut resolved = Vec::with_capacity(candidates.len());
+        let mut explicit_result_ids = Vec::with_capacity(candidates.len());
+        for meta in &candidates {
+            let action = raw_dispositions
                 .get(&meta.branch_id)
                 .ok_or_else(|| format!("dispose output missing candidate {}", meta.branch_id))?;
-            let notification = action["notification"].as_str().map(str::to_owned);
-            let intent_name = action["intent"].as_str();
-            let accepted = meta.resolution == "accepted"
-                && (intent_name == Some("Promote") || (!has_promote && intent_name == Some("Salvage")));
+            explicit_result_ids.push(
+                action["results"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| r["id"].as_str().map(str::to_owned))
+                    .collect::<std::collections::BTreeSet<_>>(),
+            );
+            let premise_ok = meta.verdict == "compatible" && !meta.yielded;
             let intent = match action["intent"].as_str() {
-                Some("Promote") => DispositionIntent::Promote { notification },
+                Some("Promote") if premise_ok && meta.full_acceptance_eligible => DispositionIntent::Promote {
+                    notification: action["notification"].as_str().map(str::to_owned),
+                },
+                Some("Promote") => DispositionIntent::Discard,
                 Some(intent @ ("Salvage" | "Yield")) => {
+                    let is_salvage = intent == "Salvage";
                     let part = resolve_partial_acceptance(
                         &meta.results,
                         action,
-                        accepted,
-                        meta.tool_reuse,
-                        intent == "Salvage" && meta.model_output_eligible,
+                        premise_ok && is_salvage,
+                        meta.tool_reuse.clone(),
+                        is_salvage && meta.model_output_eligible,
                     )?;
-                    if intent == "Salvage" {
-                        DispositionIntent::Salvage(part)
-                    } else {
-                        DispositionIntent::Yield(part)
-                    }
+                    if is_salvage { DispositionIntent::Salvage(part) } else { DispositionIntent::Yield(part) }
                 }
                 Some("Discard") => DispositionIntent::Discard,
                 _ => DispositionIntent::Wait,
             };
-            let partial = match &intent {
-                DispositionIntent::Salvage(part) | DispositionIntent::Yield(part) => Some(part),
-                _ => None,
-            };
-            let full = matches!(intent, DispositionIntent::Promote { .. });
-            let verdict = if matches!(intent, DispositionIntent::Wait) {
-                ValidationVerdict::Wait
-            } else if (meta.explicit_resolution && partial.is_none())
-                || (matches!(intent, DispositionIntent::Discard)
-                    && builtin_dispose
-                    && (meta.yielded || meta.verdict == "indeterminate"))
-            {
-                ValidationVerdict::Discard
-            } else {
-                meta.verdict.as_str().into()
-            };
-            outcomes.push(BranchDispositionOutcome {
-                branch_id: meta.branch_id,
-                outcome: ValidationOutcome {
-                    compatible: accepted && (full || partial.is_some()),
-                    verdict,
-                    validated_at_ms,
-                    validation_duration_ms,
-                    intent,
-                    audit: None,
-                },
-            });
+            resolved.push(intent);
         }
-        Ok(outcomes)
+
+        // Stage 3: Unified priority-ordered mechanical physical pruning across the parent cohort.
+        let priority_tier = |intent: &DispositionIntent| -> u8 {
+            match intent {
+                DispositionIntent::Promote { .. } => 0,
+                DispositionIntent::Salvage(p) if p.model_output.is_some() => 1,
+                DispositionIntent::Salvage(p) | DispositionIntent::Yield(p)
+                    if p.reuse.is_some() || p.results.iter().any(|r| !r.files.is_empty()) => 2,
+                DispositionIntent::Salvage(_) | DispositionIntent::Yield(_) => 3,
+                DispositionIntent::Wait => 4,
+                DispositionIntent::Discard | DispositionIntent::LegacyPromote { .. } => 5,
+            }
+        };
+        let mut order: Vec<usize> = (0..resolved.len()).collect();
+        order.sort_by_key(|&idx| (priority_tier(&resolved[idx]), idx));
+        let mut promote_winner: Option<String> = None;
+        let mut model_output_winner_chance: Option<String> = None;
+        let mut writer_branch: Option<String> = None;
+        let mut accepted_actions: Vec<(usize, String)> = Vec::new();
+        let mut claimed_reuse_targets = std::collections::BTreeSet::new();
+
+        for idx in order {
+            let current = std::mem::replace(&mut resolved[idx], DispositionIntent::Discard);
+            resolved[idx] = match current {
+                DispositionIntent::Promote { notification } if promote_winner.is_none() => {
+                    let wid = candidates[idx].branch_id.clone();
+                    promote_winner = Some(wid.clone());
+                    writer_branch = Some(wid);
+                    DispositionIntent::Promote { notification }
+                }
+                DispositionIntent::Salvage(mut part) | DispositionIntent::Yield(mut part)
+                    if promote_winner.is_some() =>
+                {
+                    let wid = promote_winner.as_deref().unwrap();
+                    part.model_output = None;
+                    part.reuse = None;
+                    part.results.retain(|r| {
+                        explicit_result_ids[idx].contains(&r.id)
+                            && r.files.is_empty()
+                            && !candidates[idx].conflicts_with(&r.id, wid)
+                    });
+                    if part.results.is_empty() { DispositionIntent::Discard } else { DispositionIntent::Salvage(part) }
+                }
+                DispositionIntent::Salvage(mut part) => {
+                    if part.model_output.is_some() && model_output_winner_chance.is_none() {
+                        model_output_winner_chance = Some(candidates[idx].chance_id.clone());
+                    } else {
+                        part.model_output = None;
+                    }
+                    prune_partial_for_cohort(
+                        idx, &mut part, &candidates, &explicit_result_ids[idx],
+                        &mut writer_branch, &mut accepted_actions, &mut claimed_reuse_targets,
+                    );
+                    if part.results.is_empty() && part.reuse.is_none() && part.model_output.is_none() {
+                        DispositionIntent::Discard
+                    } else {
+                        DispositionIntent::Salvage(part)
+                    }
+                }
+                DispositionIntent::Yield(mut part) => {
+                    prune_partial_for_cohort(
+                        idx, &mut part, &candidates, &explicit_result_ids[idx],
+                        &mut writer_branch, &mut accepted_actions, &mut claimed_reuse_targets,
+                    );
+                    DispositionIntent::Yield(part)
+                }
+                DispositionIntent::Wait
+                    if promote_winner.is_none()
+                        && model_output_winner_chance.as_deref() != Some(candidates[idx].chance_id.as_str()) =>
+                {
+                    DispositionIntent::Wait
+                }
+                _ => DispositionIntent::Discard,
+            };
+        }
+
+        let has_promote = promote_winner.is_some();
+        Ok(candidates
+            .into_iter()
+            .zip(resolved)
+            .map(|(meta, intent)| {
+                let builtin_dispose = if policy.has_global_dispose() {
+                    policy.builtin_dispose(None)
+                } else {
+                    policy.builtin_dispose(meta.rule_name.as_deref())
+                };
+                let premise_ok = meta.verdict == "compatible" && !meta.yielded;
+                let full = matches!(intent, DispositionIntent::Promote { .. });
+                let partial = matches!(intent, DispositionIntent::Salvage(_) | DispositionIntent::Yield(_));
+                let accepted = premise_ok && (full || (!has_promote && matches!(intent, DispositionIntent::Salvage(_))));
+                let verdict = if matches!(intent, DispositionIntent::Wait) {
+                    ValidationVerdict::Wait
+                } else if matches!(intent, DispositionIntent::Discard) && builtin_dispose && meta.yielded {
+                    ValidationVerdict::Discard
+                } else {
+                    meta.verdict.as_str().into()
+                };
+                BranchDispositionOutcome {
+                    branch_id: meta.branch_id,
+                    outcome: ValidationOutcome {
+                        compatible: accepted && (full || partial),
+                        verdict,
+                        validated_at_ms,
+                        validation_duration_ms,
+                        intent,
+                        audit: None,
+                        policy_error: meta.match_policy_error,
+                    },
+                }
+            })
+            .collect())
     }
 }
 
@@ -2478,19 +2602,144 @@ fn parse_admit_result(result: &Value) -> (bool, Option<u64>) {
     (admitted, recheck_after_ms)
 }
 
-fn build_overlap_check(
+fn prune_partial_for_cohort(
+    idx: usize,
+    part: &mut PartialDisposition,
+    candidates: &[CohortCandidateMeta],
+    explicit_ids: &std::collections::BTreeSet<String>,
+    writer_branch: &mut Option<String>,
+    accepted_actions: &mut Vec<(usize, String)>,
+    claimed_reuse_targets: &mut std::collections::BTreeSet<String>,
+) {
+    let branch_id = candidates[idx].branch_id.as_str();
+    let wants_write = part.results.iter().any(|r| !r.files.is_empty());
+    let can_write = if wants_write {
+        let allowed = match writer_branch.as_deref() {
+            Some(existing) => existing == branch_id,
+            None => !accepted_actions
+                .iter()
+                .any(|(prev_idx, prev_aid)| candidates[*prev_idx].conflicts_with(prev_aid, branch_id)),
+        };
+        if allowed {
+            *writer_branch = Some(branch_id.to_owned());
+        }
+        allowed
+    } else {
+        writer_branch.as_deref() == Some(branch_id)
+    };
+
+    let mut stripped_reuse_sources = std::collections::BTreeSet::new();
+    if let Some(mut reuses) = part.reuse.take() {
+        reuses.retain(|m| {
+            let source_writes_files = part
+                .results
+                .iter()
+                .any(|r| r.id == m.source_action_id && !r.files.is_empty());
+            let conflicts_writer = writer_branch
+                .as_deref()
+                .is_some_and(|w| w != branch_id && candidates[idx].conflicts_with(&m.source_action_id, w));
+            let keep = !(source_writes_files && !can_write)
+                && !conflicts_writer
+                && claimed_reuse_targets.insert(m.target_action_id.clone());
+            if !keep {
+                stripped_reuse_sources.insert(m.source_action_id.clone());
+            }
+            keep
+        });
+        if !reuses.is_empty() {
+            part.reuse = Some(reuses);
+        }
+    }
+
+    part.results.retain(|r| {
+        let auto_only_for_stripped_reuse =
+            stripped_reuse_sources.contains(&r.id) && !explicit_ids.contains(&r.id);
+        let conflicts_writer = writer_branch
+            .as_deref()
+            .is_some_and(|w| w != branch_id && candidates[idx].conflicts_with(&r.id, w));
+        !auto_only_for_stripped_reuse && (r.files.is_empty() || can_write) && !conflicts_writer
+    });
+
+    for r in &part.results {
+        accepted_actions.push((idx, r.id.clone()));
+    }
+    if let Some(reuses) = &part.reuse {
+        for m in reuses {
+            accepted_actions.push((idx, m.source_action_id.clone()));
+        }
+    }
+}
+
+fn build_candidate_facts_view<'a>(
+    tree: &'a SpeculativeTree,
+    branch: &'a crate::control_plane::speculative_tree::BranchRecord,
+    chance_id: Option<&str>,
+    operation_id: &str,
+    proposal: &ProposalRecord,
+) -> (
+    Value,
+    Option<&'a crate::control_plane::speculative_tree::ActionFinishedFact>,
+    Value,
+    bool,
+    bool,
+    Option<(std::collections::BTreeSet<String>, bool)>,
+    Option<std::collections::BTreeSet<String>>,
+    bool,
+) {
+    let proposal_view = json!({
+        "id": proposal.proposal_id,
+        "payload": proposal.payload,
+        "provenance": proposal.provenance,
+        "model_options": proposal.model_options,
+        "base_chance_id": proposal.base_chance_id,
+    });
+    let candidate_fact = proposal
+        .payload
+        .is_none()
+        .then(|| tree.candidate_model_fact(&branch.branch_id))
+        .flatten();
+    let mut candidate_facts = match_facts(
+        tree,
+        Some(&branch.branch_id),
+        operation_id,
+        proposal.payload.as_ref(),
+        candidate_fact,
+    );
+    let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid));
+    let (mut deferred_model_safe, mut deferred_unsalvageable) = (true, None);
+    if let Some((ref w_post, complete_post)) = deferred_post {
+        let (unsalvageable, model_safe) = branch.progress.deferred_reuse(w_post, complete_post);
+        deferred_model_safe = model_safe && branch.active_actions.is_empty();
+        deferred_unsalvageable = Some(unsalvageable);
+    }
+    let full_eligible = !branch.reattached && !branch.preempted && tree.transfer_target(branch, false).is_some();
+    let model_eligible = tree.model_output_boundary(branch).is_some() && deferred_model_safe && !branch.preempted;
+    candidate_facts["full_acceptance_eligible"] = json!(full_eligible);
+    candidate_facts["model_output_eligible"] = json!(model_eligible);
+    candidate_facts["reattached"] = json!(branch.reattached);
+    candidate_facts["tool_reuse_eligible"] = json!(tree.tool_reuse_boundary(branch).is_some());
+    candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
+    (
+        proposal_view,
+        candidate_fact,
+        candidate_facts,
+        full_eligible,
+        model_eligible,
+        deferred_post,
+        deferred_unsalvageable,
+        deferred_model_safe,
+    )
+}
+
+fn build_overlap_check_if(
+    need_overlap: bool,
     policy: &CompiledPolicy,
     tree: &SpeculativeTree,
     branch: &crate::control_plane::speculative_tree::BranchRecord,
     parent: Option<&str>,
     chance_id: Option<&str>,
-    rule_name: Option<&str>,
-    decision: Decision,
 ) -> Option<OverlapCheck> {
-    let fields = policy.active_context_fields(decision, rule_name);
-    if !fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps)
-        && !fields.contains(&crate::control_plane::policy::ContextField::ActionFreshness)
-    {
+    if !need_overlap {
         return None;
     }
     let (read_paths, dir_listings) = branch.progress.action_reads()?;

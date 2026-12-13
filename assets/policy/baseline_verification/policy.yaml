@@ -25,5 +25,5 @@ rules:
       function: predict
     extent: extent
     effect: effect
-    match: indeterminate
+    match: match
     dispose: dispose

@@ -34,12 +34,12 @@ def predict(policy_config: dict[str, Any]) -> ap.PredictBatch | ap.Abstain:
 
 def match_proposal(proposal: ap.ProposalView, evidence: Any, policy_config: dict[str, Any]) -> ap.Match:
     if evidence is None:
-        return ap.Match.indeterminate()
+        return ap.Match.incompatible()
     if evidence.get("is_error", False):
         return ap.Match.incompatible()
     actual = evidence.get("payload")
     if actual is None:
-        return ap.Match.indeterminate()
+        return ap.Match.incompatible()
     if policy_config["value_type"] == "boolean" and actual in ("true", "false"):
         actual = actual == "true"
     elif policy_config["value_type"] == "enum":

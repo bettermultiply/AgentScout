@@ -179,7 +179,7 @@ function usageAttributes(span: Span | undefined, usage: any) {
 function finishPolicy(span: Span, value: any) {
     if (typeof value === 'boolean') span.setAttribute('allowed', value);
     if (Array.isArray(value)) span.setAttribute('result_count', value.length);
-    const allowed = ['Promote', 'Discard', 'Retain', 'Accept', 'Drop', 'compatible', 'incompatible', 'indeterminate', 'allow', 'block', 'continue', 'stop'];
+    const allowed = ['Promote', 'Salvage', 'Yield', 'Wait', 'Discard', 'compatible', 'incompatible', 'allow', 'block', 'deny', 'simulate', 'continue', 'stop'];
     const result = value?.actions?.[0]?.intent ?? value?.verdict ?? value?.mode ?? value;
     if (typeof result === 'string' && allowed.includes(result)) span.setAttribute('result', result);
 }

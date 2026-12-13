@@ -69,6 +69,8 @@ pub struct MatchOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validated_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub validation_duration_ms: Option<u64>,
@@ -94,13 +96,14 @@ pub struct ValidationOutcome {
     pub validation_duration_ms: Option<u64>,
     pub intent: DispositionIntent,
     pub audit: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_error: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub enum ValidationVerdict {
     Wait,
     Discard,
-    Indeterminate,
     Other(String),
 }
 
@@ -109,7 +112,6 @@ impl From<&str> for ValidationVerdict {
         match verdict {
             "wait" => Self::Wait,
             "discard" => Self::Discard,
-            "indeterminate" => Self::Indeterminate,
             _ => Self::Other(verdict.to_owned()),
         }
     }
@@ -120,7 +122,6 @@ impl ValidationVerdict {
         match self {
             Self::Wait => "wait",
             Self::Discard => "discard",
-            Self::Indeterminate => "indeterminate",
             Self::Other(verdict) => verdict,
         }
     }
