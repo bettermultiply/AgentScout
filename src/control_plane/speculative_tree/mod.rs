@@ -4,6 +4,7 @@ mod actions;
 mod candidates;
 mod chances;
 mod commands;
+pub(crate) mod conflict;
 mod messages;
 mod metrics;
 mod task;

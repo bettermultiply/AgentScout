@@ -13,6 +13,8 @@ pub(super) const EVT_FILE_WRITE: u32 = 3;
 pub(super) const EVT_OUTSIDE_DENIED: u32 = 4;
 pub(super) const EVT_FILE_READ: u32 = 5;
 pub(super) const EVT_DIR_READ: u32 = 6;
+pub(super) const EVT_FILE_CREATE: u32 = 7;
+const PATH_BYTES: usize = 512;
 const MAX_RECORDED_PATHS: usize = 4096;
 const PATH_BYTES_LIMIT: usize = 96 * 1024;
 
@@ -27,7 +29,7 @@ pub struct Event {
     pub epoch: u64,
     pub kind: u32,
     len: i32,
-    path: [u8; 256],
+    path: [u8; PATH_BYTES],
 }
 
 impl Event {
@@ -47,6 +49,7 @@ pub(super) struct CommandWrites {
     pre_paths: Option<BTreeSet<PathBuf>>,
     pre_truncated: bool,
     paths: BTreeSet<PathBuf>,
+    created_fresh: BTreeSet<PathBuf>,
     pub truncated: bool,
 }
 
@@ -70,6 +73,7 @@ impl CommandWrites {
     }
 
     pub fn rotate_epoch(&mut self, dropped_so_far: bool) {
+        self.created_fresh.clear();
         let prev = std::mem::take(&mut self.paths);
         let prev_trunc = std::mem::replace(&mut self.truncated, false) || dropped_so_far;
         if let Some(existing) = &mut self.pre_paths {
@@ -86,7 +90,34 @@ impl CommandWrites {
             self.truncated = true;
             return;
         };
-        self.paths.insert(path);
+        let in_pre = self.pre_paths.as_ref().is_some_and(|pre| pre.contains(&path));
+        let is_new = self.paths.insert(path.clone()) && !in_pre;
+        if is_new && event.kind == EVT_FILE_CREATE {
+            self.created_fresh.insert(path);
+        }
+    }
+
+    pub fn prune_transient(&mut self, scopes: &[(PathBuf, PathBuf)]) {
+        if self.created_fresh.is_empty() || scopes.is_empty() {
+            return;
+        }
+        for path in &self.created_fresh {
+            // Prefer the most specific mount target prefix when nested mounts exist.
+            let matched = scopes
+                .iter()
+                .filter_map(|(upper, target)| {
+                    path.strip_prefix(target)
+                        .ok()
+                        .map(|rel| (target.as_os_str().len(), upper, rel))
+                })
+                .max_by_key(|(len, _, _)| *len);
+            if let Some((_, upper, rel)) = matched
+                && let Err(err) = std::fs::symlink_metadata(upper.join(rel))
+                && err.kind() == io::ErrorKind::NotFound
+            {
+                self.paths.remove(path);
+            }
+        }
     }
 }
 
@@ -410,7 +441,7 @@ mod tests {
     use super::*;
 
     fn make_event(kind: u32, path: &str) -> Event {
-        let mut buf = [0u8; 256];
+        let mut buf = [0u8; PATH_BYTES];
         let bytes = path.as_bytes();
         buf[..bytes.len()].copy_from_slice(bytes);
         Event {
@@ -528,5 +559,29 @@ mod tests {
         assert_eq!(writes2.post_fork().unwrap().1, false);
         writes2.truncated = true;
         assert_eq!(writes2.post_fork().unwrap().1, true);
+    }
+
+    #[test]
+    fn prune_transient_drops_only_freshly_created_vanished_files() {
+        let upper = tempfile::TempDir::new().unwrap();
+        std::fs::write(upper.path().join("kept.txt"), b"ok").unwrap();
+        let scopes = vec![(upper.path().to_path_buf(), PathBuf::from("/workspace"))];
+
+        let mut writes = CommandWrites::default();
+        // Freshly created and still present -> kept.
+        writes.record(make_event(EVT_FILE_CREATE, "/workspace/kept.txt"));
+        // Freshly created, written, then unlinked before finish (not in upperdir) -> pruned.
+        writes.record(make_event(EVT_FILE_CREATE, "/workspace/tmp.txt"));
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/tmp.txt"));
+        // Previously existed (unlinked first), recreated, then unlinked -> NOT created_fresh -> kept!
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/recreated.txt"));
+        writes.record(make_event(EVT_FILE_CREATE, "/workspace/recreated.txt"));
+
+        writes.prune_transient(&scopes);
+        let kept: Vec<&Path> = writes.total_paths();
+        assert_eq!(
+            kept,
+            vec![Path::new("/workspace/kept.txt"), Path::new("/workspace/recreated.txt")]
+        );
     }
 }

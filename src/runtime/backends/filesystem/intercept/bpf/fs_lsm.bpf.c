@@ -9,9 +9,14 @@
 #define EINVAL 22
 #define SIGKILL 9
 #define MAX_MOUNTS 32
-#define PATH_BYTES 256
+#define PATH_BYTES 512
 // Internal file mode from Linux include/linux/fs.h, not a userspace open flag.
 #define FMODE_BACKING (1U << 24)
+#define MAY_WRITE 2
+#define PROT_WRITE 2
+#define MAP_TYPE_MASK 0x0f
+#define MAP_SHARED 0x01
+#define MAP_SHARED_VALIDATE 0x03
 #define PIPEFS_MAGIC 0x50495045
 #define SOCKFS_MAGIC 0x534f434b
 #define ANON_INODE_FS_MAGIC 0x09041934
@@ -67,9 +72,17 @@ struct cmd_state {
     __u32 slot, record_writes, record_reads, wrote, deny_killed, dropped, reads_dropped, outside_denied;
     __u64 cmd_id, first_epoch, block_epoch;
 };
-struct read_dedup_key { __u64 cgroup_id, mnt_id, ino; };
+struct inode_dedup_key { __u64 cgroup_id, mnt_id, ino; };
 
-enum { EVT_DENY_KILL = 1, EVT_FIRST_WRITE, EVT_FILE_WRITE, EVT_OUTSIDE_DENIED, EVT_FILE_READ, EVT_DIR_READ };
+enum {
+    EVT_DENY_KILL = 1,
+    EVT_FIRST_WRITE,
+    EVT_FILE_WRITE,
+    EVT_OUTSIDE_DENIED,
+    EVT_FILE_READ,
+    EVT_DIR_READ,
+    EVT_FILE_CREATE,
+};
 enum { BLOCK = 2, DENY = 3 };
 enum { MOUNT_CHECK_NONE, MOUNT_CHECK_PATH, MOUNT_CHECK_BACKING };
 
@@ -102,9 +115,15 @@ struct {
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 65536);
-    __type(key, struct read_dedup_key);
+    __type(key, struct inode_dedup_key);
     __type(value, __u8);
 } read_dedup_map SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct inode_dedup_key);
+    __type(value, __u8);
+} write_dedup_map SEC(".maps");
 struct { __uint(type, BPF_MAP_TYPE_RINGBUF); __uint(max_entries, 4 << 20); } events_rb SEC(".maps");
 
 static __always_inline struct mount *path_mount(const struct path *path)
@@ -206,7 +225,7 @@ static __always_inline void read_path(const struct path *path, struct dentry *le
 
 static __always_inline int write_paths(const struct path *path, struct dentry *leaf,
                                        const struct path *other, struct dentry *other_leaf,
-                                       int mount_check, int allow_d_path)
+                                       int mount_check, int allow_d_path, __u32 record_kind)
 {
     __u64 id = bpf_get_current_cgroup_id();
     struct cmd_state *cmd = bpf_map_lookup_elem(&cmd_state_map, &id);
@@ -257,7 +276,8 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
         path = other;
         leaf = other_leaf;
     }
-    __u32 kind;
+    __u32 kind = 0;
+    int emit_first_write = 0;
     if (outside) {
         if (!cmd || __sync_val_compare_and_swap(&cmd->outside_denied, 0, 1))
             return -EACCES;
@@ -273,32 +293,46 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
             __sync_val_compare_and_swap(&cmd->block_epoch, 0, policy->epoch);
         if (__sync_val_compare_and_swap(&cmd->wrote, 0, 1) == 0) {
             cmd->first_epoch = policy->epoch;
-            kind = EVT_FIRST_WRITE;
-        } else if (cmd->record_writes) {
-            kind = EVT_FILE_WRITE;
-        } else {
+            emit_first_write = 1;
+        }
+        if (cmd->record_writes && record_kind != 0) {
+            kind = record_kind;
+        } else if (!emit_first_write) {
             return 0;
         }
     }
-    int record = cmd->record_writes && kind != EVT_DENY_KILL && kind != EVT_OUTSIDE_DENIED;
+    int record = cmd->record_writes && record_kind != 0 &&
+                 kind != EVT_DENY_KILL && kind != EVT_OUTSIDE_DENIED;
     struct path_scratch *scratch = bpf_task_storage_get(&path_scratch_map, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (scratch) {
         struct event *event = &scratch->event;
-        __builtin_memset(event, 0, sizeof(*event));
-        event->cgroup_id = id;
-        event->epoch = policy->epoch;
-        event->kind = kind;
-        event->len = -1;
-        if (allow_d_path && (record || kind == EVT_OUTSIDE_DENIED))
-            read_path(path, leaf, event);
-        if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0) && record)
-            __sync_fetch_and_add(&cmd->dropped, 1);
-        if (allow_d_path && record && other) {
-            event->kind = EVT_FILE_WRITE;
+        if (emit_first_write) {
+            __builtin_memset(event, 0, sizeof(*event));
+            event->cgroup_id = id;
+            event->epoch = policy->epoch;
+            event->kind = EVT_FIRST_WRITE;
             event->len = -1;
-            read_path(other, other_leaf, event);
-            if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0))
+            if (allow_d_path)
+                read_path(path, leaf, event);
+            bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0);
+        }
+        if (kind != 0) {
+            __builtin_memset(event, 0, sizeof(*event));
+            event->cgroup_id = id;
+            event->epoch = policy->epoch;
+            event->kind = kind;
+            event->len = -1;
+            if (allow_d_path && (record || kind == EVT_OUTSIDE_DENIED))
+                read_path(path, leaf, event);
+            if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0) && record)
                 __sync_fetch_and_add(&cmd->dropped, 1);
+            if (allow_d_path && record && other) {
+                event->kind = EVT_FILE_WRITE;
+                event->len = -1;
+                read_path(other, other_leaf, event);
+                if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0))
+                    __sync_fetch_and_add(&cmd->dropped, 1);
+            }
         }
     } else if (record) {
         __sync_fetch_and_add(&cmd->dropped, 1);
@@ -308,9 +342,9 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
     return outside ? -EACCES : 0;
 }
 
-#define write_path(path, leaf, allow_d_path) \
-    write_paths(path, leaf, NULL, NULL, MOUNT_CHECK_PATH, allow_d_path)
-#define write_inode() write_paths(NULL, NULL, NULL, NULL, MOUNT_CHECK_NONE, 0)
+#define write_path(path, leaf, allow_d_path, record_kind) \
+    write_paths(path, leaf, NULL, NULL, MOUNT_CHECK_PATH, allow_d_path, record_kind)
+#define write_inode() write_paths(NULL, NULL, NULL, NULL, MOUNT_CHECK_NONE, 0, EVT_FILE_WRITE)
 
 static __always_inline int record_read(struct file *file, struct dentry *dentry)
 {
@@ -343,7 +377,7 @@ static __always_inline int record_read(struct file *file, struct dentry *dentry)
         return 0;
     __u64 ino = BPF_CORE_READ(inode, i_ino);
     unsigned short mode = BPF_CORE_READ(inode, i_mode);
-    struct read_dedup_key key = { .cgroup_id = id, .mnt_id = mnt, .ino = ino };
+    struct inode_dedup_key key = { .cgroup_id = id, .mnt_id = mnt, .ino = ino };
     if (cmd->record_reads == 1 && bpf_map_lookup_elem(&read_dedup_map, &key))
         return 0;
     struct path_scratch *scratch = bpf_task_storage_get(&path_scratch_map, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
@@ -367,6 +401,63 @@ static __always_inline int record_read(struct file *file, struct dentry *dentry)
     return 0;
 }
 
+static __always_inline int record_write_file(struct file *file)
+{
+    __u64 id = bpf_get_current_cgroup_id();
+    struct cmd_state *cmd = bpf_map_lookup_elem(&cmd_state_map, &id);
+    if (!cmd || !cmd->record_writes)
+        return 0;
+    struct dentry *dentry = BPF_CORE_READ(&file->f_path, dentry);
+    if (harmless_dentry(dentry))
+        return 0;
+    __u32 slot = cmd->slot;
+    __u32 zero = 0;
+    void *inner = bpf_map_lookup_elem(&env_policy_outer_map, &slot);
+    if (!inner)
+        return 0;
+    struct policy *policy = bpf_map_lookup_elem(inner, &zero);
+    if (!policy)
+        return 0;
+    struct task_struct *task = bpf_get_current_task_btf();
+    const struct cred *cred = BPF_CORE_READ(task, cred);
+    const struct cred *real_cred = BPF_CORE_READ(task, real_cred);
+    if (cred && real_cred && cred != real_cred)
+        return 0;
+    const struct path *path = __builtin_preserve_access_index(&file->f_path);
+    int mount_check = BPF_CORE_READ(file, f_mode) & FMODE_BACKING ? MOUNT_CHECK_BACKING : MOUNT_CHECK_PATH;
+    if (internal_mount(path, mount_check))
+        return 0;
+    __u64 mnt = mount_id(path);
+    if (!isolated_mount(policy, mnt))
+        return 0;
+    struct inode *inode = dentry ? BPF_CORE_READ(dentry, d_inode) : NULL;
+    if (!inode)
+        return 0;
+    __u64 ino = BPF_CORE_READ(inode, i_ino);
+    struct inode_dedup_key key = { .cgroup_id = id, .mnt_id = mnt, .ino = ino };
+    if (bpf_map_lookup_elem(&write_dedup_map, &key))
+        return 0;
+    struct path_scratch *scratch = bpf_task_storage_get(&path_scratch_map, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
+    if (!scratch) {
+        __sync_fetch_and_add(&cmd->dropped, 1);
+        return 0;
+    }
+    struct event *event = &scratch->event;
+    __builtin_memset(event, 0, sizeof(*event));
+    event->cgroup_id = id;
+    event->epoch = policy->epoch;
+    event->kind = EVT_FILE_WRITE;
+    event->len = -1;
+    read_path(path, NULL, event);
+    if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0)) {
+        __sync_fetch_and_add(&cmd->dropped, 1);
+    } else {
+        __u8 one = 1;
+        bpf_map_update_elem(&write_dedup_map, &key, &one, BPF_ANY);
+    }
+    return 0;
+}
+
 #define HOOK(name, ...) SEC("lsm/" #name) int BPF_PROG(name, __VA_ARGS__)
 #define CHAIN if (ret != 0) return ret
 
@@ -377,36 +468,55 @@ HOOK(file_open, struct file *file, int ret)
     if (harmless_dentry(dentry))
         return 0;
     unsigned int flags = BPF_CORE_READ(file, f_flags);
-    if ((flags & 3) == 0 && !(flags & 01000))
+    unsigned int acc = flags & 3;
+    int is_trunc = (flags & 01000) != 0;
+    if (acc == 0 && !is_trunc)
         return record_read(file, dentry);
+    if (acc == 2)
+        record_read(file, dentry);
     int mount_check = BPF_CORE_READ(file, f_mode) & FMODE_BACKING ? MOUNT_CHECK_BACKING : MOUNT_CHECK_PATH;
     return write_paths(__builtin_preserve_access_index(&file->f_path), NULL, NULL, NULL,
-                       mount_check, 1);
+                       mount_check, 1, is_trunc ? EVT_FILE_WRITE : 0);
+}
+HOOK(file_permission, struct file *file, int mask, int ret)
+{
+    CHAIN;
+    if (!(mask & MAY_WRITE))
+        return 0;
+    return record_write_file(file);
+}
+HOOK(mmap_file, struct file *file, unsigned long reqprot, unsigned long prot, unsigned long flags, int ret)
+{
+    CHAIN;
+    unsigned long map_type = flags & MAP_TYPE_MASK;
+    if (!file || !(prot & PROT_WRITE) || (map_type != MAP_SHARED && map_type != MAP_SHARED_VALIDATE))
+        return 0;
+    return record_write_file(file);
 }
 HOOK(path_mknod, const struct path *dir, struct dentry *d, unsigned short mode, unsigned int dev, int ret)
-{ CHAIN; return write_path(dir, d, 0); }
+{ CHAIN; return write_path(dir, d, 1, EVT_FILE_CREATE); }
 HOOK(path_mkdir, const struct path *dir, struct dentry *d, unsigned short mode, int ret)
-{ CHAIN; return write_path(dir, d, 1); }
+{ CHAIN; return write_path(dir, d, 1, EVT_FILE_WRITE); }
 HOOK(path_rmdir, const struct path *dir, struct dentry *d, int ret)
-{ CHAIN; return write_path(dir, d, 1); }
+{ CHAIN; return write_path(dir, d, 1, EVT_FILE_WRITE); }
 HOOK(path_unlink, const struct path *dir, struct dentry *d, int ret)
-{ CHAIN; return write_path(dir, d, 1); }
+{ CHAIN; return write_path(dir, d, 1, EVT_FILE_WRITE); }
 HOOK(path_symlink, const struct path *dir, struct dentry *d, const char *name, int ret)
-{ CHAIN; return write_path(dir, d, 1); }
+{ CHAIN; return write_path(dir, d, 1, EVT_FILE_CREATE); }
 HOOK(path_link, struct dentry *old, const struct path *dir, struct dentry *d, int ret)
-{ CHAIN; return write_path(dir, d, 1); }
+{ CHAIN; return write_path(dir, d, 1, EVT_FILE_CREATE); }
 HOOK(path_rename, const struct path *old_dir, struct dentry *old, const struct path *dir,
      struct dentry *d, unsigned int flags, int ret)
 {
     CHAIN;
-    return write_paths(old_dir, old, dir, d, MOUNT_CHECK_PATH, 1);
+    return write_paths(old_dir, old, dir, d, MOUNT_CHECK_PATH, 1, EVT_FILE_WRITE);
 }
 HOOK(path_truncate, const struct path *path, int ret)
-{ CHAIN; return write_path(path, NULL, 1); }
+{ CHAIN; return write_path(path, NULL, 1, EVT_FILE_WRITE); }
 HOOK(path_chmod, const struct path *path, unsigned short mode, int ret)
-{ CHAIN; return write_path(path, NULL, 1); }
+{ CHAIN; return write_path(path, NULL, 1, EVT_FILE_WRITE); }
 HOOK(path_chown, const struct path *path, __u32 uid, __u32 gid, int ret)
-{ CHAIN; return write_path(path, NULL, 1); }
+{ CHAIN; return write_path(path, NULL, 1, EVT_FILE_WRITE); }
 HOOK(inode_setattr, struct mnt_idmap *idmap, struct dentry *d, struct iattr *attr, int ret)
 {
     CHAIN;

@@ -150,6 +150,7 @@ impl Instance {
         bg: PathBuf,
         record_writes: bool,
         record_reads: u32,
+        scopes: Vec<(PathBuf, PathBuf)>,
         cancel: CancelHandle,
         deadline: Option<Instant>,
     ) -> io::Result<Command<'_>> {
@@ -196,6 +197,7 @@ impl Instance {
                     outside_path: None,
                     record: record_writes,
                     record_reads,
+                    scopes,
                 },
             );
             Ok(Command {
@@ -296,6 +298,7 @@ struct RunningCommand {
     outside_path: Option<PathBuf>,
     record: bool,
     record_reads: bool,
+    scopes: Vec<(PathBuf, PathBuf)>,
 }
 impl RunningCommand {
     fn kill(&mut self) {
@@ -354,12 +357,13 @@ impl Active {
                         ringbuf::EVT_DENY_KILL => command.kill(),
                         ringbuf::EVT_FIRST_WRITE => {
                             command.notify(&tx, event.epoch, event.path());
+                        }
+                        ringbuf::EVT_OUTSIDE_DENIED => command.outside_path = event.path(),
+                        ringbuf::EVT_FILE_WRITE | ringbuf::EVT_FILE_CREATE => {
                             if command.record {
                                 command.writes.record(event);
                             }
                         }
-                        ringbuf::EVT_OUTSIDE_DENIED => command.outside_path = event.path(),
-                        ringbuf::EVT_FILE_WRITE => command.writes.record(event),
                         ringbuf::EVT_FILE_READ | ringbuf::EVT_DIR_READ => {
                             if command.record_reads {
                                 command.reads.record(event);
@@ -568,6 +572,7 @@ impl Command<'_> {
                     json!({"domain": "fs_write", "rule_epoch": state.block_epoch});
             }
             if self.record {
+                command.writes.prune_transient(&command.scopes);
                 message.meta["action_writes"] = json!({
                     "paths": command.writes.total_paths(),
                     "truncated": command.writes.total_truncated() || state.dropped != 0 || !drained,

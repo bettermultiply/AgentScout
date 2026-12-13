@@ -420,6 +420,61 @@ impl ActionPaths {
             .collect()
     }
 
+    fn to_entries(&self) -> Vec<super::conflict::ActionPathEntry> {
+        self.by_action
+            .iter()
+            .map(|rec| {
+                let mut paths = BTreeSet::new();
+                let mut published_paths = BTreeSet::new();
+                let mut dir_listings = BTreeSet::new();
+                for (target, bucket) in &rec.mounts {
+                    let publish = self.mounts.get(target).is_none_or(|m| m.publish);
+                    paths.extend(bucket.paths.iter().cloned());
+                    if publish {
+                        published_paths.extend(bucket.paths.iter().cloned());
+                    }
+                    dir_listings.extend(bucket.dir_listings.iter().cloned());
+                }
+                super::conflict::ActionPathEntry {
+                    action_id: rec.action_id.clone(),
+                    paths,
+                    published_paths,
+                    dir_listings,
+                    truncated: rec.truncated,
+                }
+            })
+            .collect()
+    }
+
+    fn summary_for_actions(
+        &self,
+        action_ids: &std::collections::HashSet<&str>,
+        replacement: Option<(&str, &BTreeSet<String>, bool)>,
+    ) -> super::conflict::AuthorityWriteSummary {
+        let mut paths = BTreeSet::new();
+        let mut truncated = false;
+        for record in &self.by_action {
+            if replacement.is_some_and(|(id, _, _)| id == record.action_id) {
+                continue;
+            }
+            if action_ids.contains(record.action_id.as_str()) {
+                for bucket in record.mounts.values() {
+                    paths.extend(bucket.paths.iter().cloned());
+                }
+                truncated |= record.truncated;
+            }
+        }
+        if let Some((_, rep_paths, rep_truncated)) = replacement {
+            paths.extend(rep_paths.iter().cloned());
+            truncated |= rep_truncated;
+        }
+        super::conflict::AuthorityWriteSummary {
+            available: true,
+            paths,
+            truncated,
+        }
+    }
+
     fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>, replacement: Option<(&Self, &str)>) -> Value {
         let mut filtered = Vec::new();
         let mut mounts: BTreeMap<String, MountSummaryBucket> = BTreeMap::new();
@@ -541,8 +596,8 @@ impl ActionReads {
             return false;
         }
         self.0.mounts.values().any(|bucket| {
-            paths_overlap(&bucket.paths, write_paths)
-                || dir_listings_overlap(&bucket.dir_listings, write_paths)
+            super::conflict::paths_overlap(&bucket.paths, write_paths)
+                || super::conflict::dir_listings_overlap(&bucket.dir_listings, write_paths)
         })
     }
 }
@@ -971,6 +1026,30 @@ impl BranchProgress {
             .map(ActionReads::all_paths_and_dirs)
     }
 
+    pub(crate) fn action_read_entries(&self) -> Vec<super::conflict::ActionPathEntry> {
+        self.action_reads
+            .as_deref()
+            .map(|r| r.0.to_entries())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn action_write_entries(&self) -> Vec<super::conflict::ActionPathEntry> {
+        self.action_writes
+            .as_deref()
+            .map(|w| w.0.to_entries())
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn action_writes_summary_for_actions(
+        &self,
+        action_ids: &std::collections::HashSet<&str>,
+        replacement: Option<(&str, &BTreeSet<String>, bool)>,
+    ) -> Option<super::conflict::AuthorityWriteSummary> {
+        self.action_writes
+            .as_deref()
+            .map(|w| w.0.summary_for_actions(action_ids, replacement))
+    }
+
     pub(crate) fn write_summary(&self) -> Option<(BTreeSet<String>, bool)> {
         self.action_writes.as_deref().and_then(|w| {
             let paths = w.0.all_paths();
@@ -997,8 +1076,8 @@ impl BranchProgress {
                 writes_truncated
                     || rec.truncated
                     || rec.mounts.values().any(|bucket| {
-                        paths_overlap(&bucket.paths, write_paths)
-                            || dir_listings_overlap(&bucket.dir_listings, write_paths)
+                        super::conflict::paths_overlap(&bucket.paths, write_paths)
+                            || super::conflict::dir_listings_overlap(&bucket.dir_listings, write_paths)
                     })
             })
             .map(|rec| rec.action_id.clone())
@@ -1024,8 +1103,8 @@ impl BranchProgress {
             complete &= write.is_some_and(|w| !w.truncated);
             if !complete || write.is_some_and(|w| !w.mounts.is_empty())
                 || reads.get(id).is_none_or(|r| r.truncated || r.mounts.values().any(|bucket| {
-                    paths_overlap(&bucket.paths, &conflicts)
-                        || dir_listings_overlap(&bucket.dir_listings, &conflicts)
+                    super::conflict::paths_overlap(&bucket.paths, &conflicts)
+                        || super::conflict::dir_listings_overlap(&bucket.dir_listings, &conflicts)
                 }))
             {
                 blocked.insert(id.to_owned());
@@ -1106,45 +1185,4 @@ mod tests {
     }
 }
 
-fn paths_overlap(read_paths: &BTreeSet<String>, write_paths: &BTreeSet<String>) -> bool {
-    if read_paths.is_empty() || write_paths.is_empty() {
-        return false;
-    }
-    for read in read_paths {
-        if let Some(bare) = read.strip_suffix('/') {
-            if bare.is_empty() {
-                return true;
-            }
-            if write_paths
-                .iter()
-                .any(|w| w == bare || w.starts_with(read.as_str()))
-            {
-                return true;
-            }
-        } else if write_paths.contains(read) {
-            return true;
-        }
-    }
-    false
-}
 
-fn dir_listings_overlap(dir_listings: &BTreeSet<String>, write_paths: &BTreeSet<String>) -> bool {
-    if dir_listings.is_empty() || write_paths.is_empty() {
-        return false;
-    }
-    for write in write_paths {
-        let trimmed = write.trim_end_matches('/');
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parent = match trimmed.rfind('/') {
-            Some(0) => "/",
-            Some(idx) => &trimmed[..idx],
-            None => ".",
-        };
-        if dir_listings.contains(parent) {
-            return true;
-        }
-    }
-    false
-}

@@ -406,7 +406,7 @@ impl FilesystemBackend {
                 let relative = workspace.strip_prefix(&mount.target).ok()?;
                 mount.base.as_ref().map(|base| base.join(relative))
             });
-            let watch_scope = if watcher.is_some() {
+            let watch_scope = if watcher.is_some() || (bpf.is_some() && record) {
                 environment
                     .selected_mounts(&environment.scopes)?
                     .into_iter()
@@ -485,7 +485,7 @@ impl FilesystemBackend {
             request["_fork_trigger"] = serde_json::json!(offset);
         }
         if let Some(watcher) = &watcher {
-            watcher.lock().map_err(error)?.begin(watch_scope);
+            watcher.lock().map_err(error)?.begin(watch_scope.clone());
         }
         let command_path = command_groups.as_ref().map(|(path, _)| path.clone());
         if bpf.is_some() {
@@ -538,6 +538,7 @@ impl FilesystemBackend {
                                     bg.clone(),
                                     record,
                                     record_reads_mode,
+                                    watch_scope.clone(),
                                     cancel.clone(),
                                     deadline,
                                 )?);

@@ -122,12 +122,7 @@ pub(super) struct CohortDisposeInput {
     freshness_checks: BTreeMap<usize, FreshnessInputs>,
 }
 
-pub(super) struct FreshnessInputs {
-    action_ids: Vec<String>,
-    action_reads: Value,
-    action_writes: Value,
-    authority_suffix: Value,
-}
+use crate::control_plane::speculative_tree::conflict::{self, FreshnessInputs, compute_action_freshness};
 
 struct CohortCandidateMeta {
     branch_id: String,
@@ -1624,7 +1619,7 @@ impl SpeculationCoordinator {
             let inputs = build_freshness_inputs(
                 branch,
                 &candidate_results,
-                super::context::extract_authority_suffix(tree, chance_id, parent, Some(candidate_id)),
+                super::context::extract_authority_write_summary(tree, chance_id, parent, Some(candidate_id)),
             );
             match_ctx.insert(
                 "action_freshness".into(),
@@ -1891,7 +1886,7 @@ impl SpeculationCoordinator {
                 let inputs = build_freshness_inputs(
                     branch,
                     entry["candidate_results"].as_array().map(Vec::as_slice).unwrap_or(&[]),
-                    super::context::extract_authority_suffix(tree, Some(chance_id), parent, Some(candidate_id)),
+                    super::context::extract_authority_write_summary(tree, Some(chance_id), parent, Some(candidate_id)),
                 );
                 entry["action_freshness"] = compute_action_freshness(&inputs, &[], &[], &policy.ignore_globs);
                 Some(inputs)
@@ -2483,28 +2478,6 @@ fn parse_admit_result(result: &Value) -> (bool, Option<u64>) {
     (admitted, recheck_after_ms)
 }
 
-fn compute_overlap_paths(
-    read_paths: &std::collections::BTreeSet<String>,
-    dir_listings: &std::collections::BTreeSet<String>,
-    authority_writes: &[&str],
-) -> (Vec<String>, Vec<String>) {
-    let mut files = std::collections::BTreeSet::new();
-    let mut dirs = std::collections::BTreeSet::new();
-    for &write in authority_writes {
-        if !write.ends_with('/') && read_paths.contains(write) {
-            files.insert(write.to_owned());
-        }
-        if let Some(parent) = std::path::Path::new(write)
-            .parent()
-            .and_then(|p| p.to_str())
-            && dir_listings.contains(parent)
-        {
-            dirs.insert(parent.to_owned());
-        }
-    }
-    (files.into_iter().collect(), dirs.into_iter().collect())
-}
-
 fn build_overlap_check(
     policy: &CompiledPolicy,
     tree: &SpeculativeTree,
@@ -2525,16 +2498,21 @@ fn build_overlap_check(
         .and_then(|id| tree.branches.get(id))
         .and_then(|b| b.environment_id.as_deref())?;
     let source_env = branch.environment_id.as_deref()?;
-    let suffix = super::context::extract_authority_suffix(tree, chance_id, parent, Some(branch.branch_id.as_str()));
-    let auth_writes = suffix.get("action_writes")?;
-    let writes: Vec<&str> = collect_record_paths(auth_writes)
+    let auth_writes = super::context::extract_authority_write_summary(
+        tree,
+        chance_id,
+        parent,
+        Some(branch.branch_id.as_str()),
+    );
+    let filtered_writes: std::collections::BTreeSet<String> = auth_writes
+        .paths
         .into_iter()
         .filter(|p| !crate::control_plane::policy::path_matches_any_glob(p, &policy.ignore_globs))
         .collect();
-    if writes.is_empty() {
+    if !auth_writes.available || filtered_writes.is_empty() {
         return None;
     }
-    let (files, dirs) = compute_overlap_paths(&read_paths, &dir_listings, &writes);
+    let (files, dirs) = conflict::matching_overlaps(&read_paths, &dir_listings, &filtered_writes);
     if files.is_empty() && dirs.is_empty() {
         return None;
     }
@@ -2549,7 +2527,7 @@ fn build_overlap_check(
 fn build_freshness_inputs(
     branch: &crate::control_plane::speculative_tree::BranchRecord,
     candidate_results: &[Value],
-    authority_suffix: Value,
+    authority_writes: conflict::AuthorityWriteSummary,
 ) -> FreshnessInputs {
     let action_ids = candidate_results
         .iter()
@@ -2557,237 +2535,47 @@ fn build_freshness_inputs(
         .collect();
     FreshnessInputs {
         action_ids,
-        action_reads: branch.progress.action_reads_json(),
-        action_writes: branch.progress.action_writes_json(),
-        authority_suffix,
+        action_reads: branch.progress.action_read_entries(),
+        action_writes: branch.progress.action_write_entries(),
+        authority_writes,
     }
 }
 
-fn parent_dir_str(path: &str) -> Option<&str> {
-    let trimmed = path.trim_end_matches('/');
-    if trimmed.is_empty() {
-        return None;
-    }
-    std::path::Path::new(trimmed).parent().and_then(|p| p.to_str())
-}
-
-fn paths_overlap_set<'a>(
-    read_paths: &HashSet<&'a str>,
-    write_paths: &HashSet<&'a str>,
-) -> bool {
-    if read_paths.is_empty() || write_paths.is_empty() {
-        return false;
-    }
-    let mut prefixes = Vec::new();
-    for &path in read_paths {
-        if path.ends_with('/') {
-            prefixes.push(path);
-        } else if write_paths.contains(path) {
-            return true;
-        }
-    }
-    for prefix in prefixes {
-        if prefix == "/" {
-            return true;
-        }
-        let bare = &prefix[..prefix.len() - 1];
-        if write_paths.iter().any(|w| *w == bare || w.starts_with(prefix)) {
-            return true;
-        }
-    }
-    false
-}
-
-fn dir_listings_overlap_set<'a>(
-    dir_listings: &HashSet<&'a str>,
-    write_paths: &HashSet<&'a str>,
-) -> bool {
-    if dir_listings.is_empty() || write_paths.is_empty() {
-        return false;
-    }
-    write_paths
-        .iter()
-        .any(|w| parent_dir_str(w).is_some_and(|parent| dir_listings.contains(parent)))
-}
-
-fn collect_str_set(value: Option<&Value>) -> HashSet<&str> {
-    value
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn collect_record_paths(section: &Value) -> HashSet<&str> {
-    let mut out = collect_str_set(section.get("paths"));
-    if let Some(mounts) = section.get("mounts").and_then(Value::as_object) {
-        for bucket in mounts.values() {
-            out.extend(collect_str_set(bucket.get("paths")));
-        }
-    }
-    out
-}
-
-fn collect_record_dir_listings(section: &Value) -> HashSet<&str> {
-    let mut out = collect_str_set(section.get("dir_listings"));
-    if let Some(mounts) = section.get("mounts").and_then(Value::as_object) {
-        for bucket in mounts.values() {
-            out.extend(collect_str_set(bucket.get("dir_listings")));
-        }
-    }
-    out
-}
-
-fn index_by_action(section: &Value) -> std::collections::HashMap<&str, &Value> {
-    section
-        .get("by_action")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|rec| {
-                    let id = rec.get("action_id").and_then(Value::as_str)?;
-                    if id.is_empty() { None } else { Some((id, rec)) }
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn compute_action_freshness(
-    inputs: &FreshnessInputs,
-    unchanged_files: &[String],
-    unchanged_dirs: &[String],
-    ignore_globs: &[String],
-) -> Value {
-    let Some(authority_writes) = inputs.authority_suffix.get("action_writes").filter(|v| v.is_object()) else {
-        return json!({"available": false, "statuses": {}});
-    };
-    let is_ignored = |p: &str| crate::control_plane::policy::path_matches_any_glob(p, ignore_globs);
-    let auth_writes_paths: HashSet<&str> = collect_record_paths(authority_writes)
-        .into_iter()
-        .filter(|p| !is_ignored(p))
-        .collect();
-    let auth_writes_truncated = authority_writes
-        .get("truncated")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-        || inputs
-            .authority_suffix
-            .get("truncated")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-
-    let unchanged_file_set: HashSet<&str> = unchanged_files.iter().map(String::as_str).collect();
-    let unchanged_dir_set: HashSet<&str> = unchanged_dirs.iter().map(String::as_str).collect();
-    let effective_auth_file_writes: HashSet<&str> = auth_writes_paths
-        .iter()
-        .copied()
-        .filter(|p| !unchanged_file_set.contains(p))
-        .collect();
-
-    let reads_by_action = index_by_action(&inputs.action_reads);
-    let writes_by_action = index_by_action(&inputs.action_writes);
-
-    let mut tainted_writes: HashSet<&str> = HashSet::new();
-    let mut tainted_writes_truncated = false;
-    let mut statuses: BTreeMap<String, &'static str> = BTreeMap::new();
-
-    for action_id in &inputs.action_ids {
-        if action_id.is_empty() {
-            continue;
-        }
-        let has_writes = auth_writes_truncated
-            || !auth_writes_paths.is_empty()
-            || tainted_writes_truncated
-            || !tainted_writes.is_empty();
-        if !has_writes {
-            statuses.insert(action_id.clone(), "fresh");
-            continue;
-        }
-
-        let status = match reads_by_action.get(action_id.as_str()) {
-            None => "unknown",
-            Some(read_rec) if read_rec.get("truncated").and_then(Value::as_bool).unwrap_or(true) => "unknown",
-            Some(_) if auth_writes_truncated || tainted_writes_truncated => "tainted",
-            Some(read_rec) => {
-                let read_paths: HashSet<&str> = collect_record_paths(read_rec)
-                    .into_iter()
-                    .filter(|p| !is_ignored(p))
-                    .collect();
-                let read_dirs: HashSet<&str> = collect_record_dir_listings(read_rec)
-                    .into_iter()
-                    .filter(|d| !is_ignored(d))
-                    .collect();
-                let effective_read_dirs: HashSet<&str> = read_dirs
-                    .iter()
-                    .copied()
-                    .filter(|d| !unchanged_dir_set.contains(d))
-                    .collect();
-                let auth_conflict = paths_overlap_set(&read_paths, &effective_auth_file_writes)
-                    || dir_listings_overlap_set(&effective_read_dirs, &auth_writes_paths);
-                let tainted_conflict = paths_overlap_set(&read_paths, &tainted_writes)
-                    || dir_listings_overlap_set(&read_dirs, &tainted_writes);
-                if auth_conflict || tainted_conflict {
-                    "tainted"
-                } else {
-                    "fresh"
-                }
-            }
-        };
-
-        statuses.insert(action_id.clone(), status);
-        if matches!(status, "tainted" | "unknown")
-            && let Some(write_rec) = writes_by_action.get(action_id.as_str())
-        {
-            if write_rec.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
-                tainted_writes_truncated = true;
-            } else {
-                tainted_writes.extend(
-                    collect_record_paths(write_rec)
-                        .into_iter()
-                        .filter(|p| !is_ignored(p)),
-                );
-            }
-        }
-    }
-
-    json!({
-        "available": true,
-        "statuses": statuses,
-    })
-}
 
 #[cfg(test)]
 mod overlap_tests {
     use super::{
         ActionKind, ActionStatus, FreshnessInputs, ResultMetadata, compute_action_freshness,
-        compute_overlap_paths, resolve_partial_acceptance,
+        conflict::{ActionPathEntry, AuthorityWriteSummary, matching_overlaps},
+        resolve_partial_acceptance,
     };
+
+    fn path_set(items: &[&str]) -> BTreeSet<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
 
     #[test]
     fn action_freshness_tracks_direct_unchanged_and_forward_taint() {
         let inputs = FreshnessInputs {
             action_ids: vec!["a1".into(), "a2".into(), "a3".into()],
-            action_reads: json!({
-                "by_action": [
-                    {"action_id": "a1", "paths": ["/work/a.py"], "dir_listings": [], "truncated": false},
-                    {"action_id": "a2", "paths": ["/work/b.py"], "dir_listings": [], "truncated": false},
-                    {"action_id": "a3", "paths": ["/work/c.py"], "dir_listings": [], "truncated": false}
-                ]
-            }),
-            action_writes: json!({
-                "by_action": [
-                    {"action_id": "a1", "paths": ["/work/b.py"], "truncated": false}
-                ]
-            }),
-            authority_suffix: json!({
-                "truncated": false,
-                "action_writes": {"paths": ["/work/a.py"], "truncated": false}
-            }),
+            action_reads: vec![
+                ActionPathEntry { action_id: "a1".into(), paths: path_set(&["/work/a.py"]), ..Default::default() },
+                ActionPathEntry { action_id: "a2".into(), paths: path_set(&["/work/b.py"]), ..Default::default() },
+                ActionPathEntry { action_id: "a3".into(), paths: path_set(&["/work/c.py"]), ..Default::default() },
+            ],
+            action_writes: vec![
+                ActionPathEntry {
+                    action_id: "a1".into(),
+                    paths: path_set(&["/work/b.py"]),
+                    published_paths: path_set(&["/work/b.py"]),
+                    ..Default::default()
+                },
+            ],
+            authority_writes: AuthorityWriteSummary {
+                available: true,
+                paths: path_set(&["/work/a.py"]),
+                truncated: false,
+            },
         };
 
         let tainted = compute_action_freshness(&inputs, &[], &[], &[]);
@@ -2929,28 +2717,21 @@ mod overlap_tests {
     fn action_freshness_taints_reads_of_unclosed_ephemeral_mount_writes() {
         let inputs = FreshnessInputs {
             action_ids: vec!["a1".into(), "a2".into()],
-            action_reads: json!({
-                "mounts": {
-                    "/tmp": {"publish": false, "paths": ["/tmp/out.json"]},
-                    "/work": {"publish": true, "paths": ["/work/clean.py"], "dir_listings": ["/work"]}
+            action_reads: vec![
+                ActionPathEntry { action_id: "a1".into(), paths: path_set(&["/tmp/out.json"]), ..Default::default() },
+                ActionPathEntry {
+                    action_id: "a2".into(),
+                    paths: path_set(&["/work/clean.py"]),
+                    dir_listings: path_set(&["/work"]),
+                    ..Default::default()
                 },
-                "by_action": [
-                    {"action_id": "a1", "mounts": {"/tmp": {"paths": ["/tmp/out.json"]}}, "truncated": false},
-                    {"action_id": "a2", "mounts": {"/work": {"paths": ["/work/clean.py"], "dir_listings": ["/work"]}}, "truncated": false}
-                ],
-                "truncated": false
-            }),
-            action_writes: json!({"mounts": {}, "by_action": [], "truncated": false}),
-            authority_suffix: json!({
-                "truncated": false,
-                "action_writes": {
-                    "mounts": {
-                        "/tmp": {"publish": false, "paths": ["/tmp/out.json"]}
-                    },
-                    "by_action": [],
-                    "truncated": false
-                }
-            }),
+            ],
+            action_writes: vec![],
+            authority_writes: AuthorityWriteSummary {
+                available: true,
+                paths: path_set(&["/tmp/out.json"]),
+                truncated: false,
+            },
         };
         let out = compute_action_freshness(&inputs, &[], &[], &[]);
         assert_eq!(out["statuses"]["a1"], json!("tainted"));
@@ -2959,28 +2740,16 @@ mod overlap_tests {
 
     #[test]
     fn separates_exact_file_and_direct_dir_overlaps() {
-        let read_paths: BTreeSet<String> = [
+        let read_paths = path_set(&["/workspace/src/foo.py", "/workspace/vendor/"]);
+        let dir_listings = path_set(&["/workspace/src", "/workspace"]);
+        let writes = path_set(&[
             "/workspace/src/foo.py",
-            "/workspace/vendor/",
-        ]
-        .into_iter()
-        .map(String::from)
-        .collect();
-        let dir_listings: BTreeSet<String> = ["/workspace/src", "/workspace"]
-            .into_iter()
-            .map(String::from)
-            .collect();
+            "/workspace/src/bar.py",
+            "/workspace/vendor/dep.py",
+            "/workspace/other/x.py",
+        ]);
 
-        let (files, dirs) = compute_overlap_paths(
-            &read_paths,
-            &dir_listings,
-            &[
-                "/workspace/src/foo.py",
-                "/workspace/src/bar.py",
-                "/workspace/vendor/dep.py",
-                "/workspace/other/x.py",
-            ],
-        );
+        let (files, dirs) = matching_overlaps(&read_paths, &dir_listings, &writes);
         assert_eq!(files, vec!["/workspace/src/foo.py"]);
         // /workspace/src is direct parent of foo.py & bar.py; /workspace is NOT direct parent of any write.
         assert_eq!(dirs, vec!["/workspace/src"]);
@@ -2990,23 +2759,19 @@ mod overlap_tests {
     fn action_freshness_respects_policy_ignore_globs_without_exempting_git_state() {
         let inputs = FreshnessInputs {
             action_ids: vec!["a1".into(), "a2".into()],
-            action_reads: json!({
-                "by_action": [
-                    {"action_id": "a1", "paths": ["/work/__pycache__/mod.cpython-311.pyc"], "truncated": false},
-                    {"action_id": "a2", "paths": ["/work/.git/objects/ab/cd"], "truncated": false},
-                ]
-            }),
-            action_writes: json!({"by_action": []}),
-            authority_suffix: json!({
-                "truncated": false,
-                "action_writes": {
-                    "paths": [
-                        "/work/__pycache__/mod.cpython-311.pyc",
-                        "/work/.git/objects/ab/cd",
-                    ],
-                    "truncated": false
-                }
-            }),
+            action_reads: vec![
+                ActionPathEntry { action_id: "a1".into(), paths: path_set(&["/work/__pycache__/mod.cpython-311.pyc"]), ..Default::default() },
+                ActionPathEntry { action_id: "a2".into(), paths: path_set(&["/work/.git/objects/ab/cd"]), ..Default::default() },
+            ],
+            action_writes: vec![],
+            authority_writes: AuthorityWriteSummary {
+                available: true,
+                paths: path_set(&[
+                    "/work/__pycache__/mod.cpython-311.pyc",
+                    "/work/.git/objects/ab/cd",
+                ]),
+                truncated: false,
+            },
         };
         let default_out = compute_action_freshness(&inputs, &[], &[], &[]);
         assert_eq!(default_out["statuses"]["a1"], "tainted");
