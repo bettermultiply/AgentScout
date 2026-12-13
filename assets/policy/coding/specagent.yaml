@@ -1,6 +1,6 @@
 version: 1
 language: python
-files: [decisions.py]
+files: [decisions.py, specagent.py]
 ignore_globs:
   - "**/__pycache__/**"
   - "**/.pytest_cache/**"
@@ -37,6 +37,7 @@ rules:
       function: verify_command
     launch: eager
     predict:
+      function: specagent_predict
       history: {mode: transcript_tail, max_entries: 30}
       defaults:
         model: deepseek/deepseek-flash
@@ -51,9 +52,10 @@ rules:
       function: verify_extent
       max_steps: 12
     match:
-      function: match_proposal
+      function: specagent_match
       outcome: tool_output
     dispose:
+      function: specagent_dispose
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000

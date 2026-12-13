@@ -769,8 +769,17 @@ impl PolicyRecord {
 }
 
 fn policy_name(source: &std::path::Path) -> io::Result<String> {
-    source.parent().and_then(std::path::Path::file_name).and_then(|name| name.to_str())
-        .map(str::to_owned).ok_or_else(|| invalid("missing Policy name"))
+    let dir = source.parent().and_then(std::path::Path::file_name).and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("missing Policy name"))?;
+    let file = source.file_name().and_then(|name| name.to_str())
+        .ok_or_else(|| invalid("missing Policy filename"))?;
+    if file == "policy.yaml" {
+        return Ok(dir.to_owned());
+    }
+    let stem = source.file_stem().and_then(|name| name.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("missing Policy variant name"))?;
+    Ok(format!("{dir}/{stem}"))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1129,7 +1138,16 @@ impl CompiledPolicy {
         let decisions: BTreeMap<_, _> = self.bindings()
             .filter(|(_, decision, _)| !local || Decision::INSTRUMENTATION.contains(decision))
             .filter_map(|(name, decision, binding)| Some((decision.route(name), binding.python()?))).collect();
-        json!({"python": self.python, "files": sources, "decisions": decisions})
+        let allowed_params: BTreeMap<_, _> = Decision::ALL
+            .iter()
+            .map(|&decision| (decision.as_str(), decision.allowed_param_names()))
+            .collect();
+        json!({
+            "python": self.python,
+            "files": sources,
+            "decisions": decisions,
+            "allowed_params": allowed_params,
+        })
     }
 
     pub fn shared_script(&self) -> io::Result<String> {
@@ -1410,16 +1428,8 @@ impl PolicyEngine {
                 let mut metrics = definition.metrics;
                 for binding in decisions.values().chain(rules.iter().flat_map(|r| r.decisions.values())) {
                     for input in binding.inputs() {
-                        let derived: &[PolicyMetric] = match ContextField::parse_input(input) {
-                            Some(ContextField::ActionCounts) => &[PolicyMetric::ActionCounts],
-                            Some(ContextField::ActionWrites) => &[PolicyMetric::ActionWrites],
-                            Some(ContextField::ActionReads) => &[PolicyMetric::ActionReads],
-                            Some(ContextField::ActionFreshness) => &[PolicyMetric::ActionReads, PolicyMetric::ActionWrites],
-                            Some(ContextField::ActionNetAccesses) => &[PolicyMetric::ActionNetAccesses],
-                            Some(ContextField::ToolLatency) => &[PolicyMetric::ToolLatency],
-                            Some(ContextField::InferenceLoad) => &[PolicyMetric::InferenceLoad],
-                            _ => &[],
-                        };
+                        let derived = ContextField::parse_input(input)
+                            .map_or(&[][..], ContextField::required_metrics);
                         for &m in derived {
                             if !metrics.contains(&m) {
                                 metrics.push(m);
@@ -1489,16 +1499,8 @@ impl PolicyEngine {
             }
             for binding in policy.decisions.values().chain(policy.rules.iter().flat_map(|r| r.decisions.values())) {
                 for input in binding.inputs() {
-                    let derived: &[PolicyMetric] = match ContextField::parse_input(input) {
-                        Some(ContextField::ActionCounts) => &[PolicyMetric::ActionCounts],
-                        Some(ContextField::ActionWrites) => &[PolicyMetric::ActionWrites],
-                        Some(ContextField::ActionReads) => &[PolicyMetric::ActionReads],
-                        Some(ContextField::ActionFreshness) => &[PolicyMetric::ActionReads, PolicyMetric::ActionWrites],
-                        Some(ContextField::ActionNetAccesses) => &[PolicyMetric::ActionNetAccesses],
-                        Some(ContextField::ToolLatency) => &[PolicyMetric::ToolLatency],
-                        Some(ContextField::InferenceLoad) => &[PolicyMetric::InferenceLoad],
-                        _ => &[],
-                    };
+                    let derived = ContextField::parse_input(input)
+                        .map_or(&[][..], ContextField::required_metrics);
                     for &m in derived {
                         if !policy.metrics.contains(&m) {
                             policy.metrics.push(m);

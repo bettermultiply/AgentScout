@@ -11,9 +11,6 @@ import os
 import queue
 import sys
 import threading
-import types
-import typing
-from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 
 LIMIT = 8 * 1024 * 1024
@@ -83,65 +80,7 @@ def check_sources(sources):
     return trees
 
 
-def _normalize_union(tp):
-    origin = typing.get_origin(tp)
-    if origin in (typing.Union, types.UnionType):
-        return set(typing.get_args(tp))
-    return {tp}
-
-
-def _types_compatible(hint, expected):
-    if hint == expected:
-        return True
-    if expected is typing.Any:
-        return hint is typing.Any
-    hint_union = _normalize_union(hint)
-    exp_union = _normalize_union(expected)
-    if len(hint_union) > 1 or len(exp_union) > 1:
-        if (type(None) in hint_union) != (type(None) in exp_union):
-            return False
-        h_non_none = [t for t in hint_union if t is not type(None)]
-        e_non_none = [t for t in exp_union if t is not type(None)]
-        return len(h_non_none) == len(e_non_none) and all(
-            any(_types_compatible(h, e) for e in e_non_none) for h in h_non_none
-        )
-
-    h_origin = typing.get_origin(hint) or hint
-    e_origin = typing.get_origin(expected) or expected
-    h_args = typing.get_args(hint)
-    e_args = typing.get_args(expected)
-
-    def _is_seq(tp):
-        return tp in (list, tuple, Sequence) or (isinstance(tp, type) and issubclass(tp, Sequence) and tp not in (str, bytes))
-
-    def _is_map(tp):
-        return tp in (dict, Mapping) or (isinstance(tp, type) and issubclass(tp, Mapping))
-
-    if _is_seq(h_origin) and _is_seq(e_origin):
-        if not h_args and not e_args:
-            return True
-        if len(h_args) == 1 and len(e_args) == 1:
-            return _types_compatible(h_args[0], e_args[0])
-        if h_origin is tuple and len(h_args) == 2 and h_args[1] is Ellipsis and len(e_args) == 1:
-            return _types_compatible(h_args[0], e_args[0])
-        return False
-
-    if _is_map(h_origin) and _is_map(e_origin):
-        if not h_args and not e_args:
-            return True
-        # e.g. PerBranch[T] has 1 type arg (value type with str key) while Mapping[str, T] has 2.
-        if len(e_args) == 1 and len(h_args) == 2 and h_args[0] is str:
-            return _types_compatible(h_args[1], e_args[0])
-        if len(h_args) == 1 and len(e_args) == 2 and e_args[0] is str:
-            return _types_compatible(h_args[0], e_args[1])
-        return len(h_args) == 2 and len(e_args) == 2 and all(
-            _types_compatible(ha, ea) for ha, ea in zip(h_args, e_args)
-        )
-
-    return False
-
-
-def load_binding(decision_route, binding, tree, schema_mod):
+def load_binding(decision_route, binding, tree):
     decision = decision_route.rsplit('/', 1)[-1]
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
                  and node.name == binding['function'] and not node.decorator_list]
@@ -158,7 +97,7 @@ def load_binding(decision_route, binding, tree, schema_mod):
         raise TypeError("async and generator entries are not supported")
 
     signature = inspect.signature(function)
-    allowed = schema_mod._DECISION_ALLOWED_PARAMS.get(decision)
+    allowed = MANIFEST['allowed_params'].get(decision)
     if allowed is None:
         raise ValueError(f'unknown decision: {decision}')
 
@@ -169,18 +108,6 @@ def load_binding(decision_route, binding, tree, schema_mod):
         if name not in allowed:
             raise ValueError(f"parameter '{name}' is not allowed for {decision}")
         param_names.append(name)
-
-    hints = typing.get_type_hints(function, localns=vars(module), include_extras=False)
-    for name in param_names:
-        if name not in hints:
-            continue
-        expected = schema_mod._DECISION_PARAM_OVERRIDES.get(
-            (decision, name), schema_mod._PARAM_TYPES.get(name)
-        )
-        if expected is not None and not _types_compatible(hints[name], expected):
-            raise TypeError(
-                f"parameter '{name}' type annotation {hints[name]!r} does not match expected {expected!r}"
-            )
 
     return decision, function, binding["policy_config"], param_names
 
@@ -293,7 +220,7 @@ def main():
         for decision_route, binding in MANIFEST['decisions'].items():
             try:
                 entries[decision_route] = load_binding(
-                    decision_route, binding, trees[binding["file"]], schema_mod
+                    decision_route, binding, trees[binding["file"]]
                 )
             except Exception as error:
                 raise ValueError(f'{decision_route} binding: {error}') from error

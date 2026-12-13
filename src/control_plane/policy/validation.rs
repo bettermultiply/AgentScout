@@ -508,14 +508,7 @@ pub(super) fn validate_data(
         let Some(field) = ContextField::parse_input(input) else {
             return Err(invalid("invalid declared optional input"));
         };
-        let per_candidate = decision == Decision::Dispose
-            && matches!(
-                field,
-                ContextField::ActionWrites
-                    | ContextField::ActionReads
-                    | ContextField::UnchangedOverlaps
-                    | ContextField::ActionFreshness
-            );
+        let per_candidate = decision == Decision::Dispose && field.is_per_branch_in_dispose();
         if per_candidate {
             let present = data["candidates"].as_array().is_some_and(|list| {
                 list.iter().all(|entry| entry.get(field.as_str()).is_some())
@@ -798,11 +791,16 @@ items:
     #[test]
     fn parse_yaml_accepts_all_builtin_policy_manifests() {
         for entry in std::fs::read_dir("assets/policy").unwrap() {
-            let path = entry.unwrap().path().join("policy.yaml");
-            let text = std::fs::read_to_string(&path).unwrap();
-            let value: Value = parse_yaml(&text)
-                .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
-            assert!(value.is_object(), "{} should be a mapping", path.display());
+            for child in std::fs::read_dir(entry.unwrap().path()).unwrap() {
+                let path = child.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap();
+                let value: Value = parse_yaml(&text)
+                    .unwrap_or_else(|e| panic!("failed to parse {}: {e}", path.display()));
+                assert!(value.is_object(), "{} should be a mapping", path.display());
+            }
         }
     }
 

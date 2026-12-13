@@ -6,23 +6,27 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import check_workspace_effect, is_scratch_write, workspace_shell_boundary
+from ascout_policy.guards import is_scratch_write, workspace_shell_boundary
 from ascout_policy.info_match import (
     extract_info_set,
     filter_novel_readonly,
     is_readonly_action,
 )
 from ascout_policy.shell_parse import entry_output
-from ascout_policy.shell_split import match_or_fork_trigger
+from decisions import (
+    _candidate_overrides,
+    _history_verifications,
+    _started_after,
+    _unverified_mutations,
+    _verification_proposal,
+    _with_delivered_results,
+)
 from ascout_policy.verification import (
     contains_verification,
-    history_verification_commands,
     is_verification_call,
     is_verification_entry,
     tool_succeeded,
     verification_outcome,
-    verification_stage_index,
-    workspace_verification,
 )
 
 _REFERENCE_HEADER = 'Additional message for reference:'
@@ -134,89 +138,7 @@ def _mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
     )
 
 
-def _started_after(started: int | None, edited: int | None) -> bool:
-    return started is None or edited is None or started >= edited
-
-
-def _history_verifications(entry: ap.ToolRecord, workspace: str | None):
-    if entry.tool_name == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        if entry.exit_code in (None, 0, 1):
-            for command in history_verification_commands(entry.arguments.get('command')):
-                if workspace_verification(command, workspace):
-                    yield (entry.started_at_ms, command)
-
-
-def _with_delivered_results(
-    history: Sequence[ap.ToolRecord],
-    policy_state: ap.PolicyState,
-    workspace: str,
-) -> list[ap.ToolRecord]:
-    delivered: list[ap.ToolRecord] = []
-    for raw in (policy_state.get('delivered_results') or ()):
-        if not isinstance(raw, Mapping) or raw.get('started_at_ms') is None:
-            continue
-        rec = ap.ToolRecord._from_raw({**raw, 'custom_type': 'delivered_verification'})
-        if any(_history_verifications(rec, workspace)):
-            delivered.append(rec)
-    if not delivered:
-        return list(history)
-    return sorted([*history, *delivered], key=lambda entry: entry.timestamp_ms)
-
-
-def _unverified_mutations(history: Sequence[ap.ToolRecord], verifications: Sequence[Sequence[tuple[int | None, str]]], workspace: str | None):
-    latest: int | None = None
-    for entry, checks in zip(reversed(history), reversed(verifications)):
-        if _mutation(entry, workspace) and (latest is None or not _started_after(latest, entry.timestamp_ms)):
-            yield entry
-        if latest is None and checks:
-            latest = checks[-1][0]
-
-
-def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
-    command = op.arguments.get('command')
-    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, ap.ForkTrigger):
-        return ap.Admit.deferred(result)
-    return bool(result)
-
-
-def _candidate_overrides(config: Mapping[str, Any], prefix: str) -> dict[str, Any] | None:
-    fallback = config if prefix in ('early_modify_', 'baseline_') else {}
-    model_key = prefix + 'candidate_model'
-    if model_key not in config and 'candidate_model' not in fallback:
-        return {}
-    model = config.get(model_key, fallback.get('candidate_model'))
-    if not model:
-        return None
-    thinking = config.get(prefix + 'candidate_thinking', fallback.get('candidate_thinking', 'off'))
-    return {'model': model, 'thinking': 'off' if thinking is False else thinking}
-
-
-def _verification_proposal(failure: bool, phase: str, config: Mapping[str, Any]) -> ap.Proposal:
-    if failure:
-        kind = 'expected_test_failure'
-        message = (
-            'The command failed. Do not rerun it. '
-            'Inspect the source code you think may have caused the test failure.'
-        )
-    else:
-        kind, message = 'verification_pass', 'All tests passed.'
-    settings = _candidate_overrides(config, 'fail_') if failure else None
-    guidance = config.get('fail_candidate_guidance') if settings is not None else None
-    return ap.Proposal(
-        payload=ap.ToolOutput(message, is_error=failure),
-        provenance=ap.Provenance(
-            source='fast_model' if settings is not None else 'rule',
-            label=kind,
-            extra={'phase': phase, 'uses_candidate_model': settings is not None},
-        ),
-        model=settings.get('model') if settings else None,
-        thinking=settings.get('thinking') if settings else None,
-        candidate_guidance=guidance,
-    )
-
-
-def predict(
+def specagent_predict(
     history: ap.History,
     workspace: str,
     is_authority: bool,
@@ -309,11 +231,7 @@ def verify_extent(
     return ap.Extent.CONTINUE
 
 
-def effect(effect: ap.EffectAction) -> ap.Effect:
-    return check_workspace_effect(effect)
-
-
-def match_proposal(
+def specagent_match(
     proposal: ap.ProposalView,
     authority: ap.CandidateFacts,
     evidence: Any,
@@ -417,7 +335,7 @@ def _deliverable_results(
     return results
 
 
-def dispose(
+def specagent_dispose(
     candidates: list[ap.DisposeCandidate],
     history: ap.History,
     authority_outcome: Any,
