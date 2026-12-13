@@ -1258,12 +1258,12 @@ class WithState(Generic[T]):
 @dataclass(frozen=True, slots=True)
 class ArgvPattern:
     program_basename: str
-    args_prefix: tuple[str, ...] = ()
+    args: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             'program_basename': self.program_basename,
-            'args_prefix': list(self.args_prefix),
+            'args': list(self.args),
         }
 
 

@@ -420,17 +420,20 @@ impl ActionPaths {
             .collect()
     }
 
-    fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>) -> Value {
+    fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>, replacement: Option<(&Self, &str)>) -> Value {
         let mut filtered = Vec::new();
         let mut mounts: BTreeMap<String, MountSummaryBucket> = BTreeMap::new();
         let mut truncated = false;
-        for record in &self.by_action {
-            if action_ids.contains(record.action_id.as_str()) {
+        let records = self.by_action.iter().filter(|r| replacement.is_none_or(|(_, id)| id != r.action_id))
+            .map(|r| (r, &self.mounts))
+            .chain(replacement.into_iter().flat_map(|(paths, _)| paths.by_action.iter().map(|r| (r, &paths.mounts))));
+        for (record, summaries) in records {
+            if action_ids.contains(record.action_id.as_str()) || replacement.is_some_and(|(_, id)| id == record.action_id) {
                 for (target, bucket) in &record.mounts {
                     if bucket.is_empty() {
                         continue;
                     }
-                    let publish = self.mounts.get(target).is_none_or(|m| m.publish);
+                    let publish = summaries.get(target).is_none_or(|m| m.publish);
                     let entry = mounts.entry(target.clone()).or_insert_with(|| MountSummaryBucket {
                         publish,
                         paths: BTreeSet::new(),
@@ -452,7 +455,7 @@ impl ActionPaths {
     }
 }
 
-fn valid_path(path: &str, allow_trailing_slash: bool) -> bool {
+pub(super) fn valid_path(path: &str, allow_trailing_slash: bool) -> bool {
     let Some(relative) = path.strip_prefix('/') else {
         return false;
     };
@@ -510,9 +513,6 @@ impl ActionWrites {
         Some(Ok((published, all)))
     }
 
-    pub(crate) fn slice_for_actions(&self, action_ids: &std::collections::HashSet<&str>) -> Value {
-        self.0.slice_for_actions(action_ids)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -954,10 +954,17 @@ impl BranchProgress {
     pub(crate) fn action_writes_for_actions(
         &self,
         action_ids: &std::collections::HashSet<&str>,
+        post: Option<(&str, Value)>,
+        resolver: &MountResolver<'_>,
     ) -> Option<Value> {
-        self.action_writes
-            .as_deref()
-            .map(|writes| writes.slice_for_actions(action_ids))
+        if self.action_writes.is_none() && post.is_none() { return None; }
+        let mut replacement = ActionPaths::default();
+        let replace = post.as_ref().map(|(id, evidence)| {
+            replacement.record(id, Some(evidence), false, resolver);
+            (&replacement, *id)
+        });
+        let original = self.action_writes.as_deref().map(|w| &w.0);
+        Some(original.unwrap_or(&ActionPaths::default()).slice_for_actions(action_ids, replace))
     }
 
     pub(crate) fn action_reads_json(&self) -> Value {
@@ -1060,114 +1067,39 @@ impl BranchProgress {
             .collect()
     }
 
-    /// Returns the set of candidate tool action IDs that CANNOT be salvaged under
-    /// a mid-action deferred fork with post-fork authority write set `(w_post, complete_post)`.
-    /// Enforces Invariant 3:
-    /// `CanSalvageTool(c, j) => IsReadOnly(j) && complete_post && (R_{c,j} ∩ W_post = ∅) && (R_{c,j} ∩ W_{c,<j} = ∅)`.
-    pub(crate) fn deferred_unsalvageable_actions(
+    pub(crate) fn deferred_reuse(
         &self,
         w_post: &BTreeSet<String>,
         complete_post: bool,
-        ordered_actions: &[(String, ActionKind)],
-    ) -> BTreeSet<String> {
-        let mut unsalvageable = BTreeSet::new();
-        if !complete_post {
-            for (id, _) in ordered_actions {
-                unsalvageable.insert(id.clone());
-            }
-            return unsalvageable;
-        }
-        let reads_by_action: BTreeMap<&str, &PathRecord> = self
-            .action_reads
-            .as_deref()
-            .map(|r| r.0.by_action.iter().map(|rec| (rec.action_id.as_str(), rec)).collect())
-            .unwrap_or_default();
-        let writes_by_action: BTreeMap<&str, &PathRecord> = self
-            .action_writes
-            .as_deref()
-            .map(|w| w.0.by_action.iter().map(|rec| (rec.action_id.as_str(), rec)).collect())
-            .unwrap_or_default();
-
-        let mut own_writes_before = BTreeSet::new();
-        let mut own_writes_truncated = false;
-
-        for (action_id, kind) in ordered_actions {
-            let write_rec = writes_by_action.get(action_id.as_str()).copied();
-            if *kind != ActionKind::ToolExecution {
-                // Non-tool actions (e.g. model inference) are governed by Invariant 4, not Invariant 3.
-                if !self.deferred_model_output_safe(w_post, complete_post) {
-                    unsalvageable.insert(action_id.clone());
-                }
-                continue;
-            }
-            let is_read_only = match write_rec {
-                None => true,
-                Some(rec) => !rec.truncated && rec.paths.is_empty(),
-            };
-            let reads_safe = if !is_read_only {
-                false
-            } else {
-                let any_writes = !w_post.is_empty() || own_writes_truncated || !own_writes_before.is_empty();
-                match reads_by_action.get(action_id.as_str()).copied() {
-                    None => !any_writes,
-                    Some(read_rec) => {
-                        if !any_writes {
-                            true
-                        } else if read_rec.truncated || own_writes_truncated {
-                            false
-                        } else {
-                            let conflicts_post = paths_overlap(&read_rec.paths, w_post)
-                                || dir_listings_overlap(&read_rec.dir_listings, w_post);
-                            let conflicts_own = paths_overlap(&read_rec.paths, &own_writes_before)
-                                || dir_listings_overlap(&read_rec.dir_listings, &own_writes_before);
-                            !conflicts_post && !conflicts_own
-                        }
-                    }
-                }
-            };
-            if !reads_safe {
-                unsalvageable.insert(action_id.clone());
-            }
-            if let Some(rec) = write_rec {
-                if rec.truncated {
-                    own_writes_truncated = true;
-                } else {
-                    own_writes_before.extend(rec.paths.iter().cloned());
-                }
-            }
-        }
-        unsalvageable
-    }
-
-    /// Enforces Invariant 4:
-    /// `CanSalvageModelOutput(c) => complete_post && (⋃_i W_{c,i} = ∅) && (⋃_i R_{c,i} ∩ W_post = ∅)`.
-    pub(crate) fn deferred_model_output_safe(
-        &self,
-        w_post: &BTreeSet<String>,
-        complete_post: bool,
-    ) -> bool {
-        if !complete_post {
-            return false;
-        }
-        if let Some(writes) = self.action_writes.as_deref()
-            && (writes.0.truncated || !writes.0.paths.is_empty())
-        {
-            return false;
-        }
-        if w_post.is_empty() {
-            return true;
-        }
-        if let Some(reads) = self.action_reads.as_deref() {
-            if reads.0.truncated {
-                return false;
-            }
-            if paths_overlap(&reads.0.paths, w_post)
-                || dir_listings_overlap(&reads.0.dir_listings, w_post)
+    ) -> (BTreeSet<String>, bool) {
+        let reads: BTreeMap<_, _> = self.action_reads.iter()
+            .flat_map(|r| &r.0.by_action).map(|r| (r.action_id.as_str(), r)).collect();
+        let writes: BTreeMap<_, _> = self.action_writes.iter()
+            .flat_map(|w| &w.0.by_action).map(|w| (w.action_id.as_str(), w)).collect();
+        let mut conflicts = w_post.clone();
+        let mut complete = complete_post;
+        let mut blocked = BTreeSet::new();
+        // completed_tools is appended in event order, including same-ms completions.
+        for tool in &self.completed_tools {
+            let Some(id) = tool["action_id"].as_str() else { continue };
+            let write = writes.get(id);
+            complete &= write.is_some_and(|w| !w.truncated);
+            if !complete || write.is_some_and(|w| !w.mounts.is_empty())
+                || reads.get(id).is_none_or(|r| r.truncated || r.mounts.values().any(|bucket| {
+                    paths_overlap(&bucket.paths, &conflicts)
+                        || dir_listings_overlap(&bucket.dir_listings, &conflicts)
+                }))
             {
-                return false;
+                blocked.insert(id.to_owned());
+            }
+            if let Some(write) = write {
+                for bucket in write.mounts.values() {
+                    conflicts.extend(bucket.paths.iter().cloned());
+                }
             }
         }
-        true
+        let model_safe = complete && blocked.is_empty() && self.completed_tools.len() == self.tool_executions;
+        (blocked, model_safe)
     }
 
     pub(crate) fn action_net_accesses_json(&self) -> Value {

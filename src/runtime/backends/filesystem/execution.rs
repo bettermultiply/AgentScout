@@ -507,7 +507,7 @@ impl FilesystemBackend {
             let mut admitted_gate = None;
             let mut listener_fd = None;
             if command_path.is_some() || active_fork_trigger.is_some() {
-                let (lfd, gate) = crate::runtime::process::ProcessCgroupManager::admit_with_listener(
+                let (lfd, gate) = crate::runtime::process::handshake::admit(
                     &socket,
                     command_path.as_deref(),
                     cancel,
@@ -546,93 +546,45 @@ impl FilesystemBackend {
                 listener_fd = lfd;
                 admitted_gate = Some(gate);
             }
-            std::thread::scope(|scope| {
+            let mut barrier_failure = None;
+            let output = std::thread::scope(|scope| {
                 let listener = if let (Some(lfd), Some(trigger)) = (listener_fd, active_fork_trigger) {
                     let command_ref = command.as_ref();
                     let watcher_ref = watcher.as_ref();
-                    let env_id = id.as_str();
-                    let exec_identity = context
-                        .execution_identity
-                        .clone()
-                        .map(|mut id| {
-                            if let Some(tool_call_id) = &context.tool_call_id {
-                                id.action_id = tool_call_id.clone();
+                    let failure = &mut barrier_failure;
+                    Some(crate::runtime::process::seccomp_notify::ExecNotifyListener::spawn(
+                        scope, lfd, trigger, move |_, _| {
+                            let Some(sink) = self.fork_point_sink.lock().unwrap().clone() else { return };
+                            let result = sink(context, cancel, &mut |child| {
+                                let scopes = Self::resolve_environment(&*self.lock()?, id)?.scopes;
+                                self.process.freeze_with_timeout(id, std::time::Duration::from_millis(70))?;
+                                let snapshot = (|| {
+                                    if cancel.is_cancelled() { return Err(BackendError::interrupted()) }
+                                    if let Some(cmd) = command_ref {
+                                        cmd.rotate_write_epoch().map_err(error)?;
+                                    }
+                                    if let Some(w) = watcher_ref {
+                                        w.lock().map_err(error)?.rotate_write_epoch();
+                                    }
+                                    self.fork(id, child, &scopes).map(|_| ())
+                                })();
+                                if let Err(thaw) = self.process.thaw(id) {
+                                    let mut failure = snapshot.err().unwrap_or_else(|| BackendError::new("failed to resume Environment"));
+                                    failure.add_cleanup_failure("filesystem", thaw.to_string());
+                                    return Err(failure);
+                                }
+                                snapshot
+                            });
+                            if let Err(err) = result {
+                                if err.cleanup_failures.is_empty() && err.created_environment_id.is_none() {
+                                    tracing::warn!("skipping mid-action fork: {err}");
+                                } else {
+                                    *failure = Some(err);
+                                    cancel.cancel();
+                                }
                             }
-                            id
-                        })
-                        .or_else(|| {
-                            context.tool_call_id.clone().map(|action_id| {
-                                crate::protocol::contract::ExecutionIdentity {
-                                    branch_id: String::new(),
-                                    action_id,
-                                }
-                            })
-                        });
-                    Some(
-                        crate::runtime::process::seccomp_notify::ScopedExecNotifyListener::spawn(
-                            scope,
-                            lfd,
-                            trigger,
-                            move |_, _| {
-                                use crate::runtime::process::seccomp_notify::TriggerBarrierOutcome;
-                                // Exact 5-step quiesced lazy-fork barrier:
-                                // 1. Freeze cgroup with 70ms fail-open timeout.
-                                if self
-                                    .process
-                                    .freeze_with_timeout(env_id, std::time::Duration::from_millis(70))
-                                    .is_err()
-                                {
-                                    return TriggerBarrierOutcome::AbortedFailOpen;
-                                }
-                                // 2. Rotate write epoch while frozen=1.
-                                if let Some(cmd) = command_ref {
-                                    let _ = cmd.rotate_write_epoch();
-                                }
-                                if let Some(w) = watcher_ref {
-                                    if let Ok(mut guard) = w.lock() {
-                                        guard.rotate_write_epoch();
-                                    }
-                                }
-                                // 3. Fork quiescent OverlayFS snapshot S_snap.
-                                let token = self.next_token.fetch_add(1, Ordering::Relaxed);
-                                let forked_env_id = format!("{env_id}-lazy-{token}");
-                                let scopes = self
-                                    .lock()
-                                    .ok()
-                                    .and_then(|s| s.environments.get(env_id).map(|e| e.scopes.clone()))
-                                    .unwrap_or_default();
-                                let forked = self.fork(env_id, &forked_env_id, &scopes).is_ok();
-                                // 4. Thaw environment (kernel restarts execve via -ERESTARTSYS -> notif #2).
-                                let _ = self.process.thaw(env_id);
-                                // 5. Emit ForkPointReached asynchronously (zero-leak discard if unroutable).
-                                if forked {
-                                    let emitted = if let (Some(identity), Ok(guard)) =
-                                        (exec_identity.clone(), self.fork_point_sink.lock())
-                                    {
-                                        if let Some(sink) = guard.as_ref() {
-                                            sink(
-                                                env_id.to_owned(),
-                                                crate::protocol::contract::EventPayload::ForkPointReached {
-                                                    identity,
-                                                    forked_env_id: forked_env_id.clone(),
-                                                },
-                                            );
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    } else {
-                                        false
-                                    };
-                                    if !emitted {
-                                        let _ = self.discard(&forked_env_id, &scopes);
-                                    }
-                                }
-                                TriggerBarrierOutcome::Forked
-                            },
-                        )
-                        .map_err(io_error)?,
-                    )
+                        },
+                    ).map_err(io_error)?)
                 } else {
                     None
                 };
@@ -662,10 +614,11 @@ impl FilesystemBackend {
                             let _ = crate::runtime::process::cgroup::kill(path);
                         }
                     }
-                    listener.stop();
+                    listener.stop().map_err(io_error)?;
                 }
                 op_result
-            })
+            });
+            barrier_failure.map_or(output, Err)
         })();
         let finalize = |rejected| {
             if let Some(command) = command {

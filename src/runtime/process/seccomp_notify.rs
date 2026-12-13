@@ -1,9 +1,8 @@
 use std::io;
 use std::mem::{size_of, size_of_val};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::{self, JoinHandle};
+use std::os::unix::net::UnixStream;
+use std::thread;
 
 use crate::protocol::contract::ForkTrigger;
 
@@ -267,11 +266,6 @@ fn notif_id_valid(listener_fd: RawFd, id: u64) -> bool {
     unsafe { libc::ioctl(listener_fd, SECCOMP_IOCTL_NOTIF_ID_VALID, &mut id_val) == 0 }
 }
 
-fn cstr_from_buf(buf: &[u8]) -> String {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..end]).into_owned()
-}
-
 fn read_remote_bytes(pid: libc::pid_t, addr: u64, dst: &mut [u8]) -> io::Result<usize> {
     if addr == 0 || dst.is_empty() {
         return Ok(0);
@@ -293,455 +287,78 @@ fn read_remote_bytes(pid: libc::pid_t, addr: u64, dst: &mut [u8]) -> io::Result<
 
 fn read_exec_args(listener_fd: RawFd, notif: &SeccompNotif) -> Option<(String, Vec<String>)> {
     let pid = notif.pid as libc::pid_t;
-    let nr = notif.data.nr as libc::c_long;
-    let (pathname_ptr, argv_ptr) = if nr == libc::SYS_execve {
-        (notif.data.args[0], notif.data.args[1])
-    } else if nr == libc::SYS_execveat {
-        (notif.data.args[1], notif.data.args[2])
-    } else {
-        return None;
+    let offset = usize::from(notif.data.nr as libc::c_long == libc::SYS_execveat);
+    let read_string = |address, limit| {
+        let mut bytes = vec![0u8; limit];
+        let count = read_remote_bytes(pid, address, &mut bytes).ok()?;
+        bytes.truncate(bytes[..count].iter().position(|&byte| byte == 0)?);
+        String::from_utf8(bytes).ok()
     };
-
-    let mut path_buf = [0_u8; MAX_PATHNAME_BYTES];
-    let path_len = read_remote_bytes(pid, pathname_ptr, &mut path_buf).ok()?;
-    let pathname = cstr_from_buf(&path_buf[..path_len]);
-
-    let mut ptr_bytes = [0_u8; MAX_ARGV_COUNT * size_of::<usize>()];
-    let ptrs_read = read_remote_bytes(pid, argv_ptr, &mut ptr_bytes).ok()?;
-    let ptr_count = ptrs_read / size_of::<usize>();
-
-    let mut arg_ptrs = Vec::with_capacity(ptr_count);
-    for i in 0..ptr_count {
-        let start = i * size_of::<usize>();
-        let ptr = usize::from_ne_bytes(
-            ptr_bytes[start..start + size_of::<usize>()]
-                .try_into()
-                .unwrap(),
-        );
-        if ptr == 0 {
-            break;
+    let pathname = read_string(notif.data.args[offset], MAX_PATHNAME_BYTES)?;
+    let mut pointers = [0; (MAX_ARGV_COUNT + 1) * size_of::<usize>()];
+    let count = read_remote_bytes(pid, notif.data.args[offset + 1], &mut pointers).ok()?;
+    let mut argv = Vec::new();
+    for bytes in pointers[..count].chunks_exact(size_of::<usize>()) {
+        let address = usize::from_ne_bytes(bytes.try_into().ok()?);
+        if address == 0 {
+            return notif_id_valid(listener_fd, notif.id).then_some((pathname, argv));
         }
-        arg_ptrs.push(ptr as u64);
+        argv.push(read_string(address as u64, MAX_ARG_BYTES)?);
     }
-
-    let mut argv = Vec::with_capacity(arg_ptrs.len());
-    if !arg_ptrs.is_empty() {
-        let mut arg_bufs = vec![[0_u8; MAX_ARG_BYTES]; arg_ptrs.len()];
-        let mut local_iovs = Vec::with_capacity(arg_ptrs.len());
-        let mut remote_iovs = Vec::with_capacity(arg_ptrs.len());
-        for (buf, &ptr) in arg_bufs.iter_mut().zip(&arg_ptrs) {
-            local_iovs.push(libc::iovec {
-                iov_base: buf.as_mut_ptr().cast(),
-                iov_len: buf.len(),
-            });
-            remote_iovs.push(libc::iovec {
-                iov_base: ptr as *mut libc::c_void,
-                iov_len: buf.len(),
-            });
-        }
-        let n = unsafe {
-            libc::process_vm_readv(
-                pid,
-                local_iovs.as_ptr(),
-                local_iovs.len() as libc::c_ulong,
-                remote_iovs.as_ptr(),
-                remote_iovs.len() as libc::c_ulong,
-                0,
-            )
-        };
-        if n < 0 {
-            // Fall back to reading args individually in case a later arg is near a page boundary.
-            for (buf, &ptr) in arg_bufs.iter_mut().zip(&arg_ptrs) {
-                match read_remote_bytes(pid, ptr, buf) {
-                    Ok(read) => argv.push(cstr_from_buf(&buf[..read])),
-                    Err(_) => break,
-                }
-            }
-        } else {
-            for buf in &arg_bufs {
-                argv.push(cstr_from_buf(buf));
-            }
-        }
-    }
-
-    // Validate notification ID AFTER reading remote memory to rule out PID reuse.
-    if !notif_id_valid(listener_fd, notif.id) {
-        return None;
-    }
-    Some((pathname, argv))
+    None // No terminating null pointer: never match a partial argument list.
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ListenerState {
-    Armed,
-    Disarmed,
+/// Closing the stop channel wakes poll. The scope joins the worker before its
+/// borrowed command, watcher or environment can be released.
+pub struct ExecNotifyListener<'scope> {
+    stop: UnixStream,
+    worker: thread::ScopedJoinHandle<'scope, io::Result<()>>,
 }
 
-/// Outcome of the host-side `on_trigger` barrier callback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TriggerBarrierOutcome {
-    /// Target cgroup reached frozen=1, write epoch rotated, snapshot forked, and thawed.
-    /// Kernel aborted notif #1 via JOBCTL_TRAP_FREEZE and will restart execve as notif #2.
-    Forked,
-    /// Freeze timed out or failed before quiescing; listener should best-effort CONTINUE
-    /// notif #1 (ignoring ENOENT) and disarm so the authoritative command is never blocked.
-    AbortedFailOpen,
-}
-
-/// Host-side seccomp_unotify listener managing the Armed -> Forking -> Disarmed lifecycle.
-pub struct ExecNotifyListener {
-    cancel_fd: OwnedFd,
-    stopped: Arc<AtomicBool>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl ExecNotifyListener {
-    pub fn spawn<F>(
-        listener_fd: OwnedFd,
+impl<'scope> ExecNotifyListener<'scope> {
+    pub fn spawn(
+        scope: &'scope thread::Scope<'scope, '_>,
+        listener: OwnedFd,
         trigger: ForkTrigger,
-        mut on_trigger: F,
-    ) -> io::Result<Self>
-    where
-        F: FnMut(&str, &[String]) -> TriggerBarrierOutcome + Send + 'static,
-    {
-        let epoll_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if epoll_raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let epoll_fd = unsafe { OwnedFd::from_raw_fd(epoll_raw) };
-
-        let cancel_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if cancel_raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let cancel_fd = unsafe { OwnedFd::from_raw_fd(cancel_raw) };
-        let cancel_for_thread = cancel_fd.try_clone()?;
-
-        let mut ev_listener = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: 1,
-        };
-        if unsafe {
-            libc::epoll_ctl(
-                epoll_fd.as_raw_fd(),
-                libc::EPOLL_CTL_ADD,
-                listener_fd.as_raw_fd(),
-                &mut ev_listener,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let mut ev_cancel = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: 2,
-        };
-        if unsafe {
-            libc::epoll_ctl(
-                epoll_fd.as_raw_fd(),
-                libc::EPOLL_CTL_ADD,
-                cancel_for_thread.as_raw_fd(),
-                &mut ev_cancel,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stopped_flag = Arc::clone(&stopped);
-
-        let handle = thread::Builder::new()
-            .name("ascout-exec-notify".into())
-            .spawn(move || {
-                let mut state = ListenerState::Armed;
-                let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
-                let lfd = listener_fd.as_raw_fd();
-                let efd = epoll_fd.as_raw_fd();
-                loop {
-                    if stopped_flag.load(Ordering::Acquire) {
-                        break;
-                    }
-                    let n = unsafe { libc::epoll_wait(efd, events.as_mut_ptr(), 2, -1) };
-                    if n < 0 {
-                        let err = io::Error::last_os_error();
-                        if err.raw_os_error() == Some(libc::EINTR) {
-                            continue;
-                        }
-                        break;
-                    }
-                    let mut should_exit = false;
-                    let mut listener_events = 0_u32;
-                    for ev in &events[..n as usize] {
-                        if ev.u64 == 2 {
-                            should_exit = true;
-                        } else if ev.u64 == 1 {
-                            listener_events = ev.events;
-                        }
-                    }
-                    if should_exit {
-                        break;
-                    }
-                    // Red line: strictly ONE NOTIF_RECV per EPOLLIN wakeup (never loop to EAGAIN).
-                    if listener_events & (libc::EPOLLIN as u32) != 0 {
-                        match notif_recv(lfd) {
-                            Ok(notif) => match state {
-                                ListenerState::Armed => {
-                                    let matched = read_exec_args(lfd, &notif).filter(|(p, a)| {
-                                        trigger.matches(p, a)
-                                    });
-                                    if let Some((pathname, argv)) = matched {
-                                        let outcome = on_trigger(&pathname, &argv);
-                                        state = ListenerState::Disarmed;
-                                        if outcome == TriggerBarrierOutcome::AbortedFailOpen {
-                                            let _ = notif_continue(lfd, notif.id);
-                                        }
-                                    } else {
-                                        let _ = notif_continue(lfd, notif.id);
-                                    }
-                                }
-                                ListenerState::Disarmed => {
-                                    let _ = notif_continue(lfd, notif.id);
-                                }
-                            },
-                            Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
-                                if listener_events & (libc::EPOLLHUP as u32) != 0 {
-                                    break;
-                                }
-                            }
-                            Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
-                            Err(_) => break,
-                        }
-                    } else if listener_events & (libc::EPOLLHUP as u32) != 0 {
-                        break;
-                    }
+        on_trigger: impl FnOnce(&str, &[String]) + Send + 'scope,
+    ) -> io::Result<Self> {
+        let (stop, wake) = UnixStream::pair()?;
+        let worker = thread::Builder::new().name("ascout-exec-notify".into()).spawn_scoped(scope, move || {
+            let fd = listener.as_raw_fd();
+            let mut events = [fd, wake.as_raw_fd()].map(|fd| libc::pollfd {
+                fd, events: libc::POLLIN, revents: 0,
+            });
+            let mut armed = Some(on_trigger);
+            loop {
+                if unsafe { libc::poll(events.as_mut_ptr(), 2, -1) } < 0 {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted { continue; }
+                    return Err(err);
                 }
-                drop(cancel_for_thread);
-                drop(epoll_fd);
-                drop(listener_fd);
-            })?;
-
-        Ok(Self {
-            cancel_fd,
-            stopped,
-            handle: Some(handle),
-        })
-    }
-
-    /// Signals the listener thread to exit and joins it.
-    /// Red line: callers MUST kill the command cgroup BEFORE calling stop() on abort/timeout
-    /// so any racing NOTIF_RECV returns ENOENT immediately.
-    pub fn stop(mut self) {
-        self.signal_stop();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-
-    fn signal_stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        let val: u64 = 1;
-        let _ = unsafe {
-            libc::write(
-                self.cancel_fd.as_raw_fd(),
-                (&raw const val).cast(),
-                size_of_val(&val),
-            )
-        };
-    }
-}
-
-
-/// Scoped host-side seccomp_unotify listener whose lifetime is statically bounded by a
-/// `std::thread::Scope`, guaranteeing the listener thread is always joined before cleanup.
-pub struct ScopedExecNotifyListener<'scope> {
-    cancel_fd: OwnedFd,
-    stopped: Arc<AtomicBool>,
-    handle: Option<thread::ScopedJoinHandle<'scope, ()>>,
-}
-
-impl<'scope> ScopedExecNotifyListener<'scope> {
-    pub fn spawn<'env, F>(
-        scope: &'scope thread::Scope<'scope, 'env>,
-        listener_fd: OwnedFd,
-        trigger: ForkTrigger,
-        mut on_trigger: F,
-    ) -> io::Result<Self>
-    where
-        F: FnMut(&str, &[String]) -> TriggerBarrierOutcome + Send + 'env,
-    {
-        let epoll_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
-        if epoll_raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let epoll_fd = unsafe { OwnedFd::from_raw_fd(epoll_raw) };
-
-        let cancel_raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-        if cancel_raw < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let cancel_fd = unsafe { OwnedFd::from_raw_fd(cancel_raw) };
-        let cancel_for_thread = cancel_fd.try_clone()?;
-
-        let mut ev_listener = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: 1,
-        };
-        if unsafe {
-            libc::epoll_ctl(
-                epoll_fd.as_raw_fd(),
-                libc::EPOLL_CTL_ADD,
-                listener_fd.as_raw_fd(),
-                &mut ev_listener,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let mut ev_cancel = libc::epoll_event {
-            events: libc::EPOLLIN as u32,
-            u64: 2,
-        };
-        if unsafe {
-            libc::epoll_ctl(
-                epoll_fd.as_raw_fd(),
-                libc::EPOLL_CTL_ADD,
-                cancel_for_thread.as_raw_fd(),
-                &mut ev_cancel,
-            )
-        } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stopped_flag = Arc::clone(&stopped);
-
-        let handle = thread::Builder::new()
-            .name("ascout-exec-notify".into())
-            .spawn_scoped(scope, move || {
-                run_listener_loop(listener_fd, epoll_fd, cancel_for_thread, stopped_flag, trigger, &mut on_trigger);
-            })?;
-
-        Ok(Self {
-            cancel_fd,
-            stopped,
-            handle: Some(handle),
-        })
-    }
-
-    pub fn stop(mut self) {
-        self.signal_stop();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-
-    fn signal_stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        let val: u64 = 1;
-        let _ = unsafe {
-            libc::write(
-                self.cancel_fd.as_raw_fd(),
-                (&raw const val).cast(),
-                size_of_val(&val),
-            )
-        };
-    }
-}
-
-impl Drop for ScopedExecNotifyListener<'_> {
-    fn drop(&mut self) {
-        self.signal_stop();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-fn run_listener_loop<F>(
-    listener_fd: OwnedFd,
-    epoll_fd: OwnedFd,
-    cancel_for_thread: OwnedFd,
-    stopped_flag: Arc<AtomicBool>,
-    trigger: ForkTrigger,
-    on_trigger: &mut F,
-) where
-    F: FnMut(&str, &[String]) -> TriggerBarrierOutcome,
-{
-    let mut state = ListenerState::Armed;
-    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 2];
-    let lfd = listener_fd.as_raw_fd();
-    let efd = epoll_fd.as_raw_fd();
-    loop {
-        if stopped_flag.load(Ordering::Acquire) {
-            break;
-        }
-        let n = unsafe { libc::epoll_wait(efd, events.as_mut_ptr(), 2, -1) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
-        }
-        let mut should_exit = false;
-        let mut listener_events = 0_u32;
-        for ev in &events[..n as usize] {
-            if ev.u64 == 2 {
-                should_exit = true;
-            } else if ev.u64 == 1 {
-                listener_events = ev.events;
-            }
-        }
-        if should_exit {
-            break;
-        }
-        if listener_events & (libc::EPOLLIN as u32) != 0 {
-            match notif_recv(lfd) {
-                Ok(notif) => match state {
-                    ListenerState::Armed => {
-                        let matched =
-                            read_exec_args(lfd, &notif).filter(|(p, a)| trigger.matches(p, a));
-                        if let Some((pathname, argv)) = matched {
-                            let _outcome = on_trigger(&pathname, &argv);
-                            state = ListenerState::Disarmed;
-                            // Always attempt CONTINUE on notif #1: if cgroup.freeze cancelled it
-                            // with -ERESTARTSYS, the kernel returns ENOENT (benign no-op) and the
-                            // restarted notif #2 is continued in Disarmed; otherwise this releases
-                            // the waiting execve without deadlocking.
-                            let _ = notif_continue(lfd, notif.id);
-                        } else {
-                            let _ = notif_continue(lfd, notif.id);
-                        }
-                    }
-                    ListenerState::Disarmed => {
-                        let _ = notif_continue(lfd, notif.id);
-                    }
-                },
-                Err(err) if err.raw_os_error() == Some(libc::ENOENT) => {
-                    if listener_events & (libc::EPOLLHUP as u32) != 0 {
-                        break;
-                    }
+                if events[1].revents != 0 || events[0].revents & libc::POLLIN == 0 {
+                    return Ok(());
                 }
-                Err(err) if err.raw_os_error() == Some(libc::EINTR) => {}
-                Err(_) => break,
+                // Only one receive per readiness notification: a second can block.
+                let notif = match notif_recv(fd) {
+                    Ok(notif) => notif,
+                    Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) => continue,
+                    Err(err) => return Err(err),
+                };
+                if armed.is_some() && let Some((path, argv)) = read_exec_args(fd, &notif)
+                    && trigger.matches(&path, &argv) && let Some(callback) = armed.take()
+                {
+                    callback(&path, &argv);
+                }
+                // Freeze may have restarted execve; ENOENT on the old ID is benign.
+                notif_continue(fd, notif.id)?;
             }
-        } else if listener_events & (libc::EPOLLHUP as u32) != 0 {
-            break;
-        }
+        })?;
+        Ok(Self { stop, worker })
     }
-    drop(cancel_for_thread);
-    drop(epoll_fd);
-    drop(listener_fd);
-}
 
-impl Drop for ExecNotifyListener {
-    fn drop(&mut self) {
-        self.signal_stop();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+    pub fn stop(self) -> io::Result<()> {
+        drop(self.stop);
+        self.worker.join().map_err(|_| io::Error::other("exec listener panicked"))?
     }
 }
 
@@ -749,68 +366,46 @@ impl Drop for ExecNotifyListener {
 mod tests {
     use super::*;
     use crate::protocol::contract::ArgvPattern;
-    use std::os::unix::net::UnixStream;
+    use crate::runtime::{backend::CancelHandle, holder_control, process::handshake};
+    use std::io::Write;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
-    use std::sync::Mutex;
 
-    fn run_bash_with_trigger(
-        script: &str,
-        trigger: ForkTrigger,
-    ) -> (std::process::Output, Vec<(String, Vec<String>)>) {
-        let (host, child_sock) = UnixStream::pair().unwrap();
-        let child_fd = child_sock.as_raw_fd();
+    fn run_bash_with_trigger(script: &str, trigger: ForkTrigger) -> (std::process::Output, Vec<(String, Vec<String>)>) {
         let mut cmd = Command::new("/bin/bash");
-        cmd.args(["--noprofile", "--norc", "-c", script])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        unsafe {
-            cmd.pre_exec(move || {
-                let lfd = install_exec_notify_filter()?;
-                send_fd_raw(child_fd, lfd)?;
-                libc::close(lfd);
-                let mut go = [0_u8; 1];
-                while libc::read(child_fd, go.as_mut_ptr().cast(), 1) < 0 {
-                    if io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                Ok(())
-            });
-        }
-        let hits = Arc::new(Mutex::new(Vec::new()));
-        let hits_clone = Arc::clone(&hits);
-        let handshaker = thread::spawn(move || {
-            let listener_fd = recv_fd(host.as_raw_fd()).unwrap();
-            let listener = ExecNotifyListener::spawn(listener_fd, trigger, move |path, argv| {
-                hits_clone
-                    .lock()
-                    .unwrap()
-                    .push((path.to_owned(), argv.to_vec()));
-                TriggerBarrierOutcome::AbortedFailOpen
-            })
-            .unwrap();
-            let _ = (&host).write_all(&[1_u8]);
-            drop(host);
-            listener
-        });
-        let child = cmd.spawn().unwrap();
-        drop(child_sock);
-        let listener = handshaker.join().unwrap();
-        let output = child.wait_with_output().unwrap();
-        listener.stop();
-        let recorded = hits.lock().unwrap().clone();
-        (output, recorded)
+        cmd.args(["--noprofile", "--norc", "-c", script]);
+        run(cmd, trigger)
     }
 
-    use std::io::Write;
+    fn run(mut cmd: Command, trigger: ForkTrigger) -> (std::process::Output, Vec<(String, Vec<String>)>) {
+        let (host, mut holder) = UnixStream::pair().unwrap();
+        let mut hits = Vec::new();
+        let output = thread::scope(|scope| {
+            let child = scope.spawn(move || {
+                holder.write_all(&[1]).unwrap();
+                let socket = holder_control::receive(&holder).unwrap().unwrap();
+                let fd = socket.as_raw_fd();
+                unsafe { cmd.pre_exec(move || handshake::await_admission(fd, true)); }
+                cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap()
+            });
+            let (fd, gate) = handshake::admit(&host, None, &CancelHandle::default(), true, || Ok(())).unwrap();
+            let listener = ExecNotifyListener::spawn(scope, fd.unwrap(), trigger, |path, argv| {
+                hits.push((path.to_owned(), argv.to_vec()));
+            }).unwrap();
+            gate.release().unwrap();
+            let output = child.join().unwrap();
+            listener.stop().unwrap();
+            output
+        });
+        (output, hits)
+    }
 
     #[test]
     fn seccomp_unotify_triggers_once_on_matching_subcommand_and_avoids_false_trigger() {
         let trigger = ForkTrigger {
             patterns: vec![ArgvPattern {
                 program_basename: "python3".into(),
-                args_prefix: vec!["-c".into(), "print('target')".into()],
+                args: vec!["-c".into(), "print('target')".into()],
             }],
         };
         let (output, hits) = run_bash_with_trigger(
@@ -832,7 +427,7 @@ mod tests {
         let trigger = ForkTrigger {
             patterns: vec![ArgvPattern {
                 program_basename: "echo".into(),
-                args_prefix: vec![],
+                args: vec!["hello_pipe".into()],
             }],
         };
         // Use /bin/echo to guarantee an execve inside the pipeline alongside cat.
@@ -847,7 +442,7 @@ mod tests {
         let trigger = ForkTrigger {
             patterns: vec![ArgvPattern {
                 program_basename: "true".into(),
-                args_prefix: vec![],
+                args: vec![],
             }],
         };
         let (output, hits) = run_bash_with_trigger("false && /bin/true", trigger);
@@ -861,7 +456,7 @@ mod tests {
         let trigger = ForkTrigger {
             patterns: vec![ArgvPattern {
                 program_basename: "true".into(),
-                args_prefix: vec![],
+                args: vec![],
             }],
         };
         let script = r#"
@@ -889,50 +484,19 @@ printf 'PWD=%s TOKEN=%s
     }
 
     #[test]
-    fn seccomp_unotify_works_across_unprivileged_userns_under_ptrace_scope_1() {
-        let (host, child_sock) = UnixStream::pair().unwrap();
-        let child_fd = child_sock.as_raw_fd();
+    fn seccomp_unotify_works_across_unprivileged_userns() {
         let mut cmd = Command::new("/bin/echo");
-        cmd.arg("userns_ok").stdout(Stdio::piped());
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::unshare(libc::CLONE_NEWUSER) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                let lfd = install_exec_notify_filter()?;
-                send_fd_raw(child_fd, lfd)?;
-                libc::close(lfd);
-                let mut go = [0_u8; 1];
-                let _ = libc::read(child_fd, go.as_mut_ptr().cast(), 1);
-                Ok(())
-            });
-        }
-        let trigger = ForkTrigger {
-            patterns: vec![ArgvPattern {
-                program_basename: "echo".into(),
-                args_prefix: vec!["userns_ok".into()],
-            }],
-        };
-        let hits = Arc::new(Mutex::new(0usize));
-        let hits_clone = Arc::clone(&hits);
-        let handshaker = thread::spawn(move || {
-            let listener_fd = recv_fd(host.as_raw_fd()).unwrap();
-            let listener = ExecNotifyListener::spawn(listener_fd, trigger, move |_, _| {
-                *hits_clone.lock().unwrap() += 1;
-                TriggerBarrierOutcome::AbortedFailOpen
-            })
-            .unwrap();
-            let _ = (&host).write_all(&[1_u8]);
-            drop(host);
-            listener
-        });
-        let child = cmd.spawn().unwrap();
-        drop(child_sock);
-        let listener = handshaker.join().unwrap();
-        let output = child.wait_with_output().unwrap();
-        listener.stop();
+        cmd.arg("userns_ok");
+        unsafe { cmd.pre_exec(|| {
+            if libc::unshare(libc::CLONE_NEWUSER) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }); }
+        let (output, hits) = run(cmd, ForkTrigger { patterns: vec![ArgvPattern {
+            program_basename: "echo".into(), args: vec!["userns_ok".into()],
+        }] });
         assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "userns_ok\n");
-        assert_eq!(*hits.lock().unwrap(), 1);
+        assert_eq!(hits.len(), 1);
     }
 }

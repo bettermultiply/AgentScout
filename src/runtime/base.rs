@@ -115,21 +115,55 @@ impl BaseRuntime {
                 }
             })));
             let runtime = Arc::downgrade(self);
-            self.set_fork_point_sink(Some(Arc::new(move |environment_id, payload| {
-                if let Some(runtime) = runtime.upgrade() {
-                    if let crate::protocol::contract::EventPayload::ForkPointReached {
-                        ref forked_env_id,
-                        ..
-                    } = payload
-                    {
-                        runtime.register_mid_action_fork(&environment_id, forked_env_id);
+            self.set_fork_point_sink(Some(Arc::new(move |parent, cancel, snapshot| {
+                let Some(runtime) = runtime.upgrade() else { return Ok(()) };
+                let mut identity = parent.execution_identity.clone().unwrap_or_else(|| {
+                    crate::protocol::contract::ExecutionIdentity {
+                        branch_id: String::new(), action_id: String::new(),
                     }
-                    runtime.route_event(Event {
-                        environment_id,
-                        request_id: None,
-                        payload,
-                    });
+                });
+                if let Some(id) = &parent.tool_call_id {
+                    identity.action_id.clone_from(id);
                 }
+                if identity.action_id.is_empty() || cancel.is_cancelled() { return Ok(()) }
+                let parent_id = &parent.environment_id;
+                let Some(owner) = runtime.sessions.lock().unwrap().owners.get(parent_id).copied() else {
+                    return Ok(());
+                };
+                let child = BackendContext {
+                    environment_id: super::identity::allocate(|id| runtime.state(id).is_some()),
+                    parent_environment_id: Some(parent_id.clone()),
+                    session_id: Some(owner),
+                    ..parent.clone()
+                };
+                // Only the invoking filesystem is quiesced. A compound branch
+                // route cannot be reconstructed from that one snapshot.
+                let (route, _) = runtime.selected(&child, BackendOperation::Branch)?;
+                let (operations, _) = runtime.selected_existing(parent, BackendOperation::EnvironmentOperation)?;
+                if route.len() != 1 || operations.len() != 1 || route[0].id != operations[0].id {
+                    return Ok(());
+                }
+                runtime.create_participants(&child, BackendOperation::Branch, |_| snapshot(&child.environment_id))?;
+                let delivered = {
+                    let mut sessions = runtime.sessions.lock().unwrap();
+                    let active = sessions.owners.get(parent_id) == Some(&owner) && !cancel.is_cancelled();
+                    if active && let Some(session) = sessions.active.get_mut(&owner)
+                        && session.out.send(AdapterMessage::Event(Event {
+                            environment_id: parent_id.clone(), request_id: None,
+                            payload: crate::protocol::contract::EventPayload::ForkPointReached {
+                                identity, forked_env_id: child.environment_id.clone(),
+                            },
+                        })).is_ok()
+                    {
+                        session.environments.push(child.environment_id.clone());
+                        sessions.owners.insert(child.environment_id.clone(), owner);
+                        true
+                    } else { false }
+                };
+                if !delivered {
+                    runtime.cleanup_environment(&child)?;
+                }
+                Ok(())
             })));
         });
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
@@ -1032,25 +1066,6 @@ impl BaseRuntime {
     pub(super) fn set_fork_point_sink(&self, sink: Option<super::backends::filesystem::ForkPointSink>) {
         for connection in &self.connections {
             connection.backend.set_fork_point_sink(sink.clone());
-        }
-    }
-
-    fn register_mid_action_fork(&self, parent_env_id: &str, forked_env_id: &str) {
-        let owner = {
-            let mut sessions = self.sessions.lock().unwrap();
-            let owner = sessions.owners.get(parent_env_id).copied();
-            if let Some(id) = owner {
-                sessions.owners.insert(forked_env_id.to_owned(), id);
-                if let Some(session) = sessions.active.get_mut(&id) {
-                    session.environments.push(forked_env_id.to_owned());
-                }
-            }
-            owner
-        };
-        let _ = owner;
-        let _ = self.eec.fork(Some(parent_env_id), forked_env_id);
-        if let Some(participants) = self.participants_for(parent_env_id) {
-            let _ = self.record_participants(forked_env_id, &participants);
         }
     }
 

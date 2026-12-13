@@ -185,8 +185,12 @@ fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
 
     let fork_events: Arc<Mutex<Vec<(String, EventPayload)>>> = Arc::new(Mutex::new(Vec::new()));
     let sink_events = Arc::clone(&fork_events);
-    backend.set_fork_point_sink(Some(Arc::new(move |env_id, payload| {
-        sink_events.lock().unwrap().push((env_id, payload));
+    backend.set_fork_point_sink(Some(Arc::new(move |context, _, snapshot| {
+        let identity = context.execution_identity.clone().unwrap();
+        let forked_env_id = format!("snapshot-{}", identity.action_id);
+        snapshot(&forked_env_id)?;
+        sink_events.lock().unwrap().push((context.environment_id.clone(), EventPayload::ForkPointReached { identity, forked_env_id }));
+        Ok(())
     })));
 
     let mut auth_ctx = BackendContext::new("authority");
@@ -214,7 +218,7 @@ fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
         "command": "printf 'v2\n' > /app/app.py && /bin/true",
         "cwd": "/app",
         "fork_trigger": {
-            "patterns": [{"program_basename": "true", "args_prefix": []}]
+            "patterns": [{"program_basename": "true", "args": []}]
         }
     });
     let BackendActionResult::Environment(clean_msg) = backend
@@ -274,7 +278,7 @@ fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
         "command": "printf 'v3\n' > /app/app.py && /bin/true && printf 'v4\n' > /app/app.py && printf 'post\n' > /app/tail.log",
         "cwd": "/app",
         "fork_trigger": {
-            "patterns": [{"program_basename": "true", "args_prefix": []}]
+            "patterns": [{"program_basename": "true", "args": []}]
         }
     });
     let BackendActionResult::Environment(double_msg) = backend
@@ -346,7 +350,7 @@ fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
         "command": "false && /bin/true",
         "cwd": "/app",
         "fork_trigger": {
-            "patterns": [{"program_basename": "true", "args_prefix": []}]
+            "patterns": [{"program_basename": "true", "args": []}]
         }
     });
     let BackendActionResult::Environment(short_msg) = backend

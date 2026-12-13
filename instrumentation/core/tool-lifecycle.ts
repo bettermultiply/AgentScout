@@ -159,6 +159,9 @@ export function createToolEvidenceTracker() {
                     paths: [...new Set([...(prior?.paths ?? []), ...(writes?.paths ?? [])])].sort(),
                     truncated: Boolean(prior?.truncated || writes?.truncated !== false),
                 };
+            } else if (watchReads && !evidence.action_writes) {
+                // A read-only Runtime operation has an explicitly empty write set.
+                evidence.action_writes = { paths: [], truncated: false };
             }
             if (watchReads) {
                 const prior = evidence.action_reads;
@@ -177,11 +180,12 @@ export function createToolEvidenceTracker() {
                     truncated: Boolean(prior?.truncated || accesses.truncated),
                 };
             }
-            if (writesPostFork) {
+            if (writesPostFork || (watchWrites && evidence.action_writes_post_fork)) {
+                const post = writesPostFork ?? writes;
                 const prior = evidence.action_writes_post_fork;
                 evidence.action_writes_post_fork = {
-                    paths: [...new Set([...(prior?.paths ?? []), ...(writesPostFork.paths ?? [])])].sort(),
-                    truncated: Boolean(prior?.truncated || writesPostFork.truncated !== false),
+                    paths: [...new Set([...(prior?.paths ?? []), ...(post?.paths ?? [])])].sort(),
+                    truncated: Boolean(prior?.truncated || post?.truncated !== false || !Array.isArray(post?.paths)),
                 };
             }
             records.set(key, { ...previous, evidence });

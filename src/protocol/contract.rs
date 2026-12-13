@@ -456,68 +456,14 @@ pub struct Event {
 pub struct ArgvPattern {
     pub program_basename: String,
     #[serde(default)]
-    pub args_prefix: Vec<String>,
-}
-
-fn is_python_basename(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix("python") else {
-        return false;
-    };
-    rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    pub args: Vec<String>,
 }
 
 impl ArgvPattern {
     pub fn matches(&self, pathname: &str, argv: &[String]) -> bool {
-        let raw_prog = if !pathname.is_empty() {
-            pathname
-        } else {
-            argv.first().map(String::as_str).unwrap_or("")
-        };
-        let basename = raw_prog.rsplit('/').next().unwrap_or(raw_prog);
-        let prog_ok = basename == self.program_basename
-            || (matches!(self.program_basename.as_str(), "python" | "python3")
-                && is_python_basename(basename));
-        if !prog_ok {
-            return false;
-        }
-        if self.args_prefix.is_empty() {
-            return true;
-        }
-        let args = argv.get(1..).unwrap_or(&[]);
-        if args.len() >= self.args_prefix.len()
-            && args[..self.args_prefix.len()]
-                .iter()
-                .zip(&self.args_prefix)
-                .all(|(a, b)| a == b)
-        {
-            return true;
-        }
-        // Tolerate common leading interpreter/toolchain flags without risking false triggers.
-        let mut idx = 0;
-        if is_python_basename(basename) && self.args_prefix.first().map(String::as_str) == Some("-m") {
-            while let Some(arg) = args.get(idx) {
-                if arg.starts_with('-')
-                    && arg.len() >= 2
-                    && arg != "-m"
-                    && arg[1..].bytes().all(|b| matches!(b, b'u' | b'B' | b'E' | b's' | b'O' | b'I' | b'S' | b'P'))
-                {
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-        } else if basename == "cargo" && args.first().is_some_and(|a| a.starts_with('+')) {
-            idx = 1;
-        }
-        if idx > 0 {
-            let tail = &args[idx..];
-            return tail.len() >= self.args_prefix.len()
-                && tail[..self.args_prefix.len()]
-                    .iter()
-                    .zip(&self.args_prefix)
-                    .all(|(a, b)| a == b);
-        }
-        false
+        !pathname.is_empty()
+            && pathname.rsplit('/').next() == Some(self.program_basename.as_str())
+            && argv.get(1..) == Some(self.args.as_slice())
     }
 }
 

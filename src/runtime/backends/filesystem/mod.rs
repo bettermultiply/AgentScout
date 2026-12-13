@@ -45,7 +45,7 @@ mod util;
 
 pub use config::{FilesystemConfig, FilesystemMechanism, ForkCost};
 pub use intercept::{FirstWriteSignal, FirstWriteSink};
-pub type ForkPointSink = Arc<dyn Fn(String, crate::protocol::contract::EventPayload) + Send + Sync>;
+pub type ForkPointSink = Arc<dyn Fn(&BackendContext, &CancelHandle, &mut dyn FnMut(&str) -> Result<(), BackendError>) -> Result<(), BackendError> + Send + Sync>;
 use copy::*;
 use layer::*;
 use merge::*;

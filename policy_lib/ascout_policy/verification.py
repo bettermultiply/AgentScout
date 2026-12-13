@@ -793,7 +793,9 @@ def verification_exit_code(result):
     return code if type(code) is int else None
 
 
-def verification_outcome(command, result):
+def verification_outcome(command, result, *, compound=False):
+    if compound:
+        return _observed_verification_outcome(command, result)
     batch = _command(command)
     if not (batch and batch.checks and batch.masks_exit):
         code = verification_exit_code(result)
@@ -1029,12 +1031,6 @@ def verification_stage_index(command):
     return None
 
 
-def split_verification(command):
-    from .shell_split import split_by_predicate
-
-    return split_by_predicate(command, lambda stmt: verification_stage_index(stmt) is not None)
-
-
 def tool_succeeded(entry) -> bool:
     from .schema import ActionStatus
 
@@ -1125,46 +1121,59 @@ def verification_tail(command: str | None) -> str | None:
     return None
 
 
-def stage_exit_code(command: str | None, outcome: Mapping) -> int | None:
-    from collections.abc import Sequence
+def _observed_verification_outcome(command, outcome):
     from .shell_split import split_pipeline_stages, top_level_statements
 
-    stmts = top_level_statements(command)
-    if not stmts:
-        return None
-    target_stmt_idx = None
-    target_stage_idx = None
-    for i, (_, stmt) in enumerate(stmts):
-        idx = verification_stage_index(stmt)
-        if idx is not None:
-            target_stmt_idx = i
-            target_stage_idx = idx
-            break
-    if target_stmt_idx is None or target_stage_idx is None:
-        return None
-    stages = split_pipeline_stages(stmts[target_stmt_idx][1])
+    statements = top_level_statements(command)
     overall = verification_exit_code(outcome)
-    if len(stmts) == 1:
-        if len(stages) > 1:
-            details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
-            records = outcome.get('subcommands', details.get('subcommands'))
-            if isinstance(records, Sequence) and records and isinstance(records[0], Mapping):
-                pipeline = records[0].get('pipestatus')
-                if isinstance(pipeline, Sequence) and target_stage_idx < len(pipeline) and type(pipeline[target_stage_idx]) is int:
-                    return pipeline[target_stage_idx]
-            return None
-        return overall
-    # Compound Bash command (atomic boundary): verify via subcommand records if available,
-    # and require overall command exit code == 0 to report pass (fail-closed against failing tail).
-    details = outcome.get('details') if isinstance(outcome.get('details'), Mapping) else {}
+    details = outcome.get('details')
+    details = details if isinstance(details, Mapping) else {}
+    if outcome.get('subcommands_truncated') or details.get('subcommandsTruncated'):
+        return None
+    if not statements:
+        if _exit_preserving_log_display(command or ''):
+            return verification_outcome(command, outcome)
+        return None
+
+    expected = []
+    for _, statement in statements:
+        stages = split_pipeline_stages(statement)
+        targets = [i for i, stage in enumerate(stages)
+                   if _matches_verification_runner(_stage_words(stage), skip_flags=_NON_RUN_FLAGS)]
+        if targets:
+            expected.append((tuple(stages), targets))
+    if not expected:
+        return None
+    if len(statements) == len(expected) == len(expected[0][0]) == 1:
+        return overall if overall in (0, 1) else None
+
     records = outcome.get('subcommands', details.get('subcommands'))
-    if isinstance(records, Sequence) and target_stmt_idx < len(records) and isinstance(records[target_stmt_idx], Mapping):
-        pipeline = records[target_stmt_idx].get('pipestatus')
-        if isinstance(pipeline, Sequence) and target_stage_idx < len(pipeline) and type(pipeline[target_stage_idx]) is int:
-            stage_code = pipeline[target_stage_idx]
-            if stage_code == 0 and overall is not None and overall != 0:
-                return overall
-            return stage_code
-    if len(stages) == 1 and target_stmt_idx == len(stmts) - 1:
-        return overall
-    return None
+    if not isinstance(records, list) or overall is None:
+        return None
+    # DEBUG only reports executed commands, so skipped statements have no record.
+    # Match the observed command and all of its pipeline stages in execution order.
+    next_check = 0
+    failed = False
+    expected_commands = {stages for stages, _ in expected}
+    for record in records:
+        if not isinstance(record, Mapping) or not isinstance(source := record.get('command'), str):
+            return None
+        stages = record.get('pipeline_commands', [source])
+        if not isinstance(stages, list) or not all(isinstance(stage, str) for stage in stages):
+            return None
+        stages = tuple(stage.strip() for stage in stages)
+        if stages not in expected_commands:
+            continue
+        if next_check == len(expected) or stages != expected[next_check][0]:
+            return None
+        codes = record.get('pipestatus')
+        if not isinstance(codes, list) or len(codes) != len(stages):
+            return None
+        for i in expected[next_check][1]:
+            if type(codes[i]) is not int or codes[i] not in (0, 1):
+                return None
+            failed |= codes[i] == 1
+        next_check += 1
+    if next_check != len(expected) or (not failed and overall != 0):
+        return None
+    return int(failed)

@@ -130,10 +130,6 @@ impl Watch {
         (total, Some(current))
     }
 
-    #[allow(dead_code)]
-    pub(super) fn finish(&mut self) -> Writes {
-        self.finish_epochs().0
-    }
 }
 
 struct Reader {

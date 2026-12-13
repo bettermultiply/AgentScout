@@ -215,12 +215,14 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
     // pipeline's completed statuses. Walk backwards to pair them.
     while let Some(last) = snapshots.pop() {
         let width = completed.pipestatus.len().max(1);
+        let mut pipeline_commands = vec![last.command];
         let mut first = last;
         for _ in 1..width {
             let stage = snapshots.pop()?;
             if stage.exit_code != first.exit_code || stage.pipestatus != first.pipestatus {
                 return None;
             }
+            pipeline_commands.push(stage.command);
             first = stage;
         }
         let mut record = json!({
@@ -228,6 +230,10 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
             "exit_code": completed.exit_code,
             "pipestatus": completed.pipestatus,
         });
+        if width > 1 {
+            pipeline_commands.reverse();
+            record["pipeline_commands"] = json!(pipeline_commands);
+        }
         if let (Some(start), Some(end)) = (first.timestamp_ms, completed.timestamp_ms) {
             record["duration_ms"] = json!(end.saturating_sub(start));
         }

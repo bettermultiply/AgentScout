@@ -403,15 +403,14 @@ def admit_tool_runahead(
     if not _command_barrier(op.arguments, skip_trivial=True):
         return True
 
-    if policy_config.get('enable_shell_split', True):
-        command = op.arguments.get('command')
-        if isinstance(command, str) and command.strip() and workspace_shell_boundary(command):
-            trigger = match_or_fork_trigger(
-                command,
-                lambda stmt: not _command_barrier({'command': stmt}, skip_trivial=True),
-            )
-            if isinstance(trigger, ap.ForkTrigger):
-                return ap.Admit.deferred(trigger)
+    command = op.arguments.get('command')
+    if isinstance(command, str) and command.strip() and workspace_shell_boundary(command):
+        trigger = match_or_fork_trigger(
+            command,
+            lambda stmt: not _command_barrier({'command': stmt}, skip_trivial=True),
+        )
+        if isinstance(trigger, ap.ForkTrigger):
+            return ap.Admit.deferred(trigger)
     return False
 
 

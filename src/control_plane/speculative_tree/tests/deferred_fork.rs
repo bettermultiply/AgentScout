@@ -9,7 +9,7 @@ fn make_trigger() -> ForkTrigger {
     ForkTrigger {
         patterns: vec![ArgvPattern {
             program_basename: "pytest".into(),
-            args_prefix: vec![],
+            args: vec![],
         }],
     }
 }
@@ -198,7 +198,7 @@ fn t3_same_path_double_write_blocks_promote_yield_and_conflicting_salvage() {
             action_kind: ActionKind::ToolExecution,
             status: ActionStatus::Succeeded,
             result: json!({"content": "ok"}),
-            evidence: Some(json!({"action_reads": {"paths": [path], "truncated": false}})),
+            evidence: Some(json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": [path], "truncated": false}})),
             timestamp_ms: ts,
         })
         .unwrap();
@@ -216,16 +216,7 @@ fn t3_same_path_double_write_blocks_promote_yield_and_conflicting_salvage() {
     assert!(complete_post);
     assert!(w_post.contains("/memory/app.py"));
 
-    let ordered = vec![
-        ("a_app".into(), ActionKind::ToolExecution),
-        ("a_other".into(), ActionKind::ToolExecution),
-    ];
-    let unsalvageable = t.branches[&cand]
-        .progress
-        .deferred_unsalvageable_actions(&w_post, complete_post, &ordered);
-    let model_safe = t.branches[&cand]
-        .progress
-        .deferred_model_output_safe(&w_post, complete_post);
+    let (unsalvageable, model_safe) = t.branches[&cand].progress.deferred_reuse(&w_post, complete_post);
     assert!(unsalvageable.contains("a_app"), "read on W_post path must be unsalvageable");
     assert!(!unsalvageable.contains("a_other"), "read on disjoint path must be salvageable");
     assert!(!model_safe, "model output reading W_post must be blocked");
@@ -352,10 +343,10 @@ fn t6_candidate_self_write_self_read_salvage_boundary_and_yield_guard() {
     // a3: read /memory/scratch.py (reads own uncommitted write W_{c,<3} -> unsalvageable!)
     // a4: read /memory/unrelated.py (read-only, disjoint from W_post and W_{c,<4} -> safe!)
     let steps = [
-        ("a1", "read", vec![ActionSemantic::Read], json!({"action_reads": {"paths": ["/memory/clean.py"], "truncated": false}}), 1100),
+        ("a1", "read", vec![ActionSemantic::Read], json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/clean.py"], "truncated": false}}), 1100),
         ("a2", "write", vec![ActionSemantic::Write], json!({"action_writes": {"paths": ["/memory/scratch.py"], "truncated": false}}), 1200),
-        ("a3", "read", vec![ActionSemantic::Read], json!({"action_reads": {"paths": ["/memory/scratch.py"], "truncated": false}}), 1300),
-        ("a4", "read", vec![ActionSemantic::Read], json!({"action_reads": {"paths": ["/memory/unrelated.py"], "truncated": false}}), 1400),
+        ("a3", "read", vec![ActionSemantic::Read], json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/scratch.py"], "truncated": false}}), 1300),
+        ("a4", "read", vec![ActionSemantic::Read], json!({"action_writes": {"paths": [], "truncated": false}, "action_reads": {"paths": ["/memory/unrelated.py"], "truncated": false}}), 1400),
     ];
     for (aid, name, sem, ev, ts) in steps {
         t.handle_message(AgentMessage::ActionStarted {
@@ -385,18 +376,7 @@ fn t6_candidate_self_write_self_read_salvage_boundary_and_yield_guard() {
     }
 
     let w_post: BTreeSet<String> = ["/memory/post.log".to_owned()].into_iter().collect();
-    let ordered = vec![
-        ("a1".into(), ActionKind::ToolExecution),
-        ("a2".into(), ActionKind::ToolExecution),
-        ("a3".into(), ActionKind::ToolExecution),
-        ("a4".into(), ActionKind::ToolExecution),
-    ];
-    let unsalvageable = t.branches[&cand]
-        .progress
-        .deferred_unsalvageable_actions(&w_post, true, &ordered);
-    let model_safe = t.branches[&cand]
-        .progress
-        .deferred_model_output_safe(&w_post, true);
+    let (unsalvageable, model_safe) = t.branches[&cand].progress.deferred_reuse(&w_post, true);
 
     assert!(!unsalvageable.contains("a1"), "a1 clean read before own write must be salvageable");
     assert!(unsalvageable.contains("a2"), "a2 write action must not be salvageable");

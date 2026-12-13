@@ -28,7 +28,6 @@ rules:
       function: admit_tool_runahead
       policy_config:
         chain_depth: 3
-        enable_shell_split: true
     launch: eager
     predict:
       function: predict_tool_runahead

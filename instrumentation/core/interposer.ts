@@ -1,6 +1,6 @@
 import { ActionHold, BranchGate } from './waits.ts';
 
-export type ForkTrigger = {patterns: {program_basename: string; args_prefix?: string[]}[]};
+export type ForkTrigger = {patterns: {program_basename: string; args?: string[]}[]};
 type Allow = {kind: 'allow'; fork_trigger?: ForkTrigger};
 const allowed: Allow = {kind: 'allow'};
 export type ModelOutput =

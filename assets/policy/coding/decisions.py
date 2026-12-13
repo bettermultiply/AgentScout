@@ -32,7 +32,6 @@ from ascout_policy.verification import (
     is_verification_call,
     is_verification_command,
     is_verification_entry,
-    stage_exit_code,
     tool_succeeded,
     verification_exit_code,
     verification_outcome,
@@ -603,7 +602,7 @@ def _match_tool(
     if isinstance(outcome, Mapping):
         kind = (proposal.provenance or {}).get('label')
         if kind in ('verification_pass', 'expected_test_failure'):
-            code = stage_exit_code(authority.arguments.get('command'), outcome)
+            code = verification_outcome(authority.arguments.get('command'), outcome, compound=True)
             if kind == 'verification_pass' and code == 0:
                 return ap.Match.compatible()
             if kind == 'expected_test_failure' and code == 1:

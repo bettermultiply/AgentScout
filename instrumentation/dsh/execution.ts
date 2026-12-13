@@ -57,13 +57,13 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
         await gate.waitUntilClear(branch.id, signal, undefined, NON_ACCEPTANCE_GATES);
     }
     let execArgs = args;
-    if (name === 'exec' && scope?.branch === branch.id && scope.forkTrigger !== undefined) {
+    if (name === 'exec' && recordSubcommands && scope?.branch === branch.id && scope.forkTrigger !== undefined) {
         const trigger = scope.forkTrigger;
         scope.forkTrigger = undefined;
         execArgs = { ...((args ?? {}) as Record<string, unknown>), fork_trigger: trigger };
     }
-    const run = () => proxy.operation(branch.id, randomUUID(), name, execArgs, {
-        task_id: taskId, ...(scope?.branch === branch.id ? { tool_call_id: scope.action } : {}),
+    const run = () => proxy.operation(branch.id, scope?.branch === branch.id ? scope.action : randomUUID(), name, execArgs, {
+        task_id: taskId,
     }, signal, output);
     const execute = () => scope?.branch === branch.id ? toolContext(branch.id, scope.action, run) : run();
     const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);

@@ -575,7 +575,7 @@ impl Holder {
                     deny_io_uring()?;
                 }
                 if let Some(fd) = admission_fd {
-                    ascout::runtime::process::handshake::await_admission_with_exec_notify(
+                    ascout::runtime::process::handshake::await_admission(
                         fd,
                         fork_trigger,
                     )?;

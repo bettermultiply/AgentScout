@@ -79,7 +79,7 @@ export default class AscSubprocessRuntime extends SubprocessRuntime {
         const done: Promise<SubprocessOutcome> = operation(branch, 'exec', {
             argv: [...spec.argv], cwd: runtimePath(branch, spec.cwd), env,
             input: typeof spec.stdio.stdin === 'object' ? Buffer.from(spec.stdio.stdin.data) : undefined,
-        }, signal, event => streams[event.stream]?.push(event.bytes), false).then(({ exit_code, policy_denial }) => {
+        }, signal, event => streams[event.stream]?.push(event.bytes), true).then(({ exit_code, policy_denial }) => {
             quiescent = true;
             if (policy_denial) streams.stderr.push(Buffer.from(`\n${policy_denial}\n`));
             if (exit_code >= 0) return { exitCode: exit_code, signal: null };

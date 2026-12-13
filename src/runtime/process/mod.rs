@@ -172,15 +172,6 @@ impl ProcessCgroupManager {
         Ok(Some((path, environment.join("bg"))))
     }
 
-    pub(crate) fn admit_with_listener(
-        socket: &std::os::unix::net::UnixStream,
-        path: Option<&Path>,
-        cancel: &crate::runtime::backend::CancelHandle,
-        expect_listener: bool,
-        register: impl FnOnce() -> io::Result<()>,
-    ) -> Result<(Option<std::os::fd::OwnedFd>, handshake::GoGate), crate::runtime::backend::BackendError> {
-        handshake::admit_with_listener(socket, path, cancel, expect_listener, register)
-    }
 }
 
 fn quiesce(root: &Path) -> io::Result<()> {

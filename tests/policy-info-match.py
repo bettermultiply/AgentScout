@@ -14,7 +14,7 @@ sys.path.insert(0, str(ROOT / 'policy_lib'))
 from ascout_policy import schema as schema_mod
 from ascout_policy.info_match import is_readonly_action, match_cumulative_info, match_tool_calls
 from ascout_policy.verification import match_verification_calls
-from ascout_policy.verification import split_verification
+from ascout_policy.shell_split import match_or_fork_trigger
 
 
 def bash(command):
@@ -134,57 +134,15 @@ class InfoMatchTests(unittest.TestCase):
                 result = match_verification_calls(list(map(bash, candidate)), list(map(bash, authority)))
                 self.assertEqual(result['matched'], matched)
 
-    def test_split_preserves_shell_source(self):
-        for prefix, separator in (
-            ("python - <<'PY'\nprint('&&; not a separator')\nPY", '\n'),
-            ("sed -i 's/1/2/;s/3/4/' a.py", ';'),
-            (r'echo escaped\;separator > file', '&&'),
-        ):
-            with self.subTest(prefix=prefix):
-                self.assertEqual(split_verification(prefix + separator + CHECK),
-                                 [{'op': None, 'command': prefix}, {'op': separator, 'command': CHECK}])
-
-    def test_split_allows_stateful_prefixes(self):
-        for prefix in ('export FOO=bar', 'set -e', 'source setup.sh',
-                       'f() { touch x; }', 'echo "$?"', 'echo $(pwd)'):
-            with self.subTest(prefix=prefix):
-                self.assertEqual(split_verification(prefix + '\n' + CHECK),
-                                 [{'op': None, 'command': prefix}, {'op': '\n', 'command': CHECK}])
-
-    def test_split_isolates_targets_and_coalesces_non_targets(self):
-        from ascout_policy.shell_split import split_by_predicate
-
-        cmd = 'make && cat && pytest && cat && cargo test && ls'
-        self.assertEqual(
-            split_verification(cmd),
-            [
-                {'op': None, 'command': 'make && cat'},
-                {'op': '&&', 'command': 'pytest'},
-                {'op': '&&', 'command': 'cat'},
-                {'op': '&&', 'command': 'cargo test'},
-                {'op': '&&', 'command': 'ls'},
-            ],
-        )
-        self.assertEqual(
-            split_by_predicate(cmd, lambda s: s.strip().split()[0] == 'make'),
-            [
-                {'op': None, 'command': 'make'},
-                {'op': '&&', 'command': 'cat && pytest && cat && cargo test && ls'},
-            ],
-        )
-        self.assertEqual(
-            split_verification('pytest && cat || echo fallback'),
-            [
-                {'op': None, 'command': 'pytest'},
-                {'op': '&&', 'command': 'cat'},
-                {'op': '||', 'command': 'echo fallback'},
-            ],
-        )
-
-    def test_split_rejects_unsafe_or_malformed_syntax(self):
-        for prefix in ('exit 0', 'touch x &', 'echo "unterminated', "python - <<'PY'\nprint(1)"):
-            with self.subTest(prefix=prefix):
-                self.assertIsNone(split_verification(prefix + '\n' + CHECK))
+    def test_fork_trigger_preserves_literal_invocation(self):
+        for program in ('custom-check', 'pytest'):
+            source = f'{program} --version && sed -i s/a/b/ app.py && {program} -q'
+            trigger = match_or_fork_trigger(source, lambda stmt: stmt.endswith(' -q'))
+            self.assertEqual(trigger.to_dict(), {'patterns': [
+                {'program_basename': program, 'args': ['-q']},
+            ]})
+        for source in ('check "$FLAGS"', 'check *', 'check | tail'):
+            self.assertFalse(match_or_fork_trigger('touch x; ' + source, lambda stmt: stmt == source))
 
 
 class CodingPolicyTests(unittest.TestCase):
@@ -267,7 +225,7 @@ class CodingPolicyTests(unittest.TestCase):
             with self.subTest(command=command):
                 self.assertEqual(self.decide('verify_command', {'op': bash(command)}), admitted)
         expected_trigger = {'admit': True, 'fork_trigger': {'patterns': [
-            {'program_basename': 'pytest', 'args_prefix': []},
+            {'program_basename': 'pytest', 'args': ['tests']},
         ]}}
         self.assertEqual(
             self.decide('verify_command', {'op': bash('touch x && ' + CHECK)}),
@@ -283,7 +241,7 @@ class CodingPolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             self.decide('verify_command', {'op': bash('export X=$(pwd) && ' + CHECK + '; echo done')}),
-            expected_trigger,
+            False,
         )
 
     def test_shell_history_exempts_only_reads_and_verification_from_mutation(self):
@@ -440,11 +398,32 @@ class CodingPolicyTests(unittest.TestCase):
             ('yes | ' + CHECK, [0, 0], 'verification_pass', 'compatible'),
         ):
             with self.subTest(command=command, pipestatus=pipestatus, label=label):
-                outcome = {'exit_code': 0, 'subcommands': [{'command': command, 'pipestatus': pipestatus}]}
+                outcome = {'exit_code': 0, 'subcommands': [{'command': command.split(' | ')[0], 'pipeline_commands': command.split(' | '), 'pipestatus': pipestatus}]}
                 self.assertEqual(
                     self.match({'provenance': {'label': label}}, outcome, authority=bash(command))['verdict'],
                     expected,
                 )
+
+    def test_verification_verdict_matches_executed_checks(self):
+        command = 'false && echo skipped; pytest -q; pytest -q tests; echo done'
+        records = [
+            {'command': 'false', 'exit_code': 1, 'pipestatus': [1]},
+            {'command': 'pytest -q', 'exit_code': 0, 'pipestatus': [0]},
+            {'command': 'pytest -q tests', 'exit_code': 1, 'pipestatus': [1]},
+            {'command': 'echo done', 'exit_code': 0, 'pipestatus': [0]},
+        ]
+        for observed, truncated, expected in (
+            (records, False, 'expected_test_failure'),
+            (records[:2] + records[3:], False, None),
+            (records, True, None),
+            ([{**record, 'exit_code': 0, 'pipestatus': [0]} for record in records], False, 'verification_pass'),
+        ):
+            for label in ('verification_pass', 'expected_test_failure'):
+                with self.subTest(observed=observed, truncated=truncated, label=label):
+                    result = self.match({'provenance': {'label': label}}, {
+                        'exit_code': 0, 'subcommands': observed, 'subcommands_truncated': truncated,
+                    }, authority=bash(command))
+                    self.assertEqual(result['verdict'], 'compatible' if label == expected else 'incompatible')
 
     def test_proactive_verification_waits_promotes_or_discards(self):
         proposal = {'provenance': {'label': 'active_post_edit_test'}, 'payload': {'tool_calls': [bash(CHECK)]}}

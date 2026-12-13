@@ -1578,11 +1578,8 @@ impl SpeculationCoordinator {
             proposal.payload.as_ref(),
             candidate_fact,
         );
-        let deferred_can_promote = chance_id
-            .and_then(|cid| tree.deferred_fork_post_writes(cid))
-            .is_none_or(|(paths, complete)| complete && paths.is_empty());
         candidate_facts["full_acceptance_eligible"] =
-            json!(!branch.reattached && tree.transfer_target(branch, false).is_some() && deferred_can_promote);
+            json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
         candidate_facts["reattached"] = json!(branch.reattached);
         candidate_facts["tool_reuse_eligible"] = json!(reuse_boundary.is_some());
         candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
@@ -1775,9 +1772,6 @@ impl SpeculationCoordinator {
             })
             .collect();
         let deferred_post = tree.deferred_fork_post_writes(chance_id);
-        let deferred_can_promote = deferred_post
-            .as_ref()
-            .is_none_or(|(paths, complete)| *complete && paths.is_empty());
         let mut candidates_json = Vec::with_capacity(entries.len());
         let mut candidates_meta = Vec::with_capacity(entries.len());
         let mut overlap_checks = Vec::new();
@@ -1808,7 +1802,7 @@ impl SpeculationCoordinator {
                 candidate_fact,
             );
             candidate_facts["full_acceptance_eligible"] =
-                json!(!branch.reattached && tree.transfer_target(branch, false).is_some() && deferred_can_promote);
+                json!(!branch.reattached && tree.transfer_target(branch, false).is_some());
             candidate_facts["reattached"] = json!(branch.reattached);
             candidate_facts["tool_reuse_eligible"] =
                 json!(tree.tool_reuse_boundary(branch).is_some());
@@ -1923,22 +1917,8 @@ impl SpeculationCoordinator {
             }
             let mut deferred_model_safe = true;
             if let Some((ref w_post, complete_post)) = deferred_post {
-                let mut ordered: Vec<(u64, String, ActionKind)> = branch
-                    .action_facts
-                    .values()
-                    .map(|f| (f.timestamp_ms, f.action_id.clone(), f.action_kind))
-                    .collect();
-                ordered.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
-                let ordered_actions: Vec<(String, ActionKind)> =
-                    ordered.into_iter().map(|(_, id, kind)| (id, kind)).collect();
-                let unsalvageable = branch.progress.deferred_unsalvageable_actions(
-                    w_post,
-                    complete_post,
-                    &ordered_actions,
-                );
-                deferred_model_safe = branch
-                    .progress
-                    .deferred_model_output_safe(w_post, complete_post);
+                let (unsalvageable, model_safe) = branch.progress.deferred_reuse(w_post, complete_post);
+                deferred_model_safe = model_safe && branch.active_actions.is_empty();
                 entry["deferred_unsalvageable_actions"] = json!(unsalvageable);
                 entry["deferred_model_output_safe"] = json!(deferred_model_safe);
             }

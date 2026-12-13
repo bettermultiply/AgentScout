@@ -636,8 +636,7 @@ impl SpeculativeTree {
         if let Some(entries) = post.get("paths").and_then(Value::as_array) {
             for entry in entries {
                 if let Some(path) = entry.as_str()
-                    && path.starts_with('/')
-                    && !path.contains(' ')
+                    && metrics::valid_path(path, false)
                 {
                     paths.insert(path.to_owned());
                 } else {
