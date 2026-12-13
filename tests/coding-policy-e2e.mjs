@@ -239,35 +239,24 @@ def predict_with_settings(
 
 def dispose_with_promotion(
     candidates: list[ap.DisposeCandidate],
-    history: ap.History,
     authority_outcome,
-    authority_observations: Sequence[ap.ToolRecord],
-    authority_suffix: ap.AuthoritySuffix,
-    action_reads: ap.PerBranch[ap.ActionReads],
-    action_writes: ap.PerBranch[ap.ActionWrites],
-    unchanged_overlaps: ap.PerBranch[ap.UnchangedOverlaps],
-    workspace: str,
-    policy_state: ap.PolicyState,
-    policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
     # Exercise model restoration under a policy that explicitly allows this promotion.
     out = {}
     rest = []
     for c in candidates:
-        if c.resolution == 'accepted':
+        if c.match.verdict == ap.MatchVerdict.COMPATIBLE and not c.yielded and c.candidate.full_acceptance_eligible:
             out[c.branch_id] = ap.Promote()
         else:
             rest.append(c)
     if rest:
-        base = dispose(
-            rest, history, authority_outcome, authority_observations, authority_suffix,
-            action_reads, action_writes, unchanged_overlaps, workspace, policy_state, policy_config,
-        )
-        out.update(base.dispositions)
+        base = dispose(rest, authority_outcome)
+        out.update(base.by_branch)
     return ap.Dispose(out)
 `);
-        const config = fs.readFileSync(manifest, 'utf8').replaceAll(/function: predict\b/g, 'function: predict_with_settings')
-            .replaceAll('function: dispose', 'function: dispose_with_promotion')
+        const config = fs.readFileSync(manifest, 'utf8')
+            .replaceAll('    predict:\n      history:', '    predict:\n      function: predict_with_settings\n      history:')
+            .replaceAll('      function: dispose', '      function: dispose_with_promotion')
             .replaceAll('max_steps: 12', 'max_steps: 1');
         fs.writeFileSync(manifest, config);
         return manifest;
@@ -336,8 +325,8 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
         write('pytest', `#!/bin/sh\nif [ "$#" -eq 0 ]; then cat a.py; exit; fi\nexport PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1\nexec ${pythonArg} -m pytest "$@"\n`, true);
         write('test_values.py', 'import time\nimport a, b\ndef test_edited():\n    time.sleep(1.5)\n    assert a.value == b.value == 2\n');
         const manifest = modelPolicy(root, write, {fast: false, tools: true});
-        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_compound_verification(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Wait() for c in candidates})\n`);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_compound_verification\n      history:')
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_compound_verification(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if (c.match.verdict == ap.MatchVerdict.COMPATIBLE and not c.yielded and c.candidate.full_acceptance_eligible) else (ap.Discard() if c.is_finished else ap.Wait()) for c in candidates})\n`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('      function: dispose', '      function: dispose_compound_verification')
             .replaceAll('max_steps: 12', 'max_steps: 1'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
@@ -393,7 +382,12 @@ def match_partial(
     workspace: str,
 ) -> ap.Match:
     result = match_proposal(proposal, candidate, authority, candidate_results, authority_outcome, evidence, workspace)
-    return ap.Match(result.verdict, {'partial': True})
+    writes = [
+        ap.DeliveredResult(id=item.action_id, notification='Selected artifact transferred.')
+        for item in candidate_results
+        if item.tool_name == 'write'
+    ]
+    return ap.Match(result.verdict, salvageable_results=writes, details={'partial': True})
 
 def dispose_partial(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     out = {}
@@ -407,7 +401,8 @@ def dispose_partial(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
 `);
         const config = fs.readFileSync(join(dir, 'policy.yaml'), 'utf8')
             .replaceAll('    extent:\n      max_steps:', '    extent:\n      function: extent_partial\n      max_steps:')
-            .replaceAll('function: match_proposal', 'function: match_partial').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_partial\n      history:');
+            .replaceAll('function: match_proposal', 'function: match_partial')
+            .replaceAll('      function: dispose', '      function: dispose_partial');
         fs.writeFileSync(join(dir, 'policy.yaml'), config);
         return join(dir, 'policy.yaml');
     });

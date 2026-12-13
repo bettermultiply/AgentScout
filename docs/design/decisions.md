@@ -12,7 +12,7 @@
 - **Live-child discard & 前提变更直接剪枝**：真实结果到达或前提变化时立即丢弃依赖失效的分支而不尝试修复，保持信息流与提交正确性；已披露知识不可撤销。
 - **树关系与执行活动状态正交，使用短暂原子 barrier**：Speculative Tree 表达所有权与派生关系，不泄漏后端进程调度状态；Branch barrier 与 Resolution barrier 提供一致分叉基线与 single-winner 转换，不把旧原型阻塞固化为语义。
 - **未决依赖用 `AssumptionSet` 表达，嵌套投机成本为速率界**：显式追踪未决依赖统一支持级联取消、剪枝与权威隔离；深度与树形属 Policy，系统最多领先固定步数。
-- **工具投机裁决栅栏（R2）**：Parent 收到真实工具结果后照常接收，仅在尚存待裁决候选时于下一轮模型推理前等待裁决收敛，避免抢跑推理导致可晋升候选被拒或多发权威请求。
+- **父分支边界静止结算与全路径必经 `Match`**：父分支在途期间绝不抢跑触发 `match` / `dispose`；一切候选（含 `extent_reached`、`preempted`、`yielded` 收尾）统一在父分支落定于动作边界时先由二值 `match` 审计兼容性与可交付资产上限，再沿 `rule.match >= rule.dispose >= global.dispose` 单调管道及控制面物理冲突裁剪（Single-Winner、WAW/RAW、`target_action_id` 唯一性）收敛，使策略语义协调与底层物理安全彻底正交。
 
 ## 2. Policy、Mechanism 与成本
 

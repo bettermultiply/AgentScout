@@ -135,14 +135,19 @@ fn t2_raw_resolution_and_promote_allowed_when_post_writes_empty() {
 
     // Verify Invariant 2 (Promote Safety): validate_decision_result ACCEPTS Promote when complete_post && W_post == ∅.
     let dispose_data = json!({
-        "chance_id": chance_id,
+        "parent_branch_id": "auth",
         "deferred_fork_post_writes": {"paths": [], "complete": true, "empty": true},
         "candidates": [{
             "branch_id": cand,
-            "resolution": "accepted",
+            "chance_id": chance_id,
+            "match": {"verdict": "compatible"},
+            "is_finished": false,
+            "yielded": false,
+            "candidate": {"full_acceptance_eligible": true, "model_output_eligible": true},
             "deferred_unsalvageable_actions": [],
             "deferred_model_output_safe": true,
         }],
+        "context": {},
     });
     validate_decision_result(
         Decision::Dispose,
@@ -219,14 +224,25 @@ fn t3_same_path_double_write_blocks_promote_yield_and_conflicting_salvage() {
     assert!(!model_safe, "model output reading W_post must be blocked");
 
     let dispose_data = json!({
-        "chance_id": chance_id,
+        "parent_branch_id": "auth",
         "deferred_fork_post_writes": {"paths": ["/memory/app.py"], "complete": true, "empty": false},
         "candidates": [{
             "branch_id": cand,
-            "resolution": "accepted",
+            "chance_id": chance_id,
+            "match": {
+                "verdict": "compatible",
+                "salvageable_results": [
+                    {"id": "a_app", "files": [], "notification": "read"},
+                    {"id": "a_other", "files": [], "notification": "clean read"},
+                ],
+            },
+            "is_finished": false,
+            "yielded": false,
+            "candidate": {"full_acceptance_eligible": false, "model_output_eligible": false},
             "deferred_unsalvageable_actions": unsalvageable,
             "deferred_model_output_safe": model_safe,
         }],
+        "context": {},
     });
     // Promote MUST be rejected.
     assert!(
@@ -382,14 +398,27 @@ fn t6_candidate_self_write_self_read_salvage_boundary_and_yield_guard() {
     assert!(!model_safe, "candidate with own writes must not salvage model output");
 
     let dispose_data = json!({
-        "chance_id": chance_id,
+        "parent_branch_id": "auth",
         "deferred_fork_post_writes": {"paths": ["/memory/post.log"], "complete": true, "empty": false},
         "candidates": [{
             "branch_id": cand,
-            "resolution": "rejected",
+            "chance_id": chance_id,
+            "match": {
+                "verdict": "incompatible",
+                "salvageable_results": [
+                    {"id": "a1", "files": [], "notification": "clean1"},
+                    {"id": "a2", "files": [], "notification": "w"},
+                    {"id": "a3", "files": [], "notification": "self-read"},
+                    {"id": "a4", "files": [], "notification": "clean4"},
+                ],
+            },
+            "is_finished": false,
+            "yielded": false,
+            "candidate": {"full_acceptance_eligible": false, "model_output_eligible": false},
             "deferred_unsalvageable_actions": unsalvageable,
             "deferred_model_output_safe": model_safe,
         }],
+        "context": {},
     });
     assert!(validate_decision_result(Decision::Dispose, &dispose_data, &json!({ &cand: {"intent": "Yield", "results": []} })).is_err());
     assert!(validate_decision_result(Decision::Dispose, &dispose_data, &json!({ &cand: {"intent": "Salvage", "results": [{"id": "a2", "files": [], "notification": "w"}]} })).is_err());
@@ -430,14 +459,22 @@ fn t8_incomplete_post_writes_fail_closed_blocks_promote_yield_and_salvage() {
     assert!(!complete_trunc, "truncated action_writes_post_fork must fail-closed");
 
     let dispose_data = json!({
-        "chance_id": chance_id,
+        "parent_branch_id": "auth",
         "deferred_fork_post_writes": {"paths": [], "complete": false, "empty": true},
         "candidates": [{
             "branch_id": "cand-1",
-            "resolution": "accepted",
+            "chance_id": chance_id,
+            "match": {
+                "verdict": "compatible",
+                "salvageable_results": [{"id": "a1", "files": [], "notification": "x"}],
+            },
+            "is_finished": false,
+            "yielded": false,
+            "candidate": {"full_acceptance_eligible": false, "model_output_eligible": false},
             "deferred_unsalvageable_actions": ["a1"],
             "deferred_model_output_safe": false,
         }],
+        "context": {},
     });
     assert!(validate_decision_result(Decision::Dispose, &dispose_data, &json!({ "cand-1": {"intent": "Promote"} })).is_err());
     assert!(validate_decision_result(Decision::Dispose, &dispose_data, &json!({ "cand-1": {"intent": "Yield", "results": []} })).is_err());
@@ -497,14 +534,19 @@ fn t4_multi_segment_failure_settles_on_full_o_auth_zero_false_accept() {
     // Even though W_post is empty, candidate premise (exit_code=0) is rejected against o_auth (exit_code=1),
     // so Promote MUST be rejected (zero false accepts) and Discard accepted.
     let dispose_data = json!({
-        "chance_id": chance_id,
+        "parent_branch_id": "auth",
         "deferred_fork_post_writes": {"paths": [], "complete": true, "empty": true},
         "candidates": [{
             "branch_id": cand,
-            "resolution": "rejected",
+            "chance_id": chance_id,
+            "match": {"verdict": "incompatible"},
+            "is_finished": true,
+            "yielded": false,
+            "candidate": {"full_acceptance_eligible": true, "model_output_eligible": true},
             "deferred_unsalvageable_actions": [],
             "deferred_model_output_safe": true,
         }],
+        "context": {},
     });
     assert!(
         validate_decision_result(

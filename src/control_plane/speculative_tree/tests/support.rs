@@ -36,6 +36,7 @@ pub(super) fn complete_match_and_dispose(
     }).expect("candidate must be ready for match");
     tree.complete_work(match_id, Ok(ControlResult::Match(MatchOutcome {
         verdict: verdict.into(),
+        policy_error: None,
         reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
         audit: None,
         validated_at_ms: None,
@@ -43,7 +44,7 @@ pub(super) fn complete_match_and_dispose(
     }))).unwrap();
     let actions = tree.progress(&capabilities).unwrap();
     let dispose_id = actions.operations.iter().find_map(|(id, operation)| {
-        matches!(operation, ControlOperation::Dispose(_, entries) if entries.iter().any(|(b, _)| b == candidate)).then_some(*id)
+        matches!(operation, ControlOperation::Dispose(_, entries) if entries.iter().any(|b| b == candidate)).then_some(*id)
     }).expect("candidate must be ready for dispose");
     tree.complete_work(dispose_id, Ok(single_dispose(candidate, outcome))).unwrap()
 }
@@ -52,6 +53,7 @@ pub(super) fn request_promotion(tree: &mut SpeculativeTree, candidate: &str) -> 
     let actions = complete_match_and_dispose(tree, candidate, "compatible", ValidationOutcome {
         compatible: true,
         verdict: "compatible".into(),
+        policy_error: None,
         validated_at_ms: None, validation_duration_ms: None,
         intent: DispositionIntent::LegacyPromote { notification: None },
         audit: None,

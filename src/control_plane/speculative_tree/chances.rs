@@ -135,7 +135,6 @@ impl SpeculativeTree {
             branch.yielded = false;
             branch.reattached = true;
             branch.deferred_validation = None;
-            branch.extent_disposed = false;
             self.observe(ObservationContent::ProposalAdded { chance_id: next.into(), proposal });
             self.settle_discarded_chance(&old, DiscardedReason::NotSelected, "Candidate continued at a new Chance")?;
         }
@@ -214,7 +213,6 @@ impl SpeculativeTree {
                 branch.yielded = false;
                 branch.reattached = true;
                 branch.deferred_validation = None;
-                branch.extent_disposed = false;
                 self.observe(ObservationContent::ProposalAdded {
                     chance_id: next.into(),
                     proposal: b2_proposal,
@@ -516,7 +514,7 @@ impl SpeculativeTree {
             }
             let chance = self.chance(&id)?;
             let mark_needed = self.work_operations().any(|work| {
-                work.chance_id() == Some(&id)
+                work.references_chance(&id, &self.branches)
                     || matches!(work, ControlOperation::Establish(command) if matches!(
                         command.as_ref(),
                         AgentCommand::StartCandidate { branch_id, .. } if chance.branch_ids.contains(branch_id)
@@ -542,7 +540,7 @@ impl SpeculativeTree {
             let deferred_env_needed = !chance.stage.is_terminal()
                 && (chance.stage == ChanceStage::Pending
                     || self.work_operations().any(|work| {
-                        work.chance_id() == Some(&id)
+                        work.references_chance(&id, &self.branches)
                             || matches!(work, ControlOperation::Select(ids) if ids.iter().any(|cid| cid == &id))
                             || matches!(work, ControlOperation::Establish(command) if matches!(
                                 command.as_ref(),
@@ -580,7 +578,7 @@ impl SpeculativeTree {
                         branch.assumption_set.iter().any(|assumption| assumption.chance_id == chance.chance_id)
                     })
                     && !self.work_operations()
-                        .any(|work| work.chance_id() == Some(chance.chance_id.as_str()))
+                        .any(|work| work.references_chance(chance.chance_id.as_str(), &self.branches))
             })
             .map(|chance| chance.chance_id.clone())
             .collect();

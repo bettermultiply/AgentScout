@@ -80,7 +80,7 @@ control plane 可将完整候选子树（允许含活跃 descendants）标记为
 Accept 在同一 Chance 至多选出一个胜者，目标为其直接父级（`AuB`），分为两种模式：
 
 - **Full（`Promote`）**：将候选（`SpB`）相对分叉基线的增量覆盖合入 `AuB`，保留未受影响的 `AuB` 改动，由 `SpB` 接管后续执行。Agent 在沙箱外时，Pi 沿用候选的 Branch、session 和独立后代；在飞模型推理不必结束即可接管。Runtime 仍须协调文件写入和环境交接；若旧 `AuB` 关键进展无法保留，则拒绝 Full。
-- **Part（`Yield` / `Salvage`）**：保留 `AuB` 原 Branch 与 session，按候选动作 ID 移交结果、关联文件和可复用的工具结果。文件经过三方冲突检查；Pi 优先追加原生消息，仅在没有可用原生消息时写入通知。`Yield` 不选赢家，保留尚有后续工作的候选并记住已交付的动作 ID。`Salvage` 清理 `SpB` 及其后代；只有接受裁决下的 `Salvage` 才占用该 Chance 的唯一赢家名额并清理同级。
+- **Part（`Yield` / `Salvage`）**：保留 `AuB` 原 Branch 与 session，按候选动作 ID 移交结果、关联文件和可复用的工具结果。文件经过三方冲突检查；Pi 优先追加原生消息，仅在没有可用原生消息时写入通知。`Yield` 不选赢家，保留尚有后续工作的候选并记住已交付的动作 ID。`Salvage` 清理 `SpB` 及其后代；同一父分支结算批次内由控制面统一保证 Single-Winner（`Promote`）、Single-Writer 与 WAW/RAW 文件冲突剥离以及 `target_action_id` 工具复用唯一性，无物理冲突的显式 `files: []` 纯通知 `Salvage` 可与胜者并存投递。
 
 直接父级仍为投机分支时，Full 继承父级外层依赖，Part 让原父级继续承担外层依赖；仅当外层确认后，结果和受管效果才向外层释放。
 

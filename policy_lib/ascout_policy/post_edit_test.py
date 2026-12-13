@@ -123,7 +123,7 @@ def predict_verification(history, mutations, main_command, workspace, capabiliti
 
 def match_verification(predicted, outcome, actions, candidate, workspace, *, mutation, verification_exit) -> ap.Match:
     if outcome is None:
-        return ap.Match.indeterminate()
+        return ap.Match.incompatible()
     calls = outcome.get('tool_calls') if isinstance(outcome, Mapping) else None
 
     def verification_call(entry):
@@ -147,7 +147,7 @@ def match_verification(predicted, outcome, actions, candidate, workspace, *, mut
             if code is not None and verification_ran_all_commands(cmd, code == 0):
                 return ap.Match.compatible({'matched_tool_calls': True, **completed_match.get('details', {})})
         if not actions and any(covers([active]).get('matched') for active in (_get(candidate, 'active_tools') or ())):
-            return ap.Match.indeterminate({
+            return ap.Match.incompatible({
                 'verification_running': True, 'audit': 'waiting for matching candidate verification',
             })
     return ap.Match.incompatible()

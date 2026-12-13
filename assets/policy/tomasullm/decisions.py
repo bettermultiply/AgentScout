@@ -1069,167 +1069,117 @@ def match_runahead(
             prefix.append(call)
         pairs = _available_reuse(prefix, authority.claimed_targets, safe)
 
-    details = {'tool_reuse': pairs, 'v_pred': v_pred}
-    if pairs:
-        return ap.Match.compatible(details)
-    if v_pred is False:
-        return ap.Match.incompatible(details)
-    if safe or candidate.active_tools:
-        return ap.Match.indeterminate(details)
-    return ap.Match.incompatible(details)
+    safe_by_id = {item.record.action_id: item for item in safe}
+    valid_pairs: list[dict[str, Any]] = []
+    accepted_sources: set[str] = set()
+    for p in pairs:
+        src_id = p.get('source_action_id')
+        tgt_id = p.get('target_action_id')
+        item = safe_by_id.get(src_id) if isinstance(src_id, str) else None
+        if item is not None and isinstance(tgt_id, str) and item.prereqs.issubset(accepted_sources):
+            valid_pairs.append(p)
+            accepted_sources.add(src_id)
+
+    reusable_tools = [
+        ap.ToolReuse(
+            source_action_id=p['source_action_id'],
+            target_action_id=p['target_action_id'],
+        )
+        for p in valid_pairs
+    ]
+    salvageable_results = [
+        ap.DeliveredResult(
+            id=item.record.action_id,
+            notification=(
+                'Validated COW tool observation and workspace write delta reused.'
+                if item.effect_kind == 'deferrable_write'
+                else 'Fresh validated tool observation reused without re-execution.'
+            ),
+            files=item.transfer_files if item.effect_kind == 'deferrable_write' else (),
+        )
+        for item in safe
+    ]
+    details = {
+        'tool_reuse': valid_pairs,
+        'v_pred': v_pred,
+        'safe_ids': [item.record.action_id for item in safe],
+        'readonly_safe_ids': [
+            item.record.action_id
+            for item in safe
+            if item.effect_kind in ('read', 'cache')
+        ],
+        'prereqs': {
+            item.record.action_id: sorted(item.prereqs)
+            for item in safe
+            if item.prereqs
+        },
+    }
+    return ap.Match.incompatible(
+        details,
+        reusable_tools=reusable_tools,
+        salvageable_results=salvageable_results,
+    )
 
 
 def _dispose_one(
     entry: ap.DisposeCandidate,
-    authority_outcome: Any,
-    authority_suffix: ap.AuthoritySuffix,
-    reads: ap.ActionReads,
-    writes: ap.ActionWrites,
-    freshness: ap.ActionFreshness,
-    overlaps: ap.UnchangedOverlaps,
-    workspace: str,
-    claimed_targets: set[str],
-    writer_claimed: bool,
     policy_config: Mapping[str, Any],
-) -> tuple[ap.Disposition, set[str], bool]:
+) -> ap.Disposition:
     cand = entry.candidate
+    details = entry.match.details or {}
+    v_pred = details.get('v_pred')
+    safe_ids = [str(aid) for aid in (details.get('safe_ids') or ())]
+    readonly_safe_ids = {str(aid) for aid in (details.get('readonly_safe_ids') or ())}
+    prereqs_map = details.get('prereqs') if isinstance(details.get('prereqs'), Mapping) else {}
+    salvage_by_id = {r.id: r for r in entry.match.salvageable_results}
     conflicted_ids = {
         aid for aid, writers in entry.action_writer_conflicts.items() if writers
     }
-    safe = _safe_actions(
-        entry.candidate_results,
-        cand,
-        reads,
-        writes,
-        freshness,
-        authority_suffix,
-        overlaps,
-        workspace,
-        conflicted_action_ids=conflicted_ids,
-    )
-    safe_by_id = {item.record.action_id: item for item in safe}
 
-    match_details = (entry.match.details if entry.match else None) or {}
-    v_pred = match_details.get('v_pred')
-    if v_pred is None:
-        v_pred = _evaluate_v_pred(entry.proposal, authority_outcome)
-
-    promotable = not cand.yielded
-    eligible = cand.tool_reuse_eligible
-
-    if entry.resolution == 'extent_reached':
-        if v_pred is False:
-            return ap.Discard(), set(), False
-        if safe and (authority_outcome is None or not promotable):
-            return ap.Wait(), set(), False
-        return ap.Discard(), set(), False
-
-    terminal = entry.resolution in ('cancelled', 'error', 'failed', 'preempted')
     pairs: list[ap.ToolReuse] = []
     delivered: list[ap.DeliveredResult] = []
-    new_targets: set[str] = set()
-    transfers_files = False
-
-    if not terminal and eligible:
-        raw_pairs = match_details.get('tool_reuse') or []
+    if cand.tool_reuse_eligible and entry.match.reusable_tools:
         accepted_sources: set[str] = set()
-        for raw in raw_pairs:
-            src_id = raw.get('source_action_id')
-            tgt_id = raw.get('target_action_id')
-            if not isinstance(src_id, str) or not isinstance(tgt_id, str):
+        for reuse in entry.match.reusable_tools:
+            src_id = reuse.source_action_id
+            res = salvage_by_id.get(src_id)
+            req = set(prereqs_map.get(src_id) or ())
+            if res is None or src_id in conflicted_ids or not req.issubset(accepted_sources):
                 continue
-            if tgt_id in claimed_targets or tgt_id in new_targets:
-                continue
-            safe_item = safe_by_id.get(src_id)
-            if safe_item is None or not safe_item.prereqs.issubset(accepted_sources):
-                continue
-            needs_file_transfer = safe_item.effect_kind == 'deferrable_write'
-            if needs_file_transfer and writer_claimed:
-                continue
-            pairs.append(ap.ToolReuse(source_action_id=src_id, target_action_id=tgt_id))
-            delivered.append(
-                ap.DeliveredResult(
-                    id=src_id,
-                    notification=(
-                        'Validated COW tool observation and workspace write delta reused.'
-                        if needs_file_transfer
-                        else 'Fresh validated tool observation reused without re-execution.'
-                    ),
-                    files=safe_item.transfer_files if needs_file_transfer else (),
-                )
-            )
+            pairs.append(reuse)
+            delivered.append(res)
             accepted_sources.add(src_id)
-            new_targets.add(tgt_id)
-            if needs_file_transfer:
-                transfers_files = True
 
     if pairs:
         consumed = {p.source_action_id for p in pairs}
-        remaining = any(item.record.action_id not in consumed for item in safe)
-        if v_pred is not False and not promotable and (remaining or cand.active_tools):
-            return ap.Yield(results=delivered, reuse_tool_result=pairs), new_targets, transfers_files
-        return ap.Salvage(results=delivered, reuse_tool_result=pairs), new_targets, transfers_files
+        remaining = any(aid not in consumed and aid not in conflicted_ids for aid in safe_ids)
+        if not entry.is_finished and v_pred is not False and entry.yielded and (remaining or cand.active_tools):
+            return ap.Yield(results=delivered, reuse_tool_result=pairs)
+        return ap.Salvage(results=delivered, reuse_tool_result=pairs)
 
     if v_pred is False:
-        return ap.Discard(), set(), False
+        return ap.Discard()
 
-    if not terminal and entry.resolution != 'accepted' and (promotable or eligible) and (safe or cand.active_tools):
-        return ap.Yield(), set(), False
+    active_safe = [aid for aid in safe_ids if aid not in conflicted_ids]
+    if not entry.is_finished and (not entry.yielded or cand.tool_reuse_eligible) and (active_safe or cand.active_tools):
+        return ap.Yield()
 
-    if policy_config.get('partial_acceptance') and safe:
-        read_only_safe = [item for item in safe if item.effect_kind in ('read', 'cache')]
-        if read_only_safe:
-            return (
-                ap.Salvage(results=[
-                    ap.DeliveredResult(id=item.record.action_id, notification='Fresh read-only exploration result.', files=())
-                    for item in read_only_safe
-                ]),
-                set(),
-                False,
-            )
-    return ap.Discard(), set(), False
+    if policy_config.get('partial_acceptance'):
+        ro_results = [
+            ap.DeliveredResult(id=aid, notification='Fresh read-only exploration result.', files=())
+            for aid in active_safe
+            if aid in readonly_safe_ids and aid in salvage_by_id
+        ]
+        if ro_results:
+            return ap.Salvage(results=ro_results)
+    return ap.Discard()
 
 
 def dispose_runahead(
     candidates: list[ap.DisposeCandidate],
-    authority_outcome: Any,
-    authority_suffix: ap.AuthoritySuffix,
-    action_reads: ap.PerBranch[ap.ActionReads],
-    action_writes: ap.PerBranch[ap.ActionWrites],
-    action_freshness: ap.PerBranch[ap.ActionFreshness],
-    unchanged_overlaps: ap.PerBranch[ap.UnchangedOverlaps],
-    workspace: str,
     policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
-    by_branch: dict[str, ap.Disposition] = {}
-    salvage_winner: str | None = None
-    claimed_targets: set[str] = set()
-    writer_claimed = False
-
-    for entry in candidates:
-        disp, new_targets, transfers_files = _dispose_one(
-            entry,
-            authority_outcome,
-            authority_suffix,
-            action_reads[entry.branch_id],
-            action_writes[entry.branch_id],
-            action_freshness[entry.branch_id],
-            unchanged_overlaps[entry.branch_id],
-            workspace,
-            claimed_targets,
-            writer_claimed,
-            policy_config,
-        )
-        if isinstance(disp, ap.Salvage):
-            if salvage_winner is None:
-                salvage_winner = entry.branch_id
-                claimed_targets.update(new_targets)
-                writer_claimed = writer_claimed or transfers_files
-                by_branch[entry.branch_id] = disp
-            else:
-                by_branch[entry.branch_id] = ap.Discard()
-        else:
-            claimed_targets.update(new_targets)
-            writer_claimed = writer_claimed or transfers_files
-            by_branch[entry.branch_id] = disp
-    return ap.Dispose(by_branch)
+    return ap.Dispose({
+        entry.branch_id: _dispose_one(entry, policy_config)
+        for entry in candidates
+    })

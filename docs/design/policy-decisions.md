@@ -145,38 +145,47 @@ effect:
 
 处置动作、能力不足时的降级和晋升顺序见[效果管理设计](effect-management.md)。
 
-### 2.6 `match` - 判断兼容或可接受
+### 2.6 `match` - 二值兼容判定与可交付资产审计
+
+所有待结算候选（包括正常落定、`extent_reached`、`effect_gate`、`preempted`、`yielded` 及 `task_finishing`）统一遵循**父分支边界静止触发（Boundary-Anchored Settlement）**：只要父分支存在已开始执行的动作或正在获取权威结果的非终态 Chance（`parent_is_in_flight(parent) == true`），绝不抢跑触发结算；一旦父分支静止于动作边界，任何待决候选必先经过 `match`，再进入 `dispose`。
 
 - **内建精确匹配（控制面内存计算）**：
-  - `match: { exact: tool_calls }`：按顺序比较权威与候选调用列表的工具名与 JSON 参数（忽略 call ID 与对象键序）。
-  - `match: { exact: tool_output }`：比对 `payload` 与真实 `evidence.payload` / `outcome`。有错判 `incompatible`，缺依据判 `indeterminate`。
-- **自定义函数**：`match(proposal, evidence, context) -> { verdict: compatible | incompatible | indeterminate | error, details? }`。`match` 仅产出客观比对事实（不含评分或处置指令），既可结合返回的真实结果比对兼容性，也可在无真实结果返回的跳过 / L3 路径（如 `launch: lazy` / `absent`）中作为 validator 输出可接受性事实。
+  - `match: { exact: tool_calls }`：按顺序比较权威与候选调用列表的工具名与 JSON 参数（忽略 call ID 与对象键序），一致判 `compatible`，否则判 `incompatible`。
+  - `match: { exact: tool_output }`：比对 `payload` 与真实 `evidence.payload` / `outcome`；一致且无错判 `compatible`，有错或缺少依据一律判 `incompatible`。
+- **自定义函数**：
+  `match(proposal, evidence, context) -> { verdict: compatible | incompatible, salvageable_results?, reusable_tools?, details? }`
+  `match` 只承担两项职责：（1）产出严格二值的前提兼容性裁决 `verdict`（界定该候选是否具备 `Promote` 前提资格；当 Python `match` 抛错或返回非法结构时，控制面记录 `policy_error` 并按空资产 `incompatible` 处理）；（2）审计并声明该候选允许向父分支移交的资产上限 `salvageable_results` 与 `reusable_tools`。跨候选优劣比较与处置动作统一归 `dispose`。
 
-`indeterminate` 与 `error` 严禁静默当作 `compatible`；优劣评分、排序选优及全部处置动作归 `dispose`。
+### 2.7 `dispose` - 同构两级处置与物理安全裁剪
 
-### 2.7 `dispose` - 处置投机工作
+同一父分支下完成 `match` 的候选按父分支汇聚进入结算批次；规则可通过 `dispose.gather` 配置汇聚粒度：
+- `immediate`（默认，低延迟）：已就绪且完成 `match` 的候选立即组建当前父分支结算批次。
+- `all`（Best-of-$k$ 选优）：等待该规则对应 Chance 内全部活跃候选均完成 `match` 后再进入结算批次。
 
-同一 Chance 下的多个候选并发执行 `match`；规则可通过 `dispose.gather` 配置汇聚模式：
-- `immediate`（默认，低延迟）：Chance 内任意候选完成 `match` 且当前无在飞 `dispose` 时即触发组级 `dispose`。
-- `all`（Best-of-$k$ 选优）：等待 Chance 内全部活跃候选完成 `match` 后再统一触发一次组级 `dispose`。
-
-省略或声明 `dispose: promote_or_discard` 时，控制面在内存对候选组执行默认处置（首个 `accepted` 晋升并丢弃同组其余候选；无赢家时 `extent_reached` 等待、其余丢弃）。自定义 `dispose` 统一为 Chance 级组接口（单分支生命周期事件如 `preempted`、`extent_reached`、`rejected` 退化为 1 元素 `candidates`）：
+`dispose` 支持与 `effect` 对称的两级同构声明：**规则级 `rule.dispose`** 与**顶层可选（opt-in）全局 `dispose`**（仅在 `policy.yaml` 顶层显式书写 `dispose:` 时激活，不会将供规则引用的 `def dispose` 自动绑定到顶层）：
 
 ```text
-dispose(chance_id, candidates, context) -> { dispositions: { branch_id: { actions: [...] } } }
+dispose(parent_branch_id, candidates, context) -> { branch_id: Disposition }
 ```
 
-每个候选条目携带 `branch_id`、`operation_id`、`proposal`、`resolution`（`accepted`、`rejected`、`indeterminate`、`error`、`cancelled`、`preempted`、`extent_reached`、`failed`）、`match`（该候选的客观验证结果）、`yielded`、`candidate`、`usage` 以及按需声明的候选级字段（`candidate_results`、`action_writes`、`action_reads`、`unchanged_overlaps`）；共享权威投影位于 `context`（`authority_outcome` 在无真实结果返回的跳过 / L3 路径中可为空）。输出 `dispositions` 须与输入 `candidates` 的 `branch_id` 严格一一对应，且受 Single-Winner 约束（至多 1 个 `Promote` 或赢家 `Salvage`）。
+每个 `DisposeCandidate` 携带正交结构化字段：`branch_id`、`chance_id`、`rule_name`、`operation_id`、`proposal`、非空 `match`（含二值 `verdict`、`salvageable_results`、`reusable_tools`、`details`）、`is_finished`（候选是否已停止推进新动作）、`yielded`、`candidate`、`candidate_results`、`usage`、`action_writer_conflicts`、按需候选级指标（`action_writes`、`action_reads`、`unchanged_overlaps`、`action_freshness`）以及 `local_disposition`（仅在调用顶层全局 `dispose` 时填入对应 `rule.dispose` 的提案）。
 
-同组存在 `Promote` 赢家时，落选兄弟仅允许 `Discard` 或纯通知 `Salvage + Discard`（不含 `reuse_tool_result`、`model_output` 或任何文件）；控制面严格先执行 `Promote`，待其生效后再将落选兄弟的纯通知 `Salvage` 投递至晋升后的新权威。
+省略或声明 `dispose: promote_or_discard` 时，控制面在内存执行默认策略：首个满足 `match.verdict == "compatible" && !yielded && candidate.full_acceptance_eligible` 的候选返回 `Promote`；尚未选出 `Promote` 赢家时，对 `!is_finished && match.verdict == "compatible"` 的在途候选返回 `Wait`；其余（包括一切 `is_finished == true` 的未晋升候选）一律返回 `Discard`。
 
-可组合的处置意图包括：
-- **`Promote`**（仅 `accepted`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选的会话和在飞推理；环境交接不要求等模型返回。
-- **`Salvage`**：保留父会话，按候选动作 ID 移交已完成结果（`results: [{id, notification, files?}]`）。需短路权威已发出的工具调用时，提供 `reuse_tool_result: [{source_action_id, target_action_id, arguments?, output_position?}]`；可同时为源动作提供 `results` 条目以指定文件，否则按省略 `files` 默认推断。`files` 支持三类取值：省略时要求源动作写追踪未截断，默认仅移交该动作在 `publish: true` 挂载下的全部已写路径（若仅写过 `/tmp`、`~/.cache` 等 `publish: false` 挂载则解析为空列表 `[]`）；显式 `files: []` 仅移交结果或复用工具输出，不写回任何文件；显式非空列表 `files: [...]` 要求源动作写追踪未截断，且所选路径无重复并为该动作跨全部受管挂载已写路径的子集（允许仅挑选部分 `publish: true` 产物，或按需显式移交 `publish: false` 挂载中的中间文件）。选中的文件经过三方冲突检查；`accepted` 下占用唯一赢家名额并清理同级，非接受裁决须组合 `Discard`。
-- **`Yield`**：单独返回，与 `Salvage` 使用相同的 `results` 和 `reuse_tool_result`。不选出赢家；候选可继续执行，在后续权威 Chance 或尚未执行工具调用的模型结果边界重新 `match` / `dispose`，不会再次交付已提交的动作 ID。跨边界复用时，`Match` 的 `context.authority` 提供当前模型动作 ID、`tool_calls` 和已占用目标 `claimed_targets`，`context.candidate.reused_source_actions` 列出已消费的源动作 ID。`Dispose` 通过各候选的 `match.details` 读取匹配结果，并结合该候选的读写与结果事实决定是否交付。
-  - **去重与冲突边界**：按权威历史与已交付结果对实际请求和输出去重；若候选与权威对同一文件同路径同行号读到不同文本，屏蔽该候选本批次对该文件的全部交付。
-  - **Bash 粒度**：以实际执行的 `;`、`&&`、`||` 子命令为单位核对，管道保留为整单元；无法拆分或缺少证据时不推断文件内容。
-- **`Discard` / `Compensate`**：淘汰分支及其未确认产物，或对已生效可补偿效果执行反向处理。
+结算沿**三阶段单调管道**收敛：
+1. **阶段一（`rule.dispose` 局部提案与上限校验）**：按规则分组调用各自 `rule.dispose`，逐候选独立校验 `rule.match >= rule.dispose` 与生命周期正交性（`is_finished == true` 时严禁返回 `Wait` 或 `Yield`；`Promote` 要求 `compatible && !yielded && full_acceptance_eligible`；`Salvage`/`Yield` 移交的结果 ID、文件子集与工具复用对均不得越过 `match` 声明的上限）。
+2. **阶段二（可选顶层 `global.dispose` 跨规则语义协调）**：若策略声明了顶层 `dispose`，控制面注入 `local_disposition` 调用顶层函数，执行跨规则择优或通知文本语义去重，并校验 `rule.dispose >= global.dispose`（严禁将任何候选逆向升级）。
+3. **阶段三（控制面物理冲突机械裁剪）**：控制面按确定性优先级（`Promote` > `Salvage(model_output)` > 带文件写或工具复用的 `Salvage`/`Yield` > 纯通知 `Salvage`/`Yield` > `Wait` > `Discard`，同级按 `(rule_order_idx, branch_generation)` 决胜）统一执行物理安全保证：
+   - **Single-Winner**：同批次存在 `Promote` 赢家时，其余候选的 `Promote`/`Wait`/`model_output`/文件写/工具复用一律裁剪，仅保留与赢家写集无 WAW/RAW 物理冲突的显式 `files: []` 纯通知（在 `Promote` 生效后投递给新权威）。
+   - **Single-Writer 与 WAW/RAW 冲突剥离**：无 `Promote` 时至多允许一个分支写回文件，其余分支与该写集存在 WAW/RAW 重叠（复用 `conflict.rs` 路径与目录列举冲突判定）的动作被精确剥离，无冲突的纯通知条目予以保留。
+   - **`target_action_id` 唯一性**：同一父分支目标工具调用至多被一个源动作复用，重复认领自动剥离。
+
+处置意图包括：
+- **`Promote`**（仅 `match.verdict == compatible && !yielded && full_acceptance_eligible`）：可选附非空白 `notification`，全量合入环境并接管后续执行。Pi 沿用候选会话与在飞推理；环境交接不要求等模型返回。
+- **`Salvage`**：保留父会话，移交 `match.salvageable_results` / `match.reusable_tools` 子集内的成果或 `model_output`，随后终止并回收候选分支。`files` 支持省略（默认移交 `publish: true` 挂载全部已写路径，要求 `match` 上限同样未限制文件集且延迟分叉后写集为空）、显式 `files: []`（纯通知或纯输出复用，不写回任何文件）及显式非空子集 `files: [...]`。
+- **`Yield`**（仅 `!is_finished`）：非终止地移交 `match` 上限内的中间结果或工具复用对；候选继续在后台推进，待后续父分支静止边界或候选停止时再次经 `match -> dispose` 结算，已交付动作 ID 不会重复投递。
+- **`Wait`**（仅 `!is_finished`）：父分支保持在当前静止边界等待该在途候选产生新进展或停止后再重新 `match -> dispose`。
+- **`Discard`**：淘汰候选分支及其未确认产物。
 
 ### 2.8 `select` - 从待选集合中选择启动机会
 
@@ -198,7 +207,7 @@ AScout 持有待选集合并在任务结束或前提失效时移除无效机会�
 rebalance(active, paused, context) -> ordered actions[(BranchId, pause | resume | preempt)]
 ```
 
-面向同一 Session 中正在运行或已暂停的分支重新分配运行机会：`pause` / `resume` 须执行在安全边界；`preempt` 终止执行并将分支以 `resolution = preempted` 交由 `dispose` 清理。
+面向同一 Session 中正在运行或已暂停的分支重新分配运行机会：`pause` / `resume` 须执行在安全边界；`preempt` 立即暂停分支并释放活跃候选并发槽位供 `select` 调度新机会，待其父分支静止于动作边界时统一经由 `match -> dispose`（此时 `is_finished = true`）完成资产回收或丢弃。
 
 ### 任务结束回调（不属于投机决策）
 

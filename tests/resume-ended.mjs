@@ -25,6 +25,7 @@ test('normal CLI resumes finished Pi history with a fresh workspace and selectab
     const policyFile = `${root}/policy/policy/policy.yaml`;
     const recorded = coding
         .replace(/^rebalance:\n(?:  [^\n]+\n)+/m, 'rebalance: false\n')
+        .replace(/^dispose:\n(?:  [^\n]+\n)+/m, '')
         .replace(/    match:(?: [^\n]+|\n(?:      [^\n]+\n)+)/g, '    effect: {tools: {read: allow}, default: block}\n    match: {exact: tool_calls}\n')
         .replace(/    dispose:\n(?:      [^\n]+\n)+/g, '    dispose: promote_or_discard\n');
     fs.writeFileSync(policyFile, recorded);
@@ -140,13 +141,13 @@ def never_match(data, *, policy_config, capabilities):
     await shutdown(child);
     const readPolicy = () => JSON.parse(fs.readFileSync(`${run}/policy.json`, 'utf8'));
     const originalPolicy = readPolicy();
-    assert.deepEqual(originalPolicy.dispose_modes, {model_explore:'promote_or_discard', bash_verification:'promote_or_discard'});
+    assert.deepEqual(originalPolicy.dispose_modes, {baseline_verification:'promote_or_discard', model_explore:'promote_or_discard', bash_verification:'promote_or_discard'});
     assert.equal(originalPolicy.predict_defaults.model_explore.model, 'local/fake');
     assert.equal(originalPolicy.predict_defaults.bash_verification.thinking, 'low');
     assert.deepEqual(originalPolicy.effects.model_explore, {tools:{read:'allow'}, default:'block', custom:false});
-    assert.deepEqual(originalPolicy.exact_matches, {model_explore:'tool_calls', bash_verification:'tool_calls'});
+    assert.deepEqual(originalPolicy.exact_matches, {baseline_verification:'tool_calls', model_explore:'tool_calls', bash_verification:'tool_calls'});
     assert.equal(originalPolicy.rebalance_disabled, true);
-    assert.deepEqual(originalPolicy.launch_modes, {model_explore: 'eager', bash_verification: 'eager'});
+    assert.deepEqual(originalPolicy.launch_modes, {baseline_verification: 'eager', model_explore: 'eager', bash_verification: 'eager'});
     assert.equal(originalPolicy.name, 'policy');
     assert.deepEqual(originalPolicy.parameters.select, {max_active_candidates: 6, order: 'shallowest_first'});
     fs.writeFileSync(policyFile, coding.replace('max_active_candidates: 6', 'max_active_candidates: 1\n  order: fifo')

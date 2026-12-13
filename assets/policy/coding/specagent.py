@@ -14,8 +14,10 @@ from ascout_policy.info_match import (
 )
 from ascout_policy.shell_parse import entry_output
 from decisions import (
+    _baseline_salvageable,
     _candidate_overrides,
     _history_verifications,
+    _mutation,
     _started_after,
     _unverified_mutations,
     _verification_proposal,
@@ -103,39 +105,16 @@ def match_readonly_handoff(
 
 
 def dispose_readonly_handoff(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
-    dispositions: dict[str, ap.Disposition] = {}
-    has_accepted = any(entry.resolution == 'accepted' for entry in candidates)
-    winner_chosen = False
-    for entry in candidates:
-        if entry.resolution == 'accepted' and not winner_chosen:
-            winner_chosen = True
-            dispositions[entry.branch_id] = ap.Promote(
-                notification=(
-                    'The preceding read-only exploration steps were executed by a fast scout model and may be incomplete. '
-                    'Independently verify all affected source files, domains, and tests before deciding on edits or finishing.'
-                )
-            )
-        elif entry.resolution == 'extent_reached' and not has_accepted:
-            dispositions[entry.branch_id] = ap.Wait()
-        else:
-            dispositions[entry.branch_id] = ap.Discard()
-    return ap.Dispose(dispositions)
-
-
-def _mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
-    if entry.custom_type == 'delivered_verification':
-        return False
-    tool = entry.tool_name
-    args = entry.arguments
-    if tool == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return not is_readonly_action(tool, args) and not is_verification_entry(entry)
-    path = args.get('path')
-    return (
-        tool in ('edit', 'write')
-        and tool_succeeded(entry)
-        and isinstance(path, str)
-        and not is_scratch_write(path, workspace or '')
+    note = (
+        'The preceding read-only exploration steps were executed by a fast scout model and may be incomplete. '
+        'Independently verify all affected source files, domains, and tests before deciding on edits or finishing.'
     )
+    promotable = lambda e: e.match.verdict == ap.MatchVerdict.COMPATIBLE and not e.yielded and e.candidate.full_acceptance_eligible
+    has_winner = any(promotable(e) for e in candidates)
+    return ap.Dispose({
+        e.branch_id: ap.Promote(notification=note) if promotable(e) else (ap.Wait() if not has_winner and not e.is_finished else ap.Discard())
+        for e in candidates
+    })
 
 
 def specagent_predict(
@@ -233,45 +212,45 @@ def verify_extent(
 
 def specagent_match(
     proposal: ap.ProposalView,
+    candidate: ap.CandidateFacts,
     authority: ap.CandidateFacts,
+    candidate_results: Sequence[ap.ToolRecord],
     evidence: Any,
     authority_outcome: Any,
+    workspace: str,
+    history: ap.History = (),
+    authority_observations: Sequence[ap.ToolRecord] | None = None,
+    action_freshness: ap.ActionFreshness | None = None,
+    policy_state: ap.PolicyState | None = None,
+    policy_config: Mapping[str, Any] | None = None,
 ) -> ap.Match:
-    outcome = (evidence or {}).get('outcome', authority_outcome)
-    if outcome is None:
-        return ap.Match(ap.MatchVerdict.INDETERMINATE)
+    outcome = (evidence or {}).get('outcome', authority_outcome) if isinstance(evidence, Mapping) else authority_outcome
     label = (proposal.provenance or {}).get('label')
-    if isinstance(outcome, Mapping) and label in ('verification_pass', 'expected_test_failure'):
+    if label == 'baseline_verification':
+        return ap.Match.incompatible(salvageable_results=_baseline_salvageable(candidate_results))
+    state = policy_state if policy_state is not None else ap.PolicyState({})
+    hist_recs = _with_delivered_results(history, state, workspace)
+    fresh = action_freshness if action_freshness is not None else ap.ActionFreshness._from_raw(None)
+    safe = _salvageable_results(
+        candidate,
+        candidate_results,
+        hist_recs,
+        authority_observations,
+        fresh,
+        workspace,
+        outcome,
+        policy_config or {},
+    )
+    if isinstance(outcome, Mapping) and label == 'verification_pass':
         code = verification_outcome(authority.arguments.get('command'), outcome, compound=True)
-        if label == 'verification_pass' and code == 0:
-            return ap.Match(ap.MatchVerdict.COMPATIBLE)
-        if label == 'expected_test_failure' and code == 1:
-            return ap.Match(ap.MatchVerdict.COMPATIBLE)
-    return ap.Match(ap.MatchVerdict.INCOMPATIBLE)
+        if code == 0:
+            return ap.Match.compatible(salvageable_results=safe)
+    return ap.Match.incompatible(salvageable_results=safe)
 
 
-def _render_baseline_output(content: Any) -> str:
-    if isinstance(content, str):
-        return content
-    return '\n'.join(block.get('text', '') for block in (content or ()) if isinstance(block, Mapping))
-
-
-def _truncate_baseline_notification(text: str) -> str:
-    limit = 12000
-    if len(text) <= limit:
-        return text
-    marker = ''
-    while True:
-        remaining = limit - len(marker)
-        next_marker = f'\n... [truncated {len(text) - remaining} chars] ...\n'
-        if next_marker == marker:
-            head = remaining // 2
-            return text[:head] + marker + text[-(remaining - head):]
-        marker = next_marker
-
-
-def _deliverable_results(
-    cand: ap.DisposeCandidate,
+def _salvageable_results(
+    candidate: ap.CandidateFacts,
+    candidate_results: Sequence[ap.ToolRecord],
     history: Sequence[ap.ToolRecord],
     observations: Sequence[ap.ToolRecord] | None,
     freshness: ap.ActionFreshness,
@@ -279,7 +258,7 @@ def _deliverable_results(
     outcome: Any,
     policy_config: Mapping[str, Any],
 ) -> list[ap.DeliveredResult]:
-    actions = [entry for entry in cand.candidate_results if entry.tool_name]
+    actions = [entry for entry in candidate_results if entry.tool_name]
     if not actions:
         return []
     own_obs = list(observations or ())
@@ -304,7 +283,7 @@ def _deliverable_results(
     if freshness.available:
         readonly = [e for e in readonly if not freshness.is_tainted(e.get('action_id'))]
 
-    yielded = set(cand.candidate.yielded_action_ids)
+    yielded = set(candidate.yielded_action_ids)
     latest: dict[Any, dict[str, Any]] = {}
     for entry in readonly:
         name, args = entry['tool_name'], entry['arguments']
@@ -337,75 +316,30 @@ def _deliverable_results(
 
 def specagent_dispose(
     candidates: list[ap.DisposeCandidate],
-    history: ap.History,
     authority_outcome: Any,
-    authority_observations: Sequence[ap.ToolRecord],
-    action_freshness: ap.PerBranch[ap.ActionFreshness],
-    workspace: str,
-    policy_state: ap.PolicyState,
-    policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
-    hist_recs = _with_delivered_results(history, policy_state, workspace)
     raw: dict[str, ap.Disposition] = {}
-    promote_winner: str | None = None
-
     for cand in candidates:
         provenance = cand.proposal.provenance or {}
         if provenance.get('label') == 'baseline_verification':
-            if not cand.is_finished and cand.resolution not in ('preempted', 'extent_reached', 'task_finished'):
+            if not cand.is_finished:
                 raw[cand.branch_id] = ap.Yield()
-                continue
-            outputs = [
-                (item, item.exit_code, item.output_text)
-                for item in cand.candidate_results
-                if item.tool_name == 'bash'
-                and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
-                and (item.output_text or item.exit_code is not None)
-            ]
-            outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
-            if not outputs:
-                raw[cand.branch_id] = ap.Discard()
-                continue
-            notice = (
-                'Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
-                'so it does not reflect your edits and does not touch your workspace.\n'
-            )
-            for item, code, text in outputs:
-                notice += (
-                    f"\nCommand: {item.arguments.get('command', '')}\n"
-                    f"Exit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
-                )
-            raw[cand.branch_id] = ap.Salvage(
-                results=[ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
-            )
+            else:
+                results = list(cand.match.salvageable_results)
+                raw[cand.branch_id] = ap.Salvage(results=results) if results else ap.Discard()
             continue
 
         model = cand.proposal.model or (cand.proposal.payload.get('model') if isinstance(cand.proposal.payload, Mapping) else None)
         authority_model = authority_outcome.get('model') if isinstance(authority_outcome, Mapping) else None
         fast = model != authority_model if model else bool((provenance.get('extra') or {}).get('uses_candidate_model'))
-        if cand.resolution == 'accepted' and not fast:
-            if promote_winner is None:
-                promote_winner = cand.branch_id
-                raw[cand.branch_id] = ap.Promote()
-            else:
-                raw[cand.branch_id] = ap.Discard()
+        if (
+            cand.match.verdict == ap.MatchVerdict.COMPATIBLE
+            and not fast
+            and not cand.yielded
+            and cand.candidate.full_acceptance_eligible
+        ):
+            raw[cand.branch_id] = ap.Promote()
             continue
-        if cand.resolution in ('extent_reached', 'indeterminate') and authority_outcome is None and not cand.yielded:
-            raw[cand.branch_id] = ap.Wait()
-            continue
-        safe = _deliverable_results(
-            cand,
-            hist_recs,
-            authority_observations,
-            action_freshness[cand.branch_id],
-            workspace,
-            authority_outcome,
-            policy_config,
-        )
+        safe = list(cand.match.salvageable_results)
         raw[cand.branch_id] = ap.Salvage(results=safe) if safe else ap.Discard()
-
-    if promote_winner is not None:
-        for bid, disp in list(raw.items()):
-            if bid != promote_winner and isinstance(disp, ap.Wait):
-                raw[bid] = ap.Discard()
     return ap.Dispose(raw)

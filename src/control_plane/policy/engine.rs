@@ -159,7 +159,6 @@ impl PolicyEngine {
 fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
     match binding {
         Binding::Rebalance(RebalanceBinding::Disabled(_)) => Some(json!([])),
-        Binding::Match(MatchBinding::Indeterminate(_)) => Some(json!({"verdict": "indeterminate"})),
         Binding::Match(MatchBinding::Exact { exact }) => {
             let authority = &data["context"]["authority"];
             let candidate = &data["context"]["candidate"];
@@ -192,19 +191,34 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
         Binding::Dispose(binding) if binding.is_builtin() => {
             let mut dispositions = serde_json::Map::new();
             if let Some(candidates) = data["candidates"].as_array() {
-                let has_accepted = candidates
-                    .iter()
-                    .any(|entry| entry["resolution"].as_str() == Some("accepted"));
+                let can_promote = |entry: &Value| {
+                    entry["match"]["verdict"].as_str() == Some("compatible")
+                        && entry["yielded"].as_bool() == Some(false)
+                        && entry["candidate"]["full_acceptance_eligible"].as_bool() == Some(true)
+                        && entry
+                            .get("local_disposition")
+                            .filter(|v| !v.is_null())
+                            .is_none_or(|local| local["intent"].as_str() == Some("Promote"))
+                };
+                let can_wait = |entry: &Value| {
+                    entry["is_finished"].as_bool() == Some(false)
+                        && entry["match"]["verdict"].as_str() == Some("compatible")
+                        && entry
+                            .get("local_disposition")
+                            .filter(|v| !v.is_null())
+                            .is_none_or(|local| local["intent"].as_str() == Some("Wait"))
+                };
+                let has_promote = candidates.iter().any(can_promote);
                 let mut winner_chosen = false;
                 for entry in candidates {
                     let Some(branch_id) = entry["branch_id"].as_str() else { continue };
-                    let disposition = match entry["resolution"].as_str() {
-                        Some("accepted") if !winner_chosen => {
-                            winner_chosen = true;
-                            json!({"intent": "Promote"})
-                        }
-                        Some("extent_reached") if !has_accepted => json!({"intent": "Wait"}),
-                        _ => json!({"intent": "Discard"}),
+                    let disposition = if !winner_chosen && can_promote(entry) {
+                        winner_chosen = true;
+                        json!({"intent": "Promote"})
+                    } else if !has_promote && can_wait(entry) {
+                        json!({"intent": "Wait"})
+                    } else {
+                        json!({"intent": "Discard"})
                     };
                     dispositions.insert(branch_id.to_owned(), disposition);
                 }
@@ -387,7 +401,7 @@ def finish(task, policy_config, capabilities):
 
 
     #[test]
-    fn compile_resolves_flat_namespace_same_name_defaults_and_rejects_invalid_bindings() {
+    fn compile_resolves_flat_namespace_same_name_defaults_and_opt_in_global_dispose() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.yaml");
         let engine = PolicyEngine::default();
@@ -403,9 +417,10 @@ def custom_match(): return {"verdict": "compatible"}
 "#).unwrap();
         fs::write(dir.path().join("b.py"), r#"
 def alt_effect(): return {"mode": "block"}
+def global_dispose(candidates): return {c.branch_id: c.local_disposition.to_dict() for c in candidates}
 "#).unwrap();
 
-        // Same-name defaults across multi-file flat namespace + BuiltinImpl override + scalar shorthand + opt-in top-level effect.
+        // Same-name defaults across multi-file flat namespace + BuiltinImpl override + scalar shorthand + opt-in top-level effect & dispose.
         fs::write(&path, r#"
 version: 1
 language: python
@@ -425,8 +440,9 @@ rules:
 "#).unwrap();
         let compiled = engine.compile(&path).unwrap();
         assert!(compiled.rebalance_enabled());
-        // Opt-in top-level effect stays unbound even though def effect exists in a.py.
+        // Opt-in top-level effect and top-level dispose stay unbound even though def effect / def dispose exist in a.py!
         assert!(!compiled.effect_rules(None, Default::default()).0.custom);
+        assert!(!compiled.has_global_dispose());
         // Rule 1 binds all same-name functions automatically (including omitted effect/predict/match/dispose and flattened admit).
         assert!(compiled.effect_rules(Some("implicit_all"), Default::default()).0.custom);
         assert_eq!(compiled.before_action_extent("implicit_all", 0, crate::control_plane::gateway::agent::protocol::ActionKind::ModelInference), Some((false, true)));
@@ -434,6 +450,26 @@ rules:
         // Rule 2 BuiltinImpl overrides do not bind Python rebalance/predict/dispose; scalar shorthand resolves across b.py.
         assert!(compiled.builtin_dispose(Some("overrides")));
         assert!(compiled.effect_rules(Some("overrides"), Default::default()).0.custom);
+
+        // Explicit top-level dispose binds global_dispose cleanly.
+        fs::write(&path, r#"
+version: 1
+language: python
+files: [a.py, b.py]
+select: {max_active_candidates: 2}
+dispose: global_dispose
+rules:
+  - name: implicit_all
+    admit: {include: [{kind: tool}]}
+    extent: {max_steps: 4}
+"#).unwrap();
+        let with_global = engine.compile(&path).unwrap();
+        assert!(with_global.has_global_dispose());
+        assert!(!with_global.builtin_dispose(None));
+
+        // Legacy `match: indeterminate` is rejected.
+        fs::write(&path, "version: 1\nlanguage: python\nfiles: [a.py]\nselect: {max_active_candidates: 1}\nrules:\n  - name: r\n    admit: {include: [{kind: tool}]}\n    predict: {draft: {thinking: low}}\n    extent: {max_steps: 1}\n    match: indeterminate\n").unwrap();
+        assert!(engine.compile(&path).is_err());
 
         // Legacy per-decision `file:` and nested `admit.check:` are rejected.
         fs::write(&path, "version: 1
@@ -507,7 +543,7 @@ rules:
     }
 
     #[test]
-    fn signature_validation_and_declarative_indeterminate_match() {
+    fn signature_validation_and_declarative_exact_match_and_builtin_dispose() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("policy.yaml");
         let engine = PolicyEngine::default();
@@ -528,7 +564,7 @@ rules:
     admit: {include: [{kind: tool}], function: admit}
     predict: {draft: {thinking: low}}
     extent: {max_steps: 1}
-    match: indeterminate
+    match: {exact: tool_output}
 ").unwrap();
         let err = engine.compile(&path).unwrap_err().to_string();
         assert!(err.contains("history"), "{err}");
@@ -540,7 +576,7 @@ rules:
         let err = engine.compile(&path).unwrap_err().to_string();
         assert!(err.contains("not_a_real_param") && err.contains("not allowed"), "{err}");
 
-        // 3. Valid typed signature + WithState + declarative match: indeterminate fast path.
+        // 3. Valid typed signature + WithState + declarative exact match (missing output -> incompatible) + builtin promote_or_discard.
         fs::write(
             dir.path().join("d.py"),
             "import ascout_policy as ap
@@ -560,7 +596,7 @@ rules:
     admit: {include: [{kind: tool}], function: admit}
     predict: {function: predict}
     extent: {max_steps: 1}
-    match: indeterminate
+    match: {exact: tool_output}
 ").unwrap();
         let policy = engine.compile(&path).unwrap();
         let out = engine
@@ -571,7 +607,42 @@ rules:
         let match_out = no_python
             .evaluate(&policy, Decision::Match, Some("r"), &json!({"proposal": {}, "evidence": {}, "context": {"operation_id": "op-1", "authority": {}, "candidate": {}}}), None)
             .unwrap();
-        assert_eq!(match_out, json!({"verdict": "indeterminate"}));
+        assert_eq!(match_out, json!({"verdict": "incompatible"}));
+
+        // Builtin promote_or_discard never returns Wait for is_finished == true (e.g. extent_reached),
+        // returns Wait only for !is_finished && compatible when no Promote winner exists, and Promotes first eligible.
+        let wait_and_discard = no_python
+            .evaluate(
+                &policy,
+                Decision::Dispose,
+                Some("r"),
+                &json!({
+                    "parent_branch_id": "auth",
+                    "candidates": [
+                        {
+                            "branch_id": "in_flight_ok",
+                            "chance_id": "c1",
+                            "match": {"verdict": "compatible"},
+                            "is_finished": false,
+                            "yielded": false,
+                            "candidate": {"full_acceptance_eligible": false}
+                        },
+                        {
+                            "branch_id": "extent_stopped",
+                            "chance_id": "c1",
+                            "match": {"verdict": "compatible"},
+                            "is_finished": true,
+                            "yielded": false,
+                            "candidate": {"full_acceptance_eligible": false}
+                        }
+                    ],
+                    "context": {}
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(wait_and_discard["in_flight_ok"], json!({"intent": "Wait"}));
+        assert_eq!(wait_and_discard["extent_stopped"], json!({"intent": "Discard"}));
     }
 
     #[test]
@@ -588,11 +659,17 @@ def rebalance(active: Sequence[ap.CandidateSummary]) -> ap.WithState[list[ap.Reb
     actions = [ap.RebalanceAction(branch_id=b.branch_id, action=ap.RebalanceOp.PAUSE) for b in active]
     return ap.WithState(actions, {'paused': len(actions)})
 
+def match() -> ap.Match:
+    return ap.Match.incompatible()
+
 def dispose(
+    parent_branch_id: str,
     candidates: list[ap.DisposeCandidate],
     history: Sequence[ap.ToolRecord],
     action_writes: Mapping[str, ap.ActionWrites],
 ) -> ap.Dispose:
+    assert parent_branch_id == 'auth'
+    assert all(c.match.verdict == ap.MatchVerdict.INCOMPATIBLE for c in candidates)
     return ap.Dispose({c.branch_id: ap.Discard() for c in candidates})
 ",
         ).unwrap();
@@ -608,7 +685,7 @@ rules:
     admit: {include: [{kind: tool}]}
     predict: {draft: {thinking: low}}
     extent: {max_steps: 1}
-    match: indeterminate
+    match: match
     dispose: {function: dispose, history: {mode: transcript_tail, max_entries: 10}}
 ",
         ).unwrap();
@@ -636,8 +713,21 @@ rules:
                 Decision::Dispose,
                 Some("r"),
                 &json!({
-                    "chance_id": "c1",
-                    "candidates": [{"branch_id": "b1", "branch": {}, "resolution": "rejected", "candidate": {}, "proposal": {}, "candidate_results": [], "action_writes": {"mounts": {}, "by_action": [], "truncated": false}}],
+                    "parent_branch_id": "auth",
+                    "candidates": [{
+                        "branch_id": "b1",
+                        "chance_id": "c1",
+                        "rule_name": "r",
+                        "operation_id": "op-1",
+                        "match": {"verdict": "incompatible"},
+                        "is_finished": true,
+                        "yielded": false,
+                        "candidate": {},
+                        "proposal": {},
+                        "candidate_results": [],
+                        "usage": {},
+                        "action_writes": {"mounts": {}, "by_action": [], "truncated": false}
+                    }],
                     "context": {"history": []}
                 }),
                 None,

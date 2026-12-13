@@ -1062,26 +1062,36 @@ impl BranchProgress {
         write_paths: &BTreeSet<String>,
         writes_truncated: bool,
     ) -> Vec<String> {
-        let Some(reads) = self.action_reads.as_deref() else {
-            return Vec::new();
-        };
         if write_paths.is_empty() && !writes_truncated {
             return Vec::new();
         }
-        reads
-            .0
-            .by_action
-            .iter()
-            .filter(|rec| {
-                writes_truncated
+        let mut conflicted = BTreeSet::new();
+        if let Some(reads) = self.action_reads.as_deref() {
+            for rec in &reads.0.by_action {
+                if writes_truncated
                     || rec.truncated
                     || rec.mounts.values().any(|bucket| {
                         super::conflict::paths_overlap(&bucket.paths, write_paths)
                             || super::conflict::dir_listings_overlap(&bucket.dir_listings, write_paths)
                     })
-            })
-            .map(|rec| rec.action_id.clone())
-            .collect()
+                {
+                    conflicted.insert(rec.action_id.clone());
+                }
+            }
+        }
+        if let Some(writes) = self.action_writes.as_deref() {
+            for rec in &writes.0.by_action {
+                if writes_truncated
+                    || rec.truncated
+                    || rec.mounts.values().any(|bucket| {
+                        super::conflict::paths_overlap(&bucket.paths, write_paths)
+                    })
+                {
+                    conflicted.insert(rec.action_id.clone());
+                }
+            }
+        }
+        conflicted.into_iter().collect()
     }
 
     pub(crate) fn deferred_reuse(

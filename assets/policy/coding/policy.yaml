@@ -22,6 +22,8 @@ rebalance:
   policy_config:
     max_active_candidates: 6
     preempt_failed_tools: 2
+dispose:
+  function: global_dispose
 rules:
   - name: baseline_verification
     admit:
@@ -45,11 +47,10 @@ rules:
     extent:
       function: baseline_extent
       max_steps: 4
-    match: indeterminate
+    match:
+      function: baseline_match
     dispose:
       function: baseline_dispose
-      policy_config:
-        max_batch_chars: 24000
   - name: model_explore
     admit:
       include: [{kind: model_inference, max_depth: 1}]
@@ -71,10 +72,11 @@ rules:
     match:
       function: match_proposal
       outcome: tool_output
-    dispose:
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
+    dispose:
+      function: dispose
   - name: bash_verification
     admit:
       include: [{kind: tool, name: bash, max_depth: 1}]
@@ -95,7 +97,8 @@ rules:
     match:
       function: match_proposal
       outcome: tool_output
-    dispose:
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
+    dispose:
+      function: dispose

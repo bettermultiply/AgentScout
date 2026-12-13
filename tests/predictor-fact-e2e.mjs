@@ -41,10 +41,10 @@ for(const mode of ['single','advanced','full','part', ...(process.env.ASCOUT_TES
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     out = {}
     for c in candidates:
-        if c.resolution in ('indeterminate', 'error', 'extent_reached'):
-            out[c.branch_id] = ap.Wait()
-        elif c.resolution == 'accepted':
+        if c.match.verdict == ap.MatchVerdict.COMPATIBLE and not c.yielded and c.candidate.full_acceptance_eligible:
             out[c.branch_id] = ap.Promote()
+        elif not c.is_finished and (c.match.details or {}).get('waiting'):
+            out[c.branch_id] = ap.Wait()
         else:
             out[c.branch_id] = ap.Discard()
     return ap.Dispose(out)
@@ -54,8 +54,8 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
                 'def match_proposal(proposal: ap.ProposalView, candidate: ap.CandidateFacts, candidate_results: list[ap.ToolRecord], operation_id: str, evidence: Any, policy_config: dict[str, Any]) -> ap.Match:',
             );
             source = source.replace(
-                '    if evidence is None:\n        return ap.Match.indeterminate()',
-                '    if not evidence:\n        return ap.Match.compatible() if operation_id == "first-tool" and proposal.payload == "moved" else ap.Match.incompatible()',
+                '    if evidence is None:\n        return ap.Match.incompatible()',
+                '    if not evidence:\n        return ap.Match.compatible(salvageable_results=[ap.DeliveredResult(id=r.action_id, notification="ok") for r in candidate_results if r.action_id]) if operation_id == "first-tool" and proposal.payload == "moved" else ap.Match.incompatible()',
             );
             if (mode==='part' || mode==='full') {
                 source += `
@@ -68,7 +68,7 @@ def effect(effect: ap.EffectAction) -> ap.Effect:
                     '    if not evidence:',
                     `    if operation_id == 'first-tool' and proposal.payload == 'moved':
         done = any(r.action_id == 'part-report' for r in candidate_results)
-        return ap.Match.compatible() if done else ap.Match.indeterminate()
+        return ap.Match.compatible(salvageable_results=[ap.DeliveredResult(id=r.action_id, notification="moved") for r in candidate_results if r.action_id]) if done else ap.Match.incompatible({'waiting': True})
     if not evidence:`,
                 );
                 if (mode==='part') source = source.replace(
@@ -87,22 +87,25 @@ def predict(chance: ap.ChanceInfo) -> ap.PredictBatch:
     payload = 'nested guess' if chance.tool_name == 'read' else 'moved'
     return ap.PredictBatch([ap.Proposal(payload=payload)])
 
-def match_proposal(candidate: ap.CandidateFacts, operation_id: str) -> ap.Match:
+def match_proposal(candidate: ap.CandidateFacts, candidate_results: list[ap.ToolRecord], operation_id: str) -> ap.Match:
     idx = (candidate.branch.execution_position or {}).get('transcript_index', 0)
+    salvage = [ap.DeliveredResult(id=r.action_id, notification='nested part delivered') for r in candidate_results if r.action_id]
     if operation_id == 'first-tool':
         if idx < 7:
-            return ap.Match.indeterminate()
-        return ap.Match.${outerAccepts ? 'compatible' : 'incompatible'}()
+            return ap.Match.incompatible({'waiting': True})
+        return ap.Match.${outerAccepts ? 'compatible' : 'incompatible'}(salvageable_results=salvage)
     if idx < 9:
-        return ap.Match.indeterminate()
-    return ap.Match.compatible()
+        return ap.Match.incompatible({'waiting': True})
+    return ap.Match.compatible(salvageable_results=salvage)
 
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     out = {}
     for c in candidates:
-        if c.resolution != 'accepted':
+        if not c.is_finished and (c.match.details or {}).get('waiting'):
+            out[c.branch_id] = ap.Wait()
+        elif c.match.verdict != ap.MatchVerdict.COMPATIBLE:
             out[c.branch_id] = ap.Discard()
-        elif c.branch.operation_id != 'first-tool' and ${innerFull ? 'False' : 'True'}:
+        elif c.operation_id != 'first-tool' and ${innerFull ? 'False' : 'True'}:
             directory = next(r.output_text.strip() for r in c.candidate_results if r.action_id == 'inner-write')
             out[c.branch_id] = ap.Salvage(results=[ap.DeliveredResult(id='inner-write', files=[directory + '/nested-report.txt'], notification='nested part delivered')])
         else:
@@ -113,7 +116,7 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             if(selective) {
                 source = source.replace(
                     '    if not evidence:',
-                    `    if (candidate.branch.execution_position or {}).get("transcript_index", 0) < 8:\n        return ap.Match.indeterminate()\n    if not evidence:`,
+                    `    if (candidate.branch.execution_position or {}).get("transcript_index", 0) < 8:\n        return ap.Match.incompatible({'waiting': True})\n    if not evidence:`,
                 );
                 source = source.replace(
                     'out[c.branch_id] = ap.Promote()',

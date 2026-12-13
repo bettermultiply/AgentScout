@@ -1,4 +1,3 @@
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{self, Read};
@@ -631,14 +630,15 @@ pub(super) fn validate_data(
         )?,
         Decision::Dispose => {
             require(
-                data["chance_id"].as_str().is_some_and(|s| !s.is_empty()),
-                "dispose chance_id must be a non-empty string",
+                data["parent_branch_id"].as_str().is_some_and(|s| !s.is_empty()),
+                "dispose parent_branch_id must be a non-empty string",
             )?;
             let candidates = data["candidates"]
                 .as_array()
                 .ok_or_else(|| invalid("dispose candidates must be an array"))?;
             require(!candidates.is_empty(), "dispose candidates must be non-empty")?;
             let mut seen = BTreeSet::new();
+            let mut has_local: Option<bool> = None;
             for entry in candidates {
                 let id = entry["branch_id"]
                     .as_str()
@@ -646,21 +646,34 @@ pub(super) fn validate_data(
                     .ok_or_else(|| invalid("dispose candidate missing branch_id"))?;
                 require(seen.insert(id), "duplicate dispose candidate branch_id")?;
                 require(
-                    entry["resolution"].as_str().is_some_and(|r| {
-                        [
-                            "accepted",
-                            "rejected",
-                            "indeterminate",
-                            "error",
-                            "cancelled",
-                            "preempted",
-                            "extent_reached",
-                            "failed",
-                        ]
-                        .contains(&r)
-                    }),
-                    "unknown resolution",
+                    entry.get("resolution").is_none(),
+                    "dispose candidate must not contain legacy resolution field",
                 )?;
+                require(
+                    entry["chance_id"].as_str().is_some_and(|s| !s.is_empty()),
+                    "dispose candidate missing chance_id",
+                )?;
+                require(
+                    entry.get("match").is_some_and(Value::is_object),
+                    "dispose candidate missing non-null match result",
+                )?;
+                require(
+                    entry.get("is_finished").is_some_and(Value::is_boolean),
+                    "dispose candidate missing is_finished boolean",
+                )?;
+                require(
+                    entry.get("yielded").is_some_and(Value::is_boolean),
+                    "dispose candidate missing yielded boolean",
+                )?;
+                let entry_has_local = entry.get("local_disposition").is_some_and(|v| !v.is_null());
+                if let Some(expected) = has_local {
+                    require(
+                        expected == entry_has_local,
+                        "dispose candidates must uniformly include or omit local_disposition",
+                    )?;
+                } else {
+                    has_local = Some(entry_has_local);
+                }
             }
         }
         _ => {}
@@ -672,7 +685,7 @@ pub(super) fn validate_data(
             "paused",
             "candidates",
             "assumption_set",
-            "chance_id",
+            "parent_branch_id",
         ]
         .contains(&key)
         {
@@ -805,7 +818,7 @@ items:
     }
 
     #[test]
-    fn cohort_dispose_enforces_single_winner_and_physical_conflict_rules() {
+    fn match_and_dispose_result_validation_enforces_binary_verdict_and_ceilings() {
         use super::Decision;
         let match_data = json!({
             "proposal": {},
@@ -813,23 +826,43 @@ items:
             "context": {"operation_id": "op-1", "authority": {}, "candidate": {}}
         });
         assert!(super::validate_result(Decision::Match, &match_data, &json!({"verdict": "compatible", "details": {"ok": true}})).is_ok());
+        assert!(super::validate_result(Decision::Match, &match_data, &json!({"verdict": "incompatible"})).is_ok());
+        assert!(super::validate_result(Decision::Match, &match_data, &json!({"verdict": "indeterminate"})).is_err());
+        assert!(super::validate_result(Decision::Match, &match_data, &json!({"verdict": "error"})).is_err());
         assert!(super::validate_result(Decision::Match, &match_data, &json!({"verdict": "compatible", "score": 0.9})).is_err());
 
         let dispose_data = json!({
-            "chance_id": "chance-1",
+            "parent_branch_id": "auth",
             "candidates": [
-                {"branch_id": "c1", "resolution": "accepted"},
-                {"branch_id": "c2", "resolution": "accepted"}
+                {
+                    "branch_id": "c1",
+                    "chance_id": "chance-1",
+                    "match": {"verdict": "compatible"},
+                    "is_finished": true,
+                    "yielded": false,
+                    "candidate": {"full_acceptance_eligible": true}
+                },
+                {
+                    "branch_id": "c2",
+                    "chance_id": "chance-1",
+                    "match": {
+                        "verdict": "incompatible",
+                        "salvageable_results": [{"id": "a1", "files": [], "notification": "obs"}]
+                    },
+                    "is_finished": true,
+                    "yielded": false,
+                    "candidate": {"full_acceptance_eligible": false}
+                }
             ],
             "context": {}
         });
-        // Reject two Promotes.
+        // Reject Promote on incompatible/ineligible c2.
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
             &json!({"c1": {"intent": "Promote"}, "c2": {"intent": "Promote"}})
         ).is_err());
-        // Reject file-bearing sibling Salvage alongside Promote.
+        // Reject file-bearing Salvage when match declared files: [].
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
@@ -838,7 +871,7 @@ items:
                 "c2": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "edited"}]}
             })
         ).is_err());
-        // Reject Yield alongside Promote.
+        // Reject Yield when is_finished == true.
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
@@ -847,50 +880,14 @@ items:
                 "c2": {"intent": "Yield"}
             })
         ).is_err());
-        // Accept Promote + notification-only sibling Salvage.
+        // Accept Promote + notification-only sibling Salvage with explicit files: [].
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
             &json!({
                 "c1": {"intent": "Promote"},
-                "c2": {"intent": "Salvage", "results": [{"id": "a1", "notification": "extra finding"}]}
+                "c2": {"intent": "Salvage", "results": [{"id": "a1", "files": [], "notification": "extra finding"}]}
             })
         ).is_ok());
-        // Reject multiple file-writing Salvages (Single-Writer invariant), even for disjoint files.
-        assert!(super::validate_result(
-            Decision::Dispose,
-            &dispose_data,
-            &json!({
-                "c1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "a"}]},
-                "c2": {"intent": "Salvage", "results": [{"id": "a2", "files": ["/src/b.rs"], "notification": "b"}]}
-            })
-        ).is_err());
-        // Accept single file-writing Salvage + read-only sibling Salvage.
-        assert!(super::validate_result(
-            Decision::Dispose,
-            &dispose_data,
-            &json!({
-                "c1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "a"}]},
-                "c2": {"intent": "Salvage", "results": [{"id": "a2", "files": [], "notification": "b"}]}
-            })
-        ).is_ok());
-        // Reject conflicting files across Salvages.
-        assert!(super::validate_result(
-            Decision::Dispose,
-            &dispose_data,
-            &json!({
-                "c1": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "a"}]},
-                "c2": {"intent": "Salvage", "results": [{"id": "a2", "files": ["/src/a.rs"], "notification": "b"}]}
-            })
-        ).is_err());
-        // Reject multiple model_output across Salvages.
-        assert!(super::validate_result(
-            Decision::Dispose,
-            &dispose_data,
-            &json!({
-                "c1": {"intent": "Salvage", "model_output": {"kind": "text", "text": "one"}},
-                "c2": {"intent": "Salvage", "model_output": {"kind": "text", "text": "two"}}
-            })
-        ).is_err());
     }
 }

@@ -132,6 +132,27 @@ impl SpeculativeTree {
             .collect()
     }
 
+    pub fn active_candidates(&self) -> Vec<String> {
+        self.branches
+            .values()
+            .filter(|branch| branch.is_pending_candidate() && !branch.preempted)
+            .map(|branch| branch.branch_id.clone())
+            .collect()
+    }
+
+    pub fn parent_is_in_flight(&self, parent_id: &str) -> bool {
+        self.branches.get(parent_id).is_some_and(|parent| {
+            parent
+                .active_actions
+                .values()
+                .any(|action| action.started_at_ms.is_some())
+        }) || self.chances.values().any(|chance| {
+            chance.parent_branch_id == parent_id
+                && chance.authority == AuthorityState::Fetching
+                && !chance.stage.is_terminal()
+        })
+    }
+
     pub fn candidate_outcome(&self, candidate: &str) -> Option<&Value> {
         let chance = self
             .chances
@@ -154,23 +175,47 @@ impl SpeculativeTree {
         if !branch.is_pending_candidate() || self.acceptance_busy() {
             return false;
         }
+        let Some(parent) = self.chance_parent(branch) else {
+            return false;
+        };
+        if self.parent_is_in_flight(parent) {
+            return false;
+        }
         if branch.yielded {
-            return self.cross_boundary_tool_reuse_due(branch) || (branch.is_decidable()
-                || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
-                && (self.task_finishing()
-                    || self.chance_parent(branch).is_some_and(|parent| {
-                        self.pending_model_admission
+            return (branch.preempted && branch.is_decidable())
+                || self.cross_boundary_tool_reuse_due(branch)
+                || (branch.is_decidable()
+                    || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
+                    && (self.task_finishing()
+                        || self
+                            .pending_model_admission
                             .as_ref()
                             .is_some_and(|(owner, ..)| owner == parent)
-                    }))
-                && self.yield_pending(candidate);
+                        || matches!(
+                            branch.status,
+                            BranchStatus::Blocked(
+                                BlockedReason::ExtentReached
+                                    | BlockedReason::EffectGate
+                                    | BlockedReason::EffectWriteHeld
+                            )
+                        )
+                        || (branch.status == BranchStatus::Finished
+                            && !branch.execution_state.turn_active))
+                    && self.yield_pending(candidate);
+        }
+        if branch.preempted {
+            return branch.is_decidable();
         }
         let outcome = self.candidate_outcome(candidate);
         let proposal = self.branch_proposal(candidate);
         let needs_model_result = proposal.is_some_and(|proposal| proposal.payload.is_none());
         if needs_model_result
-            && self.candidate_model_fact(candidate).is_none()
-            && !outcome.and_then(|result| result["tool_calls"].as_array()).is_some_and(|calls| !calls.is_empty())
+            && branch.action_facts.is_empty()
+            && !self.yield_candidate_stopped(branch)
+            && !self.task_finishing()
+            && !outcome
+                .and_then(|result| result["tool_calls"].as_array())
+                .is_some_and(|calls| !calls.is_empty())
         {
             return false;
         }
@@ -185,9 +230,16 @@ impl SpeculativeTree {
                 // A held draft can keep exploring after its first model result
                 // marks it Finished. Wait for its execution to stop before
                 // asking Policy to settle it without an authority outcome.
-                && (!needs_model_result || matches!(branch.status,
-                    BranchStatus::Blocked(BlockedReason::ExtentReached | BlockedReason::EffectGate | BlockedReason::EffectWriteHeld))
-                    || branch.status == BranchStatus::Finished && !branch.execution_state.turn_active)
+                && (!needs_model_result
+                    || matches!(
+                        branch.status,
+                        BranchStatus::Blocked(
+                            BlockedReason::ExtentReached
+                                | BlockedReason::EffectGate
+                                | BlockedReason::EffectWriteHeld
+                        )
+                    )
+                    || (branch.status == BranchStatus::Finished && !branch.execution_state.turn_active))
                 && !self.work_operations().any(|work| {
                     matches!(work,
                     ControlOperation::Launch(tool)
@@ -247,7 +299,7 @@ impl SpeculativeTree {
             .or_else(|| {
                 // A speculative-first operation can be validated by Policy before
                 // it starts. The original Agent call must still be held.
-                if chance.authority != AuthorityState::NotRequested {
+                if !matches!(chance.authority, AuthorityState::NotRequested | AuthorityState::Arrived) {
                     return None;
                 }
                 chance.wait.map(|wait| wait.requested_at)
@@ -341,7 +393,8 @@ impl SpeculativeTree {
 
     pub(super) fn cross_boundary_tool_reuse_due(&self, candidate: &BranchRecord) -> bool {
         let Some(pending) = self.pending_tool_reuse.as_ref() else { return false };
-        candidate.is_pending_candidate()
+        !self.parent_is_in_flight(&pending.parent_branch_id)
+            && candidate.is_pending_candidate()
             && candidate.is_decidable()
             && candidate.yielded
             && !pending.evaluated_candidates.contains(&candidate.branch_id)

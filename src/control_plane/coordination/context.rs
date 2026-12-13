@@ -705,7 +705,7 @@ pub(super) fn extract_candidate_results(
 }
 
 pub(super) fn extract_scheduling(tree: &SpeculativeTree) -> Value {
-    let active = tree.pending_candidates();
+    let active = tree.active_candidates();
     let blocked = active
         .iter()
         .filter(|id| matches!(tree.branches[*id].status, BranchStatus::Blocked(_)))

@@ -322,7 +322,6 @@ impl SpeculativeTree {
 
     fn handle_branch_resumed(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         let branch = self.branch_mut(branch_id)?;
-        branch.extent_disposed = false;
         if matches!(
             branch.status,
             BranchStatus::Running

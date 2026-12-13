@@ -105,7 +105,7 @@ def match_result(
     # The second proposal is ready to accept after the candidate's next
     # inference sees its write result. Use reported progress as evidence.
     if actual == 'actual-2' and len(candidate.usage or ()) < 3:
-        return ap.Match.indeterminate()
+        return ap.Match.incompatible({'waiting_progress': True})
     assert complete(capabilities, 'match:' + actual) == 'ok'
     return ap.Match.compatible() if actual == 'actual-2' else ap.Match.incompatible()
 
@@ -115,10 +115,10 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         for result in entry.candidate_results:
             if result.tool_name == 'read':
                 assert result.arguments['path'] == 'input.txt' and 'details' in (result.result or {})
-        if entry.resolution == 'accepted':
+        if entry.match.verdict == ap.MatchVerdict.COMPATIBLE and not entry.yielded and entry.candidate.full_acceptance_eligible:
             assert any(result.tool_name == 'write' for result in entry.candidate_results)
             out[entry.branch_id] = ap.Promote(notification='Verified the candidate file write.')
-        elif entry.resolution == 'indeterminate':
+        elif not entry.is_finished and (entry.match.details or {}).get('waiting_progress'):
             out[entry.branch_id] = ap.Wait()
         else:
             out[entry.branch_id] = ap.Discard()

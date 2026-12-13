@@ -68,6 +68,7 @@ def extent(semantic_facts: ap.SemanticFacts) -> ap.Extent:
 
 def match(
     proposal: ap.ProposalView,
+    candidate: ap.CandidateFacts,
     authority: ap.CandidateFacts,
     authority_outcome: Any,
     candidate_results: Sequence[ap.ToolRecord],
@@ -77,8 +78,6 @@ def match(
     workspace: str,
     policy_config: Mapping[str, Any],
 ) -> ap.Match:
-    if authority_outcome is None:
-        return ap.Match.indeterminate()
     if not isinstance(authority_outcome, Mapping):
         return ap.Match.incompatible()
 
@@ -90,28 +89,28 @@ def match(
         salvageable = collect_readonly_salvage(
             candidate_results=candidate_results,
             history=history,
+            candidate=candidate,
             authority_observations=authority_observations,
             action_freshness=action_freshness,
             workspace=workspace,
             config=policy_config,
         )
-        return ap.Match.compatible(salvageable_results=salvageable)
+        return ap.Match.incompatible(salvageable_results=salvageable)
 
     return ap.Match.incompatible()
 
 
-def dispose(candidates: list[ap.DisposeCandidate], authority_outcome: Any) -> ap.Dispose:
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     dispositions: dict[str, ap.Disposition] = {}
-    promoted = False
     for cand in candidates:
-        if cand.resolution in ('extent_reached', 'indeterminate') and authority_outcome is None:
-            dispositions[cand.branch_id] = ap.Wait()
-        elif cand.proposal.label == 'verification_pass' and cand.resolution == 'accepted' and not promoted:
-            promoted = True
+        if (
+            cand.match.verdict == ap.MatchVerdict.COMPATIBLE
+            and not cand.yielded
+            and cand.candidate.full_acceptance_eligible
+        ):
             dispositions[cand.branch_id] = ap.Promote()
-        elif cand.proposal.label == 'expected_test_failure' and cand.resolution == 'accepted':
-            results = cand.match.salvageable_results if cand.match is not None else ()
-            dispositions[cand.branch_id] = ap.Salvage(results=results) if results else ap.Discard()
+        elif cand.match.salvageable_results:
+            dispositions[cand.branch_id] = ap.Salvage(results=list(cand.match.salvageable_results))
         else:
             dispositions[cand.branch_id] = ap.Discard()
     return ap.Dispose(dispositions)

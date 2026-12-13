@@ -129,17 +129,12 @@ class EffectMode(str, Enum):
 class MatchVerdict(str, Enum):
     COMPATIBLE = 'compatible'
     INCOMPATIBLE = 'incompatible'
-    INDETERMINATE = 'indeterminate'
-    ERROR = 'error'
 
 
 class RebalanceOp(str, Enum):
     PAUSE = 'pause'
     RESUME = 'resume'
     PREEMPT = 'preempt'
-
-
-
 
 
 class PolicyState(Mapping[str, Any]):
@@ -1020,9 +1015,11 @@ class MatchResult:
         return self.verdict == MatchVerdict.COMPATIBLE
 
     @classmethod
-    def _from_raw(cls, raw: Any) -> MatchResult | None:
-        if raw is None or isinstance(raw, MatchResult):
+    def _from_raw(cls, raw: Any) -> MatchResult:
+        if isinstance(raw, MatchResult):
             return raw
+        if not isinstance(raw, Mapping):
+            return cls(verdict=MatchVerdict.INCOMPATIBLE)
         reusable = tuple(
             ToolReuse(
                 source_action_id=str(item['source_action_id']),
@@ -1041,7 +1038,7 @@ class MatchResult:
             for item in (raw.get('salvageable_results') or ())
         )
         return cls(
-            verdict=_enum_opt(MatchVerdict, raw.get('verdict') or 'indeterminate'),
+            verdict=_enum_opt(MatchVerdict, raw.get('verdict') or 'incompatible'),
             reusable_tools=reusable,
             salvageable_results=salvageable,
             details=_freeze_map(raw.get('details')) if raw.get('details') is not None else None,
@@ -1066,6 +1063,7 @@ class CandidateFacts:
     tool_calls: tuple[Mapping[str, Any], ...]
     pairing: Mapping[str, Any]
     full_acceptance_eligible: bool = False
+    model_output_eligible: bool = False
     reattached: bool = False
     tool_reuse_eligible: bool = False
     round_boundary: bool = False
@@ -1094,6 +1092,7 @@ class CandidateFacts:
             tool_calls=tuple(raw.get('tool_calls') or ()),
             pairing=_freeze_map(raw.get('pairing')),
             full_acceptance_eligible=bool(raw.get('full_acceptance_eligible', False)),
+            model_output_eligible=bool(raw.get('model_output_eligible', False)),
             reattached=bool(raw.get('reattached', False)),
             tool_reuse_eligible=bool(raw.get('tool_reuse_eligible', False)),
             round_boundary=bool(raw.get('round_boundary', False)),
@@ -1102,19 +1101,74 @@ class CandidateFacts:
         )
 
 
+def _disposition_from_raw(raw: Any) -> Disposition | None:
+    if raw is None:
+        return None
+    if isinstance(raw, (Promote, Salvage, Yield, Discard, Wait)):
+        return raw
+    if not isinstance(raw, Mapping):
+        return None
+    intent = raw.get('intent')
+    if intent == 'Promote':
+        return Promote(notification=raw.get('notification'))
+    if intent == 'Discard':
+        return Discard()
+    if intent == 'Wait':
+        return Wait()
+    results = tuple(
+        DeliveredResult(
+            id=str(item['id']),
+            notification=str(item['notification']),
+            files=tuple(item['files']) if 'files' in item and item['files'] is not None else None,
+        )
+        for item in (raw.get('results') or ())
+    )
+    reuses = (
+        tuple(
+            ToolReuse(
+                source_action_id=str(item['source_action_id']),
+                target_action_id=str(item['target_action_id']),
+                arguments=_freeze_map(item['arguments']) if item.get('arguments') is not None else None,
+                output_position=item.get('output_position'),
+            )
+            for item in raw['reuse_tool_result']
+        )
+        if raw.get('reuse_tool_result') is not None
+        else None
+    )
+    if intent == 'Yield':
+        return Yield(results=results, reuse_tool_result=reuses)
+    if intent == 'Salvage':
+        mo_raw = raw.get('model_output')
+        model_output: ModelOutput | None = None
+        if isinstance(mo_raw, Mapping):
+            kind = str(mo_raw.get('kind') or '')
+            if kind == 'tool_calls':
+                model_output = ModelOutput(
+                    kind='tool_calls',
+                    tool_calls=tuple(_freeze_map(c) for c in (mo_raw.get('tool_calls') or ())),
+                )
+            elif kind == 'text':
+                model_output = ModelOutput(kind='text', text=str(mo_raw.get('text') or ''))
+        return Salvage(results=results, reuse_tool_result=reuses, model_output=model_output)
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class DisposeCandidate:
     branch_id: str
+    chance_id: str
+    rule_name: str | None
     operation_id: str
     proposal: ProposalView
-    resolution: str
-    match: MatchResult | None
-    yielded: bool
+    match: MatchResult
     is_finished: bool
+    yielded: bool
     candidate: CandidateFacts
     candidate_results: Sequence[ToolRecord]
     usage: Mapping[str, Any]
     action_writer_conflicts: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAP)
+    local_disposition: Disposition | None = None
 
     def conflicts_with_writer(self, action_id: str, writer_branch_id: str | None) -> bool:
         if not writer_branch_id:
@@ -1133,16 +1187,18 @@ class DisposeCandidate:
         )
         return cls(
             branch_id=str(raw['branch_id']),
+            chance_id=str(raw.get('chance_id') or ''),
+            rule_name=raw.get('rule_name'),
             operation_id=str(raw.get('operation_id') or ''),
             proposal=ProposalView._from_raw(raw.get('proposal')),
-            resolution=str(raw.get('resolution') or ''),
             match=MatchResult._from_raw(raw.get('match')),
-            yielded=bool(raw.get('yielded', False)),
             is_finished=bool(raw.get('is_finished', False)),
+            yielded=bool(raw.get('yielded', False)),
             candidate=CandidateFacts._from_raw(raw.get('candidate')),
             candidate_results=_LazySeq(raw.get('candidate_results') or (), ToolRecord._from_raw),
             usage=_freeze_map(raw.get('usage')),
             action_writer_conflicts=conflicts,
+            local_disposition=_disposition_from_raw(raw.get('local_disposition')),
         )
 
 
@@ -1386,25 +1442,6 @@ class Match:
             salvageable_results=salvageable_results,
             details=details,
         )
-
-    @classmethod
-    def indeterminate(
-        cls,
-        details: Mapping[str, Any] | None = None,
-        *,
-        reusable_tools: Sequence[ToolReuse] = (),
-        salvageable_results: Sequence[DeliveredResult] = (),
-    ) -> Match:
-        return cls(
-            MatchVerdict.INDETERMINATE,
-            reusable_tools=reusable_tools,
-            salvageable_results=salvageable_results,
-            details=details,
-        )
-
-    @classmethod
-    def error(cls, details: Mapping[str, Any] | None = None) -> Match:
-        return cls(MatchVerdict.ERROR, details=details)
 
 
 @dataclass(frozen=True, slots=True)

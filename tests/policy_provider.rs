@@ -107,25 +107,30 @@ def blocked_predict(capabilities: ap.Capabilities | None) -> ap.Abstain:
             "authority": {},
             "candidate": {"speculation_kind": "model_inference"},
             "authority_outcome": {},
+            "authority_observations": [],
+            "history": [],
+            "action_freshness": {},
+            "policy_state": {},
             "candidate_results": [],
             "workspace": "/tmp",
         },
     });
     let dispose = json!({
-        "chance_id": "c1",
+        "parent_branch_id": "authority",
         "candidates": [{
             "branch_id": "b1",
-            "branch": {},
-            "resolution": "accepted",
-            "candidate": {},
+            "chance_id": "c1",
+            "operation_id": "op",
+            "match": {"verdict": "compatible"},
+            "is_finished": false,
+            "yielded": false,
+            "candidate": {"full_acceptance_eligible": true},
             "proposal": {},
             "candidate_results": [],
-            "action_freshness": {},
+            "usage": {},
         }],
         "context": {
             "authority_outcome": {},
-            "authority_observations": [],
-            "history": [],
             "workspace": "/tmp",
             "policy_state": {},
         },
@@ -150,7 +155,7 @@ def blocked_predict(capabilities: ap.Capabilities | None) -> ap.Abstain:
             engine
                 .evaluate(policy, Decision::Match, Some("model_explore"), &match_data, None)
                 .unwrap()["verdict"],
-            "indeterminate"
+            "incompatible"
         );
         assert_eq!(
             engine
