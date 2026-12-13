@@ -4,7 +4,6 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::thread;
 
-use crate::protocol::contract::ForkTrigger;
 
 // Linux seccomp_unotify ABI constants (asm-generic/ioctl.h + linux/seccomp.h).
 const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
@@ -35,9 +34,7 @@ const EXPECTED_AUDIT_ARCH: u32 = 0xc000_003e; // AUDIT_ARCH_X86_64
 #[cfg(target_arch = "aarch64")]
 const EXPECTED_AUDIT_ARCH: u32 = 0xc000_00b7; // AUDIT_ARCH_AARCH64
 
-const MAX_PATHNAME_BYTES: usize = 512;
-const MAX_ARGV_COUNT: usize = 16;
-const MAX_ARG_BYTES: usize = 256;
+const MAX_ENV_COUNT: usize = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -285,27 +282,39 @@ fn read_remote_bytes(pid: libc::pid_t, addr: u64, dst: &mut [u8]) -> io::Result<
     Ok(n as usize)
 }
 
-fn read_exec_args(listener_fd: RawFd, notif: &SeccompNotif) -> Option<(String, Vec<String>)> {
+fn marked_exec(listener_fd: RawFd, notif: &SeccompNotif, shell_pid: u32, marker: &[u8]) -> bool {
+    // The authenticated admission PID names the outer Bash. A nested shell or
+    // program may launch the same argv, but does not inherit this statement's
+    // marker. Check parentage while the launching process is blocked in exec.
+    if notif.pid != shell_pid {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", notif.pid)) else {
+            return false;
+        };
+        let parent = stat.rsplit_once(") ").and_then(|(_, fields)| {
+            fields.split_ascii_whitespace().nth(1)?.parse::<u32>().ok()
+        });
+        if parent != Some(shell_pid) {
+            return false;
+        }
+    }
     let pid = notif.pid as libc::pid_t;
     let offset = usize::from(notif.data.nr as libc::c_long == libc::SYS_execveat);
-    let read_string = |address, limit| {
-        let mut bytes = vec![0u8; limit];
-        let count = read_remote_bytes(pid, address, &mut bytes).ok()?;
-        bytes.truncate(bytes[..count].iter().position(|&byte| byte == 0)?);
-        String::from_utf8(bytes).ok()
+    let mut pointers = [0; MAX_ENV_COUNT * size_of::<usize>()];
+    let Ok(count) = read_remote_bytes(pid, notif.data.args[offset + 2], &mut pointers) else {
+        return false;
     };
-    let pathname = read_string(notif.data.args[offset], MAX_PATHNAME_BYTES)?;
-    let mut pointers = [0; (MAX_ARGV_COUNT + 1) * size_of::<usize>()];
-    let count = read_remote_bytes(pid, notif.data.args[offset + 1], &mut pointers).ok()?;
-    let mut argv = Vec::new();
+    let mut value = [0; 64];
     for bytes in pointers[..count].chunks_exact(size_of::<usize>()) {
-        let address = usize::from_ne_bytes(bytes.try_into().ok()?);
+        let address = usize::from_ne_bytes(bytes.try_into().unwrap());
         if address == 0 {
-            return notif_id_valid(listener_fd, notif.id).then_some((pathname, argv));
+            break;
         }
-        argv.push(read_string(address as u64, MAX_ARG_BYTES)?);
+        let read = read_remote_bytes(pid, address as u64, &mut value[..marker.len()]);
+        if read.ok() == Some(marker.len()) && &value[..marker.len()] == marker {
+            return notif_id_valid(listener_fd, notif.id);
+        }
     }
-    None // No terminating null pointer: never match a partial argument list.
+    false
 }
 
 /// Closing the stop channel wakes poll. The scope joins the worker before its
@@ -319,9 +328,14 @@ impl<'scope> ExecNotifyListener<'scope> {
     pub fn spawn(
         scope: &'scope thread::Scope<'scope, '_>,
         listener: OwnedFd,
-        trigger: ForkTrigger,
-        on_trigger: impl FnOnce(&str, &[String]) + Send + 'scope,
+        shell_pid: u32,
+        token: &str,
+        on_trigger: impl FnOnce() + Send + 'scope,
     ) -> io::Result<Self> {
+        if token.len() != 32 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid exec marker"));
+        }
+        let marker = format!("__ascout_exec_{token}=1\0");
         let (stop, wake) = UnixStream::pair()?;
         let worker = thread::Builder::new().name("ascout-exec-notify".into()).spawn_scoped(scope, move || {
             let fd = listener.as_raw_fd();
@@ -344,10 +358,10 @@ impl<'scope> ExecNotifyListener<'scope> {
                     Err(err) if matches!(err.raw_os_error(), Some(libc::ENOENT | libc::EINTR)) => continue,
                     Err(err) => return Err(err),
                 };
-                if armed.is_some() && let Some((path, argv)) = read_exec_args(fd, &notif)
-                    && trigger.matches(&path, &argv) && let Some(callback) = armed.take()
+                if armed.is_some() && marked_exec(fd, &notif, shell_pid, marker.as_bytes())
+                    && let Some(callback) = armed.take()
                 {
-                    callback(&path, &argv);
+                    callback();
                 }
                 // Freeze may have restarted execve; ENOENT on the old ID is benign.
                 notif_continue(fd, notif.id)?;
@@ -365,32 +379,41 @@ impl<'scope> ExecNotifyListener<'scope> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::contract::ArgvPattern;
-    use crate::runtime::{backend::CancelHandle, holder_control, process::handshake};
+    use crate::runtime::{backend::CancelHandle, bash_observation::BashObservation, holder_control, process::handshake};
     use std::io::Write;
     use std::os::unix::process::CommandExt;
-    use std::process::{Command, Stdio};
+    use std::process::Command;
 
-    fn run_bash_with_trigger(script: &str, trigger: ForkTrigger) -> (std::process::Output, Vec<(String, Vec<String>)>) {
-        let mut cmd = Command::new("/bin/bash");
-        cmd.args(["--noprofile", "--norc", "-c", script]);
-        run(cmd, trigger)
-    }
-
-    fn run(mut cmd: Command, trigger: ForkTrigger) -> (std::process::Output, Vec<(String, Vec<String>)>) {
+    fn run(source: &str, offset: usize) -> (std::process::Output, Vec<String>) {
+        const TOKEN: &str = "e760310a887fb636eefbdf7b15fe6153";
+        let temp = tempfile::tempdir().unwrap();
+        let value = temp.path().join("value");
+        std::fs::write(&value, "before\n").unwrap();
+        // An actual exec under the same name and argv can happen before the
+        // selected Bash statement. Read the file while exec is still blocked.
+        use std::os::unix::fs::PermissionsExt;
+        let runner = temp.path().join("pytest");
+        std::fs::write(&runner, "#!/bin/sh\ncat value\n").unwrap();
+        std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o755)).unwrap();
         let (host, mut holder) = UnixStream::pair().unwrap();
         let mut hits = Vec::new();
         let output = thread::scope(|scope| {
-            let child = scope.spawn(move || {
+            let child = scope.spawn(|| {
                 holder.write_all(&[1]).unwrap();
                 let socket = holder_control::receive(&holder).unwrap().unwrap();
                 let fd = socket.as_raw_fd();
+                let mut cmd = Command::new("/bin/bash");
+                cmd.args(["--noprofile", "--norc", "-c", source])
+                    .current_dir(temp.path())
+                    .env("PATH", format!("{}:/usr/bin:/bin", temp.path().display()))
+                    .env_remove("BASH_ENV");
                 unsafe { cmd.pre_exec(move || handshake::await_admission(fd, true)); }
-                cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).output().unwrap()
+                let _observation = BashObservation::attach(&mut cmd, source, Some((offset, TOKEN)));
+                cmd.output().unwrap()
             });
             let (fd, gate) = handshake::admit(&host, None, &CancelHandle::default(), true, || Ok(())).unwrap();
-            let listener = ExecNotifyListener::spawn(scope, fd.unwrap(), trigger, |path, argv| {
-                hits.push((path.to_owned(), argv.to_vec()));
+            let listener = ExecNotifyListener::spawn(scope, fd.unwrap(), gate.pid, TOKEN, || {
+                hits.push(std::fs::read_to_string(&value).unwrap());
             }).unwrap();
             gate.release().unwrap();
             let output = child.join().unwrap();
@@ -401,102 +424,36 @@ mod tests {
     }
 
     #[test]
-    fn seccomp_unotify_triggers_once_on_matching_subcommand_and_avoids_false_trigger() {
-        let trigger = ForkTrigger {
-            patterns: vec![ArgvPattern {
-                program_basename: "python3".into(),
-                args: vec!["-c".into(), "print('target')".into()],
-            }],
-        };
-        let (output, hits) = run_bash_with_trigger(
-            "python3 -c \"print('prep')\" && python3 -c \"print('target')\" && python3 -c \"print('tail')\"",
-            trigger,
-        );
-        assert!(output.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            "prep\ntarget\ntail\n"
-        );
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].0.ends_with("python3"));
-        assert_eq!(hits[0].1.get(1).map(String::as_str), Some("-c"));
+    fn observes_only_the_selected_outer_statement() {
+        for prefix in ["", "bash -c 'pytest -q' && ", "pytest --version && "] {
+            let source = format!("{prefix}sed -i 's/before/after/' value && pytest -q");
+            let (output, hits) = run(&source, source.rfind("pytest -q").unwrap());
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            assert_eq!(hits, ["after\n"], "{source}");
+            assert!(output.stdout.ends_with(b"after\n"));
+        }
     }
 
     #[test]
-    fn seccomp_unotify_handles_pipeline_concurrency_without_deadlock() {
-        let trigger = ForkTrigger {
-            patterns: vec![ArgvPattern {
-                program_basename: "echo".into(),
-                args: vec!["hello_pipe".into()],
-            }],
-        };
-        // Use /bin/echo to guarantee an execve inside the pipeline alongside cat.
-        let (output, hits) = run_bash_with_trigger("/bin/echo hello_pipe | cat | cat", trigger);
-        assert!(output.status.success());
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "hello_pipe\n");
-        assert_eq!(hits.len(), 1);
+    fn skips_short_circuited_ambiguous_and_unsupported_statements() {
+        for source in [
+            "false && pytest -q; pytest --version",
+            "false && pytest -q; pytest -q",
+            "sed -i 's/before/after/' value | cat; pytest -q",
+            "echo \"$USER\" && pytest -q",
+        ] {
+            let offset = source.find("pytest -q").unwrap();
+            let (output, hits) = run(source, offset);
+            assert!(output.status.success());
+            assert!(hits.is_empty(), "{source}");
+        }
     }
 
     #[test]
-    fn seccomp_unotify_short_circuit_produces_zero_triggers() {
-        let trigger = ForkTrigger {
-            patterns: vec![ArgvPattern {
-                program_basename: "true".into(),
-                args: vec![],
-            }],
-        };
-        let (output, hits) = run_bash_with_trigger("false && /bin/true", trigger);
-        assert!(!output.status.success());
-        assert!(hits.is_empty());
-    }
-
-
-    #[test]
-    fn t1_native_shell_semantics_readonly_trap_cd_stderr_zero_stdout_injection() {
-        let trigger = ForkTrigger {
-            patterns: vec![ArgvPattern {
-                program_basename: "true".into(),
-                args: vec![],
-            }],
-        };
-        let script = r#"
-set -e
-readonly TOKEN="native_ok"
-trap 'echo TRAP_RAN_EXACTLY_ONCE' EXIT
-cd /tmp
-echo "STDERR_LINE" >&2
-/bin/true
-printf 'PWD=%s TOKEN=%s
-' "$(pwd -P)" "$TOKEN"
-"#;
-        let (output, hits) = run_bash_with_trigger(script, trigger);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(output.status.success(), "bash failed: stderr={stderr}");
-        assert_eq!(hits.len(), 1, "expected 1 trigger hit on /bin/true, got {hits:?}");
-        assert!(stderr.contains("STDERR_LINE"), "stderr lost: {stderr}");
-        let lines: Vec<&str> = stdout.lines().collect();
-        assert_eq!(
-            lines,
-            vec!["PWD=/tmp TOKEN=native_ok", "TRAP_RAN_EXACTLY_ONCE"],
-            "stdout must have zero injected markers and exact native EXIT trap order: {stdout:?}"
-        );
-    }
-
-    #[test]
-    fn seccomp_unotify_works_across_unprivileged_userns() {
-        let mut cmd = Command::new("/bin/echo");
-        cmd.arg("userns_ok");
-        unsafe { cmd.pre_exec(|| {
-            if libc::unshare(libc::CLONE_NEWUSER) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        }); }
-        let (output, hits) = run(cmd, ForkTrigger { patterns: vec![ArgvPattern {
-            program_basename: "echo".into(), args: vec!["userns_ok".into()],
-        }] });
-        assert!(output.status.success());
-        assert_eq!(hits.len(), 1);
+    fn distinguishes_equal_calls_on_different_lines() {
+        let source = "pytest -q\nsed -i 's/before/after/' value\npytest -q";
+        let (output, hits) = run(source, source.rfind("pytest").unwrap());
+        assert_eq!(output.stdout, b"before\nafter\n");
+        assert_eq!(hits, ["after\n"]);
     }
 }

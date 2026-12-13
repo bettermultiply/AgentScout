@@ -231,10 +231,10 @@ fn check_mid_action_lazy_fork(force_process_group: bool) {
 
     // Case A (T2): Clean RAW resolution — W_pre = {/app/app.py}, W_post = ∅.
     let clean_args = json!({
-        "command": "printf 'v2\n' > /app/app.py && /bin/true",
+        "command": "printf '%s\\n' v2 > /app/app.py && /bin/true",
         "cwd": "/app",
         "fork_trigger": {
-            "patterns": [{"program_basename": "true", "args": []}]
+            "statement_offset": "printf '%s\\n' v2 > /app/app.py && ".len()
         }
     });
     let BackendActionResult::Environment(clean_msg) = backend
@@ -299,10 +299,10 @@ fn check_mid_action_lazy_fork(force_process_group: bool) {
         action_id: "act-e2e-2".into(),
     });
     let double_args = json!({
-        "command": "printf 'v3\n' > /app/app.py && /bin/true && printf 'v4\n' > /app/app.py && printf 'post\n' > /app/tail.log",
+        "command": "printf '%s\\n' v3 > /app/app.py && /bin/true && printf '%s\\n' v4 > /app/app.py && printf '%s\\n' post > /app/tail.log",
         "cwd": "/app",
         "fork_trigger": {
-            "patterns": [{"program_basename": "true", "args": []}]
+            "statement_offset": "printf '%s\\n' v3 > /app/app.py && ".len()
         }
     });
     let BackendActionResult::Environment(double_msg) = backend
@@ -374,7 +374,7 @@ fn check_mid_action_lazy_fork(force_process_group: bool) {
         "command": "false && /bin/true",
         "cwd": "/app",
         "fork_trigger": {
-            "patterns": [{"program_basename": "true", "args": []}]
+            "statement_offset": "false && ".len()
         }
     });
     let BackendActionResult::Environment(short_msg) = backend

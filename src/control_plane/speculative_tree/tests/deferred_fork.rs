@@ -2,15 +2,12 @@ use super::super::*;
 use super::support::tree;
 use crate::control_plane::gateway::agent::protocol::BeforeActionRequest;
 use crate::control_plane::policy::{Decision, contract::validate_decision_result};
-use crate::protocol::contract::{ArgvPattern, ForkTrigger};
+use crate::protocol::contract::ForkTrigger;
 use serde_json::json;
 
 fn make_trigger() -> ForkTrigger {
     ForkTrigger {
-        patterns: vec![ArgvPattern {
-            program_basename: "pytest".into(),
-            args: vec![],
-        }],
+        statement_offset: "sed -i 's/a/b/' app.py && ".len(),
     }
 }
 
@@ -80,8 +77,8 @@ fn t2_raw_resolution_and_promote_allowed_when_post_writes_empty() {
     assert_eq!(resolve["phase"], "execute");
     assert_eq!(resolve["speculation_skipped"], true);
     assert_eq!(
-        resolve["fork_trigger"]["patterns"][0]["program_basename"],
-        "pytest"
+        resolve["fork_trigger"]["statement_offset"],
+        make_trigger().statement_offset
     );
 
     // ForkPointReached arrives while act-1 is in flight -> lease hit -> deferred chance created.

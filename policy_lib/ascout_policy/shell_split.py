@@ -1,20 +1,6 @@
 """Inspect Bash source for policy decisions. Never rewrite or execute fragments."""
-import re
-import shlex
-
 from .shell_parse import SHELL_TOKEN_RE, split_shell_commands
-from .schema import ArgvPattern, ForkTrigger
-
-
-_LITERAL_WORD = r'''(?:[\w./:=,+@%-]|'[^'\n]*'|"[^"$`\\\n]*")+'''
-_LITERAL_ASSIGNMENT = r'[a-zA-Z_]\w*=[\w./:=,+@%-]+[ \t]+'
-_LITERAL_INVOCATION = re.compile(rf'(?:{_LITERAL_ASSIGNMENT})*({_LITERAL_WORD}(?:[ \t]+{_LITERAL_WORD})*)')
-# These builtins need no child exec. Limit printf to a string format so it
-# cannot assign variables or evaluate array subscripts.
-_NO_EXEC = re.compile(
-    rf"(?:(?:cd|echo|:|true|false)|printf[ \t]+(?:'%s(?:\\n)?'|%s))"
-    rf'(?:[ \t]+{_LITERAL_WORD})*(?:[ \t]*>>?[ \t]*{_LITERAL_WORD})*'
-)
+from .schema import ForkTrigger
 
 
 def top_level_statements(command):
@@ -41,27 +27,14 @@ def split_pipeline_stages(statement):
 
 
 def match_or_fork_trigger(command, predicate):
-    """Select the first matching statement. Only literal invocations can be armed."""
-    statements = top_level_statements(command) or ()
-    for index, (_, source) in enumerate(statements):
-        if not predicate(source):
-            continue
-        if not index:
-            return True
-        # The listener cannot tell which statement produced a matching exec.
-        # An opaque program can run the exact same invocation, even if its own
-        # argv looks unrelated. A later match can also fire if Bash skips the
-        # selected statement. Arm only when every other statement is a literal
-        # builtin (including simple output redirections).
-        if any(not _NO_EXEC.fullmatch(other) for other_index, (_, other) in enumerate(statements)
-               if other_index != index):
-            return False
-        # Pipelines, expansions and redirects do not identify one literal argv.
-        invocation = _LITERAL_INVOCATION.fullmatch(source)
-        if not invocation:
-            return False
-        words = shlex.split(invocation[1])
-        if not (name := words[0].rsplit('/', 1)[-1]):
-            return False
-        return ForkTrigger(patterns=(ArgvPattern(program_basename=name, args=tuple(words[1:])),))
+    """Select a statement in the original UTF-8 source."""
+    if not isinstance(command, str) or '\0' in command:
+        return False
+    for index, part in enumerate(split_shell_commands(command) or ()):
+        if predicate(part.source):
+            if not index:
+                return True
+            if len(part.lines) > 1:
+                return False
+            return ForkTrigger(statement_offset=len(command[:part.start].encode('utf-8')))
     return False

@@ -565,7 +565,11 @@ impl Holder {
         } else { None };
         let admission_fd = admission.as_ref().map(AsRawFd::as_raw_fd);
         let restrict_io_uring = enabled(request, "_fs_intercept");
-        let fork_trigger = enabled(request, "_fork_trigger");
+        let fork_trigger = request["_fork_trigger"].as_array().and_then(|fields| {
+            let [offset, token] = fields.as_slice() else { return None };
+            Some((usize::try_from(offset.as_u64()?).ok()?, token.as_str()?))
+        });
+        let install_notify = fork_trigger.is_some();
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0 {
@@ -577,14 +581,14 @@ impl Holder {
                 if let Some(fd) = admission_fd {
                     ascout::runtime::process::handshake::await_admission(
                         fd,
-                        fork_trigger,
+                        install_notify,
                     )?;
                 }
                 Ok(())
             });
         }
         let observation = match &spec {
-            ExecSpec::Shell { script } => BashObservation::attach(&mut command, script),
+            ExecSpec::Shell { script } => BashObservation::attach(&mut command, script, fork_trigger),
             ExecSpec::Argv { .. } => None,
         };
         self.writers.lock().unwrap().spawning += 1;

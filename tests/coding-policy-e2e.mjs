@@ -314,9 +314,7 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
     const python = pytest ? resolve(pytest, '../python') : 'python';
     try { execFileSync(python, ['-m', 'pytest', '--version']); }
     catch { t.skip('Local pytest is required. Set ASCOUT_TEST_PYTEST to its executable.'); return; }
-    const prefix = "printf '%s\\n' 'value = 2' > a.py\nprintf '%s\\n' 'value = 2' > b.py\necho EDIT_COMPLETE";
-    const verification = `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ${python} -m pytest -q -s -p no:cacheprovider test_values.py`;
-    const command = prefix + '\n' + verification;
+    const command = "echo EDIT_COMPLETE; sed -i 's/= 1/= 2/' a.py b.py && ./pytest -q -s -p no:cacheprovider test_values.py";
     let sawPrediction = false;
     const {root, observation} = await fixture(t, messages => {
         const last = lastTool(messages);
@@ -334,7 +332,8 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
     }, (root, write) => {
         write('a.py', 'value = 1\n');
         write('b.py', 'value = 1\n');
-        write('pytest', '#!/bin/sh\ncat a.py\n', true);
+        const pythonArg = "'" + python.replaceAll("'", "'\\''") + "'";
+        write('pytest', `#!/bin/sh\nif [ "$#" -eq 0 ]; then cat a.py; exit; fi\nexport PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1\nexec ${pythonArg} -m pytest "$@"\n`, true);
         write('test_values.py', 'import time\nimport a, b\ndef test_edited():\n    time.sleep(1.5)\n    assert a.value == b.value == 2\n');
         const manifest = modelPolicy(root, write, {fast: false, tools: true});
         fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_compound_verification(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Wait() for c in candidates})\n`);

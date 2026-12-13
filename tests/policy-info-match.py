@@ -134,25 +134,17 @@ class InfoMatchTests(unittest.TestCase):
                 result = match_verification_calls(list(map(bash, candidate)), list(map(bash, authority)))
                 self.assertEqual(result['matched'], matched)
 
-    def test_fork_trigger_preserves_literal_invocation(self):
-        for program in ('custom-check', 'pytest'):
-            source = f"printf '%s\\n' value > app.py && {program} -q"
-            trigger = match_or_fork_trigger(source, lambda stmt: stmt.endswith(' -q'))
-            self.assertEqual(trigger.to_dict(), {'patterns': [
-                {'program_basename': program, 'args': ['-q']},
-            ]})
-        for source in ('check "$FLAGS"', 'check *', 'check | tail'):
-            self.assertFalse(match_or_fork_trigger('cd sub; ' + source, lambda stmt: stmt == source))
-
-    def test_fork_trigger_skips_ambiguous_execs(self):
-        for command, target in (
-            ("bash -c 'pytest -q' && touch edited && pytest -q", 'pytest -q'),
-            ('./first/pytest -q && cd sub && ./second/pytest -q', './second/pytest -q'),
-            ('helper && pytest -q', 'pytest -q'),
-            ('cd sub && pytest -q || ./second/pytest -q', 'pytest -q'),
+    def test_fork_trigger_selects_original_source_offset(self):
+        for prefix in (
+            "sed -i 's/旧/新/' app.py && ",
+            "bash -c 'pytest -q' && sed -i 's/a/b/' app.py && ",
+            'pytest --version && ',
+            'false && ',
         ):
-            with self.subTest(command=command):
-                self.assertFalse(match_or_fork_trigger(command, lambda stmt: stmt == target))
+            with self.subTest(prefix=prefix):
+                result = match_or_fork_trigger(prefix + 'pytest -q', lambda stmt: stmt == 'pytest -q')
+                self.assertEqual(result.to_dict(), {'statement_offset': len(prefix.encode('utf-8'))})
+        self.assertFalse(match_or_fork_trigger('cd sub; pytest | tail', lambda stmt: stmt.startswith('pytest')))
 
 
 class CodingPolicyTests(unittest.TestCase):
@@ -234,21 +226,15 @@ class CodingPolicyTests(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.decide('verify_command', {'op': bash(command)}), admitted)
-        expected_trigger = {'admit': True, 'fork_trigger': {'patterns': [
-            {'program_basename': 'pytest', 'args': ['tests']},
-        ]}}
-        self.assertEqual(
-            self.decide('verify_command', {'op': bash("printf '%s\\n' value > x && " + CHECK)}),
-            expected_trigger,
-        )
-        self.assertEqual(
-            self.decide('verify_command', {'op': bash(CHECK)}),
-            True,
-        )
-        self.assertEqual(
-            self.decide('verify_command', {'op': bash('cd /tmp/sub || ' + CHECK)}),
-            expected_trigger,
-        )
+        for prefix in ("sed -i 's/a/b/' x && ", 'cd /tmp/sub || ',
+                       "bash -c 'pytest tests' && sed -i 's/a/b/' x && ",
+                       'pytest --version && '):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(
+                    self.decide('verify_command', {'op': bash(prefix + CHECK)}),
+                    {'admit': True, 'fork_trigger': {'statement_offset': len(prefix)}},
+                )
+        self.assertEqual(self.decide('verify_command', {'op': bash(CHECK)}), True)
         self.assertEqual(
             self.decide('verify_command', {'op': bash('export X=$(pwd) && ' + CHECK + '; echo done')}),
             False,

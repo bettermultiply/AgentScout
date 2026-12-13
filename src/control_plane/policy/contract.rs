@@ -772,7 +772,7 @@ allowed_params = {
 fixtures = [
     ('admit.check', {}, schema._serialize_value(True)),
     ('admit.check', {}, schema._serialize_value(ap.Admit.recheck(50))),
-    ('admit.check', {}, schema._serialize_value(ap.Admit.deferred(ap.ForkTrigger(patterns=(ap.ArgvPattern(program_basename='pytest'),))))),
+    ('admit.check', {}, schema._serialize_value(ap.Admit.deferred(ap.ForkTrigger(statement_offset=24)))),
     ('select', {'pending_chances': [{'chance_id': 'c1'}]}, schema._serialize_value(['c1'])),
     ('rebalance', {'active': [{'branch_id': 'b1'}], 'paused': [{'branch_id': 'b2'}]},
      schema._serialize_value([ap.RebalanceAction(branch_id='b1', action=ap.RebalanceOp.PAUSE), ap.RebalanceAction(branch_id='b2', action=ap.RebalanceOp.RESUME)])),

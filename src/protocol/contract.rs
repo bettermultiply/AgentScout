@@ -453,33 +453,15 @@ pub struct Event {
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ArgvPattern {
-    pub program_basename: String,
-    #[serde(default)]
-    pub args: Vec<String>,
-}
-
-impl ArgvPattern {
-    pub fn matches(&self, pathname: &str, argv: &[String]) -> bool {
-        !pathname.is_empty()
-            && pathname.rsplit('/').next() == Some(self.program_basename.as_str())
-            && argv.get(1..) == Some(self.args.as_slice())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ForkTrigger {
-    pub patterns: Vec<ArgvPattern>,
+    /// UTF-8 byte offset of the selected statement in the original Bash source.
+    pub statement_offset: usize,
 }
 
 impl ForkTrigger {
     pub fn is_valid(&self) -> bool {
-        !self.patterns.is_empty()
-            && self.patterns.iter().all(|p| !p.program_basename.trim().is_empty())
-    }
-
-    pub fn matches(&self, pathname: &str, argv: &[String]) -> bool {
-        self.patterns.iter().any(|p| p.matches(pathname, argv))
+        self.statement_offset > 0
     }
 }
 

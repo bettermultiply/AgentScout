@@ -5,6 +5,8 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
 
+mod trigger;
+
 const LIMIT: usize = 64;
 // Keep worst-case JSON escaping below the one-MiB execution header limit.
 const MAX_BYTES: u64 = 128 * 1024;
@@ -12,7 +14,7 @@ const MAX_BYTES: u64 = 128 * 1024;
 pub struct BashObservation(File);
 
 impl BashObservation {
-    pub fn attach(command: &mut Command, source: &str) -> Option<Self> {
+    pub fn attach(command: &mut Command, source: &str, fork: Option<(usize, &str)>) -> Option<Self> {
         if !source.contains([';', '|', '\n']) && !source.contains("&&") {
             return None;
         }
@@ -24,10 +26,22 @@ impl BashObservation {
         ) {
             return None;
         }
-        Self::install(command).ok()
+        // Imported functions can override even the builtins used by the trap.
+        // Shell option overrides can also change parsing or tracing at startup.
+        let unsuitable = |key: &std::ffi::OsStr| {
+            key.as_encoded_bytes().starts_with(b"BASH_FUNC_")
+                || matches!(key.to_str(), Some("BASHOPTS" | "SHELLOPTS" | "POSIXLY_CORRECT"))
+        };
+        let trap = fork
+            .filter(|_| {
+                !command.get_envs().any(|(key, value)| value.is_some() && unsuitable(key))
+                    && !std::env::vars_os().any(|(key, _)| unsuitable(&key))
+            })
+            .and_then(|(offset, token)| trigger::trap(source, offset, token));
+        Self::install(command, trap.unwrap_or_default()).ok()
     }
 
-    fn install(command: &mut Command) -> io::Result<Self> {
+    fn install(command: &mut Command, (setup, mark): (String, String)) -> io::Result<Self> {
         let mut script = memfd()?;
         let records_writer = high_fd(&memfd()?)?;
         let records = records_writer.try_clone()?;
@@ -40,15 +54,17 @@ impl BashObservation {
         // Bash emits one extra DEBUG event immediately before the EXIT trap's
         // printf. Keep one lookahead so that event cannot truncate a 64-command run.
         let cutoff = LIMIT + 2;
+        let mark = mark.replace('\'', "'\\''");
         write!(
             script,
             r#"declare -a __ascout_start=("$_")
 unset BASH_ENV
 exec {script_fd}<&-
 declare -a __ascout_previous __ascout_count=(0)
+{setup}
 trap '{{ builtin printf "%s\0" X "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}" >&{records_fd} || :; }} 2>/dev/null' EXIT
-trap '{{
-    __ascout_previous=("$_" "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}")
+trap '{{ __ascout_line=$LINENO __ascout_previous=("$_" "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}")
+    {mark}
     if (( BASH_SUBSHELL == 0 )); then
         if (( ++__ascout_count == {cutoff} )); then
             builtin printf "%s\0" T "${{__ascout_previous[@]:1}}" >&{records_fd} || :
@@ -279,7 +295,7 @@ mod tests {
         let source = "sleep 0.05 && true";
         let mut command = Command::new("bash");
         command.env_remove("BASH_ENV").arg("-c").arg(source);
-        let observation = BashObservation::attach(&mut command, source).expect("attached");
+        let observation = BashObservation::attach(&mut command, source, None).expect("attached");
         let output = command.output().expect("bash ran");
         let mut event = json!({"exit_code": output.status.code().unwrap_or(-1)});
         observation.add_to(&mut event);

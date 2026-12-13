@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use crate::runtime::backend::{BackendError, CancelHandle};
 
 pub struct GoGate {
+    pub pid: u32,
     host: UnixStream,
 }
 
@@ -72,7 +73,7 @@ pub(crate) fn admit(
     if cancel.is_cancelled() {
         return Err(BackendError::interrupted());
     }
-    Ok((listener_fd, GoGate { host }))
+    Ok((listener_fd, GoGate { host, pid: child }))
 }
 
 pub fn enable(socket: &UnixStream) -> io::Result<()> {

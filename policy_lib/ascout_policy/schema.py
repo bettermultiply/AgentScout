@@ -1256,27 +1256,11 @@ class WithState(Generic[T]):
 
 
 @dataclass(frozen=True, slots=True)
-class ArgvPattern:
-    program_basename: str
-    args: tuple[str, ...] = ()
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            'program_basename': self.program_basename,
-            'args': list(self.args),
-        }
-
-
-@dataclass(frozen=True, slots=True)
 class ForkTrigger:
-    patterns: tuple[ArgvPattern, ...]
+    statement_offset: int
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            'patterns': [
-                p.to_dict() if hasattr(p, 'to_dict') else dict(p) for p in self.patterns
-            ]
-        }
+        return {'statement_offset': self.statement_offset}
 
 
 class Admit:
