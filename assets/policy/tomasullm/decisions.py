@@ -772,36 +772,10 @@ def _inside_managed_mounts(path: str, workspace: str) -> bool:
     return _inside_workspace(path, workspace) or _is_ephemeral_mount_path(path)
 
 
-def _paths_conflict(paths_a: set[str], paths_b: set[str]) -> bool:
-    if not paths_a or not paths_b:
-        return False
-    for pa in paths_a:
-        if pa.endswith('/'):
-            bare = pa[:-1]
-            if pa == '/' or any(pb == bare or pb.startswith(pa) or (pb.endswith('/') and bare.startswith(pb[:-1])) for pb in paths_b):
-                return True
-        else:
-            if pa in paths_b or any(pb == '/' or (pb.endswith('/') and (pa == pb[:-1] or pa.startswith(pb))) for pb in paths_b):
-                return True
-    return False
-
-
-def _dirs_conflict_with_writes(read_dirs: set[str], write_paths: set[str]) -> bool:
-    if not read_dirs or not write_paths:
-        return False
-    for wp in write_paths:
-        trimmed = wp.rstrip('/')
-        if trimmed and trimmed != '/':
-            parent = dirname(trimmed)
-            if parent in read_dirs:
-                return True
-    return False
-
-
 def _classify_effect_and_writes(
     entry: ap.ToolRecord,
     writes_by_action: Mapping[str, ap.ActionWriteRecord],
-    effective_auth_writes: set[str],
+    action_freshness: ap.ActionFreshness,
     auth_writes_truncated: bool,
     workspace: str,
     conflicted_action_ids: set[str],
@@ -875,7 +849,7 @@ def _classify_effect_and_writes(
     if any(not _inside_workspace(p, workspace) for p in non_cache):
         return 'unsafe', non_cache
 
-    if auth_writes_truncated or _paths_conflict(non_cache, effective_auth_writes):
+    if auth_writes_truncated or action_freshness.has_waw_conflict(entry.action_id):
         return 'unsafe', non_cache
 
     return 'deferrable_write', non_cache
@@ -901,23 +875,23 @@ def _safe_actions(
     reads_by_action = {r.action_id: r for r in action_reads.by_action}
 
     auth_writes = authority_suffix.action_writes
-    auth_write_paths = set(auth_writes.paths) if auth_writes is not None else set()
-    unchanged_files = set(unchanged_overlaps.files) if unchanged_overlaps is not None else set()
-    effective_auth_writes = auth_write_paths - unchanged_files
     auth_writes_truncated = bool(authority_suffix.truncated or (auth_writes is not None and auth_writes.truncated))
     conflicts = conflicted_action_ids or set()
 
-    poisoned_writes: set[str] = set()
+    poisoned_actions: set[str] = set()
     poisoned_truncated = False
-    unconsumed_writers: dict[str, str] = {}
+    unconsumed_writers: set[str] = set()
     safe_out: list[_SafeAction] = []
 
     for entry in actions:
         aid = entry.action_id
+        if aid in consumed:
+            continue
+
         effect_kind, non_cache_writes = _classify_effect_and_writes(
             entry,
             writes_by_action,
-            effective_auth_writes,
+            action_freshness,
             auth_writes_truncated,
             workspace,
             conflicts,
@@ -925,17 +899,8 @@ def _safe_actions(
         rec_write = writes_by_action.get(aid)
         rec_read = reads_by_action.get(aid)
 
-        if aid in consumed:
-            for wp in non_cache_writes:
-                unconsumed_writers.pop(wp, None)
-            continue
-
-        read_paths = set(rec_read.paths) if rec_read is not None else set()
-        read_dirs = set(rec_read.dir_listings) if rec_read is not None else set()
-        reads_poisoned = (
-            poisoned_truncated
-            or _paths_conflict(read_paths, poisoned_writes)
-            or _dirs_conflict_with_writes(read_dirs, poisoned_writes)
+        reads_poisoned = poisoned_truncated or any(
+            dep in poisoned_actions for dep in action_freshness.raw_deps_for(aid)
         )
 
         is_fresh = not action_freshness.available or action_freshness.is_fresh(aid)
@@ -949,22 +914,16 @@ def _safe_actions(
         if not is_valid:
             if rec_write is not None and rec_write.truncated:
                 poisoned_truncated = True
-            else:
-                poisoned_writes.update(non_cache_writes)
+            elif non_cache_writes:
+                poisoned_actions.add(aid)
             continue
 
         prereqs: set[str] = set()
         if unconsumed_writers:
-            writer_paths = set(unconsumed_writers.keys())
-            for wp, writer_aid in unconsumed_writers.items():
-                if (
-                    _paths_conflict(read_paths, {wp})
-                    or _dirs_conflict_with_writes(read_dirs, {wp})
-                    or _paths_conflict(non_cache_writes, {wp})
-                ):
-                    prereqs.add(writer_aid)
-            if (rec_read is None or rec_read.truncated) and writer_paths:
-                prereqs.update(unconsumed_writers.values())
+            prereqs.update(dep for dep in action_freshness.raw_deps_for(aid) if dep in unconsumed_writers)
+            prereqs.update(dep for dep in action_freshness.waw_deps_for(aid) if dep in unconsumed_writers)
+            if rec_read is None or rec_read.truncated:
+                prereqs.update(unconsumed_writers)
 
         safe_out.append(
             _SafeAction(
@@ -975,8 +934,7 @@ def _safe_actions(
             )
         )
         if effect_kind == 'deferrable_write':
-            for wp in non_cache_writes:
-                unconsumed_writers[wp] = aid
+            unconsumed_writers.add(aid)
 
     return safe_out
 

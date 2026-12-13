@@ -73,7 +73,7 @@ impl Lsm {
         Ok(())
     }
     pub fn attach() -> io::Result<Self> {
-        Self::attach_programs(super::LSM_OBJECT, 15, |program| unsafe {
+        Self::attach_programs(super::LSM_OBJECT, 18, |program| unsafe {
             bpf_program__attach_lsm(program)
         })
     }

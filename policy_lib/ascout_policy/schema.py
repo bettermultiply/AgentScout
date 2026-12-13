@@ -570,6 +570,9 @@ class UnchangedOverlaps:
 class ActionFreshness:
     available: bool
     statuses: Mapping[str, str]
+    waw_conflicts: frozenset[str] = frozenset()
+    raw_deps: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAP)
+    waw_deps: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAP)
 
     def status(self, action_id: str | None) -> str | None:
         if not self.available or action_id is None:
@@ -585,6 +588,19 @@ class ActionFreshness:
     def is_unknown(self, action_id: str | None) -> bool:
         return self.status(action_id) == 'unknown'
 
+    def has_waw_conflict(self, action_id: str | None) -> bool:
+        return bool(self.available and action_id is not None and action_id in self.waw_conflicts)
+
+    def raw_deps_for(self, action_id: str | None) -> tuple[str, ...]:
+        if action_id is None:
+            return ()
+        return self.raw_deps.get(action_id, ())
+
+    def waw_deps_for(self, action_id: str | None) -> tuple[str, ...]:
+        if action_id is None:
+            return ()
+        return self.waw_deps.get(action_id, ())
+
     @classmethod
     def _from_raw(cls, raw: Any) -> ActionFreshness:
         if isinstance(raw, ActionFreshness):
@@ -597,7 +613,27 @@ class ActionFreshness:
             if isinstance(raw_statuses, Mapping) and raw_statuses
             else _EMPTY_MAP
         )
-        return cls(available=bool(raw.get('available', False)), statuses=statuses)
+        raw_waw = raw.get('waw_conflicts')
+        waw_conflicts = (
+            frozenset(str(x) for x in raw_waw)
+            if isinstance(raw_waw, (list, tuple, set, frozenset)) and raw_waw
+            else frozenset()
+        )
+        def _parse_deps(val: Any) -> Mapping[str, tuple[str, ...]]:
+            if not isinstance(val, Mapping) or not val:
+                return _EMPTY_MAP
+            return MappingProxyType({
+                str(k): tuple(str(dep) for dep in v)
+                for k, v in val.items()
+                if isinstance(v, (list, tuple)) and v
+            })
+        return cls(
+            available=bool(raw.get('available', False)),
+            statuses=statuses,
+            waw_conflicts=waw_conflicts,
+            raw_deps=_parse_deps(raw.get('raw_deps')),
+            waw_deps=_parse_deps(raw.get('waw_deps')),
+        )
 
 
 @dataclass(frozen=True, slots=True)

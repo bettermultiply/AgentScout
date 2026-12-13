@@ -150,6 +150,7 @@ impl Instance {
         bg: PathBuf,
         record_writes: bool,
         record_reads: u32,
+        scopes: Vec<(PathBuf, PathBuf)>,
         cancel: CancelHandle,
         deadline: Option<Instant>,
     ) -> io::Result<Command<'_>> {
@@ -191,11 +192,13 @@ impl Instance {
                     notified: false,
                     killed: false,
                     writes: Default::default(),
+                    write_epoch: 0,
                     dropped_at_rotation: 0,
                     reads: Default::default(),
                     outside_path: None,
                     record: record_writes,
                     record_reads,
+                    scopes,
                 },
             );
             Ok(Command {
@@ -261,6 +264,7 @@ struct CmdState {
 #[derive(Clone, Copy)]
 struct Maps {
     command: i32,
+    write_epoch: i32,
     holder: i32,
     bg: i32,
     managed: i32,
@@ -270,7 +274,11 @@ impl Maps {
     fn state(self, key: u64) -> io::Result<CmdState> {
         unsafe { lsm::lookup(self.command, &key) }
     }
+    fn set_write_epoch(self, key: u64, epoch: u32) -> io::Result<()> {
+        lsm::update(self.write_epoch, &key, &epoch, 0)
+    }
     fn remove_command(self, key: u64) -> io::Result<()> {
+        let _ = lsm::delete(self.write_epoch, &key);
         lsm::delete(self.command, &key)
     }
     fn remove_groups(self, [env, holder, bg]: [u64; 3]) -> io::Result<()> {
@@ -291,11 +299,13 @@ struct RunningCommand {
     notified: bool,
     killed: bool,
     writes: ringbuf::CommandWrites,
+    write_epoch: u32,
     dropped_at_rotation: u32,
     reads: ringbuf::CommandReads,
     outside_path: Option<PathBuf>,
     record: bool,
     record_reads: bool,
+    scopes: Vec<(PathBuf, PathBuf)>,
 }
 impl RunningCommand {
     fn kill(&mut self) {
@@ -337,6 +347,7 @@ impl Active {
         let fd = |name| lsm.map_fd(name);
         let maps = Maps {
             command: fd(c"cmd_state_map")?,
+            write_epoch: fd(c"write_epoch_map")?,
             holder: fd(c"trusted_holder_cgroups")?,
             bg: fd(c"bg_cgroup_map")?,
             managed: fd(c"managed_env_cgroups")?,
@@ -354,12 +365,13 @@ impl Active {
                         ringbuf::EVT_DENY_KILL => command.kill(),
                         ringbuf::EVT_FIRST_WRITE => {
                             command.notify(&tx, event.epoch, event.path());
+                        }
+                        ringbuf::EVT_OUTSIDE_DENIED => command.outside_path = event.path(),
+                        ringbuf::EVT_FILE_WRITE | ringbuf::EVT_FILE_CREATE => {
                             if command.record {
                                 command.writes.record(event);
                             }
                         }
-                        ringbuf::EVT_OUTSIDE_DENIED => command.outside_path = event.path(),
-                        ringbuf::EVT_FILE_WRITE => command.writes.record(event),
                         ringbuf::EVT_FILE_READ | ringbuf::EVT_DIR_READ => {
                             if command.record_reads {
                                 command.reads.record(event);
@@ -477,8 +489,14 @@ impl Command<'_> {
         let state = self.active.maps.state(self.key)?;
         let mut commands = self.active.commands.lock().unwrap();
         if let Some(command) = commands.get_mut(&self.key) {
+            command.write_epoch = command.write_epoch.wrapping_add(1);
+            let epoch_updated = self
+                .active
+                .maps
+                .set_write_epoch(self.key, command.write_epoch)
+                .is_ok();
             command.writes.rotate_epoch(state.dropped != 0 || !drained);
-            if !drained {
+            if !drained || !epoch_updated {
                 command.writes.truncated = true;
             }
             command.dropped_at_rotation = state.dropped;
@@ -568,6 +586,7 @@ impl Command<'_> {
                     json!({"domain": "fs_write", "rule_epoch": state.block_epoch});
             }
             if self.record {
+                command.writes.prune_transient(&command.scopes);
                 message.meta["action_writes"] = json!({
                     "paths": command.writes.total_paths(),
                     "truncated": command.writes.total_truncated() || state.dropped != 0 || !drained,

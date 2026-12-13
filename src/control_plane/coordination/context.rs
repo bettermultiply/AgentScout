@@ -417,6 +417,78 @@ pub(super) fn extract_runtime(
     runtime
 }
 
+pub(crate) fn extract_authority_write_summary(
+    tree: &SpeculativeTree,
+    chance_id: Option<&str>,
+    parent_branch_id: Option<&str>,
+    candidate_id: Option<&str>,
+) -> crate::control_plane::speculative_tree::conflict::AuthorityWriteSummary {
+    use crate::control_plane::speculative_tree::conflict::AuthorityWriteSummary;
+
+    let chance = chance_id.and_then(|id| tree.chances.get(id));
+    let parent = chance
+        .map(|c| c.parent_branch_id.as_str())
+        .or(parent_branch_id);
+    let fork_operation_id = chance.map(|c| c.operation_id.as_str());
+    let start_ms = candidate_id
+        .and_then(|id| tree.branches.get(id))
+        .and_then(|b| b.env_fork_started_at_ms)
+        .or_else(|| chance.and_then(|c| c.speculation_started_at_ms));
+
+    let mut summary = if let Some(parent_id) = parent
+        && let Some(branch) = tree.branches.get(parent_id)
+    {
+        let suffix_action_ids: std::collections::HashSet<&str> = branch
+            .action_facts
+            .values()
+            .filter(|fact| {
+                matches!(
+                    fact.action_kind,
+                    ActionKind::ModelInference | ActionKind::ToolExecution
+                ) && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                    && start_ms.is_none_or(|start| fact.timestamp_ms >= start)
+            })
+            .map(|fact| fact.action_id.as_str())
+            .collect();
+        let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid));
+        let replacement = deferred_post.as_ref().and_then(|(paths, complete)| {
+            fork_operation_id.map(|id| (id, paths, !*complete))
+        });
+        branch
+            .progress
+            .action_writes_summary_for_actions(&suffix_action_ids, replacement)
+            .unwrap_or_else(|| {
+                let mut fallback = AuthorityWriteSummary {
+                    available: tree
+                        .metrics
+                        .contains(&crate::control_plane::policy::PolicyMetric::ActionWrites)
+                        || replacement.is_some(),
+                    ..AuthorityWriteSummary::default()
+                };
+                if let Some((_, rep_paths, rep_truncated)) = replacement {
+                    fallback.paths.extend(rep_paths.iter().cloned());
+                    fallback.truncated |= rep_truncated;
+                }
+                fallback
+            })
+    } else {
+        AuthorityWriteSummary::default()
+    };
+
+    if let Some(extra_writes) = candidate_id
+        .and_then(|id| tree.branches.get(id))
+        .map(|b| &b.unclosed_ancestor_writes)
+        .filter(|u| u.has_paths_or_truncated())
+    {
+        summary.available = true;
+        summary.truncated |= extra_writes.truncated;
+        summary.paths.extend(extra_writes.published.iter().cloned());
+        summary.paths.extend(extra_writes.ephemeral.iter().cloned());
+    }
+
+    summary
+}
+
 pub(crate) fn extract_authority_suffix(
     tree: &SpeculativeTree,
     chance_id: Option<&str>,
