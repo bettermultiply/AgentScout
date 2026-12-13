@@ -20,7 +20,7 @@ test(`runtime result commands and graceful shutdown at ${shutdownAt}`, async t =
     const adapter = await piAdapter(t, () => `
 async function createFixtureSession(options) {
     const tool = options.customTools.find(tool=>tool.name==='runtime_tool');
-    const messages = options.sessionManager.buildSessionContext().messages;
+    const state = {messages: options.sessionManager.buildSessionContext().messages};
     const controller = new AbortController();
     let subscriber = () => {};
     const session = {
@@ -33,7 +33,7 @@ async function createFixtureSession(options) {
             };
         },
         extensionRunner:{hasHandlers:()=>true,async emit(event){if(event.type==='session_shutdown'){await new Promise(r=>setImmediate(r));options.sessionManager.appendCustomEntry('shutdown-final',{reason:event.reason})}}},
-         agent: {state: {messages}}, sessionManager:options.sessionManager, messages, subscribe(fn) {subscriber=fn}, dispose() {}, async abort() {controller.abort()},
+         agent: {state}, sessionManager:options.sessionManager, get messages() { return state.messages; }, subscribe(fn) {subscriber=fn}, dispose() {}, async abort() {controller.abort()},
         async continue() { return session.prompt('candidate'); },
         async prompt() {
              const prediction = session.messages.find(m => m.role === 'toolResult');

@@ -1,4 +1,4 @@
-import {writeNleRuntime, controlApi, fakeOpenAI, freePort, manageControl, piRoot, tempRoot, testBinary, writeModels} from './control-plane-fixture.mjs';
+import {writeNleRuntime, controlApi, fakeOpenAI, manageControl, piRoot, readJsonl, tempRoot, testBinary, writeModels} from './control-plane-fixture.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
@@ -65,8 +65,7 @@ def never_match(data, *, policy_config, capabilities):
     const modelFile = `${root}/additional.json`;
     writeModels(modelFile, fake.port, {models:['fake'], responses:true, provider:'local'});
     writeNleRuntime(`${root}/runtime.toml`, {python:resolve('../.venv-nle/bin/python'),bridge:resolve('examples/nle-runtime-bridge.py'),guidebook:resolve('examples/nle/Guidebook.txt'),seed:7}, {passthrough_rw:[root]});
-    const api = controlApi(await freePort());
-    const web = `http://${api.address}`;
+    const api = controlApi();
     // The commands_listed Ledger record proves the controller handled earlier Pi frames.
     const installedPi = `${root}/home/.local/share/ascout/instrumentation/pi`;
     fs.mkdirSync(installedPi, {recursive:true});
@@ -91,7 +90,8 @@ def never_match(data, *, policy_config, capabilities):
         await import(${JSON.stringify(pathToFileURL(resolve('instrumentation/pi/main.ts')).href)});
     `);
     function start(runId, policy) {
-        const child = spawn(testBinary, [piRoot, '--web', web.slice(7), ...(runId ? ['--resume', runId, ...(policy ? ['--policy', policy] : [])] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
+        api.bind(0);
+        const child = spawn(testBinary, [piRoot, '--web', api.address, ...(runId ? ['--resume', runId, ...(policy ? ['--policy', policy] : [])] : ['--cwd', `${root}/workspace`, '--policy', 'policy', '--model', 'local/fake', '--models', modelFile])], {
             env:{...process.env, PI_OFFLINE:'1', HOME:`${root}/home`, TMPDIR:`${root}/tmp`, PI_CODING_AGENT_DIR:`${root}/pi`, ASCOUT_RUNTIME_CONFIG:`${root}/runtime.toml`}, stdio:['ignore','ignore','pipe'],
         });
         child.log = '';
@@ -131,7 +131,7 @@ def never_match(data, *, policy_config, capabilities):
     await ready(child);
     const [runId] = fs.readdirSync(`${root}/runs`);
     const run = `${root}/runs/${runId}`;
-    const events = () => fs.readFileSync(`${run}/events.jsonl`, 'utf8').trim().split('\n').map(JSON.parse);
+    const events = () => readJsonl(`${run}/events.jsonl`);
     const count = message => events().filter(event => event.message === message).length;
     const history = () => fs.readFileSync(`${run}/session.jsonl`, 'utf8');
     await post('prompt', 'first prompt');

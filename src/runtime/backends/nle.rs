@@ -44,7 +44,7 @@ mod tests {
         std::fs::write(
             &bridge,
             r#"
-import json,sys,time
+import json,os,sys,time
 pending=None
 for line in sys.stdin:
     r=json.loads(line)
@@ -54,7 +54,9 @@ for line in sys.stdin:
         open(__file__+'.started','w').close()
     elif r['op']=='cancel':
         assert r['id']==pending
-        time.sleep(0.15)
+        open(__file__+'.cancelling','w').close()
+        while not os.path.exists(__file__+'.release'):
+            time.sleep(0.005)
         print(json.dumps({'id':pending,'ok':False,'cancelled':True}),flush=True)
     else: print(json.dumps({'id':r['id'],'ok':True}),flush=True)
 "#,
@@ -94,11 +96,15 @@ for line in sys.stdin:
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         cancel.cancel();
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        while !bridge.with_extension("py.cancelling").exists() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         assert!(
             !task.is_finished(),
             "cancel receipt must not settle the operation"
         );
+        std::fs::write(bridge.with_extension("py.release"), "").unwrap();
         assert!(task.join().unwrap().err().unwrap().cancelled);
     }
 

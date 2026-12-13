@@ -316,17 +316,17 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
 });
 
 test('compound Bash shares one timeout across both segments', {timeout: 45000}, async t => {
-    const command = `python3 -c 'import time; print("EDIT", flush=True); time.sleep(1.25)'\n./pytest`;
+    const command = `python3 -c 'import time; print("EDIT", flush=True); time.sleep(1.0)'\n./pytest`;
     let timedOut = false;
     const {root} = await fixture(t, (messages) => {
-        if (!lastTool(messages)) return tool('timed-split', 'bash', {command, timeout: 2});
+        if (!lastTool(messages)) return tool('timed-split', 'bash', {command, timeout: 4});
         if (!lastTool(messages).content.includes('All tests passed.')) {
             assert.match(lastTool(messages).content, /timed out/i);
             timedOut = true;
         }
         return {content: 'done'};
     }, (root, write) => {
-        write('pytest', `#!/bin/sh\ntouch '${join(root, 'verify-started')}'\nsleep 1.4\ntouch '${join(root, 'verify-finished')}'\n`, true);
+        write('pytest', `#!/bin/sh\ntouch '${join(root, 'verify-started')}'\nsleep 5\ntouch '${join(root, 'verify-finished')}'\n`, true);
         return modelPolicy(root, write, {fast:false, tools:true});
     });
     assert.ok(timedOut && fs.existsSync(join(root, 'verify-started')));

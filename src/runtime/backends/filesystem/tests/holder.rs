@@ -91,25 +91,36 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
         "test \"$(cat /app/input.txt)\" = hello",
     );
 
-    let start = Instant::now();
+    let slow_upper = {
+        let state = backend.lock().unwrap();
+        state.environments["candidate"]
+            .mount_for_path(Path::new("/app"))
+            .unwrap()
+            .upper
+            .clone()
+    };
     let slow = std::thread::spawn({
         let socket = candidate.request("candidate").unwrap();
         move || {
             let result = request(
                 socket,
-                json!({"op":"exec","command":"sleep 0.35; echo slow","cwd":"/app"}),
+                json!({"op":"exec","command":"touch /app/slow.started; while [ ! -e /app/slow.release ]; do sleep 0.01; done; echo slow","cwd":"/app"}),
             );
             assert_eq!(result["exit_code"], 0);
-            Instant::now() - start
         }
     });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !slow_upper.join("slow.started").exists() {
+        assert!(Instant::now() < deadline, "slow command did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
     success(candidate.request("candidate").unwrap(), "echo fast");
-    let fast_at = start.elapsed();
-    let slow_at = slow.join().unwrap();
     assert!(
-        fast_at < slow_at && slow_at - fast_at > Duration::from_millis(200),
-        "independent connections must not serialize: fast={fast_at:?} slow={slow_at:?}"
+        !slow.is_finished(),
+        "independent connections must not serialize while slow command holds"
     );
+    success(candidate.request("candidate").unwrap(), "touch /app/slow.release");
+    slow.join().unwrap();
 
     success(
         candidate.request("candidate").unwrap(),

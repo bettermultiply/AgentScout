@@ -232,7 +232,7 @@ esac
     backends: [{id: 'filesystem', type: 'filesystem', config: {passthrough_rw: [root]}}],
   });
 
-  const api = controlApi(await freePort());
+  const api = controlApi();
   const child = spawnControl(testBinary, [
     root, piRoot, policy,
     '--web', api.address,

@@ -49,7 +49,7 @@ test('Agent host completes a Policy model request with a 128 KiB prompt', {timeo
     const status = await host.run({
         capabilities: {},
         async models() { return ['fixture/policy']; },
-        async completeModel(received) { return received.prompt === prompt ? 'ok' : 'unexpected prompt'; },
+        async completeModel(received) { return {text: received.prompt === prompt ? 'ok' : 'unexpected prompt'}; },
         sessionReference() {},
         cancelPending() {},
         async abortSessions() {},
