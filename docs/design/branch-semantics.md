@@ -1,8 +1,6 @@
 # Branch 语义设计
 
-本文定义 AScout 的 Branch 与 Speculative Tree 目标语义：节点结构、状态机、隔离与可见性、信息传播及 `resolve` 裁决。
-
-默认情况下，Agent 无需感知 Branch、Proposal 或生命周期状态；协作型 Agent 的受控显式感知作为未来扩展保留在第 6 节。
+本文定义 AScout 的 Branch 与 Speculative Tree 目标语义：节点结构、状态机、隔离与可见性、过继及 `resolve` 裁决。Agent 业务逻辑默认无需感知 Branch、Proposal 或投机生命周期状态。
 
 ## 1. Branch 与 Speculative Tree
 
@@ -56,7 +54,7 @@ Branch 允许在承载未分离前使用受控的共享执行视图，但必须�
 
 ### 4.1 创建与 Branch barrier
 
-在 `pending-result boundary` 处，control plane 通过短暂原子的 **Branch barrier** 建立共同 `execution base`、`OutcomeSlot`、candidate handles 与 capabilities，随后让 parent 与 candidates 以不同角色恢复推进。Branch 是活的计算延续，不以 Snapshot 建模。
+在 `pending-result boundary` 处，control plane 通过短暂原子的 **Branch barrier** 建立共同 `execution base` 并登记候选分支，随后让父分支与候选以各自角色恢复推进。Branch 是活的计算延续，不以静态 Snapshot 建模。
 
 Barrier 必须登记或排空在飞操作；资源或策略条件只能支持少于请求数量的候选时，允许显式降级并准确记录实际登记集合。
 
@@ -70,17 +68,17 @@ control plane 可将完整候选子树（允许含活跃 descendants）标记为
 
 ### 4.4 resolve
 
-`resolve` 依据真实结果返回或 validator 直接裁决（含无真实结果返回的跳过 / L3 路径）验证 Proposal、落实裁决并传播依赖变化：
+`resolve` 依据父分支真实结果返回或独立 validator 直接裁决（含跳过原真实调用的路径）验证 Proposal、落实裁决并传播依赖变化：
 1. 进入 `Promoting` 后关闭相关分支的新调用和写入准入，暂停目标环境，等待候选在飞调用与受管写者收敛；
 2. Runtime 确认移交后，才允许胜者或原父分支继续；
 3. 依赖真实结果比对时，Proposal 须声明 compatibility 条件（exact payload、基于受保证字段的 predicate 或受控映射）；无真实结果返回、仅由 validator 裁决时，按 validator 的可接受性标准判定。未通过验证（不兼容或不可接受）时导向 discard 或重执行，AScout 不修补基于错误具体值完成的计算。
 
 ### 4.5 Accept 与 winner continuation
 
-Accept 在同一 Chance 至多选出一个胜者，目标为其直接父级（`AuB`），分为两种模式：
+Accept 在同一 Chance 至多选出一个胜者，目标为其直接父分支，分为两种模式：
 
-- **Full（`Promote`）**：将候选（`SpB`）相对分叉基线的增量覆盖合入 `AuB`，保留未受影响的 `AuB` 改动，由 `SpB` 接管后续执行。Agent 在沙箱外时，Pi 沿用候选的 Branch、session 和独立后代；在飞模型推理不必结束即可接管。Runtime 仍须协调文件写入和环境交接；若旧 `AuB` 关键进展无法保留，则拒绝 Full。
-- **Part（`Yield` / `Salvage`）**：保留 `AuB` 原 Branch 与 session，按候选动作 ID 移交结果、关联文件和可复用的工具结果。文件经过三方冲突检查；Pi 优先追加原生消息，仅在没有可用原生消息时写入通知。`Yield` 不选赢家，保留尚有后续工作的候选并记住已交付的动作 ID。`Salvage` 清理 `SpB` 及其后代；同一父分支结算批次内由控制面统一保证 Single-Winner（`Promote`）、Single-Writer 与 WAW/RAW 文件冲突剥离以及 `target_action_id` 工具复用唯一性，无物理冲突的显式 `files: []` 纯通知 `Salvage` 可与胜者并存投递。
+- **Full（`Promote`）**：将候选相对分叉基线的增量覆盖合入父分支，保留未受影响的父分支改动，由候选接管后续执行。Agent 在沙箱外时，Pi 沿用候选的 Branch、session 和独立后代；在飞模型推理不必结束即可接管。Runtime 仍须协调文件写入和环境交接；若旧父分支关键进展无法保留，则拒绝 Full。
+- **Part（`Yield` / `Salvage`）**：保留父分支原 Branch 与 session，按候选动作 ID 移交结果、关联文件和可复用的工具结果。文件经过冲突与新鲜度检查；Pi 优先追加原生消息，仅在没有可用原生消息时写入通知。`Yield` 不选赢家，保留尚有后续工作的候选并记住已交付的动作 ID。`Salvage` 清理候选及其后代；同一父分支结算批次内由控制面统一保证 Single-Winner（`Promote`）、Single-Writer 与 WAW/RAW 文件冲突剥离以及 `target_action_id` 工具复用唯一性，无物理冲突的显式 `files: []` 纯通知 `Salvage` 可与胜者并存投递。
 
 直接父级仍为投机分支时，Full 继承父级外层依赖，Part 让原父级继续承担外层依赖；仅当外层确认后，结果和受管效果才向外层释放。
 
@@ -124,21 +122,13 @@ Ancestor 对 descendant 的单向可见性不赋予 parent 读取或写入 desce
 
 ### 5.3 Outcome 与效果边界
 
-Instrumentation 识别并规范化 operation 与 `pending-result boundary`；当真实 operation 发起并完成后，由 `PublishOutcome` 自动将结果投递至 `OutcomeSlot`（非独立 Agent-facing 命令）；若策略跳过原调用而仅由 validator 裁决，则不产生真实 outcome 投递。共享或外部操作效果受 [效果管理设计](effect-management.md) 约束。
+Instrumentation 识别并规范化动作执行边界，在真实操作完成后上报真实 outcome 与证据；若策略跳过原调用而仅由 validator 裁决，则不产生真实 outcome。共享或外部操作效果受 [效果管理设计](effect-management.md) 约束。
 
 ### 5.4 输入传播
 
 进入某 Branch 的新输入对该 Branch 及其所有 descendants 可见；每个 Branch 独立维护输入读取位置，消费彼此互不抢占。Root 收到的输入 fan-out 给所有活跃 descendants，child 私有输入不进入 sibling。输入是否读完不阻塞子树提交。
 
 当用户输入（如中止操作）改变了已有 Proposal 依赖的前提时，所有依赖该前提的 Branch 及其子树立即剪枝清理；未受该前提影响的分支继续保留。
-
-## 6. 显式 Agent 感知设计（当前不支持）
-
-本节保留未来协作型 Agent 显式参与 Branch 生命周期的设计接口位置，默认 Agent 不需要也不依赖此能力。
-
-- 未来可开放两类查询（自身 `context`、direct `children`）与五类生命周期槽位（`branch`、`commit`、`accept`、`discard`、等待 `event`）。`branch` 创建 direct children，返回 session-scoped opaque candidate handles，限制只能操作直接子分支。
-- Direct children 的 `resolver capability` 默认由 parent Agent 持有，可在 Session/Branch 创建时委托给 control plane（不设日常 `delegate-resolver` 命令）。
-- 即便启用显式感知，端用户仍只通过主对话操作当前 Authority；候选仅以只读方式展示，且必须服从 control plane 的 single-winner、假设依赖与 Runtime 清理约束。
 
 ## 边界与不变量
 
@@ -150,7 +140,7 @@ Instrumentation 识别并规范化 operation 与 `pending-result boundary`；当
 ## 相关文档
 
 - [架构](../architecture.md)：三侧责任边界与模块结构
-- [设计模型](../design-model.md)：抽象分层与跨领域约束
+- [心智模型](../mental-model.md)：全局定位与跨领域设计不变量
 - [效果管理设计](effect-management.md)：shared/external operation 与 obligation
 - [Instrumentation 设计](agent-integration.md)：接入组件与历史父链整理
 - [设计决策](decisions.md)：Branch 生命周期关键取舍速查

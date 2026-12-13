@@ -84,8 +84,8 @@ node tools/replay/verify/b1-pi.ts
 
 文档以 [心智模型](docs/mental-model.md) 为唯一概念根文档，其余仅保留高层设计与使用命令（具体实现以源码为准）：
 
-- [心智模型](docs/mental-model.md)：项目定位、核心动机、工作与支撑模型鸟瞰
-- [设计模型](docs/design-model.md)：Policy / Mechanism / Runtime 抽象分层与跨领域约束
+- [心智模型](docs/mental-model.md)：项目定位、抽象分层、工作模型与跨领域不变量
 - [一级架构](docs/architecture.md)：三侧责任边界与控制闭环
-- [Branch 语义设计](docs/design/branch-semantics.md)：树结构、状态机与裁决语义
-- [设计决策](docs/design/decisions.md) · [术语表](docs/design/glossary.md)
+- [Branch 语义设计](docs/design/branch-semantics.md)：树结构、状态机、过继与裁决语义
+- [Policy Decisions](docs/design/policy-decisions.md)：九类策略决策与结算管道
+- [设计决策](docs/design/decisions.md)：关键架构取舍与理由

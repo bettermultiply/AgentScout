@@ -33,7 +33,7 @@ AScout 不把投机执行固化为单一线性流程，而是组织为一组可�
   - **`Yield`**：候选在不终止的情况下向权威交付中间客观结果或信号，退出前再行结算。
   - **`Discard` / `Preempt`**：淘汰并停止候选及其子树，释放其占用资源。
 
-工作模型的完整抽象定义见 [设计模型](design-model.md) §2，状态转换与生命周期见 [Branch 语义设计](design/branch-semantics.md)。
+状态转换与生命周期见 [Branch 语义设计](design/branch-semantics.md)。
 
 ## 3. 三个支撑模型
 
@@ -41,11 +41,19 @@ AScout 不把投机执行固化为单一线性流程，而是组织为一组可�
 
 1. **投机过程与 Policy Decisions**：用抽象的投机边（Edge）刻画投机形状，运行时由 Chance、Proposal 与 Branch 承载；9 类可替换决策（`admit`、`select`、`rebalance`、`extent`、`predict`、`launch`、`effect`、`match`、`dispose`）覆盖从准入到处置的完整决策面，并由 `AssumptionSet` 追踪嵌套依赖。
 2. **状态与效果**：统一管理文件、进程、内存、输入、外部服务等状态域与效果分类，在验证与提交条件满足前约束投机产物对外界与权威主线的可见性。
-3. **Speculation Contract**：明确 Policy 表达、control plane 编排与 Runtime 可观察能力之间的对齐契约，使能力要求与运行结果可校验、可降级。
+3. **Speculation Contract**：对齐 **Policy（9 类抽象决策面）→ Mechanism（横跨三侧的固定正确性实现责任）→ Runtime（动作承载与隔离边界）**，在加载期校验策略与后端能力匹配，在运行期凭真实回执推进状态转换。
 
-支撑模型的详细设计见 [Policy Decisions 设计](design/policy-decisions.md)、[效果管理设计](design/effect-management.md) 与 [Speculation Contract 设计](design/speculation-contract.md)。
+支撑模型的详细设计见 [Policy Decisions 设计](design/policy-decisions.md)、[效果管理设计](design/effect-management.md) 与 [runtime proxy 契约设计](design/runtime-adapter-contract.md)。
 
-## 4. 系统结构鸟瞰
+## 4. 跨领域设计不变量
+
+1. **策略不固化**：凡可由 Policy 决定的调度、准入、验证与处置权，不固化在核心机制或 Runtime 中。
+2. **正确性不依赖策略自律**：隔离、single-winner、资源归属、效果屏障与清理必须由 Mechanism 强制兜底。
+3. **跨层语义显式表达**：策略要求、后端能力声明与运行时证据均须显式传递，不依赖隐含假设。
+4. **能力不足不静默妥协**：Runtime 无法满足要求时必须拒绝执行或明确降级，不得静默降格保证强度。
+5. **扩展不破坏固定不变量**：新增策略、Backend 或状态域不得绕过 Branch 边界、假设依赖与清理契约。
+
+## 5. 系统结构鸟瞰
 
 ### 三侧责任边界
 
@@ -55,14 +63,13 @@ AScout 不把投机执行固化为单一线性流程，而是组织为一组可�
 
 ### 核心对象与所有权
 
-- **Session → Speculative Tree → Task**：一个 Session 对应一棵 Speculative Tree，同一对话中的多轮 Task 共用这棵树；Agent 完成本轮工作并等待用户输入时结束执行，待 Authority 成果确认物化后宣告任务成功。
+- **Session → Speculative Tree → Task**（运行目录标识 `run id` 独立于原生 session id 与 task id）：一个 Session 对应一棵 Speculative Tree，同一对话中的多轮 Task 共用这棵树；Agent 完成本轮工作并等待用户输入时结束执行，待 Authority 成果确认物化后宣告任务成功。
 - **Branch → `Option<Environment>`**：Branch 是 Tree 中的单个分支节点（含后代时称“Branch 及其子树”），可按需向 Runtime 申请并独占绑定一个 Environment。control plane 拥有树与绑定关系，Runtime 拥有环境及其底层资源。
 - **权威主线与状态交接**：用户始终通过同一主对话操作当前 **Authority**；候选仅支持只读观察。系统必须通过机制保障状态交接正确性，并最终整理为反映真实结果序列的权威执行历史。
 
 ## 相关文档
 
-- [设计模型](design-model.md)：抽象分层（Policy / Mechanism / Runtime）、7 阶段与跨领域约束
 - [架构](architecture.md)：系统一级组件与控制闭环
 - [Branch 语义设计](design/branch-semantics.md)：Branch 生命周期、可见性与 single-winner 语义
-- [术语表](design/glossary.md)：标准术语一句话定义与出处
+- [Policy Decisions 设计](design/policy-decisions.md)：九类决策语义与单调结算管道
 - [设计决策](design/decisions.md)：关键设计取舍与理由
