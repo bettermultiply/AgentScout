@@ -408,7 +408,7 @@ impl SpeculativeTree {
                     branch
                         .active_actions
                         .get(&action_id)
-                        .map(|action| (action.name.clone(), action.arguments.clone(), ms))
+                        .map(|action| (action.name.clone(), ms))
                 })
         } else {
             None
@@ -430,10 +430,10 @@ impl SpeculativeTree {
         } else {
             None
         };
-        if let Some((tool_name, tool_args, ms)) = tool_latency_sample {
+        if let Some((tool_name, ms)) = tool_latency_sample {
             self.runtime_metrics
                 .tool_latency
-                .record_tool(&tool_name, tool_args.as_ref(), &result, ms);
+                .record_tool(&tool_name, ms);
         }
         if let Some(model) = failed_model {
             self.runtime_metrics.inference_load.record_failure(&model);
@@ -453,11 +453,11 @@ impl SpeculativeTree {
                 let resolver = metrics::MountResolver::new(mounts, workspace);
                 if writes {
                     progress.action_writes.get_or_insert_with(Default::default)
-                        .record(&action_id, &action.semantics, evidence.as_ref(), &resolver);
+                        .record(&action_id, evidence.as_ref(), &resolver);
                 }
                 if reads {
                     progress.action_reads.get_or_insert_with(Default::default)
-                        .record(&action_id, &action.semantics, evidence.as_ref(), &resolver);
+                        .record(&action_id, evidence.as_ref(), &resolver);
                 }
             }
             if net && action_kind == ActionKind::ToolExecution

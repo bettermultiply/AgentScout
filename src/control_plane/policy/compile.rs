@@ -542,6 +542,8 @@ pub(super) struct Definition {
     isolated_paths: Option<Vec<crate::protocol::contract::IsolatedPathSpec>>,
     #[serde(default)]
     pub(super) metrics: Vec<PolicyMetric>,
+    #[serde(default)]
+    pub(super) ignore_globs: Vec<String>,
     record: Option<RecordGrant>,
     on_task_end: Option<PythonBinding>,
     pub(super) select: SelectBinding,
@@ -791,6 +793,8 @@ pub struct CompiledPolicy {
     pub(crate) isolated_paths: Option<Vec<crate::protocol::contract::IsolatedPathSpec>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<PolicyMetric>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore_globs: Vec<String>,
     pub(super) decisions: BTreeMap<Decision, Binding>,
     pub(super) rules: Vec<Rule>,
     pub(super) requires: Requirements,
@@ -1251,6 +1255,9 @@ impl CompiledPolicy {
                 eprintln!("warning: effect for {} allows named tools but domain constraints still apply", rule.unwrap_or("authority"));
             }
         }
+        for glob in &self.ignore_globs {
+            require(!glob.trim().is_empty(), "ignore_globs entries must be nonempty strings")?;
+        }
         if let Some(grant) = &self.policy_model_grant {
             validate_model_grant(grant)?;
         }
@@ -1394,6 +1401,7 @@ impl PolicyEngine {
             builtin_files: builtin_sources(),
             runtime: definition.runtime,
             isolated_paths: definition.isolated_paths.map(expand_isolated_paths).transpose()?,
+            ignore_globs: definition.ignore_globs,
             metrics: {
                 let mut metrics = definition.metrics;
                 for binding in decisions.values().chain(rules.iter().flat_map(|r| r.decisions.values())) {
@@ -1703,4 +1711,64 @@ fn normalize_slot(
         });
     }
     Ok(Some(Value::Object(map)))
+}
+
+pub(crate) fn path_matches_any_glob(path: &str, globs: &[String]) -> bool {
+    if globs.is_empty() {
+        return false;
+    }
+    let clean_path = path.trim_matches('/');
+    let path_segs: Vec<&str> = clean_path.split('/').filter(|s| !s.is_empty()).collect();
+    globs.iter().any(|pattern| {
+        let clean_pat = pattern.trim_matches('/');
+        let pat_segs: Vec<&str> = clean_pat.split('/').filter(|s| !s.is_empty()).collect();
+        glob_segments_match(&pat_segs, &path_segs)
+    })
+}
+
+fn glob_segments_match(pat: &[&str], path: &[&str]) -> bool {
+    let (m, n) = (pat.len(), path.len());
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    for i in 1..=m {
+        if pat[i - 1] == "**" {
+            dp[i][0] = dp[i - 1][0];
+        }
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            if pat[i - 1] == "**" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if glob_part_match(pat[i - 1], path[j - 1]) {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+        }
+    }
+    dp[m][n]
+}
+
+fn glob_part_match(pat: &str, text: &str) -> bool {
+    let (p, t) = (pat.as_bytes(), text.as_bytes());
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_idx) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }

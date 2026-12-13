@@ -6,7 +6,6 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools';
 import {
     formatToolActionResult,
-    inferToolSemantics,
     mergeReusedContent,
     parseBashCapturedState,
     shouldSkipSegment,
@@ -155,7 +154,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
                 const entry = branch.checkpoints.get(subId);
                 const fields = { task_id: taskId, branch_id: branch.id, action_id: subId, action_kind: 'tool_execution' };
                 await report({ ...fields, message: 'action_started', name: exec.name, arguments: segArgs,
-                    semantics: inferToolSemantics(exec.name, segArgs), checkpoint: entry?.token, timestamp_ms: Date.now() });
+                    checkpoint: entry?.token, timestamp_ms: Date.now() });
                 let segResult: ToolExecutionResult | undefined;
                 try {
                     segResult = await withAction(branch.id, subId, async () => {
@@ -242,7 +241,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
         const started = Date.now();
         const entry = branch.checkpoints.get(exec.callId);
         await report({ ...fields, message: 'action_started', name: exec.name, arguments: arguments_,
-            semantics: inferToolSemantics(exec.name, arguments_), checkpoint: entry?.token, timestamp_ms: started });
+            checkpoint: entry?.token, timestamp_ms: started });
         let result: ToolExecutionResult | undefined;
         try {
             result = await withAction(branch.id, exec.callId, async () => {
@@ -460,7 +459,7 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
             const entry = branch.checkpoints.get(subId);
             const fields = { task_id: taskId, branch_id: branch.id, action_id: subId, action_kind: 'tool_execution' };
             await report({ ...fields, message: 'action_started', name: 'bash', arguments: segArgs,
-                semantics: inferToolSemantics('bash', segArgs), checkpoint: entry?.token, timestamp_ms: Date.now() });
+                checkpoint: entry?.token, timestamp_ms: Date.now() });
             let segResult: ToolExecutionResult | undefined;
             try {
                 segResult = await withAction(branch.id, subId, async () => {

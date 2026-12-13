@@ -473,15 +473,11 @@ impl ActionWrites {
     pub(super) fn record(
         &mut self,
         action_id: &str,
-        semantics: &[ActionSemantic],
         evidence: Option<&Value>,
         resolver: &MountResolver<'_>,
     ) {
         let writes = evidence.and_then(|e| e.get("action_writes"));
-        if writes.is_some()
-            || semantics.contains(&ActionSemantic::Write)
-            || semantics.contains(&ActionSemantic::Exec)
-        {
+        if writes.is_some() {
             self.0.record(action_id, writes, false, resolver);
         }
     }
@@ -523,15 +519,11 @@ impl ActionReads {
     pub(super) fn record(
         &mut self,
         action_id: &str,
-        semantics: &[ActionSemantic],
         evidence: Option<&Value>,
         resolver: &MountResolver<'_>,
     ) {
         let reads = evidence.and_then(|e| e.get("action_reads"));
-        if reads.is_some()
-            || semantics.contains(&ActionSemantic::Read)
-            || semantics.contains(&ActionSemantic::Exec)
-        {
+        if reads.is_some() {
             self.0.record(action_id, reads, true, resolver);
         }
     }
@@ -691,36 +683,8 @@ pub(super) struct ToolLatencyMetrics {
 }
 
 impl ToolLatencyMetrics {
-    pub(super) fn record_tool(
-        &mut self,
-        tool_name: &str,
-        args: Option<&Value>,
-        result: &Value,
-        duration_ms: u64,
-    ) {
+    pub(super) fn record_tool(&mut self, tool_name: &str, duration_ms: u64) {
         self.record_key(tool_name, duration_ms);
-        let subcommands = result
-            .get("details")
-            .and_then(|details| details.get("subcommands"))
-            .or_else(|| result.get("subcommands"))
-            .and_then(Value::as_array);
-        if let Some(entries) = subcommands {
-            for entry in entries {
-                if let (Some(cmd), Some(ms)) = (
-                    entry.get("command").and_then(Value::as_str),
-                    entry.get("duration_ms").and_then(Value::as_u64),
-                ) && let Some(key) = command_key(tool_name, cmd)
-                {
-                    self.record_key(&key, ms);
-                }
-            }
-        } else if let Some(cmd) = args.and_then(|a| a.get("command")).and_then(Value::as_str)
-            && !cmd.contains([';', '|', '\n'])
-            && !cmd.contains("&&")
-            && let Some(key) = command_key(tool_name, cmd)
-        {
-            self.record_key(&key, duration_ms);
-        }
     }
 
     fn record_key(&mut self, key: &str, duration_ms: u64) {
@@ -906,32 +870,6 @@ impl RuntimeMetrics {
     }
 }
 
-fn is_env_assignment(token: &str) -> bool {
-    let Some((name, _)) = token.split_once('=') else {
-        return false;
-    };
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-fn command_key(tool_name: &str, command: &str) -> Option<String> {
-    let token = command
-        .split_whitespace()
-        .find(|tok| !is_env_assignment(tok))?;
-    let base = token.rsplit('/').next().unwrap_or(token);
-    if base.is_empty()
-        || base.len() > 32
-        || !base
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-    {
-        return None;
-    }
-    Some(format!("{tool_name}:{base}"))
-}
 
 impl BranchProgress {
     pub(crate) fn action_counts_json(&self) -> Value {
@@ -1074,10 +1012,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tool_latency_evicts_least_recently_used_and_buckets_subcommands() {
+    fn tool_latency_evicts_least_recently_used_and_records_by_tool_name() {
         let mut metrics = ToolLatencyMetrics::default();
         for i in 0..(MAX_TOOL_BUCKETS + 4) {
-            metrics.record_tool(&format!("tool_{i}"), None, &Value::Null, (i as u64 + 1) * 10);
+            metrics.record_tool(&format!("tool_{i}"), (i as u64 + 1) * 10);
         }
         assert_eq!(metrics.buckets.len(), MAX_TOOL_BUCKETS);
         let json = metrics.to_json();
@@ -1085,24 +1023,10 @@ mod tests {
         assert!(json.get(&format!("tool_{}", MAX_TOOL_BUCKETS + 3)).is_some());
 
         let mut bash_metrics = ToolLatencyMetrics::default();
-        let result = json!({
-            "details": {
-                "subcommands": [
-                    {"command": "RUST_LOG=debug /usr/bin/cargo test", "exit_code": 0, "pipestatus": [0], "duration_ms": 1200},
-                    {"command": "git status", "exit_code": 0, "pipestatus": [0], "duration_ms": 15}
-                ]
-            }
-        });
-        bash_metrics.record_tool(
-            "bash",
-            Some(&json!({"command": "RUST_LOG=debug /usr/bin/cargo test && git status"})),
-            &result,
-            1220,
-        );
+        bash_metrics.record_tool("bash", 1220);
         let out = bash_metrics.to_json();
         assert_eq!(out["bash"]["last_ms"], 1220);
-        assert_eq!(out["bash:cargo"]["last_ms"], 1200);
-        assert_eq!(out["bash:git"]["last_ms"], 15);
+        assert!(out.get("bash:cargo").is_none());
     }
 
     #[test]

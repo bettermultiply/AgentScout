@@ -6,7 +6,6 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{NonNull, null};
 
-use crate::runtime::backends::filesystem::util::is_cache_noise_path;
 
 pub(super) const EVT_DENY_KILL: u32 = 1;
 pub(super) const EVT_FIRST_WRITE: u32 = 2;
@@ -59,9 +58,7 @@ impl CommandWrites {
             self.truncated = true;
             return;
         };
-        if !is_cache_noise_path(&path) {
-            self.paths.insert(path);
-        }
+        self.paths.insert(path);
     }
 }
 
@@ -167,9 +164,6 @@ impl CommandReads {
             self.truncated = true;
             return;
         };
-        if is_cache_noise_path(&path) {
-            return;
-        }
         let flag = if event.kind == EVT_DIR_READ {
             DIR_LISTED
         } else {
@@ -449,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn filters_cache_noise_but_keeps_semantic_git_files() {
+    fn records_all_physical_paths_including_caches_and_git_objects() {
         let mut reads = CommandReads::default();
         reads.record(make_event(EVT_FILE_READ, "/workspace/__pycache__/a.pyc"));
         reads.record(make_event(EVT_FILE_READ, "/workspace/.pytest_cache/v/cache"));
@@ -459,7 +453,25 @@ mod tests {
 
         assert_eq!(
             reads.paths(),
-            vec!["/workspace/.git/HEAD", "/workspace/.git/index"]
+            vec![
+                "/workspace/.git/HEAD",
+                "/workspace/.git/index",
+                "/workspace/.git/objects/ab/cd",
+                "/workspace/.pytest_cache/v/cache",
+                "/workspace/__pycache__/a.pyc",
+            ]
+        );
+
+        let mut writes = CommandWrites::default();
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/__pycache__/a.pyc"));
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/.git/objects/ab/cd"));
+        let recorded: Vec<&str> = writes.paths().filter_map(|p| p.to_str()).collect();
+        assert_eq!(
+            recorded,
+            vec![
+                "/workspace/.git/objects/ab/cd",
+                "/workspace/__pycache__/a.pyc",
+            ]
         );
     }
 }
