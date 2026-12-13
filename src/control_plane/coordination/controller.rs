@@ -5,7 +5,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, B
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, SplitSegment, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
+    AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     BranchDispositionOutcome, MatchOutcome, Promotion, ToolReuse, ValidationOutcome,
     ValidationVerdict,
 };
@@ -637,7 +637,6 @@ impl SpeculationCoordinator {
             }
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
-        let mut first_split: Option<Vec<SplitSegment>> = None;
         let mut min_recheck: Option<u64> = None;
         for (rule, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
             if !checked {
@@ -665,16 +664,6 @@ impl SpeculationCoordinator {
                     min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
                 }
             }
-            if first_split.is_none()
-                && let Some(raw_segments) = result.get("split").and_then(|s| s.get("segments")).and_then(Value::as_array)
-                && raw_segments.len() >= 2
-                && let Ok(segments) = serde_json::from_value::<Vec<SplitSegment>>(Value::Array(raw_segments.clone()))
-            {
-                first_split = Some(segments);
-            }
-        }
-        if let Some(segments) = first_split {
-            return Ok(SplitExecute { segments });
         }
         if let Some(recheck_after_ms) = min_recheck {
             return Ok(Defer { recheck_after_ms });

@@ -1047,15 +1047,6 @@ class WithState(Generic[T]):
 
 
 @dataclass(frozen=True, slots=True)
-class SplitSegment:
-    command: str
-    op: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {'op': self.op, 'command': self.command}
-
-
-@dataclass(frozen=True, slots=True)
 class ArgvPattern:
     program_basename: str
     args_prefix: tuple[str, ...] = ()
@@ -1089,17 +1080,6 @@ class Admit:
         return {
             'admit': True,
             'fork_trigger': trigger.to_dict() if hasattr(trigger, 'to_dict') else dict(trigger),
-        }
-
-    @staticmethod
-    def split_command(segments: Sequence[SplitSegment | Mapping[str, Any]]) -> dict[str, Any]:
-        return {
-            'admit': False,
-            'split': {
-                'segments': [
-                    s.to_dict() if hasattr(s, 'to_dict') else dict(s) for s in segments
-                ]
-            },
         }
 
 

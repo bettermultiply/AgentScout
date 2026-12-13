@@ -24,23 +24,7 @@ pub(super) struct AdmitStructured {
     #[serde(default)]
     pub recheck_after_ms: Option<u64>,
     #[serde(default)]
-    pub split: Option<AdmitSplit>,
-    #[serde(default)]
     pub fork_trigger: Option<ForkTrigger>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AdmitSplit {
-    pub segments: Vec<AdmitSplitSegment>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AdmitSplitSegment {
-    pub command: String,
-    #[serde(default)]
-    pub op: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -296,27 +280,13 @@ pub(crate) fn validate_decision_result(
             let parsed: AdmitOutput = serde_json::from_value(result.clone()).map_err(|_| invalid_err())?;
             if let AdmitOutput::Structured(s) = parsed {
                 if s.recheck_after_ms.is_some() {
-                    require(!s.admit && s.split.is_none() && s.fork_trigger.is_none(), "invalid or currently unsupported admit.check result")?;
+                    require(!s.admit && s.fork_trigger.is_none(), "invalid or currently unsupported admit.check result")?;
                 }
                 if let Some(trigger) = &s.fork_trigger {
                     require(
-                        s.admit && s.split.is_none() && trigger.is_valid(),
+                        s.admit && trigger.is_valid(),
                         "invalid or currently unsupported admit.check result",
                     )?;
-                }
-                if let Some(split) = s.split {
-                    require(!s.admit && split.segments.len() >= 2, "invalid or currently unsupported admit.check result")?;
-                    for (idx, seg) in split.segments.iter().enumerate() {
-                        require(nonblank_str(&seg.command), "invalid or currently unsupported admit.check result")?;
-                        if idx == 0 {
-                            require(seg.op.is_none(), "invalid or currently unsupported admit.check result")?;
-                        } else {
-                            require(
-                                seg.op.as_deref().is_some_and(|op| matches!(op, "&&" | "||" | ";" | "\n")),
-                                "invalid or currently unsupported admit.check result",
-                            )?;
-                        }
-                    }
                 }
             }
         }
@@ -802,7 +772,6 @@ allowed_params = {
 fixtures = [
     ('admit.check', {}, schema._serialize_value(True)),
     ('admit.check', {}, schema._serialize_value(ap.Admit.recheck(50))),
-    ('admit.check', {}, schema._serialize_value(ap.Admit.split_command((ap.SplitSegment('a'), ap.SplitSegment('b', op='&&'))))),
     ('admit.check', {}, schema._serialize_value(ap.Admit.deferred(ap.ForkTrigger(patterns=(ap.ArgvPattern(program_basename='pytest'),))))),
     ('select', {'pending_chances': [{'chance_id': 'c1'}]}, schema._serialize_value(['c1'])),
     ('rebalance', {'active': [{'branch_id': 'b1'}], 'paused': [{'branch_id': 'b2'}]},

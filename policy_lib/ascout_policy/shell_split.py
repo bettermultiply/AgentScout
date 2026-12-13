@@ -192,15 +192,6 @@ def split_by_predicate(command, predicate):
     return _coalesce_spans(command, spans, predicate) if spans else None
 
 
-def match_or_split(command, predicate):
-    """Single-pass check: True for a single matching statement, segments list for splittable compound, else False."""
-    spans = _statement_spans(command)
-    if not spans:
-        return False
-    if len(spans) == 1:
-        return bool(predicate(spans[0][3]))
-    return _coalesce_spans(command, spans, predicate) or False
-
 
 def split_pipeline_stages(statement):
     """Split a single top-level shell statement into pipeline stages on top-level '|'."""
