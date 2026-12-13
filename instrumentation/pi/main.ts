@@ -8,7 +8,6 @@ import {
     createHost,
     createToolEvidenceTracker,
     formatToolActionResult,
-    inferToolSemantics,
     mergeReusedContent,
     pendingSiblingCalls,
     runTurnContinuation,
@@ -18,7 +17,7 @@ import {
 } from '../core/index.ts';
 import { SessionTree } from './session-tree.ts';
 import { Notifications } from './notification.ts';
-import { symlinkSync, renameSync, realpathSync, statSync, rmSync } from 'node:fs';
+import { realpathSync, statSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import {environmentTools} from './tools.ts';
 import { Interaction } from './interaction.ts';
@@ -134,8 +133,6 @@ async function createAgentSession({beforeModelInference, ...options}) {
     nativeCommandSources.set(result.session, () => extension.getCommands());
     return result;
 }
-const sessionFile = process.env.ASCOUT_SESSION_FILE;
-if (!sessionFile) throw Error('ASCOUT_SESSION_FILE is required');
 const nativeReference = JSON.parse(process.env.ASCOUT_OPEN_SESSION ?? 'null');
 function openNativeSession(reference) {
     const file = realpathSync(reference.file);
@@ -153,18 +150,7 @@ let tree = new SessionTree(nativeReference ? openNativeSession(nativeReference) 
 const promptCacheSessionId = tree.manager.getSessionId?.() ?? tree.manager.getHeader().id;
 const nativeTail = nativeReference ? tree.tail(tree.authority) : undefined;
 tree.readOnlyUntilPrompt = Boolean(nativeReference);
-function linkSession(manager = tree.manager) {
-    const file = manager.getSessionFile();
-    if (nativeReference) {
-        try { if (realpathSync(sessionFile) === file) return; }
-        catch (error) { if (error.code !== 'ENOENT') throw error; }
-    }
-    const temporary = `${sessionFile}.${randomUUID()}.link`;
-    symlinkSync(file, temporary);
-    try { renameSync(temporary, sessionFile); }
-    finally { rmSync(temporary, {force:true}); }
-}
-if (!nativeReference) linkSession();
+
 const { Type } = require('typebox');
 const args = process.argv.slice(2);
 const socketPath = args.shift();
@@ -784,7 +770,7 @@ function install(session,branch) {
         }
         const toolCheckpoint=prepareCheckpoint();
         actions.remove(branch, context.toolCall.id);
-        await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:args,semantics:inferToolSemantics(context.toolCall.name, args),checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
+        await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:context.toolCall.id,action_kind:'tool_execution',name:context.toolCall.name,arguments:args,checkpoint:toolCheckpoint,timestamp_ms:Date.now()});
         return previous;
         } catch(error) {
             actions.remove(branch, context.toolCall.id);
@@ -1030,9 +1016,8 @@ async function handle(command) {
             if(host.closing||cancelled.has(branch)){sessions.set(branch,session);await stopSession(branch);return}
             await report({message:'branch_created',branch_id:branch});
             if(nativeReference){
-                // branch_started opens input, so restore history and its link first.
+                // branch_started opens input, so restore history first.
                 await reportSessionHistory(branch,manager);
-                linkSession();
             }
             await report({message:'branch_started',branch_id:branch});
             await report({message:'branch_ready',branch_id:branch});
@@ -1439,7 +1424,7 @@ const driver: ProductDriver = {
     handle,
     sessionReference() {
         const {id, cwd} = tree.manager.getHeader();
-        return {file: tree.manager.getSessionFile(), id, cwd};
+        return {file: tree.manager.getSessionFile(), id, cwd, driver: 'pi'};
     },
     cancelPending(branch) {
         interaction.cancel(branch);

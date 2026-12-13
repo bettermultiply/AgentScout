@@ -939,8 +939,8 @@ fn runtime_metrics_record_tool_latency_and_inference_load_only_when_enabled() {
 
     let tool_latency = tree.tool_latency_json();
     assert_eq!(tool_latency["bash"]["last_ms"], 1500);
-    assert_eq!(tool_latency["bash:cargo"]["last_ms"], 1450);
-    assert_eq!(tool_latency["bash:git"]["last_ms"], 40);
+    assert!(tool_latency.get("bash:cargo").is_none());
+    assert!(tool_latency.get("bash:git").is_none());
 
     let load = tree.inference_load_json(8500);
     assert_eq!(load["total_in_flight"], 1);

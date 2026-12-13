@@ -47,6 +47,9 @@ const { positionals: [socketPath, agentId = 'agent'], values } = parseArgs({
 if (!socketPath) throw Error('dsh instrumentation requires an Agent socket path');
 const requestedModel = values.model === undefined ? undefined : modelSelection(values.model);
 const taskId = process.env.ASCOUT_TASK_ID ?? '';
+const nativeReference = JSON.parse(process.env.ASCOUT_OPEN_SESSION ?? 'null') as
+    | { file?: string; id?: string; cwd?: string; driver?: string }
+    | null;
 const host = createHost({ socketPath, agentId, taskId, serviceName: 'ascout-dsh' });
 const { ascProxy, access, report } = host;
 const modules = dshModules();
@@ -237,16 +240,22 @@ function prompt(branchId: string, text: unknown) {
     authority.handle.agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }));
 }
 
-async function createBranch(command: Command, options: Omit<CreateAgentOptions, 'sessionId' | 'meta'>,
+async function createBranch(command: Command, options: Omit<CreateAgentOptions, 'sessionId' | 'meta'> & { resumeId?: string },
     state: Partial<Pick<Branch, 'continueStep' | 'continuationAction' | 'predictedCalls'>> = {}) {
     const id = command.branch_id;
     if (typeof command.workspace !== 'string' || branches.has(id)) throw Error('Branch requires a unique id and a workspace');
     const cwd = command.workspace;
-    const sessionId = SessionId(randomUUID());
+    const { resumeId, ...createOptions } = options;
+    const sessionId = SessionId(resumeId ?? randomUUID());
+    if (resumeId && !(await persistence.stat(sessionId))?.location?.path) {
+        throw Error(`Invalid dsh session reference: ${resumeId}`);
+    }
     const unregister = registerBranch(sessionId, { id, cwd });
     try {
-        const handle = await registry.create({ ...options, sessionId, meta: { cwd, isSeeded: options.seed !== undefined } });
-        if (host.closing || cancelled.has(id) || options.signal?.aborted) {
+        const handle = resumeId
+            ? await registry.resume({ resumeSessionId: sessionId, agentOptions: createOptions.agentOptions })
+            : await registry.create({ ...createOptions, sessionId, meta: { cwd, isSeeded: createOptions.seed !== undefined } });
+        if (host.closing || cancelled.has(id) || createOptions.signal?.aborted) {
             await handle.dispose();
             throw Error('Branch creation cancelled');
         }
@@ -257,7 +266,6 @@ async function createBranch(command: Command, options: Omit<CreateAgentOptions, 
         return branch;
     } catch (error) { unregister(); throw error; }
 }
-
 async function started(branch: LiveBranch) {
     for (const message of ['branch_created', 'branch_started', 'branch_ready']) await emit(branch.id, message);
 }
@@ -519,9 +527,23 @@ const driver: ProductDriver = {
                     if (!provider) throw Error(`dsh model unavailable: ${selection.provider}/${selection.model}`);
                     selection = { ...selection, provider };
                 }
-                authority = await createBranch(command, { agentOptions: selection ?? ctx.get('agentDefaultModel')!.currentSelection() });
+                authority = await createBranch(command, {
+                    agentOptions: selection ?? ctx.get('agentDefaultModel')!.currentSelection(),
+                    resumeId: nativeReference?.id,
+                });
+                await updateReference(authority);
                 commandCatalog = ctx.get('commands')?.list(authority.handle.agent) ?? [];
-                await started(authority);
+                await emit(id, 'branch_created');
+                if (nativeReference?.id) {
+                    const restored = authority.handle.agent.session.snapshotEvents().flatMap(event => {
+                        if (event.type === 'user/message' && event.data.source.kind === 'user') return [event.data];
+                        if (event.type === 'assistant/message' || event.type === 'tool/result') return [event.data.message];
+                        return [];
+                    });
+                    if (restored.length) await emit(id, 'session_history', { entries: restored });
+                }
+                await emit(id, 'branch_started');
+                await emit(id, 'branch_ready');
                 await emit(id, 'commands_listed', { request_id: 'startup', commands: commandCatalog });
                 if (command.prompt && !host.closing) prompt(id, command.prompt);
                 return;

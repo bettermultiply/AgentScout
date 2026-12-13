@@ -392,6 +392,7 @@ impl SpeculationCoordinator {
                                 &freshness,
                                 &comp.unchanged_files,
                                 &comp.unchanged_dirs,
+                                &policy.ignore_globs,
                             );
                     }
                 }
@@ -426,6 +427,7 @@ impl SpeculationCoordinator {
                                     &freshness,
                                     &comp.unchanged_files,
                                     &comp.unchanged_dirs,
+                                    &policy.ignore_globs,
                                 );
                         }
                     }
@@ -1626,7 +1628,7 @@ impl SpeculationCoordinator {
             );
             match_ctx.insert(
                 "action_freshness".into(),
-                compute_action_freshness(&inputs, &[], &[]),
+                compute_action_freshness(&inputs, &[], &[], &policy.ignore_globs),
             );
             Some(inputs)
         } else {
@@ -1891,7 +1893,7 @@ impl SpeculationCoordinator {
                     entry["candidate_results"].as_array().map(Vec::as_slice).unwrap_or(&[]),
                     super::context::extract_authority_suffix(tree, Some(chance_id), parent, Some(candidate_id)),
                 );
-                entry["action_freshness"] = compute_action_freshness(&inputs, &[], &[]);
+                entry["action_freshness"] = compute_action_freshness(&inputs, &[], &[], &policy.ignore_globs);
                 Some(inputs)
             } else {
                 None
@@ -2525,7 +2527,10 @@ fn build_overlap_check(
     let source_env = branch.environment_id.as_deref()?;
     let suffix = super::context::extract_authority_suffix(tree, chance_id, parent, Some(branch.branch_id.as_str()));
     let auth_writes = suffix.get("action_writes")?;
-    let writes: Vec<&str> = collect_record_paths(auth_writes).into_iter().collect();
+    let writes: Vec<&str> = collect_record_paths(auth_writes)
+        .into_iter()
+        .filter(|p| !crate::control_plane::policy::path_matches_any_glob(p, &policy.ignore_globs))
+        .collect();
     if writes.is_empty() {
         return None;
     }
@@ -2656,11 +2661,16 @@ fn compute_action_freshness(
     inputs: &FreshnessInputs,
     unchanged_files: &[String],
     unchanged_dirs: &[String],
+    ignore_globs: &[String],
 ) -> Value {
     let Some(authority_writes) = inputs.authority_suffix.get("action_writes").filter(|v| v.is_object()) else {
         return json!({"available": false, "statuses": {}});
     };
-    let auth_writes_paths = collect_record_paths(authority_writes);
+    let is_ignored = |p: &str| crate::control_plane::policy::path_matches_any_glob(p, ignore_globs);
+    let auth_writes_paths: HashSet<&str> = collect_record_paths(authority_writes)
+        .into_iter()
+        .filter(|p| !is_ignored(p))
+        .collect();
     let auth_writes_truncated = authority_writes
         .get("truncated")
         .and_then(Value::as_bool)
@@ -2704,8 +2714,14 @@ fn compute_action_freshness(
             Some(read_rec) if read_rec.get("truncated").and_then(Value::as_bool).unwrap_or(true) => "unknown",
             Some(_) if auth_writes_truncated || tainted_writes_truncated => "tainted",
             Some(read_rec) => {
-                let read_paths = collect_record_paths(read_rec);
-                let read_dirs = collect_record_dir_listings(read_rec);
+                let read_paths: HashSet<&str> = collect_record_paths(read_rec)
+                    .into_iter()
+                    .filter(|p| !is_ignored(p))
+                    .collect();
+                let read_dirs: HashSet<&str> = collect_record_dir_listings(read_rec)
+                    .into_iter()
+                    .filter(|d| !is_ignored(d))
+                    .collect();
                 let effective_read_dirs: HashSet<&str> = read_dirs
                     .iter()
                     .copied()
@@ -2730,7 +2746,11 @@ fn compute_action_freshness(
             if write_rec.get("truncated").and_then(Value::as_bool).unwrap_or(false) {
                 tainted_writes_truncated = true;
             } else {
-                tainted_writes.extend(collect_record_paths(write_rec));
+                tainted_writes.extend(
+                    collect_record_paths(write_rec)
+                        .into_iter()
+                        .filter(|p| !is_ignored(p)),
+                );
             }
         }
     }
@@ -2770,13 +2790,13 @@ mod overlap_tests {
             }),
         };
 
-        let tainted = compute_action_freshness(&inputs, &[], &[]);
+        let tainted = compute_action_freshness(&inputs, &[], &[], &[]);
         assert_eq!(tainted["available"], json!(true));
         assert_eq!(tainted["statuses"]["a1"], json!("tainted"));
         assert_eq!(tainted["statuses"]["a2"], json!("tainted"));
         assert_eq!(tainted["statuses"]["a3"], json!("fresh"));
 
-        let cleared = compute_action_freshness(&inputs, &["/work/a.py".into()], &[]);
+        let cleared = compute_action_freshness(&inputs, &["/work/a.py".into()], &[], &[]);
         assert_eq!(cleared["statuses"]["a1"], json!("fresh"));
         assert_eq!(cleared["statuses"]["a2"], json!("fresh"));
         assert_eq!(cleared["statuses"]["a3"], json!("fresh"));
@@ -2932,7 +2952,7 @@ mod overlap_tests {
                 }
             }),
         };
-        let out = compute_action_freshness(&inputs, &[], &[]);
+        let out = compute_action_freshness(&inputs, &[], &[], &[]);
         assert_eq!(out["statuses"]["a1"], json!("tainted"));
         assert_eq!(out["statuses"]["a2"], json!("fresh"));
     }
@@ -2964,5 +2984,37 @@ mod overlap_tests {
         assert_eq!(files, vec!["/workspace/src/foo.py"]);
         // /workspace/src is direct parent of foo.py & bar.py; /workspace is NOT direct parent of any write.
         assert_eq!(dirs, vec!["/workspace/src"]);
+    }
+
+    #[test]
+    fn action_freshness_respects_policy_ignore_globs_without_exempting_git_state() {
+        let inputs = FreshnessInputs {
+            action_ids: vec!["a1".into(), "a2".into()],
+            action_reads: json!({
+                "by_action": [
+                    {"action_id": "a1", "paths": ["/work/__pycache__/mod.cpython-311.pyc"], "truncated": false},
+                    {"action_id": "a2", "paths": ["/work/.git/objects/ab/cd"], "truncated": false},
+                ]
+            }),
+            action_writes: json!({"by_action": []}),
+            authority_suffix: json!({
+                "truncated": false,
+                "action_writes": {
+                    "paths": [
+                        "/work/__pycache__/mod.cpython-311.pyc",
+                        "/work/.git/objects/ab/cd",
+                    ],
+                    "truncated": false
+                }
+            }),
+        };
+        let default_out = compute_action_freshness(&inputs, &[], &[], &[]);
+        assert_eq!(default_out["statuses"]["a1"], "tainted");
+        assert_eq!(default_out["statuses"]["a2"], "tainted");
+
+        let globs = vec!["**/__pycache__/**".to_owned(), "**/.pytest_cache/**".to_owned()];
+        let filtered_out = compute_action_freshness(&inputs, &[], &[], &globs);
+        assert_eq!(filtered_out["statuses"]["a1"], "fresh");
+        assert_eq!(filtered_out["statuses"]["a2"], "tainted");
     }
 }

@@ -148,13 +148,26 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
         "completed command's background writer must stop before drain confirms"
     );
     success(candidate.request("candidate").unwrap(), "echo holder remains available");
+    success(
+        candidate.request("candidate").unwrap(),
+        "sh -c 'while true; do printf x >> /app/bg.tick; sleep 0.02; done' &",
+    );
+    let bg_tick = slow_upper.join("bg.tick");
+    let tick_deadline = Instant::now() + Duration::from_secs(2);
+    while !bg_tick.exists() {
+        assert!(Instant::now() < tick_deadline, "background writer did not start");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     candidate.stop("candidate").unwrap();
     candidate.cleanup("candidate").unwrap();
     authority.stop("authority").unwrap();
     authority.cleanup("authority").unwrap();
-    assert!(
-        unsafe { libc::kill(pid, 0) } != 0,
+    let size_after_cleanup = fs::metadata(&bg_tick).map(|m| m.len()).unwrap_or(0);
+    std::thread::sleep(Duration::from_millis(80));
+    let size_later = fs::metadata(&bg_tick).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        size_after_cleanup, size_later,
         "environment cleanup must end background work with the holder"
     );
     backend.terminate(&BackendContext::new("candidate")).unwrap();

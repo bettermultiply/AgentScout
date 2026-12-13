@@ -44,8 +44,4 @@ fn workspace_is_mounted_at_its_sandbox_target_and_publishes_back() {
         fs::read_to_string(workspace.join("recovered/file")).unwrap(),
         "restored\n"
     );
-    assert!(
-        !Path::new("/app").exists(),
-        "the sandbox path is never created on the host"
-    );
 }

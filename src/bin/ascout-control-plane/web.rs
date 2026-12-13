@@ -1,4 +1,4 @@
-use super::{config, execution, foreground, ui};
+use super::{config, driver, execution, foreground, ui};
 use ascout::control_plane::{
     coordination::{execution as coordinator, resume::EndedRun, session},
     gateway::ui::{Assets, CreateRunRequest, Request, RequestError, RunHost},
@@ -28,9 +28,8 @@ pub struct WebLaunchTemplate {
     pub runs_dir: PathBuf,
     pub policy_dir: PathBuf,
     pub default_policy_path: PathBuf,
-    pub agent: foreground::Agent,
-    pub pi_root: Option<PathBuf>,
-    pub pi_agent_dir: Option<PathBuf>,
+    pub default_driver: driver::ResolvedDriver,
+    pub driver_context: driver::DriverContext,
     pub default_workspace: PathBuf,
     pub runtime_option: Option<PathBuf>,
     pub runtime_endpoint: Option<String>,
@@ -78,6 +77,7 @@ impl WebRunManager {
         run_id: String,
         run_lock: fs::File,
         prepared: session::Prepared,
+        resolved_driver: driver::ResolvedDriver,
     ) -> Result<LiveRunEntry, RequestError> {
         let run_dir = prepared.run_dir().to_path_buf();
         let ledger = Ledger::open(&run_dir.join("events.jsonl"))
@@ -115,9 +115,7 @@ impl WebRunManager {
                     ledger,
                     interface,
                     (events, receiver),
-                    template.agent,
-                    template.pi_root.as_deref(),
-                    template.pi_agent_dir.as_deref(),
+                    &resolved_driver,
                     &template.system_log,
                     template.adapter_override.as_deref(),
                 );
@@ -147,11 +145,6 @@ impl WebRunManager {
     fn resume_run(&self, run_id: &str) -> Result<LiveRunEntry, RequestError> {
         HistoryStore::validate_run_id(run_id)
             .map_err(|error| RequestError::BadRequest(error.to_string()))?;
-        if matches!(self.template.agent, foreground::Agent::Dsh) {
-            return Err(RequestError::BadRequest(
-                "Resuming a run is only supported by the Pi driver".into(),
-            ));
-        }
         let run_dir = self.template.runs_dir.join(run_id);
         if !run_dir.is_dir() || !run_dir.join("events.jsonl").is_file() {
             return Err(RequestError::NotFound(format!("Unknown run: {run_id}")));
@@ -162,11 +155,12 @@ impl WebRunManager {
             .map_err(|error| RequestError::Conflict(error.to_string()))?;
         let ended = EndedRun::open_resumable(&run_dir)
             .map_err(|error| RequestError::Conflict(format!("Cannot resume run: {error}")))?;
-        if ended.session["driver"] == "dsh" {
-            return Err(RequestError::BadRequest(
-                "Resuming a dsh run is not supported".into(),
-            ));
-        }
+        let resolved_driver = match ended.driver.as_deref() {
+            Some(id) if id != self.template.default_driver.id => driver::lookup(id)
+                .and_then(|manifest| manifest.resolve(&self.template.driver_context))
+                .map_err(|error| RequestError::BadRequest(error.to_string()))?,
+            _ => self.template.default_driver.clone(),
+        };
         let workspace_raw = ended
             .workspace
             .clone()
@@ -199,6 +193,7 @@ impl WebRunManager {
         let prepared = session::Prepared::new(
             run_id.to_owned(),
             run_dir,
+            resolved_driver.id.to_owned(),
             Some(ended),
             policy_path,
             saved_policy,
@@ -213,7 +208,7 @@ impl WebRunManager {
         )
         .map_err(|error| RequestError::Unavailable(error.to_string()))?;
 
-        self.spawn_run(run_id.to_owned(), run_lock, prepared)
+        self.spawn_run(run_id.to_owned(), run_lock, prepared, resolved_driver)
     }
 
     pub fn shutdown_all(&self) {
@@ -328,9 +323,11 @@ impl RunHost for WebRunManager {
         }
         let run_lock = foreground::lock_run(&run_id, &run_dir)
             .map_err(|error| RequestError::Conflict(error.to_string()))?;
+        let resolved_driver = self.template.default_driver.clone();
         let prepared = session::Prepared::new(
             run_id.clone(),
             run_dir,
+            resolved_driver.id.to_owned(),
             None,
             policy_path,
             None,
@@ -347,7 +344,7 @@ impl RunHost for WebRunManager {
         )
         .map_err(|error| RequestError::Unavailable(error.to_string()))?;
 
-        self.spawn_run(run_id.clone(), run_lock, prepared)?;
+        self.spawn_run(run_id.clone(), run_lock, prepared, resolved_driver)?;
         Ok(run_id)
     }
 
@@ -486,7 +483,8 @@ pub fn run(
         },
     )?;
 
-    if let Err(error) = manager.spawn_run(initial_run_id, initial_lock, initial_prepared) {
+    let initial_driver = manager.template.default_driver.clone();
+    if let Err(error) = manager.spawn_run(initial_run_id, initial_lock, initial_prepared, initial_driver) {
         let _ = server.stop();
         return Err(error.message().to_owned().into());
     }

@@ -17,6 +17,7 @@ pub struct AgentSettings {
 
 pub struct Prepared {
     pub(super) run_dir: PathBuf,
+    pub(super) driver_id: String,
     pub(super) tree: SpeculativeTree,
     pub(super) policy: CompiledPolicy,
     pub(super) engine: PolicyEngine,
@@ -28,9 +29,11 @@ pub struct Prepared {
 }
 
 impl Prepared {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         run_id: String,
         run_dir: PathBuf,
+        driver_id: String,
         ended: Option<EndedRun>,
         selected_policy: PathBuf,
         saved_policy: Option<PolicyRecord>,
@@ -73,6 +76,7 @@ impl Prepared {
         settings.models = models.is_file().then_some(models);
         Ok(Self {
             run_dir,
+            driver_id,
             tree,
             policy,
             engine,
@@ -136,10 +140,6 @@ impl Prepared {
             self.tree.execution_id().to_string(),
         );
         env.insert("ASCOUT_POLICY_MODELS".into(), serde_json::to_string(self.policy.required_models())?);
-        env.insert(
-            "ASCOUT_SESSION_FILE".into(),
-            self.run_dir.join("session.jsonl").display().to_string(),
-        );
         if let Some(reference) = &self.session {
             env.insert("ASCOUT_OPEN_SESSION".into(), serde_json::to_string(reference)?);
         }
