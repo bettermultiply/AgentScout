@@ -1,0 +1,43 @@
+version: 1
+language: python
+files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
+
+select:
+  max_active_candidates: 4
+rebalance: false
+
+rules:
+  - name: model_explore
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 64}
+      function: admit
+      policy_config:
+        reenter_on_read_shift: true
+    launch: eager
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          Focus on targeted read-only inspection of the most relevant unread source and test files.
+          Do not edit files; gather concise, high-signal context for the main agent.
+    extent:
+      function: extent
+      max_steps: 4
+    effect: effect
+    match: indeterminate
+    dispose:
+      function: dispose
+      history: {mode: transcript_tail, max_entries: 30}
+      policy_config:
+        max_batch_chars: 24000

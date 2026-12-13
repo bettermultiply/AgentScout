@@ -807,5 +807,107 @@ class MountPartitionedSchemaAndTomasuLLMTests(unittest.TestCase):
         self.assertIsNone(verification_tail("echo ok\x00pytest"))
         self.assertEqual(verification_tail("sed -i 's/a/b/' f && pytest -q"), "pytest -q")
 
+
+
+class ModelExplorePolicyTests(unittest.TestCase):
+    def setUp(self):
+        self.decisions = runpy.run_path(str(POLICIES / 'model_explore/decisions.py'))
+
+    def test_admit_strict_and_read_shift_reentry(self):
+        empty_writes = {'mounts': {}, 'by_action': [], 'truncated': False}
+        empty_reads = {'mounts': {}, 'by_action': [], 'truncated': False}
+        base_ctx = {'workspace': '/ws', 'action_writes': empty_writes, 'action_reads': empty_reads}
+
+        before_edit = {'op': MODEL, 'context': {**base_ctx, 'history': [action('r1', read('src/a.py'), 'a', timestamp_ms=1)]}}
+        self.assertIs(_invoke(self.decisions, 'admit', 'admit', before_edit, config={'reenter_on_read_shift': False}), True)
+        self.assertIs(_invoke(self.decisions, 'admit', 'admit', before_edit, config={'reenter_on_read_shift': True}), True)
+
+        reread_edited = {'op': MODEL, 'context': {**base_ctx, 'history': [
+            action('e1', {'name': 'edit', 'arguments': {'path': 'src/a.py'}}, timestamp_ms=10),
+            action('r2', read('src/a.py'), 'a', timestamp_ms=20),
+        ]}}
+        self.assertIs(_invoke(self.decisions, 'admit', 'admit', reread_edited, config={'reenter_on_read_shift': False}), False)
+        self.assertIs(_invoke(self.decisions, 'admit', 'admit', reread_edited, config={'reenter_on_read_shift': True}), False)
+
+        shifted = {'op': MODEL, 'context': {**base_ctx, 'history': [
+            action('e1', {'name': 'edit', 'arguments': {'path': 'src/a.py'}}, timestamp_ms=10),
+            action('r2', read('src/b.py'), 'b', timestamp_ms=20),
+        ]}}
+        self.assertIs(_invoke(self.decisions, 'admit', 'admit', shifted, config={'reenter_on_read_shift': False}), False)
+        self.assertIs(_invoke(self.decisions, 'admit', 'admit', shifted, config={'reenter_on_read_shift': True}), True)
+
+        edited_again = {'op': MODEL, 'context': {**base_ctx, 'history': [
+            action('e1', {'name': 'edit', 'arguments': {'path': 'src/a.py'}}, timestamp_ms=10),
+            action('r2', read('src/b.py'), 'b', timestamp_ms=20),
+            action('e2', {'name': 'edit', 'arguments': {'path': 'src/b.py'}}, timestamp_ms=30),
+        ]}}
+        self.assertIs(_invoke(self.decisions, 'admit', 'admit', edited_again, config={'reenter_on_read_shift': True}), False)
+
+    def test_effect_enforces_readonly_workspace_boundary(self):
+        for tool, args, expected in (
+            ('read', {'path': 'src/a.py'}, 'allow'),
+            ('bash', {'command': 'rg token src'}, 'allow'),
+            ('edit', {'path': 'src/a.py'}, 'deny'),
+            ('write', {'path': 'src/a.py', 'content': 'x'}, 'deny'),
+            ('bash', {'command': "sed -i 's/a/b/' src/a.py"}, 'deny'),
+            ('read', {'path': '../secret'}, 'deny'),
+        ):
+            with self.subTest(tool=tool, args=args):
+                out = _invoke(self.decisions, 'effect', 'effect', {'effect': {'kind': 'tool_execution', 'tool': tool, 'arguments': args}, 'context': {}})
+                self.assertEqual(out['mode'], expected)
+
+    def test_dispose_yields_novel_reads_then_salvages_or_discards(self):
+        novel = action('c1', read('src/b.py'), 'def b(): pass', timestamp_ms=20)
+        fresh = {'available': True, 'statuses': {'c1': 'fresh'}}
+        base_cand = {
+            'branch_id': 'b1',
+            'proposal': {'provenance': {'label': 'model_explore'}},
+            'candidate': {'speculation_kind': 'model_inference', 'yielded_action_ids': [], 'yielded': False},
+            'candidate_results': [novel],
+            'action_freshness': fresh,
+        }
+        ctx = {
+            'history': [],
+            'authority_observations': [],
+            'workspace': '/ws',
+            'authority_outcome': {'tool_calls': [read('src/a.py')]},
+        }
+
+        waiting = _invoke(self.decisions, 'dispose', 'dispose', {
+            'chance_id': 'ch1',
+            'candidates': [{**base_cand, 'resolution': 'extent_reached', 'is_finished': True}],
+            'context': {**ctx, 'authority_outcome': None},
+        })
+        self.assertEqual(waiting['b1']['intent'], 'Wait')
+
+        yielding = _invoke(self.decisions, 'dispose', 'dispose', {
+            'chance_id': 'ch1',
+            'candidates': [{**base_cand, 'resolution': 'indeterminate', 'is_finished': False}],
+            'context': ctx,
+        })
+        self.assertEqual(yielding['b1']['intent'], 'Yield')
+        self.assertEqual([r['id'] for r in yielding['b1']['results']], ['c1'])
+
+        salvaging = _invoke(self.decisions, 'dispose', 'dispose', {
+            'chance_id': 'ch1',
+            'candidates': [{**base_cand, 'resolution': 'extent_reached', 'is_finished': True}],
+            'context': ctx,
+        })
+        self.assertEqual(salvaging['b1']['intent'], 'Salvage')
+        self.assertEqual([r['id'] for r in salvaging['b1']['results']], ['c1'])
+
+        discarding = _invoke(self.decisions, 'dispose', 'dispose', {
+            'chance_id': 'ch1',
+            'candidates': [{
+                **base_cand,
+                'resolution': 'extent_reached',
+                'is_finished': True,
+                'candidate': {'speculation_kind': 'model_inference', 'yielded_action_ids': ['c1'], 'yielded': True},
+            }],
+            'context': ctx,
+        })
+        self.assertEqual(discarding['b1']['intent'], 'Discard')
+
+
 if __name__ == '__main__':
     unittest.main()
