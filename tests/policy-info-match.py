@@ -581,7 +581,10 @@ class CodingPolicyTests(unittest.TestCase):
 
 class ReadonlyHandoffTests(unittest.TestCase):
     def test_handoff_promotes_at_blocked_boundaries_and_discards_finished_candidates(self):
-        decisions = runpy.run_path(str(POLICIES / 'coding-specagent/decisions.py'))
+        coding_dir = str(POLICIES / 'coding')
+        if coding_dir not in sys.path:
+            sys.path.insert(0, coding_dir)
+        decisions = runpy.run_path(str(POLICIES / 'coding/specagent.py'))
         results = [action('read', read('src.py'), 'source', action_kind='tool_execution')]
         for status, blocked_reason, verdict, intent in (
             ('finished', None, 'incompatible', 'Discard'),

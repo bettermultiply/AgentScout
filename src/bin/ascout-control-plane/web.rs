@@ -182,12 +182,7 @@ impl WebRunManager {
             .map_err(|error| RequestError::Unavailable(error.to_string()))?;
         let policy_path = saved_policy
             .as_ref()
-            .map(|record| {
-                self.template
-                    .policy_dir
-                    .join(&record.name)
-                    .join("policy.yaml")
-            })
+            .and_then(|record| config::resolve_policy_path(&self.template.policy_dir, &record.name).ok())
             .filter(|path| path.is_file())
             .unwrap_or_else(|| self.template.default_policy_path.clone());
         let prepared = session::Prepared::new(
@@ -289,8 +284,8 @@ impl RunHost for WebRunManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            config::name(name).map_err(|error| RequestError::BadRequest(error.to_string()))?;
-            let candidate = self.template.policy_dir.join(name).join("policy.yaml");
+            let candidate = config::resolve_policy_path(&self.template.policy_dir, name)
+                .map_err(|error| RequestError::BadRequest(error.to_string()))?;
             if !candidate.is_file() {
                 return Err(RequestError::BadRequest(format!(
                     "Policy not found: {name}"

@@ -652,7 +652,7 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeMap;
     use std::process::Command;
 
     fn expected_rust_enums() -> BTreeMap<&'static str, Vec<(&'static str, &'static str)>> {
@@ -766,9 +766,6 @@ enums = {
     name: [[m.name, m.value] for m in getattr(schema, name)]
     for name in enum_names
 }
-allowed_params = {
-    k: sorted(v) for k, v in schema._DECISION_ALLOWED_PARAMS.items()
-}
 fixtures = [
     ('admit.check', {}, schema._serialize_value(True)),
     ('admit.check', {}, schema._serialize_value(ap.Admit.recheck(50))),
@@ -794,7 +791,7 @@ fixtures = [
 ]
 assert 'files' not in ap.DeliveredResult(id='a1', notification='hi').to_dict()
 assert ap.DeliveredResult(id='a1', notification='hi', files=()).to_dict()['files'] == []
-print(json.dumps({'enums': enums, 'allowed_params': allowed_params, 'fixtures': fixtures}))
+print(json.dumps({'enums': enums, 'fixtures': fixtures}))
 "#;
         let policy_lib = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("policy_lib");
         let output = Command::new("python3")
@@ -822,22 +819,7 @@ print(json.dumps({'enums': enums, 'allowed_params': allowed_params, 'fixtures': 
             );
         }
 
-        // 2. Verify _DECISION_ALLOWED_PARAMS matches Decision::allowed_param_names().
-        let py_params: BTreeMap<String, BTreeSet<String>> =
-            serde_json::from_value(payload["allowed_params"].clone()).expect("allowed_params map");
-        assert_eq!(py_params.len(), Decision::ALL.len());
-        for decision in Decision::ALL {
-            let expected: BTreeSet<String> =
-                decision.allowed_param_names().into_iter().map(str::to_owned).collect();
-            assert_eq!(
-                py_params.get(decision.as_str()),
-                Some(&expected),
-                "Python _DECISION_ALLOWED_PARAMS[{}] drifted from Rust decision.rs",
-                decision.as_str()
-            );
-        }
-
-        // 3. Verify serialized Python output fixtures pass Rust serde validation.
+        // 2. Verify serialized Python output fixtures pass Rust serde validation.
         let fixtures = payload["fixtures"].as_array().expect("fixtures array");
         for item in fixtures {
             let decision_str = item[0].as_str().expect("decision name");

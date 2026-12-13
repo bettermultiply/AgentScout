@@ -492,11 +492,16 @@ rules:
         let engine = PolicyEngine::new(PathBuf::from("/usr/bin/python3"), Duration::from_secs(5)).unwrap();
         let mut count = 0;
         for entry in fs::read_dir("assets/policy").unwrap() {
-            let path = entry.unwrap().path().join("policy.yaml");
-            engine
-                .compile(&path)
-                .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
-            count += 1;
+            for child in fs::read_dir(entry.unwrap().path()).unwrap() {
+                let path = child.unwrap().path();
+                if path.extension().and_then(|e| e.to_str()) != Some("yaml") {
+                    continue;
+                }
+                engine
+                    .compile(&path)
+                    .unwrap_or_else(|e| panic!("failed to compile {}: {e}", path.display()));
+                count += 1;
+            }
         }
         assert!(count >= 6);
     }
@@ -528,12 +533,12 @@ rules:
         let err = engine.compile(&path).unwrap_err().to_string();
         assert!(err.contains("history"), "{err}");
 
-        // 2. Mismatched type annotation is rejected at compile time.
-        fs::write(dir.path().join("d.py"), "def admit(branch: int) -> bool:
+        // 2. Unknown parameter is rejected at compile time via Rust-supplied allowed_params.
+        fs::write(dir.path().join("d.py"), "def admit(not_a_real_param) -> bool:
     return False
 ").unwrap();
         let err = engine.compile(&path).unwrap_err().to_string();
-        assert!(err.contains("branch") && err.contains("type annotation"), "{err}");
+        assert!(err.contains("not_a_real_param") && err.contains("not allowed"), "{err}");
 
         // 3. Valid typed signature + WithState + declarative match: indeterminate fast path.
         fs::write(

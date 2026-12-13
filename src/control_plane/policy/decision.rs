@@ -155,6 +155,29 @@ impl ContextField {
                 | Self::InferenceLoad
         )
     }
+
+    pub const fn required_metrics(self) -> &'static [PolicyMetric] {
+        match self {
+            Self::ActionCounts => &[PolicyMetric::ActionCounts],
+            Self::ActionWrites => &[PolicyMetric::ActionWrites],
+            Self::ActionReads => &[PolicyMetric::ActionReads],
+            Self::ActionFreshness => &[PolicyMetric::ActionReads, PolicyMetric::ActionWrites],
+            Self::ActionNetAccesses => &[PolicyMetric::ActionNetAccesses],
+            Self::ToolLatency => &[PolicyMetric::ToolLatency],
+            Self::InferenceLoad => &[PolicyMetric::InferenceLoad],
+            _ => &[],
+        }
+    }
+
+    pub const fn is_per_branch_in_dispose(self) -> bool {
+        matches!(
+            self,
+            Self::ActionWrites
+                | Self::ActionReads
+                | Self::UnchangedOverlaps
+                | Self::ActionFreshness
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -407,7 +430,6 @@ impl Decision {
             .is_some_and(|field| self.has_default_field(field) || self.allows_optional_field(field))
     }
 
-    #[cfg(test)]
     pub fn allowed_param_names(self) -> std::collections::BTreeSet<&'static str> {
         let mut names = std::collections::BTreeSet::from(["policy_config", "capabilities"]);
         for &f in self.required_subject_fields() {
