@@ -468,14 +468,13 @@ impl FilesystemBackend {
             None
         };
         let active_fork_trigger = if operation == "exec"
-            && command_groups.is_some()
             && self.process.freeze_mechanism() != FreezeMechanism::None
         {
             fork_trigger
         } else {
             None
         };
-        if command_groups.is_some() {
+        if command_groups.is_some() || active_fork_trigger.is_some() {
             request["_command_admission"] = Value::Bool(true);
         }
         if active_fork_trigger.is_some() {
@@ -507,37 +506,39 @@ impl FilesystemBackend {
             .map_err(io_error)?;
             let mut admitted_gate = None;
             let mut listener_fd = None;
-            if let Some(path) = &command_path {
+            if command_path.is_some() || active_fork_trigger.is_some() {
                 let (lfd, gate) = crate::runtime::process::ProcessCgroupManager::admit_with_listener(
                     &socket,
-                    path,
+                    command_path.as_deref(),
                     cancel,
                     active_fork_trigger.is_some(),
                     || {
-                        if let Some(network) = network {
-                            net_command = Some(network.register(id, path, cmd_id, context.execution_identity.clone())?);
-                        }
-                        if let Some(instance) = bpf {
-                            let (_, bg) = command_groups.as_ref().unwrap();
-                            let record_reads_mode = if !record_reads {
-                                0
-                            } else if self.config.action_reads_no_dedup {
-                                2
-                            } else {
-                                1
-                            };
-                            command = Some(instance.command(
-                                id,
-                                context.execution_identity.clone(),
-                                cmd_id,
-                                path.clone(),
-                                bg.clone(),
-                                record,
-                                record_reads_mode,
-                                cancel.clone(),
-                                deadline,
-                            )?);
-                            command_groups = None;
+                        if let Some(path) = &command_path {
+                            if let Some(network) = network {
+                                net_command = Some(network.register(id, path, cmd_id, context.execution_identity.clone())?);
+                            }
+                            if let Some(instance) = bpf {
+                                let (_, bg) = command_groups.as_ref().unwrap();
+                                let record_reads_mode = if !record_reads {
+                                    0
+                                } else if self.config.action_reads_no_dedup {
+                                    2
+                                } else {
+                                    1
+                                };
+                                command = Some(instance.command(
+                                    id,
+                                    context.execution_identity.clone(),
+                                    cmd_id,
+                                    path.clone(),
+                                    bg.clone(),
+                                    record,
+                                    record_reads_mode,
+                                    cancel.clone(),
+                                    deadline,
+                                )?);
+                                command_groups = None;
+                            }
                         }
                         Ok(())
                     },

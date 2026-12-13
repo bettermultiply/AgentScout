@@ -174,7 +174,7 @@ impl ProcessCgroupManager {
 
     pub(crate) fn admit_with_listener(
         socket: &std::os::unix::net::UnixStream,
-        path: &Path,
+        path: Option<&Path>,
         cancel: &crate::runtime::backend::CancelHandle,
         expect_listener: bool,
         register: impl FnOnce() -> io::Result<()>,

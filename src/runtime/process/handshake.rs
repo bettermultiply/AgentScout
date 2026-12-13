@@ -20,7 +20,7 @@ impl GoGate {
 
 pub(super) fn admit_with_listener(
     socket: &UnixStream,
-    path: &Path,
+    path: Option<&Path>,
     cancel: &CancelHandle,
     expect_listener: bool,
     register: impl FnOnce() -> io::Result<()>,
@@ -49,7 +49,9 @@ pub(super) fn admit_with_listener(
             Err(error) => return Err(io_error(error)),
         }
     };
-    std::fs::write(path.join("cgroup.procs"), child.to_string()).map_err(io_error)?;
+    if let Some(path) = path {
+        std::fs::write(path.join("cgroup.procs"), child.to_string()).map_err(io_error)?;
+    }
     register().map_err(io_error)?;
     let listener_fd = if expect_listener {
         let fd = loop {

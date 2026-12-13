@@ -200,12 +200,13 @@ pub fn recv_fd(sock_fd: RawFd) -> io::Result<OwnedFd> {
         iov_base: (&raw mut byte).cast(),
         iov_len: 1,
     };
-    let mut control = [0_usize; 8];
+    // Buffer must hold both SCM_CREDENTIALS (when SO_PASSCRED is set) and SCM_RIGHTS.
+    let mut control = [0_usize; 16];
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
-    msg.msg_controllen = unsafe { libc::CMSG_SPACE(size_of::<RawFd>() as u32) } as usize;
+    msg.msg_controllen = size_of_val(&control);
     let rc = unsafe { libc::recvmsg(sock_fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
     if rc < 0 {
         return Err(io::Error::last_os_error());
@@ -213,16 +214,19 @@ pub fn recv_fd(sock_fd: RawFd) -> io::Result<OwnedFd> {
     if rc == 0 {
         return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
     }
-    unsafe {
-        let header = libc::CMSG_FIRSTHDR(&msg);
-        if !header.is_null()
-            && (*header).cmsg_level == libc::SOL_SOCKET
-            && (*header).cmsg_type == libc::SCM_RIGHTS
-            && (*header).cmsg_len == libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize
-            && msg.msg_flags & libc::MSG_CTRUNC == 0
-        {
-            let fd = libc::CMSG_DATA(header).cast::<RawFd>().read();
-            return Ok(OwnedFd::from_raw_fd(fd));
+    if msg.msg_flags & libc::MSG_CTRUNC == 0 {
+        unsafe {
+            let mut header = libc::CMSG_FIRSTHDR(&msg);
+            while !header.is_null() {
+                if (*header).cmsg_level == libc::SOL_SOCKET
+                    && (*header).cmsg_type == libc::SCM_RIGHTS
+                    && (*header).cmsg_len == libc::CMSG_LEN(size_of::<RawFd>() as u32) as usize
+                {
+                    let fd = libc::CMSG_DATA(header).cast::<RawFd>().read_unaligned();
+                    return Ok(OwnedFd::from_raw_fd(fd));
+                }
+                header = libc::CMSG_NXTHDR(&msg, header);
+            }
         }
     }
     Err(io::Error::new(

@@ -152,3 +152,230 @@ fn namespace_holder_runs_concurrent_commands_in_each_branch_mount_namespace() {
     backend.cleanup(&BackendContext::new("authority")).unwrap();
     assert!(!workspace.join("from-parent").exists());
 }
+
+#[test]
+fn mid_action_lazy_fork_real_holder_overlay_and_argv_e2e() {
+    use crate::protocol::contract::{EventPayload, ExecutionIdentity};
+    use crate::runtime::backend::{BackendAction, BackendActionResult, CancelHandle};
+    use std::sync::Mutex;
+
+    let root = temp();
+    let workspace = root.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    fs::write(workspace.join("app.py"), "v1\n").unwrap();
+
+    let mut config = FilesystemConfig::new(root.path().join("state"));
+    config.force_overlay = true;
+    config.allow_overlapping_state_directory = true;
+    config.isolated_paths = Some(vec![workspace.clone()]);
+    config.isolated_targets = vec![(workspace.clone(), PathBuf::from("/app"))];
+    let backend = Arc::new(FilesystemBackend::new(config).unwrap());
+    assert!(backend.usable, "native overlay probe failed");
+
+    let fork_events: Arc<Mutex<Vec<(String, EventPayload)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_events = Arc::clone(&fork_events);
+    backend.set_fork_point_sink(Some(Arc::new(move |env_id, payload| {
+        sink_events.lock().unwrap().push((env_id, payload));
+    })));
+
+    let mut auth_ctx = BackendContext::new("authority");
+    auth_ctx.execution_identity = Some(ExecutionIdentity {
+        branch_id: "auth".into(),
+        action_id: "act-e2e-1".into(),
+    });
+    backend.establish(&auth_ctx).unwrap();
+
+    let mut env_vars = BTreeMap::new();
+    env_vars.insert("ASCOUT_ACTION_WRITES".into(), "1".into());
+    let agent_launch = AgentLaunch {
+        command: "/bin/true".into(),
+        args: Vec::new(),
+        cwd: workspace.clone(),
+        log: workspace.join("holder-e2e.log"),
+        instance_id: None,
+        env: env_vars,
+    };
+    backend.start_holder(&auth_ctx, &agent_launch).unwrap();
+    let cancel = CancelHandle::default();
+
+    // Case A (T2): Clean RAW resolution — W_pre = {/app/app.py}, W_post = ∅.
+    let clean_args = json!({
+        "command": "printf 'v2\n' > /app/app.py && /bin/true",
+        "cwd": "/app",
+        "fork_trigger": {
+            "patterns": [{"program_basename": "true", "args_prefix": []}]
+        }
+    });
+    let BackendActionResult::Environment(clean_msg) = backend
+        .execute(
+            &auth_ctx,
+            BackendAction::EnvironmentOperation {
+                operation: "exec",
+                arguments: &clean_args.into(),
+            },
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("expected Environment result");
+    };
+    assert_eq!(clean_msg.meta["exit_code"], 0, "clean exec failed: {:?}", clean_msg.meta);
+    assert_eq!(clean_msg.meta["action_writes_post_fork"]["truncated"], false);
+    assert_eq!(
+        clean_msg.meta["action_writes_post_fork"]["paths"].as_array().unwrap().len(),
+        0,
+        "clean case must have W_post == ∅: {:?}",
+        clean_msg.meta["action_writes_post_fork"]
+    );
+    let events_a = std::mem::take(&mut *fork_events.lock().unwrap());
+    assert_eq!(events_a.len(), 1);
+    let (_, EventPayload::ForkPointReached { forked_env_id: snap_a, .. }) = &events_a[0] else {
+        panic!("unexpected event: {:?}", events_a[0]);
+    };
+    let snap_a_ctx = BackendContext::new(snap_a.clone());
+    backend.start_holder(&snap_a_ctx, &agent_launch).unwrap();
+    let BackendActionResult::Environment(check_a) = backend
+        .execute(
+            &snap_a_ctx,
+            BackendAction::EnvironmentOperation {
+                operation: "exec",
+                arguments: &json!({
+                    "argv": ["/bin/sh", "-c", "test \"$(cat /app/app.py)\" = v2"],
+                    "cwd": "/app"
+                }).into(),
+            },
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("expected Environment result");
+    };
+    assert_eq!(check_a.meta["exit_code"], 0, "S_snap must materialize W_pre (v2)");
+    backend.terminate(&snap_a_ctx).unwrap();
+    backend.cleanup(&snap_a_ctx).unwrap();
+
+    // Case B (T3): Same-path double write (W_pre ∩ W_post = {/app/app.py}) + separate W_post (/app/tail.log).
+    auth_ctx.execution_identity = Some(ExecutionIdentity {
+        branch_id: "auth".into(),
+        action_id: "act-e2e-2".into(),
+    });
+    let double_args = json!({
+        "command": "printf 'v3\n' > /app/app.py && /bin/true && printf 'v4\n' > /app/app.py && printf 'post\n' > /app/tail.log",
+        "cwd": "/app",
+        "fork_trigger": {
+            "patterns": [{"program_basename": "true", "args_prefix": []}]
+        }
+    });
+    let BackendActionResult::Environment(double_msg) = backend
+        .execute(
+            &auth_ctx,
+            BackendAction::EnvironmentOperation {
+                operation: "exec",
+                arguments: &double_args.into(),
+            },
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("expected Environment result");
+    };
+    assert_eq!(double_msg.meta["exit_code"], 0, "double-write exec failed: {:?}", double_msg.meta);
+    let events_b = std::mem::take(&mut *fork_events.lock().unwrap());
+    assert_eq!(events_b.len(), 1);
+    let (_, EventPayload::ForkPointReached { forked_env_id: snap_b, .. }) = &events_b[0] else {
+        panic!("unexpected event: {:?}", events_b[0]);
+    };
+    // Verify S_snap saw v3 (NOT v4) and NO tail.log!
+    let snap_b_ctx = BackendContext::new(snap_b.clone());
+    backend.start_holder(&snap_b_ctx, &agent_launch).unwrap();
+    let BackendActionResult::Environment(check_b) = backend
+        .execute(
+            &snap_b_ctx,
+            BackendAction::EnvironmentOperation {
+                operation: "exec",
+                arguments: &json!({
+                    "argv": ["/bin/sh", "-c", "test \"$(cat /app/app.py)\" = v3 && test ! -e /app/tail.log"],
+                    "cwd": "/app"
+                }).into(),
+            },
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("expected Environment result");
+    };
+    assert_eq!(check_b.meta["exit_code"], 0, "S_snap must see v3 and isolate v4/tail.log");
+    backend.terminate(&snap_b_ctx).unwrap();
+    backend.cleanup(&snap_b_ctx).unwrap();
+
+    // Verify action_writes_post_fork recorded BOTH /app/app.py (same-path double write!) and /app/tail.log.
+    let post_writes = &double_msg.meta["action_writes_post_fork"];
+    assert_eq!(post_writes["truncated"], false, "post_writes: {post_writes}");
+    let post_paths: Vec<&str> = post_writes["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        post_paths.iter().any(|p| p.ends_with("/app.py")),
+        "same-path double write /app/app.py must appear in W_post: {post_paths:?}"
+    );
+    assert!(
+        post_paths.iter().any(|p| p.ends_with("/tail.log")),
+        "/app/tail.log must appear in W_post: {post_paths:?}"
+    );
+
+    // Case C (T7): Short-circuit produces zero ForkPointReached events.
+    auth_ctx.execution_identity = Some(ExecutionIdentity {
+        branch_id: "auth".into(),
+        action_id: "act-e2e-3".into(),
+    });
+    let short_args = json!({
+        "command": "false && /bin/true",
+        "cwd": "/app",
+        "fork_trigger": {
+            "patterns": [{"program_basename": "true", "args_prefix": []}]
+        }
+    });
+    let BackendActionResult::Environment(short_msg) = backend
+        .execute(
+            &auth_ctx,
+            BackendAction::EnvironmentOperation {
+                operation: "exec",
+                arguments: &short_args.into(),
+            },
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("expected Environment result");
+    };
+    assert_ne!(short_msg.meta["exit_code"], 0);
+    assert!(
+        fork_events.lock().unwrap().is_empty(),
+        "short-circuit must emit zero ForkPointReached events"
+    );
+
+    // Case D (Track 0): Native ExecSpec::Argv preserves special shell characters verbatim.
+    let BackendActionResult::Environment(argv_res) = backend
+        .execute(
+            &auth_ctx,
+            BackendAction::EnvironmentOperation {
+                operation: "exec",
+                arguments: &json!({
+                    "argv": ["/bin/sh", "-c", "test \"$1\" = 'hello world' && test \"$2\" = '$HOME;uname'", "--", "hello world", "$HOME;uname"],
+                    "cwd": "/app"
+                }).into(),
+            },
+            &cancel,
+        )
+        .unwrap()
+    else {
+        panic!("expected Environment result");
+    };
+    assert_eq!(argv_res.meta["exit_code"], 0, "argv exec failed: {:?}", argv_res.meta);
+
+    backend.terminate(&auth_ctx).unwrap();
+    backend.cleanup(&auth_ctx).unwrap();
+}
