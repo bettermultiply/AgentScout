@@ -310,7 +310,7 @@ fn execute_environment_command(
             }
         });
     }
-    let observation = BashObservation::attach(&mut command, source);
+    let observation = BashObservation::attach(&mut command, source, None);
     let mut child = command.spawn()?;
     let mut pipes: Vec<Box<dyn ReadFd>> = vec![
         Box::new(child.stdout.take().unwrap()),

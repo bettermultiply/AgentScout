@@ -38,6 +38,10 @@ impl Backend for FilesystemBackend {
     fn set_first_write_sink(&self, sink: Option<super::FirstWriteSink>) {
         FilesystemBackend::set_first_write_sink(self, sink);
     }
+
+    fn set_fork_point_sink(&self, sink: Option<super::ForkPointSink>) {
+        FilesystemBackend::set_fork_point_sink(self, sink);
+    }
     fn bind_effect_rules(
         &self,
         context: &BackendContext,

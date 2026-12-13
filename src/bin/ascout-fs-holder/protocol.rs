@@ -208,6 +208,58 @@ fn exact(reader: &mut impl Read, bytes: &mut [u8]) -> io::Result<()> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ExecSpec {
+    Argv {
+        program: String,
+        args: Vec<String>,
+    },
+    Shell {
+        script: String,
+    },
+}
+
+impl ExecSpec {
+    fn parse(request: &Value) -> io::Result<Self> {
+        let has_argv = request.get("argv").is_some_and(|v| !v.is_null());
+        let has_command = request.get("command").is_some_and(|v| !v.is_null());
+        match (has_argv, has_command) {
+            (true, true) => Err(invalid("exec request cannot specify both argv and command")),
+            (false, false) => Err(invalid("exec request requires argv or command")),
+            (true, false) => {
+                let items = request["argv"]
+                    .as_array()
+                    .ok_or_else(|| invalid("invalid argv"))?;
+                if items.is_empty() {
+                    return Err(invalid("exec argv cannot be empty"));
+                }
+                let mut argv = Vec::with_capacity(items.len());
+                for item in items {
+                    let s = item.as_str().ok_or_else(|| invalid("invalid argv entry"))?;
+                    if s.contains('\0') {
+                        return Err(invalid("exec argv cannot contain NUL byte"));
+                    }
+                    argv.push(s.to_owned());
+                }
+                if argv[0].is_empty() {
+                    return Err(invalid("exec argv program cannot be empty"));
+                }
+                let program = argv.remove(0);
+                Ok(Self::Argv { program, args: argv })
+            }
+            (false, true) => {
+                let script = string(request, "command")?;
+                if script.contains('\0') {
+                    return Err(invalid("exec command cannot contain NUL byte"));
+                }
+                Ok(Self::Shell {
+                    script: script.to_owned(),
+                })
+            }
+        }
+    }
+}
+
 impl Holder {
     fn request(&self, socket: &mut UnixStream) -> io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -464,16 +516,25 @@ impl Holder {
         request: &Value,
         stdin: Option<File>,
     ) -> io::Result<()> {
-        let source = string(request, "command")?;
+        let spec = ExecSpec::parse(request)?;
         let stdin = stdin.map(|file| File::open(format!("/proc/self/fd/{}", file.as_raw_fd()))).transpose()?;
         let mut spools = [tempfile::tempfile_in(&self.spool_directory)?, tempfile::tempfile_in(&self.spool_directory)?];
-        let mut command = Command::new("/bin/bash");
+        let mut command = match &spec {
+            ExecSpec::Argv { program, args } => {
+                let mut cmd = Command::new(program);
+                cmd.args(args);
+                cmd
+            }
+            ExecSpec::Shell { script } => {
+                let mut cmd = Command::new("/bin/bash");
+                cmd.args(["--noprofile", "--norc"])
+                    .env_remove("BASH_ENV")
+                    .arg("-c")
+                    .arg(script);
+                cmd
+            }
+        };
         command
-            .args(["--noprofile", "--norc"])
-            .env_remove("BASH_ENV");
-        command
-            .arg("-c")
-            .arg(source)
             .current_dir(
                 Path::new(request["bound_cwd"].as_str().unwrap_or("/"))
                     .join(request["cwd"].as_str().unwrap_or(".")),
@@ -504,6 +565,13 @@ impl Holder {
         } else { None };
         let admission_fd = admission.as_ref().map(AsRawFd::as_raw_fd);
         let restrict_io_uring = enabled(request, "_fs_intercept");
+        let fork_trigger = request["_fork_trigger"].as_u64().and_then(|offset| usize::try_from(offset).ok());
+        let expect_listener = fork_trigger.is_some();
+        let observation = match &spec {
+            ExecSpec::Shell { script } => BashObservation::attach(&mut command, script, fork_trigger),
+            ExecSpec::Argv { .. } => None,
+        };
+        let marker = observation.as_ref().and_then(BashObservation::exec_marker);
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0 {
@@ -513,12 +581,15 @@ impl Holder {
                     deny_io_uring()?;
                 }
                 if let Some(fd) = admission_fd {
-                    ascout::runtime::process::handshake::await_admission(fd)?;
+                    ascout::runtime::process::handshake::await_admission(
+                        fd,
+                        expect_listener,
+                        marker,
+                    )?;
                 }
                 Ok(())
             });
         }
-        let observation = BashObservation::attach(&mut command, source);
         self.writers.lock().unwrap().spawning += 1;
         let spawned = command.spawn();
         drop(admission);
@@ -841,6 +912,27 @@ fn collect_output(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_spec_parses_argv_and_shell_and_rejects_invalid() {
+        assert_eq!(
+            ExecSpec::parse(&json!({"argv": ["/usr/bin/env", "FOO=1", "pytest"]})).unwrap(),
+            ExecSpec::Argv {
+                program: "/usr/bin/env".into(),
+                args: vec!["FOO=1".into(), "pytest".into()],
+            }
+        );
+        assert_eq!(
+            ExecSpec::parse(&json!({"command": "echo hi"})).unwrap(),
+            ExecSpec::Shell { script: "echo hi".into() }
+        );
+        assert!(ExecSpec::parse(&json!({"argv": ["echo"], "command": "echo"})).is_err());
+        assert!(ExecSpec::parse(&json!({})).is_err());
+        assert!(ExecSpec::parse(&json!({"argv": []})).is_err());
+        assert!(ExecSpec::parse(&json!({"argv": [""]})).is_err());
+        assert!(ExecSpec::parse(&json!({"argv": ["echo", "a\0b"]})).is_err());
+        assert!(ExecSpec::parse(&json!({"command": "echo a\0b"})).is_err());
+    }
 
     #[test]
     fn owned_writers_from_map_collects_descendants_and_excludes_zombies() {

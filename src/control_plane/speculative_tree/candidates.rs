@@ -320,7 +320,15 @@ impl SpeculativeTree {
         self.can_accept(candidate, compatible, None)
     }
 
+    fn can_promote_after_fork(&self, candidate: &BranchRecord) -> bool {
+        candidate.chance_id.as_deref().and_then(|id| self.deferred_fork_post_writes(id))
+            .is_none_or(|(paths, complete)| complete && paths.is_empty())
+    }
+
     pub(crate) fn transfer_target(&self, candidate: &BranchRecord, partial: bool) -> Option<&str> {
+        if !partial && !self.can_promote_after_fork(candidate) {
+            return None;
+        }
         if partial && candidate.yielded {
             let parent = self.chance_parent(candidate)?;
             // A retired branch can salvage into its original Authority using conflict checks.
@@ -426,7 +434,7 @@ impl SpeculativeTree {
                     && branch.is_decidable()
                     && match transfer {
                         Some(full) => self.transfer_target(branch, !full).is_some(),
-                        None => !self.authority_advanced_past(branch)
+                        None => self.can_promote_after_fork(branch) && !self.authority_advanced_past(branch)
                             && self.acceptance_target(branch).is_some_and(|parent| Some(parent) == self.authority_branch_id.as_deref()),
                     }
             })

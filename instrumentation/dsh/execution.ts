@@ -19,12 +19,12 @@ let gate: Pick<BranchGate, 'has' | 'waitUntilClear'> | undefined;
 const NON_ACCEPTANCE_GATES: readonly GateReason[] = [
     'rebalanced', 'extent_reached', 'effect_gate', 'effect_write_held', 'result_arbitration',
 ];
-const actionScope = new AsyncLocalStorage<{ branch: string; action: string }>();
+const actionScope = new AsyncLocalStorage<{ branch: string; action: string; forkTrigger?: unknown }>();
 
 export const executionEvidence = createToolEvidenceTracker();
 
-export function withAction<T>(branch: string, action: string, operation: () => Promise<T>): Promise<T> {
-    return actionScope.run({ branch, action }, operation);
+export function withAction<T>(branch: string, action: string, operation: () => Promise<T>, forkTrigger?: unknown): Promise<T> {
+    return actionScope.run({ branch, action, forkTrigger }, operation);
 }
 let taskId: string;
 export let modules: ReturnType<typeof dshModules>;
@@ -56,25 +56,34 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
     if (scope?.branch !== branch.id && gate?.has(branch.id, 'acceptance')) {
         await gate.waitUntilClear(branch.id, signal, undefined, NON_ACCEPTANCE_GATES);
     }
-    const run = () => proxy.operation(branch.id, randomUUID(), name, args, {
-        task_id: taskId, ...(scope?.branch === branch.id ? { tool_call_id: scope.action } : {}),
+    let execArgs = args;
+    if (name === 'exec' && recordSubcommands && scope?.branch === branch.id && scope.forkTrigger !== undefined) {
+        const trigger = scope.forkTrigger;
+        scope.forkTrigger = undefined;
+        execArgs = { ...((args ?? {}) as Record<string, unknown>), fork_trigger: trigger };
+    }
+    const run = () => proxy.operation(branch.id, scope?.branch === branch.id ? scope.action : randomUUID(), name, execArgs, {
+        task_id: taskId,
     }, signal, output);
     const execute = () => scope?.branch === branch.id ? toolContext(branch.id, scope.action, run) : run();
     const watchWrites = process.env.ASCOUT_ACTION_WRITES === '1' && WRITE_OPERATIONS.has(name);
     const watchReads = process.env.ASCOUT_ACTION_READS === '1' && READ_OPERATIONS.has(name);
     if (scope?.branch !== branch.id || (!watchWrites && !watchReads && name !== 'exec')) return execute();
     let writes: Partial<ActionWrites> | undefined;
+    let writesPostFork: Partial<ActionWrites> | undefined;
     let reads: Partial<ActionReads> | undefined;
     let accesses: ActionNetAccesses | undefined;
     try {
         const result = await execute() as {
             action_writes?: Partial<ActionWrites>;
+            action_writes_post_fork?: Partial<ActionWrites>;
             action_reads?: Partial<ActionReads>;
             action_net_accesses?: ActionNetAccesses;
             subcommands?: unknown[];
             subcommands_truncated?: boolean;
         } | undefined;
         writes = result?.action_writes;
+        writesPostFork = result?.action_writes_post_fork;
         reads = result?.action_reads;
         accesses = result?.action_net_accesses;
         if (recordSubcommands && (result?.subcommands !== undefined || result?.subcommands_truncated)) {
@@ -96,7 +105,7 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
         accesses = (error as { action_net_accesses?: ActionNetAccesses } | undefined)?.action_net_accesses;
         throw error;
     } finally {
-        executionEvidence.recordOperation(branch.id, scope.action, watchWrites, writes, accesses, watchReads, reads);
+        executionEvidence.recordOperation(branch.id, scope.action, watchWrites, writes, accesses, watchReads, reads, writesPostFork);
     }
 }
 

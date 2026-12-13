@@ -6,12 +6,26 @@ use std::time::{Duration, Instant};
 
 use crate::runtime::backend::{BackendError, CancelHandle};
 
-pub(super) fn admit(
+pub struct GoGate {
+    pub pid: u32,
+    host: UnixStream,
+}
+
+impl GoGate {
+    pub fn release(self) -> Result<(), BackendError> {
+        (&self.host)
+            .write_all(&[1])
+            .map_err(|error| BackendError::new(error.to_string()))
+    }
+}
+
+pub(crate) fn admit(
     socket: &UnixStream,
-    path: &Path,
+    path: Option<&Path>,
     cancel: &CancelHandle,
+    expect_listener: bool,
     register: impl FnOnce() -> io::Result<()>,
-) -> Result<(), BackendError> {
+) -> Result<(Option<super::seccomp_notify::ExecAdmission>, GoGate), BackendError> {
     let io_error = |error: io::Error| BackendError::new(error.to_string());
     socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(io_error)?;
     let mut ready = [0];
@@ -36,12 +50,30 @@ pub(super) fn admit(
             Err(error) => return Err(io_error(error)),
         }
     };
-    std::fs::write(path.join("cgroup.procs"), child.to_string()).map_err(io_error)?;
+    if let Some(path) = path {
+        std::fs::write(path.join("cgroup.procs"), child.to_string()).map_err(io_error)?;
+    }
     register().map_err(io_error)?;
+    let listener_fd = if expect_listener {
+        let fd = loop {
+            if cancel.is_cancelled() {
+                return Err(BackendError::interrupted());
+            }
+            match super::seccomp_notify::recv_admission(host.as_raw_fd()) {
+                Ok(fd) => break fd,
+                Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+                    && Instant::now() < deadline => continue,
+                Err(error) => return Err(io_error(error)),
+            }
+        };
+        fd
+    } else {
+        None
+    };
     if cancel.is_cancelled() {
         return Err(BackendError::interrupted());
     }
-    (&host).write_all(&[1]).map_err(io_error)
+    Ok((listener_fd, GoGate { host, pid: child }))
 }
 
 pub fn enable(socket: &UnixStream) -> io::Result<()> {
@@ -100,7 +132,11 @@ pub fn pid(socket: &UnixStream) -> io::Result<u32> {
 }
 
 /// Called from pre_exec, after the holder has consumed the full request.
-pub fn await_admission(fd: libc::c_int) -> io::Result<()> {
+pub fn await_admission(
+    fd: libc::c_int,
+    expect_listener: bool,
+    marker: Option<(libc::c_int, libc::c_int)>,
+) -> io::Result<()> {
     let mut byte = 1_u8;
     loop {
         let status = unsafe { libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_NOSIGNAL) };
@@ -110,6 +146,19 @@ pub fn await_admission(fd: libc::c_int) -> io::Result<()> {
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(libc::EINTR) {
             return Err(error);
+        }
+    }
+    if expect_listener {
+        use super::seccomp_notify::{install_exec_notify_filter, send_admission};
+
+        if let Some((slot, records, listener)) = marker.and_then(|(slot, records)| {
+            install_exec_notify_filter().ok().map(|listener| (slot, records, listener))
+        }) {
+            let sent = send_admission(fd, Some((slot, listener, records)));
+            unsafe { libc::close(listener) };
+            sent?;
+        } else {
+            send_admission(fd, None)?;
         }
     }
     loop {

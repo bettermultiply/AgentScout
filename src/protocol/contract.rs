@@ -451,6 +451,20 @@ pub struct Event {
     pub payload: EventPayload,
 }
 
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForkTrigger {
+    /// UTF-8 byte offset of the selected statement in the original Bash source.
+    pub statement_offset: usize,
+}
+
+impl ForkTrigger {
+    pub fn is_valid(&self) -> bool {
+        self.statement_offset > 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionIdentity {
     pub branch_id: String,
@@ -460,6 +474,11 @@ pub struct ExecutionIdentity {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum EventPayload {
+    ForkPointReached {
+        #[serde(flatten)]
+        identity: ExecutionIdentity,
+        forked_env_id: String,
+    },
     FirstWrite {
         #[serde(flatten)]
         identity: ExecutionIdentity,

@@ -69,7 +69,9 @@ control plane 在待决边界按规则组声明顺序检查完整过滤条件：
 | `name` / `names` | 匹配 `op.name`（字符串或列表） |
 | `max_depth` | 匹配 `state.assumption_depth < max_depth`（`0` 禁止投机，`1` 仅限权威主线，`2` 允许嵌套一层） |
 
-完整过滤条件通过后，若未配置 `admit.check` 则直接准入；若配置，Python 函数根据 `op`、`context`（含 `user_task`、`branch`、`runtime`、`policy_state`、权威可拆分工具边界的 `allow_split` 及声明的可选字段）与 `policy_config` 单次返回三选一结果：布尔值（或 `{"admit": bool}`）表示立即准入/跳过；`{"admit": false, "recheck_after_ms": <int>}` 表示对 `model_inference` 在推理途中按时间/进度子边界续约复查；当 `context.allow_split` 为 `true` 时，可返回 `{"admit": false, "split": {"prefix": <str>, "separator": <str>, "tail": <str>}}` 请求控制面在验证等价性后先执行前缀、再于后缀边界重入 `admit`（`split` 优先于同轮常规准入；`admit: false` 且无延迟条件时继续尝试下一规则组）。推理续约不暂停权威推理、仅按实际事件循环/定时粒度尽力唤醒并如实上报 `elapsed_ms`，首次中途准入创建 `Chance` 后本轮不再续约，若异步决策返回时权威动作已结束则直接丢弃。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期按 Speculation Contract 校验。
+完整过滤条件通过后，若未配置 `admit.check` 则直接准入。Python 策略可返回布尔值（或 `{"admit": bool}`）立即准入或跳过，也可返回 `{"admit": false, "recheck_after_ms": <int>}` 对运行中的模型推理续约复查。复查不暂停权威推理；首次准入后不再续约，迟到的决策不再生效。
+
+对于 Bash，策略还可返回 `{"admit": true, "fork_trigger": {"statement_offset": 24}}`。偏移从原始 Bash 源码的首字节起计，以 UTF-8 字节为单位，指向目标语句的首字节。一次工具调用仍只产生一个 Action，Bash 源码原样运行。Runtime 只在支持的前台简单语句序列中触发。外层 Bash 必须实际抵达所选语句，且 Runtime 必须在程序启动前确认这次启动来自该语句。触发标记不会通过新增环境变量或额外文件描述符传给启动后的目标程序。跳过的语句、同一行上无法区分的相同调用、未知语法或缺失的进程证据都让命令照常执行。Runtime 只有在 cgroup 确认写入者静止后才创建一致快照。无法确认静止或无法投递的快照不产生 Chance。触发后沿用已有 Chance 和结算流程，候选能否推理、读、写由策略决定。晋升要求权威自快照起的写集完整且为空。依赖读写证据的结果复用遇到缺失证据或冲突时不得执行。Policy 可在顶层 `requires` 声明所需的模型与 Runtime 特性，由宿主在加载期校验。
 
 Instrumentation 使用 `kind` 和 `name` / `names` 保守筛选上报；`max_depth` 与首个通过的规则组由控制面根据树中事实判定。
 

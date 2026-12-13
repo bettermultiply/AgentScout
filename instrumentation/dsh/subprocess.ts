@@ -80,10 +80,10 @@ export default class AscSubprocessRuntime extends SubprocessRuntime {
         const streams = { stdout: output('stdout', spec.stdio.stdout), stderr: output('stderr', spec.stdio.stderr) };
         const env = spec.env && Object.fromEntries(Object.entries(spec.env).map(([name, value]) => [name, value ?? null]));
         const bashScript = unwrapBashCommand(spec.argv);
-        const command = bashScript ?? `exec -- ${spec.argv.map(quote).join(' ')}`;
         let quiescent = false;
         const done: Promise<SubprocessOutcome> = operation(branch, 'exec', {
-            command, cwd: runtimePath(branch, spec.cwd), env,
+            ...(bashScript !== undefined ? { command: bashScript } : { argv: [...spec.argv] }),
+            cwd: runtimePath(branch, spec.cwd), env,
             input: typeof spec.stdio.stdin === 'object' ? Buffer.from(spec.stdio.stdin.data) : undefined,
         }, signal, event => streams[event.stream]?.push(event.bytes), bashScript !== undefined).then(({ exit_code, policy_denial }) => {
             quiescent = true;

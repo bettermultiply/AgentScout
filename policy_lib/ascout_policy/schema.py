@@ -1256,12 +1256,11 @@ class WithState(Generic[T]):
 
 
 @dataclass(frozen=True, slots=True)
-class SplitSegment:
-    command: str
-    op: str | None = None
+class ForkTrigger:
+    statement_offset: int
 
     def to_dict(self) -> dict[str, Any]:
-        return {'op': self.op, 'command': self.command}
+        return {'statement_offset': self.statement_offset}
 
 
 class Admit:
@@ -1270,14 +1269,10 @@ class Admit:
         return {'admit': False, 'recheck_after_ms': ms}
 
     @staticmethod
-    def split_command(segments: Sequence[SplitSegment | Mapping[str, Any]]) -> dict[str, Any]:
+    def deferred(trigger: ForkTrigger | Mapping[str, Any]) -> dict[str, Any]:
         return {
-            'admit': False,
-            'split': {
-                'segments': [
-                    s.to_dict() if hasattr(s, 'to_dict') else dict(s) for s in segments
-                ]
-            },
+            'admit': True,
+            'fork_trigger': trigger.to_dict() if hasattr(trigger, 'to_dict') else dict(trigger),
         }
 
 

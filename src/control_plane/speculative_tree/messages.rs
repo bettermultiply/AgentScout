@@ -701,6 +701,7 @@ impl SpeculativeTree {
         }
         actions.remove(operation_id);
         self.deferred_admits.remove(&(branch_id.to_owned(), operation_id.to_owned()));
+        self.pending_deferred_forks.remove(&(branch_id.to_owned(), operation_id.to_owned()));
         self.branch_mut(branch_id)?;
         if action_kind != ActionKind::ToolExecution {
             let branch = self.branch(branch_id)?;
@@ -847,6 +848,7 @@ impl SpeculativeTree {
     fn handle_branch_released(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         self.record_session_interruption(Some(branch_id), "Branch released");
         self.deferred_admits.retain(|(b, _), _| b != branch_id);
+        self.pending_deferred_forks.retain(|(b, _), _| b != branch_id);
         let branch = self.branch_mut(branch_id)?;
         branch.active_actions.clear();
         branch.startup_deadline = None;
@@ -860,6 +862,7 @@ impl SpeculativeTree {
     fn handle_agent_session_released(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
         self.record_session_interruption(Some(branch_id), "Agent session released");
         self.deferred_admits.retain(|(b, _), _| b != branch_id);
+        self.pending_deferred_forks.retain(|(b, _), _| b != branch_id);
         let branch = self.branch_mut(branch_id)?;
         branch.active_actions.clear();
         branch.startup_deadline = None;

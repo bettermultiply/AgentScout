@@ -510,14 +510,14 @@ pub(crate) fn extract_authority_suffix(
                 "output": output,
             }));
         }
-        authority_action_writes = branch
-            .progress
-            .action_writes_for_actions(&suffix_action_ids)
-            .or_else(|| {
-                tree.metrics
-                    .contains(&crate::control_plane::policy::PolicyMetric::ActionWrites)
-                    .then(|| json!({"mounts": {}, "by_action": [], "truncated": false}))
-            });
+        let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid));
+        authority_action_writes = branch.progress.action_writes_for_actions(
+            &suffix_action_ids,
+            deferred_post.as_ref().and_then(|(paths, complete)| {
+                fork_operation_id.map(|id| (id, json!({"paths": paths, "truncated": !complete})))
+            }),
+            &tree.mount_resolver(),
+        );
 
         let mut active: Vec<_> = branch
             .active_actions

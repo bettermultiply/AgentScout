@@ -82,6 +82,16 @@ pub fn cleanup(
                 failures.push(format!("{id}: {error}"));
             }
         }
+        let deferred_envs: Vec<String> = tree
+            .chances
+            .values_mut()
+            .filter_map(|c| c.deferred_fork_env_id.take())
+            .collect();
+        for env_id in deferred_envs {
+            if let Err(error) = runtime_call(runtime, &env_id, Operation::CleanupEnvironment) {
+                failures.push(format!("deferred_fork {env_id}: {error}"));
+            }
+        }
         if !failures.is_empty() {
             return Err(failures.join("; ").into());
         }
@@ -603,7 +613,8 @@ impl<'a> Task<'a, '_> {
         }
     }
 
-    fn record_runtime_updates(&mut self, runtime: &dyn Runtime) -> io::Result<()> {
+    fn record_runtime_updates(&mut self, runtime: &dyn Runtime) -> io::Result<ControlActions> {
+        let mut combined = ControlActions::default();
         for error in runtime.drain_delivery_errors() {
             self.execution.system_log.write(
                 "ERROR",
@@ -613,14 +624,36 @@ impl<'a> Task<'a, '_> {
             )?;
         }
         for event in runtime.drain_events() {
-            if let crate::protocol::contract::EventPayload::FirstWrite { identity, .. } = &event.payload {
-                if !self.first_writes.insert((event.environment_id.clone(), identity.action_id.clone())) {
-                    continue;
+            match &event.payload {
+                crate::protocol::contract::EventPayload::FirstWrite { identity, .. } => {
+                    if !self.first_writes.insert((event.environment_id.clone(), identity.action_id.clone())) {
+                        continue;
+                    }
                 }
+                crate::protocol::contract::EventPayload::ForkPointReached { identity, forked_env_id } => {
+                    let branch_id = if identity.branch_id.is_empty() {
+                        self.tree
+                            .branch_id_for_environment(&event.environment_id)
+                            .unwrap_or("")
+                            .to_owned()
+                    } else {
+                        identity.branch_id.clone()
+                    };
+                    let triggered = self.tree.on_fork_point_reached(
+                        &branch_id,
+                        &identity.action_id,
+                        forked_env_id.clone(),
+                    )?;
+                    let progressed = self.progress(triggered)?;
+                    combined.commands.extend(progressed.commands);
+                    combined.operations.extend(progressed.operations);
+                    combined.records.extend(progressed.records);
+                }
+                _ => {}
             }
             self.record(json!({"source":"runtime","message":"runtime_event","event":event}))?;
         }
-        Ok(())
+        Ok(combined)
     }
 
     fn trace_prompts(&mut self, commands: &[AgentCommand]) -> io::Result<()> {
@@ -1140,7 +1173,10 @@ impl Execution<'_> {
                         cleanup.append(&mut actions.commands);
                         actions.commands = cleanup;
                     }
-                    task.record_runtime_updates(runtime)?;
+                    let runtime_actions = task.record_runtime_updates(runtime)?;
+                    actions.commands.extend(runtime_actions.commands);
+                    actions.operations.extend(runtime_actions.operations);
+                    actions.records.extend(runtime_actions.records);
                     task.publish()?;
                     task.trace_prompts(&actions.commands)?;
                     let _context = task.execution.trace_context.clone().attach();

@@ -34,7 +34,7 @@ pub use acceptance::{
     ValidationOutcome, ValidationVerdict,
 };
 
-pub use actions::{BeforeActionOutcome, SplitSegment, ControlActions, ControlOperation, ControlResult, MidInferenceAdmitOutcome, ToolPending};
+pub use actions::{BeforeActionOutcome, ControlActions, ControlOperation, ControlResult, MidInferenceAdmitOutcome, ToolPending};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -168,6 +168,16 @@ pub struct ActionRecord {
 pub(super) struct DeferredAdmit {
     pub request: crate::control_plane::gateway::agent::protocol::BeforeActionRequest,
     pub recheck_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct PendingDeferredFork {
+    pub rule_name: String,
+    pub action_kind: ActionKind,
+    pub name: String,
+    pub arguments: Value,
+    pub checkpoint: Option<Value>,
+    pub timestamp_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -459,6 +469,10 @@ pub struct ChanceRecord {
     pub launch_epoch: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) base_mark_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) deferred_fork_env_id: Option<String>,
+    #[serde(default)]
+    pub(crate) deferred_forked: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) wait: Option<ChanceWait>,
     #[serde(skip)]
@@ -754,6 +768,8 @@ pub struct SpeculativeTree {
     pub(crate) tree_usage: TreeUsageTotals,
     #[serde(skip)]
     pub(super) deferred_admits: BTreeMap<(String, String), DeferredAdmit>,
+    #[serde(skip)]
+    pub(super) pending_deferred_forks: BTreeMap<(String, String), PendingDeferredFork>,
 }
 
 impl SpeculativeTree {
@@ -805,6 +821,7 @@ impl SpeculativeTree {
             runtime_metrics: metrics::RuntimeMetrics::default(),
             tree_usage: TreeUsageTotals::default(),
             deferred_admits: BTreeMap::new(),
+            pending_deferred_forks: BTreeMap::new(),
         }
     }
 

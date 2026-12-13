@@ -277,14 +277,44 @@ def dispose_with_promotion(
     assert.ok(await observation(event => event.event === 'settlement' && event.disposition === 'Promote'));
 });
 
+test('verification discards a pass prediction when Bash masks a real pytest failure', {timeout: 45000}, async t => {
+    const pytest = process.env.ASCOUT_TEST_PYTEST;
+    if (!pytest) return t.skip('Set ASCOUT_TEST_PYTEST to a local pytest executable.');
+    const command = 'false && echo skipped; ./pytest -q; echo done';
+    let predicted = false;
+    let sawFailure = false;
+    const {root, observation} = await fixture(t, (messages, _model, root) => {
+        const last = lastTool(messages);
+        if (!last) return tool('verify', 'bash', {command});
+        if (last.content === 'All tests passed.') {
+            predicted = true;
+            fs.writeFileSync(join(root, 'prediction-ready'), '');
+        } else {
+            assert.match(last.content, /1 failed/);
+            assert.match(last.content, /done/);
+            assert.doesNotMatch(last.content, /skipped/);
+            sawFailure = true;
+        }
+        return {content: 'Done'};
+    }, (root, write) => {
+        write('pytest', `#!/bin/sh\nexport PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1\nexec '${pytest}' -p no:cacheprovider "$@"\n`, true);
+        write('test_failure.py', `from pathlib import Path\nimport time\ndef test_failure():\n    deadline = time.monotonic() + 8\n    while not Path(${JSON.stringify(join(root, 'prediction-ready'))}).exists() and time.monotonic() < deadline:\n        time.sleep(0.05)\n    assert False\n`);
+        const manifest = modelPolicy(root, write, {tools: true, sourcePolicy: join(projectRoot, 'assets/policy/verification')});
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replace('outcome_predictor: model', 'outcome_predictor: edits'));
+        return manifest;
+    });
+    assert.equal(await observation(event => event.event === 'settlement' && event.disposition === 'Promote'), undefined);
+    const events = fs.readFileSync(runPath(root, 'events.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    assert.ok(events.some(row => row.disposition === 'Discard' && row.verdict === 'incompatible' && row.policy_error === null));
+    assert.ok(predicted && sawFailure);
+});
+
 test('compound Bash promotes after an edit before verification', {timeout: 45000}, async t => {
     const pytest = process.env.ASCOUT_TEST_PYTEST;
     const python = pytest ? resolve(pytest, '../python') : 'python';
     try { execFileSync(python, ['-m', 'pytest', '--version']); }
     catch { t.skip('Local pytest is required. Set ASCOUT_TEST_PYTEST to its executable.'); return; }
-    const prefix = "sed -i 's/= 1/= 2/' a.py\nsed -i 's/= 1/= 2/' b.py\necho EDIT_COMPLETE";
-    const verification = `PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 ${python} -m pytest -q -s -p no:cacheprovider test_values.py`;
-    const command = prefix + '\n' + verification;
+    const command = "echo EDIT_COMPLETE; sed -i 's/= 1/= 2/' a.py b.py && ./pytest -q -s -p no:cacheprovider test_values.py";
     let sawPrediction = false;
     const {root, observation} = await fixture(t, messages => {
         const last = lastTool(messages);
@@ -293,20 +323,21 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
             assert.match(last.content, /value = 2/);
             return {content: 'done'};
         }
-        assert.match(last.content, /^EDIT_COMPLETE\n/);
         if (last.content.includes('All tests passed.')) {
             sawPrediction = true;
             return tool('candidate-read', 'bash', {command: 'echo PROBE; ./pytest'});
         }
+        assert.match(last.content, /^EDIT_COMPLETE\n/);
         return {content: 'done'};
     }, (root, write) => {
         write('a.py', 'value = 1\n');
         write('b.py', 'value = 1\n');
-        write('pytest', '#!/bin/sh\ncat a.py\n', true);
+        const pythonArg = "'" + python.replaceAll("'", "'\\''") + "'";
+        write('pytest', `#!/bin/sh\nif [ "$#" -eq 0 ]; then cat a.py; exit; fi\nexport PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1\nexec ${pythonArg} -m pytest "$@"\n`, true);
         write('test_values.py', 'import time\nimport a, b\ndef test_edited():\n    time.sleep(1.5)\n    assert a.value == b.value == 2\n');
         const manifest = modelPolicy(root, write, {fast: false, tools: true});
-        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_split(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Wait() for c in candidates})\n`);
-        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_split\n      history:')
+        fs.appendFileSync(join(root, 'policy', 'decisions.py'), `\ndef dispose_compound_verification(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:\n    return ap.Dispose({c.branch_id: ap.Promote() if c.resolution == 'accepted' else ap.Wait() for c in candidates})\n`);
+        fs.writeFileSync(manifest, fs.readFileSync(manifest, 'utf8').replaceAll('    dispose:\n      history:', '    dispose:\n      function: dispose_compound_verification\n      history:')
             .replaceAll('max_steps: 12', 'max_steps: 1'));
         return manifest;
     }, {modelIds: ['agent', 'candidate']});
@@ -315,11 +346,11 @@ test('compound Bash promotes after an edit before verification', {timeout: 45000
     for (const file of ['a.py', 'b.py']) assert.equal(fs.readFileSync(runPath(root, 'workspace/' + file), 'utf8'), 'value = 2\n');
 });
 
-test('compound Bash shares one timeout across both segments', {timeout: 45000}, async t => {
+test('compound Bash stops the whole command at the tool timeout', {timeout: 45000}, async t => {
     const command = `python3 -c 'import time; print("EDIT", flush=True); time.sleep(1.0)'\n./pytest`;
     let timedOut = false;
     const {root} = await fixture(t, (messages) => {
-        if (!lastTool(messages)) return tool('timed-split', 'bash', {command, timeout: 4});
+        if (!lastTool(messages)) return tool('timed-bash', 'bash', {command, timeout: 4});
         if (!lastTool(messages).content.includes('All tests passed.')) {
             assert.match(lastTool(messages).content, /timed out/i);
             timedOut = true;

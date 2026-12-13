@@ -7,17 +7,10 @@ pub enum BeforeActionOutcome {
     Allow,
     Simulate,
     Admit { rule_name: String },
+    AdmitDeferred { rule_name: String, trigger: crate::protocol::contract::ForkTrigger },
     Defer { recheck_after_ms: u64 },
     Suspend { reason: BlockedReason, detail: Option<String> },
     Deny { reason: String },
-    SplitExecute { segments: Vec<SplitSegment> },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SplitSegment {
-    #[serde(default)]
-    pub op: Option<String>,
-    pub command: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +72,7 @@ pub enum ControlOperation {
     ResumeAcceptance(String),
     Promote(String, Promotion),
     Cleanup(String),
+    DiscardDeferredFork(String),
     Rebalance,
 }
 
@@ -96,7 +90,7 @@ impl ControlOperation {
     pub fn branch(&self) -> Option<&str> {
         match self {
             Self::EvaluateBeforeAction(request) | Self::EvaluateMidInferenceAdmit(request) => Some(&request.branch_id),
-            Self::Select(_) | Self::Rebalance => None,
+            Self::Select(_) | Self::Rebalance | Self::DiscardDeferredFork(_) => None,
             Self::Predict(tool) | Self::Launch(tool) | Self::Mark(tool) => Some(&tool.branch_id),
             Self::ReleaseMark(branch, _) => Some(branch),
             Self::Establish(command) => Some(command.branch_id()),
@@ -455,6 +449,35 @@ impl SpeculativeTree {
                 self.admit_chance(&branch_id, &action_id, &name, Some(rule_name), arguments, checkpoint, Some(timestamp_ms))?;
                 return Ok(());
             }
+            BeforeActionOutcome::AdmitDeferred { rule_name, trigger } => {
+                if branch.yielded
+                    || branch.status == BranchStatus::Promoting
+                    || self.chances.values().any(|chance| chance.parent_branch_id == branch_id && chance.operation_id == action_id)
+                {
+                    return self.release_authority(&branch_id, &action_id, None, actions);
+                }
+                self.register_action(&branch_id, action_id.clone(), ActionRecord {
+                    action_kind,
+                    name: name.clone(),
+                    parent_action_id: None,
+                    arguments: Some(arguments.clone()),
+                    semantics: Vec::new(),
+                    started_at_ms: None,
+                    progress: None,
+                })?;
+                self.pending_deferred_forks.insert(
+                    (branch_id.clone(), action_id.clone()),
+                    PendingDeferredFork {
+                        rule_name,
+                        action_kind,
+                        name,
+                        arguments,
+                        checkpoint,
+                        timestamp_ms,
+                    },
+                );
+                json!({"phase": "execute", "speculation_skipped": true, "fork_trigger": trigger})
+            }
             BeforeActionOutcome::Defer { recheck_after_ms } => {
                 if !branch.yielded
                     && branch.status != BranchStatus::Promoting
@@ -485,8 +508,6 @@ impl SpeculativeTree {
                 self.branch_mut(&branch_id)?.progress.pending_hooks.remove(&action_id);
                 json!({"phase":"deny", "reason":reason})
             }
-            BeforeActionOutcome::SplitExecute { segments } =>
-                json!({"phase":"split_execute", "segments":segments}),
         };
         actions.commands.push(self.resolve_pending(&branch_id, &action_id, reply)?);
         Ok(())
@@ -547,6 +568,85 @@ impl SpeculativeTree {
             MidInferenceAdmitOutcome::GiveUp => {}
         }
         Ok(())
+    }
+
+    /// Handles `RuntimeEvent::ForkPointReached` from the Runtime.
+    /// Enforces Invariant 5 (Zero-Leak Ownership): any `forked_env_id` arriving
+    /// without an active lease in `pending_deferred_forks` (or for an inactive/finished
+    /// action) is immediately scheduled for synchronous discard.
+    pub fn on_fork_point_reached(
+        &mut self,
+        branch_id: &str,
+        action_id: &str,
+        forked_env_id: String,
+    ) -> io::Result<ControlActions> {
+        let mut actions = ControlActions::default();
+        let Some(lease) = self.pending_deferred_forks.remove(&(branch_id.to_owned(), action_id.to_owned())) else {
+            self.schedule(ControlOperation::DiscardDeferredFork(forked_env_id), &mut actions);
+            return Ok(actions);
+        };
+        let branch_eligible = !self.is_stopping()
+            && self.branches.get(branch_id).is_some_and(|branch| {
+                !branch.status.is_discarded()
+                    && !branch.yielded
+                    && branch.status != BranchStatus::Promoting
+                    && branch.active_actions.contains_key(action_id)
+            })
+            && !self.chances.values().any(|chance| {
+                chance.parent_branch_id == branch_id && chance.operation_id == action_id
+            });
+        if !branch_eligible {
+            self.schedule(ControlOperation::DiscardDeferredFork(forked_env_id), &mut actions);
+            return Ok(actions);
+        }
+        let chance_id = self.admit_chance(
+            branch_id,
+            action_id,
+            &lease.name,
+            Some(lease.rule_name),
+            lease.arguments,
+            lease.checkpoint,
+            Some(lease.timestamp_ms),
+        )?;
+        let chance = self.chance_mut(&chance_id)?;
+        chance.deferred_fork_env_id = Some(forked_env_id);
+        chance.deferred_forked = true;
+        self.change_authority_state(&chance_id, AuthorityState::Fetching)?;
+        Ok(actions)
+    }
+
+    /// Returns `Some((w_post, complete_post))` if `chance_id` was created via a
+    /// mid-action deferred fork. Fail-closed: missing or malformed `action_writes_post_fork`
+    /// yields `complete_post = false`.
+    pub(crate) fn deferred_fork_post_writes(&self, chance_id: &str) -> Option<(BTreeSet<String>, bool)> {
+        let chance = self.chances.get(chance_id)?;
+        if !chance.deferred_forked {
+            return None;
+        }
+        let Some(post) = chance
+            .authority_evidence
+            .as_ref()
+            .and_then(|ev| ev.get("action_writes_post_fork"))
+        else {
+            return Some((BTreeSet::new(), false));
+        };
+        let truncated = post.get("truncated").and_then(Value::as_bool).unwrap_or(true);
+        let mut paths = BTreeSet::new();
+        let mut complete = !truncated;
+        if let Some(entries) = post.get("paths").and_then(Value::as_array) {
+            for entry in entries {
+                if let Some(path) = entry.as_str()
+                    && metrics::valid_path(path, false)
+                {
+                    paths.insert(path.to_owned());
+                } else {
+                    complete = false;
+                }
+            }
+        } else {
+            complete = false;
+        }
+        Some((paths, complete))
     }
 
     fn progress_deferred_admits(&mut self, actions: &mut ControlActions) -> io::Result<()> {
@@ -813,6 +913,11 @@ impl SpeculativeTree {
             ControlOperation::ReleaseMark(branch, _) => {
                 if let Err(reason) = result {
                     actions.records.push(json!({"message":"runtime_operation_failed", "branch_id":branch,"reason":reason}));
+                }
+            }
+            ControlOperation::DiscardDeferredFork(env_id) => {
+                if let Err(reason) = result {
+                    actions.records.push(json!({"message":"runtime_operation_failed", "environment_id":env_id,"reason":reason}));
                 }
             }
             ControlOperation::Rebalance => {

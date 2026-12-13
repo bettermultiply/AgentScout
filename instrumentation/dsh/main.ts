@@ -305,7 +305,6 @@ async function startCandidate(command: Command) {
             step: number;
             targetCall: ToolCallBlock;
             predicted: { content: ContentBlock[]; isError: boolean };
-            hasRemainingSegments: boolean;
             pendingSiblings: ToolCallBlock[];
         } | undefined;
         if (prediction != null && !predictedCalls) {
@@ -320,13 +319,12 @@ async function startCandidate(command: Command) {
             );
             const pendingSiblings = pendingSiblingCalls(calls, targetCallId, call => call.id, completedIds);
             const predicted = predictedResult(prediction);
-            const hasRemainingSegments = Boolean(checkpoint.remainingSegments?.length);
-            if (!hasRemainingSegments && pendingSiblings.length === 0) {
+            if (pendingSiblings.length === 0) {
                 const data = {
                     turn: assistant.data.turn,
                     step: assistant.data.step,
                     message: createToolResultMessage({
-                        ...predicted, callId: targetCall.id, content: [...checkpoint.prefix?.content ?? [], ...predicted.content],
+                        ...predicted, callId: targetCall.id, content: [...predicted.content],
                     }),
                 };
                 log.push({ type: 'tool/result', seq: SessionSeq(log.length), time: Date.now(), data, surfaceOp: 'append' });
@@ -336,7 +334,6 @@ async function startCandidate(command: Command) {
                     step: assistant.data.step,
                     targetCall,
                     predicted,
-                    hasRemainingSegments,
                     pendingSiblings,
                 };
             }
@@ -367,26 +364,10 @@ async function startCandidate(command: Command) {
                 try {
                     await runTurnContinuation<ToolCallBlock, Pick<ToolExecutionResult, 'content' | 'isError'>>({
                         targetCall: cont.targetCall,
-                        hasRemainingSegments: cont.hasRemainingSegments,
                         pendingSiblings: cont.pendingSiblings,
                         signal: contController.signal,
-                        runRemainingSegments: cont.hasRemainingSegments ? async () => {
-                            const initialContent = [...checkpoint.prefix?.content ?? [], ...cont.predicted.content];
-                            return boundaries.runCandidateSegments(
-                                branch,
-                                branch.handle.agent,
-                                cont.targetCall.id,
-                                initialContent,
-                                cont.predicted.isError ? 1 : 0,
-                                cont.predicted.isError,
-                                checkpoint.statePreamble ?? '',
-                                checkpoint.remainingSegments!,
-                                checkpoint.bashArgs ?? {},
-                                contController.signal,
-                            );
-                        } : undefined,
                         predictedResult: () => ({
-                            content: [...checkpoint.prefix?.content ?? [], ...cont.predicted.content],
+                            content: [...cont.predicted.content],
                             isError: cont.predicted.isError,
                         }),
                         runSiblingCall: async sibling => {
@@ -571,11 +552,11 @@ const driver: ProductDriver = {
             case 'prompt': if (!host.closing) prompt(id, command.prompt); return;
             case 'pause': case 'resume': case 'local_policy': return;
             case 'resolve_pending': {
-                const outcome = command.outcome as { phase: string; notification?: unknown; yield_candidate?: string; speculation_skipped?: boolean } | undefined;
+                const outcome = command.outcome as { phase: string; notification?: unknown; yield_candidate?: string; speculation_skipped?: boolean; fork_trigger?: unknown } | undefined;
                 if (outcome?.phase === 'execute' && command.operation_id) {
                     const cp = branch?.checkpoints.get(command.operation_id);
                     if (cp && outcome.speculation_skipped) cp.speculationSkipped = true;
-                    access.actions.release(id, command.operation_id);
+                    if (!outcome.fork_trigger) access.actions.release(id, command.operation_id);
                 }
                 if (branch && (outcome?.phase === 'continue' || outcome?.phase === 'notify')) {
                     if (outcome.yield_candidate) yieldCandidates.set(outcome.yield_candidate, id);

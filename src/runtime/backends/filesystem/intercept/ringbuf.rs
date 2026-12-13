@@ -44,13 +44,41 @@ impl Event {
 
 #[derive(Default)]
 pub(super) struct CommandWrites {
+    pre_paths: Option<BTreeSet<PathBuf>>,
+    pre_truncated: bool,
     paths: BTreeSet<PathBuf>,
     pub truncated: bool,
 }
 
 impl CommandWrites {
-    pub fn paths(&self) -> impl Iterator<Item = &Path> {
-        self.paths.iter().map(PathBuf::as_path)
+    pub fn total_paths(&self) -> Vec<&Path> {
+        if let Some(pre) = &self.pre_paths {
+            pre.union(&self.paths).map(PathBuf::as_path).collect()
+        } else {
+            self.paths.iter().map(PathBuf::as_path).collect()
+        }
+    }
+
+    pub fn total_truncated(&self) -> bool {
+        self.pre_truncated || self.truncated
+    }
+
+    pub fn post_fork(&self) -> Option<(Vec<&Path>, bool)> {
+        self.pre_paths
+            .as_ref()
+            .map(|_| (self.paths.iter().map(PathBuf::as_path).collect(), self.truncated))
+    }
+
+    pub fn rotate_epoch(&mut self, dropped_so_far: bool) {
+        let prev = std::mem::take(&mut self.paths);
+        let prev_trunc = std::mem::replace(&mut self.truncated, false) || dropped_so_far;
+        if let Some(existing) = &mut self.pre_paths {
+            existing.extend(prev);
+            self.pre_truncated |= prev_trunc;
+        } else {
+            self.pre_paths = Some(prev);
+            self.pre_truncated = prev_trunc;
+        }
     }
 
     pub fn record(&mut self, event: Event) {
@@ -465,7 +493,7 @@ mod tests {
         let mut writes = CommandWrites::default();
         writes.record(make_event(EVT_FILE_WRITE, "/workspace/__pycache__/a.pyc"));
         writes.record(make_event(EVT_FILE_WRITE, "/workspace/.git/objects/ab/cd"));
-        let recorded: Vec<&str> = writes.paths().filter_map(|p| p.to_str()).collect();
+        let recorded: Vec<&str> = writes.total_paths().into_iter().filter_map(|p| p.to_str()).collect();
         assert_eq!(
             recorded,
             vec![
@@ -473,5 +501,32 @@ mod tests {
                 "/workspace/__pycache__/a.pyc",
             ]
         );
+    }
+
+    #[test]
+    fn command_writes_rotate_epoch_tracks_same_path_pre_and_post_and_truncation() {
+        let mut writes = CommandWrites::default();
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/app.py"));
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/pre_only.py"));
+        writes.rotate_epoch(false);
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/app.py"));
+        writes.record(make_event(EVT_FILE_WRITE, "/workspace/post_only.py"));
+
+        let total: Vec<_> = writes.total_paths().into_iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(total, vec!["/workspace/app.py", "/workspace/post_only.py", "/workspace/pre_only.py"]);
+        assert!(!writes.total_truncated());
+
+        let (post, post_trunc) = writes.post_fork().expect("post_fork present");
+        let post_strs: Vec<_> = post.into_iter().map(|p| p.to_str().unwrap()).collect();
+        assert_eq!(post_strs, vec!["/workspace/app.py", "/workspace/post_only.py"]);
+        assert!(!post_trunc);
+
+        // Pre-epoch drop marks total truncated without tainting a clean post-epoch unless post also drops.
+        let mut writes2 = CommandWrites::default();
+        writes2.rotate_epoch(true);
+        assert!(writes2.total_truncated());
+        assert_eq!(writes2.post_fork().unwrap().1, false);
+        writes2.truncated = true;
+        assert_eq!(writes2.post_fork().unwrap().1, true);
     }
 }

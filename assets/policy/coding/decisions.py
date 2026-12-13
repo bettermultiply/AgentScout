@@ -24,7 +24,7 @@ from ascout_policy.post_edit_test import (
 )
 from ascout_policy.shell_observations import is_literal_readonly, split_literal_and
 from ascout_policy.shell_parse import entry_output, iter_shell_tokens, may_expose_environment
-from ascout_policy.shell_split import match_or_split
+from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
     contains_verification,
     covers_verification,
@@ -32,11 +32,11 @@ from ascout_policy.verification import (
     is_verification_call,
     is_verification_command,
     is_verification_entry,
-    stage_exit_code,
     tool_succeeded,
     verification_exit_code,
     verification_outcome,
     verification_stage_index,
+    verification_tail,
     workspace_verification,
 )
 
@@ -307,7 +307,8 @@ def _predict(
     )
     if stage == 'verify':
         command = chance.arguments.get('command')
-        if not workspace_verification(command, workspace):
+        verify_cmd = verification_tail(command) or command
+        if not workspace_verification(verify_cmd, workspace):
             return ap.Abstain('non_workspace_verification')
         phase, failures = ('post_edit' if edits else 'pre_edit'), [False]
         if edits and policy_config.get('adaptive_dual_tool_speculation', True):
@@ -601,7 +602,7 @@ def _match_tool(
     if isinstance(outcome, Mapping):
         kind = (proposal.provenance or {}).get('label')
         if kind in ('verification_pass', 'expected_test_failure'):
-            code = stage_exit_code(authority.arguments.get('command'), outcome)
+            code = verification_outcome(authority.arguments.get('command'), outcome, compound=True)
             if kind == 'verification_pass' and code == 0:
                 return ap.Match.compatible()
             if kind == 'expected_test_failure' and code == 1:
@@ -974,11 +975,9 @@ def dispose(
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
     command = op.arguments.get('command')
-    result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, list):
-        return ap.Admit.split_command(
-            [ap.SplitSegment(command=s['command'], op=s.get('op')) for s in result]
-        )
+    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, ap.ForkTrigger):
+        return ap.Admit.deferred(result)
     return bool(result)
 
 

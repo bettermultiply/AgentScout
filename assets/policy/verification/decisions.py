@@ -6,18 +6,16 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.readonly_salvage import collect_readonly_salvage
-from ascout_policy.shell_split import match_or_split, top_level_statements
-from ascout_policy.verification import stage_exit_code, verification_stage_index
+from ascout_policy.shell_split import match_or_fork_trigger, top_level_statements
+from ascout_policy.verification import verification_outcome, verification_stage_index
 from ascout_policy.verification_predict import predict_outcomes_by_edits, predict_outcomes_by_model
 
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
     command = op.arguments.get('command')
-    result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, list):
-        return ap.Admit.split_command(
-            [ap.SplitSegment(command=s['command'], op=s.get('op')) for s in result]
-        )
+    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, ap.ForkTrigger):
+        return ap.Admit.deferred(result)
     return bool(result)
 
 
@@ -63,7 +61,7 @@ def extent(semantic_facts: ap.SemanticFacts) -> ap.Extent:
         return ap.Extent.CONTINUE
     if semantic_facts.next_action_kind == 'tool_execution' and semantic_facts.next_action_name == 'bash':
         stmts = top_level_statements(semantic_facts.arguments.get('command'))
-        if any(verification_stage_index(stmt) is not None for _, stmt in stmts):
+        if any(verification_stage_index(stmt) is not None for _, stmt in stmts or ()):
             return ap.Extent.STOP
     return ap.Extent.CONTINUE
 
@@ -84,7 +82,7 @@ def match(
     if not isinstance(authority_outcome, Mapping):
         return ap.Match.incompatible()
 
-    code = stage_exit_code(authority.arguments.get('command'), authority_outcome)
+    code = verification_outcome(authority.arguments.get('command'), authority_outcome, compound=True)
     if proposal.label == 'verification_pass':
         return ap.Match.compatible() if code == 0 else ap.Match.incompatible()
 

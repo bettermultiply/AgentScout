@@ -56,6 +56,14 @@ impl Prepared {
         let runtime_config = runtime_config.or_else(|| policy.runtime_config_path().map(Path::to_owned));
         let policy_record = policy.record(&selected_policy)?;
         tree.metrics.clone_from(&policy.metrics);
+        if policy.has_admit_check() {
+            use crate::control_plane::policy::PolicyMetric::{ActionReads, ActionWrites};
+            for metric in [ActionWrites, ActionReads] {
+                if !tree.metrics.contains(&metric) {
+                    tree.metrics.push(metric);
+                }
+            }
+        }
         let models = run_dir.join("models.json");
         if let Some(source) = &settings.models {
             use std::io::Write;
@@ -116,11 +124,11 @@ impl Prepared {
         mut env: BTreeMap<String, String>,
     ) -> Result<AgentLaunch, Box<dyn std::error::Error>> {
         env.remove("ASCOUT_ACTION_WRITES");
-        if self.policy.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionWrites) {
+        if self.tree.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionWrites) {
             env.insert("ASCOUT_ACTION_WRITES".into(), "1".into());
         }
         env.remove("ASCOUT_ACTION_READS");
-        if self.policy.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionReads) {
+        if self.tree.metrics.contains(&crate::control_plane::policy::PolicyMetric::ActionReads) {
             env.insert("ASCOUT_ACTION_READS".into(), "1".into());
         }
         env.insert(

@@ -1,18 +1,23 @@
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
+
+mod trigger;
 
 const LIMIT: usize = 64;
 // Keep worst-case JSON escaping below the one-MiB execution header limit.
 const MAX_BYTES: u64 = 128 * 1024;
 
-pub struct BashObservation(File);
+pub struct BashObservation {
+    records: File,
+    marker_fd: Option<RawFd>,
+}
 
 impl BashObservation {
-    pub fn attach(command: &mut Command, source: &str) -> Option<Self> {
+    pub fn attach(command: &mut Command, source: &str, fork: Option<usize>) -> Option<Self> {
         if !source.contains([';', '|', '\n']) && !source.contains("&&") {
             return None;
         }
@@ -24,11 +29,34 @@ impl BashObservation {
         ) {
             return None;
         }
-        Self::install(command).ok()
+        // Imported functions can override even the builtins used by the trap.
+        // Shell option overrides can also change parsing or tracing at startup.
+        let unsuitable = |key: &std::ffi::OsStr| {
+            key.as_encoded_bytes().starts_with(b"BASH_FUNC_")
+                || matches!(key.to_str(), Some("BASHOPTS" | "SHELLOPTS" | "POSIXLY_CORRECT"))
+        };
+        if fork.is_some()
+            && (command.get_envs().any(|(key, value)| value.is_some() && unsuitable(key))
+                || std::env::vars_os().any(|(key, _)| unsuitable(&key)))
+        {
+            return None;
+        }
+        let trap = fork.and_then(|offset| trigger::trap(source, offset));
+        Self::install(command, trap, fork.is_some()).ok()
     }
 
-    fn install(command: &mut Command) -> io::Result<Self> {
+    pub fn exec_marker(&self) -> Option<(RawFd, RawFd)> {
+        self.marker_fd.map(|fd| (fd, self.records.as_raw_fd()))
+    }
+
+    fn install(
+        command: &mut Command,
+        trap: Option<(String, String)>,
+        protect_records: bool,
+    ) -> io::Result<Self> {
         let mut script = memfd()?;
+        let armed = trap.is_some();
+        let (setup, mark) = trap.unwrap_or_default();
         let records_writer = high_fd(&memfd()?)?;
         let records = records_writer.try_clone()?;
         let script_reader = high_fd(&File::open(format!(
@@ -40,15 +68,24 @@ impl BashObservation {
         // Bash emits one extra DEBUG event immediately before the EXIT trap's
         // printf. Keep one lookahead so that event cannot truncate a 64-command run.
         let cutoff = LIMIT + 2;
+        let protection = protect_records
+            .then(|| trigger::protect_records(records_fd))
+            .unwrap_or_default();
+        let mark = mark
+            .replace("\0script_fd", &script_fd.to_string())
+            .replace("\0records_fd", &records_fd.to_string())
+            .replace('\'', "'\\''");
         write!(
             script,
             r#"declare -a __ascout_start=("$_")
 unset BASH_ENV
 exec {script_fd}<&-
 declare -a __ascout_previous __ascout_count=(0)
+{protection}
+{setup}
 trap '{{ builtin printf "%s\0" X "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}" >&{records_fd} || :; }} 2>/dev/null' EXIT
-trap '{{
-    __ascout_previous=("$_" "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}")
+trap '{{ __ascout_line=$LINENO __ascout_previous=("$_" "$?" "$BASH_COMMAND" "$EPOCHREALTIME" "${{#PIPESTATUS[@]}}" "${{PIPESTATUS[@]}}")
+    {mark}
     if (( BASH_SUBSHELL == 0 )); then
         if (( ++__ascout_count == {cutoff} )); then
             builtin printf "%s\0" T "${{__ascout_previous[@]:1}}" >&{records_fd} || :
@@ -78,15 +115,15 @@ trap '{{
                 Ok(())
             });
         }
-        Ok(Self(records))
+        Ok(Self { records, marker_fd: armed.then_some(script_fd) })
     }
 
     pub fn add_to(mut self, event: &mut Value) {
         let mut bytes = Vec::new();
         let result = self
-            .0
+            .records
             .seek(SeekFrom::Start(0))
-            .and_then(|_| self.0.take(MAX_BYTES + 1).read_to_end(&mut bytes));
+            .and_then(|_| self.records.take(MAX_BYTES + 1).read_to_end(&mut bytes));
         let parsed = if result.is_ok() && bytes.len() as u64 <= MAX_BYTES {
             parse(&bytes, event["exit_code"].as_i64())
         } else {
@@ -215,12 +252,14 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
     // pipeline's completed statuses. Walk backwards to pair them.
     while let Some(last) = snapshots.pop() {
         let width = completed.pipestatus.len().max(1);
+        let mut pipeline_commands = vec![last.command];
         let mut first = last;
         for _ in 1..width {
             let stage = snapshots.pop()?;
             if stage.exit_code != first.exit_code || stage.pipestatus != first.pipestatus {
                 return None;
             }
+            pipeline_commands.push(stage.command);
             first = stage;
         }
         let mut record = json!({
@@ -228,6 +267,10 @@ fn parse(bytes: &[u8], terminal_code: Option<i64>) -> Option<(Vec<Value>, bool)>
             "exit_code": completed.exit_code,
             "pipestatus": completed.pipestatus,
         });
+        if width > 1 {
+            pipeline_commands.reverse();
+            record["pipeline_commands"] = json!(pipeline_commands);
+        }
         if let (Some(start), Some(end)) = (first.timestamp_ms, completed.timestamp_ms) {
             record["duration_ms"] = json!(end.saturating_sub(start));
         }
@@ -273,7 +316,7 @@ mod tests {
         let source = "sleep 0.05 && true";
         let mut command = Command::new("bash");
         command.env_remove("BASH_ENV").arg("-c").arg(source);
-        let observation = BashObservation::attach(&mut command, source).expect("attached");
+        let observation = BashObservation::attach(&mut command, source, None).expect("attached");
         let output = command.output().expect("bash ran");
         let mut event = json!({"exit_code": output.status.code().unwrap_or(-1)});
         observation.add_to(&mut event);

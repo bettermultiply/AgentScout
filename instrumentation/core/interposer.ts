@@ -1,14 +1,15 @@
 import { ActionHold, BranchGate } from './waits.ts';
 
-const allowed = {kind: 'allow'} as const;
-type Split = {kind: 'split_execute'; segments: {op?: string | null; command: string}[]};
+export type ForkTrigger = {statement_offset: number};
+type Allow = {kind: 'allow'; fork_trigger?: ForkTrigger};
+const allowed: Allow = {kind: 'allow'};
 export type ModelOutput =
     | {kind: 'tool_calls'; tool_calls: {name: string; arguments: Record<string, unknown>}[]}
     | {kind: 'text'; text: string};
 type ReuseModelOutput = {kind: 'reuse_model_output'; model_output: ModelOutput};
-type Reply = Split | ReuseModelOutput | {kind: 'suspended' | 'simulate'};
+type Reply = Allow | ReuseModelOutput | {kind: 'suspended' | 'simulate'};
 type Simulation = {op_id: string; adapter_id: string; result: unknown};
-type Disposition = typeof allowed | Split | ReuseModelOutput | {kind: 'simulated'; simulation: Simulation};
+type Disposition = Allow | ReuseModelOutput | {kind: 'simulated'; simulation: Simulation};
 type Filter = {kind?: string; names?: string | readonly string[]};
 type Rule = {
     name: string;
@@ -76,9 +77,14 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
                     gate.release(branch, 'rebalanced');
                     return;
                 case 'resolve_pending': {
-                    const outcome = command.outcome as (Omit<Split, 'kind'> & {phase: string; reason: string; model_output?: ModelOutput}) | undefined;
+                    const outcome = command.outcome as {phase: string; reason: string; model_output?: ModelOutput; fork_trigger?: ForkTrigger} | undefined;
                     const id = command.operation_id as string;
                     switch (outcome?.phase) {
+                        case 'execute':
+                            if (outcome.fork_trigger) {
+                                actions.release(branch, id, {kind: 'allow', fork_trigger: outcome.fork_trigger});
+                            }
+                            return;
                         case 'deny':
                             actions.deny(branch, id, Error(outcome.reason));
                             return;
@@ -90,9 +96,6 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
                             return;
                         case 'simulate':
                             actions.release(branch, id, {kind: 'simulate'});
-                            return;
-                        case 'split_execute':
-                            actions.release(branch, id, {kind: 'split_execute', segments: outcome.segments});
                             return;
                         case 'reuse_model_output':
                             if (outcome.model_output) {
@@ -184,7 +187,7 @@ export function createInterposer({taskId, report, simulate, now = Date.now}: Opt
             }));
             await gate.waitUntilClear(branch, signal, scope);
             if (outcome?.kind === 'simulate') return simulateAction();
-            if (outcome && outcome.kind !== 'split_execute' && outcome.kind !== 'reuse_model_output') {
+            if (outcome && outcome.kind !== 'allow' && outcome.kind !== 'reuse_model_output') {
                 actions.remove(branch, actionId);
                 return beforeAction(point);
             }

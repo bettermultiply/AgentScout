@@ -5,7 +5,7 @@ use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, B
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
 use crate::control_plane::speculative_tree::{
-    AcceptanceKind, BeforeActionOutcome, SplitSegment, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
+    AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     BranchDispositionOutcome, MatchOutcome, Promotion, ToolReuse, ValidationOutcome,
     ValidationVerdict,
 };
@@ -256,6 +256,10 @@ impl SpeculationCoordinator {
                     None => Ready(ControlResult::Completed),
                 },
             ),
+            ControlOperation::DiscardDeferredFork(env_id) => Ok(Runtime {
+                environment: env_id.clone(),
+                operation: Operation::CleanupEnvironment,
+            }),
         }
     }
 
@@ -636,7 +640,6 @@ impl SpeculationCoordinator {
             }
         }
         let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
-        let mut first_split: Option<Vec<SplitSegment>> = None;
         let mut min_recheck: Option<u64> = None;
         for (rule, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
             if !checked {
@@ -650,6 +653,12 @@ impl SpeculationCoordinator {
             if request.admit {
                 let (admitted, recheck_after_ms) = parse_admit_result(&result);
                 if admitted {
+                    if let Some(raw_trigger) = result.get("fork_trigger")
+                        && let Ok(trigger) = serde_json::from_value::<crate::protocol::contract::ForkTrigger>(raw_trigger.clone())
+                        && trigger.is_valid()
+                    {
+                        return Ok(AdmitDeferred { rule_name: rule.into(), trigger });
+                    }
                     return Ok(Admit { rule_name: rule.into() });
                 }
                 if request.action_kind == ActionKind::ModelInference
@@ -658,16 +667,6 @@ impl SpeculationCoordinator {
                     min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
                 }
             }
-            if first_split.is_none()
-                && let Some(raw_segments) = result.get("split").and_then(|s| s.get("segments")).and_then(Value::as_array)
-                && raw_segments.len() >= 2
-                && let Ok(segments) = serde_json::from_value::<Vec<SplitSegment>>(Value::Array(raw_segments.clone()))
-            {
-                first_split = Some(segments);
-            }
-        }
-        if let Some(segments) = first_split {
-            return Ok(SplitExecute { segments });
         }
         if let Some(recheck_after_ms) = min_recheck {
             return Ok(Defer { recheck_after_ms });
@@ -831,15 +830,27 @@ impl SpeculationCoordinator {
         else {
             return Err("Establish requires a StartCandidate command".into());
         };
-        let parent = Self::environment_for(tree, parent_branch_id)?;
         let base_chance_id = tree.branch_proposal(branch_id).and_then(|proposal| proposal.base_chance_id.as_deref());
-        let base_mark_id = if base_chance_id == Some("initial") {
-            Some("initial".to_string())
+        let candidate_chance = tree
+            .branches
+            .get(branch_id)
+            .and_then(|branch| branch.chance_id.as_deref())
+            .and_then(|id| tree.chances.get(id));
+        let (parent, base_mark_id) = if base_chance_id.is_none()
+            && let Some(deferred_env) = candidate_chance.and_then(|c| c.deferred_fork_env_id.as_deref())
+        {
+            (deferred_env, None)
         } else {
-            base_chance_id
-                .or_else(|| tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_deref()))
-                .and_then(|id| tree.chances.get(id))
-                .and_then(|chance| chance.base_mark_id.clone())
+            let parent = Self::environment_for(tree, parent_branch_id)?;
+            let mark = if base_chance_id == Some("initial") {
+                Some("initial".to_string())
+            } else {
+                base_chance_id
+                    .or_else(|| tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_deref()))
+                    .and_then(|id| tree.chances.get(id))
+                    .and_then(|chance| chance.base_mark_id.clone())
+            };
+            (parent, mark)
         };
         let agent = tree.agent_launch_for(branch_id);
         Ok(DispatchedOperation::Establish {
@@ -1762,6 +1773,7 @@ impl SpeculationCoordinator {
                 Some((id.as_str(), paths, truncated))
             })
             .collect();
+        let deferred_post = tree.deferred_fork_post_writes(chance_id);
         let mut candidates_json = Vec::with_capacity(entries.len());
         let mut candidates_meta = Vec::with_capacity(entries.len());
         let mut overlap_checks = Vec::new();
@@ -1905,6 +1917,13 @@ impl SpeculationCoordinator {
                     freshness_checks.insert(idx, inputs);
                 }
             }
+            let mut deferred_model_safe = true;
+            if let Some((ref w_post, complete_post)) = deferred_post {
+                let (unsalvageable, model_safe) = branch.progress.deferred_reuse(w_post, complete_post);
+                deferred_model_safe = model_safe && branch.active_actions.is_empty();
+                entry["deferred_unsalvageable_actions"] = json!(unsalvageable);
+                entry["deferred_model_output_safe"] = json!(deferred_model_safe);
+            }
             candidates_json.push(entry);
 
             let mut results = result_metadata(branch, &tree.workspace());
@@ -1926,7 +1945,7 @@ impl SpeculationCoordinator {
                         .collect(),
                 )
             });
-            let model_output_eligible = tree.model_output_boundary(branch).is_some();
+            let model_output_eligible = tree.model_output_boundary(branch).is_some() && deferred_model_safe;
             candidates_meta.push(CohortCandidateMeta {
                 branch_id: candidate_id.clone(),
                 explicit_resolution: explicit_resolution.is_some(),
@@ -1939,15 +1958,23 @@ impl SpeculationCoordinator {
             });
         }
 
+        let mut dispose_payload = json!({
+            "chance_id": chance_id,
+            "candidates": candidates_json,
+            "context": dispose_ctx,
+        });
+        if let Some((w_post, complete_post)) = deferred_post {
+            dispose_payload["deferred_fork_post_writes"] = json!({
+                "paths": w_post,
+                "complete": complete_post,
+                "empty": w_post.is_empty(),
+            });
+        }
         let dispose = PolicyInput::new(
             Decision::Dispose,
             parent,
             rule_name,
-            json!({
-                "chance_id": chance_id,
-                "candidates": candidates_json,
-                "context": dispose_ctx,
-            }),
+            dispose_payload,
         );
         Ok(CohortDisposeInput {
             dispose,

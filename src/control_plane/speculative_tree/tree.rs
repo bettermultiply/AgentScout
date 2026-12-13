@@ -118,6 +118,13 @@ impl SpeculativeTree {
                         && self.has_live_environment_dependents(&branch.branch_id))
             })
     }
+    pub fn branch_id_for_environment(&self, env_id: &str) -> Option<&str> {
+        self.branches
+            .values()
+            .find(|b| b.environment_id.as_deref() == Some(env_id))
+            .map(|b| b.branch_id.as_str())
+    }
+
     pub(crate) fn drain_events(&mut self) -> Vec<TreeEvent> {
         std::mem::take(&mut self.pending_events)
     }
@@ -145,6 +152,7 @@ impl SpeculativeTree {
     ) -> io::Result<()> {
         if status.is_discarded() {
             self.deferred_admits.retain(|(branch, _), _| branch != id);
+            self.pending_deferred_forks.retain(|(branch, _), _| branch != id);
             self.record_session_interruption(Some(id), "Branch is closing");
         }
         let current = self.branch(id)?;
@@ -385,6 +393,7 @@ impl SpeculativeTree {
             .chain(self.chances.values().filter_map(|chance| chance.wait.map(|wait| wait.deadline_at)))
             .chain(self.pending_commands.values().map(|command| command.deadline_at))
             .chain(self.deferred_admits.values().map(|deferred| deferred.recheck_at_ms))
+            .chain((!self.pending_deferred_forks.is_empty()).then(|| now_ms().saturating_add(10)))
             .min()
 
     }

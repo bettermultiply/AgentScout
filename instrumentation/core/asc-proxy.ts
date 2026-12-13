@@ -311,9 +311,10 @@ export class AscProxy {
             const boundary = event.filesystem_boundary;
             const restriction = boundary && `Filesystem write outside the isolated mounts${boundary.path ? ` at ${JSON.stringify(boundary.path)}` : ''}`;
             if (environmentOperation) {
-                const {value, exit_code, subcommands, subcommands_truncated, action_writes, action_reads, action_net_accesses} = event;
+                const {value, exit_code, subcommands, subcommands_truncated, action_writes, action_writes_post_fork, action_reads, action_net_accesses} = event;
                 const metrics = {
                     ...(action_writes === undefined ? {} : {action_writes}),
+                    ...(action_writes_post_fork === undefined ? {} : {action_writes_post_fork}),
                     ...(action_reads === undefined ? {} : {action_reads}),
                     ...(action_net_accesses === undefined ? {} : {action_net_accesses}),
                 };

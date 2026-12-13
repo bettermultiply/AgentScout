@@ -7,7 +7,7 @@ use serde_json::Value;
 use super::decision::Decision;
 use super::validation::{invalid, require};
 use crate::control_plane::gateway::agent::protocol::ActionEffectResolution;
-use crate::protocol::contract::{EffectMode, PartSelection};
+use crate::protocol::contract::{EffectMode, ForkTrigger, PartSelection};
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
@@ -24,21 +24,7 @@ pub(super) struct AdmitStructured {
     #[serde(default)]
     pub recheck_after_ms: Option<u64>,
     #[serde(default)]
-    pub split: Option<AdmitSplit>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AdmitSplit {
-    pub segments: Vec<AdmitSplitSegment>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct AdmitSplitSegment {
-    pub command: String,
-    #[serde(default)]
-    pub op: Option<String>,
+    pub fork_trigger: Option<ForkTrigger>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -280,7 +266,7 @@ fn validate_proposal_output(prop: &ProposalOutput) -> bool {
     valid_text(&prop.model) && valid_text(&prop.thinking) && valid_text(&prop.candidate_guidance)
 }
 
-pub(super) fn validate_decision_result(
+pub(crate) fn validate_decision_result(
     decision: Decision,
     data: &Value,
     result: &Value,
@@ -294,21 +280,13 @@ pub(super) fn validate_decision_result(
             let parsed: AdmitOutput = serde_json::from_value(result.clone()).map_err(|_| invalid_err())?;
             if let AdmitOutput::Structured(s) = parsed {
                 if s.recheck_after_ms.is_some() {
-                    require(!s.admit && s.split.is_none(), "invalid or currently unsupported admit.check result")?;
+                    require(!s.admit && s.fork_trigger.is_none(), "invalid or currently unsupported admit.check result")?;
                 }
-                if let Some(split) = s.split {
-                    require(!s.admit && split.segments.len() >= 2, "invalid or currently unsupported admit.check result")?;
-                    for (idx, seg) in split.segments.iter().enumerate() {
-                        require(nonblank_str(&seg.command), "invalid or currently unsupported admit.check result")?;
-                        if idx == 0 {
-                            require(seg.op.is_none(), "invalid or currently unsupported admit.check result")?;
-                        } else {
-                            require(
-                                seg.op.as_deref().is_some_and(|op| matches!(op, "&&" | "||" | ";" | "\n")),
-                                "invalid or currently unsupported admit.check result",
-                            )?;
-                        }
-                    }
+                if let Some(trigger) = &s.fork_trigger {
+                    require(
+                        s.admit && trigger.is_valid(),
+                        "invalid or currently unsupported admit.check result",
+                    )?;
                 }
             }
         }
@@ -577,6 +555,57 @@ fn validate_cohort_dispose(data: &Value, result: &Value) -> Result<(), ()> {
         }
     }
 
+    if let Some(post_writes) = data.get("deferred_fork_post_writes").and_then(Value::as_object) {
+        let complete = post_writes.get("complete").and_then(Value::as_bool).unwrap_or(false);
+        let empty = post_writes.get("empty").and_then(Value::as_bool).unwrap_or(false);
+        let can_promote_or_yield = complete && empty;
+        for entry in candidates {
+            let branch_id = entry["branch_id"].as_str().ok_or(())?;
+            let disp = dispositions.get(branch_id).ok_or(())?;
+            let unsalvageable: BTreeSet<&str> = entry
+                .get("deferred_unsalvageable_actions")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            let model_output_safe = entry
+                .get("deferred_model_output_safe")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            match disp {
+                DispositionOutput::Promote { .. } | DispositionOutput::Yield { .. } => {
+                    if !can_promote_or_yield {
+                        return Err(());
+                    }
+                }
+                DispositionOutput::Salvage {
+                    results,
+                    reuse_tool_result,
+                    model_output,
+                } => {
+                    if !complete {
+                        return Err(());
+                    }
+                    if model_output.is_some() && !model_output_safe {
+                        return Err(());
+                    }
+                    for r in results {
+                        if !r.files.is_empty() || unsalvageable.contains(r.id.as_str()) {
+                            return Err(());
+                        }
+                    }
+                    if let Some(mappings) = reuse_tool_result {
+                        for m in mappings {
+                            if unsalvageable.contains(m.source_action_id.as_str()) {
+                                return Err(());
+                            }
+                        }
+                    }
+                }
+                DispositionOutput::Discard | DispositionOutput::Wait => {}
+            }
+        }
+    }
+
     if let Some(winner) = writer_branch {
         for entry in candidates {
             let branch_id = entry["branch_id"].as_str().ok_or(())?;
@@ -743,7 +772,7 @@ allowed_params = {
 fixtures = [
     ('admit.check', {}, schema._serialize_value(True)),
     ('admit.check', {}, schema._serialize_value(ap.Admit.recheck(50))),
-    ('admit.check', {}, schema._serialize_value(ap.Admit.split_command((ap.SplitSegment('a'), ap.SplitSegment('b', op='&&'))))),
+    ('admit.check', {}, schema._serialize_value(ap.Admit.deferred(ap.ForkTrigger(statement_offset=24)))),
     ('select', {'pending_chances': [{'chance_id': 'c1'}]}, schema._serialize_value(['c1'])),
     ('rebalance', {'active': [{'branch_id': 'b1'}], 'paused': [{'branch_id': 'b2'}]},
      schema._serialize_value([ap.RebalanceAction(branch_id='b1', action=ap.RebalanceOp.PAUSE), ap.RebalanceAction(branch_id='b2', action=ap.RebalanceOp.RESUME)])),

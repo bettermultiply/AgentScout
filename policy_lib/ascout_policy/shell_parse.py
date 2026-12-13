@@ -21,6 +21,7 @@ class Command:
     source: str
     lines: list[int]
     before: str | None
+    start: int
     stdout: str = ''
     stderr: str = ''
     exit_code: int | None = None
@@ -57,7 +58,7 @@ def split_shell_commands(source):
                             return None
                         end = closing.end()
                         raw = '\n'
-                    commands.append(Command(source[start:end].strip(), stages, before))
+                    commands.append(Command(source[start:end].strip(), stages, before, start))
                     start, stages, before, heredoc = None, [], raw, None
                     line += source[position:end].count('\n')
                     position = end
@@ -84,7 +85,7 @@ def split_shell_commands(source):
     if start is not None:
         if stage_line is None or heredoc:
             return None
-        commands.append(Command(source[start:].strip(), [*stages, stage_line], before))
+        commands.append(Command(source[start:].strip(), [*stages, stage_line], before, start))
     return commands
 
 

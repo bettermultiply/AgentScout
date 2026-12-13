@@ -13,13 +13,12 @@ from ascout_policy.info_match import (
     is_readonly_action,
 )
 from ascout_policy.shell_parse import entry_output
-from ascout_policy.shell_split import match_or_split
+from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
     contains_verification,
     history_verification_commands,
     is_verification_call,
     is_verification_entry,
-    stage_exit_code,
     tool_succeeded,
     verification_outcome,
     verification_stage_index,
@@ -175,11 +174,9 @@ def _unverified_mutations(history: Sequence[ap.ToolRecord], verifications: Seque
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
     command = op.arguments.get('command')
-    result = match_or_split(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, list):
-        return ap.Admit.split_command(
-            [ap.SplitSegment(command=s['command'], op=s.get('op')) for s in result]
-        )
+    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, ap.ForkTrigger):
+        return ap.Admit.deferred(result)
     return bool(result)
 
 
@@ -327,7 +324,7 @@ def match_proposal(
         return ap.Match(ap.MatchVerdict.INDETERMINATE)
     label = (proposal.provenance or {}).get('label')
     if isinstance(outcome, Mapping) and label in ('verification_pass', 'expected_test_failure'):
-        code = stage_exit_code(authority.arguments.get('command'), outcome)
+        code = verification_outcome(authority.arguments.get('command'), outcome, compound=True)
         if label == 'verification_pass' and code == 0:
             return ap.Match(ap.MatchVerdict.COMPATIBLE)
         if label == 'expected_test_failure' and code == 1:

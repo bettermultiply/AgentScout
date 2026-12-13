@@ -31,24 +31,39 @@ pub struct ProcessHandle {
 
 impl Processes {
     pub fn freeze(&self, environment_id: &str) -> Result<(), BackendError> {
+        self.freeze_with_timeout(environment_id, Duration::from_secs(1))
+    }
+
+    pub fn freeze_with_timeout(
+        &self,
+        environment_id: &str,
+        timeout: Duration,
+    ) -> Result<(), BackendError> {
         let process = self.process(environment_id)?;
         match self.freeze {
             FreezeMechanism::Cgroup => {
                 let path = process
                     .cgroup_path
                     .ok_or_else(|| BackendError::new("process has no cgroup path"))?;
-                fs::write(path.join("cgroup.freeze"), "1").map_err(error)?;
-                if let Err(value) = cgroup::wait_frozen(&path, Duration::from_secs(1)).map_err(error) {
-                    let _ = fs::write(path.join("cgroup.freeze"), "0");
-                    return Err(value);
-                }
-                Ok(())
+                let freeze = fs::write(path.join("cgroup.freeze"), "1").map_err(error)
+                    .and_then(|()| cgroup::wait_frozen(&path, timeout).map_err(error));
+                self.restore_on_failed_freeze(environment_id, freeze)
             }
             FreezeMechanism::ProcessGroup => {
-                if unsafe { libc::kill(-process.process_group, libc::SIGSTOP) } != 0 {
-                    return Err(error(std::io::Error::last_os_error()));
-                }
-                super::signal_namespace_processes(process.mount_namespace, libc::SIGSTOP)
+                let deadline = std::time::Instant::now() + timeout;
+                let freeze = (|| {
+                    signal_group(process.process_group, libc::SIGSTOP)?;
+                    loop {
+                        if process.stop_namespace_writers()? {
+                            return Ok(());
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            return Err(BackendError::new("timed out waiting for Environment writers to stop"));
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                })();
+                self.restore_on_failed_freeze(environment_id, freeze)
             }
             FreezeMechanism::None => Err(BackendError::new("no freeze mechanism is available")),
         }
@@ -65,13 +80,21 @@ impl Processes {
                 Ok(())
             }
             FreezeMechanism::ProcessGroup => {
-                if unsafe { libc::kill(-process.process_group, libc::SIGCONT) } != 0 {
-                    return Err(error(std::io::Error::last_os_error()));
-                }
-                super::signal_namespace_processes(process.mount_namespace, libc::SIGCONT)
+                let group = signal_group(process.process_group, libc::SIGCONT);
+                let namespace = super::signal_namespace_processes(process.mount_namespace, libc::SIGCONT);
+                group.and(namespace)
             }
             FreezeMechanism::None => Err(BackendError::new("no freeze mechanism is available")),
         }
+    }
+
+    fn restore_on_failed_freeze(&self, id: &str, result: Result<(), BackendError>) -> Result<(), BackendError> {
+        result.map_err(|mut failure| {
+            if let Err(thaw) = self.thaw(id) {
+                failure.add_cleanup_failure("filesystem", format!("thaw after failed freeze: {thaw}"));
+            }
+            failure
+        })
     }
 
     pub fn stop(&self, environment_id: &str) -> Result<(), BackendError> {
@@ -203,4 +226,57 @@ struct AgentProcessRef {
     process_group: libc::pid_t,
     cgroup_path: Option<PathBuf>,
     mount_namespace: u64,
+}
+
+fn signal_group(group: libc::pid_t, signal: libc::c_int) -> Result<(), BackendError> {
+    if unsafe { libc::kill(-group, signal) } == 0 {
+        return Ok(());
+    }
+    let failure = std::io::Error::last_os_error();
+    if failure.raw_os_error() == Some(libc::ESRCH) { Ok(()) } else { Err(error(failure)) }
+}
+
+impl AgentProcessRef {
+    fn stop_namespace_writers(&self) -> Result<bool, BackendError> {
+        let host = fs::metadata("/proc/self/ns/mnt").map_err(error)?.ino();
+        let mut stopped = true;
+        for entry in fs::read_dir("/proc").map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<libc::pid_t>().ok()) else { continue };
+            let read = |path| match fs::read_to_string(path) {
+                Ok(value) => Ok(Some(value)),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) => Ok(None),
+                Err(err) => Err(error(err)),
+            };
+            let Some(stat) = read(entry.path().join("stat"))? else { continue };
+            let Some((_, fields)) = stat.rsplit_once(") ") else { return Err(BackendError::new("invalid process stat")); };
+            let mut fields = fields.split_whitespace();
+            let state = fields.next();
+            let group = fields.nth(1).and_then(|value| value.parse::<libc::pid_t>().ok());
+            if group != Some(self.process_group) && (host == self.mount_namespace
+                || !fs::metadata(entry.path().join("ns/mnt")).is_ok_and(|ns| ns.ino() == self.mount_namespace)) {
+                continue;
+            }
+            if state == Some("Z") { continue; }
+            if unsafe { libc::kill(pid, libc::SIGSTOP) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if err.raw_os_error() == Some(libc::ESRCH) { continue; }
+                return Err(error(err));
+            }
+            let tasks = match fs::read_dir(entry.path().join("task")) {
+                Ok(tasks) => tasks,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(libc::ESRCH) => continue,
+                Err(err) => return Err(error(err)),
+            };
+            for task in tasks {
+                let task = task.map_err(error)?;
+                if let Some(stat) = read(task.path().join("stat"))? {
+                    stopped &= stat.rsplit_once(") ").is_some_and(|(_, fields)| {
+                        matches!(fields.as_bytes().first(), Some(b'T' | b't' | b'Z' | b'X'))
+                    });
+                }
+            }
+        }
+        Ok(stopped)
+    }
 }

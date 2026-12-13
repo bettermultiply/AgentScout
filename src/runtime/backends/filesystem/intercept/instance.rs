@@ -191,6 +191,7 @@ impl Instance {
                     notified: false,
                     killed: false,
                     writes: Default::default(),
+                    dropped_at_rotation: 0,
                     reads: Default::default(),
                     outside_path: None,
                     record: record_writes,
@@ -290,6 +291,7 @@ struct RunningCommand {
     notified: bool,
     killed: bool,
     writes: ringbuf::CommandWrites,
+    dropped_at_rotation: u32,
     reads: ringbuf::CommandReads,
     outside_path: Option<PathBuf>,
     record: bool,
@@ -470,6 +472,20 @@ pub(in super::super) struct Command<'a> {
     record_reads: bool,
 }
 impl Command<'_> {
+    pub fn rotate_write_epoch(&self) -> io::Result<()> {
+        let drained = self.active.ring.lock().unwrap().consume().is_ok();
+        let state = self.active.maps.state(self.key)?;
+        let mut commands = self.active.commands.lock().unwrap();
+        if let Some(command) = commands.get_mut(&self.key) {
+            command.writes.rotate_epoch(state.dropped != 0 || !drained);
+            if !drained {
+                command.writes.truncated = true;
+            }
+            command.dropped_at_rotation = state.dropped;
+        }
+        Ok(())
+    }
+
     pub fn finish(
         self,
         result: Result<Message, BackendError>,
@@ -552,7 +568,16 @@ impl Command<'_> {
                     json!({"domain": "fs_write", "rule_epoch": state.block_epoch});
             }
             if self.record {
-                message.meta["action_writes"] = json!({"paths": command.writes.paths().collect::<Vec<_>>(), "truncated": command.writes.truncated || state.dropped != 0 || !drained});
+                message.meta["action_writes"] = json!({
+                    "paths": command.writes.total_paths(),
+                    "truncated": command.writes.total_truncated() || state.dropped != 0 || !drained,
+                });
+                if let Some((post_paths, post_trunc)) = command.writes.post_fork() {
+                    message.meta["action_writes_post_fork"] = json!({
+                        "paths": post_paths,
+                        "truncated": post_trunc || state.dropped > command.dropped_at_rotation || !drained,
+                    });
+                }
             }
             if self.record_reads {
                 let dir_listings = command.reads.dir_listings();

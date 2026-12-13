@@ -44,6 +44,7 @@ pub(super) struct Watch {
     readers: Vec<Reader>,
     active: usize,
     overlap: bool,
+    pre_writes: Option<Writes>,
 }
 
 impl Watch {
@@ -53,12 +54,14 @@ impl Watch {
             readers: Vec::new(),
             active: 0,
             overlap: false,
+            pre_writes: None,
         }
     }
 
     pub(super) fn begin(&mut self, scopes: Vec<(PathBuf, PathBuf)>) {
         if self.active == 0 {
             self.overlap = false;
+            self.pre_writes = None;
             let root_changed = self.readers.iter().any(|reader| {
                 fs::metadata(&reader.path)
                     .ok()
@@ -82,8 +85,7 @@ impl Watch {
         self.active += 1;
     }
 
-    pub(super) fn finish(&mut self) -> Writes {
-        self.active -= 1;
+    fn drain_current(&mut self) -> Writes {
         if self.overlap || self.readers.is_empty() {
             return Writes::incomplete();
         }
@@ -98,6 +100,35 @@ impl Watch {
         }
         result
     }
+
+    pub(super) fn rotate_write_epoch(&mut self) {
+        // Drains inotify readers without mutating self.active or self.overlap.
+        let drained = self.drain_current();
+        if let Some(existing) = &mut self.pre_writes {
+            existing.truncated |= drained.truncated;
+            existing.paths.extend(drained.paths);
+        } else {
+            self.pre_writes = Some(drained);
+        }
+    }
+
+    pub(super) fn finish_epochs(&mut self) -> (Writes, Option<Writes>) {
+        self.active -= 1;
+        let current = self.drain_current();
+        let Some(pre) = self.pre_writes.take() else {
+            return (current, None);
+        };
+        if self.overlap || self.readers.is_empty() {
+            return (Writes::incomplete(), Some(Writes::incomplete()));
+        }
+        let mut total = Writes {
+            paths: pre.paths,
+            truncated: pre.truncated || current.truncated,
+        };
+        total.paths.extend(current.paths.iter().cloned());
+        (total, Some(current))
+    }
+
 }
 
 struct Reader {
@@ -280,5 +311,52 @@ impl Reader {
         self.incomplete = true;
         result.truncated = true;
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_rotate_write_epoch_splits_pre_and_post_including_same_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join("upper");
+        fs::create_dir_all(&upper).unwrap();
+        let mut watch = Watch::new();
+        watch.begin(vec![(upper.clone(), PathBuf::from("/workspace"))]);
+
+        fs::write(upper.join("app.py"), "v1").unwrap();
+        fs::write(upper.join("pre.txt"), "a").unwrap();
+        watch.rotate_write_epoch();
+
+        fs::write(upper.join("app.py"), "v2").unwrap();
+        fs::write(upper.join("post.txt"), "b").unwrap();
+
+        let (total, post) = watch.finish_epochs();
+        assert!(!total.truncated);
+        assert!(total.paths.contains("/workspace/app.py"));
+        assert!(total.paths.contains("/workspace/pre.txt"));
+        assert!(total.paths.contains("/workspace/post.txt"));
+
+        let post = post.expect("post_fork writes");
+        assert!(!post.truncated);
+        assert!(post.paths.contains("/workspace/app.py"));
+        assert!(post.paths.contains("/workspace/post.txt"));
+        assert!(!post.paths.contains("/workspace/pre.txt"));
+    }
+
+    #[test]
+    fn watch_overlap_marks_post_epoch_incomplete_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let upper = dir.path().join("upper");
+        fs::create_dir_all(&upper).unwrap();
+        let mut watch = Watch::new();
+        watch.begin(vec![(upper.clone(), PathBuf::from("/workspace"))]);
+        watch.rotate_write_epoch();
+        watch.begin(vec![(upper.clone(), PathBuf::from("/workspace"))]);
+        let (total, post) = watch.finish_epochs();
+        assert!(total.truncated);
+        assert!(post.expect("post_fork").truncated);
     }
 }
