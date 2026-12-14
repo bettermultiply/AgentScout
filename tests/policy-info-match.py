@@ -1026,3 +1026,373 @@ class ModelExplorePolicyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TomasullmPolicyAlignmentTests(unittest.TestCase):
+    def setUp(self):
+        self.tomasu = runpy.run_path(str(POLICIES / 'tomasullm/decisions.py'))
+        self.base_writes = {
+            'mounts': {'/workspace': {'publish': True, 'paths': []}},
+            'by_action': [
+                {'action_id': 'r1', 'mounts': {'/workspace': {'paths': []}}, 'truncated': False},
+                {'action_id': 'r2', 'mounts': {'/workspace': {'paths': []}}, 'truncated': False},
+            ],
+            'truncated': False,
+        }
+        self.base_reads = {
+            'mounts': {'/workspace': {'publish': True, 'paths': ['/workspace/a.py', '/workspace/b.py']}},
+            'by_action': [
+                {'action_id': 'r1', 'mounts': {'/workspace': {'paths': ['/workspace/a.py']}}, 'truncated': False},
+                {'action_id': 'r2', 'mounts': {'/workspace': {'paths': ['/workspace/b.py']}}, 'truncated': False},
+            ],
+            'truncated': False,
+        }
+        self.two_reads = [
+            {
+                'action_id': 'r1',
+                'kind': 'tool_execution',
+                'tool_name': 'read',
+                'status': 'succeeded',
+                'arguments': {'path': 'a.py'},
+                'result': {'is_error': False, 'content': 'a'},
+            },
+            {
+                'action_id': 'r2',
+                'kind': 'tool_execution',
+                'tool_name': 'read',
+                'status': 'succeeded',
+                'arguments': {'path': 'b.py'},
+                'result': {'is_error': False, 'content': 'b'},
+            },
+        ]
+
+    def test_cross_boundary_model_inference_preserves_v_pred_and_keeps_multi_step_yield(self):
+        proposal = {
+            'provenance': {
+                'label': 'tool_runahead',
+                'extra': {
+                    'pred_signature': {
+                        'cmd_class': 'test_compile',
+                        'is_error': True,
+                        'is_empty': False,
+                        'test_symbols': ['test_login'],
+                        'source_files': ['auth.py'],
+                        'error_codes': ['AssertionError'],
+                    },
+                },
+            },
+        }
+        model_outcome = {
+            'model_action_id': 'm2',
+            'content': [{'type': 'text', 'text': 'Let me inspect a.py first.'}],
+            'tool_calls': [{'id': 'auth-r1', 'name': 'read', 'arguments': {'path': 'a.py'}}],
+        }
+        match_out = _invoke(self.tomasu, 'match', 'match_runahead', {
+            'proposal': proposal,
+            'evidence': {'action_writes': {'paths': [], 'truncated': False}},
+            'context': {
+                'candidate': {
+                    'branch': {'assumption_depth': 1},
+                    'yielded': True,
+                    'reused_source_actions': [],
+                    'yielded_action_ids': [],
+                    'tool_reuse_eligible': True,
+                },
+                'authority': {
+                    'arguments': {'command': 'pytest -q'},
+                    'tool_calls': model_outcome['tool_calls'],
+                    'claimed_targets': [],
+                },
+                'authority_outcome': model_outcome,
+                'candidate_results': self.two_reads,
+                'action_reads': self.base_reads,
+                'action_writes': self.base_writes,
+                'action_freshness': {'available': True, 'statuses': {'r1': 'fresh', 'r2': 'fresh'}},
+                'authority_suffix': {'truncated': False, 'action_writes': {'mounts': {}, 'by_action': [], 'truncated': False}},
+                'unchanged_overlaps': {'files': [], 'dirs': []},
+                'workspace': '/workspace',
+            },
+        })
+        self.assertIsNot(match_out['details']['v_pred'], False)
+        disp = _invoke(self.tomasu, 'dispose', 'dispose_runahead', {
+            'parent_branch_id': 'authority',
+            'candidates': [{
+                'branch_id': 'b1',
+                'proposal': proposal,
+                'match': match_out,
+                'is_finished': True,
+                'yielded': True,
+                'candidate': {
+                    'branch': {'assumption_depth': 1},
+                    'yielded': True,
+                    'reused_source_actions': [],
+                    'yielded_action_ids': [],
+                    'tool_reuse_eligible': True,
+                },
+                'candidate_results': self.two_reads,
+                'action_writer_conflicts': {},
+            }],
+            'context': {},
+        })
+        self.assertEqual(disp['b1']['intent'], 'Yield')
+        self.assertEqual([p['source_action_id'] for p in disp['b1']['reuse_tool_result']], ['r1'])
+
+    def test_nested_candidate_promotes_into_parent_while_root_never_promotes_into_authority(self):
+        proposal = {
+            'provenance': {
+                'label': 'tool_runahead',
+                'extra': {
+                    'pred_signature': {
+                        'cmd_class': 'test_compile',
+                        'is_error': True,
+                        'is_empty': False,
+                        'test_symbols': ['test_login'],
+                    },
+                },
+            },
+        }
+        pass_outcome = {'is_error': True, 'content': 'FAILED tests/test_auth.py::test_login - AssertionError'}
+
+        def run_case(depth, outcome, results=None):
+            res = self.two_reads if results is None else results
+            cand_facts = {
+                'branch': {'assumption_depth': depth},
+                'yielded': False,
+                'reattached': False,
+                'full_acceptance_eligible': True,
+                'tool_reuse_eligible': False,
+                'reused_source_actions': [],
+                'yielded_action_ids': [],
+            }
+            m_out = _invoke(self.tomasu, 'match', 'match_runahead', {
+                'proposal': proposal,
+                'evidence': {'outcome': outcome},
+                'context': {
+                    'candidate': cand_facts,
+                    'authority': {'arguments': {'command': 'pytest -q'}, 'tool_calls': [], 'claimed_targets': []},
+                    'authority_outcome': outcome,
+                    'candidate_results': res,
+                    'action_reads': self.base_reads,
+                    'action_writes': self.base_writes,
+                    'action_freshness': {'available': True, 'statuses': {'r1': 'fresh', 'r2': 'fresh'}},
+                    'authority_suffix': {'truncated': False, 'action_writes': {'mounts': {}, 'by_action': [], 'truncated': False}},
+                    'unchanged_overlaps': {'files': [], 'dirs': []},
+                    'workspace': '/workspace',
+                },
+            })
+            d_out = _invoke(self.tomasu, 'dispose', 'dispose_runahead', {
+                'parent_branch_id': 'b1' if depth >= 2 else 'authority',
+                'candidates': [{
+                    'branch_id': 'cand',
+                    'proposal': proposal,
+                    'match': m_out,
+                    'is_finished': True,
+                    'yielded': False,
+                    'candidate': cand_facts,
+                    'candidate_results': res,
+                    'action_writer_conflicts': {},
+                }],
+                'context': {},
+            })
+            return m_out, d_out['cand']
+
+        m_nested, d_nested = run_case(2, pass_outcome)
+        self.assertEqual(m_nested['verdict'], 'compatible')
+        self.assertEqual(d_nested['intent'], 'Promote')
+
+        m_root, d_root = run_case(1, pass_outcome)
+        self.assertEqual(m_root['verdict'], 'incompatible')
+        self.assertEqual(d_root['intent'], 'Yield')
+
+        m_miss, d_miss = run_case(2, {'is_error': False, 'content': '4 passed'})
+        self.assertEqual(m_miss['verdict'], 'incompatible')
+        self.assertEqual(d_miss['intent'], 'Discard')
+
+        tainted_results = [*self.two_reads, {
+            'action_id': 'bad-edit',
+            'kind': 'tool_execution',
+            'tool_name': 'edit',
+            'status': 'succeeded',
+            'arguments': {'path': 'a.py'},
+            'result': {'is_error': False, 'content': 'edited'},
+        }]
+        m_tainted, _ = run_case(2, pass_outcome, results=tainted_results)
+        self.assertEqual(m_tainted['verdict'], 'incompatible')
+
+    def test_select_weighted_ranks_by_command_class_and_tool_latency(self):
+        est = self.tomasu['_estimate_weight']
+        self.assertGreater(est('bash', {'command': 'python3 -m pytest -q'}, {}), est('bash', {'command': 'ls -la'}, {}))
+        self.assertGreater(est('bash', {'command': 'ls -la'}, {}), est('bash', {'command': 'mypy src'}, {}))
+        self.assertGreater(est('bash', {'command': 'mypy src'}, {}), est('bash', {'command': 'rg foo src'}, {}))
+
+        # Even before PendingChance carries arguments, tool_runahead consults tool_latency['bash'] instead of ''.
+        selected = _invoke(self.tomasu, 'select', 'select_weighted', {
+            'pending_chances': [
+                {'chance_id': 'c-model', 'assumption_depth': 0, 'rule_name': 'model_action_draft', 'speculation_kind': 'model_inference'},
+                {'chance_id': 'c-bash', 'assumption_depth': 0, 'rule_name': 'tool_runahead', 'speculation_kind': 'tool_execution'},
+            ],
+            'context': {
+                'scheduling': {'active_candidate_count': 5},
+                'tool_latency': {
+                    'bash': {'count': 4, 'p50_ms': 10000.0},
+                    'model_inference': {'count': 4, 'p50_ms': 500.0},
+                },
+            },
+        }, config={'max_active_candidates': 6})
+        self.assertEqual(selected, ['c-bash'])
+
+        selected_fast_bash = _invoke(self.tomasu, 'select', 'select_weighted', {
+            'pending_chances': [
+                {'chance_id': 'c-bash-fast', 'assumption_depth': 0, 'rule_name': 'tool_runahead', 'speculation_kind': 'tool_execution'},
+                {'chance_id': 'c-model-slow', 'assumption_depth': 0, 'rule_name': 'model_action_draft', 'speculation_kind': 'model_inference'},
+            ],
+            'context': {
+                'scheduling': {'active_candidate_count': 5},
+                'tool_latency': {
+                    'bash': {'count': 4, 'p50_ms': 50.0},
+                    'model_inference': {'count': 4, 'p50_ms': 8000.0},
+                },
+            },
+        }, config={'max_active_candidates': 6})
+        self.assertEqual(selected_fast_bash, ['c-model-slow'])
+
+    def test_fail_closed_when_freshness_or_read_write_tracking_missing_or_truncated(self):
+        bash_res = [{
+            'action_id': 'b-cmd',
+            'kind': 'tool_execution',
+            'tool_name': 'bash',
+            'status': 'succeeded',
+            'arguments': {'command': 'pytest -q'},
+            'exit_code': 0,
+            'result': {'is_error': False, 'content': '1 passed'},
+        }]
+        good_reads = {
+            'mounts': {'/workspace': {'publish': True, 'paths': ['/workspace/a.py']}},
+            'by_action': [{'action_id': 'b-cmd', 'mounts': {'/workspace': {'paths': ['/workspace/a.py']}}, 'truncated': False}],
+            'truncated': False,
+        }
+        good_writes = {
+            'mounts': {'/workspace': {'publish': True, 'paths': []}},
+            'by_action': [{'action_id': 'b-cmd', 'mounts': {'/workspace': {'paths': []}}, 'truncated': False}],
+            'truncated': False,
+        }
+
+        def match_with(*, freshness=None, reads=good_reads, writes=good_writes):
+            return _invoke(self.tomasu, 'match', 'match_runahead', {
+                'proposal': {'provenance': {'label': 'tool_runahead'}},
+                'evidence': {'outcome': {'is_error': False, 'content': 'ok'}},
+                'context': {
+                    'candidate': {'reused_source_actions': [], 'yielded_action_ids': [], 'tool_reuse_eligible': True},
+                    'authority': {'tool_calls': [{'id': 't1', 'name': 'bash', 'arguments': {'command': 'pytest -q'}}], 'claimed_targets': []},
+                    'authority_outcome': {'is_error': False, 'content': 'ok'},
+                    'candidate_results': bash_res,
+                    'action_reads': reads,
+                    'action_writes': writes,
+                    'action_freshness': freshness or {'available': True, 'statuses': {'b-cmd': 'fresh'}},
+                    'authority_suffix': {'truncated': False, 'action_writes': {'mounts': {}, 'by_action': [], 'truncated': False}},
+                    'unchanged_overlaps': {'files': [], 'dirs': []},
+                    'workspace': '/workspace',
+                },
+            })
+
+        # 1. Freshness unavailable -> fail closed
+        out_unavail = match_with(freshness={'available': False, 'statuses': {}})
+        self.assertEqual(out_unavail.get('reusable_tools', []), [])
+        self.assertEqual(out_unavail.get('salvageable_results', []), [])
+
+        # 2. Read tracking truncated -> fail closed
+        trunc_reads = {
+            'mounts': {'/workspace': {'publish': True, 'paths': ['/workspace/a.py']}},
+            'by_action': [{'action_id': 'b-cmd', 'mounts': {'/workspace': {'paths': ['/workspace/a.py']}}, 'truncated': True}],
+            'truncated': True,
+        }
+        out_trunc_read = match_with(reads=trunc_reads)
+        self.assertEqual(out_trunc_read.get('reusable_tools', []), [])
+
+        # 3. Read tracking missing -> fail closed
+        empty_reads = {'mounts': {}, 'by_action': [], 'truncated': False}
+        out_no_read = match_with(reads=empty_reads)
+        self.assertEqual(out_no_read.get('reusable_tools', []), [])
+
+        # 4. Write tracking missing for bash -> fail closed
+        empty_writes = {'mounts': {}, 'by_action': [], 'truncated': False}
+        out_no_write = match_with(writes=empty_writes)
+        self.assertEqual(out_no_write.get('reusable_tools', []), [])
+
+    def test_quote_safe_canonical_args_streaming_barrier_and_unified_v_act(self):
+        canon = self.tomasu['_canonical_arguments']
+        self.assertNotEqual(canon({'command': 'rg "a  b" src'}), canon({'command': 'rg "a b" src'}))
+        self.assertEqual(canon({'command': 'pytest   -q'}), canon({'command': 'pytest -q'}))
+
+        # Streaming barrier rejects non-speculatable opaque tools (e.g., mcp_deploy)
+        admit_opaque = _invoke(self.tomasu, 'admit', 'admit_model_draft', {
+            'op': MODEL,
+            'context': {
+                'branch': {'is_candidate': False, 'assumption_depth': 0},
+                'in_flight_inference': {'elapsed_ms': 300, 'output_chars': 80, 'tool_names': ['mcp_deploy']},
+            },
+        })
+        self.assertIs(admit_opaque, False)
+
+        # Error codes mismatch detected when test symbols are absent
+        sig_consistent = self.tomasu['_signatures_consistent']
+        self.assertFalse(sig_consistent(
+            {'cmd_class': 'test_compile', 'is_error': True, 'error_codes': ['SyntaxError']},
+            {'cmd_class': 'test_compile', 'is_error': True, 'error_codes': ['ImportError']},
+        ))
+
+        # Schema version mismatch rejected in V_record
+        bad_schema_res = [{
+            **self.two_reads[0],
+            'result': {'is_error': False, 'content': 'a', 'schema_version': 999},
+        }]
+        out_schema = _invoke(self.tomasu, 'match', 'match_runahead', {
+            'proposal': {'provenance': {'label': 'model_action_draft'}},
+            'evidence': {},
+            'context': {
+                'candidate': {'reused_source_actions': [], 'yielded_action_ids': [], 'tool_reuse_eligible': True},
+                'authority': {'tool_calls': [{'id': 't1', 'name': 'read', 'arguments': {'path': 'a.py'}}], 'claimed_targets': []},
+                'authority_outcome': {},
+                'candidate_results': bad_schema_res,
+                'action_reads': self.base_reads,
+                'action_writes': self.base_writes,
+                'action_freshness': {'available': True, 'statuses': {'r1': 'fresh'}},
+                'authority_suffix': {'truncated': False, 'action_writes': {'mounts': {}, 'by_action': [], 'truncated': False}},
+                'unchanged_overlaps': {'files': [], 'dirs': []},
+                'workspace': '/workspace',
+            },
+        })
+        self.assertEqual(out_schema.get('reusable_tools', []), [])
+
+        # model_action_draft reuses independent reads even when emitted in swapped order
+        out_swapped = _invoke(self.tomasu, 'match', 'match_runahead', {
+            'proposal': {'provenance': {'label': 'model_action_draft'}},
+            'evidence': {},
+            'context': {
+                'candidate': {
+                    'tool_calls': [
+                        {'name': 'read', 'arguments': {'path': 'a.py'}},
+                        {'name': 'read', 'arguments': {'path': 'b.py'}},
+                    ],
+                    'reused_source_actions': [],
+                    'yielded_action_ids': [],
+                    'tool_reuse_eligible': True,
+                },
+                'authority': {
+                    'tool_calls': [
+                        {'id': 'auth-b', 'name': 'read', 'arguments': {'path': 'b.py'}},
+                        {'id': 'auth-a', 'name': 'read', 'arguments': {'path': 'a.py'}},
+                    ],
+                    'claimed_targets': [],
+                },
+                'authority_outcome': {},
+                'candidate_results': self.two_reads,
+                'action_reads': self.base_reads,
+                'action_writes': self.base_writes,
+                'action_freshness': {'available': True, 'statuses': {'r1': 'fresh', 'r2': 'fresh'}},
+                'authority_suffix': {'truncated': False, 'action_writes': {'mounts': {}, 'by_action': [], 'truncated': False}},
+                'unchanged_overlaps': {'files': [], 'dirs': []},
+                'workspace': '/workspace',
+            },
+        })
+        self.assertEqual(len(out_swapped['reusable_tools']), 2)
