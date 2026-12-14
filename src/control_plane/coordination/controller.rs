@@ -2685,7 +2685,6 @@ fn build_candidate_facts_view<'a>(
     candidate_facts["model_output_eligible"] = json!(model_eligible);
     candidate_facts["reattached"] = json!(branch.reattached);
     candidate_facts["tool_reuse_eligible"] = json!(tree.tool_reuse_boundary(branch).is_some());
-    candidate_facts["yield_eligible"] = json!(tree.yield_eligible(branch));
     candidate_facts["round_boundary"] = json!(branch.yield_boundary_results.is_some());
     (
         proposal_view,

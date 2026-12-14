@@ -1046,7 +1046,6 @@ class CandidateFacts:
     model_output_eligible: bool = False
     reattached: bool = False
     tool_reuse_eligible: bool = False
-    yield_eligible: bool = False
     round_boundary: bool = False
     arguments: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
     claimed_targets: tuple[str, ...] = ()
@@ -1076,7 +1075,6 @@ class CandidateFacts:
             model_output_eligible=bool(raw.get('model_output_eligible', False)),
             reattached=bool(raw.get('reattached', False)),
             tool_reuse_eligible=bool(raw.get('tool_reuse_eligible', False)),
-            yield_eligible=bool(raw.get('yield_eligible', False)),
             round_boundary=bool(raw.get('round_boundary', False)),
             arguments=_freeze_map(raw.get('arguments')),
             claimed_targets=tuple(raw.get('claimed_targets') or ()),

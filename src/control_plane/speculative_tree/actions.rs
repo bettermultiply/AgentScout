@@ -319,16 +319,7 @@ impl SpeculativeTree {
     }
 
     pub(super) fn yield_candidate_stopped(&self, branch: &BranchRecord) -> bool {
-        branch.preempted
-            || !branch.execution_state.turn_active
-            || matches!(
-                branch.status,
-                BranchStatus::Blocked(
-                    BlockedReason::ExtentReached
-                        | BlockedReason::EffectGate
-                        | BlockedReason::EffectWriteHeld
-                )
-            )
+        Self::is_execution_stopped(branch) || !branch.execution_state.turn_active
     }
 
     fn candidate_execution_retired(&self, branch: &BranchRecord) -> bool {
@@ -346,12 +337,6 @@ impl SpeculativeTree {
             .action_facts
             .values()
             .any(|fact| Self::reusable_tool_source(branch, fact))
-    }
-
-    pub(crate) fn yield_eligible(&self, branch: &BranchRecord) -> bool {
-        !self.task_finishing()
-            && !branch.preempted
-            && (!self.candidate_execution_retired(branch) || self.has_reusable_tool_assets(branch))
     }
 
     pub(crate) fn is_candidate_finished(&self, branch: &BranchRecord) -> bool {

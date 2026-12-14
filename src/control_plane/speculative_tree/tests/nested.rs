@@ -1563,9 +1563,8 @@ fn stopped_candidate_yield_preserves_state_for_cross_boundary_tool_reuse_and_fre
     }
     tree.branch_mut(&child).unwrap().status = BranchStatus::Blocked(BlockedReason::ExtentReached);
 
-    // Stopped candidate no longer occupies an active concurrency slot, yet remains yield_eligible.
+    // Stopped candidate no longer occupies an active concurrency slot.
     assert!(tree.is_candidate_finished(&tree.branches[&child]));
-    assert!(tree.yield_eligible(&tree.branches[&child]));
     assert!(tree.active_candidates().is_empty());
     assert_eq!(tree.pending_candidates(), vec![child.clone()]);
 
@@ -1684,7 +1683,7 @@ fn stopped_candidate_yield_preserves_state_for_cross_boundary_tool_reuse_and_fre
 }
 
 #[test]
-fn stopped_candidate_without_reusable_tools_is_not_yield_eligible_and_discards_on_yield() {
+fn stopped_candidate_without_reusable_tools_discards_on_yield() {
     let mut tree = tree();
     tree.execution_id = "task-1".into();
     tree.bind_local_policy("test-policy", [("default".into(), Default::default())].into());
@@ -1706,7 +1705,6 @@ fn stopped_candidate_without_reusable_tools_is_not_yield_eligible_and_discards_o
 
     assert!(tree.is_candidate_finished(&tree.branches[&child]));
     assert!(!tree.has_reusable_tool_assets(&tree.branches[&child]));
-    assert!(!tree.yield_eligible(&tree.branches[&child]));
     assert!(tree.active_candidates().is_empty());
 
     tree.record_authority_outcome("chance-1", json!({"exit_code": 1}), None).unwrap();

@@ -1151,7 +1151,7 @@ def _dispose_one(
     if pairs:
         consumed = {p.source_action_id for p in pairs}
         remaining = any(aid not in consumed and aid not in conflicted_ids for aid in safe_ids)
-        if cand.yield_eligible and v_pred is not False and entry.yielded and (remaining or cand.active_tools):
+        if v_pred is not False and entry.yielded and (remaining or cand.active_tools):
             return ap.Yield(results=delivered, reuse_tool_result=pairs)
         return ap.Salvage(results=delivered, reuse_tool_result=pairs)
 
@@ -1159,7 +1159,7 @@ def _dispose_one(
         return ap.Discard()
 
     active_safe = [aid for aid in safe_ids if aid not in conflicted_ids]
-    if cand.yield_eligible and (not entry.yielded or cand.tool_reuse_eligible) and (active_safe or cand.active_tools):
+    if (not entry.yielded or cand.tool_reuse_eligible) and (active_safe or cand.active_tools):
         return ap.Yield()
 
     if policy_config.get('partial_acceptance'):
