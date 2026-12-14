@@ -394,7 +394,7 @@ impl FilesystemBackend {
             None
         };
         drop(launch);
-        let (workspace, host, watch_scope) = {
+        let (workspace, host, managed_mounts) = {
             let state = self.lock()?;
             let environment = state
                 .environments
@@ -406,16 +406,12 @@ impl FilesystemBackend {
                 let relative = workspace.strip_prefix(&mount.target).ok()?;
                 mount.base.as_ref().map(|base| base.join(relative))
             });
-            let watch_scope = if watcher.is_some() || (bpf.is_some() && (record || record_reads)) {
-                environment
-                    .managed_mounts()?
-                    .into_iter()
-                    .map(|mount| (mount.upper, mount.target))
-                    .collect()
+            let managed_mounts = if watcher.is_some() || (bpf.is_some() && (record || record_reads)) {
+                environment.managed_mounts()?
             } else {
                 Vec::new()
             };
-            (workspace, host, watch_scope)
+            (workspace, host, managed_mounts)
         };
         let mut socket = self.process.request(id)?;
         let mut request = arguments.meta.clone();
@@ -485,7 +481,11 @@ impl FilesystemBackend {
             request["_fork_trigger"] = serde_json::json!(offset);
         }
         if let Some(watcher) = &watcher {
-            watcher.lock().map_err(error)?.begin(watch_scope.clone());
+            let watch_scope = managed_mounts
+                .iter()
+                .map(|mount| (mount.upper.clone(), mount.target.clone()))
+                .collect();
+            watcher.lock().map_err(error)?.begin(watch_scope);
         }
         let command_path = command_groups.as_ref().map(|(path, _)| path.clone());
         if bpf.is_some() {
@@ -538,7 +538,7 @@ impl FilesystemBackend {
                                     bg.clone(),
                                     record,
                                     record_reads_mode,
-                                    watch_scope.clone(),
+                                    managed_mounts.clone(),
                                     cancel.clone(),
                                     deadline,
                                 )?);

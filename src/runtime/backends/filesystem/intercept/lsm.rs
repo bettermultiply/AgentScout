@@ -1,4 +1,4 @@
-use std::ffi::{c_char, c_int, c_long, c_void};
+use std::ffi::{CStr, c_char, c_int, c_long, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{NonNull, null, null_mut};
@@ -12,7 +12,10 @@ unsafe extern "C" {
     fn bpf_object__load(object: *mut c_void) -> c_int;
     fn bpf_object__close(object: *mut c_void);
     fn bpf_object__next_program(object: *const c_void, previous: *mut c_void) -> *mut c_void;
+    fn bpf_program__section_name(program: *const c_void) -> *const c_char;
+    fn bpf_program__set_autoload(program: *mut c_void, autoload: bool) -> c_int;
     fn bpf_program__attach(program: *const c_void) -> *mut c_void;
+    fn bpf_program__attach_lsm(program: *const c_void) -> *mut c_void;
     fn bpf_program__attach_cgroup(program: *const c_void, cgroup_fd: c_int) -> *mut c_void;
     fn bpf_map_lookup_and_delete_elem(fd: c_int, key: *const c_void, value: *mut c_void) -> c_int;
     fn bpf_link__destroy(link: *mut c_void) -> c_int;
@@ -42,6 +45,7 @@ unsafe extern "C" {
 pub struct Lsm {
     object: NonNull<c_void>,
     links: Vec<NonNull<c_void>>,
+    negative_lookups: bool,
 }
 
 fn check(code: c_int) -> io::Result<c_int> {
@@ -57,10 +61,22 @@ fn checked_pointer(pointer: *mut c_void) -> io::Result<NonNull<c_void>> {
     NonNull::new(pointer).ok_or_else(io::Error::last_os_error)
 }
 
+fn is_fexit_program(program: *const c_void) -> bool {
+    let section = unsafe { bpf_program__section_name(program) };
+    !section.is_null()
+        && unsafe { CStr::from_ptr(section) }
+            .to_bytes()
+            .starts_with(b"fexit/")
+}
+
 // libbpf object and links have a single owner; worker threads use only map fds.
 unsafe impl Send for Lsm {}
 
 impl Lsm {
+    pub fn negative_lookups(&self) -> bool {
+        self.negative_lookups
+    }
+
     pub fn pin(&self, directory: &std::path::Path) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let path = std::ffi::CString::new(directory.as_os_str().as_bytes())?;
@@ -72,35 +88,78 @@ impl Lsm {
         }
         Ok(())
     }
+
     pub fn attach() -> io::Result<Self> {
-        Self::attach_programs(super::LSM_OBJECT, 20, |program| unsafe {
-            bpf_program__attach(program)
-        })
+        match Self::attach_fs(true) {
+            Ok(lsm) => Ok(lsm),
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    "VFS fexit negative-lookup hooks unavailable; falling back to 18 LSM hooks with fail-closed read truncation"
+                );
+                Self::attach_fs(false)
+            }
+        }
+    }
+
+    fn attach_fs(include_fexit: bool) -> io::Result<Self> {
+        let expected = if include_fexit { 20 } else { 18 };
+        let mut lsm = Self::attach_programs_filtered(
+            super::LSM_OBJECT,
+            expected,
+            |program| include_fexit || !is_fexit_program(program),
+            |program| unsafe {
+                if include_fexit {
+                    bpf_program__attach(program)
+                } else {
+                    bpf_program__attach_lsm(program)
+                }
+            },
+        )?;
+        lsm.negative_lookups = include_fexit;
+        Ok(lsm)
     }
 
     pub(crate) fn attach_cgroup(bytes: &[u8], cgroup: &std::fs::File, programs: usize) -> io::Result<Self> {
-        Self::attach_programs(bytes, programs, |program| unsafe {
-            bpf_program__attach_cgroup(program, cgroup.as_raw_fd())
-        })
+        Self::attach_programs_filtered(
+            bytes,
+            programs,
+            |_| true,
+            |program| unsafe { bpf_program__attach_cgroup(program, cgroup.as_raw_fd()) },
+        )
     }
 
-    fn attach_programs(bytes: &[u8], programs: usize, attach: impl Fn(*const c_void) -> *mut c_void) -> io::Result<Self> {
+    fn attach_programs_filtered(
+        bytes: &[u8],
+        programs: usize,
+        mut keep: impl FnMut(*const c_void) -> bool,
+        attach: impl Fn(*const c_void) -> *mut c_void,
+    ) -> io::Result<Self> {
         let object = checked_pointer(unsafe {
             bpf_object__open_mem(bytes.as_ptr().cast(), bytes.len(), null())
         })?;
         let mut lsm = Self {
             object,
             links: Vec::new(),
+            negative_lookups: false,
         };
-        check(unsafe { bpf_object__load(object.as_ptr()) })?;
+        let mut enabled = Vec::new();
         let mut previous = null_mut();
         loop {
             let program = unsafe { bpf_object__next_program(object.as_ptr(), previous) };
             if program.is_null() {
                 break;
             }
-            lsm.links.push(checked_pointer(attach(program))?);
+            if keep(program) {
+                enabled.push(program);
+            } else {
+                check(unsafe { bpf_program__set_autoload(program, false) })?;
+            }
             previous = program;
+        }
+        check(unsafe { bpf_object__load(object.as_ptr()) })?;
+        for program in enabled {
+            lsm.links.push(checked_pointer(attach(program))?);
         }
         if lsm.links.len() != programs {
             return Err(io::Error::new(

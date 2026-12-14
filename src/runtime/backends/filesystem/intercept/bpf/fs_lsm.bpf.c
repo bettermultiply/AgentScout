@@ -6,6 +6,7 @@
 
 #define CORE __attribute__((preserve_access_index))
 #define ENOENT 2
+#define E2BIG 7
 #define EACCES 13
 #define ENOTDIR 20
 #define EINVAL 22
@@ -793,10 +794,10 @@ static __always_inline int resolve_dfd_path(struct task_struct *task, int dfd,
 static __always_inline int build_relative_miss_path(const struct resolved_path *base,
                                                     const struct resolved_path *fs_root,
                                                     struct path_scratch *scratch,
-                                                    __u32 rel_len)
+                                                    const char *name_ptr,
+                                                    __u32 rel_len,
+                                                    int overlong)
 {
-    if (rel_len == 0 || rel_len >= PATH_BYTES)
-        return -1;
     struct dentry *d = base->dentry;
     struct mount *mnt = base->mnt;
     struct dentry *root_d = fs_root->dentry;
@@ -847,35 +848,47 @@ static __always_inline int build_relative_miss_path(const struct resolved_path *
     if (!reached_root)
         return -1;
     __u32 base_len = PATH_BYTES - pos;
-    __u32 safe_rel = rel_len & (PATH_BYTES - 1);
-    if (safe_rel == 0)
-        return -1;
     struct event *event = &scratch->event;
+
     if (base_len == 0) {
         event->path[0] = '/';
-        if (bpf_probe_read_kernel(event->path + 1, safe_rel, scratch->leaf_slack))
-            return -1;
-        event->len = 1 + (int)safe_rel;
-        return 0;
+        if (!overlong && rel_len > 0 && rel_len < PATH_BYTES) {
+            __u32 safe_rel = rel_len & (PATH_BYTES - 1);
+            if (safe_rel == 0 || bpf_probe_read_kernel(event->path + 1, safe_rel, scratch->leaf_slack))
+                return -1;
+            event->len = 1 + (int)safe_rel;
+            return 0;
+        }
+        if (bpf_probe_read_kernel(event->path + 1, PATH_BYTES - 1, name_ptr))
+            event->path[0] = 0;
+        return -1;
     }
-    if (base_len >= PATH_BYTES || base_len + 1 + safe_rel > PATH_BYTES)
+
+    if (base_len >= PATH_BYTES)
         return -1;
     __u32 safe_base = base_len & (PATH_BYTES - 1);
     __u32 safe_pos = pos & (PATH_BYTES - 1);
-    if (safe_base == 0)
-        return -1;
-    if (bpf_probe_read_kernel(event->path, safe_base, scratch->rev + safe_pos))
+    if (safe_base == 0 || bpf_probe_read_kernel(event->path, safe_base, scratch->rev + safe_pos))
         return -1;
     event->path[safe_base] = '/';
-    if (bpf_probe_read_kernel(event->path + safe_base + 1, safe_rel, scratch->leaf_slack))
-        return -1;
-    event->len = (int)(safe_base + 1 + safe_rel);
-    return 0;
+
+    if (!overlong && rel_len > 0 && rel_len < PATH_BYTES && safe_base + 1 + rel_len <= PATH_BYTES) {
+        __u32 safe_rel = rel_len & (PATH_BYTES - 1);
+        if (safe_rel == 0 || bpf_probe_read_kernel(event->path + safe_base + 1, safe_rel, scratch->leaf_slack))
+            return -1;
+        event->len = (int)(safe_base + 1 + safe_rel);
+        return 0;
+    }
+
+    __u32 rem = (PATH_BYTES - 1 - safe_base) & (PATH_BYTES - 1);
+    if (rem > 0 && bpf_probe_read_kernel(event->path + safe_base + 1, rem, name_ptr))
+        event->path[0] = 0;
+    return -1;
 }
 
-static __always_inline __u64 hash_path(const char *buf, int len)
+static __always_inline __u64 hash_path(const char *buf, int len, __u64 seed)
 {
-    __u64 h = 14695981039346656037ULL;
+    __u64 h = seed;
     for (int i = 0; i < PATH_BYTES; i++) {
         if (i >= len)
             break;
@@ -916,10 +929,6 @@ static __always_inline int record_miss(int dfd, struct filename *name, long err)
     const char *name_ptr = BPF_CORE_READ(name, name);
     if (!name_ptr)
         return 0;
-    long rlen = bpf_probe_read_kernel_str(scratch->leaf_slack, PATH_BYTES, name_ptr);
-    if (rlen <= 1)
-        return 0;
-    __u32 rel_len = (__u32)(rlen - 1);
 
     struct event *event = &scratch->event;
     __builtin_memset(event, 0, sizeof(*event));
@@ -928,26 +937,39 @@ static __always_inline int record_miss(int dfd, struct filename *name, long err)
     event->kind = EVT_PATH_MISS;
     event->len = -1;
 
+    long rlen = bpf_probe_read_kernel_str(scratch->leaf_slack, PATH_BYTES, name_ptr);
+    int overlong = (rlen == -E2BIG);
+    if (overlong) {
+        if (bpf_probe_read_kernel(scratch->leaf_slack, PATH_BYTES, name_ptr))
+            return 0;
+    } else if (rlen <= 1) {
+        return 0;
+    }
+    __u32 rel_len = overlong ? 0 : (__u32)(rlen - 1);
+
     if (scratch->leaf_slack[0] == '/') {
-        if (rlen < PATH_BYTES) {
-            __builtin_memcpy(event->path, scratch->leaf_slack, PATH_BYTES);
+        __builtin_memcpy(event->path, scratch->leaf_slack, PATH_BYTES);
+        if (!overlong && rel_len < PATH_BYTES)
             event->len = (int)rel_len;
-        }
     } else {
         struct resolved_path base = {}, fs_root = {};
         if (resolve_dfd_path(task, dfd, &base, &fs_root) == 0) {
             int base_isolated = isolated_mount(policy, mount_unique_id(base.mnt));
-            if (build_relative_miss_path(&base, &fs_root, scratch, rel_len) != 0 && !base_isolated)
+            if (build_relative_miss_path(&base, &fs_root, scratch, name_ptr, rel_len, overlong) != 0 &&
+                !base_isolated && event->path[0] != '/')
                 return 0;
         } else {
             return 0;
         }
     }
 
-    if (event->len > 0 && cmd->record_reads == 1) {
+    int has_dedup_bytes = event->len > 0 || event->path[0] == '/';
+    if (has_dedup_bytes && cmd->record_reads == 1) {
+        int hlen = event->len > 0 ? event->len : PATH_BYTES;
+        __u64 seed = event->len > 0 ? 14695981039346656037ULL : 14695981039346656039ULL;
         struct miss_dedup_key mkey = {
             .cgroup_id = id,
-            .hash = hash_path(event->path, event->len),
+            .hash = hash_path(event->path, hlen, seed),
         };
         if (bpf_map_lookup_elem(&miss_dedup_map, &mkey))
             return 0;

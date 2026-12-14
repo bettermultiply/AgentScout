@@ -1,4 +1,5 @@
 use super::{lsm, ringbuf, rules::CompiledPolicy};
+use crate::runtime::backends::filesystem::state::MountUnit;
 use crate::runtime::process::{ProcessCgroupManager, cgroup};
 use crate::runtime::backend::{BackendError, CancelHandle};
 use crate::runtime::execution_wire::Message;
@@ -150,7 +151,7 @@ impl Instance {
         bg: PathBuf,
         record_writes: bool,
         record_reads: u32,
-        scopes: Vec<(PathBuf, PathBuf)>,
+        mounts: Vec<MountUnit>,
         cancel: CancelHandle,
         deadline: Option<Instant>,
     ) -> io::Result<Command<'_>> {
@@ -198,7 +199,7 @@ impl Instance {
                     outside_path: None,
                     record: record_writes,
                     record_reads,
-                    scopes,
+                    mounts,
                 },
             );
             Ok(Command {
@@ -305,15 +306,9 @@ struct RunningCommand {
     outside_path: Option<PathBuf>,
     record: bool,
     record_reads: bool,
-    scopes: Vec<(PathBuf, PathBuf)>,
+    mounts: Vec<MountUnit>,
 }
 impl RunningCommand {
-    fn in_scope(&self, event: &ringbuf::Event) -> bool {
-        match event.path() {
-            Some(path) => self.scopes.iter().any(|(_, target)| path.starts_with(target)),
-            None => !self.scopes.is_empty(),
-        }
-    }
     fn kill(&mut self) {
         if !self.killed {
             self.killed = cgroup::kill(&self.path).is_ok();
@@ -336,6 +331,7 @@ impl RunningCommand {
 type RunningCommands = Arc<Mutex<HashMap<u64, RunningCommand>>>;
 struct Active {
     lsm: Mutex<lsm::Lsm>,
+    negative_lookups: bool,
     maps: Maps,
     ring: Arc<Mutex<ringbuf::RingBuffer>>,
     commands: RunningCommands,
@@ -350,6 +346,7 @@ struct Active {
 impl Active {
     fn new(owner: &mut ProcessCgroupManager) -> io::Result<Self> {
         let lsm = lsm::Lsm::attach()?;
+        let negative_lookups = lsm.negative_lookups();
         let fd = |name| lsm.map_fd(name);
         let maps = Maps {
             command: fd(c"cmd_state_map")?,
@@ -384,8 +381,8 @@ impl Active {
                             }
                         }
                         ringbuf::EVT_PATH_MISS => {
-                            if command.record_reads && command.in_scope(&event) {
-                                command.reads.record(event);
+                            if command.record_reads {
+                                command.reads.record_miss(&event, &command.mounts);
                             }
                         }
                         _ => (),
@@ -400,6 +397,7 @@ impl Active {
         }
         let mut active = Self {
             lsm: Mutex::new(lsm),
+            negative_lookups,
             maps,
             ring: Arc::new(Mutex::new(ring)),
             commands,
@@ -597,7 +595,12 @@ impl Command<'_> {
                     json!({"domain": "fs_write", "rule_epoch": state.block_epoch});
             }
             if self.record {
-                command.writes.prune_transient(&command.scopes);
+                let scopes: Vec<(PathBuf, PathBuf)> = command
+                    .mounts
+                    .iter()
+                    .map(|m| (m.upper.clone(), m.target.clone()))
+                    .collect();
+                command.writes.prune_transient(&scopes);
                 message.meta["action_writes"] = json!({
                     "paths": command.writes.total_paths(),
                     "truncated": command.writes.total_truncated() || state.dropped != 0 || !drained,
@@ -613,7 +616,10 @@ impl Command<'_> {
                 let dir_listings = command.reads.dir_listings();
                 let mut reads_json = json!({
                     "paths": command.reads.paths(),
-                    "truncated": command.reads.truncated || state.reads_dropped != 0 || !drained,
+                    "truncated": !self.active.negative_lookups
+                        || command.reads.truncated
+                        || state.reads_dropped != 0
+                        || !drained,
                     "dropped": state.reads_dropped,
                 });
                 if !dir_listings.is_empty() {

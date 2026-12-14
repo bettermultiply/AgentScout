@@ -174,7 +174,9 @@ fn priv_fs_intercept_records_negative_lookup_reads() {
 
     let root = temp();
     let workspace = root.path().join("workspace");
-    fs::create_dir_all(workspace.join("sub")).unwrap();
+    fs::create_dir_all(workspace.join("sub/deep")).unwrap();
+    std::os::unix::fs::symlink("real.toml", workspace.join("dangling.toml")).unwrap();
+    std::os::unix::fs::symlink("sub/deep", workspace.join("link")).unwrap();
 
     let mut config = overlapping_state_config(root.path().join("state"));
     config.force_overlay = true;
@@ -222,7 +224,10 @@ fn priv_fs_intercept_records_negative_lookup_reads() {
             BackendAction::EnvironmentOperation {
                 operation: "exec",
                 arguments: &json!({
-                    "command": "test -f local.config || true; cat ./sub/../missing.toml 2>/dev/null || true; test -f /usr/lib/ascout_nonexistent_probe.so || true",
+                    "command": format!(
+                        "test -f local.config || true;                          cat ./sub/../missing.toml 2>/dev/null || true;                          cat /app/dangling.toml 2>/dev/null || true;                          cat /app/link/../via_link.cfg 2>/dev/null || true;                          test -f /usr/lib/ascout_nonexistent_probe.so || true;                          test -f /usr/lib/{}/overlong.so || true",
+                        "x".repeat(520)
+                    ),
                     "cwd": "/app",
                     "timeout": 10
                 })
@@ -245,8 +250,12 @@ fn priv_fs_intercept_records_negative_lookup_reads() {
         .collect();
     assert!(paths.contains(&"/app/local.config"), "missing stat probe in {paths:?}");
     assert!(paths.contains(&"/app/missing.toml"), "missing open probe in {paths:?}");
+    assert!(paths.contains(&"/app/dangling.toml"), "missing dangling symlink in {paths:?}");
+    assert!(paths.contains(&"/app/real.toml"), "missing dangling target in {paths:?}");
+    assert!(paths.contains(&"/app/link"), "missing traversed dir symlink in {paths:?}");
+    assert!(paths.contains(&"/app/sub/via_link.cfg"), "missing symlink+parent target in {paths:?}");
     assert!(
-        !paths.iter().any(|p| p.contains("ascout_nonexistent_probe")),
+        !paths.iter().any(|p| p.contains("ascout_nonexistent_probe") || p.contains("overlong.so")),
         "out-of-scope negative lookup leaked into {paths:?}"
     );
 

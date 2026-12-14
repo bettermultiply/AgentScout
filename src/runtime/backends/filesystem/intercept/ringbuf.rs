@@ -1,4 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use crate::runtime::backends::filesystem::layer::{NodeKind, resolve_path_in_environment};
+use crate::runtime::backends::filesystem::state::MountUnit;
 use std::ffi::{c_int, c_void};
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -34,14 +36,37 @@ pub struct Event {
 }
 
 impl Event {
-    pub fn path(&self) -> Option<PathBuf> {
+    pub fn raw_path(&self) -> Option<&Path> {
         let length = usize::try_from(self.len).ok()?;
+        if length == 0 {
+            return None;
+        }
         let bytes = self.path.get(..length)?;
         let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
         if !path.is_absolute() || path.to_str().is_none() {
             return None;
         }
-        Some(normalize_lexical(path))
+        Some(path)
+    }
+
+    pub fn path(&self) -> Option<PathBuf> {
+        self.raw_path().map(normalize_lexical)
+    }
+
+    pub fn truncated_dir_prefix(&self) -> Option<&Path> {
+        if self.len >= 0 || self.path.first().copied() != Some(b'/') {
+            return None;
+        }
+        let end = self.path.iter().position(|&b| b == 0).unwrap_or(PATH_BYTES);
+        let slice = &self.path[..end];
+        let slash = slice.iter().rposition(|&b| b == b'/')?;
+        let dir_bytes = if slash == 0 { &slice[..1] } else { &slice[..slash] };
+        let s = std::str::from_utf8(dir_bytes).ok()?;
+        let path = Path::new(s);
+        if path.components().any(|c| matches!(c, Component::ParentDir)) {
+            return None;
+        }
+        Some(path)
     }
 }
 
@@ -248,6 +273,139 @@ impl CommandReads {
         } else {
             FILE_READ
         };
+        self.record_normalized_path(&path, flag);
+    }
+
+    pub(super) fn record_miss(&mut self, event: &Event, mounts: &[MountUnit]) {
+        const MAX_SYMLINKS: usize = 40;
+        if mounts.is_empty() {
+            return;
+        }
+        let Some(raw) = event.raw_path() else {
+            match event.truncated_dir_prefix() {
+                Some(prefix) => {
+                    if mounts
+                        .iter()
+                        .any(|m| prefix.starts_with(&m.target) || m.target.starts_with(prefix))
+                    {
+                        self.truncated = true;
+                    }
+                }
+                None => self.truncated = true,
+            }
+            return;
+        };
+
+        let mut queue = VecDeque::new();
+        for component in raw.components() {
+            match component {
+                Component::RootDir | Component::CurDir => {}
+                Component::ParentDir => queue.push_back("..".to_owned()),
+                Component::Normal(seg) => {
+                    let Some(s) = seg.to_str() else {
+                        self.truncated = true;
+                        return;
+                    };
+                    queue.push_back(s.to_owned());
+                }
+                Component::Prefix(_) => {
+                    self.truncated = true;
+                    return;
+                }
+            }
+        }
+
+        let mut cur: Vec<String> = Vec::new();
+        let mut symlinks = 0usize;
+        while let Some(seg) = queue.pop_front() {
+            if seg == ".." {
+                cur.pop();
+                continue;
+            }
+            let mut candidate = PathBuf::from("/");
+            for part in &cur {
+                candidate.push(part);
+            }
+            candidate.push(&seg);
+
+            let matched_mount = mounts
+                .iter()
+                .filter(|m| candidate.starts_with(&m.target))
+                .max_by_key(|m| m.target.as_os_str().len());
+
+            let Some(mount) = matched_mount else {
+                cur.push(seg);
+                continue;
+            };
+
+            let Ok(rel) = candidate.strip_prefix(&mount.target) else {
+                self.truncated = true;
+                return;
+            };
+            if rel.as_os_str().is_empty() {
+                cur.push(seg);
+                continue;
+            }
+            let Some(rel_str) = rel.to_str() else {
+                self.truncated = true;
+                return;
+            };
+
+            match resolve_path_in_environment(mount, rel_str) {
+                Ok(Some(node)) => match node.kind {
+                    NodeKind::Symlink(target) => {
+                        self.record_normalized_path(&candidate, FILE_READ);
+                        symlinks += 1;
+                        if symlinks > MAX_SYMLINKS {
+                            self.truncated = true;
+                            return;
+                        }
+                        if target.is_absolute() {
+                            cur.clear();
+                        }
+                        let mut expanded = Vec::new();
+                        for comp in target.components() {
+                            match comp {
+                                Component::RootDir | Component::CurDir => {}
+                                Component::ParentDir => expanded.push("..".to_owned()),
+                                Component::Normal(s) => {
+                                    let Some(s) = s.to_str() else {
+                                        self.truncated = true;
+                                        return;
+                                    };
+                                    expanded.push(s.to_owned());
+                                }
+                                Component::Prefix(_) => {
+                                    self.truncated = true;
+                                    return;
+                                }
+                            }
+                        }
+                        for item in expanded.into_iter().rev() {
+                            queue.push_front(item);
+                        }
+                    }
+                    NodeKind::Dir => {
+                        cur.push(seg);
+                    }
+                    _ => {
+                        self.record_normalized_path(&candidate, FILE_READ);
+                        break;
+                    }
+                },
+                Ok(None) => {
+                    self.record_normalized_path(&candidate, FILE_READ);
+                    break;
+                }
+                Err(_) => {
+                    self.truncated = true;
+                    return;
+                }
+            }
+        }
+    }
+
+    fn record_normalized_path(&mut self, path: &Path, flag: u8) {
         let mut segments = Vec::new();
         for component in path.components() {
             match component {
@@ -618,5 +776,89 @@ mod tests {
             vec!["/workspace/conf/app.toml", "/workspace/local.config"]
         );
         assert!(reads.dir_listings().is_empty());
+    }
+
+    fn test_mount(base: &Path, upper: &Path, target: &str) -> MountUnit {
+        MountUnit {
+            target: PathBuf::from(target),
+            base: Some(base.to_path_buf()),
+            publish: true,
+            upper: upper.to_path_buf(),
+            work: upper.to_path_buf(),
+            lower: Vec::new(),
+            layer_key: "k".into(),
+            volume_is_subvolume: false,
+        }
+    }
+
+    fn make_truncated_prefix_event(prefix: &str) -> Event {
+        let mut buf = [0u8; PATH_BYTES];
+        let bytes = prefix.as_bytes();
+        let copy_len = bytes.len().min(PATH_BYTES);
+        buf[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        Event {
+            cgroup_id: 1,
+            epoch: 1,
+            kind: EVT_PATH_MISS,
+            len: -1,
+            path: buf,
+        }
+    }
+
+    #[test]
+    fn overlong_out_of_workspace_miss_does_not_truncate_reads() {
+        let base = tempfile::TempDir::new().unwrap();
+        let upper = tempfile::TempDir::new().unwrap();
+        let mounts = vec![test_mount(base.path(), upper.path(), "/workspace")];
+
+        let mut reads = CommandReads::default();
+        // >= 512-byte out-of-workspace path (e.g. Nix / toolchain lookup) -> ignored, not truncated.
+        let nix_prefix = format!("/nix/store/{}/libfoo.so", "a".repeat(520));
+        reads.record_miss(&make_truncated_prefix_event(&nix_prefix), &mounts);
+        assert!(!reads.truncated);
+        assert!(reads.paths().is_empty());
+
+        // Exact 511-byte out-of-workspace path -> fits in 512 bytes, also ignored and not truncated.
+        let exact_511 = format!("/nix/store/{}", "b".repeat(500));
+        assert_eq!(exact_511.len(), 511);
+        reads.record_miss(&make_event(EVT_PATH_MISS, &exact_511), &mounts);
+        assert!(!reads.truncated);
+        assert!(reads.paths().is_empty());
+
+        // >= 512-byte IN-workspace path -> must fail closed (truncated = true).
+        let ws_prefix = format!("/workspace/{}/cfg.toml", "c".repeat(520));
+        reads.record_miss(&make_truncated_prefix_event(&ws_prefix), &mounts);
+        assert!(reads.truncated);
+    }
+
+    #[test]
+    fn path_miss_resolves_dangling_symlinks_and_symlinked_parent_dirs() {
+        let base = tempfile::TempDir::new().unwrap();
+        let upper = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(base.path().join("sub/deep")).unwrap();
+        // 2a: Dangling symlink /workspace/cfg.toml -> real.toml
+        std::os::unix::fs::symlink("real.toml", base.path().join("cfg.toml")).unwrap();
+        // 2b: Directory symlink /workspace/link -> sub/deep, probed via /workspace/link/../a.cfg
+        std::os::unix::fs::symlink("sub/deep", base.path().join("link")).unwrap();
+
+        let mounts = vec![test_mount(base.path(), upper.path(), "/workspace")];
+        let mut reads = CommandReads::default();
+
+        reads.record_miss(&make_event(EVT_PATH_MISS, "/workspace/cfg.toml"), &mounts);
+        reads.record_miss(&make_event(EVT_PATH_MISS, "/workspace/link/../a.cfg"), &mounts);
+        // Missing intermediate dir followed by .. stops at the missing dir just like VFS.
+        reads.record_miss(&make_event(EVT_PATH_MISS, "/workspace/no_such_dir/../x.cfg"), &mounts);
+
+        assert!(!reads.truncated);
+        assert_eq!(
+            reads.paths(),
+            vec![
+                "/workspace/cfg.toml",
+                "/workspace/link",
+                "/workspace/no_such_dir",
+                "/workspace/real.toml",
+                "/workspace/sub/a.cfg",
+            ]
+        );
     }
 }
