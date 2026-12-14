@@ -10,7 +10,7 @@ import {
 } from '../tree'
 import { useAppStore } from '../store'
 
-export interface BranchData extends Record<string, unknown> {
+interface BranchData extends Record<string, unknown> {
   branch: BranchState
   geometry: BranchGeometry
   tuning: TreeTuning

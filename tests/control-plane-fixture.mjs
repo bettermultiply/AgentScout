@@ -240,6 +240,14 @@ export function runPath(root, file) {
   return path.join(runs, ids[0] ?? 'not-started', file);
 }
 
+export function nativeSessionPath(root) {
+  const events = readJsonl(runPath(root, 'events.jsonl'));
+  const ref = events.findLast(e => (e.message === 'agent_released' || e.message === 'agent_ready')
+    && typeof e.session?.file === 'string' && e.session.file.length > 0);
+  if (!ref) throw Error('Run ledger has no native session.file reference');
+  return ref.session.file;
+}
+
 export function spawnControl(binary, fixtureArgs, options) {
   const [root, piRoot, policy, ...rest] = fixtureArgs;
   const home = path.join(root, 'ascout-home');

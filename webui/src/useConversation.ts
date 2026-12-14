@@ -3,7 +3,7 @@ import { fetchRunConversation } from './api'
 import { useAppStore } from './store'
 import type { Conversation } from './types'
 
-export type ConversationStatus = 'idle' | 'loading' | 'refreshing' | 'ready' | 'error'
+type ConversationStatus = 'idle' | 'loading' | 'refreshing' | 'ready' | 'error'
 
 export interface ConversationEntry {
   branchId: string | null

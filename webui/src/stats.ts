@@ -2,18 +2,18 @@ import { isActiveCandidate } from './fold'
 import type { BranchState, TaskState } from './fold'
 import type { ObservationAmount } from './types'
 
-export type Completeness = 'complete' | 'partial' | 'none'
+type Completeness = 'complete' | 'partial' | 'none'
 
-export interface SavingsValue {
+interface SavingsValue {
   measured: number | null
   estimated: number | null
 }
 
-export interface MoneySavings extends SavingsValue {
+interface MoneySavings extends SavingsValue {
   currency: string
 }
 
-export interface RunStats {
+interface RunStats {
   activeCandidates: number
   tokens: { value: number | null; completeness: Completeness }
   cost: { value: number | null; completeness: Completeness }

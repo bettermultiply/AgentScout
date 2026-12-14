@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {join} from 'node:path';
 import {test} from 'node:test';
-import {controlFixture, runPath} from './control-plane-fixture.mjs';
+import {controlFixture, nativeSessionPath, runPath} from './control-plane-fixture.mjs';
 
 const bindings = {
     admit: { include: [{kind: 'tool', name: 'bash', max_depth: 1}], function: 'check_admission' },
@@ -197,7 +197,7 @@ for (const [failingTools, nativeModels] of [[false, false], [true, false], [fals
     assert.ok(winner, JSON.stringify(prompts));
     assert.equal(events.findLast(e => e.event === 'authority_changed').branch_id, winner.branch_id);
     assert.deepEqual(await shutdown(), [0, null], logs());
-    const session = fs.readFileSync(runPath(root, 'session.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+    const session = fs.readFileSync(nativeSessionPath(root), 'utf8').trim().split('\n').map(JSON.parse);
     assert.equal(session.filter(e => e.customType === 'notification' && e.content === 'Verified the candidate file write.').length, 1);
     assert.equal(agentRequests.filter(request => !request.candidate).length, 3, JSON.stringify(agentRequests));
     assert.equal(fs.readFileSync(runPath(root, 'workspace/accepted.txt'), 'utf8'), 'candidate content');

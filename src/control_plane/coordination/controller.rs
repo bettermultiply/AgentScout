@@ -1142,13 +1142,7 @@ impl SpeculationCoordinator {
             });
         let ended_at_ms = started_at_ms + started.elapsed().as_millis() as u64;
         if let Ok(value) = &result {
-            if let Some(allowed) = value.as_bool() { span.record("allowed", allowed); }
-            if let Some(items) = value.as_array() { span.record("result_count", items.len()); }
-            let outcome = value["actions"][0]["intent"].as_str()
-                .or_else(|| value["verdict"].as_str()).or_else(|| value.as_str());
-            if let Some(outcome @ ("Promote" | "Salvage" | "Yield" | "Wait" | "Discard" | "compatible" | "incompatible" | "continue" | "stop")) = outcome {
-                span.record("result", outcome);
-            }
+            record_policy_span_attributes(&span, decision, value);
         }
         crate::telemetry::finish(&span, &result);
         self.phase_timings.borrow_mut().push(json!({
@@ -2997,5 +2991,53 @@ mod overlap_tests {
         let filtered_out = compute_action_freshness(&inputs, &[], &[], &globs);
         assert_eq!(filtered_out["statuses"]["a1"], "fresh");
         assert_eq!(filtered_out["statuses"]["a2"], "tainted");
+    }
+}
+
+pub(super) fn policy_span_result(decision: Decision, value: &Value) -> Option<String> {
+    if decision == Decision::Dispose {
+        let dispositions = value.as_object()?;
+        let intents: Vec<&str> = ["Promote", "Salvage", "Yield", "Wait", "Discard"]
+            .into_iter()
+            .filter(|&expected| {
+                dispositions
+                    .values()
+                    .any(|entry| entry["intent"].as_str() == Some(expected))
+            })
+            .collect();
+        return (!intents.is_empty()).then(|| intents.join(","));
+    }
+    let outcome = value["verdict"]
+        .as_str()
+        .or_else(|| value["mode"].as_str())
+        .or_else(|| value.as_str());
+    match outcome {
+        Some(
+            outcome @ ("compatible"
+            | "incompatible"
+            | "allow"
+            | "block"
+            | "deny"
+            | "simulate"
+            | "continue"
+            | "stop"),
+        ) => Some(outcome.to_owned()),
+        _ => None,
+    }
+}
+
+fn record_policy_span_attributes(span: &tracing::Span, decision: Decision, value: &Value) {
+    if let Some(allowed) = value.as_bool().or_else(|| value["admit"].as_bool()) {
+        span.record("allowed", allowed);
+    }
+    if let Some(items) = value.as_array() {
+        span.record("result_count", items.len());
+    } else if decision == Decision::Dispose
+        && let Some(dispositions) = value.as_object()
+    {
+        span.record("result_count", dispositions.len());
+    }
+    if let Some(outcome) = policy_span_result(decision, value) {
+        span.record("result", outcome.as_str());
     }
 }

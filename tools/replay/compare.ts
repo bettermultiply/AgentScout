@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 import fs from "node:fs";
-import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { canonicalMessages, sessionContext, stable } from "./normalize.ts";
 import type { CanonicalTurn } from "./normalize.ts";
+import { reconstructDshBranches, resolveRunLedger } from "./recording.ts";
 import type { Entry } from "./types.ts";
 import { isMessage, isObject } from "./types.ts";
 
@@ -17,7 +17,13 @@ export interface EquivalenceResult {
 }
 
 export function loadAuthorityTrace(runDir: string): CanonicalTurn[] {
-  const rows: unknown[] = fs.readFileSync(path.join(runDir, "session.jsonl"), "utf8")
+  const { sessionFile, driver, events } = resolveRunLedger(runDir);
+  if (driver === "dsh") {
+    const { authorityBranch, fullChain } = reconstructDshBranches(sessionFile, events);
+    return canonicalMessages(sessionContext(fullChain(authorityBranch), { includeNotifications: false }));
+  }
+
+  const rows: unknown[] = fs.readFileSync(sessionFile, "utf8")
     .split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
   for (const row of rows) {
     if (!isObject(row) || typeof row.type !== "string" || typeof row.id !== "string") throw Error("Invalid native session entry");

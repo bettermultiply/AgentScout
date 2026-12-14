@@ -20,6 +20,7 @@ node tools/replay/run.ts /path/to/source-run ../pi \
   --runtime-config /path/to/runtime.toml --policy <name> --web 127.0.0.1:8080
 ```
 
+- 控制面运行目录 `runs/<run-id>/` 不再包含 `session.jsonl`；`export.ts`、`serve.ts`、`run.ts` 与 `compare.ts` 均通过 `events.jsonl` 中 `agent_ready` / `agent_released` 事件的 `session.file`（及 `session.driver`）定位驱动原生会话文件，同时支持 `tool_execution` / `model_inference` 投机与 `pi` / `dsh` 驱动记录。
 - 交互回放支持终端命令 `pause` / `resume` / `status` / `quit`；回放结束或缺键后 WebUI 保持运行，可切换为真实 `--model provider/model`（或退出后通过 `ascout --resume <run-id> --model provider/model`）继续对话。
 - `serve.ts` 与 `run.ts` 支持环境变量 `REPLAY_REPORT`（写出命中/缺键/未消费验收报告）和 `REPLAY_REQUEST_LOG`（记录请求明细）；缺键或耗尽直接返回 HTTP 400，绝不静默回退真实模型。
 
@@ -34,7 +35,7 @@ node tools/replay/run.ts /path/to/source-run ../pi \
 
 ## 执行逻辑等价判定（`compare.ts`）
 
-- **判定口径**：沿 `session.jsonl` 最新权威标记回溯权威父链（忽略投机桥接 `notification`、`system` 消息、随机 ID／时间戳／分支名、已丢弃旁支及同批并行工具完成顺序），要求最终权威轨迹上的每条 `user` 输入、`assistant` 文本与规范化工具调用及工具输出一一等价。
+- **判定口径**：通过 `events.jsonl` 的 `session.file` 读取驱动原生会话（或按 `dsh` 分支事件链还原最终权威分支），沿最新权威标记回溯权威父链（忽略投机桥接 `notification`、`system` 消息、随机 ID／时间戳／分支名、已丢弃旁支及同批并行工具完成顺序），要求最终权威轨迹上的每条 `user` 输入、`assistant` 文本与规范化工具调用及工具输出一一等价。
 - **有效验收前提（传入 `REPLAY_REPORT` 时校验）**：`misses === 0`、`exhausted === 0`、`cancel_timeouts === 0`、`pending === 0` 且 `ambiguous_keys` 为空；允许 `unconsumed > 0`、`cancelled` 次数波动及投机分支数/耗时差异。
 
 ## 自检脚本（零真实模型调用）

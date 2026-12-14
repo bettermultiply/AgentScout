@@ -25,7 +25,7 @@ import {
 import { cachedLayoutTree, clearCachedTreeLayout } from './tree/geometry'
 import { DEFAULT_TUNING, normalizeTuning, removeTuningParams, type TreeTuning } from './tree/tuning'
 
-export type ConnectionState =
+type ConnectionState =
   | 'idle'
   | 'loading'
   | 'connecting'
@@ -35,8 +35,8 @@ export type ConnectionState =
   | 'closed'
   | 'error'
 
-export type UiTheme = 'dark' | 'light'
-export type TreeStyle = 'schematic' | 'organic'
+type UiTheme = 'dark' | 'light'
+type TreeStyle = 'schematic' | 'organic'
 
 export interface DetailAnchor {
   kind: 'tool' | 'model'

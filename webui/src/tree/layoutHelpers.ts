@@ -89,8 +89,8 @@ export function startLead(
   }
 }
 
-export interface StemNeighbor { distance: number; side: -1 | 1; angleDeg: number }
-export interface StemCandidate {
+interface StemNeighbor { distance: number; side: -1 | 1; angleDeg: number }
+interface StemCandidate {
   id: string
   distance: number
   range: number

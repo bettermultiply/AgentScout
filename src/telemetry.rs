@@ -48,14 +48,6 @@ impl Carrier {
         Self::from_context(&current())
     }
 
-    pub fn inject_env(&self, command: &mut std::process::Command) {
-        command.env("TRACEPARENT", &self.traceparent);
-        if let Some(state) = &self.tracestate {
-            command.env("TRACESTATE", state);
-        } else {
-            command.env_remove("TRACESTATE");
-        }
-    }
 }
 
 pub fn current() -> Context {

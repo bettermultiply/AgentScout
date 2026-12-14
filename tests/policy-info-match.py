@@ -591,8 +591,9 @@ class CodingPolicyTests(unittest.TestCase):
                 self.assertEqual(result, [{'branch_id': branch, 'action': 'preempt'} for branch in expected])
 
     def test_candidate_configuration_normalizes_boolean_false_and_disables_zero_count(self):
-        result = self.predict(config={'candidate_model': 'fixture/fake', 'candidate_thinking': False})
-        self.assertEqual(result['proposals'][0]['thinking'], 'off')
+        result = self.predict([EDIT], {'kind': 'bash', **bash(CHECK)},
+                              config={'fail_candidate_model': 'fixture/fake', 'fail_candidate_thinking': False})
+        self.assertEqual(result['proposals'][1]['thinking'], 'off')
         for count in (0, -1):
             with self.subTest(count=count):
                 result = self.predict(config={'candidate_count': count})

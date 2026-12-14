@@ -74,14 +74,14 @@ export interface UiPromptEvent extends EventBase {
   placeholder: string | null
   prefill: string | null
 }
-export interface UiPromptResolvedEvent extends EventBase {
+interface UiPromptResolvedEvent extends EventBase {
   event: 'ui_prompt_resolved'
   branch_id: string
   prompt_id: string
   cancelled: boolean
   reason: string | null
 }
-export interface AgentSlashCommand {
+interface AgentSlashCommand {
   name: string
   description?: string
   source: string
@@ -100,7 +100,7 @@ export interface UiNotificationEvent extends EventBase {
   level: string
 }
 
-export interface BranchCreatedEvent extends EventBase {
+interface BranchCreatedEvent extends EventBase {
   event: 'branch_created'
   branch_id: string
   parent_branch_id: string | null
@@ -110,7 +110,7 @@ export interface BranchCreatedEvent extends EventBase {
   speculation_started_at_ms: number | null
 }
 
-export interface ChanceCreatedEvent extends EventBase {
+interface ChanceCreatedEvent extends EventBase {
   event: 'chance_created'
   chance_id: string
   parent_branch_id: string
@@ -122,7 +122,7 @@ export interface ChanceCreatedEvent extends EventBase {
   speculation_started_at_ms: number | null
 }
 
-export interface ChanceStageChangedEvent extends EventBase {
+interface ChanceStageChangedEvent extends EventBase {
   event: 'chance_stage_changed'
   chance_id: string
   stage: ChanceStage
@@ -130,7 +130,7 @@ export interface ChanceStageChangedEvent extends EventBase {
   validation_id: number | null
 }
 
-export interface ProposalValidatedEvent extends EventBase {
+interface ProposalValidatedEvent extends EventBase {
   event: 'proposal_validated'
   chance_id: string
   proposal_id: string
@@ -138,13 +138,13 @@ export interface ProposalValidatedEvent extends EventBase {
   validated_at_ms: number | null
 }
 
-export interface AuthorityStateChangedEvent extends EventBase {
+interface AuthorityStateChangedEvent extends EventBase {
   event: 'authority_state_changed'
   chance_id: string
   state: AuthorityState
 }
 
-export interface ProposalAddedEvent extends EventBase {
+interface ProposalAddedEvent extends EventBase {
   event: 'proposal_added'
   chance_id: string
   proposal_id: string
@@ -154,7 +154,7 @@ export interface ProposalAddedEvent extends EventBase {
   provenance?: { source?: string; label?: string; confidence?: number; extra?: Record<string, unknown> }
 }
 
-export interface AuthorityChangedEvent extends EventBase {
+interface AuthorityChangedEvent extends EventBase {
   event: 'authority_changed'
   branch_id: string
   previous_authority: string | null
@@ -162,14 +162,14 @@ export interface AuthorityChangedEvent extends EventBase {
 
 export type CleanupState = 'not_needed' | 'pending' | 'done' | 'failed'
 
-export interface CleanupStateChangedEvent extends EventBase {
+interface CleanupStateChangedEvent extends EventBase {
   event: 'cleanup_state_changed'
   branch_id: string
   cleanup_state: CleanupState
   reason: string | null
 }
 
-export interface StatusChangedEvent extends EventBase {
+interface StatusChangedEvent extends EventBase {
   event: 'status_changed'
   branch_id: string
   status: BranchStatus
@@ -185,14 +185,14 @@ export interface EnvironmentChangedEvent extends EventBase {
   configuration: Record<string, unknown>
 }
 
-export interface EnvironmentCleanedEvent extends EventBase {
+interface EnvironmentCleanedEvent extends EventBase {
   event: 'environment_cleaned'
   branch_id: string
   succeeded: boolean
   reason: string | null
 }
 
-export interface ConversationUpdatedEvent extends EventBase {
+interface ConversationUpdatedEvent extends EventBase {
   event: 'conversation_updated'
   branch_id: string
 }
@@ -213,7 +213,7 @@ export interface ModelUsageEvent extends EventBase {
   duration_ms: number | null
 }
 
-export interface ActionStartedEvent extends EventBase {
+interface ActionStartedEvent extends EventBase {
   event: 'action_started'
   branch_id: string
   action_id: string
@@ -221,7 +221,7 @@ export interface ActionStartedEvent extends EventBase {
   name: string
 }
 
-export interface ModelFinishedEvent extends EventBase {
+interface ModelFinishedEvent extends EventBase {
   event: 'model_finished'
   branch_id: string
   action_id: string
@@ -265,7 +265,7 @@ export interface SettlementEvent extends EventBase {
   validation_duration_ms?: number | null
 }
 
-export interface RunStatusEvent extends EventBase {
+interface RunStatusEvent extends EventBase {
   event: 'run_status'
   ready: boolean
   running: boolean
@@ -288,7 +288,7 @@ export type BranchObservationEvent =
   | NleMapActionEvent
   | SettlementEvent
 
-export type ChanceObservationEvent =
+type ChanceObservationEvent =
   | ChanceCreatedEvent
   | ChanceStageChangedEvent
   | AuthorityStateChangedEvent
@@ -304,7 +304,7 @@ export type ObservationEvent =
   | ChanceObservationEvent
   | RunStatusEvent
 
-export interface ObservedChance {
+interface ObservedChance {
   chance_id: string
   parent_branch_id: string
   parent_chance_id: string | null
@@ -359,7 +359,7 @@ export function isChanceEvent(event: ObservationEvent): event is ChanceObservati
   )
 }
 
-export interface HistoryTaskSummary {
+interface HistoryTaskSummary {
   task_id: string
   title: string | null
   status: string | null

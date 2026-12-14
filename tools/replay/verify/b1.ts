@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {tmpdir} from "node:os";
-import {join, resolve} from "node:path";
+import {join} from "node:path";
 import http from "node:http";
 import { spawn } from "node:child_process";
 import { requestKey } from "../normalize.ts";
@@ -16,7 +16,10 @@ const messages = [
   {role:"tool",toolCallId:"old-id",content:[{type:"text",text:"prediction"}]},
   {role:"assistant",content:[{type:"text",text:"accepted"}]},
 ];
-const run = root + "/run"; fs.mkdirSync(run); fs.writeFileSync(run+"/session.jsonl", [
+const run = join(root, "run");
+const nativeSession = join(root, "native-session.jsonl");
+fs.mkdirSync(run);
+fs.writeFileSync(nativeSession, [
   JSON.stringify({type:"message",id:"u",parentId:null,message:messages[0]}), JSON.stringify({type:"message",id:"a",parentId:"u",message:messages[1]}),
   JSON.stringify({type:"message",id:"t",parentId:"a",message:{...messages[2],role:"toolResult"}}), JSON.stringify({type:"message",id:"a2",parentId:"t",message:messages[3]}),
   JSON.stringify({type:"message",id:"discard-user",parentId:null,message:{role:"user",content:"discard branch"}}),
@@ -27,10 +30,12 @@ const run = root + "/run"; fs.mkdirSync(run); fs.writeFileSync(run+"/session.jso
   JSON.stringify({type:"message",id:"aborted",parentId:"cancel-user",message:{role:"assistant",stopReason:"aborted",content:[{type:"text",text:"must not export"}]}}),
   JSON.stringify({type:"message",id:"error",parentId:"u",message:{role:"assistant",errorMessage:"fixture failure",content:[{type:"text",text:"must not export"}]}}),
 ].join("\n")+"\n");
-fs.writeFileSync(run+"/events.jsonl", [
+fs.writeFileSync(join(run, "events.jsonl"), [
+  JSON.stringify({message:"agent_ready",session:{driver:"pi",file:nativeSession}}),
   JSON.stringify({message:"transcript",session_entry_id:"aborted",branch_id:"cancel"}),
   JSON.stringify({message:"transcript",session_entry_id:"a",branch_id:"authority"}), JSON.stringify({message:"transcript",session_entry_id:"a2",branch_id:"authority"}), JSON.stringify({message:"transcript",session_entry_id:"discard",branch_id:"discard"}), JSON.stringify({message:"transcript",session_entry_id:"unused",branch_id:"unused"})
 ].join("\n")+"\n");
+assert.equal(fs.existsSync(join(run, "session.jsonl")), false);
 let exportStderr="";
 await new Promise<void>((resolve,reject)=>{const p=spawn(process.execPath,["tools/replay/export.ts",run],{stdio:["ignore","ignore","pipe"]});p.stderr.on("data",b=>exportStderr+=b);p.on("exit",c=>c?reject(new Error("export")):resolve());});
 const recording: RecordingItem[]=JSON.parse(fs.readFileSync(run+"/recording.json", 'utf8')); assert.equal(recording.length,5); assert.equal(recording[2].branch_id,"discard");

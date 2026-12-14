@@ -59,7 +59,7 @@ export function carrier(cx?: Context) {
     return headers.traceparent ? headers : undefined;
 }
 
-export function fromCarrier(value: unknown) {
+function fromCarrier(value: unknown) {
     if (!tracer || !propagator || !value || typeof value !== 'object') return ROOT_CONTEXT;
     const headers = value as Record<string, string>;
     if (typeof headers.traceparent !== 'string' || headers.traceparent.length !== 55) return ROOT_CONTEXT;
@@ -161,7 +161,7 @@ export function observe(payload: any) {
             if (branches.get(branch)?.role === 'authority') endBranch(branch, 'turn_finished');
             break;
     }
-    if (['command_result', 'environment_requested', 'speculation_chance'].includes(payload.message)) return carrier(cx);
+    if (['command_result', 'environment_requested', 'before_action_request'].includes(payload.message)) return carrier(cx);
     return undefined;
 }
 
@@ -174,28 +174,6 @@ function usageAttributes(span: Span | undefined, usage: any) {
         'ascout.usage.total_tokens': usage?.totalTokens,
         'ascout.usage.cost': usage?.cost?.total,
     })) if (typeof value === 'number' && Number.isFinite(value)) span?.setAttribute(attribute, value);
-}
-
-function finishPolicy(span: Span, value: any) {
-    if (typeof value === 'boolean') span.setAttribute('allowed', value);
-    if (Array.isArray(value)) span.setAttribute('result_count', value.length);
-    const allowed = ['Promote', 'Salvage', 'Yield', 'Wait', 'Discard', 'compatible', 'incompatible', 'allow', 'block', 'deny', 'simulate', 'continue', 'stop'];
-    const result = value?.actions?.[0]?.intent ?? value?.verdict ?? value?.mode ?? value;
-    if (typeof result === 'string' && allowed.includes(result)) span.setAttribute('result', result);
-}
-
-export function evaluate<T>(decision: string, path: string, run: () => T): T {
-    if (!tracer) return run();
-    const cx = active();
-    if (!trace.getSpanContext(cx)) return run();
-    const span = tracer.startSpan('ascout.policy.evaluate', { attributes: { decision, path } }, cx);
-    const complete = (value: any) => { finishPolicy(span, value?.result ?? value); span.end(); return value; };
-    const fail = (error: unknown): never => { span.setStatus({ code: SpanStatusCode.ERROR }); span.end(); throw error; };
-    try {
-        const value = context.with(trace.setSpan(cx, span), run);
-        if (value instanceof Promise) return value.then(complete, fail) as T;
-        return complete(value);
-    } catch (error) { return fail(error); }
 }
 
 export function recordPolicyModelUsage(usage: unknown) {

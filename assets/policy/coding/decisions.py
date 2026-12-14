@@ -157,14 +157,13 @@ def _passing_verification(entry: ap.ToolRecord, mutation_entry: ap.ToolRecord, w
 
 
 def _candidate_overrides(config: Mapping[str, Any], prefix: str) -> dict[str, Any] | None:
-    fallback = config if prefix in ('early_modify_', 'baseline_') else {}
     model_key = prefix + 'candidate_model'
-    if model_key not in config and 'candidate_model' not in fallback:
+    if model_key not in config:
         return {}
-    model = config.get(model_key, fallback.get('candidate_model'))
+    model = config.get(model_key)
     if not model:
         return None
-    thinking = config.get(prefix + 'candidate_thinking', fallback.get('candidate_thinking', 'off'))
+    thinking = config.get(prefix + 'candidate_thinking', 'off')
     settings: dict[str, Any] = {
         'model': model,
         'thinking': 'off' if thinking is False else thinking,
@@ -326,16 +325,13 @@ def predict(
     candidate_count = policy_config.get('candidate_count', 1)
     if candidate_count <= 0:
         return ap.Abstain('candidate_count_disabled')
-    settings = _candidate_overrides(policy_config, '')
-    if settings is None:
-        return ap.Abstain('candidate_model_disabled')
     guidance = (
         policy_config.get('explore_candidate_guidance')
         if stage == 'explore' and policy_config.get('explore_candidate_guidance')
-        else settings.get('candidate_guidance')
+        else None
     )
     return ap.PredictBatch([
-        ap.Proposal(model=settings.get('model'), thinking=settings.get('thinking'), candidate_guidance=guidance)
+        ap.Proposal(candidate_guidance=guidance)
         for _ in range(candidate_count)
     ])
 
@@ -522,8 +518,7 @@ def _match_model(
 ) -> ap.Match:
     calls = outcome.get('tool_calls') if isinstance(outcome, Mapping) else None
     actions = [entry for entry in candidate_results if entry.tool_name]
-    payload = proposal.payload if proposal.payload is not None else candidate.result
-    payload_map = payload if isinstance(payload, Mapping) else {}
+    payload_map = proposal.payload if isinstance(proposal.payload, Mapping) else {}
     predicted = candidate.tool_calls if proposal.payload is None else (payload_map.get('tool_calls') or ())
     proactive = (proposal.provenance or {}).get('label') == POST_EDIT_TEST
     pairs, running = _matched_tool_pairs(calls, actions, candidate, workspace)
@@ -558,26 +553,19 @@ def _match_model(
             {'matching_tool_running': True, 'audit': 'waiting for matching candidate tool result'},
             salvageable_results=salvageable,
         )
-    sole_check = (
-        len(predicted) == 1
-        and predicted[0].get('name') == 'bash'
-        and workspace_verification((predicted[0].get('arguments') or {}).get('command'), workspace)
-        and payload_map.get('content') == predicted
-    )
-    if proactive or sole_check:
+    if proactive:
         if len(calls or ()) > 1:
             return ap.Match.incompatible(salvageable_results=salvageable)
         verdict = match_verification(
             predicted, outcome, actions, candidate, workspace,
             mutation=_mutation, verification_exit=_workspace_verification_exit,
         )
-        if proactive or verdict.verdict is not ap.MatchVerdict.INCOMPATIBLE:
-            return ap.Match(
-                verdict=verdict.verdict,
-                reusable_tools=verdict.reusable_tools,
-                salvageable_results=salvageable,
-                details=verdict.details,
-            )
+        return ap.Match(
+            verdict=verdict.verdict,
+            reusable_tools=verdict.reusable_tools,
+            salvageable_results=salvageable,
+            details=verdict.details,
+        )
 
     return ap.Match.incompatible(salvageable_results=salvageable)
 
@@ -860,9 +848,7 @@ def _dispose_one(
     cand = entry.candidate
     provenance = entry.proposal.provenance or {}
     details = entry.match.details or {}
-    model = entry.proposal.model or (
-        entry.proposal.payload.get('model') if isinstance(entry.proposal.payload, Mapping) else None
-    )
+    model = entry.proposal.model
     authority_model = authority_outcome.get('model') if isinstance(authority_outcome, Mapping) else None
     fast = model != authority_model if model else bool((provenance.get('extra') or {}).get('uses_candidate_model'))
     compatible = entry.match.verdict == ap.MatchVerdict.COMPATIBLE
@@ -951,8 +937,6 @@ def baseline_predict(
     if not policy_config.get('baseline_enabled', True):
         return ap.Abstain('baseline_disabled')
     settings = _candidate_overrides(policy_config, 'baseline_')
-    if settings is None:
-        settings = _candidate_overrides(policy_config, '')
     if settings is None:
         return ap.Abstain('candidate_model_disabled')
     batch = ap.PredictBatch([

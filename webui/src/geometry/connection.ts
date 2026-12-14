@@ -2,7 +2,7 @@ import { splitCubic, type Cubic, type ClosedPath, type Point, type PathSegment }
 
 // Coordinates follow the source centre line, not integrated boundary arc length.
 // A replaced root interval maps to its new cubic; hidden ordinary edges are absent.
-export interface ConnectionSide { curves: Cubic[]; positions: number[] }
+interface ConnectionSide { curves: Cubic[]; positions: number[] }
 export type ConnectionSides = [ConnectionSide, ConnectionSide]
 const unit = (p: Point): Point => { const n = Math.hypot(p.x, p.y) || 1; return { x: p.x / n, y: p.y / n } }
 const sub = (a: Point, b: Point): Point => ({ x: a.x - b.x, y: a.y - b.y })
