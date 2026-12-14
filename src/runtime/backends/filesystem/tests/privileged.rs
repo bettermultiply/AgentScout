@@ -165,6 +165,104 @@ fn priv_fs_intercept_loads_and_enforces_production_hooks() {
     backend.cleanup(&context).unwrap();
 }
 
+#[test]
+#[ignore = "requires root, BPF LSM, cgroup v2 and a mount namespace"]
+fn priv_fs_intercept_records_negative_lookup_reads() {
+    use crate::protocol::contract::{AgentLaunch, DomainEffectRules, EffectMode, ExecutionIdentity};
+    use crate::runtime::backend::{BackendAction, CancelHandle};
+    use serde_json::json;
+
+    let root = temp();
+    let workspace = root.path().join("workspace");
+    fs::create_dir_all(workspace.join("sub/deep")).unwrap();
+    std::os::unix::fs::symlink("real.toml", workspace.join("dangling.toml")).unwrap();
+    std::os::unix::fs::symlink("sub/deep", workspace.join("link")).unwrap();
+
+    let mut config = overlapping_state_config(root.path().join("state"));
+    config.force_overlay = true;
+    config.isolated_paths = Some(vec![workspace.clone()]);
+    config.isolated_targets = vec![(workspace.clone(), PathBuf::from("/app"))];
+    let backend = FilesystemBackend::new(config).unwrap();
+    assert!(
+        backend.capabilities().effect_protection.fs_intercept,
+        "the backend must load and attach all production BPF hooks"
+    );
+
+    let mut context = BackendContext::new("priv-neg-lookup");
+    backend.establish(&context).unwrap();
+    backend
+        .start_environment_execution(
+            &context,
+            &AgentLaunch {
+                command: "/bin/true".into(),
+                args: Vec::new(),
+                cwd: workspace,
+                log: root.path().join("holder.log"),
+                instance_id: None,
+                env: BTreeMap::from([("ASCOUT_ACTION_READS".into(), "1".into())]),
+            },
+        )
+        .unwrap();
+    context.execution_identity = Some(ExecutionIdentity {
+        branch_id: "priv-neg-lookup".into(),
+        action_id: "probe".into(),
+    });
+    backend
+        .bind_effect_rules(
+            &context,
+            "priv-neg-lookup",
+            &DomainEffectRules {
+                fs_write: Some(EffectMode::Allow),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    let meta = backend
+        .execute(
+            &context,
+            BackendAction::EnvironmentOperation {
+                operation: "exec",
+                arguments: &json!({
+                    "command": format!(
+                        "test -f local.config || true;                          cat ./sub/../missing.toml 2>/dev/null || true;                          cat /app/dangling.toml 2>/dev/null || true;                          cat /app/link/../via_link.cfg 2>/dev/null || true;                          test -f /usr/lib/ascout_nonexistent_probe.so || true;                          test -f /usr/lib/{}/overlong.so || true",
+                        "x".repeat(520)
+                    ),
+                    "cwd": "/app",
+                    "timeout": 10
+                })
+                .into(),
+            },
+            &CancelHandle::default(),
+        )
+        .unwrap()
+        .into_environment()
+        .unwrap()
+        .meta;
+
+    assert_eq!(meta["exit_code"], 0, "{meta}");
+    assert_eq!(meta["action_reads"]["truncated"], false, "{meta}");
+    let paths: Vec<&str> = meta["action_reads"]["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(paths.contains(&"/app/local.config"), "missing stat probe in {paths:?}");
+    assert!(paths.contains(&"/app/missing.toml"), "missing open probe in {paths:?}");
+    assert!(paths.contains(&"/app/dangling.toml"), "missing dangling symlink in {paths:?}");
+    assert!(paths.contains(&"/app/real.toml"), "missing dangling target in {paths:?}");
+    assert!(paths.contains(&"/app/link"), "missing traversed dir symlink in {paths:?}");
+    assert!(paths.contains(&"/app/sub/via_link.cfg"), "missing symlink+parent target in {paths:?}");
+    assert!(
+        !paths.iter().any(|p| p.contains("ascout_nonexistent_probe") || p.contains("overlong.so")),
+        "out-of-scope negative lookup leaked into {paths:?}"
+    );
+
+    backend.terminate(&context).unwrap();
+    backend.cleanup(&context).unwrap();
+}
+
 fn path_fs_type(path: &Path) -> String {
     Command::new("stat")
         .args(["-f", "-c", "%T"])

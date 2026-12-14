@@ -325,4 +325,28 @@ mod tests {
         assert_eq!(out["raw_deps"]["a2"], json!(["a1"]));
         assert_eq!(out["waw_deps"]["a3"], json!(["a1"]));
     }
+
+    #[test]
+    fn negative_lookup_path_taints_when_authority_creates_file_and_clears_when_still_absent() {
+        let inputs = FreshnessInputs {
+            action_ids: vec!["probe_cfg".into()],
+            action_reads: vec![ActionPathEntry {
+                action_id: "probe_cfg".into(),
+                paths: set(&["/workspace/local.config"]),
+                ..Default::default()
+            }],
+            action_writes: vec![],
+            authority_writes: AuthorityWriteSummary {
+                available: true,
+                paths: set(&["/workspace/local.config"]),
+                truncated: false,
+            },
+        };
+        let tainted = compute_action_freshness(&inputs, &[], &[], &[]);
+        assert_eq!(tainted["statuses"]["probe_cfg"], json!("tainted"));
+
+        // If authority created and later removed local.config (equivalent(None, None) -> unchanged), it stays fresh.
+        let cleared = compute_action_freshness(&inputs, &["/workspace/local.config".into()], &[], &[]);
+        assert_eq!(cleared["statuses"]["probe_cfg"], json!("fresh"));
+    }
 }
