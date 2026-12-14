@@ -439,7 +439,7 @@ impl ControlSession {
         self.call_with_id(&self.next_request_id(), environment_id, operation)
     }
 
-    pub fn wait_result(&self, request_id: &str, timeout: Duration) -> Option<OperationResult> {
+    fn wait_result(&self, request_id: &str, timeout: Duration) -> Option<OperationResult> {
         let deadline = Instant::now() + timeout;
         let mut results = self.results.0.lock().unwrap();
         loop {

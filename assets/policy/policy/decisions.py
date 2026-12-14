@@ -1,1 +1,0 @@
-"""Default serial scheduling policy."""

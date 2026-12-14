@@ -49,4 +49,3 @@ Ctrl-D       退出
 
 - `503` 且提示 `gpt-5.5`：启动命令没有带 `--model deepseek/deepseek-flash`。
 - NLE 启动失败：运行 `../.venv-nle/bin/python -c 'import nle, gymnasium'` 检查依赖。
-- 同一个 socket 只能跑一个实例：先退出上一个 AScout。

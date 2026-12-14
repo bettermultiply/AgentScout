@@ -413,10 +413,6 @@ fn validate_capabilities(
             "preExecutionInterception",
         ),
         (
-            capabilities.local_decision_evaluation,
-            "localDecisionEvaluation",
-        ),
-        (
             capabilities.checkpoint_continuation,
             "checkpointContinuation",
         ),

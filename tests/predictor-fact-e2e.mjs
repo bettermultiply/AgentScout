@@ -1,4 +1,4 @@
-import {writeNleRuntime, controlApi, fakeOpenAI, freePort, manageControl, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
+import {writeNleRuntime, controlApi, fakeOpenAI, freePort, manageControl, nativeSessionPath, piRoot, projectRoot, runPath, spawnControl, tempRoot, testBinary, waitFor, writeModels} from './control-plane-fixture.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -286,7 +286,7 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
         const winners = new Set(promotions.map(e => e.branch_id));
         assert.ok(finished.some(e=>winners.has(e.branch_id)&&e.action_kind==='tool_execution'
             && e.status==='succeeded'),'a promoted branch executed a follow-up tool');
-        const entries=fs.readFileSync(runPath(root, 'session.jsonl'),'utf8').trim().split('\n').map(JSON.parse);
+        const entries=fs.readFileSync(nativeSessionPath(root),'utf8').trim().split('\n').map(JSON.parse);
         assert.ok(entries.some(e=>e.message?.role==='assistant'&&e.message.stopReason==='stop'&&e.message.content.some(p=>p.text==='local fixture completed')),'native session persists the complete final reply');
     }
     const done=once(p,'exit');assert.equal((await post({action:'shutdown'})).status,202);await done;

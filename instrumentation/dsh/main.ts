@@ -510,7 +510,7 @@ const driver: ProductDriver = {
         }
         return { text: finished ? text : null, usage };
     },
-    capabilities: { preExecutionInterception: true, localDecisionEvaluation: true, modelInferencePreExecutionInterception: true,
+    capabilities: { preExecutionInterception: true, modelInferencePreExecutionInterception: true,
         subagentPreExecutionInterception: false, checkpointContinuation: true, independentCandidateSession: true,
         cancelCompletion: true, toolResultInjection: true },
     sessionReference: () => reference,

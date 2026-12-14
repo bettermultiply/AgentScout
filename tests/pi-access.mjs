@@ -99,7 +99,6 @@ async function createFixtureSession(options) {
     const connected = await expectMessage(m => m.message === 'agent_connected');
     assert.deepEqual(connected.capabilities, {
         preExecutionInterception: true,
-        localDecisionEvaluation: true,
         modelInferencePreExecutionInterception: true,
         subagentPreExecutionInterception: false,
         checkpointContinuation: true,

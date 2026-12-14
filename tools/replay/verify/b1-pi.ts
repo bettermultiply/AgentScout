@@ -9,6 +9,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { createRequire } from "node:module";
 import { spawn } from "node:child_process";
 import { requestKey } from "../normalize.ts";
+import { resolveRunLedger } from "../recording.ts";
 import type { Message, RecordingItem, ContentPart } from '../types.ts';
 import type { ChildProcessByStdio, SpawnOptionsWithoutStdio } from 'node:child_process';
 import type { Readable } from 'node:stream';
@@ -102,13 +103,26 @@ if (process.argv[2] === "--pi-child") {
       entry("message", "continuation", "tool-b", { message: { ...assistant, stopReason: "stop", content: [{ type: "text", text: "parallel continuation hit" }] } }),
       entry("custom", "tip", "continuation", { customType: "authority", data: { branch_id: "authority", parentId: "continuation" } }),
     ];
+    const runDir = path.join(root, "run");
+    const nativeSessionPath = path.join(root, "native-session.jsonl");
+    fs.mkdirSync(runDir);
     if (process.argv[2]) {
-      for (const name of ["session.jsonl", "events.jsonl"]) fs.copyFileSync(path.join(process.argv[2], name), path.join(root, name));
+      const { sessionFile, driver, events } = resolveRunLedger(process.argv[2]);
+      fs.copyFileSync(sessionFile, nativeSessionPath);
+      const rewritten = events.map(ev => (ev.message === "agent_ready" || ev.message === "agent_released") && ev.session
+        ? { ...ev, session: { ...ev.session, driver, file: nativeSessionPath } }
+        : ev);
+      fs.writeFileSync(path.join(runDir, "events.jsonl"), rewritten.map(e => JSON.stringify(e)).join("\n") + "\n");
     } else {
-      fs.writeFileSync(path.join(root, "session.jsonl"), session.map(e => JSON.stringify(e)).join("\n") + "\n");
-      fs.writeFileSync(path.join(root, "events.jsonl"), ["calls", "continuation"].map(session_entry_id => JSON.stringify({ message: "transcript", session_entry_id, branch_id: "authority" })).join("\n") + "\n");
+      fs.writeFileSync(nativeSessionPath, session.map(e => JSON.stringify(e)).join("\n") + "\n");
+      const ledger = [
+        { message: "agent_ready", session: { driver: "pi", file: nativeSessionPath } },
+        ...["calls", "continuation"].map(session_entry_id => ({ message: "transcript", session_entry_id, branch_id: "authority" })),
+      ];
+      fs.writeFileSync(path.join(runDir, "events.jsonl"), ledger.map(e => JSON.stringify(e)).join("\n") + "\n");
     }
-    const exporter = start([path.join(here, "../export.ts"), root]);
+    assert.equal(fs.existsSync(path.join(runDir, "session.jsonl")), false);
+    const exporter = start([path.join(here, "../export.ts"), runDir, path.join(root, "recording.json")]);
     assert.equal(await deadline(exporter.done, 10000, "export timeout"), 0, exporter.errors);
     const recording: RecordingItem[] = JSON.parse(fs.readFileSync(path.join(root, "recording.json"), 'utf8'));
     assert.equal(recording.length, 2); assert.deepEqual(recording.map(r => r.branch_id), ["authority", "authority"]);

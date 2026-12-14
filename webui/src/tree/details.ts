@@ -3,7 +3,7 @@ import { formatCost, formatDuration, formatTokens, shortId } from '../format'
 import type { ModelUsageEvent } from '../types'
 import { toolName, type CallGroup } from './calls'
 
-export interface CallDetail {
+interface CallDetail {
   sequence: number
   actionId: string | null
   text: string

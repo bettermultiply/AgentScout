@@ -8,7 +8,7 @@ export const DEFAULT_TREE_FOLD: TreeFoldState = {
   collapsedSubtrees: [],
 }
 
-export interface FoldedChanceSummary {
+interface FoldedChanceSummary {
   chanceId: string
   collapsedRootIds: string[]
   hiddenBranchCount: number
@@ -40,7 +40,7 @@ export function isBranchFoldable(task: TaskState | null, branchId: string): bool
   return !authorityPath(task).has(branchId)
 }
 
-export function collectSubtreeIds(
+function collectSubtreeIds(
   rootId: string,
   childrenByParent: ReadonlyMap<string, BranchState[]>,
   out = new Set<string>(),

@@ -286,7 +286,8 @@ impl SpeculativeTree {
         Ok(tree)
     }
 
-    pub fn with_workspace(
+    #[cfg(test)]
+    pub(crate) fn with_workspace(
         agent_id: impl Into<String>,
         root: impl Into<PathBuf>,
     ) -> io::Result<Self> {
@@ -359,13 +360,6 @@ impl SpeculativeTree {
         }
     }
 
-    pub fn can_invoke_tool(&self, branch_id: &str) -> bool {
-        self.authority_branch_id.as_deref() == Some(branch_id)
-            && self.branches.get(branch_id).is_some_and(|branch| {
-                branch.status.is_live_authority()
-                    && branch.execution_state.agent == AgentExecutionState::Running
-            })
-    }
 
     pub fn authority_ready(&self) -> bool {
         self.authority_branch_id

@@ -145,7 +145,7 @@ function verifyTrace(trace, ledger, fakeRequests, speculation) {
         return byId.get(rpc.references[0].spanID).operationName === 'ascout.tool';
     }));
     const candidate = byName('ascout.branch.candidate');
-    const dispositions = byName('ascout.policy.evaluate').filter(span => tags(span).decision === 'dispose' && tags(span).result === 'Promote');
+    const dispositions = byName('ascout.policy.evaluate').filter(span => tags(span).decision === 'dispose' && tags(span).result === 'Promote' && tags(span).result_count === 1);
     const applied = byName('ascout.agent.command').filter(span => tags(span).command === 'promote' && tags(span).result === 'applied');
     if (speculation) {
         assert.ok(candidate.length >= 1);

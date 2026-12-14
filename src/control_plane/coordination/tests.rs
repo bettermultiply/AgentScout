@@ -2911,3 +2911,31 @@ def dispose_second(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     assert!(matches!(&by_id2[&b1].intent, DispositionIntent::Salvage(p)
         if p.model_output.is_none() && p.results.len() == 1 && p.results[0].id == "obs-clean"));
 }
+
+#[test]
+fn policy_span_result_formats_cohort_dispose_dictionary() {
+    use super::controller::policy_span_result;
+    assert_eq!(
+        policy_span_result(Decision::Dispose, &json!({"cand-1": {"intent": "Promote"}})),
+        Some("Promote".to_owned())
+    );
+    assert_eq!(
+        policy_span_result(
+            Decision::Dispose,
+            &json!({
+                "cand-2": {"intent": "Discard"},
+                "cand-1": {"intent": "Promote"},
+                "cand-3": {"intent": "Salvage", "results": []}
+            })
+        ),
+        Some("Promote,Salvage,Discard".to_owned())
+    );
+    assert_eq!(
+        policy_span_result(Decision::Dispose, &json!({})),
+        None
+    );
+    assert_eq!(
+        policy_span_result(Decision::Match, &json!({"verdict": "compatible"})),
+        Some("compatible".to_owned())
+    );
+}

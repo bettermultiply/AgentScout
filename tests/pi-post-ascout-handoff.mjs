@@ -8,6 +8,7 @@ import {
   fakeOpenAI,
   freePort,
   manageControl,
+  nativeSessionPath,
   piRoot,
   projectRoot,
   runPath,
@@ -313,7 +314,8 @@ esac
   assert.deepEqual(listProcessesReferencing(root), [], 'No managed AScout processes may remain after shutdown');
 
   // 3. Verify session.jsonl integrity before native Pi opens it
-  const sessionPath = runPath(root, 'session.jsonl');
+  assert.equal(fs.existsSync(runPath(root, 'session.jsonl')), false, 'control plane must not create session.jsonl');
+  const sessionPath = nativeSessionPath(root);
   const rawLines = fs.readFileSync(sessionPath, 'utf8').trim().split('\n');
   const parsed = rawLines.map(line => JSON.parse(line));
   assert.equal(parsed[0].type, 'session', 'session.jsonl must begin with a valid session header');

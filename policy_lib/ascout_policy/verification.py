@@ -781,10 +781,6 @@ def history_verification_commands(command):
             yield prefix
 
 
-def verification_masks_exit(command):
-    batch = _command(command)
-    return bool(batch and batch.checks and batch.masks_exit)
-
 
 def verification_exit_code(result):
     code = result.get('exit_code')
@@ -839,19 +835,6 @@ def is_verification_command(command):
     batch = _command(command)
     return bool(batch and batch.checks) or is_inline_python_verification(command)
 
-
-def is_literal_verification(command, *, allow_pytest_glob=False):
-    if not isinstance(command, str) or not re.fullmatch(
-            r'[A-Za-z0-9_./:=,+ \t' + ('*?' if allow_pytest_glob else '') + r'-]+', command):
-        return False
-    words = command.split()
-    signature = _normalize(words)
-    if not signature:
-        return False
-    globs = [word for word in words if '*' in word or '?' in word]
-    name, _, targets, _ = signature
-    return not globs or posixpath.basename(name) in ('pytest', 'py.test') and targets is not None and all(
-        '::' not in word and '..' not in word.split('/') and _pytest_target(word) in targets for word in globs)
 
 
 def verification_ran_all_commands(command, succeeded):

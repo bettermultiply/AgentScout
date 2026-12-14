@@ -32,7 +32,7 @@ runtime proxy 负责把 control plane 经 Gateway 发来的环境操作映射到
 ### 2.2 环境派生操作（可选）
 
 - **`mark_environment { mark_id }`** / **`release_mark { mark_id }`**：在支持标记的环境上创建或释放只读分叉基准；标记归属 Chance，释放后仅在子环境仍引用时保留。
-- **`branch_environment`**：默认基于父环境 `base_mark_id` 派生独立子可写层（无需再暂停或读取父可写层）；`environment_base: "initial"` 从任务初始工作区派生（不兼用标记，不合入父增量）。不支持派生的后端须显式返回 `Unsupported`。
+- **`branch_environment`**：默认基于父环境 `base_mark_id` 派生独立子可写层（无需再暂停或读取父可写层）；当 Proposal 指定 `base_chance_id: "initial"` 时从任务初始工作区派生（不兼用标记，不合入父增量）。不支持派生的后端须显式返回 `Unsupported`。
 
 ### 2.3 非干扰与共享环境
 

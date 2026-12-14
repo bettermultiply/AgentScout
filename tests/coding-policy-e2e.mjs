@@ -4,11 +4,11 @@ import fs from 'node:fs';
 import {join, resolve} from 'node:path';
 import {test} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
-import {controlFixture, projectRoot, runPath, waitFor} from './control-plane-fixture.mjs';
+import {controlFixture, nativeSessionPath, projectRoot, runPath, waitFor} from './control-plane-fixture.mjs';
 
 const coding = join(projectRoot, 'assets/policy/coding');
 const fixture = (t, respond, prepare, {modelIds, ...options} = {}) => controlFixture(t, prepare, respond, {...options, models: modelIds});
-const session = root => fs.readFileSync(runPath(root, 'session.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+const session = root => fs.readFileSync(nativeSessionPath(root), 'utf8').trim().split('\n').map(JSON.parse);
 const tool = (id, name, args) => ({tool_calls: [{index: 0, id, type: 'function',
     function: {name, arguments: JSON.stringify(args)}}]});
 
