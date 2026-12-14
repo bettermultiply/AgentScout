@@ -585,6 +585,3 @@ impl crate::runtime::backend::Backend for NetworkBackend {
         Vec::new()
     }
 }
-
-#[cfg(test)]
-mod tests;

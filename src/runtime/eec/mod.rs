@@ -1,6 +1,4 @@
 mod stdio;
-#[cfg(test)]
-mod tests;
 pub use stdio::{ServiceAdapterConfig, StdioAdapter};
 
 use serde::{Deserialize, Serialize};

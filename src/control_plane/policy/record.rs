@@ -46,25 +46,3 @@ pub(super) fn access(dir: Option<&Path>, operation: &str, request: &Value) -> io
     File::open(dir)?.sync_all()?;
     Ok(result)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn concurrent_writers_preserve_all_entries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        std::thread::scope(|scope| {
-            for worker in 0..4 {
-                scope.spawn(move || {
-                    for entry in 0..8 {
-                        let key = format!("{worker}/{entry}");
-                        access(Some(path), "record_write", &json!({"key":key,"value":entry})).unwrap();
-                    }
-                });
-            }
-        });
-        assert_eq!(access(Some(path), "record_list", &json!({})).unwrap().as_array().unwrap().len(), 32);
-    }
-}

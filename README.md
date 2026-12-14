@@ -74,8 +74,6 @@ printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"con
 
 # 从已有运行读取模型输出进行系统外回放（不调用真实模型）
 node tools/replay/run.ts /path/to/source-run ../pi --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
-node tools/replay/verify/b1.ts
-node tools/replay/verify/b1-pi.ts
 ```
 
 详见 [回放工具](tools/replay/README.md)、[OpenTelemetry 追踪](docs/usage/tracing.md) 与 [NLE 试用指南](docs/usage/try-speculation.md)。

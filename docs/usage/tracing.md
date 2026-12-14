@@ -27,15 +27,3 @@ docker run --rm --name ascout-jaeger \
 追踪只写入配置的接收端。属性只包含明确允许的类别、状态、模型或工具名称、时间及用量。Prompt、工具参数和输出、Policy 输入与原始返回值、路径、认证信息和错误详情留在各自原有边界。Ledger 与 SSE 继续提供恢复和用户可见记录。
 
 每个进程最多排队 1024 个已结束 span，每批至多 128 个。HTTP 请求有 750 ms 超时，单个 SDK 关闭最多等待约 1.5 s。接收端不可用时执行继续，进程关闭时在 stderr 或 `agent.log`、`adapter.log` 汇总失败与丢弃或仍未送达的 span。统计按 SDK 批次结果计数。
-
-## 本地端到端验证
-
-启动 Jaeger 后从仓库根目录运行。脚本仅调用本机的模拟模型，并查询 Jaeger API 验证父子关系和用量总计。
-
-```sh
-make frontend pi-deps
-cargo build --bins
-node scripts/otel-e2e.mjs
-```
-
-非默认端口可通过 `ASCOUT_E2E_OTLP` 和 `ASCOUT_E2E_JAEGER` 指定。`PI_ROOT` 默认是 `../pi`。结果逐行输出场景、运行目录及可查询的 trace ID。覆盖无投机、确定性投机、接收端停止与卡住、禁用及无地址、SSE 重放和实际暂停恢复。运行依赖与现有 Filesystem Runtime 端到端场景相同。

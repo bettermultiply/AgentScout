@@ -36,11 +36,3 @@ node tools/replay/run.ts /path/to/source-run ../pi \
 
 - **判定口径**：沿 `session.jsonl` 最新权威标记回溯权威父链（忽略投机桥接 `notification`、`system` 消息、随机 ID／时间戳／分支名、已丢弃旁支及同批并行工具完成顺序），要求最终权威轨迹上的每条 `user` 输入、`assistant` 文本与规范化工具调用及工具输出一一等价。
 - **有效验收前提（传入 `REPLAY_REPORT` 时校验）**：`misses === 0`、`exhausted === 0`、`cancel_timeouts === 0`、`pending === 0` 且 `ambiguous_keys` 为空；允许 `unconsumed > 0`、`cancelled` 次数波动及投机分支数/耗时差异。
-
-## 自检脚本（零真实模型调用）
-
-```sh
-node tools/replay/verify/b1.ts
-node tools/replay/verify/native.ts
-node tools/replay/verify/b1-pi.ts [EXISTING_B1_PI_RUN]
-```

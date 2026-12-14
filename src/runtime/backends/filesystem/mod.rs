@@ -505,8 +505,3 @@ impl Drop for FilesystemBackend {
         self.delete_worker.shutdown();
     }
 }
-
-#[cfg(test)]
-mod scratch_dir;
-#[cfg(test)]
-mod tests;

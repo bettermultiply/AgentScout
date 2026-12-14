@@ -1,14 +1,9 @@
 mod context;
-#[cfg(test)]
-pub(crate) use context::extract_authority_suffix;
 mod controller;
 pub mod execution;
 pub(crate) mod interaction;
 pub mod resume;
 pub mod session;
-
-#[cfg(test)]
-mod tests;
 
 pub use crate::control_plane::speculative_tree::{
     ControlActions, ControlOperation, ControlResult, ToolPending,

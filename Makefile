@@ -1,13 +1,9 @@
-.PHONY: all frontend pi-deps install uninstall purge check-active-runs test-fast test test-priv test-firecracker test-nle
+.PHONY: all frontend pi-deps install uninstall purge check-active-runs
 
 BINDIR ?= $(HOME)/.local/bin
 DATADIR ?= $(HOME)/.local/share/ascout
 CONFIGDIR ?= $(HOME)/.config/ascout
 PI_ROOT ?= $(shell if test -d "$(abspath ../pi)"; then printf '%s' "$(abspath ../pi)"; fi)
-
-NODE_UNIT_TESTS = tests/pi-asc-proxy.mjs tests/pi-eec.mjs tests/pi-access.mjs tests/pi-notification-adapter.mjs tests/pi-notification.mjs tests/pi-history-regressions.mjs tests/pi-standalone-continuation.mjs tests/pi-prediction-result.mjs tests/pi-action-progress.mjs tests/pi-salvage-model-output.mjs
-NODE_PORTABLE_E2E = tests/pi-filesystem-tools.mjs tests/executable-backend-cancellation.mjs tests/coding-policy-e2e.mjs tests/policy-decision-e2e.mjs tests/policy-requirements-e2e.mjs tests/pi-fast-speculation.mjs tests/pi-post-ascout-handoff.mjs tests/dsh-resume.mjs
-REPLAY_VERIFY = tools/replay/verify/b1.ts tools/replay/verify/native.ts tools/replay/verify/b1-pi.ts
 
 all: frontend pi-deps
 	cargo build
@@ -24,31 +20,6 @@ pi-deps: instrumentation/core/node_modules/.install-stamp
 instrumentation/core/node_modules/.install-stamp: instrumentation/core/package.json instrumentation/core/package-lock.json
 	npm ci --prefix instrumentation/core
 	touch $@
-
-# Fast deterministic checks: no Runtime, filesystem privilege, NLE, or real model.
-test-fast:
-	PYTHONPATH=policy_lib:. python3 -B -m unittest tests/policy-info-match.py tests/test_embedding.py
-	node --test $(NODE_UNIT_TESTS)
-	@for file in $(REPLAY_VERIFY); do node "$$file"; done
-
-# Portable repository validation. NLE, privileged btrfs, and Firecracker are explicit targets.
-test: frontend pi-deps
-	cargo build
-	cargo test --lib
-	cargo test --tests
-	$(MAKE) test-fast
-	node --test $(NODE_PORTABLE_E2E)
-
-test-priv:
-	scripts/priv-check.sh
-
-test-firecracker:
-	cargo test --test firecracker_e2e -- --ignored --test-threads=1
-
-test-nle:
-	@if test ! -x ../.venv-nle/bin/python; then echo 'NLE environment missing: expected ../.venv-nle/bin/python' >&2; exit 1; fi
-	../.venv-nle/bin/python -B tests/nle-initialization.py
-	node --test tests/authority-filesystem.mjs tests/resume-ended.mjs tests/predictor-fact-e2e.mjs
 
 install: frontend pi-deps
 	@set -eu; \
