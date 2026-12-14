@@ -58,7 +58,7 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 
 同一父分支下完成 `match` 的候选按 `gather: immediate`（默认就绪即结算）或 `gather: all`（等待同 Chance 活跃候选全齐后选优）汇聚成批，经**三阶段单调管道**收敛：
 
-1. **阶段一（`rule.dispose` 局部提案与上限校验）**：未配置时默认执行 `promote_or_discard`。控制面逐候选强制校验 `rule.match >= rule.dispose` 及与 `is_finished` 的正交性：`is_finished == true` 严禁返回 `Wait` 或 `Yield`；`Promote` 要求 `compatible && !yielded && full_acceptance_eligible`；`Salvage` / `Yield` 移交的结果 ID、文件子集与工具复用对均不得越过 `match` 上限。
+1. **阶段一（`rule.dispose` 局部提案与上限校验）**：未配置时默认执行 `promote_or_discard`。控制面逐候选强制校验 `rule.match >= rule.dispose` 及与 `is_finished` 的正交性：`is_finished == true` 严禁返回 `Wait`；`Yield` 受 `candidate.yield_eligible` 门控（运行中候选或已停止但仍持有未消费可复用工具结果的非抢占候选允许返回 `Yield`）；`Promote` 要求 `compatible && !yielded && full_acceptance_eligible`；`Salvage` / `Yield` 移交的结果 ID、文件子集与工具复用对均不得越过 `match` 上限。
 2. **阶段二（可选顶层 `global.dispose` 跨规则协调）**：仅在 `policy.yaml` 顶层显式声明 `dispose:` 时启用，接收阶段一的 `local_disposition` 做跨规则择优或通知语义去重，并强制校验 `rule.dispose >= global.dispose`（禁止逆向升级）。
 3. **阶段三（控制面物理安全机械裁剪）**：按固定优先级（`Promote` > `Salvage(model_output)` > 带文件写或工具复用的 `Salvage`/`Yield` > 纯通知 `Salvage`/`Yield` > `Wait` > `Discard`，同级按规则声明序与分支代次决胜）兜底物理一致性：
    - **Single-Winner**：存在 `Promote` 赢家时，其余候选的 `Promote`/`Wait`/`model_output`/文件写/工具复用全部裁剪，仅保留与赢家写集无 WAW/RAW 冲突的显式 `files: []` 纯通知（于 `Promote` 生效后投递给新权威）。
@@ -68,13 +68,13 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 五类处置意图：
 - **`Promote`**：全量合入增量环境并接管后续执行（可选附非空白 `notification`）；
 - **`Salvage`**：保留父会话，移交获准结果/文件子集（省略 `files` 默认移交 `publish: true` 挂载全部已写路径；`files: []` 为纯通知/纯输出复用）、工具复用或 `model_output`，随后终止并回收候选；
-- **`Yield`**（仅 `!is_finished`）：非终止移交中间结果或工具复用，候选继续后台推进，后续在父边界或候选停止时再次经 `match -> dispose` 结算（已交付动作 ID 不重复投递）；
+- **`Yield`**（`candidate.yield_eligible`）：非终止移交部分结果或工具复用并维持候选当前状态——运行中的候选继续后台推进，已停止（如 `ExtentReached` / `EffectGate` / `Finished`）但仍持有未消费可复用工具结果的候选保持停止状态（不计入 `active_candidate_count`），等待后续权威工具边界经 `match -> dispose` 消费，资产全部耗尽或任务收尾时由控制面自动回收（已交付动作 ID 不重复投递）；
 - **`Wait`**（仅 `!is_finished`）：父分支驻留当前静止边界等待该候选新进展或停止后重走 `match -> dispose`；
 - **`Discard`**：淘汰候选子树并回收资源。
 
 ### 2.8 `select` 与 2.9 `rebalance` — 全局并发调度
 
-- **`select`（顶层必选）**：声明式配置（`max_active_candidates` + `shallowest_first | fifo`）由控制面直接计算名额，自定义函数返回有序无重 Chance 子集；Coordinator 仅复核硬约束，不篡改策略排序。
+- **`select`（顶层必选）**：声明式配置（`max_active_candidates` + `shallowest_first | fifo`）由控制面直接计算名额（`active_candidate_count` 仅统计仍在执行/未停止的候选，已停止等待复用的候选不占名额），自定义函数返回有序无重 Chance 子集；Coordinator 仅复核硬约束，不篡改策略排序。
 - **`rebalance`（`false` 或自定义函数）**：对运行/暂停候选发出 `pause`、`resume` 或 `preempt`；`preempt` 立即暂停分支并释放并发名额供 `select` 使用，待父分支静止于动作边界时统一经 `match -> dispose`（`is_finished = true`）完成残余价值回收或丢弃。
 
 ## 3. 嵌套 `AssumptionSet` 与机制边界不变量

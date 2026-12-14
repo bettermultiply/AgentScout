@@ -1507,3 +1507,223 @@ fn ephemeral_unclosed_ancestor_writes_allow_promote_iff_descendant_reads_disjoin
     assert!(rec_overlap.unclosed_ancestor_writes.ephemeral.contains("/tmp/out.json"));
     assert_eq!(tree_overlap.acceptance_target(rec_overlap), None);
 }
+
+#[test]
+fn stopped_candidate_yield_preserves_state_for_cross_boundary_tool_reuse_and_frees_active_slot() {
+    use crate::protocol::contract::Acceptance;
+
+    let mut tree = tree();
+    tree.execution_id = "task-1".into();
+    tree.bind_local_policy("test-policy", [("default".into(), Default::default())].into());
+    tree.create_authority("authority", "").unwrap();
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+
+    // Authority starts a slow tool (e.g. 60s pytest) and admits a chance.
+    admit_before_action(&mut tree, "authority", "auth-pytest", ActionKind::ToolExecution, "bash", 10);
+    let chance = "chance-1";
+    let AgentCommand::StartCandidate { branch_id: child, .. } = tree
+        .start_candidate(chance, json!({"kind": "tool_result", "payload": "ok"}))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: child.clone() }).unwrap();
+    tree.bind_environment(&child, "candidate-env".into()).unwrap();
+    tree.branch_mut(&child).unwrap().execution_state.turn_active = true;
+    assert_eq!(tree.active_candidates(), vec![child.clone()]);
+
+    // Candidate finishes two read-only tools (grep, read) quickly, then stops at ExtentReached.
+    let grep_args = json!({"pattern": "AssertionError"});
+    let read_args = json!({"path": "src/lib.rs"});
+    for (aid, name, args, ts) in [
+        ("cand-grep", "grep", &grep_args, 15_u64),
+        ("cand-read", "read", &read_args, 20_u64),
+    ] {
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(),
+            branch_id: child.clone(),
+            action_id: aid.into(),
+            action_kind: ActionKind::ToolExecution,
+            name: name.into(),
+            arguments: args.clone(),
+            parent_action_id: None,
+            checkpoint: None,
+            timestamp_ms: ts,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: child.clone(),
+            action_id: aid.into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            result: json!({"is_error": false, "tool_name": name, "arguments": args, "output": "ok"}),
+            evidence: Some(json!({"action_writes": {"paths": [], "truncated": false}})),
+            timestamp_ms: ts + 1,
+        }).unwrap();
+    }
+    tree.branch_mut(&child).unwrap().status = BranchStatus::Blocked(BlockedReason::ExtentReached);
+
+    // Stopped candidate no longer occupies an active concurrency slot, yet remains yield_eligible.
+    assert!(tree.is_candidate_finished(&tree.branches[&child]));
+    assert!(tree.yield_eligible(&tree.branches[&child]));
+    assert!(tree.active_candidates().is_empty());
+    assert_eq!(tree.pending_candidates(), vec![child.clone()]);
+
+    // Authority's slow tool finishes; at this boundary authority has not emitted next tool calls yet.
+    tree.record_authority_outcome(chance, json!({"exit_code": 1}), None).unwrap();
+    let actions = complete_match_and_dispose(
+        &mut tree,
+        &child,
+        "incompatible",
+        ValidationOutcome {
+            compatible: false,
+            verdict: "incompatible".into(),
+            policy_error: None,
+            validated_at_ms: Some(60),
+            validation_duration_ms: None,
+            intent: DispositionIntent::Yield(partial_disposition(json!({"results": []}))),
+            audit: None,
+        },
+    );
+    assert!(!actions.commands.iter().any(|c| matches!(c, AgentCommand::Discard { branch_id, .. } if branch_id == &child)));
+    assert_eq!(tree.branches[&child].status, BranchStatus::Blocked(BlockedReason::ExtentReached));
+    assert!(tree.branches[&child].yielded);
+
+    // Subsequent progress ticks before authority's ModelInference completes must keep the stopped branch alive.
+    let idle = tree.progress(&RuntimeCapabilities::default()).unwrap();
+    assert!(!idle.commands.iter().any(|c| matches!(c, AgentCommand::Discard { branch_id, .. } if branch_id == &child)));
+    assert_eq!(tree.branches[&child].status, BranchStatus::Blocked(BlockedReason::ExtentReached));
+    assert!(tree.active_candidates().is_empty());
+
+    // Two consecutive authority ModelInference turns consume `cand-grep` then `cand-read` via Yield.
+    let cases = [
+        ("auth-model-1", "auth-grep", "grep", &grep_args, "cand-grep", 65_u64, true),
+        ("auth-model-2", "auth-read", "read", &read_args, "cand-read", 75_u64, false),
+    ];
+    for (model_id, target_id, tool_name, args, source_id, ts, expect_alive_after) in cases {
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(),
+            branch_id: "authority".into(),
+            action_id: model_id.into(),
+            action_kind: ActionKind::ModelInference,
+            name: "model".into(),
+            arguments: json!({}),
+            parent_action_id: None,
+            checkpoint: None,
+            timestamp_ms: ts,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: "authority".into(),
+            action_id: model_id.into(),
+            action_kind: ActionKind::ModelInference,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_calls": [{"id": target_id, "name": tool_name, "arguments": args}]}),
+            evidence: Some(json!({"arbitration_waiting": true})),
+            timestamp_ms: ts + 5,
+        }).unwrap();
+        assert!(tree.cross_boundary_tool_reuse_due(&tree.branches[&child]));
+
+        let mut part = partial_disposition(json!({"results": []}));
+        part.reuse = Some(vec![ToolReuse {
+            source_action_id: source_id.into(),
+            target_action_id: target_id.into(),
+            model_action_id: Some(model_id.into()),
+            arguments: None,
+            output_position: None,
+        }]);
+        let start = complete_match_and_dispose(
+            &mut tree,
+            &child,
+            "incompatible",
+            ValidationOutcome {
+                compatible: false,
+                verdict: "incompatible".into(),
+                policy_error: None,
+                validated_at_ms: Some(ts + 6),
+                validation_duration_ms: None,
+                intent: DispositionIntent::Yield(part),
+                audit: None,
+            },
+        );
+        assert!(matches!(start.commands.as_slice(), [AgentCommand::PrepareAcceptance { keep_candidate: true, .. }]));
+        applied(&mut tree, &start.commands[0]);
+        let suspend = work_matching(&mut tree, |op| matches!(op, ControlOperation::SuspendAcceptance(id) if id == &child));
+        let prepare = tree.complete_work(suspend, Ok(ControlResult::Completed)).unwrap();
+        applied(&mut tree, &prepare.commands[0]);
+        let transfer = work_matching(&mut tree, |op| matches!(op, ControlOperation::Promote(id, _) if id == &child));
+        let commit = tree.complete_work(transfer, Ok(ControlResult::Acceptance(
+            Some(Acceptance::PartResults { results: vec![source_id.into()] }),
+            None,
+            None,
+        ))).unwrap();
+        assert!(matches!(
+            commit.commands.as_slice(),
+            [AgentCommand::Promote { part: true, reuse_tool_result: Some(reuse), .. }]
+                if reuse[0]["target_action_id"] == target_id
+        ), "unexpected commit commands: {:?}", commit.commands);
+        let commands = applied(&mut tree, &commit.commands[0]);
+        for cmd in &commands {
+            if matches!(cmd, AgentCommand::CancelAcceptance { .. }) {
+                applied(&mut tree, cmd);
+            }
+        }
+
+        let resumed = tree.progress(&RuntimeCapabilities::default()).unwrap();
+        if expect_alive_after {
+            assert!(!resumed.commands.iter().any(|c| matches!(c, AgentCommand::Discard { branch_id, .. } if branch_id == &child)));
+            assert_eq!(tree.branches[&child].status, BranchStatus::Blocked(BlockedReason::ExtentReached));
+            assert!(tree.has_reusable_tool_assets(&tree.branches[&child]));
+            assert!(tree.active_candidates().is_empty());
+        } else {
+            assert!(!tree.has_reusable_tool_assets(&tree.branches[&child]));
+            assert!(resumed.commands.iter().any(|c| matches!(c, AgentCommand::Discard { branch_id, .. } if branch_id == &child)));
+            assert_eq!(tree.branches[&child].status, BranchStatus::Discarded);
+        }
+    }
+}
+
+#[test]
+fn stopped_candidate_without_reusable_tools_is_not_yield_eligible_and_discards_on_yield() {
+    let mut tree = tree();
+    tree.execution_id = "task-1".into();
+    tree.bind_local_policy("test-policy", [("default".into(), Default::default())].into());
+    tree.create_authority("authority", "").unwrap();
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+
+    admit_before_action(&mut tree, "authority", "auth-op", ActionKind::ToolExecution, "bash", 10);
+    let AgentCommand::StartCandidate { branch_id: child, .. } = tree
+        .start_candidate("chance-1", json!({"kind": "tool_result", "payload": "ok"}))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    tree.handle_message(AgentMessage::BranchStarted { branch_id: child.clone() }).unwrap();
+
+    // Candidate finishes its turn with no reusable tool executions.
+    tree.branch_mut(&child).unwrap().status = BranchStatus::Finished;
+    tree.branch_mut(&child).unwrap().execution_state.turn_active = false;
+
+    assert!(tree.is_candidate_finished(&tree.branches[&child]));
+    assert!(!tree.has_reusable_tool_assets(&tree.branches[&child]));
+    assert!(!tree.yield_eligible(&tree.branches[&child]));
+    assert!(tree.active_candidates().is_empty());
+
+    tree.record_authority_outcome("chance-1", json!({"exit_code": 1}), None).unwrap();
+    let actions = complete_match_and_dispose(
+        &mut tree,
+        &child,
+        "incompatible",
+        ValidationOutcome {
+            compatible: false,
+            verdict: "incompatible".into(),
+            policy_error: None,
+            validated_at_ms: Some(30),
+            validation_duration_ms: None,
+            intent: DispositionIntent::Yield(partial_disposition(json!({"results": []}))),
+            audit: None,
+        },
+    );
+    assert!(actions.commands.iter().any(|c| matches!(c, AgentCommand::Discard { branch_id, .. } if branch_id == &child)));
+    assert_eq!(tree.branches[&child].status, BranchStatus::Discarded);
+}

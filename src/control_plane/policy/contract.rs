@@ -503,6 +503,7 @@ fn validate_entry_against_match_and_lifecycle(
     let facts = &entry["candidate"];
     let full_eligible = facts.get("full_acceptance_eligible").and_then(Value::as_bool).unwrap_or(false);
     let model_eligible = facts.get("model_output_eligible").and_then(Value::as_bool).unwrap_or(false);
+    let yield_eligible = facts.get("yield_eligible").and_then(Value::as_bool).unwrap_or(!is_finished);
     let post_writes = entry.get("deferred_fork_post_writes").and_then(Value::as_object).or(top_deferred);
     let pw_flags = post_writes.map(|pw| (
         pw.get("complete").and_then(Value::as_bool).unwrap_or(false),
@@ -526,7 +527,7 @@ fn validate_entry_against_match_and_lifecycle(
         DispositionOutput::Salvage { results, reuse_tool_result, model_output } => {
             validate_partial_against_ceiling(true, results, reuse_tool_result.as_deref(), model_output.as_ref(), model_eligible, &match_out, entry, pw_flags)?;
         }
-        DispositionOutput::Yield { results, reuse_tool_result } if !is_finished => {
+        DispositionOutput::Yield { results, reuse_tool_result } if yield_eligible => {
             validate_partial_against_ceiling(false, results, reuse_tool_result.as_deref(), None, false, &match_out, entry, pw_flags)?;
         }
         DispositionOutput::Yield { .. } => return Err(()),
@@ -816,7 +817,7 @@ print(json.dumps({'enums': enums, 'fixtures': fixtures}))
     fn monotonic_downgrade_and_is_finished_orthogonality_enforced() {
         use serde_json::json;
 
-        // 1. is_finished == true strictly rejects Wait and Yield.
+        // 1. is_finished == true strictly rejects Wait; Yield follows yield_eligible (defaulting to !is_finished).
         let finished_cand = json!({
             "parent_branch_id": "auth",
             "candidates": [{
@@ -835,6 +836,32 @@ print(json.dumps({'enums': enums, 'fixtures': fixtures}))
         assert!(validate_cohort_dispose(&finished_cand, &json!({"b1": {"intent": "Wait"}})).is_err());
         assert!(validate_cohort_dispose(&finished_cand, &json!({"b1": {"intent": "Yield"}})).is_err());
         assert!(validate_cohort_dispose(&finished_cand, &json!({"b1": {"intent": "Promote"}})).is_ok());
+
+        let stopped_yieldable = json!({
+            "parent_branch_id": "auth",
+            "candidates": [{
+                "branch_id": "b1",
+                "chance_id": "c1",
+                "match": {
+                    "verdict": "incompatible",
+                    "salvageable_results": [{"id": "a1", "files": [], "notification": "obs"}],
+                    "reusable_tools": [{"source_action_id": "s1", "target_action_id": "t1"}]
+                },
+                "is_finished": true,
+                "yielded": false,
+                "candidate": {
+                    "full_acceptance_eligible": false,
+                    "model_output_eligible": false,
+                    "yield_eligible": true
+                }
+            }]
+        });
+        assert!(validate_cohort_dispose(&stopped_yieldable, &json!({"b1": {"intent": "Wait"}})).is_err());
+        assert!(validate_cohort_dispose(&stopped_yieldable, &json!({"b1": {"intent": "Yield"}})).is_ok());
+        assert!(validate_cohort_dispose(
+            &stopped_yieldable,
+            &json!({"b1": {"intent": "Yield", "reuse_tool_result": [{"source_action_id": "s1", "target_action_id": "t1"}]}})
+        ).is_ok());
 
         // 2. match >= rule.dispose ceiling enforcement (files: [], explicit files subset, reusable_tools, model_output_eligible).
         let match_ceiling = json!({
