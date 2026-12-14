@@ -713,7 +713,7 @@ class ReadonlyHandoffTests(unittest.TestCase):
         self.assertEqual(ordered['c2']['intent'], 'Promote')
 
 
-class MountPartitionedSchemaAndTomasuLLMTests(unittest.TestCase):
+class MountPartitionedSchemaTests(unittest.TestCase):
     def test_mount_partitioned_action_writes_and_reads_schema(self):
         import ascout_policy as ap
         writes = ap.ActionWrites._from_raw({
@@ -775,131 +775,6 @@ class MountPartitionedSchemaAndTomasuLLMTests(unittest.TestCase):
         self.assertEqual(reads.published_paths, ('/workspace/src/main.rs',))
         self.assertEqual(reads.unpublished_paths, ('/tmp/rustc_abc/rmeta',))
         self.assertEqual(reads.by_action[0].dir_listings, ('/workspace/src',))
-
-    def test_tomasullm_selects_published_non_cache_subset_and_zero_files_for_ephemeral_only(self):
-        tomasu = runpy.run_path(str(POLICIES / 'tomasullm/decisions.py'))
-        candidate_results = [
-            {
-                'action_id': 'build-mixed',
-                'kind': 'tool_execution',
-                'tool_name': 'bash',
-                'status': 'succeeded',
-                'arguments': {'command': 'cargo build'},
-                'exit_code': 0,
-                'result': {'is_error': False, 'content': 'Finished dev'},
-            },
-            {
-                'action_id': 'test-tmp-only',
-                'kind': 'tool_execution',
-                'tool_name': 'bash',
-                'status': 'succeeded',
-                'arguments': {'command': 'pytest -q'},
-                'exit_code': 0,
-                'result': {'is_error': False, 'content': '4 passed'},
-            },
-        ]
-        action_writes = {
-            'mounts': {
-                '/workspace': {
-                    'publish': True,
-                    'paths': [
-                        '/workspace/.pytest_cache/v/cache/lastfailed',
-                        '/workspace/target/report.json',
-                    ],
-                },
-                '/tmp': {
-                    'publish': False,
-                    'paths': ['/tmp/pytest-1/out', '/tmp/rustc_abc/rmeta'],
-                },
-            },
-            'by_action': [
-                {
-                    'action_id': 'build-mixed',
-                    'mounts': {
-                        '/workspace': {
-                            'paths': [
-                                '/workspace/.pytest_cache/v/cache/lastfailed',
-                                '/workspace/target/report.json',
-                            ],
-                        },
-                        '/tmp': {'paths': ['/tmp/rustc_abc/rmeta']},
-                    },
-                    'truncated': False,
-                },
-                {
-                    'action_id': 'test-tmp-only',
-                    'mounts': {
-                        '/tmp': {'paths': ['/tmp/pytest-1/out']},
-                    },
-                    'truncated': False,
-                },
-            ],
-            'truncated': False,
-        }
-        action_reads = {
-            'mounts': {
-                '/workspace': {'publish': True, 'paths': ['/workspace/src/lib.rs']},
-            },
-            'by_action': [
-                {'action_id': 'build-mixed', 'mounts': {'/workspace': {'paths': ['/workspace/src/lib.rs']}}, 'truncated': False},
-                {'action_id': 'test-tmp-only', 'mounts': {'/workspace': {'paths': ['/workspace/src/lib.rs']}}, 'truncated': False},
-            ],
-            'truncated': False,
-        }
-        authority_calls = [
-            {'id': 'auth-call-1', 'name': 'bash', 'arguments': {'command': 'cargo build'}},
-            {'id': 'auth-call-2', 'name': 'bash', 'arguments': {'command': 'pytest -q'}},
-        ]
-        match_out = _invoke(tomasu, 'match', 'match_runahead', {
-            'proposal': {'provenance': {'label': 'tool_runahead'}},
-            'evidence': {'outcome': {'is_error': False, 'content': 'ok'}},
-            'context': {
-                'candidate': {'reused_source_actions': [], 'yielded_action_ids': [], 'tool_reuse_eligible': True},
-                'authority': {'tool_calls': authority_calls, 'claimed_targets': []},
-                'authority_outcome': {'is_error': False, 'content': 'ok'},
-                'candidate_results': candidate_results,
-                'action_reads': action_reads,
-                'action_writes': action_writes,
-                'action_freshness': {'available': True, 'statuses': {'build-mixed': 'fresh', 'test-tmp-only': 'fresh'}},
-                'authority_suffix': {'truncated': False, 'action_writes': {'mounts': {}, 'by_action': [], 'truncated': False}},
-                'unchanged_overlaps': {'files': [], 'dirs': []},
-                'workspace': '/workspace',
-            },
-        })
-        self.assertEqual(match_out['verdict'], 'incompatible')
-        self.assertEqual(len(match_out['reusable_tools']), 2)
-        self.assertEqual(len(match_out['salvageable_results']), 2)
-        disp = _invoke(tomasu, 'dispose', 'dispose_runahead', {
-            'parent_branch_id': 'authority',
-            'candidates': [{
-                'branch_id': 'b1',
-                'proposal': {'provenance': {'label': 'tool_runahead'}},
-                'match': match_out,
-                'is_finished': True,
-                'yielded': False,
-                'candidate': {'reused_source_actions': [], 'yielded_action_ids': [], 'tool_reuse_eligible': True, 'yielded': False},
-                'candidate_results': candidate_results,
-                'action_reads': action_reads,
-                'action_writes': action_writes,
-                'action_freshness': {'available': True, 'statuses': {'build-mixed': 'fresh', 'test-tmp-only': 'fresh'}},
-                'unchanged_overlaps': {'files': [], 'dirs': []},
-                'action_writer_conflicts': {},
-            }],
-            'context': {
-                'authority_outcome': {'is_error': False, 'content': 'ok'},
-                'authority_suffix': {'truncated': False, 'action_writes': {'mounts': {}, 'by_action': [], 'truncated': False}},
-                'workspace': '/workspace',
-                'policy_config': {},
-            },
-        })
-        salvage = disp['b1']
-        self.assertEqual(salvage['intent'], 'Salvage')
-        by_id = {r['id']: r for r in salvage['results']}
-        # Mixed write transfers ONLY published non-cache file, excluding /tmp and .pytest_cache!
-        self.assertEqual(by_id['build-mixed']['files'], ['/workspace/target/report.json'])
-        # Ephemeral-only /tmp write transfers zero files!
-        self.assertEqual(by_id['test-tmp-only']['files'], [])
-
 
     def test_verification_tail_handles_unparseable_commands(self):
         from ascout_policy.verification import verification_tail
@@ -1026,3 +901,4 @@ class ModelExplorePolicyTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+

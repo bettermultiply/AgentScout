@@ -2537,6 +2537,7 @@ fn match_facts(
         if let Some(obj) = value.as_object_mut() {
             obj.insert("status".into(), json!(status));
             obj.insert("blocked_reason".into(), json!(blocked_reason));
+            obj.insert("assumption_depth".into(), json!(record.assumption_set.len()));
         }
         value
     });

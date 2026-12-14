@@ -12,13 +12,15 @@ Policy / Speculative Tree / COW Runtime mechanisms:
   3. Latency-weighted out-of-order scheduling (``select_weighted`` & ``rebalance``)
      driven by online ``tool_latency`` metrics and tool-class priors.
   4. Four-predicate commit validation (V_act & V_dep & V_record & V_effect) using
-     control-plane ``action_freshness``, COW write-delta transfer across published
-     workspace + non-published managed mounts (``/tmp``, ``.cache``, ``.config``,
-     ``.local/state``), scratch suppression, and intra-branch write causal closure.
+     control-plane ``action_freshness``, fail-closed read/write evidence checks,
+     COW write-delta transfer across published workspace + non-published managed
+     mounts (``/tmp``, ``.cache``, ``.config``, ``.local/state``), scratch
+     suppression, and intra-branch write causal closure.
   5. Wrapper-canonical prediction consistency (V_pred, Paper Table 3): extracts
      per-tool structural signatures (exit polarity, failed test symbols, error
-     source files, search emptiness & matched file sets) to squash diverged
-     descendant chains early while preserving single-step real execution salvage.
+     source files, error codes, search emptiness & matched file sets) to promote
+     validated nested chains into their speculative parent or squash diverged
+     descendants early while preserving Authority main-agent decoding authority.
 """
 from __future__ import annotations
 
@@ -26,7 +28,7 @@ import json
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from posixpath import basename, dirname, normpath, relpath
+from posixpath import basename, normpath, relpath
 from typing import Any
 
 import ascout_policy as ap
@@ -34,15 +36,15 @@ from ascout_policy.guards import (
     bash_commands,
     check_workspace_effect,
     is_scratch_write,
-    shell_words,
     workspace_shell_boundary,
 )
 from ascout_policy.shell_split import match_or_fork_trigger
 
 TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
+WRAPPER_SCHEMA_VERSION = 1
 
-# Drafted edits ('edit', 'write') are speculation barriers per TomasuLLM §3.1/§3.3.
+# Drafted edits ('edit', 'write') and opaque tools are speculation barriers per TomasuLLM §3.1/§3.3.
 SPECULATABLE_TOOLS = frozenset({'read', 'grep', 'glob', 'ls', 'bash'})
 
 DESTRUCTIVE_COMMANDS = frozenset({
@@ -58,16 +60,17 @@ DESTRUCTIVE_GIT_SUBCOMMANDS = frozenset({
     'reset', 'clean', 'rebase', 'merge', 'cherry-pick', 'commit', 'tag',
 })
 
-# Heuristic latency weights (Appendix A.7: long tests/builds=30, checks=5, reads=1)
+# Heuristic latency weights (Appendix A.7: long tests/builds=30, short tests/bash=5, checks=3, reads=1)
 HIGH_LATENCY_BINARIES = frozenset({
     'pytest', 'py.test', 'tox', 'nox',
     'cargo', 'rustc', 'make', 'cmake', 'ninja', 'bazel',
     'npm', 'pnpm', 'yarn', 'bun', 'jest', 'vitest', 'mocha', 'tsc',
     'go', 'mvn', 'gradle', 'gradlew', 'dotnet', 'ctest',
 })
-TEST_COMPILE_BINARIES = HIGH_LATENCY_BINARIES | frozenset({
+CHECK_BINARIES = frozenset({
     'mypy', 'pyright', 'ruff', 'flake8', 'eslint', 'gcc', 'g++', 'clang', 'clang++',
 })
+TEST_COMPILE_BINARIES = HIGH_LATENCY_BINARIES | CHECK_BINARIES
 SEARCH_BINARIES = frozenset({'rg', 'grep', 'egrep', 'fgrep', 'find', 'fd'})
 TRIVIAL_SHELL_BINARIES = frozenset({'pwd', 'true', 'false', 'echo', 'whoami', 'date'})
 
@@ -77,6 +80,8 @@ CACHE_DIRS = frozenset({
 })
 # Non-published managed COW mounts established by AScout session.rs (publish: false)
 MANAGED_EPHEMERAL_HOME_SUBDIRS = ('.cache', '.config', '.local/state')
+
+_QUOTE_OR_SPACE_RE = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<ws>[ \t]+)""")
 
 # Regexes for Table 3 structural observation canonicalization (V_pred)
 _TEST_SYMBOL_RE = re.compile(r'\btest_[A-Za-z0-9_]{2,}\b|::([A-Za-z_][A-Za-z0-9_]{2,})\b')
@@ -103,6 +108,13 @@ class _SafeAction:
     transfer_files: tuple[str, ...] = ()
 
 
+def _normalize_shell_command(command: str) -> str:
+    stripped = command.strip()
+    if '<<' in stripped:
+        return stripped
+    return _QUOTE_OR_SPACE_RE.sub(lambda m: ' ' if m.group('ws') else m.group(0), stripped)
+
+
 def _canonical_arguments(arguments: Any) -> str | None:
     if isinstance(arguments, str):
         try:
@@ -113,7 +125,7 @@ def _canonical_arguments(arguments: Any) -> str | None:
         return None
     data = dict(arguments)
     if 'command' in data and isinstance(data['command'], str):
-        data['command'] = ' '.join(data['command'].split())
+        data['command'] = _normalize_shell_command(data['command'])
     return json.dumps(data, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
 
 
@@ -199,6 +211,7 @@ def _extract_obs_signature(cmd_class: str, text: str, is_error: bool) -> dict[st
         or 'no matches found' in lower
     )
     sig: dict[str, Any] = {
+        'schema_version': WRAPPER_SCHEMA_VERSION,
         'cmd_class': cmd_class,
         'is_error': bool(is_error),
         'is_empty': is_empty,
@@ -235,6 +248,12 @@ def _extract_obs_signature(cmd_class: str, text: str, is_error: bool) -> dict[st
 
 def _signatures_consistent(pred_sig: Mapping[str, Any], actual_sig: Mapping[str, Any]) -> bool:
     """Compare predicted vs actual canonical observation signatures (TomasuLLM §3.7 & Table 3)."""
+    if (
+        'schema_version' in pred_sig
+        and 'schema_version' in actual_sig
+        and pred_sig['schema_version'] != actual_sig['schema_version']
+    ):
+        return False
     if bool(pred_sig.get('is_error')) != bool(actual_sig.get('is_error')):
         return False
 
@@ -258,8 +277,14 @@ def _signatures_consistent(pred_sig: Mapping[str, Any], actual_sig: Mapping[str,
         else:
             pred_files = set(pred_sig.get('source_files') or ())
             actual_files = set(actual_sig.get('source_files') or ())
-            if pred_files and actual_files and pred_files.isdisjoint(actual_files):
-                return False
+            if pred_files and actual_files:
+                if pred_files.isdisjoint(actual_files):
+                    return False
+            else:
+                pred_errs = set(pred_sig.get('error_codes') or ())
+                actual_errs = set(actual_sig.get('error_codes') or ())
+                if pred_errs and actual_errs and pred_errs.isdisjoint(actual_errs):
+                    return False
 
     return True
 
@@ -288,6 +313,32 @@ def _has_inflight_write_producer(authority_active_tools: Sequence[ap.ToolRecord]
     return False
 
 
+def _bash_prior_weight(cmd: str) -> float:
+    best = 0.0
+    for seg in bash_commands(cmd):
+        if not seg:
+            continue
+        base = seg[0].rsplit('/', 1)[-1]
+        head = [w.rsplit('/', 1)[-1] for w in seg[:4]]
+        if (
+            base in HIGH_LATENCY_BINARIES
+            or any(w in HIGH_LATENCY_BINARIES for w in head)
+            or (base in ('python', 'python3') and any(w in ('pytest', 'unittest') for w in head))
+        ):
+            best = max(best, 30.0)
+        elif (
+            base in SEARCH_BINARIES
+            or (base == 'git' and len(seg) > 1 and seg[1] == 'grep')
+            or base in TRIVIAL_SHELL_BINARIES
+        ):
+            best = max(best, 1.0)
+        elif base in CHECK_BINARIES or (base in ('python', 'python3') and any(w in ('mypy', 'compileall') for w in head)):
+            best = max(best, 3.0)
+        else:
+            best = max(best, 5.0)
+    return best if best > 0.0 else 5.0
+
+
 def _estimate_weight(
     tool_name: str | None,
     arguments: Mapping[str, Any] | None,
@@ -300,17 +351,7 @@ def _estimate_weight(
 
     prior = 1.0
     if tool_name == 'bash':
-        prior = 5.0
-        if isinstance(cmd, str):
-            words = shell_words(cmd)
-            if words:
-                base = words[0].rsplit('/', 1)[-1]
-                if base in HIGH_LATENCY_BINARIES or any(
-                    w.rsplit('/', 1)[-1] in HIGH_LATENCY_BINARIES
-                    for seg in bash_commands(cmd)
-                    for w in seg[:2]
-                ):
-                    prior = 30.0
+        prior = _bash_prior_weight(cmd) if isinstance(cmd, str) and cmd.strip() else 5.0
     elif tool_name == 'model_inference':
         prior = 8.0
 
@@ -335,10 +376,14 @@ def select_weighted(
 
     def sort_key(idx_item: tuple[int, ap.PendingChance]) -> tuple[int, float, int]:
         idx, item = idx_item
-        kind_name = item.name or item.action_kind
-        weight = _estimate_weight(kind_name, None, tool_latency)
-        if item.rule_name == TOOL_RUNAHEAD:
-            weight = max(weight, 15.0)
+        kind_name = (
+            getattr(item, 'tool_name', None)
+            or item.name
+            or item.action_kind
+            or ('bash' if item.rule_name == TOOL_RUNAHEAD else item.speculation_kind)
+        )
+        args = getattr(item, 'arguments', None)
+        weight = _estimate_weight(kind_name, args, tool_latency)
         return (item.assumption_depth, -weight, idx)
 
     ranked = sorted(enumerate(pending_chances), key=sort_key)
@@ -430,7 +475,7 @@ def admit_model_draft(
             return ap.Admit.recheck(sniff_delay_ms)
         return True
 
-    if any(t in ('edit', 'write') for t in in_flight_inference.tool_names):
+    if any(t not in SPECULATABLE_TOOLS for t in in_flight_inference.tool_names):
         return False
 
     content_len = in_flight_inference.output_chars
@@ -580,7 +625,11 @@ def _draft_observation(
         f'Command `{command[:120]}` succeeded (exit code 0). '
         'Continue with the next inspection or verification steps without rerunning this command.'
     )
-    fallback_sig = {'cmd_class': cmd_class, 'is_error': False}
+    fallback_sig = {
+        'schema_version': WRAPPER_SCHEMA_VERSION,
+        'cmd_class': cmd_class,
+        'is_error': False,
+    }
     return ap.ToolOutput(text=fallback_text, is_error=False), fallback_sig, 'heuristic_fallback'
 
 
@@ -600,7 +649,7 @@ def predict_tool_runahead(
     max_depth = max(1, int(policy_config.get('chain_depth', 3)))
     if branch.assumption_depth >= max_depth:
         return ap.Abstain('chain_depth_exhausted')
-    if branch.assumption_depth == 0 and _has_inflight_write_producer(authority_active_tools):
+    if _has_inflight_write_producer(authority_active_tools):
         return ap.Abstain('in_flight_write_producer')
 
     for cand in active_branches:
@@ -609,7 +658,10 @@ def predict_tool_runahead(
         if (
             not cand.yielded
             and prov.get('label') == TOOL_RUNAHEAD
-            and extra.get('parent_operation_id') == chance.operation_id
+            and (
+                (chance.operation_id and extra.get('parent_operation_id') == chance.operation_id)
+                or (chance.chance_id and extra.get('parent_chance_id') == chance.chance_id)
+            )
         ):
             return ap.Abstain('operation_runahead_in_flight')
 
@@ -636,6 +688,7 @@ def predict_tool_runahead(
                     'pred_signature': pred_sig,
                     'obs_source': obs_source,
                     'dispatch_weight': weight,
+                    'parent_chance_id': chance.chance_id,
                     'parent_operation_id': chance.operation_id,
                 },
             ),
@@ -656,8 +709,8 @@ def predict_model_action(
         return ap.Abstain('not_authority_or_no_cow')
     if _has_inflight_write_producer(authority_active_tools):
         return ap.Abstain('in_flight_write_producer')
-    if in_flight_inference is not None and any(t in ('edit', 'write') for t in in_flight_inference.tool_names):
-        return ap.Abstain('authority_streaming_edit_barrier')
+    if in_flight_inference is not None and any(t not in SPECULATABLE_TOOLS for t in in_flight_inference.tool_names):
+        return ap.Abstain('authority_streaming_barrier_tool')
 
     depth = max(1, int(policy_config.get('chain_depth', 3)))
     max_hint_chars = max(80, int(policy_config.get('max_hint_chars', 600)))
@@ -711,6 +764,8 @@ def effect_runahead(effect: ap.EffectAction) -> ap.Effect:
 
 
 def _observation_usable(entry: ap.ToolRecord) -> bool:
+    if entry.tool_name not in SPECULATABLE_TOOLS:
+        return False
     if entry.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
         return False
     result = entry.result
@@ -718,8 +773,18 @@ def _observation_usable(entry: ap.ToolRecord) -> bool:
         return False
     if result.get('simulated') is True or result.get('truncated') is True:
         return False
+    if 'schema_version' in result and result.get('schema_version') != WRAPPER_SCHEMA_VERSION:
+        return False
+    evidence = entry.evidence if isinstance(entry.evidence, Mapping) else {}
+    if 'schema_version' in evidence and evidence.get('schema_version') != WRAPPER_SCHEMA_VERSION:
+        return False
     has_error_key = 'is_error' in result or 'isError' in result
-    if not has_error_key or result.get('content', result.get('payload')) is None:
+    content = result.get('content', result.get('payload'))
+    if not has_error_key or content is None:
+        return False
+    if not isinstance(content, str) and not (
+        isinstance(content, list) and all(isinstance(part, Mapping) for part in content)
+    ):
         return False
     is_err = bool(result.get('is_error', result.get('isError', False)))
     code = entry.exit_code
@@ -770,6 +835,19 @@ def _inside_managed_mounts(path: str, workspace: str) -> bool:
     return _inside_workspace(path, workspace) or _is_ephemeral_mount_path(path)
 
 
+def _has_valid_read_tracking(
+    entry: ap.ToolRecord,
+    rec_read: ap.ActionReadRecord | None,
+) -> bool:
+    if rec_read is not None:
+        return not rec_read.truncated
+    evidence = entry.evidence if isinstance(entry.evidence, Mapping) else {}
+    ev_reads = evidence.get('action_reads')
+    if isinstance(ev_reads, Mapping):
+        return ev_reads.get('truncated') is False
+    return False
+
+
 def _classify_effect_and_writes(
     entry: ap.ToolRecord,
     writes_by_action: Mapping[str, ap.ActionWriteRecord],
@@ -779,7 +857,7 @@ def _classify_effect_and_writes(
     conflicted_action_ids: set[str],
 ) -> tuple[str, set[str]]:
     """Classify action effect into ('unsafe' | 'read' | 'cache' | 'deferrable_write', non_cache_writes)."""
-    if entry.tool_name in ('edit', 'write'):
+    if entry.tool_name not in SPECULATABLE_TOOLS:
         return 'unsafe', set()
     if entry.action_id in conflicted_action_ids:
         return 'unsafe', set()
@@ -831,6 +909,9 @@ def _classify_effect_and_writes(
                 published_candidates.extend(epaths)
         else:
             return 'unsafe', set()
+
+    if entry.tool_name == 'bash' and not has_write_tracking:
+        return 'unsafe', set()
 
     if not paths:
         return 'read', set()
@@ -901,9 +982,11 @@ def _safe_actions(
             dep in poisoned_actions for dep in action_freshness.raw_deps_for(aid)
         )
 
-        is_fresh = not action_freshness.available or action_freshness.is_fresh(aid)
+        is_fresh = action_freshness.available and action_freshness.is_fresh(aid)
+        reads_usable = _has_valid_read_tracking(entry, rec_read)
         is_valid = (
             is_fresh
+            and reads_usable
             and not reads_poisoned
             and _observation_usable(entry)
             and effect_kind in ('read', 'cache', 'deferrable_write')
@@ -920,8 +1003,6 @@ def _safe_actions(
         if unconsumed_writers:
             prereqs.update(dep for dep in action_freshness.raw_deps_for(aid) if dep in unconsumed_writers)
             prereqs.update(dep for dep in action_freshness.waw_deps_for(aid) if dep in unconsumed_writers)
-            if rec_read is None or rec_read.truncated:
-                prereqs.update(unconsumed_writers)
 
         safe_out.append(
             _SafeAction(
@@ -1041,7 +1122,10 @@ def match_runahead(
 ) -> ap.Match:
     outcome = (evidence or {}).get('outcome', authority_outcome) if isinstance(evidence, Mapping) else authority_outcome
     auth_cmd = str(authority.arguments.get('command') or '')
-    v_pred = _evaluate_v_pred(proposal, outcome, auth_cmd)
+    is_cross_boundary_model = candidate.yielded or (
+        isinstance(outcome, Mapping) and 'model_action_id' in outcome
+    )
+    v_pred = None if is_cross_boundary_model else _evaluate_v_pred(proposal, outcome, auth_cmd)
     safe = _safe_actions(
         candidate_results,
         candidate,
@@ -1053,19 +1137,10 @@ def match_runahead(
         workspace,
     )
 
-    label = proposal.label
     if not candidate.tool_reuse_eligible:
         pairs: list[dict[str, Any]] = []
-    elif candidate.yielded or label == TOOL_RUNAHEAD:
-        pairs = _available_reuse(authority.tool_calls, authority.claimed_targets, safe)
     else:
-        prefix = []
-        for call, guess in zip(authority.tool_calls, candidate.tool_calls):
-            key = _call_key(call.get('name'), call.get('arguments'))
-            if key is None or key != _call_key(guess.get('name'), guess.get('arguments')):
-                break
-            prefix.append(call)
-        pairs = _available_reuse(prefix, authority.claimed_targets, safe)
+        pairs = _available_reuse(authority.tool_calls, authority.claimed_targets, safe)
 
     safe_by_id = {item.record.action_id: item for item in safe}
     valid_pairs: list[dict[str, Any]] = []
@@ -1112,7 +1187,22 @@ def match_runahead(
             if item.prereqs
         },
     }
-    return ap.Match.incompatible(
+
+    consumed = set(candidate.reused_source_actions) | set(candidate.yielded_action_ids)
+    unconsumed_total = sum(
+        1 for e in candidate_results
+        if e.kind == 'tool_execution' and e.action_id and e.action_id not in consumed
+    )
+    nested_promotable = (
+        not candidate.yielded
+        and not candidate.reattached
+        and candidate.branch.assumption_depth >= 2
+        and candidate.full_acceptance_eligible
+        and v_pred is True
+        and len(safe) == unconsumed_total
+    )
+    match_ctor = ap.Match.compatible if nested_promotable else ap.Match.incompatible
+    return match_ctor(
         details,
         reusable_tools=reusable_tools,
         salvageable_results=salvageable_results,
@@ -1133,6 +1223,23 @@ def _dispose_one(
     conflicted_ids = {
         aid for aid, writers in entry.action_writer_conflicts.items() if writers
     }
+
+    pw = getattr(entry, 'deferred_fork_post_writes', None)
+    if isinstance(pw, Mapping):
+        pw_ok = bool(pw.get('complete')) and bool(pw.get('empty'))
+    elif pw is not None:
+        pw_ok = bool(getattr(pw, 'complete', False)) and bool(getattr(pw, 'empty', False))
+    else:
+        pw_ok = True
+
+    if (
+        entry.match.premise_compatible
+        and not entry.yielded
+        and cand.full_acceptance_eligible
+        and not conflicted_ids
+        and pw_ok
+    ):
+        return ap.Promote()
 
     pairs: list[ap.ToolReuse] = []
     delivered: list[ap.DeliveredResult] = []
