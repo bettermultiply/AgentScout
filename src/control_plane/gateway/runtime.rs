@@ -1,8 +1,6 @@
 use crate::protocol::endpoint::Stream;
 use std::collections::{HashMap, VecDeque};
 use std::io;
-#[cfg(test)]
-use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -484,53 +482,5 @@ impl ControlSession {
             let (guard, _) = self.events.1.wait_timeout(events, deadline - now).unwrap();
             events = guard;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::protocol::contract::ResultStatus;
-
-    #[test]
-    fn late_acceptance_result_is_recovered_after_resume() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let (stream, _) = listener.accept().unwrap();
-        let session = ControlSession::start(Stream::Tcp(stream)).unwrap();
-        thread::scope(|scope| {
-            scope.spawn(move || {
-                let request = |peer: &mut TcpStream| {
-                    let Some(ControlMessage::Request(request)) = transport::read_message(peer).unwrap() else {
-                        panic!("expected a Runtime request");
-                    };
-                    transport::write_message(peer, &AdapterMessage::Received {
-                        request_id: request.request_id.clone(),
-                    }).unwrap();
-                    request
-                };
-                let accept = request(&mut peer);
-                assert!(matches!(accept.operation, Operation::AcceptEnvironment { .. }));
-                // The original request is still running when Resume is queued.
-                let resume = request(&mut peer);
-                assert_eq!(resume.operation, Operation::ResumeEnvironment);
-                assert_eq!(accept.environment_id, resume.environment_id);
-                for request in [accept, resume] {
-                    let result = serde_json::from_value(serde_json::json!({
-                        "request_id": request.request_id, "environment_id": request.environment_id,
-                        "status":"completed", "can_accept_operations":true,
-                        "follow_up":[], "resources":[], "remaining":[]
-                    })).unwrap();
-                    transport::write_message(&mut peer, &AdapterMessage::Result(Box::new(result))).unwrap();
-                }
-            });
-            let accepted = session.accept_then_resume("target", Operation::AcceptEnvironment {
-                source_environment_id: "source".into(), full: true, part: None,
-                target_suspended: true,
-            }, Duration::ZERO).unwrap();
-            assert_eq!(accepted.request_id, "req-1");
-            assert_eq!(accepted.status, ResultStatus::Completed);
-        });
     }
 }

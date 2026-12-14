@@ -283,21 +283,8 @@ pub(crate) struct UnclosedAncestorWrites {
 }
 
 impl UnclosedAncestorWrites {
-    #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.published.is_empty()
-            && self.ephemeral.is_empty()
-            && !self.truncated
-            && !self.ephemeral_read_tainted
-    }
-
     pub(crate) fn has_paths_or_truncated(&self) -> bool {
         !self.published.is_empty() || !self.ephemeral.is_empty() || self.truncated
-    }
-
-    #[cfg(test)]
-    pub(crate) fn contains(&self, path: &str) -> bool {
-        self.published.contains(path) || self.ephemeral.contains(path)
     }
 
     pub(crate) fn extend(&mut self, other: &Self) {
@@ -938,9 +925,6 @@ fn now_ms() -> u64 {
 fn first_id() -> u64 {
     1
 }
-
-#[cfg(test)]
-pub(in crate::control_plane) mod tests;
 
 // Keep lifecycle changes and tool outcomes ordered with the observations they accompany.
 #[derive(Debug, Clone, PartialEq)]

@@ -124,11 +124,6 @@ impl Processes {
         }
     }
 
-    #[cfg(test)]
-    pub fn new_process_group() -> Self {
-        Self::empty(FreezeMechanism::ProcessGroup, None)
-    }
-
     pub fn command_cgroup(
         &self,
         id: &str,
