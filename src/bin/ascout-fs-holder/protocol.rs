@@ -326,10 +326,11 @@ impl Holder {
             "read_file" | "list_directory" => {
                 let path = Path::new(request["bound_cwd"].as_str().unwrap_or("/"))
                     .join(string(&request, "path")?);
+                let record_reads = request["_record_reads"] == true;
                 if op == "read_file" {
-                    self.read_file(socket, &request, &path)
+                    self.read_file(socket, &request, &path, record_reads)
                 } else {
-                    self.list(socket, &path)
+                    self.list(socket, &path, record_reads)
                 }
             }
             "resolve_path" | "stat_path" | "write_file" | "replace_text" | "delete_file"
@@ -343,7 +344,7 @@ impl Holder {
         }
     }
 
-    fn list(&self, socket: &mut UnixStream, path: &Path) -> io::Result<()> {
+    fn list(&self, socket: &mut UnixStream, path: &Path, record_reads: bool) -> io::Result<()> {
         let mut entries = Vec::new();
         for entry in fs::read_dir(path)? {
             let entry = entry?;
@@ -370,13 +371,19 @@ impl Holder {
         output.rewind()?;
         send_body(
             socket,
-            json!({"value":{},"body_kind":"json_value"}),
+            with_action_read(json!({"value":{},"body_kind":"json_value"}), record_reads, path, true),
             output,
             size,
         )
     }
 
-    fn read_file(&self, socket: &mut UnixStream, request: &Value, path: &Path) -> io::Result<()> {
+    fn read_file(
+        &self,
+        socket: &mut UnixStream,
+        request: &Value,
+        path: &Path,
+        record_reads: bool,
+    ) -> io::Result<()> {
         if request.get("line_range").is_some() && request.get("byte_range").is_some() {
             return Err(invalid("byte_range and line_range are mutually exclusive"));
         }
@@ -398,7 +405,12 @@ impl Holder {
             let size = source.get_ref().metadata()?.len();
             return send_body(
                 socket,
-                json!({"value":{"representation":"binary"},"body_kind":"file_bytes"}),
+                with_action_read(
+                    json!({"value":{"representation":"binary"},"body_kind":"file_bytes"}),
+                    record_reads,
+                    path,
+                    false,
+                ),
                 source,
                 size,
             );
@@ -449,7 +461,7 @@ impl Holder {
             std::str::from_utf8(&content).map_err(|e| invalid(e.to_string()))?;
             return send_body(
                 socket,
-                range(offset, selected, !eof, truncated),
+                with_action_read(range(offset, selected, !eof, truncated), record_reads, path, false),
                 content.as_slice(),
                 content.len() as u64,
             );
@@ -469,13 +481,18 @@ impl Holder {
             let mut output = tempfile::tempfile_in(&self.spool_directory)?;
             let size = io::copy(&mut source.take(limit.unwrap()), &mut output)?;
             output.rewind()?;
-            return send_body(socket, range(offset, size, false, false), output, size);
+            return send_body(
+                socket,
+                with_action_read(range(offset, size, false, false), record_reads, path, false),
+                output,
+                size,
+            );
         }
         let available = size.saturating_sub(offset);
         let size = limit.unwrap_or(available).min(available);
         send_body(
             socket,
-            range(offset, size, size < available, false),
+            with_action_read(range(offset, size, size < available, false), record_reads, path, false),
             source,
             size,
         )
@@ -655,6 +672,27 @@ impl Holder {
 
 fn range(offset: u64, limit: u64, has_more: bool, truncated: bool) -> Value {
     json!({"value":{"actual_range":{"offset":offset,"limit":limit},"has_more":has_more,"truncated":truncated},"body_kind":"file_bytes"})
+}
+
+fn with_action_read(mut meta: Value, record_reads: bool, path: &Path, is_dir: bool) -> Value {
+    if !record_reads {
+        return meta;
+    }
+    let mut resolved = fs::canonicalize(path)
+        .ok()
+        .and_then(|p| p.into_os_string().into_string().ok());
+    if let Some(dir) = &mut resolved
+        && is_dir
+        && dir != "/"
+    {
+        dir.push('/');
+    }
+    let truncated = resolved.is_none();
+    meta["action_reads"] = json!({
+        "paths": resolved.into_iter().collect::<Vec<_>>(),
+        "truncated": truncated,
+    });
+    meta
 }
 
 fn read_proc_stat(pid: i32) -> Option<(i32, u8)> {

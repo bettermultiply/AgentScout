@@ -658,7 +658,10 @@ def predict_tool_runahead(
         if (
             not cand.yielded
             and prov.get('label') == TOOL_RUNAHEAD
-            and extra.get('parent_operation_id') == chance.operation_id
+            and (
+                (chance.operation_id and extra.get('parent_operation_id') == chance.operation_id)
+                or (chance.chance_id and extra.get('parent_chance_id') == chance.chance_id)
+            )
         ):
             return ap.Abstain('operation_runahead_in_flight')
 
@@ -685,6 +688,7 @@ def predict_tool_runahead(
                     'pred_signature': pred_sig,
                     'obs_source': obs_source,
                     'dispatch_weight': weight,
+                    'parent_chance_id': chance.chance_id,
                     'parent_operation_id': chance.operation_id,
                 },
             ),
@@ -834,10 +838,7 @@ def _inside_managed_mounts(path: str, workspace: str) -> bool:
 def _has_valid_read_tracking(
     entry: ap.ToolRecord,
     rec_read: ap.ActionReadRecord | None,
-    reads_truncated: bool,
 ) -> bool:
-    if reads_truncated:
-        return False
     if rec_read is not None:
         return not rec_read.truncated
     evidence = entry.evidence if isinstance(entry.evidence, Mapping) else {}
@@ -982,7 +983,7 @@ def _safe_actions(
         )
 
         is_fresh = action_freshness.available and action_freshness.is_fresh(aid)
-        reads_usable = _has_valid_read_tracking(entry, rec_read, action_reads.truncated)
+        reads_usable = _has_valid_read_tracking(entry, rec_read)
         is_valid = (
             is_fresh
             and reads_usable
