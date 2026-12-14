@@ -135,7 +135,7 @@ impl SpeculativeTree {
     pub fn active_candidates(&self) -> Vec<String> {
         self.branches
             .values()
-            .filter(|branch| branch.is_pending_candidate() && !branch.preempted)
+            .filter(|branch| branch.is_pending_candidate() && !Self::is_execution_stopped(branch))
             .map(|branch| branch.branch_id.clone())
             .collect()
     }
@@ -442,7 +442,7 @@ impl SpeculativeTree {
         })
     }
 
-    fn reusable_tool_source(candidate: &BranchRecord, fact: &ActionFinishedFact) -> bool {
+    pub(super) fn reusable_tool_source(candidate: &BranchRecord, fact: &ActionFinishedFact) -> bool {
         fact.action_kind == ActionKind::ToolExecution
             && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
             && fact.result.is_some()

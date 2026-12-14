@@ -870,7 +870,15 @@ items:
                 "c2": {"intent": "Salvage", "results": [{"id": "a1", "files": ["/src/a.rs"], "notification": "edited"}]}
             })
         ).is_err());
-        // Reject Yield when is_finished == true.
+        // Reject Wait when is_finished == true; Yield is allowed to preserve stopped branch state.
+        assert!(super::validate_result(
+            Decision::Dispose,
+            &dispose_data,
+            &json!({
+                "c1": {"intent": "Promote"},
+                "c2": {"intent": "Wait"}
+            })
+        ).is_err());
         assert!(super::validate_result(
             Decision::Dispose,
             &dispose_data,
@@ -878,7 +886,7 @@ items:
                 "c1": {"intent": "Promote"},
                 "c2": {"intent": "Yield"}
             })
-        ).is_err());
+        ).is_ok());
         // Accept Promote + notification-only sibling Salvage with explicit files: [].
         assert!(super::validate_result(
             Decision::Dispose,

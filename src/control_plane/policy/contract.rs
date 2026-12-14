@@ -526,10 +526,9 @@ fn validate_entry_against_match_and_lifecycle(
         DispositionOutput::Salvage { results, reuse_tool_result, model_output } => {
             validate_partial_against_ceiling(true, results, reuse_tool_result.as_deref(), model_output.as_ref(), model_eligible, &match_out, entry, pw_flags)?;
         }
-        DispositionOutput::Yield { results, reuse_tool_result } if !is_finished => {
+        DispositionOutput::Yield { results, reuse_tool_result } => {
             validate_partial_against_ceiling(false, results, reuse_tool_result.as_deref(), None, false, &match_out, entry, pw_flags)?;
         }
-        DispositionOutput::Yield { .. } => return Err(()),
     }
     Ok(())
 }
@@ -816,7 +815,7 @@ print(json.dumps({'enums': enums, 'fixtures': fixtures}))
     fn monotonic_downgrade_and_is_finished_orthogonality_enforced() {
         use serde_json::json;
 
-        // 1. is_finished == true strictly rejects Wait and Yield.
+        // 1. is_finished == true strictly rejects Wait, while Yield preserves stopped branch state.
         let finished_cand = json!({
             "parent_branch_id": "auth",
             "candidates": [{
@@ -833,7 +832,7 @@ print(json.dumps({'enums': enums, 'fixtures': fixtures}))
             }]
         });
         assert!(validate_cohort_dispose(&finished_cand, &json!({"b1": {"intent": "Wait"}})).is_err());
-        assert!(validate_cohort_dispose(&finished_cand, &json!({"b1": {"intent": "Yield"}})).is_err());
+        assert!(validate_cohort_dispose(&finished_cand, &json!({"b1": {"intent": "Yield"}})).is_ok());
         assert!(validate_cohort_dispose(&finished_cand, &json!({"b1": {"intent": "Promote"}})).is_ok());
 
         // 2. match >= rule.dispose ceiling enforcement (files: [], explicit files subset, reusable_tools, model_output_eligible).

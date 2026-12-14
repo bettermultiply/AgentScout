@@ -78,7 +78,7 @@ control plane 可将完整候选子树（允许含活跃 descendants）标记为
 Accept 在同一 Chance 至多选出一个胜者，目标为其直接父分支，分为两种模式：
 
 - **Full（`Promote`）**：将候选相对分叉基线的增量覆盖合入父分支，保留未受影响的父分支改动，由候选接管后续执行。Agent 在沙箱外时，Pi 沿用候选的 Branch、session 和独立后代；在飞模型推理不必结束即可接管。Runtime 仍须协调文件写入和环境交接；若旧父分支关键进展无法保留，则拒绝 Full。
-- **Part（`Yield` / `Salvage`）**：保留父分支原 Branch 与 session，按候选动作 ID 移交结果、关联文件和可复用的工具结果。文件经过冲突与新鲜度检查；Pi 优先追加原生消息，仅在没有可用原生消息时写入通知。`Yield` 不选赢家，保留尚有后续工作的候选并记住已交付的动作 ID。`Salvage` 清理候选及其后代；同一父分支结算批次内由控制面统一保证 Single-Winner（`Promote`）、Single-Writer 与 WAW/RAW 文件冲突剥离以及 `target_action_id` 工具复用唯一性，无物理冲突的显式 `files: []` 纯通知 `Salvage` 可与胜者并存投递。
+- **Part（`Yield` / `Salvage`）**：保留父分支原 Branch 与 session，按候选动作 ID 移交结果、关联文件和可复用的工具结果。文件经过冲突与新鲜度检查；Pi 优先追加原生消息，仅在没有可用原生消息时写入通知。`Yield` 不选赢家，从候选提取部分内容（或空交付）并**维持候选当前执行状态**：仍在运行的候选继续后台推进，已停止（如命中 `ExtentReached` / `EffectGate` 或 turn 结束）但仍持有未消费可复用工具结果的候选保持停止状态等待后续轮次消费（不再占用活跃并发名额），已交付的动作 ID 不会重复投递。`Salvage` 清理候选及其后代；同一父分支结算批次内由控制面统一保证 Single-Winner（`Promote`）、Single-Writer 与 WAW/RAW 文件冲突剥离以及 `target_action_id` 工具复用唯一性，无物理冲突的显式 `files: []` 纯通知 `Salvage` 可与胜者并存投递。
 
 直接父级仍为投机分支时，Full 继承父级外层依赖，Part 让原父级继续承担外层依赖；仅当外层确认后，结果和受管效果才向外层释放。
 

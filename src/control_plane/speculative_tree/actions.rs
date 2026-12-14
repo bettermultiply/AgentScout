@@ -193,7 +193,7 @@ pub(super) struct CachedMatch {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum DeferredValidation {
     Match(Option<ValidationVersions>),
-    Yield { status: BranchStatus, turn_active: bool, result_count: usize, #[serde(default)] keep_for_tool_reuse: bool },
+    Yield { status: BranchStatus, turn_active: bool, result_count: usize },
 }
 
 impl SpeculativeTree {
@@ -302,14 +302,12 @@ impl SpeculativeTree {
             status: branch.status,
             turn_active: branch.execution_state.turn_active,
             result_count,
-            keep_for_tool_reuse: matches!(branch.deferred_validation,
-                Some(DeferredValidation::Yield { keep_for_tool_reuse: true, .. })),
         }
     }
 
-    pub(super) fn yield_candidate_stopped(&self, branch: &BranchRecord) -> bool {
+    pub(crate) fn is_execution_stopped(branch: &BranchRecord) -> bool {
         branch.preempted
-            || !branch.execution_state.turn_active
+            || (branch.status == BranchStatus::Finished && !branch.execution_state.turn_active)
             || matches!(
                 branch.status,
                 BranchStatus::Blocked(
@@ -320,6 +318,10 @@ impl SpeculativeTree {
             )
     }
 
+    pub(super) fn yield_candidate_stopped(&self, branch: &BranchRecord) -> bool {
+        Self::is_execution_stopped(branch) || !branch.execution_state.turn_active
+    }
+
     fn candidate_execution_retired(&self, branch: &BranchRecord) -> bool {
         self.yield_candidate_stopped(branch)
             && branch.yield_boundary_results.as_ref().is_none_or(|ids| {
@@ -328,6 +330,13 @@ impl SpeculativeTree {
                         || ids.contains(&fact.action_id)
                 })
             })
+    }
+
+    pub(crate) fn has_reusable_tool_assets(&self, branch: &BranchRecord) -> bool {
+        branch
+            .action_facts
+            .values()
+            .any(|fact| Self::reusable_tool_source(branch, fact))
     }
 
     pub(crate) fn is_candidate_finished(&self, branch: &BranchRecord) -> bool {
@@ -1748,8 +1757,10 @@ impl SpeculativeTree {
                 record["part"] = part.ledger("Yield");
                 actions.records.push(record);
             }
-            let keep_for_tool_reuse = cross_boundary && part.results.is_empty() && !self.task_finishing();
-            if (stopped || self.task_finishing()) && !keep_for_tool_reuse {
+            let keep_stopped_assets = !self.task_finishing()
+                && !self.branches[&candidate].preempted
+                && self.has_reusable_tool_assets(&self.branches[&candidate]);
+            if self.task_finishing() || (stopped && !keep_stopped_assets) {
                 self.discard_candidate_and_release(
                     &candidate,
                     DiscardedReason::MatchRejected,
@@ -1757,12 +1768,7 @@ impl SpeculativeTree {
                     actions,
                 )?;
             } else {
-                let mut snapshot = self.yield_validation_snapshot(&candidate);
-                if keep_for_tool_reuse
-                    && let DeferredValidation::Yield { keep_for_tool_reuse, .. } = &mut snapshot
-                {
-                    *keep_for_tool_reuse = true;
-                }
+                let snapshot = self.yield_validation_snapshot(&candidate);
                 self.branches.get_mut(&candidate).unwrap().deferred_validation = Some(snapshot);
             }
             return Ok(());
@@ -2493,21 +2499,15 @@ impl SpeculativeTree {
                     }
                     continue;
                 }
-                if !self.task_finishing()
-                    && !branch.preempted
-                    && self.yield_candidate_stopped(branch)
-                    && matches!(branch.deferred_validation, Some(DeferredValidation::Yield { keep_for_tool_reuse: true, .. }))
-                    && !self.yield_pending(&candidate)
-                {
-                    continue;
-                }
                 let parent_in_flight = self
                     .chance_parent(branch)
                     .is_some_and(|parent| self.parent_is_in_flight(parent));
                 if branch.yielded
                     && !branch.preempted
                     && !parent_in_flight
-                    && (self.task_finishing() || self.yield_candidate_stopped(branch))
+                    && (self.task_finishing()
+                        || (self.yield_candidate_stopped(branch)
+                            && !self.has_reusable_tool_assets(branch)))
                     && !self.yield_pending(&candidate)
                 {
                     self.discard_candidate_and_release(
