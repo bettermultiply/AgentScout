@@ -1159,7 +1159,7 @@ def _dispose_one(
         return ap.Discard()
 
     active_safe = [aid for aid in safe_ids if aid not in conflicted_ids]
-    if (not entry.yielded or cand.tool_reuse_eligible) and (active_safe or cand.active_tools):
+    if (not entry.yielded or (not entry.is_finished and cand.tool_reuse_eligible)) and (active_safe or cand.active_tools):
         return ap.Yield()
 
     if policy_config.get('partial_acceptance'):
