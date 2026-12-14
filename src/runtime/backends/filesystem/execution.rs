@@ -406,7 +406,7 @@ impl FilesystemBackend {
                 let relative = workspace.strip_prefix(&mount.target).ok()?;
                 mount.base.as_ref().map(|base| base.join(relative))
             });
-            let watch_scope = if watcher.is_some() || (bpf.is_some() && record) {
+            let watch_scope = if watcher.is_some() || (bpf.is_some() && (record || record_reads)) {
                 environment
                     .managed_mounts()?
                     .into_iter()

@@ -308,6 +308,12 @@ struct RunningCommand {
     scopes: Vec<(PathBuf, PathBuf)>,
 }
 impl RunningCommand {
+    fn in_scope(&self, event: &ringbuf::Event) -> bool {
+        match event.path() {
+            Some(path) => self.scopes.iter().any(|(_, target)| path.starts_with(target)),
+            None => !self.scopes.is_empty(),
+        }
+    }
     fn kill(&mut self) {
         if !self.killed {
             self.killed = cgroup::kill(&self.path).is_ok();
@@ -374,6 +380,11 @@ impl Active {
                         }
                         ringbuf::EVT_FILE_READ | ringbuf::EVT_DIR_READ => {
                             if command.record_reads {
+                                command.reads.record(event);
+                            }
+                        }
+                        ringbuf::EVT_PATH_MISS => {
+                            if command.record_reads && command.in_scope(&event) {
                                 command.reads.record(event);
                             }
                         }

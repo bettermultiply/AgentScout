@@ -12,7 +12,7 @@ unsafe extern "C" {
     fn bpf_object__load(object: *mut c_void) -> c_int;
     fn bpf_object__close(object: *mut c_void);
     fn bpf_object__next_program(object: *const c_void, previous: *mut c_void) -> *mut c_void;
-    fn bpf_program__attach_lsm(program: *const c_void) -> *mut c_void;
+    fn bpf_program__attach(program: *const c_void) -> *mut c_void;
     fn bpf_program__attach_cgroup(program: *const c_void, cgroup_fd: c_int) -> *mut c_void;
     fn bpf_map_lookup_and_delete_elem(fd: c_int, key: *const c_void, value: *mut c_void) -> c_int;
     fn bpf_link__destroy(link: *mut c_void) -> c_int;
@@ -73,8 +73,8 @@ impl Lsm {
         Ok(())
     }
     pub fn attach() -> io::Result<Self> {
-        Self::attach_programs(super::LSM_OBJECT, 18, |program| unsafe {
-            bpf_program__attach_lsm(program)
+        Self::attach_programs(super::LSM_OBJECT, 20, |program| unsafe {
+            bpf_program__attach(program)
         })
     }
 

@@ -5,10 +5,14 @@
 #include <bpf/bpf_tracing.h>
 
 #define CORE __attribute__((preserve_access_index))
+#define ENOENT 2
 #define EACCES 13
+#define ENOTDIR 20
 #define EINVAL 22
 #define SIGKILL 9
+#define AT_FDCWD -100
 #define MAX_MOUNTS 32
+#define MAX_PATH_DEPTH 32
 #define PATH_BYTES 512
 // Internal file mode from Linux include/linux/fs.h, not a userspace open flag.
 #define FMODE_BACKING (1U << 24)
@@ -36,10 +40,13 @@
 #define ATTR_TIMES_SET (1U << 16)
 #define ATTR_TOUCH     (1U << 17)
 
-struct vfsmount {} CORE;
+struct dentry;
+struct vfsmount { struct dentry *mnt_root; } CORE;
 struct mnt_namespace;
 struct mount {
     struct vfsmount mnt;
+    struct mount *mnt_parent;
+    struct dentry *mnt_mountpoint;
     int mnt_id;
     __u64 mnt_id_unique;
     struct mnt_namespace *mnt_ns;
@@ -47,15 +54,24 @@ struct mount {
 struct qstr { const unsigned char *name; unsigned int len; } CORE;
 struct super_block { unsigned long s_magic; } CORE;
 struct inode { struct super_block *i_sb; unsigned short i_mode; unsigned int i_rdev; unsigned long i_ino; } CORE;
-struct dentry { struct qstr d_name; struct inode *d_inode; } CORE;
+struct dentry { struct dentry *d_parent; struct qstr d_name; struct inode *d_inode; } CORE;
 struct path { struct vfsmount *mnt; struct dentry *dentry; } CORE;
 struct file { struct path f_path; unsigned int f_flags, f_mode; } CORE;
+struct filename { const char *name; } CORE;
+struct open_flags;
+struct fs_struct { struct path root, pwd; } CORE;
+struct fdtable { unsigned int max_fds; struct file **fd; } CORE;
+struct files_struct { struct fdtable *fdt; } CORE;
 struct linux_binprm;
 struct mnt_idmap;
 struct iattr { unsigned int ia_valid; } CORE;
 struct inode;
 struct cred;
-struct task_struct { const struct cred *cred, *real_cred; } CORE;
+struct task_struct {
+    const struct cred *cred, *real_cred;
+    struct fs_struct *fs;
+    struct files_struct *files;
+} CORE;
 
 struct policy { __u64 epoch; __u32 fs_write_mode, pad; __u64 mounts[MAX_MOUNTS]; };
 struct cached_path {
@@ -72,6 +88,8 @@ struct path_scratch {
     struct event event;
     // The verifier bounds the variable leaf offset and helper size separately.
     char leaf_slack[PATH_BYTES];
+    char rev[PATH_BYTES];
+    char rev_slack[PATH_BYTES];
 };
 struct cmd_state {
     __u32 slot, record_writes, record_reads, wrote, deny_killed, dropped, reads_dropped, outside_denied;
@@ -80,6 +98,7 @@ struct cmd_state {
 struct inode_dedup_key { __u64 cgroup_id, mnt_id, ino; };
 struct inode_epoch_key { __u64 cgroup_id, ino; };
 struct dentry_create_key { __u64 cgroup_id, dentry_ptr; };
+struct miss_dedup_key { __u64 cgroup_id, hash; };
 
 enum {
     EVT_DENY_KILL = 1,
@@ -89,6 +108,7 @@ enum {
     EVT_FILE_READ,
     EVT_DIR_READ,
     EVT_FILE_CREATE,
+    EVT_PATH_MISS,
 };
 enum { BLOCK = 2, DENY = 3 };
 enum { MOUNT_CHECK_NONE, MOUNT_CHECK_PATH, MOUNT_CHECK_BACKING };
@@ -126,6 +146,12 @@ struct {
     __type(key, struct inode_dedup_key);
     __type(value, __u8);
 } read_dedup_map SEC(".maps");
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(max_entries, 65536);
+    __type(key, struct miss_dedup_key);
+    __type(value, __u8);
+} miss_dedup_map SEC(".maps");
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
     __uint(max_entries, 65536);
@@ -708,4 +734,249 @@ HOOK(bprm_check_security, struct linux_binprm *bprm, int ret)
     struct cmd_state *cmd = bpf_map_lookup_elem(&cmd_state_map, &id);
     return cmd && cmd->deny_killed ? kill_denied() : 0;
 }
+
+struct resolved_path {
+    struct mount *mnt;
+    struct dentry *dentry;
+};
+
+static __always_inline struct mount *vfsmount_to_mount(struct vfsmount *mnt)
+{
+    if (!mnt)
+        return NULL;
+    return (void *)((char *)mnt - bpf_core_field_offset(struct mount, mnt));
+}
+
+static __always_inline __u64 mount_unique_id(struct mount *mount)
+{
+    if (!mount)
+        return 0;
+    if (bpf_core_field_exists(struct mount, mnt_id_unique))
+        return BPF_CORE_READ(mount, mnt_id_unique);
+    return (__u32)BPF_CORE_READ(mount, mnt_id);
+}
+
+static __always_inline int resolve_dfd_path(struct task_struct *task, int dfd,
+                                            struct resolved_path *out,
+                                            struct resolved_path *fs_root)
+{
+    struct fs_struct *fs = BPF_CORE_READ(task, fs);
+    if (!fs)
+        return -1;
+    fs_root->mnt = vfsmount_to_mount(BPF_CORE_READ(fs, root.mnt));
+    fs_root->dentry = BPF_CORE_READ(fs, root.dentry);
+    if (dfd == AT_FDCWD) {
+        out->mnt = vfsmount_to_mount(BPF_CORE_READ(fs, pwd.mnt));
+        out->dentry = BPF_CORE_READ(fs, pwd.dentry);
+        return (out->mnt && out->dentry) ? 0 : -1;
+    }
+    if (dfd < 0)
+        return -1;
+    struct files_struct *files = BPF_CORE_READ(task, files);
+    struct fdtable *fdt = files ? BPF_CORE_READ(files, fdt) : NULL;
+    if (!fdt)
+        return -1;
+    unsigned int max_fds = BPF_CORE_READ(fdt, max_fds);
+    if ((unsigned int)dfd >= max_fds)
+        return -1;
+    struct file **fd_array = BPF_CORE_READ(fdt, fd);
+    if (!fd_array)
+        return -1;
+    struct file *f = NULL;
+    if (bpf_probe_read_kernel(&f, sizeof(f), fd_array + (unsigned int)dfd) || !f)
+        return -1;
+    out->mnt = vfsmount_to_mount(BPF_CORE_READ(f, f_path.mnt));
+    out->dentry = BPF_CORE_READ(f, f_path.dentry);
+    return (out->mnt && out->dentry) ? 0 : -1;
+}
+
+static __always_inline int build_relative_miss_path(const struct resolved_path *base,
+                                                    const struct resolved_path *fs_root,
+                                                    struct path_scratch *scratch,
+                                                    __u32 rel_len)
+{
+    if (rel_len == 0 || rel_len >= PATH_BYTES)
+        return -1;
+    struct dentry *d = base->dentry;
+    struct mount *mnt = base->mnt;
+    struct dentry *root_d = fs_root->dentry;
+    struct mount *root_mnt = fs_root->mnt;
+    if (!d || !mnt)
+        return -1;
+    struct dentry *mnt_root = BPF_CORE_READ(mnt, mnt.mnt_root);
+    __u32 pos = PATH_BYTES;
+    int reached_root = 0;
+
+    for (int i = 0; i < MAX_PATH_DEPTH; i++) {
+        if (d == root_d && mnt == root_mnt) {
+            reached_root = 1;
+            break;
+        }
+        if (d == mnt_root) {
+            struct mount *parent_mnt = BPF_CORE_READ(mnt, mnt_parent);
+            if (!parent_mnt || parent_mnt == mnt) {
+                reached_root = 1;
+                break;
+            }
+            d = BPF_CORE_READ(mnt, mnt_mountpoint);
+            mnt = parent_mnt;
+            mnt_root = BPF_CORE_READ(mnt, mnt.mnt_root);
+            if (!d)
+                return -1;
+            continue;
+        }
+        struct dentry *parent = BPF_CORE_READ(d, d_parent);
+        if (!parent || parent == d) {
+            reached_root = 1;
+            break;
+        }
+        __u32 dlen = BPF_CORE_READ(d, d_name.len);
+        const unsigned char *dname = BPF_CORE_READ(d, d_name.name);
+        if (dlen == 0 || dlen >= PATH_BYTES || dlen + 1 > pos)
+            return -1;
+        pos -= dlen;
+        __u32 write_off = pos & (PATH_BYTES - 1);
+        __u32 copy_len = dlen & (PATH_BYTES - 1);
+        if (copy_len == 0 || bpf_probe_read_kernel(scratch->rev + write_off, copy_len, dname))
+            return -1;
+        pos -= 1;
+        scratch->rev[pos & (PATH_BYTES - 1)] = '/';
+        d = parent;
+    }
+
+    if (!reached_root)
+        return -1;
+    __u32 base_len = PATH_BYTES - pos;
+    __u32 safe_rel = rel_len & (PATH_BYTES - 1);
+    if (safe_rel == 0)
+        return -1;
+    struct event *event = &scratch->event;
+    if (base_len == 0) {
+        event->path[0] = '/';
+        if (bpf_probe_read_kernel(event->path + 1, safe_rel, scratch->leaf_slack))
+            return -1;
+        event->len = 1 + (int)safe_rel;
+        return 0;
+    }
+    if (base_len >= PATH_BYTES || base_len + 1 + safe_rel > PATH_BYTES)
+        return -1;
+    __u32 safe_base = base_len & (PATH_BYTES - 1);
+    __u32 safe_pos = pos & (PATH_BYTES - 1);
+    if (safe_base == 0)
+        return -1;
+    if (bpf_probe_read_kernel(event->path, safe_base, scratch->rev + safe_pos))
+        return -1;
+    event->path[safe_base] = '/';
+    if (bpf_probe_read_kernel(event->path + safe_base + 1, safe_rel, scratch->leaf_slack))
+        return -1;
+    event->len = (int)(safe_base + 1 + safe_rel);
+    return 0;
+}
+
+static __always_inline __u64 hash_path(const char *buf, int len)
+{
+    __u64 h = 14695981039346656037ULL;
+    for (int i = 0; i < PATH_BYTES; i++) {
+        if (i >= len)
+            break;
+        h ^= (__u8)buf[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static __always_inline int record_miss(int dfd, struct filename *name, long err)
+{
+    if (err != -ENOENT && err != -ENOTDIR)
+        return 0;
+    if (!name || (unsigned long)name >= (unsigned long)-4095UL)
+        return 0;
+    __u64 id = bpf_get_current_cgroup_id();
+    struct cmd_state *cmd = bpf_map_lookup_elem(&cmd_state_map, &id);
+    if (!cmd || !cmd->record_reads)
+        return 0;
+    __u32 slot = cmd->slot;
+    __u32 zero = 0;
+    void *inner = bpf_map_lookup_elem(&env_policy_outer_map, &slot);
+    if (!inner)
+        return 0;
+    struct policy *policy = bpf_map_lookup_elem(inner, &zero);
+    if (!policy)
+        return 0;
+    struct task_struct *task = bpf_get_current_task_btf();
+    const struct cred *cred = BPF_CORE_READ(task, cred);
+    const struct cred *real_cred = BPF_CORE_READ(task, real_cred);
+    if (cred && real_cred && cred != real_cred)
+        return 0;
+    struct path_scratch *scratch = bpf_task_storage_get(&path_scratch_map, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
+    if (!scratch) {
+        __sync_fetch_and_add(&cmd->reads_dropped, 1);
+        return 0;
+    }
+    const char *name_ptr = BPF_CORE_READ(name, name);
+    if (!name_ptr)
+        return 0;
+    long rlen = bpf_probe_read_kernel_str(scratch->leaf_slack, PATH_BYTES, name_ptr);
+    if (rlen <= 1)
+        return 0;
+    __u32 rel_len = (__u32)(rlen - 1);
+
+    struct event *event = &scratch->event;
+    __builtin_memset(event, 0, sizeof(*event));
+    event->cgroup_id = id;
+    event->epoch = policy->epoch;
+    event->kind = EVT_PATH_MISS;
+    event->len = -1;
+
+    if (scratch->leaf_slack[0] == '/') {
+        if (rlen < PATH_BYTES) {
+            __builtin_memcpy(event->path, scratch->leaf_slack, PATH_BYTES);
+            event->len = (int)rel_len;
+        }
+    } else {
+        struct resolved_path base = {}, fs_root = {};
+        if (resolve_dfd_path(task, dfd, &base, &fs_root) == 0) {
+            int base_isolated = isolated_mount(policy, mount_unique_id(base.mnt));
+            if (build_relative_miss_path(&base, &fs_root, scratch, rel_len) != 0 && !base_isolated)
+                return 0;
+        } else {
+            return 0;
+        }
+    }
+
+    if (event->len > 0 && cmd->record_reads == 1) {
+        struct miss_dedup_key mkey = {
+            .cgroup_id = id,
+            .hash = hash_path(event->path, event->len),
+        };
+        if (bpf_map_lookup_elem(&miss_dedup_map, &mkey))
+            return 0;
+        if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0)) {
+            __sync_fetch_and_add(&cmd->reads_dropped, 1);
+        } else {
+            __u8 one = 1;
+            bpf_map_update_elem(&miss_dedup_map, &mkey, &one, BPF_ANY);
+        }
+        return 0;
+    }
+
+    if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0))
+        __sync_fetch_and_add(&cmd->reads_dropped, 1);
+    return 0;
+}
+
+SEC("fexit/filename_lookup")
+int BPF_PROG(fexit_filename_lookup, int dfd, struct filename *name, unsigned int flags,
+             struct path *path, struct path *root, int ret)
+{
+    return record_miss(dfd, name, ret);
+}
+
+SEC("fexit/do_filp_open")
+int BPF_PROG(fexit_do_filp_open, int dfd, struct filename *pathname,
+             const struct open_flags *op, struct file *ret)
+{
+    return record_miss(dfd, pathname, (long)ret);
+}
+
 char LICENSE[] SEC("license") = "GPL";

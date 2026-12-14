@@ -14,6 +14,7 @@ pub(super) const EVT_OUTSIDE_DENIED: u32 = 4;
 pub(super) const EVT_FILE_READ: u32 = 5;
 pub(super) const EVT_DIR_READ: u32 = 6;
 pub(super) const EVT_FILE_CREATE: u32 = 7;
+pub(super) const EVT_PATH_MISS: u32 = 8;
 const PATH_BYTES: usize = 512;
 const MAX_RECORDED_PATHS: usize = 4096;
 const PATH_BYTES_LIMIT: usize = 96 * 1024;
@@ -40,8 +41,27 @@ impl Event {
         if !path.is_absolute() || path.to_str().is_none() {
             return None;
         }
-        Some(path.components().collect())
+        Some(normalize_lexical(path))
     }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir => out.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+                if out.as_os_str().is_empty() {
+                    out.push("/");
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+            Component::Prefix(_) => out.push(component.as_os_str()),
+        }
+    }
+    out
 }
 
 #[derive(Default)]
@@ -583,5 +603,20 @@ mod tests {
             kept,
             vec![Path::new("/workspace/kept.txt"), Path::new("/workspace/recreated.txt")]
         );
+    }
+
+    #[test]
+    fn path_miss_normalizes_dot_and_parent_components_into_reads() {
+        let mut reads = CommandReads::default();
+        reads.record(make_event(EVT_PATH_MISS, "/workspace/./local.config"));
+        reads.record(make_event(EVT_PATH_MISS, "/workspace/sub/../local.config"));
+        reads.record(make_event(EVT_PATH_MISS, "/../../workspace/conf/app.toml"));
+
+        assert!(!reads.truncated);
+        assert_eq!(
+            reads.paths(),
+            vec!["/workspace/conf/app.toml", "/workspace/local.config"]
+        );
+        assert!(reads.dir_listings().is_empty());
     }
 }
