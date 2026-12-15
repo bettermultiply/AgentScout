@@ -15,6 +15,7 @@ node_modules/
 !/assets/policy/verification/
 !/assets/policy/baseline_verification/
 !/assets/policy/model_explore/
+!/assets/policy/test_ahead/
 !/assets/policy/tomasullm/*
 /docs/survey/[0-9]*.pdf
 /docs/survey/[0-9]*.txt

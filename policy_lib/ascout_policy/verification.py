@@ -961,13 +961,10 @@ def _public_check(check):
             sorted(environment), list(directories)]
 
 
-def match_verification_calls(candidate_calls, authority_calls, *, workspace=None):
-    candidate, authority = _batch(candidate_calls), _batch(authority_calls)
-    if candidate is None or authority is None:
-        return {'matched': False, 'details': {'unsupported_batch': True}}
+def _cover_checks(candidate_checks, required_checks, workspace=None):
     covered_checks, remaining_checks = [], []
-    for check in authority.checks:
-        if any(_covers(got, check, workspace) for got in candidate.checks):
+    for check in required_checks:
+        if any(_covers(got, check, workspace) for got in candidate_checks):
             covered_checks.append(check)
             continue
         required_signature, required_dirs = check
@@ -975,7 +972,7 @@ def match_verification_calls(candidate_calls, authority_calls, *, workspace=None
         partial_covered = set()
         if required_name == 'pytest' and required_targets:
             base_required = ((required_name, required_args, frozenset(), required_env), required_dirs)
-            for got in candidate.checks:
+            for got in candidate_checks:
                 candidate_signature, candidate_dirs = got
                 candidate_name, candidate_args, candidate_targets, candidate_env = candidate_signature
                 if not candidate_targets:
@@ -993,6 +990,14 @@ def match_verification_calls(candidate_calls, authority_calls, *, workspace=None
                 remaining_checks.append(((required_name, required_args, remaining_targets, required_env), required_dirs))
         else:
             remaining_checks.append(check)
+    return covered_checks, remaining_checks
+
+
+def match_verification_calls(candidate_calls, authority_calls, *, workspace=None):
+    candidate, authority = _batch(candidate_calls), _batch(authority_calls)
+    if candidate is None or authority is None:
+        return {'matched': False, 'details': {'unsupported_batch': True}}
+    covered_checks, remaining_checks = _cover_checks(candidate.checks, authority.checks, workspace)
     missing_checks = len(remaining_checks)
     observed = shell.extract_info_set(candidate.observations, workspace=workspace)
     missing_observations = [call for call in authority.observations if not shell._match_info(
@@ -1074,11 +1079,13 @@ def workspace_verification(command: str | None, workspace: str | None = None) ->
 
 
 def covers_verification(previous: str, command: str, workspace: str | None = None) -> bool:
-    return previous == command or match_verification_calls(
-        [{'name': 'bash', 'arguments': {'command': previous}}],
-        [{'name': 'bash', 'arguments': {'command': command}}],
-        workspace=workspace,
-    )['matched']
+    if previous == command:
+        return True
+    candidate, required = _command(previous), _command(command)
+    if not (candidate and required and candidate.checks and required.checks):
+        return False
+    _, remaining = _cover_checks(candidate.checks, required.checks, workspace)
+    return not remaining
 
 
 def contains_verification(source: str) -> bool:

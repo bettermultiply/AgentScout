@@ -33,10 +33,7 @@ impl SpeculativeTree {
             ..Default::default()
         };
         let parent_assumptions = self.branch(parent)?.assumption_set.clone();
-        let env_fork_started_at_ms = self
-            .branch(parent)?
-            .env_fork_started_at_ms
-            .or(chance.speculation_started_at_ms);
+        let env_fork_started_at_ms = chance.speculation_started_at_ms;
         let unclosed_ancestor_writes = self.branch(parent)?.unclosed_ancestor_writes.clone();
         let parent_status = self.branch(parent)?.status;
         if !parent_status.is_live_authority() && !parent_status.is_live_candidate() {

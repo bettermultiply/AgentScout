@@ -1,0 +1,38 @@
+version: 1
+language: python
+files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
+
+select:
+  max_active_candidates: 1
+rebalance: false
+
+rules:
+  - name: test_ahead
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 16}
+      function: admit
+    launch: eager
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          If the next step is to run a test, build, or type check, emit only that single clean bash
+          tool call now with no extra text. Prefer covering the relevant test files or modules rather
+          than a single narrow test case, without running the entire repository suite. Do not edit
+          files or run non-verification commands. If verification is not the next step (for example,
+          more edits or inspection are needed first), stop immediately without calling any tool.
+    extent: extent
+    effect: allow
+    match: match
+    dispose: dispose
