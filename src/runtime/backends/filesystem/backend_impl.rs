@@ -131,8 +131,7 @@ impl Backend for FilesystemBackend {
     }
 
     fn shutdown(&self) -> Result<(), BackendError> {
-        self.process.stop_all();
-        self.stop_storage()
+        self.stop()
     }
 
     fn backend_id(&self) -> &str {

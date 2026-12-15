@@ -170,7 +170,17 @@ impl FilesystemBackend {
         self.process.intercept.as_ref().is_some_and(intercept::Instance::enabled)
     }
 
-    fn stop_storage(&self) -> Result<(), BackendError> {
+    fn stop(&self) -> Result<(), BackendError> {
+        let mut starts = self
+            .holder_starts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for start in starts.values() {
+            let _ = start.wait();
+        }
+        self.process.stop_all();
+        starts.clear();
+        self.process.release_manager();
         self.delete_worker.shutdown();
         if let Some(worker) = self.delete_thread.lock().map_err(error)?.take() {
             worker.join().map_err(|_| BackendError::new("filesystem deletion worker panicked"))?;
@@ -379,16 +389,7 @@ impl FilesystemBackend {
 
 impl Drop for FilesystemBackend {
     fn drop(&mut self) {
-        let starts = self
-            .holder_starts
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for start in starts.values() {
-            let _ = start.wait();
-        }
-        self.process.stop_all();
-        starts.clear();
-        if let Err(failure) = self.stop_storage() {
+        if let Err(failure) = self.stop() {
             eprintln!("filesystem: shutdown: {failure}");
         }
     }
