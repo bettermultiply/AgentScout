@@ -34,7 +34,5 @@ rules:
           more edits or inspection are needed first), stop immediately without calling any tool.
     extent: extent
     effect: allow
-    match:
-      function: match
-    dispose:
-      function: dispose
+    match: match
+    dispose: dispose

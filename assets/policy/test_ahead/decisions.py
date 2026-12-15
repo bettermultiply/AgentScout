@@ -3,8 +3,7 @@
 Statically admits model_inference boundaries when any tool call from the
 immediately preceding turn either modified non-scratch files or ran a
 verification command, and launches a declarative fast-model draft branch to
-pre-run the next verification command if ready. Promotes on coverage match,
-waits if a matching verification is still running, and discards on miss.
+pre-run the next verification command if ready.
 """
 from __future__ import annotations
 
@@ -13,11 +12,12 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.guards import is_scratch_write
-from ascout_policy.post_edit_test import match_verification
 from ascout_policy.verification import (
+    covers_verification,
     is_verification_call,
     is_verification_entry,
     verification_outcome,
+    verification_ran_all_commands,
 )
 
 
@@ -38,24 +38,70 @@ def _modified_files(entry: ap.ToolRecord, action_writes: ap.ActionWrites) -> boo
     return record.truncated or any(not is_scratch_write(path) for path in record.paths)
 
 
-def _candidate_mutated(entry: ap.ToolRecord, workspace: str | None) -> bool:
-    if entry.tool_name in ('edit', 'write'):
-        return not is_scratch_write(str(entry.arguments.get('path') or ''), workspace or '')
-    return False
+def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
+    return [entry for entry in candidate_results if entry.tool_name is not None]
 
 
-def _verification_exit(entry: ap.ToolRecord, _workspace: str | None) -> int | None:
-    if not is_verification_entry(entry):
+def _verification_command(entry: ap.ToolRecord | Mapping[str, Any] | None) -> str | None:
+    if entry is None:
         return None
-    if entry.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return None
-    command = entry.arguments.get('command')
-    res_obj: Mapping[str, Any] = (
-        entry.result
-        if isinstance(entry.result, Mapping) and entry.result
-        else {'exit_code': entry.exit_code, 'content': entry.output_text}
-    )
-    return verification_outcome(command, res_obj)
+    name = entry.get('name') or entry.get('tool_name') if isinstance(entry, Mapping) else entry.tool_name
+    args = entry.get('arguments') if isinstance(entry, Mapping) else entry.arguments
+    return str(args.get('command') or '') if is_verification_call(name, args) else None
+
+
+def _candidate_verification(
+    actions: Sequence[ap.ToolRecord],
+    active_tools: Sequence[ap.ToolRecord],
+) -> tuple[ap.ToolRecord | None, str] | None:
+    if len(actions) == 1:
+        action = actions[0]
+        cmd = _verification_command(action)
+        if cmd is None or action.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
+            return None
+        res_obj: Mapping[str, Any] = (
+            action.result
+            if isinstance(action.result, Mapping) and action.result
+            else {'exit_code': action.exit_code, 'content': action.output_text}
+        )
+        code = verification_outcome(cmd, res_obj)
+        if code is None or not verification_ran_all_commands(cmd, code == 0):
+            return None
+        return action, cmd
+    if not actions:
+        for tool in active_tools:
+            if (cmd := _verification_command(tool)) is not None:
+                return None, cmd
+    return None
+
+
+def _authority_modified(authority_suffix: ap.AuthoritySuffix) -> bool:
+    if authority_suffix.truncated:
+        return True
+    writes = authority_suffix.action_writes
+    if writes is None:
+        return False
+    return writes.truncated or any(not is_scratch_write(path) for path in writes.paths)
+
+
+def _check_premise(
+    actions: Sequence[ap.ToolRecord],
+    authority_suffix: ap.AuthoritySuffix,
+    action_freshness: ap.ActionFreshness,
+) -> str:
+    """Return 'unmodified', 'disjoint', or 'conflict'."""
+    if not _authority_modified(authority_suffix):
+        return 'unmodified'
+    if (
+        actions
+        and action_freshness.available
+        and all(
+            action_freshness.is_fresh(a.action_id) and not action_freshness.has_waw_conflict(a.action_id)
+            for a in actions
+        )
+    ):
+        return 'disjoint'
+    return 'conflict'
 
 
 def admit(history: ap.History, action_writes: ap.ActionWrites) -> bool:
@@ -79,21 +125,60 @@ def extent(
 
 
 def match(
-    authority_outcome: Any,
+    authority: ap.CandidateFacts,
+    authority_suffix: ap.AuthoritySuffix,
     candidate: ap.CandidateFacts,
     candidate_results: Sequence[ap.ToolRecord],
+    action_freshness: ap.ActionFreshness,
     workspace: str,
 ) -> ap.Match:
-    actions = [entry for entry in candidate_results if entry.tool_name]
-    return match_verification(
-        candidate.tool_calls,
-        authority_outcome,
-        actions,
-        candidate,
-        workspace,
-        mutation=_candidate_mutated,
-        verification_exit=_verification_exit,
+    actions = _completed_tool_actions(candidate_results)
+    cand = _candidate_verification(actions, candidate.active_tools)
+    if cand is None:
+        return ap.Match.incompatible({'has_candidate_verification': False})
+    action, cand_cmd = cand
+
+    premise = _check_premise(actions, authority_suffix, action_freshness)
+    if premise == 'conflict':
+        return ap.Match.incompatible({'premise': 'conflict'})
+
+    claimed = set(authority.claimed_targets)
+    auth_verifications = [
+        (call, cmd)
+        for call in authority.tool_calls
+        if call.get('id') not in claimed and (cmd := _verification_command(call)) is not None
+    ]
+    if not auth_verifications:
+        return ap.Match.incompatible({'premise': premise, 'await_next': True})
+
+    matched_call = next(
+        (call for call, auth_cmd in auth_verifications if covers_verification(cand_cmd, auth_cmd, workspace)),
+        None,
     )
+    if matched_call is None:
+        return ap.Match.incompatible({'premise': premise, 'command_matched': False})
+
+    if (
+        premise == 'unmodified'
+        and len(authority.tool_calls) == 1
+        and not candidate.yielded
+        and candidate.full_acceptance_eligible
+    ):
+        return ap.Match.compatible({'premise': premise, 'command_matched': True})
+
+    if action is None:
+        return ap.Match.incompatible({'premise': premise, 'command_matched': True, 'verification_running': True})
+
+    target_id = matched_call.get('id')
+    if isinstance(target_id, str):
+        return ap.Match.incompatible(
+            {'premise': premise, 'command_matched': True},
+            reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
+            salvageable_results=[
+                ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
+            ],
+        )
+    return ap.Match.incompatible({'premise': premise, 'command_matched': False})
 
 
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
@@ -106,8 +191,15 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             and cand.candidate.full_acceptance_eligible
         ):
             dispositions[cand.branch_id] = ap.Promote()
+        elif cand.candidate.tool_reuse_eligible and cand.match.reusable_tools:
+            dispositions[cand.branch_id] = ap.Salvage(
+                results=list(cand.match.salvageable_results),
+                reuse_tool_result=list(cand.match.reusable_tools),
+            )
         elif not cand.is_finished and details.get('verification_running'):
             dispositions[cand.branch_id] = ap.Wait()
+        elif details.get('await_next'):
+            dispositions[cand.branch_id] = ap.Yield()
         else:
             dispositions[cand.branch_id] = ap.Discard()
     return ap.Dispose(dispositions)
