@@ -388,7 +388,17 @@ impl TuiState {
                         Err(error) => self.hint = error,
                     }
                 } else if !self.events && !line.trim().is_empty() {
-                    let _ = connection.request(Request::Prompt { prompt: line });
+                    use ascout::protocol::contract::MaterializationResolution;
+                    let resolution = match line.trim() {
+                        "/overwrite" => Some(MaterializationResolution::Overwrite),
+                        "/skip" => Some(MaterializationResolution::Skip),
+                        "/discard" => Some(MaterializationResolution::Discard),
+                        _ => None,
+                    };
+                    let request = resolution.map_or(Request::Prompt { prompt: line }, |resolution| {
+                        Request::ResolveMaterialization { resolution }
+                    });
+                    let _ = connection.request(request);
                 }
             }
             byte if byte >= 32 => self.input.push(byte),

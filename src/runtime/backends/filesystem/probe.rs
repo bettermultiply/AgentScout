@@ -22,21 +22,6 @@ impl FilesystemBackend {
         mounted
     }
 
-    pub(super) fn probe_reflink(&self) -> bool {
-        let root = self.config.state_directory.join(".probe-reflink");
-        let _ = fs::remove_dir_all(&root);
-        if fs::create_dir_all(&root).is_err() {
-            return false;
-        }
-        let source = root.join("source");
-        let target = root.join("target");
-        let result = fs::write(&source, b"ascout reflink probe")
-            .and_then(|_| reflink_file(&source, &target))
-            .is_ok();
-        let _ = fs::remove_dir_all(&root);
-        result
-    }
-
     pub(super) fn probe_btrfs(&self) -> (bool, bool) {
         let root = self.config.state_directory.join(".probe-btrfs");
         if path_exists(&root) {
@@ -59,7 +44,7 @@ impl FilesystemBackend {
 
     pub(super) fn probe_btrfs_incremental(&self) -> bool {
         let root = self.config.state_directory.join(".probe-btrfs-diff");
-        let _ = remove_path(&self.config.btrfs_path, &root, true);
+        let _ = remove_path(&self.config.btrfs_path, &root);
         if fs::create_dir_all(&root).is_err() {
             return false;
         }
@@ -76,16 +61,16 @@ impl FilesystemBackend {
             Ok(dump.contains("changed"))
         })()
         .unwrap_or(false);
-        let _ = remove_path(&self.config.btrfs_path, &second, true);
-        let _ = remove_path(&self.config.btrfs_path, &first, true);
-        let _ = remove_path(&self.config.btrfs_path, &subvolume, true);
+        let _ = remove_path(&self.config.btrfs_path, &second);
+        let _ = remove_path(&self.config.btrfs_path, &first);
+        let _ = remove_path(&self.config.btrfs_path, &subvolume);
         let _ = remove_directory_force(&root);
         ok
     }
 
     pub(super) fn cleanup_btrfs_probe(&self, root: &Path) {
-        let _ = remove_path(&self.config.btrfs_path, &root.join("snap"), true);
-        let _ = remove_path(&self.config.btrfs_path, &root.join("sub"), true);
+        let _ = remove_path(&self.config.btrfs_path, &root.join("snap"));
+        let _ = remove_path(&self.config.btrfs_path, &root.join("sub"));
         let _ = remove_directory_force(root);
     }
 }

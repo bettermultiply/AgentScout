@@ -329,7 +329,7 @@ pub(crate) fn stage_node(
             }
             fs::create_dir_all(&target).map_err(error)?;
             if node.opaque {
-                set_xattr(&target, "user.overlay.opaque", b"y")?;
+                set_xattr(&target, "trusted.overlay.opaque", b"y")?;
             }
             Ok(())
         }

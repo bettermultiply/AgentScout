@@ -92,11 +92,20 @@ impl Commands {
     pub(super) fn start(
         runtime: Arc<BaseRuntime>,
         session_id: Option<u64>,
+        identity: Option<(u32, u32)>,
     ) -> std::io::Result<Self> {
         let directory = tempfile::Builder::new()
             .prefix("ascout-commands-")
             .tempdir()?;
-        let listener = UnixListener::bind(directory.path().join("command.sock"))?;
+        let socket = directory.path().join("command.sock");
+        let listener = UnixListener::bind(&socket)?;
+        if let Some((uid, gid)) = identity {
+            use std::os::unix::fs::{PermissionsExt, chown};
+            std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+            chown(&socket, Some(uid), Some(gid))?;
+            chown(directory.path(), None, Some(gid))?;
+            std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o710))?;
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let stop = stopped.clone();
         let entries = Arc::new(Entries::default());

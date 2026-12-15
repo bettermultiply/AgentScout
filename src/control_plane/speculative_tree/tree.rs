@@ -310,28 +310,12 @@ impl SpeculativeTree {
         self.workspace_path.as_deref()
     }
 
-    pub fn set_isolated_mounts(&mut self, specs: &[crate::protocol::contract::IsolatedPathSpec]) {
-        let mut by_target = std::collections::BTreeMap::new();
-        for spec in specs {
-            let raw = spec.target.as_deref().unwrap_or(spec.path.as_path());
-            if let Some(target) = raw.to_str().and_then(metrics::normalize_mount_target) {
-                by_target.insert(target, spec.publish);
-            }
-        }
-        let mut mounts: Vec<MountSpec> = by_target
-            .into_iter()
-            .map(|(target, publish)| MountSpec { target, publish })
-            .collect();
-        mounts.sort_by(|a, b| {
-            metrics::mount_specificity_key(&b.target)
-                .cmp(&metrics::mount_specificity_key(&a.target))
-                .then_with(|| a.target.cmp(&b.target))
-        });
-        self.isolated_mounts = mounts;
+    pub fn bind_filesystem_mounts(&mut self) {
+        self.isolated_mounts = vec![MountSpec { target: "/".to_owned(), publish: true }];
     }
 
     pub(crate) fn mount_resolver(&self) -> metrics::MountResolver<'_> {
-        metrics::MountResolver::new(&self.isolated_mounts, &self.workspace())
+        metrics::MountResolver::new(&self.isolated_mounts)
     }
 
     pub(crate) fn can_promote_unclosed(&self, branch: &BranchRecord) -> bool {

@@ -14,20 +14,6 @@ pub(super) fn assemble(
     config: RuntimeConfig,
     state_dir: Option<PathBuf>,
 ) -> Result<RuntimeProxy, Box<dyn Error>> {
-    let roots = config
-        .allowed_roots
-        .iter()
-        .map(|root| {
-            if !root.is_absolute() || !root.is_dir() {
-                return Err(format!(
-                    "allowed_roots entry {} must be an existing absolute directory",
-                    root.display()
-                )
-                .into());
-            }
-            root.canonicalize().map_err(Into::into)
-        })
-        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
     let mut registry = BackendRegistry::default();
     use BackendInterface::{Environment, Filesystem, Network};
     let default_state = || -> Result<PathBuf, Box<dyn Error>> {
@@ -90,11 +76,18 @@ pub(super) fn assemble(
         }
     };
     let registry = Arc::new(registry);
-    let runtime = Arc::new(BaseRuntime::from_registry(config.base_runtime, policy, registry.clone())?
-        .with_allowed_roots(roots));
+    let runtime = Arc::new(BaseRuntime::from_registry(config.base_runtime, policy, registry.clone())?);
     for adapter in config.service_adapters {
         let process = StdioAdapter::spawn(&adapter)?;
         runtime.eec().register(adapter.id, Box::new(process))?;
     }
-    Ok(RuntimeProxy { adapter_instance: config.adapter_instance, registry, runtime })
+    let caller_identity = if unsafe { libc::geteuid() } == 0 {
+        let uid = std::env::var("SUDO_UID").ok().and_then(|value| value.parse::<u32>().ok());
+        let gid = std::env::var("SUDO_GID").ok().and_then(|value| value.parse::<u32>().ok());
+        Some(uid.zip(gid).filter(|(uid, gid)| *uid > 0 && *gid > 0 && *uid != u32::MAX && *gid != u32::MAX)
+            .ok_or("run the privileged adapter via sudo from the control plane user's account")?)
+    } else {
+        None
+    };
+    Ok(RuntimeProxy { adapter_instance: config.adapter_instance, registry, runtime, caller_identity })
 }

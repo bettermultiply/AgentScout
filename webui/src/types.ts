@@ -265,12 +265,21 @@ export interface SettlementEvent extends EventBase {
   validation_duration_ms?: number | null
 }
 
+export interface MaterializationConflict {
+  path: string
+  reason: string
+  overwritable: boolean
+}
+
+export type MaterializationResolution = 'overwrite' | 'skip' | 'discard'
+
 export interface RunStatusEvent extends EventBase {
   event: 'run_status'
   ready: boolean
   running: boolean
   notice: string
   connected: boolean
+  materialization_conflicts?: MaterializationConflict[]
 }
 
 export type BranchObservationEvent =
@@ -329,6 +338,7 @@ export interface RunStatus {
   running: boolean
   notice: string
   connected: boolean
+  materialization_conflicts?: MaterializationConflict[]
 }
 
 export type ConversationMessage = Record<string, unknown>
@@ -346,6 +356,7 @@ export type Request =
   | { action: 'get_commands'; request_id: string }
   | { action: 'model'; model: string; thinking?: string }
   | { action: 'prompt'; prompt: string }
+  | { action: 'resolve_materialization'; resolution: MaterializationResolution }
   | { action: 'interrupt' }
   | { action: 'shutdown' }
 

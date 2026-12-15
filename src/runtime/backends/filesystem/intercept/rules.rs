@@ -14,16 +14,15 @@ pub struct CompiledPolicy {
 pub(super) struct KernelPolicy {
     epoch: u64,
     fs_write_mode: u32,
-    padding: u32,
+    pad: u32,
     mounts: [u64; MAX_MOUNTS],
 }
 
 impl CompiledPolicy {
     pub fn compile(
         rules: &DomainEffectRules,
-        mounts: impl IntoIterator<Item = u64>,
+        isolated_mnt_ids: Vec<u64>,
     ) -> Result<Self, String> {
-        let isolated_mnt_ids: Vec<_> = mounts.into_iter().collect();
         if isolated_mnt_ids.len() > MAX_MOUNTS {
             return Err("too many isolated mounts".into());
         }
@@ -48,7 +47,7 @@ impl CompiledPolicy {
         KernelPolicy {
             epoch,
             fs_write_mode,
-            padding: 0,
+            pad: 0,
             mounts,
         }
     }

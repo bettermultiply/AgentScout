@@ -184,37 +184,6 @@ impl FilesystemBackend {
         self.run_btrfs(&arguments)
     }
 
-    pub(super) fn probe_btrfs_snapshot_copies(&self) -> bool {
-        let root = self.config.state_directory.join(".probe-btrfs-snapshot");
-        let _ = remove_path(&self.config.btrfs_path, &root, true);
-        if fs::create_dir_all(&root).is_err() {
-            return false;
-        }
-        let sub = root.join("sub");
-        let snap = root.join("snap");
-        let upper = root.join("upper");
-        let work = root.join("work");
-        let target = root.join("target");
-        let ok = self.btrfs_create(&sub).is_ok()
-            && fs::write(sub.join("file"), b"snapshot-copy").is_ok()
-            && self.btrfs_snapshot(&sub, &snap, true).is_ok()
-            && fs::create_dir_all(&upper).is_ok()
-            && fs::create_dir_all(&work).is_ok()
-            && fs::create_dir_all(&target).is_ok();
-        let mounted = ok && overlay_mount::probe(&snap, &upper, &work, &target);
-        let deleted = if mounted {
-            // The slow fallback must still delete a read-only snapshot.
-            let _ = self.btrfs_delete_strict(&snap);
-            let _ = self.btrfs_delete_strict(&sub);
-            let _ = remove_path_with_mode(&self.config.btrfs_path, &root, true, false);
-            !path_exists(&root)
-        } else {
-            false
-        };
-        let _ = remove_path(&self.config.btrfs_path, &root, true);
-        mounted && deleted
-    }
-
     pub(super) fn btrfs_delta(
         &self,
         _environment: &Environment,
@@ -232,12 +201,12 @@ impl FilesystemBackend {
         let dump = match self.btrfs_send_dump(&base_volume, &current) {
             Ok(dump) => dump,
             Err(error) => {
-                let _ = remove_path(&self.config.btrfs_path, &snapshot_root, true);
+                let _ = remove_path(&self.config.btrfs_path, &snapshot_root);
                 return Err(error);
             }
         };
         let delta = send_dump_upper_delta(&dump, &mount.upper);
-        let _ = remove_path(&self.config.btrfs_path, &snapshot_root, true);
+        let _ = remove_path(&self.config.btrfs_path, &snapshot_root);
         delta
     }
 }

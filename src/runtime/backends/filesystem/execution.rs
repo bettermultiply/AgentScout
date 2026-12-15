@@ -8,12 +8,6 @@ use std::thread::JoinHandle;
 
 type HolderResult = Result<(), BackendError>;
 
-pub(super) enum HolderRotation {
-    NotRunning,
-    Busy,
-    Stopped(AgentLaunch),
-}
-
 pub(super) fn holder_is_idle(pid: u32) -> bool {
     fs::read_dir(format!("/proc/{pid}/task")).is_ok_and(|tasks| {
         tasks.into_iter().all(|task| {
@@ -191,6 +185,7 @@ impl FilesystemBackend {
     pub(super) fn materialize_with_execution(
         &self,
         context: &BackendContext,
+        resolution: crate::protocol::contract::MaterializationResolution,
     ) -> Result<FilesystemResult, BackendError> {
         let id = &context.environment_id;
         self.wait_for_holder(id)?;
@@ -209,64 +204,13 @@ impl FilesystemBackend {
             self.drain_holder(id, false)?;
             self.process.cleanup(id)?;
         }
-        let result = self.materialize_authority(id);
-        match (
-            result,
-            launch.map_or(Ok(()), |launch| self.start_holder(context, &launch)),
-        ) {
-            (Err(mut original), Err(restart)) => {
-                original.add_cleanup_failure(
-                    "filesystem",
-                    format!("restart namespace holder: {restart}"),
-                );
-                Err(original)
-            }
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-            (Ok(result), Ok(())) => Ok(result),
+        let result = self.materialize_authority(id, resolution)?;
+        if result.materialization_conflicts.is_empty() && let Some(launch) = launch {
+            self.start_holder(context, &launch).map_err(|failure| {
+                BackendError::new(format!("writeback generation settled, but the holder could not restart: {failure}"))
+            })?;
         }
-    }
-
-
-    pub(super) fn prepare_holder_for_rotation(
-        &self,
-        id: &str,
-    ) -> Result<HolderRotation, BackendError> {
-        self.wait_for_holder(id)?;
-        if !self.process.is_running(id)? {
-            return Ok(HolderRotation::NotRunning);
-        }
-        let Some(handle) = self.process.process_handle(id) else {
-            return Ok(HolderRotation::Busy);
-        };
-        if !holder_is_idle(handle.inner_pid) {
-            return Ok(HolderRotation::Busy);
-        }
-        let Some(launch) = self
-            .launches
-            .lock()
-            .map_err(error)?
-            .get(id)
-            .map(|(launch, _)| launch.clone())
-        else {
-            return Ok(HolderRotation::Busy);
-        };
-        self.process.cleanup(id)?;
-        self.holder_starts.lock().map_err(error)?.remove(id);
-        Ok(HolderRotation::Stopped(launch))
-    }
-
-    pub(super) fn restart_holder_after_rotation(
-        &self,
-        environment: &Environment,
-        launch: &AgentLaunch,
-    ) -> Result<(), BackendError> {
-        let context = BackendContext::new(&environment.id);
-        let fragment = self.fragment_for_environment(environment, launch, true)?;
-        Self::launch_holder(&self.process, &self.intercept_policies, &context, &fragment)?;
-        if environment.state == EnvironmentState::Suspended {
-            self.process.freeze(&environment.id)?;
-        }
-        Ok(())
+        Ok(result)
     }
 
     pub(super) fn replace_suspended_holder(
@@ -279,7 +223,7 @@ impl FilesystemBackend {
         // Restart only after the replacement upper has been staged. Each
         // holder launch resets its work directories after the prior mount exits.
         let restart = |environment: &Environment| {
-            let fragment = self.fragment_for_environment(environment, launch, true)?;
+            let fragment = self.fragment_for_environment(environment, launch)?;
             Self::launch_holder(&self.process, &self.intercept_policies, &context, &fragment)?;
             self.process.freeze(&old.id)
         };
@@ -394,43 +338,22 @@ impl FilesystemBackend {
             None
         };
         drop(launch);
-        let (workspace, host, managed_mounts) = {
+        let (workspace, managed_mounts) = {
             let state = self.lock()?;
             let environment = state
                 .environments
                 .get(id)
                 .ok_or_else(|| BackendError::new("unknown filesystem environment"))?;
             let workspace = environment.workspace_root.clone();
-            let host = workspace.as_deref().and_then(|workspace| {
-                let mount = environment.mount_for_path(workspace)?;
-                let relative = workspace.strip_prefix(&mount.target).ok()?;
-                mount.base.as_ref().map(|base| base.join(relative))
-            });
             let managed_mounts = if watcher.is_some() || (bpf.is_some() && (record || record_reads)) {
                 environment.managed_mounts()?
             } else {
                 Vec::new()
             };
-            (workspace, host, managed_mounts)
+            (workspace, managed_mounts)
         };
         let mut socket = self.process.request(id)?;
         let mut request = arguments.meta.clone();
-        {
-            if let (Some(host), Some(target)) = (host.as_deref(), workspace.as_deref()) {
-                for field in ["path", "source", "cwd"] {
-                    if let Some(path) = request[field].as_str() {
-                        if let Ok(relative) = std::path::Path::new(path).strip_prefix(host) {
-                            request[field] = Value::String(
-                                std::path::Path::new(target)
-                                    .join(relative)
-                                    .display()
-                                    .to_string(),
-                            );
-                        }
-                    }
-                }
-            }
-        }
         request["op"] = Value::String(operation.into());
         request["bound_cwd"] = serde_json::json!(workspace);
         if operation == "exec" && request["cwd"].is_null() {

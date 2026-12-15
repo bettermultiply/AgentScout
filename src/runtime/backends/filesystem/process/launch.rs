@@ -4,7 +4,6 @@ use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::runtime::launch_plan::MountEntry;
 use crate::runtime::process::cgroup::sanitize;
 
 impl Processes {
@@ -52,10 +51,9 @@ impl Processes {
                         .ok_or_else(|| BackendError::new("missing holder directory parent"))?,
                 )
                 .map_err(error)?;
-            let mut entries = fragment.mounts.clone();
-            entries.retain(|entry| !matches!(entry, MountEntry::RoBind { source, target } if source == target && target != std::path::Path::new("/")));
             let plan = serde_json::to_vec(&serde_json::json!({
-                "entries": entries,
+                "entries": fragment.mounts,
+                "env": fragment.env,
                 "stage": stage.path(),
                 "spool_directory": spool,
                 "private_spool": self.intercept.as_ref().is_some_and(crate::runtime::backends::filesystem::intercept::Instance::enabled),
@@ -72,18 +70,10 @@ impl Processes {
         let (executable, plan, _stage) = prepared.inspect_err(|_| remove_cgroup(&cgroup_path))?;
         let mut command = Command::new(executable);
         command
+            .env_clear()
             .process_group(0)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .envs(&fragment.env);
-        if fragment.mounts.iter().any(|entry| {
-            matches!(entry,
-                MountEntry::Overlay { target, .. } if target == std::path::Path::new("/tmp")
-            )
-        }) && !fragment.env.contains_key("TMPDIR")
-        {
-            command.env("TMPDIR", "/tmp");
-        }
+            .stdout(Stdio::piped());
         unsafe {
             command.pre_exec(move || {
                 if libc::fcntl(inherited_fd, libc::F_SETFD, 0) < 0 {
@@ -112,7 +102,7 @@ impl Processes {
                 revents: 0,
             };
             loop {
-                match unsafe { libc::poll(&mut poll, 1, 2_000) } {
+                match unsafe { libc::poll(&mut poll, 1, 10_000) } {
                     0 => return Err(BackendError::new("namespace holder readiness timed out")),
                     n if n > 0 => break,
                     _ => {
@@ -140,9 +130,10 @@ impl Processes {
             }
             Ok((pid, namespace, namespace_fd, init, mount_ids))
         })();
-        let (inner_pid, mount_namespace, namespace_fd, init, mount_ids) = prepared.inspect_err(|_| {
-            abort_launch(&mut child, process_group, &cgroup_path);
-        })?;
+        let (inner_pid, mount_namespace, namespace_fd, init, mount_ids) =
+            prepared.inspect_err(|_| {
+                abort_launch(&mut child, process_group, &cgroup_path);
+            })?;
         processes.insert(
             id.clone(),
             HolderProcess {

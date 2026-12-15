@@ -22,7 +22,6 @@ pub struct BackendContext {
     pub target_mount_pid: Option<u32>,
     /// Match the recorded mount namespace before replay into `/proc/<pid>/root`.
     pub target_mount_namespace: Option<u64>,
-    pub isolated_paths: Vec<crate::protocol::contract::IsolatedPathSpec>,
 }
 
 impl BackendContext {
@@ -282,7 +281,7 @@ pub trait Backend: Send + Sync {
     }
 
     /// 等所有写者与候选工作结束后调用。非文件系统 Backend 无需复制到宿主。
-    fn materialize(&self, _context: &BackendContext) -> Result<FilesystemResult, BackendError> {
+    fn materialize(&self, _context: &BackendContext, _resolution: crate::protocol::contract::MaterializationResolution) -> Result<FilesystemResult, BackendError> {
         Ok(FilesystemResult::default())
     }
     fn backend_id(&self) -> &str {

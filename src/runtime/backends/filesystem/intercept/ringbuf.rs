@@ -12,7 +12,6 @@ use std::ptr::{NonNull, null};
 pub(super) const EVT_DENY_KILL: u32 = 1;
 pub(super) const EVT_FIRST_WRITE: u32 = 2;
 pub(super) const EVT_FILE_WRITE: u32 = 3;
-pub(super) const EVT_OUTSIDE_DENIED: u32 = 4;
 pub(super) const EVT_FILE_READ: u32 = 5;
 pub(super) const EVT_DIR_READ: u32 = 6;
 pub(super) const EVT_FILE_CREATE: u32 = 7;

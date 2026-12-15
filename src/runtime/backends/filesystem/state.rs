@@ -8,17 +8,13 @@ use crate::runtime::backend::BackendError;
 #[derive(Clone, Debug)]
 pub(crate) struct MountUnit {
     pub(crate) target: PathBuf,
-    /// Host lower and publication target. None uses the mount target itself.
-    pub(crate) base: Option<PathBuf>,
-    pub(crate) publish: bool,
+    pub(crate) root_permissions: (u32, u32, u32),
     pub(crate) upper: PathBuf,
     pub(crate) work: PathBuf,
     /// Immutable lowers in bottom-to-top order, each containing `layer_key/upper`.
     pub(crate) lower: Vec<PathBuf>,
     /// Snapshots use `mounts/<hash>/volume`.
     pub(crate) layer_key: String,
-    /// Empty child mounts may be plain directories and need cloning on the next fork.
-    pub(crate) volume_is_subvolume: bool,
 }
 
 impl MountUnit {
@@ -44,17 +40,11 @@ pub(crate) struct Environment {
     pub(crate) mounts: BTreeMap<String, MountUnit>,
     pub(crate) marks: BTreeMap<String, String>,
     pub(crate) workspace_root: Option<PathBuf>,
+    pub(super) t0: (i64, i64),
+    pub(super) writeback_pending: bool,
 }
 
 impl Environment {
-    pub(crate) fn sandbox_path(&self, host: &Path) -> PathBuf {
-        self.mounts.values().filter_map(|mount| {
-            let source = mount.base.as_deref().unwrap_or(&mount.target);
-            host.strip_prefix(source).ok().map(|tail| (source, tail, &mount.target))
-        }).max_by_key(|(source, _, _)| source.components().count())
-            .map_or_else(|| host.to_owned(), |(_, tail, target)| if tail.as_os_str().is_empty() { target.clone() } else { target.join(tail) })
-    }
-
     pub(crate) fn mount_for_path(&self, path: &Path) -> Option<&MountUnit> {
         self.mounts
             .values()

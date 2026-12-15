@@ -163,6 +163,7 @@ export function ChatPane() {
       ((activeRunLive && connected && ready) || (isDormant && activeRunResumable)),
   )
   const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
+  const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
   const activeModel = selected?.modelUsages.at(-1)?.model ?? null
   const pendingAction = selected?.latestAction
   const lastActionStarted = selected?.lastActionStarted
@@ -525,6 +526,31 @@ export function ChatPane() {
         </div>
       ) : null}
 
+      {conflicts.length > 0 && (
+        <section aria-label="Writeback conflicts">
+          <ul>{conflicts.map((conflict) => (
+            <li key={conflict.path}>{conflict.path} · {conflict.reason}</li>
+          ))}</ul>
+          {(['overwrite', 'skip', 'discard'] as const).map((resolution) => (
+            <button key={resolution} type="button" disabled={busy || !connected ||
+              (resolution === 'overwrite' && conflicts.some((conflict) => !conflict.overwritable))}
+              onClick={async () => {
+                if (!activeRunId) return
+                setBusy(true)
+                setRequestError(null)
+                try {
+                  await sendRunRequest(activeRunId, { action: 'resolve_materialization', resolution })
+                } catch (error) {
+                  setRequestError(error instanceof Error ? error.message : String(error))
+                } finally {
+                  setBusy(false)
+                }
+              }}>
+              {resolution[0].toUpperCase() + resolution.slice(1)}
+            </button>
+          ))}
+        </section>
+      )}
       {notice ? (
         <div className="notice" role="status">
           {notice}

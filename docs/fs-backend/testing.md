@@ -1,23 +1,14 @@
-# 文件系统 Backend 基准与环境注意
+# 文件系统 Backend 验证
 
-## 基准复跑
+先以普通用户构建，再从同一账号通过 `sudo` 运行文件系统基准。宿主需要 OverlayFS、loop、btrfs、`btrfs-progs` 与可写的挂载环境。验证实时写拦截还需要 BPF LSM 与 cgroup v2。
 
 ```bash
-# 1. 性能基准（通过 ASCOUT_PRIV_STATE_DIR 指定异盘挂载基目录测试非重叠场景）
-TMPDIR=/var/tmp ASCOUT_BENCH_CASES=reflink-lower \
-  ASCOUT_BENCH_ITERS=1 ASCOUT_BENCH_SIZES=100 \
-  cargo run --offline --release --example fs_bench
-
-# 2. 读写风暴与 action_reads 消融基准（需要 root + BPF LSM + cgroup v2）
-sudo cargo run --offline --release --example fs_read_storm_bench
+cargo build --workspace --examples
+sudo env ASCOUT_BENCH_ITERS=1 ASCOUT_BENCH_SIZES=100 target/debug/examples/fs_bench
+sudo target/debug/examples/fs_holder_bench
+sudo target/debug/examples/fs_read_storm_bench
 ```
 
-## 环境注意
+在专用测试宿主上启动特权 Adapter 后，用 `findmnt` 确认 `state_directory` 的类型为 btrfs，挂载参数含 `discard=async`，用 `losetup -j` 确认镜像与 loop 的关联。环境内应能读写 `/dev/shm` 并打开常用设备，`/proc` 只包含隔离的进程，`/sys` 沿用宿主挂载属性和调用者权限，镜像与状态目录的覆盖挂载只读。用 `id` 与 `/proc/self/status` 核对调用者的 UID/GID 及 `NoNewPrivs`。
 
-- **状态目录隔离**：`filesystem.state_directory`（如 `/var/lib/ascout/fs-state`）必须位于被隔离挂载点之外（启动核查 `state_directory_overlaps_mount == []`）。
-- **可执行 `TMPDIR`**：若 `/tmp` 为 `noexec`，将 `TMPDIR` 设在可执行挂载且同样远离 `state_directory`（如 `/var/tmp`）。
-
-## 关键阈值标定依据与已知边界
-
-- **阈值 `256`**：在 Linux 7.2 / Ryzen 7 5800H / btrfs 的 `fs_bench` 实测中，`N=256` 时 Flatten 的 `diff+accept` 首次比 Chain 高出超 10ms（~12.3ms），且处于 reflink 与 btrfs 快照冷启动交叉点（200–300 项），故默认 `<256` 走 Flatten、`>=256` 走 Chain。
-- **已知边界**：live mount `accept` 与宿主物化在写回窗口非原子（失败保留回执可幂等重试）；无 cgroup v2 时 `/proc` 扫描回退路径非原子；内核 `redirect`/`metacopy` 复杂属性组合及完整 ACL/特殊文件物化仍待扩展验收；新版写拦截钩子加载、cgroup 止损与晋升交付需特权验收。
+物化验证使用普通用户可写的临时目录。让 Authority 修改多个挂载上的文件，并在宿主另行修改同一文件、删除待写路径、修改待重命名源目录下的文件并新增和删除文件。先确认预检返回相应冲突且未发布任何数据，再验证覆盖、跳过与舍弃。覆盖目录重定向时，确认目标保留宿主修改和新增的文件，反映宿主删除，并应用沙箱改动。移走源目录或将它替换为文件时，确认预检禁止覆盖。停止 Adapter 后重新检查挂载和 loop 关联。

@@ -1,6 +1,6 @@
 
 use std::ffi::CString;
-use std::fs::{self, File};
+use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -19,9 +19,7 @@ pub(crate) fn create_whiteout(root: &Path, path: &str) -> Result<(), BackendErro
     let result =
         unsafe { libc::mknod(c_path.as_ptr(), libc::S_IFCHR | 0o600, libc::makedev(0, 0)) };
     if result != 0 {
-        // Fall back to an xattr whiteout where the kernel honours userxattr.
-        File::create(&target).map_err(error)?;
-        set_xattr(&target, "user.overlay.whiteout", b"y")?;
+        return Err(error(std::io::Error::last_os_error()));
     }
     Ok(())
 }

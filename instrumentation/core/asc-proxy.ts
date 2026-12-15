@@ -242,8 +242,6 @@ export class AscProxy {
             if (event.effect_write_held && aborted) throw new ExecutionError('Filesystem action cancelled', 'cancelled');
             for (const value of buffered) output?.(value);
             if(event.status!=='succeeded')throw new ExecutionError(event.reason ?? event.status,event.status,event.error_category,event.action_net_accesses);
-            const boundary = event.filesystem_boundary;
-            const restriction = boundary && `Filesystem write outside the isolated mounts${boundary.path ? ` at ${JSON.stringify(boundary.path)}` : ''}`;
             if (environmentOperation) {
                 const {value, exit_code, subcommands, subcommands_truncated, action_writes, action_writes_post_fork, action_reads, action_net_accesses} = event;
                 const metrics = {
@@ -257,7 +255,6 @@ export class AscProxy {
                 if (event.body_kind !== undefined || body !== undefined) throw Error('Invalid environment result body');
                 if (exit_code !== undefined) return {
                     exit_code,
-                    ...(restriction ? {policy_denial: restriction} : {}),
                     ...(subcommands !== undefined ? {subcommands} : {}),
                     ...(subcommands_truncated ? {subcommands_truncated: true} : {}),
                     ...metrics,

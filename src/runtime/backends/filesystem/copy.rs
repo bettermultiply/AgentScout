@@ -11,25 +11,6 @@ use crate::runtime::backend::BackendError;
 
 const FICLONE: libc::c_ulong = 0x4004_9409;
 
-pub(crate) fn staging_path(target: &Path) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|value| value.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "layer".to_string());
-    target
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join(format!(".tmp-{name}-{}", now_nanos()))
-}
-
-/// A crash before rename leaves an unreferenced staging tree for startup cleanup.
-pub(crate) fn finalize_staging(staging: &Path, target: &Path) -> Result<(), BackendError> {
-    if path_exists(target) {
-        remove_directory_force(target)?;
-    }
-    fs::rename(staging, target).map_err(error)
-}
-
 pub(crate) fn reflink_file(source: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let source_file = File::open(source)?;

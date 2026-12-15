@@ -322,7 +322,6 @@ pub fn file_operation_with_policy(
                         json!({
                             "error": "Filesystem write outside the isolated mounts",
                             "error_category": "permission_denied",
-                            "filesystem_boundary": {"path": target},
                         })
                         .into(),
                     ));

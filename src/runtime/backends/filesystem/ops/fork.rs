@@ -7,12 +7,6 @@ use super::*;
 const MAX_FORK_WORKERS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ForkProducer {
-    Snapshot,
-    Clone,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ForkLayout {
     Chain,
     Flatten,
@@ -31,19 +25,7 @@ pub(super) enum ForkTask {
     CreateVolume {
         target: PathBuf,
     },
-    CloneLayer {
-        source: PathBuf,
-        target: PathBuf,
-        reflink: bool,
-    },
-    CloneChild {
-        source: PathBuf,
-        target: PathBuf,
-        reflink: bool,
-    },
-    MakeDir {
-        path: PathBuf,
-    },
+
 }
 
 impl ForkTask {
@@ -52,16 +34,14 @@ impl ForkTask {
             ForkTask::SnapshotLayer { .. } => "snapshot_layer",
             ForkTask::SnapshotChild { .. } => "snapshot_child",
             ForkTask::CreateVolume { .. } => "create_child",
-            ForkTask::CloneLayer { .. } => "clone_layer",
-            ForkTask::CloneChild { .. } => "clone_child",
-            ForkTask::MakeDir { .. } => "prepare_dirs",
+
         }
     }
 }
 
 struct ForkPlan {
     selected: Vec<MountUnit>,
-    produced: BTreeMap<String, ForkProducer>,
+    produced: BTreeSet<String>,
     layouts: BTreeMap<String, ForkLayout>,
     snapshot_lower: BTreeMap<String, Vec<PathBuf>>,
     child_environment: Environment,
@@ -96,14 +76,7 @@ impl FilesystemBackend {
             &layer_path,
             &mut profile,
         )?;
-        let creation = match self.mechanism {
-            FilesystemMechanism::Btrfs => {
-                self.create_btrfs_mounts(&plan, &layer_path, &mut profile)
-            }
-            FilesystemMechanism::Overlay => {
-                self.create_overlay_mounts(&plan, &child_root, &layer_path, &mut profile)
-            }
-        };
+        let creation = self.create_btrfs_mounts(&plan, &layer_path, &mut profile);
         if let Err(failure) = creation {
             self.rollback_fork(&child_root, &layer_path);
             return Err(failure);
@@ -137,9 +110,10 @@ impl FilesystemBackend {
             mount.lower = mark.map_or_else(Vec::new, |mark| Self::snapshot_mount_layers(mark, mount));
             mount.upper = root.join(&mount.layer_key).join("upper");
             mount.work = root.join(&mount.layer_key).join("work");
-            mount.volume_is_subvolume = self.mechanism == FilesystemMechanism::Btrfs;
         }
         let environment = Environment {
+            t0: parent.t0,
+            writeback_pending: false,
             id: child.into(), root: root.clone(), state: EnvironmentState::Available,
             snapshot_id: Self::snapshot_id_for_child(child), parent_snapshot_id: Some(parent.snapshot_id),
             base_snapshot_id: mark.map(|mark| mark.snapshot_id.clone()),
@@ -151,7 +125,7 @@ impl FilesystemBackend {
         let units: Vec<_> = environment.mounts.values().cloned().collect();
         let created = (|| {
             fs::create_dir_all(&root).map_err(error)?;
-            for mount in units.iter().filter(|mount| mount.volume_is_subvolume) {
+            for mount in &units {
                 let volume = mount.volume()?;
                 fs::create_dir_all(volume.parent().unwrap()).map_err(error)?;
                 self.btrfs_create(volume)?;
@@ -159,7 +133,7 @@ impl FilesystemBackend {
             Self::prepare_mount_dirs(&units)
         })();
         if let Err(failure) = created {
-            let _ = remove_path(&self.config.btrfs_path, &root, self.uses_btrfs_storage());
+            let _ = remove_path(&self.config.btrfs_path, &root);
             return Err(failure);
         }
         state.environments.insert(child.into(), environment);
@@ -235,14 +209,10 @@ impl FilesystemBackend {
         if path_exists(child_root) || path_exists(layer_path) {
             let _ = remove_path(
                 &self.config.btrfs_path,
-                child_root,
-                self.uses_btrfs_storage(),
-            );
+                child_root);
             let _ = remove_path(
                 &self.config.btrfs_path,
-                layer_path,
-                self.uses_btrfs_storage(),
-            );
+                layer_path);
             if path_exists(child_root) || path_exists(layer_path) {
                 return Err(BackendError::new(format!(
                     "filesystem data for {child} already exists without an environment record"
@@ -261,29 +231,25 @@ impl FilesystemBackend {
         profile: &mut Profile,
     ) -> Result<ForkPlan, BackendError> {
         let selected = profile.run("scan", || parent_environment.managed_mounts())?;
-        let produced = profile.run("plan", || self.fork_producers(&selected));
+        let produced = profile.run("plan", || Self::changed_mounts(&selected));
         let layouts = profile.run("plan", || self.fork_layouts(&selected, &produced))?;
         let child_mounts = profile.run("plan", || {
             let mut child_mounts = BTreeMap::new();
             for mount in parent_environment.mounts.values() {
                 let key = mount.target.display().to_string();
-                let produced_here = produced.contains_key(&key);
+                let produced_here = produced.contains(&key);
                 let mut lower = mount.lower.clone();
                 if produced_here && layouts.get(&key) == Some(&ForkLayout::Chain) {
                     lower.push(layer_path.to_path_buf());
                 }
                 let unit = MountUnit {
                     target: mount.target.clone(),
-                    base: mount.base.clone(),
-                    publish: mount.publish,
+                    root_permissions: mount.root_permissions,
                     upper: child_root.join(&mount.layer_key).join("upper"),
                     work: child_root.join(&mount.layer_key).join("work"),
                     lower,
                     layer_key: mount.layer_key.clone(),
-                    volume_is_subvolume: self.mechanism == FilesystemMechanism::Btrfs
-                        || (produced_here
-                            && produced.get(&key) == Some(&ForkProducer::Snapshot)
-                            && self.snapshot_copies),
+
                 };
                 child_mounts.insert(key, unit);
             }
@@ -295,13 +261,15 @@ impl FilesystemBackend {
             .iter()
             .map(|(key, mount)| {
                 let mut chain = mount.lower.clone();
-                if produced.contains_key(key) {
+                if produced.contains(key) {
                     chain.push(layer_path.to_path_buf());
                 }
                 (key.clone(), chain)
             })
             .collect();
         let child_environment = Environment {
+            t0: parent_environment.t0,
+            writeback_pending: false,
             id: child.to_string(),
             root: child_root.to_path_buf(),
             state: EnvironmentState::Available,
@@ -324,17 +292,15 @@ impl FilesystemBackend {
     fn fork_layouts(
         &self,
         selected: &[MountUnit],
-        produced: &BTreeMap<String, ForkProducer>,
+        produced: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, ForkLayout>, BackendError> {
         let mut layouts = BTreeMap::new();
         for mount in selected {
             let key = mount.target.display().to_string();
-            if !produced.contains_key(&key) {
+            if !produced.contains(&key) {
                 continue;
             }
-            let layout = if self.config.state_directory.starts_with(&mount.target) {
-                ForkLayout::Flatten
-            } else if self.config.fork_flatten_entry_limit == 0 {
+            let layout = if self.config.fork_flatten_entry_limit == 0 {
                 ForkLayout::Chain
             } else {
                 let limit = self.config.fork_flatten_entry_limit;
@@ -347,7 +313,7 @@ impl FilesystemBackend {
             };
             if layout == ForkLayout::Chain && mount.lower.len() >= MAX_LOWER_DEPTH {
                 return Err(BackendError::new(format!(
-                    "filesystem fork would deepen the lower chain of mount {} from {} to {} layers, exceeding MAX_LOWER_DEPTH={}; refusing instead of silently switching to Flatten. Fork fewer generations or move the state directory to an independent mount",
+                    "filesystem fork would deepen the lower chain of mount {} from {} to {} layers, exceeding MAX_LOWER_DEPTH={}; refusing instead of silently switching to Flatten. Fork fewer generations",
                     mount.target.display(),
                     mount.lower.len(),
                     mount.lower.len() + 1,
@@ -371,7 +337,7 @@ impl FilesystemBackend {
         let mut chain_targets = BTreeSet::new();
         for mount in &plan.selected {
             let key = mount.target.display().to_string();
-            if plan.produced.get(&key) != Some(&ForkProducer::Snapshot) {
+            if !plan.produced.contains(&key) {
                 continue;
             }
             chain_targets.insert(key.clone());
@@ -411,149 +377,6 @@ impl FilesystemBackend {
         profile.run("prepare_dirs", || Self::prepare_mount_dirs(&units))
     }
 
-    fn create_overlay_mounts(
-        &self,
-        plan: &ForkPlan,
-        child_root: &Path,
-        layer_path: &Path,
-        profile: &mut Profile,
-    ) -> Result<(), BackendError> {
-        let staging = staging_path(layer_path);
-        let built = (|| -> Result<(), BackendError> {
-            fs::create_dir_all(&staging).map_err(error)?;
-            fs::create_dir_all(child_root).map_err(error)?;
-            let mut chains = Vec::new();
-            let mut chain_targets = BTreeSet::new();
-            for mount in &plan.selected {
-                let key = mount.target.display().to_string();
-                let Some(producer) = plan.produced.get(&key) else {
-                    continue;
-                };
-                let child_mount = plan
-                    .child_environment
-                    .mounts
-                    .get(&key)
-                    .expect("child mount exists");
-                let chain = self.overlay_chain(
-                    mount,
-                    child_mount,
-                    *producer,
-                    plan.layouts
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(ForkLayout::Flatten),
-                    &staging,
-                    &key,
-                    &mut chain_targets,
-                )?;
-                chains.push(chain);
-            }
-            for mount in plan.child_environment.mounts.values() {
-                let key = mount.target.display().to_string();
-                if path_exists(&mount.upper) || chain_targets.contains(&key) {
-                    continue;
-                }
-                chains.push(vec![ForkTask::MakeDir {
-                    path: mount.upper.clone(),
-                }]);
-            }
-            self.run_fork_chains(profile, chains)?;
-            let units: Vec<MountUnit> = plan.child_environment.mounts.values().cloned().collect();
-            profile.run("prepare_dirs", || Self::prepare_mount_dirs(&units))?;
-            Ok(())
-        })();
-        if let Err(failure) = built {
-            let _ = remove_directory_force(&staging);
-            return Err(failure);
-        }
-        profile.run("finalize", || finalize_staging(&staging, layer_path))
-    }
-
-    fn overlay_chain(
-        &self,
-        mount: &MountUnit,
-        child_mount: &MountUnit,
-        producer: ForkProducer,
-        layout: ForkLayout,
-        staging: &Path,
-        key: &str,
-        chain_targets: &mut BTreeSet<String>,
-    ) -> Result<Vec<ForkTask>, BackendError> {
-        match producer {
-            ForkProducer::Snapshot => {
-                self.overlay_snapshot_chain(mount, child_mount, layout, staging, key, chain_targets)
-            }
-            ForkProducer::Clone => {
-                self.overlay_clone_chain(mount, child_mount, layout, staging, key, chain_targets)
-            }
-        }
-    }
-
-    fn overlay_snapshot_chain(
-        &self,
-        mount: &MountUnit,
-        child_mount: &MountUnit,
-        layout: ForkLayout,
-        staging: &Path,
-        key: &str,
-        chain_targets: &mut BTreeSet<String>,
-    ) -> Result<Vec<ForkTask>, BackendError> {
-        let parent_volume = mount
-            .upper
-            .parent()
-            .ok_or_else(|| BackendError::new("snapshot-copy mount upper has no volume parent"))?;
-        let layer_volume = staging.join(&mount.layer_key);
-        let child_volume = child_mount
-            .upper
-            .parent()
-            .ok_or_else(|| BackendError::new("snapshot-copy child upper has no volume parent"))?;
-        let mut chain = vec![ForkTask::SnapshotLayer {
-            source: parent_volume.to_path_buf(),
-            target: layer_volume.clone(),
-        }];
-        chain_targets.insert(key.to_string());
-        if layout == ForkLayout::Flatten {
-            chain.push(ForkTask::SnapshotChild {
-                source: layer_volume,
-                target: child_volume.to_path_buf(),
-            });
-        } else {
-            chain.push(ForkTask::CreateVolume {
-                target: child_volume.to_path_buf(),
-            });
-        }
-        Ok(chain)
-    }
-
-    fn overlay_clone_chain(
-        &self,
-        mount: &MountUnit,
-        child_mount: &MountUnit,
-        layout: ForkLayout,
-        staging: &Path,
-        key: &str,
-        chain_targets: &mut BTreeSet<String>,
-    ) -> Result<Vec<ForkTask>, BackendError> {
-        let reflink = self.reflink_available;
-        let mut chain = vec![ForkTask::CloneLayer {
-            source: mount.upper.clone(),
-            target: mount.layer_upper(staging),
-            reflink,
-        }];
-        if layout == ForkLayout::Flatten {
-            let _ = child_mount.upper.parent().ok_or_else(|| {
-                BackendError::new("snapshot-copy child upper has no volume parent")
-            })?;
-            chain_targets.insert(key.to_string());
-            chain.push(ForkTask::CloneChild {
-                source: mount.upper.clone(),
-                target: child_mount.upper.clone(),
-                reflink,
-            });
-        }
-        Ok(chain)
-    }
-
     fn commit_fork(
         &self,
         child: &str,
@@ -591,32 +414,11 @@ impl FilesystemBackend {
         Ok(())
     }
 
-    pub(crate) fn fork_producers(&self, selected: &[MountUnit]) -> BTreeMap<String, ForkProducer> {
-        let mut produced = BTreeMap::new();
-        for mount in selected {
-            if upper_is_empty(&mount.upper) {
-                continue;
-            }
-            let key = mount.target.display().to_string();
-            let producer = if self.mechanism == FilesystemMechanism::Btrfs {
-                ForkProducer::Snapshot
-            } else if self.snapshot_copies {
-                if !mount.volume_is_subvolume {
-                    ForkProducer::Clone
-                } else {
-                    let count = upper_entry_count(&mount.upper, SNAPSHOT_CLONE_ENTRY_LIMIT);
-                    if count < SNAPSHOT_CLONE_ENTRY_LIMIT {
-                        ForkProducer::Clone
-                    } else {
-                        ForkProducer::Snapshot
-                    }
-                }
-            } else {
-                ForkProducer::Clone
-            };
-            produced.insert(key, producer);
-        }
-        produced
+    pub(crate) fn changed_mounts(selected: &[MountUnit]) -> BTreeSet<String> {
+        selected.iter().filter(|mount| !upper_is_empty(&mount.upper)
+            || fs::metadata(&mount.upper).is_ok_and(|info| (info.mode(), info.uid(), info.gid()) != mount.root_permissions))
+            .map(|mount| mount.target.display().to_string())
+            .collect()
     }
 
     fn run_fork_task(&self, task: &ForkTask) -> Result<(), BackendError> {
@@ -639,17 +441,7 @@ impl FilesystemBackend {
                 }
                 self.btrfs_create(target)
             }
-            ForkTask::CloneLayer {
-                source,
-                target,
-                reflink,
-            } => clone_upper(source, target, *reflink),
-            ForkTask::CloneChild {
-                source,
-                target,
-                reflink,
-            } => clone_upper(source, target, *reflink),
-            ForkTask::MakeDir { path } => fs::create_dir_all(path).map_err(error),
+
         }
     }
 
@@ -740,13 +532,9 @@ impl FilesystemBackend {
     pub(super) fn rollback_fork(&self, child_root: &Path, layer_path: &Path) {
         let _ = remove_path(
             &self.config.btrfs_path,
-            child_root,
-            self.uses_btrfs_storage(),
-        );
+            child_root);
         let _ = remove_path(
             &self.config.btrfs_path,
-            layer_path,
-            self.uses_btrfs_storage(),
-        );
+            layer_path);
     }
 }

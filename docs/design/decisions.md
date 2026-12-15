@@ -27,9 +27,9 @@
 ## 3. Runtime 与文件系统隔离
 
 - **自研 Runtime，控制面经 runtime proxy 接入，OS 特权留在 Runtime 侧**：通用沙箱缺少廉价 COW 分叉、批量快删与增量提升；proxy 隔离传输协议与语义，特权不泄漏到控制面或 Agent。
-- **Branch 独占 Environment，Runtime 内部组合 Backend instance**：控制面清晰审计资源归属，后端实例共享策略保留在 Runtime 内部；节点配置（`runtime.toml` 与 `allowed_roots`）与每次 run 的 `isolated_paths` 分离。
-- **文件系统首选挂载命名空间 + OverlayFS / btrfs COW（路线 A），不采用 FUSE**：直接复用内核页缓存与原生 POSIX 语义，O(1) 派生与异步清理；状态目录必须位于被隔离挂载点外，按 `upper` 条目数（阈值 256）自适应选 Flatten 或 Chain（深度上限 96）。
-- **Authority 增量直接覆盖物化**：任务完成或中断时排空写者，按相对基准的增量最终视图写回宿主（不沿符号链接越界），避免全量扫描并确保落地确定性。
+- **Branch 独占 Environment，Runtime 内部组合 Backend instance**。Control plane 审计资源归属，Runtime 分配环境及其隔离边界。
+- **原生 Linux 文件系统隔离**。特权 Runtime 使用 loop 挂载的稀疏 btrfs 镜像保存覆盖层，在宿主数据挂载的原路径使用 OverlayFS。执行进程使用调用者身份，让跨目录操作与文件权限遵循宿主 Linux 语义。
+- **全盘增量物化**。在任何宿主写入前，用任务起点 `T0` 检查 Authority 改写路径和目录重定向源子树。用户显式选择如何处理冲突。通过预检后，Runtime 直接并行写回，在各目标提交前复查宿主状态。
 
 ## 4. Agent 接入与交互边界
 

@@ -20,7 +20,6 @@ use crate::runtime::launch_plan::{LaunchFragment, MountEntry};
 mod action_writes;
 mod backend_impl;
 mod btrfs;
-mod compact;
 mod config;
 mod copy;
 mod execution;
@@ -41,9 +40,10 @@ mod profile;
 mod refs;
 mod replay;
 mod state;
+mod storage;
 mod util;
 
-pub use config::{FilesystemConfig, FilesystemMechanism, ForkCost};
+pub use config::FilesystemConfig;
 pub use intercept::{FirstWriteSignal, FirstWriteSink};
 pub type ForkPointSink = Arc<dyn Fn(&BackendContext, &CancelHandle, &mut dyn FnMut(&str) -> Result<(), BackendError>) -> Result<(), BackendError> + Send + Sync>;
 use copy::*;
@@ -53,7 +53,6 @@ use refs::{DeleteWorker, spawn_delete_worker};
 use replay::*;
 use util::*;
 
-pub(crate) const SNAPSHOT_CLONE_ENTRY_LIMIT: usize = 256;
 
 pub(crate) const DEFAULT_FORK_FLATTEN_ENTRY_LIMIT: usize = 256;
 
@@ -64,24 +63,18 @@ use state::{BackendState, Environment, MountUnit, OperationRecord, SnapshotRecor
 
 pub struct FilesystemBackend {
     config: FilesystemConfig,
-    _state_directory_lock: Arc<fs::File>,
     process: Arc<crate::runtime::backends::filesystem::process::Processes>,
     holder_starts: Mutex<HashMap<String, Arc<execution::HolderStart>>>,
     launches: Mutex<HashMap<String, (crate::protocol::contract::AgentLaunch, Option<Arc<Mutex<action_writes::Watch>>>)>>,
-    mechanism: FilesystemMechanism,
     fast_delete: bool,
-    btrfs_incremental_diff: bool,
-    fork_cost: ForkCost,
-    snapshot_copies: bool,
-    reflink_available: bool,
-    usable: bool,
     state: Arc<Mutex<BackendState>>,
-    overlay_targets: Mutex<Option<Vec<PathBuf>>>,
     next_token: AtomicU64,
     delete_worker: Arc<DeleteWorker>,
-    compactions: Arc<compact::CompactionManager>,
     intercept_policies: Arc<Mutex<HashMap<String, (u64, crate::protocol::contract::DomainEffectRules)>>>,
     fork_point_sink: Mutex<Option<ForkPointSink>>,
+    storage: storage::Storage,
+    delete_thread: Mutex<Option<thread::JoinHandle<()>>>,
+    writeback: Mutex<()>,
 }
 
 impl FilesystemBackend {
@@ -92,15 +85,7 @@ impl FilesystemBackend {
             state_directory,
             ..config
         };
-        let directory_lock = Arc::new(fs::File::open(&config.state_directory).map_err(error)?);
-        use std::os::fd::AsRawFd;
-        if unsafe { libc::flock(directory_lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(BackendError::new(format!(
-                "cannot lock filesystem state directory {}: {}",
-                config.state_directory.display(),
-                std::io::Error::last_os_error()
-            )));
-        }
+        let storage = storage::Storage::mount(&config.state_directory)?;
         let trash = config.state_directory.join("trash");
         fs::create_dir_all(&trash).map_err(error)?;
         if !fs::symlink_metadata(&trash).map_err(error)?.is_dir() {
@@ -128,123 +113,46 @@ impl FilesystemBackend {
                     .map_err(error)?;
             }
         }
-        let probe = Self {
-            _state_directory_lock: Arc::clone(&directory_lock),
+        let mut backend = Self {
             config: config.clone(),
             process: Arc::new(crate::runtime::backends::filesystem::process::Processes::new()),
             holder_starts: Mutex::default(),
             launches: Mutex::default(),
-            mechanism: FilesystemMechanism::Overlay,
             fast_delete: false,
-            btrfs_incremental_diff: false,
-            fork_cost: ForkCost::Copy,
-            snapshot_copies: false,
-            reflink_available: false,
-            usable: false,
             state: Arc::new(Mutex::new(BackendState {
                 environments: HashMap::new(),
                 snapshots: HashMap::new(),
                 operations: BTreeMap::new(),
             })),
-            overlay_targets: Mutex::new(None),
             next_token: AtomicU64::new(1),
-            delete_worker: Arc::new(DeleteWorker::new(&config, false, false)),
-            compactions: Arc::new(compact::CompactionManager::new()),
+            delete_worker: Arc::new(DeleteWorker::new(&config, false)),
             intercept_policies: Arc::default(),
             fork_point_sink: Mutex::default(),
+            storage,
+            delete_thread: Mutex::default(),
+            writeback: Mutex::default(),
         };
-        let overlay_ok = probe.probe_overlay();
-        let (btrfs_ok, fast_delete) = if overlay_ok && !config.force_overlay {
-            probe.probe_btrfs()
-        } else {
-            (false, false)
-        };
-        let kernel_incremental = btrfs_ok && probe.probe_btrfs_incremental();
-        let btrfs_incremental_diff = kernel_incremental;
-        let mechanism = if btrfs_ok && btrfs_incremental_diff {
-            FilesystemMechanism::Btrfs
-        } else {
-            FilesystemMechanism::Overlay
-        };
-        if btrfs_ok && !btrfs_incremental_diff {
-            eprintln!(
-                "filesystem: btrfs create/snapshot works but incremental diff is unavailable; falling back to overlay"
-            );
+        if !backend.probe_overlay() {
+            return Err(BackendError::new("native OverlayFS probe failed"));
         }
-        let snapshot_copies = mechanism == FilesystemMechanism::Overlay
-            && !config.force_overlay
-            && btrfs_ok
-            && probe.probe_btrfs_snapshot_copies();
-        let reflink_available = probe.probe_reflink();
-        let fork_cost = if mechanism == FilesystemMechanism::Btrfs {
-            ForkCost::BtrfsSnapshot
-        } else if snapshot_copies {
-            ForkCost::BtrfsSnapshot
-        } else if reflink_available {
-            ForkCost::Reflink
-        } else {
-            ForkCost::Copy
-        };
-        eprintln!(
-            "filesystem: data plane={} fast_delete={} incremental_diff={} fork_cost={} snapshot_copies={}",
-            mechanism.as_str(),
-            mechanism == FilesystemMechanism::Btrfs && fast_delete,
-            btrfs_incremental_diff,
-            fork_cost.as_str(),
-            snapshot_copies
-        );
-        let use_btrfs =
-            mechanism == FilesystemMechanism::Btrfs || fork_cost == ForkCost::BtrfsSnapshot;
-        let delete_worker = Arc::new(DeleteWorker::new(
-            &config,
-            use_btrfs
-                || rustix::fs::fstatfs(&*directory_lock)
-                    .is_ok_and(|stat| stat.f_type as u64 == libc::BTRFS_SUPER_MAGIC as u64),
-            fast_delete,
-        ));
-        let backend = Self {
-            _state_directory_lock: directory_lock,
-            process: Arc::new(process::Processes::with_instance(&config.state_directory, overlay_ok)?),
-            holder_starts: Mutex::default(),
-            launches: Mutex::default(),
-            config,
-            mechanism,
-            fast_delete,
-            btrfs_incremental_diff,
-            fork_cost,
-            snapshot_copies,
-            reflink_available,
-            usable: overlay_ok,
-            state: Arc::new(Mutex::new(BackendState {
-                environments: HashMap::new(),
-                snapshots: HashMap::new(),
-                operations: BTreeMap::new(),
-            })),
-            overlay_targets: Mutex::new(None),
-            next_token: AtomicU64::new(1),
-            delete_worker,
-            compactions: Arc::new(compact::CompactionManager::new()),
-            intercept_policies: Arc::default(),
-            fork_point_sink: Mutex::default(),
-        };
+        let (btrfs_ok, fast_delete) = backend.probe_btrfs();
+        if !btrfs_ok || !backend.probe_btrfs_incremental() {
+            return Err(BackendError::new("btrfs snapshot and incremental diff support is required"));
+        }
+        backend.process = Arc::new(process::Processes::with_instance(&config.state_directory, true)?);
+        backend.fast_delete = fast_delete;
+        backend.delete_worker = Arc::new(DeleteWorker::new(&config, fast_delete));
         fs::create_dir_all(backend.environments_root()).map_err(error)?;
         fs::create_dir_all(backend.snapshots_root()).map_err(error)?;
-        fs::create_dir_all(backend.layers_root()).map_err(error)?;
         fs::create_dir_all(backend.diffs_root()).map_err(error)?;
-        spawn_delete_worker(Arc::clone(&backend.delete_worker));
+        backend.delete_thread = Mutex::new(Some(spawn_delete_worker(Arc::clone(&backend.delete_worker))));
         let trash_has_entries = fs::read_dir(backend.trash_root())
             .map(|mut entries| entries.next().is_some())
             .unwrap_or(false);
         if trash_has_entries {
             backend.delete_worker.signal();
         }
-        let overlaps = backend.state_overlap_mounts();
-        if !overlaps.is_empty() {
-            eprintln!(
-                "filesystem: state_directory_overlaps_mount={:?} startup=refused_by_default unless internal allow_overlapping_state_directory=true; flatten fallback retained for tests/diagnostics (fork_cost=O(upper) diff_cost=O(upper))",
-                overlaps
-            );
-        }
+
         Ok(backend)
     }
 
@@ -262,18 +170,23 @@ impl FilesystemBackend {
         self.process.intercept.as_ref().is_some_and(intercept::Instance::enabled)
     }
 
-    pub fn mechanism(&self) -> FilesystemMechanism {
-        self.mechanism
+    fn stop(&self) -> Result<(), BackendError> {
+        let mut starts = self
+            .holder_starts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for start in starts.values() {
+            let _ = start.wait();
+        }
+        self.process.stop_all();
+        starts.clear();
+        self.process.release_manager();
+        self.delete_worker.shutdown();
+        if let Some(worker) = self.delete_thread.lock().map_err(error)?.take() {
+            worker.join().map_err(|_| BackendError::new("filesystem deletion worker panicked"))?;
+        }
+        self.storage.close()
     }
-
-    pub fn fast_delete(&self) -> bool {
-        self.fast_delete
-    }
-
-    pub fn fork_cost(&self) -> ForkCost {
-        self.fork_cost
-    }
-
 
     pub(super) fn environments_root(&self) -> PathBuf {
         self.config.state_directory.join("environments")
@@ -281,10 +194,6 @@ impl FilesystemBackend {
 
     pub(super) fn snapshots_root(&self) -> PathBuf {
         self.config.state_directory.join("snapshots")
-    }
-
-    pub(super) fn layers_root(&self) -> PathBuf {
-        self.config.state_directory.join("layers")
     }
 
     pub(super) fn trash_root(&self) -> PathBuf {
@@ -337,8 +246,7 @@ impl FilesystemBackend {
             let existed = mount.upper.exists();
             fs::create_dir_all(&mount.upper).map_err(error)?;
             if !existed {
-                let base = mount.base.as_deref().unwrap_or(&mount.target);
-                mirror_dir_metadata(base, &mount.upper)?;
+                mirror_dir_metadata(&mount.target, &mount.upper)?;
             }
             reset_dir(&mount.work)?;
             ensure_overlay_work(&mount.upper, &mount.work)?;
@@ -464,15 +372,8 @@ impl FilesystemBackend {
         Ok(())
     }
 
-    pub(super) fn uses_btrfs_storage(&self) -> bool {
-        self.mechanism == FilesystemMechanism::Btrfs || self.fork_cost == ForkCost::BtrfsSnapshot
-    }
-
     pub(super) fn layer_path_for(&self, snapshot_id: &str) -> PathBuf {
-        match self.mechanism {
-            FilesystemMechanism::Btrfs => self.snapshots_root().join(snapshot_id),
-            FilesystemMechanism::Overlay => self.layers_root().join(snapshot_id),
-        }
+        self.snapshots_root().join(snapshot_id)
     }
 
     pub(super) fn environment(
@@ -488,16 +389,8 @@ impl FilesystemBackend {
 
 impl Drop for FilesystemBackend {
     fn drop(&mut self) {
-        let starts = self
-            .holder_starts
-            .get_mut()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for start in starts.values() {
-            let _ = start.wait();
+        if let Err(failure) = self.stop() {
+            eprintln!("filesystem: shutdown: {failure}");
         }
-        self.process.stop_all();
-        starts.clear();
-        self.compactions.wait_all();
-        self.delete_worker.shutdown();
     }
 }

@@ -156,10 +156,22 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
                 running,
                 notice,
                 connected,
+                materialization_conflicts,
             } => {
                 view.ready = ready;
                 view.running = running;
                 view.notice = notice;
+                if !materialization_conflicts.is_empty() {
+                    view.notice = materialization_conflicts.iter().fold(
+                        format!("{}\n/overwrite, /skip, /discard", view.notice),
+                        |mut text, conflict| {
+                            use std::fmt::Write;
+                            let _ = write!(text, "\n{}: {}{}", conflict.path, conflict.reason,
+                                if conflict.overwritable { "" } else { " (cannot overwrite)" });
+                            text
+                        },
+                    );
+                }
                 view.connected = connected;
                 if !connected {
                     view.prompts.clear();

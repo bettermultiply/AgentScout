@@ -310,7 +310,7 @@ impl FilesystemBackend {
             let in_lower = mount.lower.iter().any(|layer| layer == &base_record.path);
             let (mut delta, redirects) = if in_lower {
                 self.delta_since(&source_environment, mount, &base_record.path)?
-            } else if self.mechanism == FilesystemMechanism::Btrfs && path_exists(&base_layer) {
+            } else if path_exists(&base_layer) {
                 let (delta, redirects, _) =
                     self.btrfs_delta(&source_environment, mount, &base_record.path)?;
                 (delta, redirects)

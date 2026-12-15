@@ -87,6 +87,12 @@ impl Processes {
         }
     }
 
+    pub(super) fn release_manager(&self) {
+        // The instance lock file pins the state mount until the manager is dropped.
+        let mut manager = self.manager.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        drop(manager.take());
+    }
+
     pub(super) fn configure_network(&self, config: &NetworkConfig) {
         let mut manager = self.manager.lock().unwrap();
         if self.network.get().is_none()

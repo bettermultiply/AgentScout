@@ -11,16 +11,14 @@ use ascout::runtime::launch_plan::MountEntry;
 
 #[path = "../src/runtime/backends/filesystem/scratch_dir.rs"]
 mod scratch_dir;
-use scratch_dir::{ScratchDir, mount_id};
+use scratch_dir::ScratchDir;
 
 const CHANGED_FILES: usize = 10;
 
 struct Case {
     name: &'static str,
     base: &'static str,
-    separate_state: bool,
     flatten_limit: usize,
-    isolate_unmanaged: bool,
 }
 
 #[derive(Debug)]
@@ -55,52 +53,24 @@ fn run() -> Result<(), String> {
         .map(|value| value.split(',').filter_map(|v| v.parse().ok()).collect())
         .unwrap_or_else(|| vec![100, 10_000, 100_000]);
     let cases = [
-        ("reflink-flatten", "/var/tmp", false, usize::MAX, true),
-        ("reflink-lower", "/var/tmp", true, 0, true),
-        ("reflink-chain-nonoverlap", "/var/tmp", true, 0, false),
-        (
-            "reflink-flatten-nonoverlap",
-            "/var/tmp",
-            true,
-            usize::MAX,
-            false,
-        ),
-        ("tmpfs-flatten", "/tmp", false, usize::MAX, true),
-        (
-            "btrfs-snapshot-flatten",
-            "/var/tmp",
-            false,
-            usize::MAX,
-            true,
-        ),
-        ("btrfs-snapshot-lower", "/var/tmp", true, 0, true),
-    ]
-    .map(
-        |(name, base, separate_state, flatten_limit, isolate_unmanaged)| Case {
-            name,
-            base,
-            separate_state,
-            flatten_limit,
-            isolate_unmanaged,
-        },
-    );
+        ("btrfs-snapshot-flatten", "/var/tmp", usize::MAX),
+        ("btrfs-snapshot-chain", "/var/tmp", 0),
+        ("btrfs-snapshot-tmp", "/tmp", usize::MAX),
+    ].map(|(name, base, flatten_limit)| Case { name, base, flatten_limit });
 
     let source = fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
         .map_err(|error| format!("resolve source directory: {error}"))?;
-    let state_base = std::env::var_os("ASCOUT_PRIV_STATE_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from);
     println!("machine:");
     println!("  kernel: {}", uname("-r"));
     println!("  cpu: {}", cpu_model());
-    println!("\ncase,N,operation,p50_ms,p95_ms,fork_cost,mechanism,overlaps");
+    println!("\ncase,N,operation,p50_ms,p95_ms,fork_cost,mechanism");
     let filter = std::env::var("ASCOUT_BENCH_CASES").unwrap_or_default();
     for case in &cases {
         if !filter.is_empty() && !case.name.contains(&filter) {
             continue;
         }
         for &n in &sizes {
-            match with_case_dirs(case, &source, state_base.as_deref(), n, iterations) {
+            match with_case_dirs(case, &source, n, iterations) {
                 Ok(()) => (),
                 Err(CaseError::Unsupported(error)) => {
                     println!("{},{n},all,SKIP: {error},,,,", case.name);
@@ -123,101 +93,23 @@ fn outside_source(path: &Path, source: &Path) -> Result<PathBuf, CaseError> {
     Ok(resolved)
 }
 
-fn fs_type(path: &Path) -> Option<String> {
-    let output = Command::new("stat")
-        .args(["-f", "-c", "%T"])
-        .arg(path)
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-}
-
-fn separate_state_dir(
-    case: &Case,
-    workspace_base: &Path,
-    source: &Path,
-    state_base: Option<&Path>,
-) -> Result<ScratchDir, CaseError> {
-    let workspace_mount = mount_id(workspace_base).map_err(|error| error.to_string())?;
-    let prefix = "ascout-fs-bench-state-";
-    if let Some(path) = state_base {
-        let base = outside_source(path, source)?;
-        if mount_id(&base).map_err(|error| format!("{}: {error}", base.display()))?
-            == workspace_mount
-        {
-            return Err(CaseError::Unsupported(format!(
-                "ASCOUT_PRIV_STATE_DIR={} must be on a different mount from {}",
-                base.display(),
-                workspace_base.display()
-            )));
-        }
-        return ScratchDir::new(&base, prefix)
-            .map_err(|error| format!("ASCOUT_PRIV_STATE_DIR={}: {error}", base.display()).into());
-    }
-
-    let cache = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
-    let home_cache = std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cache"));
-    let needs_btrfs = case.name.starts_with("btrfs-snapshot");
-    for candidate in [cache, home_cache]
-        .into_iter()
-        .flatten()
-        .filter(|p| p.is_absolute())
-    {
-        let Ok(base) = outside_source(&candidate, source) else {
-            continue;
-        };
-        if mount_id(&base).is_ok_and(|id| id != workspace_mount)
-            && (!needs_btrfs || fs_type(&base).as_deref() == Some("btrfs"))
-        {
-            if let Ok(dir) = ScratchDir::new(&base, prefix) {
-                return Ok(dir);
-            }
-        }
-    }
-    let fs_requirement = if needs_btrfs { " btrfs" } else { "" };
-    Err(CaseError::Unsupported(format!(
-        "no writable{fs_requirement} cache directory outside the source tree on a different mount from {}; set ASCOUT_PRIV_STATE_DIR",
-        workspace_base.display()
-    )))
-}
-
 fn with_case_dirs(
     case: &Case,
     source: &Path,
-    state_base: Option<&Path>,
     n: usize,
     iterations: usize,
 ) -> Result<(), CaseError> {
     let failed_io = |error: std::io::Error| CaseError::Failed(error.to_string());
     let workspace_base = outside_source(Path::new(case.base), source)?;
     let root = ScratchDir::new(&workspace_base, "ascout-fs-bench-").map_err(failed_io)?;
-    let mut state_root = None;
     let result = (|| {
-        if case.separate_state {
-            state_root = Some(separate_state_dir(
-                case,
-                &workspace_base,
-                source,
-                state_base,
-            )?);
-        }
-        let state = state_root.as_ref().unwrap_or(&root).path().join("state");
+        let state = root.path().join("state");
         let workspace = root.path().join("ws");
         fs::create_dir(&state).map_err(failed_io)?;
         fs::create_dir(&workspace).map_err(failed_io)?;
-        if let Some(fs_type) = fs_type(&state) {
-            eprintln!("  case {} state_fs={fs_type}", case.name);
-        }
         run_case(case, &state, &workspace, n, iterations)
     })();
-    let cleanup_errors = state_root
-        .into_iter()
-        .chain([root])
-        .filter_map(|dir| dir.close().err().map(|e| e.to_string()))
-        .collect::<Vec<_>>();
+    let cleanup_errors = root.close().err().map(|error| error.to_string()).into_iter().collect::<Vec<_>>();
     if cleanup_errors.is_empty() {
         result
     } else {
@@ -241,12 +133,9 @@ fn run_case(
     iterations: usize,
 ) -> Result<(), CaseError> {
     let mut config = FilesystemConfig::new(state);
-    config.force_overlay = !case.name.starts_with("btrfs-snapshot");
-    config.isolate_unmanaged_mounts = case.isolate_unmanaged;
     config.fork_flatten_entry_limit = case.flatten_limit;
     // Benchmark layouts deliberately place the state directory under an
     // isolated mount (including the *-flatten cases); production must not.
-    config.allow_overlapping_state_directory = true;
     let backend = FilesystemBackend::new(config).map_err(|e| e.to_string())?;
     let capabilities = backend.capabilities();
     if !capabilities.branch_environment {
@@ -254,10 +143,6 @@ fn run_case(
             "bubblewrap overlay probe failed".into(),
         ));
     }
-    let overlaps = capabilities
-        .state_directory_overlaps_mount
-        .clone()
-        .unwrap_or_default();
     let fork_cost = capabilities
         .filesystem_fork_cost
         .clone()
@@ -267,7 +152,7 @@ fn run_case(
             "btrfs snapshot copies unavailable".into(),
         ));
     }
-    let mechanism = backend.mechanism().as_str().to_string();
+    let mechanism = "btrfs".to_string();
     let cwd = workspace;
     let mut total = BTreeMap::<&'static str, Vec<Duration>>::new();
     backend
@@ -334,23 +219,17 @@ fn run_case(
     backend
         .cleanup(&BackendContext::new("root"))
         .map_err(|e| e.to_string())?;
-    let overlaps_text = if overlaps.is_empty() {
-        "-".to_string()
-    } else {
-        overlaps.join("|")
-    };
     for (operation, samples) in total {
         let (p50, p95) = percentile(&samples);
         println!(
-            "{},{},{},{:.3},{:.3},{},{},{}",
+            "{},{},{},{:.3},{:.3},{},{}",
             case.name,
             n,
             operation,
             p50.as_secs_f64() * 1000.0,
             p95.as_secs_f64() * 1000.0,
             fork_cost,
-            mechanism,
-            overlaps_text
+            mechanism
         );
     }
     Ok(())
@@ -368,19 +247,21 @@ fn workspace_upper(
         cwd: cwd.to_path_buf(),
         log: cwd.join("bench.log"),
         instance_id: None,
+        uid: Some(std::env::var("SUDO_UID").ok().and_then(|value| value.parse().ok()).ok_or("run via sudo")?),
+        gid: Some(std::env::var("SUDO_GID").ok().and_then(|value| value.parse().ok()).ok_or("run via sudo")?),
         env: BTreeMap::new(),
     };
     let fragment = backend
         .launch_fragment(&context, &launch)
         .map_err(|e| e.to_string())?;
-    for entry in fragment.mounts {
-        if let MountEntry::Overlay { target, upper, .. } = entry {
-            if cwd.starts_with(&target) {
-                return Ok(upper);
-            }
-        }
-    }
-    Err(format!("no overlay mount for {}", cwd.display()))
+    let (target, upper) = fragment.mounts.into_iter().filter_map(|entry| match entry {
+        MountEntry::Overlay { target, upper, .. } if cwd.starts_with(&target) => Some((target, upper)),
+        _ => None,
+    }).max_by_key(|(target, _)| target.components().count())
+        .ok_or_else(|| format!("no overlay mount for {}", cwd.display()))?;
+    let path = upper.join(cwd.strip_prefix(target).map_err(|error| error.to_string())?);
+    fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+    Ok(path)
 }
 
 fn write_bench_file(upper: &Path, index: usize) -> Result<(), String> {

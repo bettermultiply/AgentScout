@@ -4,31 +4,11 @@ use serde::{Deserialize, Serialize};
 use std::io::{self, Write};
 
 #[derive(Serialize, Deserialize)]
-enum Request {
-    Mount(Overlay),
-    ProbeBatch(Vec<ProbeTarget>),
-}
-
-#[derive(Serialize, Deserialize)]
-struct Overlay {
-    lowers: Vec<PathBuf>,
-    writable: Option<(PathBuf, PathBuf)>,
-    target: PathBuf,
-    publication: Option<Publication>,
-}
-
-#[derive(Serialize, Deserialize)]
 pub(super) struct ProbeTarget {
     pub(super) lower: PathBuf,
     pub(super) upper: PathBuf,
     pub(super) work: PathBuf,
     pub(super) target: PathBuf,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Publication {
-    package: PathBuf,
-    selection: BTreeMap<String, bool>,
 }
 
 pub(super) fn probe(lower: &Path, upper: &Path, work: &Path, target: &Path) -> bool {
@@ -48,7 +28,7 @@ pub(super) fn probe_batch(targets: Vec<ProbeTarget>) -> Vec<bool> {
         return Vec::new();
     }
     let count = targets.len();
-    let Ok(request) = serde_json::to_vec(&Request::ProbeBatch(targets)) else {
+    let Ok(request) = serde_json::to_vec(&targets) else {
         return vec![false; count];
     };
     let Ok(executable) = process::holder_executable() else {
@@ -83,66 +63,10 @@ pub(super) fn probe_batch(targets: Vec<ProbeTarget>) -> Vec<bool> {
         .unwrap_or_else(|| vec![false; count])
 }
 
-pub(super) fn export(
-    lowers: Vec<PathBuf>,
-    target: PathBuf,
-    package: PathBuf,
-    selection: BTreeMap<String, bool>,
-) -> Result<(), BackendError> {
-    let request = serde_json::to_vec(&Request::Mount(Overlay {
-        lowers,
-        writable: None,
-        target,
-        publication: Some(Publication { package, selection }),
-    }))
-    .map_err(error)?;
-    let mut child = Command::new(process::holder_executable()?)
-        .arg("--overlay")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(error)?;
-    let sent = child.stdin.take().unwrap().write_all(&request);
-    let output = child.wait_with_output().map_err(error)?;
-    if !output.status.success() {
-        return Err(BackendError::new(format!(
-            "native overlay mount: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    sent.map_err(error)
-}
-
-/// Runs in the single-threaded mount helper. The adapter's mounts and credentials stay intact.
 pub fn run() -> io::Result<()> {
-    let request: Request = serde_json::from_reader(io::stdin().lock())?;
-    sys_mount::enter_user_mount_ns()?;
-    match request {
-        Request::Mount(plan) => run_mount(plan),
-        Request::ProbeBatch(targets) => run_probe_batch(targets),
-    }
-}
-
-fn run_mount(plan: Overlay) -> io::Result<()> {
-    let lowers: Vec<_> = plan
-        .lowers
-        .iter()
-        .rev()
-        .map(|path| sys_mount::open_dir_fd(path))
-        .collect::<io::Result<_>>()?;
-    let writable = plan
-        .writable
-        .as_ref()
-        .map(|(upper, work)| Ok::<_, io::Error>((sys_mount::open_dir_fd(upper)?, sys_mount::open_dir_fd(work)?)))
-        .transpose()?;
-    let writable_refs = writable.as_ref().map(|(u, w)| (u, w));
-    sys_mount::mount_overlay_fds(&lowers, writable_refs, &plan.target)?;
-    if let Some(publication) = plan.publication {
-        materialize::export(&plan.target, &publication.package, publication.selection)
-            .map_err(|failure| io::Error::other(failure.to_string()))?;
-    }
-    Ok(())
+    let targets = serde_json::from_reader(io::stdin().lock())?;
+    sys_mount::enter_mount_ns()?;
+    run_probe_batch(targets)
 }
 
 fn run_probe_batch(targets: Vec<ProbeTarget>) -> io::Result<()> {

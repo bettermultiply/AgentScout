@@ -281,7 +281,7 @@ impl<'a> Execution<'a> {
         policy.confirm_models(&connection.models)?;
         let commands = session::connected(tree, policy, capabilities, command)?;
         let _ = self.flush_observations(tree);
-        let _ = self.publish(tree.execution_id(), false, false, "Starting Agent session…");
+        let _ = self.publish(tree.execution_id(), false, false, "Starting Agent session…", &[]);
         Ok((connection, commands))
     }
 
@@ -300,7 +300,7 @@ impl<'a> Execution<'a> {
         let runtime_result = cleanup(runtime, capabilities, tree);
         let mut observation_result = self.flush_observations(tree);
         let task_id = tree.execution_id();
-        observation_result = observation_result.and(self.publish(task_id, false, false, "Stopped"));
+        observation_result = observation_result.and(self.publish(task_id, false, false, "Stopped", &[]));
         observation_result = observation_result.and(self.append_observation(
             task_id,
             ObservationContent::RunStatus {
@@ -308,6 +308,7 @@ impl<'a> Execution<'a> {
                 running: false,
                 notice: "Control plane disconnected".into(),
                 connected: false,
+                materialization_conflicts: Vec::new(),
             },
         ));
         self.ledger.disconnect_readers();
@@ -343,10 +344,11 @@ impl<'a> Execution<'a> {
         ready: bool,
         running: bool,
         notice: &str,
+        conflicts: &[crate::protocol::contract::MaterializationConflict],
     ) -> io::Result<()> {
         if matches!(&self.last_status, Some(ObservationContent::RunStatus {
-            ready: previous_ready, running: previous_running, notice: previous_notice, connected: true,
-        }) if (ready, running, notice) == (*previous_ready, *previous_running, previous_notice.as_str()))
+            ready: previous_ready, running: previous_running, notice: previous_notice, connected: true, materialization_conflicts: previous_conflicts,
+        }) if (ready, running, notice, conflicts) == (*previous_ready, *previous_running, previous_notice.as_str(), previous_conflicts.as_slice()))
         {
             return Ok(());
         }
@@ -355,6 +357,7 @@ impl<'a> Execution<'a> {
             running,
             notice: notice.into(),
             connected: true,
+            materialization_conflicts: conflicts.to_vec(),
         };
         self.append_observation(task_id, status.clone())?;
         self.last_status = Some(status);
@@ -754,15 +757,22 @@ impl<'a> Task<'a, '_> {
         policy: &'scope CompiledPolicy,
         engine: &'scope PolicyEngine,
     ) -> io::Result<(Vec<AgentCommand>, bool, bool)> {
-        if let Some(environment) = self.tree.start_materialization() {
+        if let Some((environment, resolution)) = self.tree.start_materialization() {
             self.flush_records()?;
             let sender = events.clone();
             let context = telemetry::current();
             scope.spawn(move || {
                 let _context = context.attach();
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    runtime_call(runtime, &environment, Operation::MaterializeAuthority)
-                        .map_err(|error| error.to_string())
+                    let result = runtime.call(&environment, Operation::MaterializeAuthority { resolution })
+                        .map_err(|error| error.to_string())?;
+                    if result.status == crate::protocol::contract::ResultStatus::Completed
+                        || result.filesystem.as_ref().is_some_and(|fs| !fs.materialization_conflicts.is_empty())
+                    {
+                        Ok(result)
+                    } else {
+                        Err(result.reason.unwrap_or_else(|| "Runtime writeback failed".into()))
+                    }
                 }))
                 .unwrap_or_else(|_| Err("Materialization panicked".into()));
                 let _ = sender.send(Event::Materialized(result));
@@ -1013,9 +1023,10 @@ impl<'a> Task<'a, '_> {
             });
         let _ = self.execution.publish(
             self.tree.execution_id(),
-            self.tree.authority_ready(),
+            self.tree.authority_ready() && self.tree.materialization_conflicts().is_empty(),
             self.tree.authority_running(),
             self.control.notice(),
+            self.tree.materialization_conflicts(),
         );
         Ok(())
     }
@@ -1213,7 +1224,7 @@ impl Execution<'_> {
             if let Err(error) = &result {
                 task.dispatch_task_end(scope, policy, engine, "failed", Some(&error.to_string()));
             }
-            let _ = task.execution.publish(task.tree.execution_id(), false, false, "Stopped");
+            let _ = task.execution.publish(task.tree.execution_id(), false, false, "Stopped", &[]);
             coordinator.cancel();
             drop(deliveries);
             for (_, token) in &pending_deliveries {
@@ -1225,7 +1236,7 @@ impl Execution<'_> {
         let _ = task.execution.flush_observations(task.tree);
         let _ = task
             .execution
-            .publish(task.tree.execution_id(), false, false, "Stopped");
+            .publish(task.tree.execution_id(), false, false, "Stopped", &[]);
         result.map_err(Into::into)
     }
 }

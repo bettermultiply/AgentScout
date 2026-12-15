@@ -51,6 +51,19 @@ impl Stream {
             }
         }
     }
+    pub fn unix_credentials(&self) -> io::Result<libc::ucred> {
+        use std::os::fd::AsRawFd;
+        let Self::Unix(socket) = self else {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "privileged runtime requires a Unix peer"));
+        };
+        let mut credentials = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut length = std::mem::size_of_val(&credentials) as libc::socklen_t;
+        if unsafe { libc::getsockopt(socket.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut credentials as *mut libc::ucred).cast(), &mut length) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(credentials)
+    }
+
     pub fn prepare(&self) -> io::Result<()> {
         if let Self::Tcp(s) = self {
             s.set_nodelay(true)?;

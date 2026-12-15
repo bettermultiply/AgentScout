@@ -241,7 +241,8 @@ fn build_agent_launch(
         agent_args.extend(["--thinking".into(), thinking.clone()]);
     }
     let node = resolve_node()?;
-    let env = driver.env.clone();
+    let mut env = std::env::vars().collect::<std::collections::BTreeMap<_, _>>();
+    env.extend(driver.env.clone());
     prepared.bind_runtime(capabilities)?;
     Ok(prepared.agent_launch(capabilities, node.display().to_string(), agent_args, env)?)
 }

@@ -25,9 +25,7 @@ impl FilesystemBackend {
 
 impl Backend for FilesystemBackend {
     fn configure_network(&self, config: &crate::runtime::backends::network::NetworkConfig) {
-        if self.usable {
-            self.process.configure_network(config);
-        }
+        self.process.configure_network(config);
     }
 
     fn set_net_signal_sink(&self, sink: Option<crate::runtime::backends::network::NetSignalSink>) {
@@ -116,8 +114,8 @@ impl Backend for FilesystemBackend {
         self.drain_holder(&context.environment_id, true)
     }
 
-    fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
-        self.materialize_with_execution(context)
+    fn materialize(&self, context: &BackendContext, resolution: crate::protocol::contract::MaterializationResolution) -> Result<FilesystemResult, BackendError> {
+        self.materialize_with_execution(context, resolution)
     }
 
     fn start_environment_execution(
@@ -132,6 +130,10 @@ impl Backend for FilesystemBackend {
         }
     }
 
+    fn shutdown(&self) -> Result<(), BackendError> {
+        self.stop()
+    }
+
     fn backend_id(&self) -> &str {
         "filesystem"
     }
@@ -139,9 +141,9 @@ impl Backend for FilesystemBackend {
     fn capabilities(&self) -> RuntimeCapabilities {
         RuntimeCapabilities {
             backends: vec![self.backend_id().to_string()],
-            branch_environment: self.usable,
+            branch_environment: true,
             effect_protection: crate::protocol::contract::EffectProtection {
-                fs_cow: self.usable,
+                fs_cow: true,
                 fs_intercept: self.fs_intercept(),
                 net_intercept: self.process.network.get().is_some_and(crate::runtime::backends::network::Interceptor::ready),
                 eec: false,
@@ -149,34 +151,17 @@ impl Backend for FilesystemBackend {
             tools: Vec::new(),
             features: Vec::new(),
             filesystem_fast_delete: Some(self.fast_delete),
-            filesystem_fork_cost: Some(self.fork_cost.as_str().to_string()),
-            filesystem_btrfs_incremental_diff: Some(self.btrfs_incremental_diff),
-            filesystem_passthrough: Some(
-                self.config
-                    .passthrough_rw
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect(),
-            ),
+            filesystem_fork_cost: Some("btrfs_snapshot".into()),
+            filesystem_btrfs_incremental_diff: Some(true),
             freeze_mechanism: Some(self.process.freeze_mechanism().as_str().into()),
-            state_directory_overlaps_mount: Some(
-                self.state_overlap_mounts()
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect(),
-            ),
+            ..Default::default()
         }
     }
 
     fn establish(&self, context: &BackendContext) -> Result<(), BackendError> {
         let id = context.environment_id.as_str();
         validate_component(id)?;
-        let mount_specs = self.establish_mounts(&context.isolated_paths)?;
-        if !self.usable {
-            return Err(BackendError::new(
-                "no usable filesystem data plane (native overlay probe failed)",
-            ));
-        }
+        let mount_specs = self.establish_mounts()?;
         let root = self.paths(id);
         {
             let state = self.environment()?;
@@ -186,45 +171,38 @@ impl Backend for FilesystemBackend {
         }
         fs::create_dir_all(&root).map_err(error)?;
         let mut mounts = BTreeMap::new();
-        for (target, sandbox, publish) in mount_specs {
-            let key = sandbox.display().to_string();
-            let layer_key = if self.uses_btrfs_storage() {
-                format!("mounts/{}/volume", short_hash(&key))
-            } else {
-                format!("mounts/{}", short_hash(&key))
-            };
+        for target in mount_specs {
+            let key = target.display().to_string();
+            let host = fs::metadata(&target).map_err(error)?;
+            let layer_key = format!("mounts/{}/volume", short_hash(&key));
             mounts.insert(
                 key,
                 MountUnit {
-                    target: sandbox.clone(),
-                    base: (sandbox != target).then_some(target),
-                    publish,
+                    target,
+                    root_permissions: (host.mode(), host.uid(), host.gid()),
                     upper: root.join(&layer_key).join("upper"),
                     work: root.join(&layer_key).join("work"),
                     lower: Vec::new(),
                     layer_key,
-                    volume_is_subvolume: self.uses_btrfs_storage(),
                 },
             );
         }
         let units: Vec<MountUnit> = mounts.values().cloned().collect();
-        if self.uses_btrfs_storage() {
+        let prepared = (|| {
             for mount in &units {
                 let volume = mount.volume()?;
-                if let Some(parent) = volume.parent() {
-                    fs::create_dir_all(parent).map_err(error)?;
-                }
-                if let Err(error) = self.btrfs_create(volume) {
-                    let _ = remove_path(&self.config.btrfs_path, &root, true);
-                    return Err(error);
-                }
+                fs::create_dir_all(volume.parent().unwrap()).map_err(error)?;
+                self.btrfs_create(volume)?;
             }
-        }
-        if let Err(error) = Self::prepare_mount_dirs(&units) {
-            let _ = remove_path(&self.config.btrfs_path, &root, self.uses_btrfs_storage());
+            Self::prepare_mount_dirs(&units)
+        })();
+        if let Err(error) = prepared {
+            let _ = remove_path(&self.config.btrfs_path, &root);
             return Err(error);
         }
         let environment = Environment {
+            t0: materialize::generation_start()?,
+            writeback_pending: false,
             id: id.to_string(),
             root,
             state: EnvironmentState::Available,
@@ -240,9 +218,7 @@ impl Backend for FilesystemBackend {
             if let Err(failure) = instance.reserve(id) {
                 let _ = remove_path(
                     &self.config.btrfs_path,
-                    &environment.root,
-                    self.uses_btrfs_storage(),
-                );
+                    &environment.root);
                 return Err(error(failure));
             }
         }
