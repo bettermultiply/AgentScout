@@ -154,6 +154,8 @@ impl Prepared {
             cwd: self.tree.workspace(),
             log: self.run_dir.join("agent.log"),
             instance_id: Some("agent".into()),
+            uid: Some(unsafe { libc::geteuid() }),
+            gid: Some(unsafe { libc::getegid() }),
         })
     }
 }

@@ -46,32 +46,32 @@ fn prefix_matches_path(prefix: &str, path: &str) -> bool {
     path == bare || path.starts_with(prefix)
 }
 
+pub(crate) fn path_overlaps_set(path: &str, set: &BTreeSet<String>) -> bool {
+    if set.is_empty() {
+        return false;
+    }
+    if let Some(bare) = path.strip_suffix('/') {
+        bare.is_empty()
+            || set.iter().any(|other| {
+                other == bare
+                    || other.starts_with(path)
+                    || other
+                        .strip_suffix('/')
+                        .is_some_and(|bare_other| bare_other.is_empty() || bare.starts_with(other.as_str()))
+            })
+    } else {
+        set.contains(path)
+            || set
+                .iter()
+                .any(|other| other.ends_with('/') && prefix_matches_path(other, path))
+    }
+}
+
 pub(crate) fn paths_overlap(paths_a: &BTreeSet<String>, paths_b: &BTreeSet<String>) -> bool {
     if paths_a.is_empty() || paths_b.is_empty() {
         return false;
     }
-    for pa in paths_a {
-        if let Some(bare_a) = pa.strip_suffix('/') {
-            if bare_a.is_empty()
-                || paths_b.iter().any(|pb| {
-                    pb == bare_a
-                        || pb.starts_with(pa.as_str())
-                        || pb
-                            .strip_suffix('/')
-                            .is_some_and(|bare_b| bare_b.is_empty() || bare_a.starts_with(pb.as_str()))
-                })
-            {
-                return true;
-            }
-        } else if paths_b.contains(pa)
-            || paths_b
-                .iter()
-                .any(|pb| pb.ends_with('/') && prefix_matches_path(pb, pa))
-        {
-            return true;
-        }
-    }
-    false
+    paths_a.iter().any(|pa| path_overlaps_set(pa, paths_b))
 }
 
 pub(crate) fn dir_listings_overlap(
@@ -81,9 +81,10 @@ pub(crate) fn dir_listings_overlap(
     if dir_listings.is_empty() || write_paths.is_empty() {
         return false;
     }
-    write_paths
-        .iter()
-        .any(|w| parent_dir(w).is_some_and(|parent| dir_listings.contains(parent)))
+    write_paths.iter().any(|w| {
+        parent_dir(w).is_some_and(|parent| dir_listings.contains(parent))
+            || (w.ends_with('/') && dir_listings.iter().any(|d| prefix_matches_path(w, d)))
+    })
 }
 
 pub(crate) fn matching_overlaps(
@@ -101,6 +102,13 @@ pub(crate) fn matching_overlaps(
             && dir_listings.contains(parent)
         {
             dirs.insert(parent.to_owned());
+        }
+        if write.ends_with('/') {
+            for dir in dir_listings {
+                if prefix_matches_path(write, dir) {
+                    dirs.insert(dir.clone());
+                }
+            }
         }
     }
     (files.into_iter().collect(), dirs.into_iter().collect())

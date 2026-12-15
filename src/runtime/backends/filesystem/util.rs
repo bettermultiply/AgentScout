@@ -37,6 +37,23 @@ pub(super) fn reset_dir(path: &Path) -> Result<(), BackendError> {
     fs::create_dir_all(path).map_err(error)
 }
 
+/// Mirrors directory ownership (when running as root) and permission bits from `source` to `target`.
+pub(super) fn mirror_dir_metadata(source: &Path, target: &Path) -> Result<(), BackendError> {
+    let metadata = fs::metadata(source).map_err(error)?;
+    mirror_dir_metadata_from(&metadata, target)
+}
+
+pub(super) fn mirror_dir_metadata_from(
+    metadata: &fs::Metadata,
+    target: &Path,
+) -> Result<(), BackendError> {
+    if unsafe { libc::geteuid() } == 0 {
+        std::os::unix::fs::chown(target, Some(metadata.uid()), Some(metadata.gid()))
+            .map_err(error)?;
+    }
+    fs::set_permissions(target, metadata.permissions()).map_err(error)
+}
+
 /// OverlayFS's mode-000 `work` child needs traversal permission before recursive deletion.
 pub(super) fn remove_directory_force(path: &Path) -> Result<(), BackendError> {
     let metadata = match fs::symlink_metadata(path) {

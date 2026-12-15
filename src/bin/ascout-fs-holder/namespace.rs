@@ -21,6 +21,30 @@ struct Plan {
     chdir: PathBuf,
     parent: u32,
     cgroup: Option<PathBuf>,
+    target_uid: Option<u32>,
+    target_gid: Option<u32>,
+}
+
+fn pipe_cloexec() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [0; 2];
+    check(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) })?;
+    Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
+}
+
+fn write_id_maps(pid: libc::pid_t, target_uid: u32, target_gid: u32) -> io::Result<()> {
+    let uid_map = if target_uid == 0 {
+        "0 0 1\n".to_owned()
+    } else {
+        format!("0 0 1\n{target_uid} {target_uid} 1\n")
+    };
+    let gid_map = if target_gid == 0 {
+        "0 0 1\n".to_owned()
+    } else {
+        format!("0 0 1\n{target_gid} {target_gid} 1\n")
+    };
+    fs::write(format!("/proc/{pid}/uid_map"), uid_map)?;
+    fs::write(format!("/proc/{pid}/gid_map"), gid_map)?;
+    Ok(())
 }
 
 enum Preopened {
@@ -228,6 +252,13 @@ fn setup(plan: &Plan) -> io::Result<()> {
     Ok(())
 }
 
+fn drop_identity(uid: u32, gid: u32) -> io::Result<()> {
+    check(unsafe { libc::setgroups(0, std::ptr::null()) })?;
+    check(unsafe { libc::setresgid(gid, gid, gid) })?;
+    check(unsafe { libc::setresuid(uid, uid, uid) })?;
+    Ok(())
+}
+
 pub fn run() -> io::Result<()> {
     let plan: Plan = serde_json::from_reader(io::stdin().lock())?;
     if unsafe { libc::getppid() } as u32 != plan.parent {
@@ -235,6 +266,14 @@ pub fn run() -> io::Result<()> {
     }
     let spool = plan.spool_directory.as_deref().map(File::open).transpose()?;
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let exec_identity = if uid == 0 {
+        let target_uid = plan.target_uid.unwrap_or(0);
+        let target_gid = plan.target_gid.unwrap_or(0);
+        (target_uid != 0 || target_gid != 0).then_some((target_uid, target_gid))
+    } else {
+        None
+    };
+    let sync = exec_identity.map(|_| pipe_cloexec()).transpose()?;
     let namespaces = libc::CLONE_NEWUSER | libc::CLONE_NEWNS | libc::CLONE_NEWPID;
     let cgroup = plan.cgroup.as_ref().map(File::open).transpose()?;
     // Clone while single-threaded. The child starts as PID 1 in its own namespace.
@@ -245,10 +284,13 @@ pub fn run() -> io::Result<()> {
         args.flags |= 1 << 33; // CLONE_INTO_CGROUP
         args.cgroup = file.as_raw_fd() as u64;
     }
+    let mut parent_mapped = false;
     let mut child = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) }
         as libc::pid_t;
     drop(cgroup);
-    if child < 0 {
+    if child >= 0 {
+        parent_mapped = exec_identity.is_some();
+    } else {
         let failure = io::Error::last_os_error();
         if !matches!(
             failure.raw_os_error(),
@@ -259,13 +301,48 @@ pub fn run() -> io::Result<()> {
         if let Some(path) = &plan.cgroup {
             fs::write(path.join("cgroup.procs"), "0")?;
         }
-        check(unsafe { libc::unshare(namespaces) })?;
-        child = unsafe { libc::fork() };
-        check(child)?;
+        if exec_identity.is_some() {
+            args.flags = namespaces as u64;
+            args.cgroup = 0;
+            child = unsafe { libc::syscall(libc::SYS_clone3, &args, std::mem::size_of_val(&args)) }
+                as libc::pid_t;
+            if child >= 0 {
+                parent_mapped = true;
+            }
+        }
+        if child < 0 {
+            if exec_identity.is_some() {
+                // The single-ID fallback cannot switch to the requested subject.
+                return Err(io::Error::last_os_error());
+            }
+            check(unsafe { libc::unshare(namespaces) })?;
+            child = unsafe { libc::fork() };
+            check(child)?;
+        }
     }
     if child != 0 {
         unsafe {
             libc::close(libc::STDOUT_FILENO);
+        }
+        if let Some((read_fd, write_fd)) = sync {
+            drop(read_fd);
+            if parent_mapped {
+                let (target_uid, target_gid) = exec_identity.unwrap();
+                let mapped = write_id_maps(child, target_uid, target_gid);
+                if mapped.is_ok() {
+                    let byte = [1u8];
+                    let _ = unsafe { libc::write(write_fd.as_raw_fd(), byte.as_ptr().cast(), 1) };
+                }
+                drop(write_fd);
+                if let Err(failure) = mapped {
+                    unsafe { libc::kill(child, libc::SIGKILL) };
+                    let mut status = 0;
+                    unsafe { libc::waitpid(child, &mut status, 0) };
+                    return Err(failure);
+                }
+            } else {
+                drop(write_fd);
+            }
         }
         let mut status = 0;
         loop {
@@ -284,9 +361,33 @@ pub fn run() -> io::Result<()> {
         });
     }
     check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) })?;
-    fs::write("/proc/self/setgroups", "deny")?;
-    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
-    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+    if let Some((read_fd, write_fd)) = sync {
+        drop(write_fd);
+        if parent_mapped {
+            let mut byte = [0u8; 1];
+            loop {
+                let n = unsafe { libc::read(read_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+                if n == 1 && byte[0] == 1 {
+                    break;
+                }
+                if n >= 0 {
+                    return Err(io::Error::other(
+                        "parent failed to map user namespace identities",
+                    ));
+                }
+                let failure = io::Error::last_os_error();
+                if failure.kind() != io::ErrorKind::Interrupted {
+                    return Err(failure);
+                }
+            }
+        }
+        drop(read_fd);
+    }
+    if !parent_mapped {
+        fs::write("/proc/self/setgroups", "deny")?;
+        fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
+        fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+    }
     // The inherited proc mount still reports the PID as seen by the adapter.
     let proc_pid = fs::read_link("/proc/self")?;
     let pid: u32 = proc_pid
@@ -299,11 +400,6 @@ pub fn run() -> io::Result<()> {
         check(unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) })?;
         Ok::<_, io::Error>(unsafe { UnixStream::from_raw_fd(fd) })
     }).transpose()?;
-    if plan.private_spool {
-        // Keep the host spool directory and anonymous control descriptor private
-        // to the holder. The directory descriptor is close-on-exec.
-        check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
-    }
     let listener = if control.is_none() {
         Some(super::protocol::listen(plan.socket.as_deref()
             .ok_or_else(|| io::Error::other("missing holder control channel"))?)?)
@@ -314,6 +410,15 @@ pub fn run() -> io::Result<()> {
         MountEntry::Overlay { target, .. } => Some(ascout::runtime::backends::filesystem::intercept::rules::mount_id(target)),
         _ => None,
     }).collect::<io::Result<Vec<_>>>()?;
+    if let Some((uid, gid)) = exec_identity {
+        drop_identity(uid, gid)?;
+        // Changing the effective UID or GID clears the parent-death signal.
+        check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) })?;
+    }
+    if plan.private_spool {
+        // Set this after changing credentials to protect the holder's descriptors.
+        check(unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) })?;
+    }
     let mut ready = io::stdout().lock();
     writeln!(
         ready,
@@ -332,7 +437,10 @@ pub fn run() -> io::Result<()> {
     match (control, listener) {
         (Some(control), _) => {
             let spool = spool.ok_or_else(|| io::Error::other("missing holder spool directory"))?;
-            super::protocol::serve_control(control, PathBuf::from(format!("/proc/self/fd/{}", spool.as_raw_fd())))
+            super::protocol::serve_control(
+                control,
+                PathBuf::from(format!("/proc/self/fd/{}", spool.as_raw_fd())),
+            )
         }
         (_, Some(listener)) => super::protocol::serve(listener),
         _ => unreachable!(),

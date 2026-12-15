@@ -7,15 +7,20 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import check_workspace_effect, is_scratch_write, workspace_shell_boundary
+from ascout_policy.guards import check_workspace_effect, is_scratch_write, path_overlaps, workspace_shell_boundary
 from ascout_policy.info_match import extract_info_set
 from ascout_policy.readonly_salvage import collect_readonly_salvage
 
 
 def _normalize_path(path: str, workspace: str) -> str:
+    is_dir = path.endswith('/')
     if workspace and not path.startswith('/'):
-        return normpath(join(workspace, path))
-    return normpath(path)
+        normalized = normpath(join(workspace, path))
+    else:
+        normalized = normpath(path)
+    if is_dir:
+        return '/' if normalized == '/' else normalized.rstrip('/') + '/'
+    return normalized
 
 
 def _readonly_action(tool: str | None, arguments: Mapping[str, Any]) -> bool:
@@ -78,11 +83,8 @@ def _is_read_shift(
         for path in record.published_paths:
             if is_scratch_write(path, workspace):
                 continue
-            if path.endswith('/'):
-                prefix = _normalize_path(path, workspace).rstrip('/') + '/'
-                if not any(w.startswith(prefix) for w in written_paths):
-                    return True
-            elif _normalize_path(path, workspace) not in written_paths:
+            norm = _normalize_path(path, workspace)
+            if not any(path_overlaps(norm, w) for w in written_paths):
                 return True
 
     tool, args = entry.tool_name, entry.arguments
@@ -92,21 +94,21 @@ def _is_read_shift(
             isinstance(path, str)
             and bool(path)
             and not is_scratch_write(path, workspace)
-            and _normalize_path(path, workspace) not in written_paths
+            and not any(path_overlaps(_normalize_path(path, workspace), w) for w in written_paths)
         )
     if tool in ('grep', 'glob'):
         path = args.get('path')
         if not isinstance(path, str) or not path or path in ('.', './'):
             return True
         norm = _normalize_path(path, workspace)
-        return not is_scratch_write(norm, workspace) and norm not in written_paths
+        return not is_scratch_write(norm, workspace) and not any(path_overlaps(norm, w) for w in written_paths)
     if tool == 'bash':
         info = extract_info_set([{'name': 'bash', 'arguments': dict(args)}])
         if info.searches:
             return True
         for path in (*info.file_ranges.keys(), *info.tail_ranges.keys()):
             norm = _normalize_path(path, workspace)
-            if not is_scratch_write(norm, workspace) and norm not in written_paths:
+            if not is_scratch_write(norm, workspace) and not any(path_overlaps(norm, w) for w in written_paths):
                 return True
     return False
 

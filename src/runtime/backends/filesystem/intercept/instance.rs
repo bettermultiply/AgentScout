@@ -601,9 +601,10 @@ impl Command<'_> {
                     .map(|m| (m.upper.clone(), m.target.clone()))
                     .collect();
                 command.writes.prune_transient(&scopes);
+                let (total_paths, total_truncated) = command.writes.total();
                 message.meta["action_writes"] = json!({
-                    "paths": command.writes.total_paths(),
-                    "truncated": command.writes.total_truncated() || state.dropped != 0 || !drained,
+                    "paths": total_paths,
+                    "truncated": total_truncated || state.dropped != 0 || !drained,
                 });
                 if let Some((post_paths, post_trunc)) = command.writes.post_fork() {
                     message.meta["action_writes_post_fork"] = json!({
@@ -617,7 +618,7 @@ impl Command<'_> {
                 let mut reads_json = json!({
                     "paths": command.reads.paths(),
                     "truncated": !self.active.negative_lookups
-                        || command.reads.truncated
+                        || command.reads.truncated()
                         || state.reads_dropped != 0
                         || !drained,
                     "dropped": state.reads_dropped,

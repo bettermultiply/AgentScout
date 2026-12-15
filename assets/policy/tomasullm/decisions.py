@@ -835,17 +835,8 @@ def _inside_managed_mounts(path: str, workspace: str) -> bool:
     return _inside_workspace(path, workspace) or _is_ephemeral_mount_path(path)
 
 
-def _has_valid_read_tracking(
-    entry: ap.ToolRecord,
-    rec_read: ap.ActionReadRecord | None,
-) -> bool:
-    if rec_read is not None:
-        return not rec_read.truncated
-    evidence = entry.evidence if isinstance(entry.evidence, Mapping) else {}
-    ev_reads = evidence.get('action_reads')
-    if isinstance(ev_reads, Mapping):
-        return ev_reads.get('truncated') is False
-    return False
+def _has_valid_read_tracking(rec_read: ap.ActionReadRecord | None) -> bool:
+    return rec_read is not None and not rec_read.truncated
 
 
 def _classify_effect_and_writes(
@@ -886,30 +877,6 @@ def _classify_effect_and_writes(
         else:
             published_candidates.extend(rec_writes.paths)
 
-    ev_writes = evidence.get('action_writes')
-    if ev_writes is not None:
-        if not isinstance(ev_writes, Mapping) or ev_writes.get('truncated') is not False:
-            return 'unsafe', set()
-        ev_mounts = ev_writes.get('mounts')
-        ev_paths = ev_writes.get('paths')
-        if isinstance(ev_mounts, Mapping):
-            has_write_tracking = True
-            for bucket in ev_mounts.values():
-                if not isinstance(bucket, Mapping) or not isinstance(bucket.get('paths'), list):
-                    return 'unsafe', set()
-                bpaths = [p for p in bucket['paths'] if isinstance(p, str)]
-                paths.extend(bpaths)
-                if not has_mount_metadata and bucket.get('publish') is not False:
-                    published_candidates.extend(bpaths)
-        elif isinstance(ev_paths, list):
-            has_write_tracking = True
-            epaths = [p for p in ev_paths if isinstance(p, str)]
-            paths.extend(epaths)
-            if not has_mount_metadata:
-                published_candidates.extend(epaths)
-        else:
-            return 'unsafe', set()
-
     if entry.tool_name == 'bash' and not has_write_tracking:
         return 'unsafe', set()
 
@@ -921,6 +888,9 @@ def _classify_effect_and_writes(
         return 'cache', set()
 
     if rec_writes is None or not has_write_tracking or entry.status is not ap.ActionStatus.SUCCEEDED:
+        return 'unsafe', non_cache
+
+    if any(p.endswith('/') for p in non_cache):
         return 'unsafe', non_cache
 
     if not has_mount_metadata and any(not _inside_managed_mounts(p, workspace) for p in paths):
@@ -983,7 +953,7 @@ def _safe_actions(
         )
 
         is_fresh = action_freshness.available and action_freshness.is_fresh(aid)
-        reads_usable = _has_valid_read_tracking(entry, rec_read)
+        reads_usable = _has_valid_read_tracking(rec_read)
         is_valid = (
             is_fresh
             and reads_usable

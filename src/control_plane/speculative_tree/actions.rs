@@ -929,15 +929,39 @@ impl SpeculativeTree {
                         }
                     }
                 } else if let Err(reason) = result {
-                    actions
-                        .commands
-                        .extend(self.cancel_acceptance(&candidate, &reason)?);
+                    let parent = self.chance_parent(self.branch(&candidate)?).map(str::to_owned);
+                    if parent
+                        .as_deref()
+                        .is_some_and(|p| self.authority_branch_id.as_deref() != Some(p))
+                    {
+                        self.fail_acceptance(
+                            parent.as_deref(),
+                            Some(&candidate),
+                            io::Error::other(reason),
+                            &mut actions,
+                        )?;
+                    } else {
+                        actions
+                            .commands
+                            .extend(self.cancel_acceptance(&candidate, &reason)?);
+                    }
                 }
             }
             ControlOperation::ResumeAcceptance(parent) => {
                 self.pending_acceptance = None;
-                result.map_err(io::Error::other)?;
-                if !self.is_stopping() {
+                if let Err(reason) = result {
+                    self.fail_acceptance(
+                        Some(&parent),
+                        None,
+                        io::Error::other(reason),
+                        &mut actions,
+                    )?;
+                } else if !self.is_stopping()
+                    && self
+                        .branches
+                        .get(&parent)
+                        .is_some_and(|branch| !branch.status.is_discarded())
+                {
                     actions.commands.push(self.make_cancel_acceptance(&parent)?);
                 }
             }
@@ -1123,10 +1147,8 @@ impl SpeculativeTree {
                         "chance_id": chance_id,
                         "fork_at": self.branches[&child].execution_position.transcript_index
                     }));
-                    actions.commands.push(command);
-                    if prediction["payload"]["kind"] == "predicted_tool_calls" {
-                        self.establish_candidate(&child, actions)?;
-                    }
+                    self.record_runtime_state(&child, RuntimeExecutionState::EnvironmentRequested)?;
+                    self.schedule(ControlOperation::Establish(Box::new(command)), actions);
                 }
             }
             Err(error) => {
@@ -1313,15 +1335,7 @@ impl SpeculativeTree {
                 self.record_runtime_state(branch, RuntimeExecutionState::Ready)?;
                 let candidate = self.branch(branch)?;
                 if !self.is_stopping() && candidate.status.is_live_candidate() {
-                    if let AgentCommand::StartCandidate {
-                        operation_id,
-                        execution_access,
-                        ..
-                    } = command
-                    {
-                        actions.commands.push(self.resolve_pending(branch, &operation_id,
-                            json!({"phase":"bind_environment", "environment_id":environment_id, "execution_access":execution_access}))?);
-                    }
+                    actions.commands.push(command);
                 }
             }
             Err(reason) => {
@@ -1473,14 +1487,6 @@ impl SpeculativeTree {
                 !branch.yielded && (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
             })
         })
-    }
-
-    fn establish_candidate(&mut self, branch: &str, actions: &mut ControlActions) -> io::Result<()> {
-        let prediction = self.branch_proposal(branch).ok_or_else(|| invalid_input("missing Proposal"))?.payload.clone().unwrap_or(Value::Null);
-        let command = self.candidate_start_command(branch, prediction)?;
-        self.record_runtime_state(branch, RuntimeExecutionState::EnvironmentRequested)?;
-        self.schedule(ControlOperation::Establish(Box::new(command)), actions);
-        Ok(())
     }
 
     fn complete_match(
@@ -1911,12 +1917,10 @@ impl SpeculativeTree {
     ) -> io::Result<()> {
         let branch = self.branch(&candidate)?;
         let previous_status = branch.status;
-        let unbound_local = branch.environment_id.is_none();
-        let partial = matches!(&kind, AcceptanceKind::Part(_));
-        if unbound_local && partial {
-            return self.discard_candidate_and_release(&candidate, DiscardedReason::MatchRejected,
-                "Candidate has no Environment from which to transfer files", actions);
+        if branch.environment_id.is_none() {
+            return Err(invalid_input("candidate has no Environment"));
         }
+        let partial = matches!(&kind, AcceptanceKind::Part(_));
         if let Some(validation_id) = validation_id {
             self.chance_mut(chance_id)?.validation_id = Some(validation_id);
         }
@@ -1932,53 +1936,18 @@ impl SpeculativeTree {
                 "Runtime acceptance requested"
             },
         )?;
-        if unbound_local {
-            let mut command = self.make_promote_command(
-                &candidate,
-                record.notification.clone(),
-                false,
-            )?;
-            if let AgentCommand::Promote {
-                reuse_parent_environment,
-                ..
-            } = &mut command
-            {
-                *reuse_parent_environment = true;
-            }
-            self.record_runtime_state(&candidate, RuntimeExecutionState::Promoted)?;
-            let accepted = record.accepted;
-            let mut record = json!(record);
-            record["disposition"] = json!("Promote");
-            record["outcome"] = json!(Acceptance::Full);
-            self.pending_acceptance = Some(PendingAcceptance {
-                branch_id: candidate,
-                interrupted: false,
-                stage: AcceptanceStage::Committing {
-                    outcome: Acceptance::Full,
-                    kept_source_environment: false,
-                    previous_status,
-                    accepted,
-                    yielded: None,
-                    reuse: Vec::new(),
-                    model_output: None,
-                },
-            });
-            actions.records.push(record);
-            actions.commands.push(command);
-        } else {
-            if let AcceptanceKind::Part(part) = &kind {
-                self.record_reused_tool_durations(&candidate, part);
-            }
-            self.pending_acceptance = Some(PendingAcceptance {
-                branch_id: candidate.clone(),
-                interrupted: false,
-                stage: AcceptanceStage::Parking {
-                    request: Box::new(AcceptanceRequest { kind, previous_status, keep_candidate, record }),
-                    acknowledged: false,
-                },
-            });
-            actions.commands.push(self.make_prepare_acceptance(&candidate, false, partial)?);
+        if let AcceptanceKind::Part(part) = &kind {
+            self.record_reused_tool_durations(&candidate, part);
         }
+        self.pending_acceptance = Some(PendingAcceptance {
+            branch_id: candidate.clone(),
+            interrupted: false,
+            stage: AcceptanceStage::Parking {
+                request: Box::new(AcceptanceRequest { kind, previous_status, keep_candidate, record }),
+                acknowledged: false,
+            },
+        });
+        actions.commands.push(self.make_prepare_acceptance(&candidate, false, partial)?);
         Ok(())
     }
 
@@ -2126,6 +2095,60 @@ impl SpeculativeTree {
         entries.drain(..entries.len().saturating_sub(32));
     }
 
+    pub(super) fn discard_speculative_target(
+        &mut self,
+        target: &str,
+        reason: &str,
+    ) -> io::Result<Vec<AgentCommand>> {
+        self.pending_post_promote.remove(target);
+        if self.branches.get(target).is_some_and(|branch| {
+            branch.role == BranchRole::Candidate
+                && (branch.status.is_live_candidate() || branch.status == BranchStatus::Promoting)
+        }) {
+            self.discard_candidate_subtree(target, DiscardedReason::Failed, reason, true)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn fail_acceptance(
+        &mut self,
+        parent: Option<&str>,
+        candidate: Option<&str>,
+        error: io::Error,
+        actions: &mut ControlActions,
+    ) -> io::Result<()> {
+        self.pending_acceptance = None;
+        if let Some(branch) = candidate {
+            self.pending_post_promote.remove(branch);
+        }
+        let reason = error.to_string();
+        if let Some(parent) = parent
+            && self.authority_branch_id.as_deref() != Some(parent)
+        {
+            actions.records.push(json!({
+                "message": "runtime_operation_failed",
+                "branch_id": parent,
+                "reason": reason,
+            }));
+            let commands = self.discard_speculative_target(parent, &reason)?;
+            if !commands.is_empty() {
+                actions.commands.extend(commands);
+            } else if let Some(branch) = candidate {
+                actions
+                    .commands
+                    .extend(self.discard_speculative_target(branch, &reason)?);
+            }
+            return Ok(());
+        }
+        if let Some(branch) = candidate {
+            actions
+                .commands
+                .extend(self.discard_speculative_target(branch, &reason)?);
+        }
+        Err(error)
+    }
+
     fn complete_promote(
         &mut self,
         candidate: String,
@@ -2133,27 +2156,25 @@ impl SpeculativeTree {
         result: Result<ControlResult, String>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
+        let parent = self.chance_parent(self.branch(&candidate)?).map(str::to_owned);
         let result = match result {
             Ok(ControlResult::EffectCommitFailed(report)) => {
                 let reason = serde_json::to_string(&report)?;
                 actions.records.push(json!({"message":"effect_commit_failed", "branch_id":candidate, "report":report}));
-                self.pending_acceptance = None;
-                actions.commands.extend(self.discard_candidate_subtree(&candidate, DiscardedReason::Failed, &reason, true)?);
-                return Err(io::Error::other(reason));
+                return self.fail_acceptance(
+                    parent.as_deref(),
+                    Some(&candidate),
+                    io::Error::other(reason),
+                    actions,
+                );
             }
             result => result,
         };
         self.pending_acceptance = None;
         if let Err(error) = self.complete_acceptance(candidate.clone(), *request, result, actions) {
-            // An uncertain transfer cannot select a winner. The failed-event
-            // path preserves Discard commands and aborts the current Authority.
-            actions.commands.extend(self.discard_candidate_subtree(
-                &candidate,
-                DiscardedReason::Failed,
-                &error.to_string(),
-                true,
-            )?);
-            return Err(error);
+            // An uncertain transfer cannot select a winner. Isolate failures on
+            // speculative targets to their subtree; only abort when Authority is affected.
+            return self.fail_acceptance(parent.as_deref(), Some(&candidate), error, actions);
         }
         Ok(())
     }
@@ -2217,11 +2238,9 @@ impl SpeculativeTree {
         let kept_source_environment = !part && access.as_ref().is_some_and(|access| {
             self.branches[&candidate].environment_id() == Some(&access.environment_id)
         });
-        if let AgentCommand::Promote { execution_access, parent_branch_id, reuse_tool_result, results, .. } = &mut command {
+        if let AgentCommand::Promote { execution_access, reuse_tool_result, results, .. } = &mut command {
             *results = delivered.clone();
             *reuse_tool_result = (!reuse.is_empty()).then(|| json!(reuse));
-            let parent = self.chance_parent(self.branch(&candidate)?);
-            *parent_branch_id = parent.filter(|parent| Some(*parent) != self.authority_branch_id.as_deref()).map(str::to_owned);
             if !kept_source_environment {
                 *execution_access = access;
             }
@@ -2519,14 +2538,7 @@ impl SpeculativeTree {
                     continue;
                 }
                 let candidate_due = self.candidate_due(&candidate);
-                if branch.environment_id.is_none()
-                    && branch.execution_state.runtime == RuntimeExecutionState::EnvironmentRequested
-                    && !self.work_operations().any(|work| matches!(work,
-                        ControlOperation::Mark(tool) | ControlOperation::Launch(tool)
-                            if branch.chance_id.as_deref() == Some(&tool.chance_id)))
-                {
-                    self.establish_candidate(&candidate, &mut actions)?;
-                } else if candidate_due && !self.has_fresh_match(&candidate) {
+                if candidate_due && !self.has_fresh_match(&candidate) {
                     if self.branch_proposal(&candidate).is_none() {
                         let record = json!({
                             "branch_id": candidate,

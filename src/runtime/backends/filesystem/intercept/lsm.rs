@@ -61,12 +61,13 @@ fn checked_pointer(pointer: *mut c_void) -> io::Result<NonNull<c_void>> {
     NonNull::new(pointer).ok_or_else(io::Error::last_os_error)
 }
 
-fn is_fexit_program(program: *const c_void) -> bool {
+fn is_tracing_program(program: *const c_void) -> bool {
     let section = unsafe { bpf_program__section_name(program) };
-    !section.is_null()
-        && unsafe { CStr::from_ptr(section) }
-            .to_bytes()
-            .starts_with(b"fexit/")
+    if section.is_null() {
+        return false;
+    }
+    let bytes = unsafe { CStr::from_ptr(section) }.to_bytes();
+    bytes.starts_with(b"fentry/") || bytes.starts_with(b"fexit/")
 }
 
 // libbpf object and links have a single owner; worker threads use only map fds.
@@ -95,28 +96,28 @@ impl Lsm {
             Err(err) => {
                 tracing::warn!(
                     %err,
-                    "VFS fexit negative-lookup hooks unavailable; falling back to 18 LSM hooks with fail-closed read truncation"
+                    "VFS tracing (fentry/fexit) hooks unavailable; falling back to 19 LSM hooks with fail-closed read truncation"
                 );
                 Self::attach_fs(false)
             }
         }
     }
 
-    fn attach_fs(include_fexit: bool) -> io::Result<Self> {
-        let expected = if include_fexit { 20 } else { 18 };
+    fn attach_fs(include_tracing: bool) -> io::Result<Self> {
+        let expected = if include_tracing { 23 } else { 19 };
         let mut lsm = Self::attach_programs_filtered(
             super::LSM_OBJECT,
             expected,
-            |program| include_fexit || !is_fexit_program(program),
+            |program| include_tracing || !is_tracing_program(program),
             |program| unsafe {
-                if include_fexit {
+                if include_tracing {
                     bpf_program__attach(program)
                 } else {
                     bpf_program__attach_lsm(program)
                 }
             },
         )?;
-        lsm.negative_lookups = include_fexit;
+        lsm.negative_lookups = include_tracing;
         Ok(lsm)
     }
 

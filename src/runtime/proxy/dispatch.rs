@@ -171,8 +171,8 @@ impl Shared {
             Operation::LaunchAgent { agent } => {
                 self.execute_launch_agent(environment_id, request, state, &context, agent)
             }
-            Operation::BranchEnvironment { agent, .. } => {
-                self.execute_branch(environment_id, request, state, &context, agent.as_ref())
+            Operation::BranchEnvironment { agent, lazy, .. } => {
+                self.execute_branch(environment_id, request, state, &context, agent.as_ref(), *lazy)
             }
             Operation::AcceptEnvironment {
                 source_environment_id,
@@ -332,6 +332,7 @@ impl Shared {
         state: Option<EnvironmentState>,
         context: &BackendContext,
         agent: Option<&AgentLaunch>,
+        lazy: bool,
     ) -> OperationResult {
         match state {
             Some(EnvironmentState::Available | EnvironmentState::Suspended) => {}
@@ -340,7 +341,7 @@ impl Shared {
             }
             None => return self.unknown_environment(request),
         }
-        match self.runtime.branch_environment(context, agent) {
+        match self.runtime.branch_environment(context, agent, lazy) {
             Ok(child_environment_id) => {
                 let actual = self.runtime.state(&child_environment_id);
                 let mut result = self.success_for_environment(

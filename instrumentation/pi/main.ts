@@ -1291,7 +1291,8 @@ async function handle(command) {
             return;
         case 'promote': {
             if(cancelled.has(branch)||!sessions.has(branch))throw Error('Branch unavailable');
-            const parent = command.parent_branch_id ?? authority;
+            const parent = command.parent_branch_id;
+            if (typeof parent !== 'string' || !parent) throw Error('Promotion parent missing');
             if (command.part) {
                 if (!sessions.has(parent) || !gate.has(parent, 'acceptance')) throw Error('Target acceptance pause missing');
                 const reused = (command.reuse_tool_result ?? []).map((mapping: ToolReuse) => {
@@ -1319,16 +1320,11 @@ async function handle(command) {
                 }
                 return;
             }
-            if (command.reuse_parent_environment) {
-                if(parent!==authority)throw Error('Parent environment handoff unavailable');
-                ascProxy.transfer(parent,branch);
-            } else if (command.execution_access) {
+            if (command.execution_access) {
                 if (!gate.has(branch, 'acceptance') || !gate.has(parent, 'acceptance')) throw Error('Full acceptance pause missing');
                 if (ascProxy.environmentId(parent) !== command.execution_access.environment_id) throw Error('Full acceptance target mismatch');
                 ascProxy.unbind(parent);
                 ascProxy.bind(branch, command.execution_access);
-            }
-            if (command.reuse_parent_environment || command.execution_access) {
                 const inputs = acceptanceInputs.get(parent);
                 if (inputs?.length) acceptanceInputs.set(branch, [...inputs, ...(acceptanceInputs.get(branch) ?? [])]);
                 acceptanceInputs.delete(parent);

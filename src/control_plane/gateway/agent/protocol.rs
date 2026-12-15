@@ -273,10 +273,7 @@ pub enum AgentCommand {
     },
     Promote {
         branch_id: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        reuse_parent_environment: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        parent_branch_id: Option<String>,
+        parent_branch_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_access: Option<crate::protocol::contract::ExecutionAccess>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

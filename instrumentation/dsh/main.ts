@@ -587,7 +587,7 @@ const driver: ProductDriver = {
             }
             case 'cancel_acceptance': access.gate.release(id, 'acceptance'); return;
             case 'promote': {
-                const parent = branches.get(command.parent_branch_id ?? authority?.id ?? '');
+                const parent = typeof command.parent_branch_id === 'string' ? branches.get(command.parent_branch_id) : undefined;
                 if (!branch || !parent || branch === parent || cancelled.has(id) || cancelled.has(parent.id)) {
                     throw Error('Promotion sessions unavailable');
                 }
@@ -607,10 +607,7 @@ const driver: ProductDriver = {
                     return;
                 }
                 if (yieldCandidates.has(id)) throw Error('Promotion sessions unavailable');
-                if (command.reuse_parent_environment) {
-                    if (parent !== authority) throw Error('Parent environment handoff unavailable');
-                    ascProxy.transfer(parent.id, id);
-                } else if (command.execution_access) {
+                if (command.execution_access) {
                     const execution = command.execution_access as ExecutionAccess;
                     if (![parent.id, id].every(owner => access.gate.has(owner, 'acceptance'))
                         || ascProxy.environmentId(parent.id) !== execution.environment_id) throw Error('Full acceptance target mismatch');
