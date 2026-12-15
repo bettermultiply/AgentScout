@@ -196,7 +196,6 @@ impl Instance {
                     write_epoch: 0,
                     dropped_at_rotation: 0,
                     reads: Default::default(),
-                    outside_path: None,
                     record: record_writes,
                     record_reads,
                     mounts,
@@ -256,7 +255,7 @@ struct CmdState {
     deny_killed: u32,
     dropped: u32,
     reads_dropped: u32,
-    outside_denied: u32,
+    pad: u32,
     cmd_id: u64,
     first_epoch: u64,
     block_epoch: u64,
@@ -303,7 +302,6 @@ struct RunningCommand {
     write_epoch: u32,
     dropped_at_rotation: u32,
     reads: ringbuf::CommandReads,
-    outside_path: Option<PathBuf>,
     record: bool,
     record_reads: bool,
     mounts: Vec<MountUnit>,
@@ -369,7 +367,6 @@ impl Active {
                         ringbuf::EVT_FIRST_WRITE => {
                             command.notify(&tx, event.epoch, event.path());
                         }
-                        ringbuf::EVT_OUTSIDE_DENIED => command.outside_path = event.path(),
                         ringbuf::EVT_FILE_WRITE | ringbuf::EVT_FILE_CREATE => {
                             if command.record {
                                 command.writes.record(event);
@@ -587,9 +584,6 @@ impl Command<'_> {
             }
         }
         if let Ok(message) = &mut result {
-            if state.outside_denied != 0 {
-                message.meta["filesystem_boundary"] = json!({"path": command.outside_path});
-            }
             if state.block_epoch != 0 {
                 message.meta["effect_write_held"] =
                     json!({"domain": "fs_write", "rule_epoch": state.block_epoch});

@@ -26,6 +26,7 @@
 #define SOCKFS_MAGIC 0x534f434b
 #define ANON_INODE_FS_MAGIC 0x09041934
 #define DEVPTS_SUPER_MAGIC 0x1cd1
+#define OVERLAYFS_SUPER_MAGIC 0x794c7630
 #define S_IFMT 0170000
 #define S_IFCHR 0020000
 #define S_IFDIR 0040000
@@ -53,7 +54,7 @@ struct mount {
     struct mnt_namespace *mnt_ns;
 } CORE;
 struct qstr { const unsigned char *name; unsigned int len; } CORE;
-struct super_block { unsigned long s_magic; unsigned int s_dev; } CORE;
+struct super_block { unsigned long s_magic; } CORE;
 struct inode { struct super_block *i_sb; unsigned short i_mode; unsigned int i_rdev; unsigned long i_ino; unsigned int i_nlink; } CORE;
 struct dentry { struct super_block *d_sb; struct dentry *d_parent; struct qstr d_name; struct inode *d_inode; } CORE;
 struct path { struct vfsmount *mnt; struct dentry *dentry; } CORE;
@@ -75,7 +76,7 @@ struct task_struct {
     struct files_struct *files;
 } CORE;
 
-struct policy { __u64 epoch; __u32 fs_write_mode, shm_device; __u64 mounts[MAX_MOUNTS]; };
+struct policy { __u64 epoch; __u32 fs_write_mode, pad; __u64 mounts[MAX_MOUNTS]; };
 struct cached_path {
     int len;
     char path[PATH_BYTES];
@@ -95,7 +96,7 @@ struct path_scratch {
     __u8 utimes_active;
 };
 struct cmd_state {
-    __u32 slot, record_writes, record_reads, wrote, deny_killed, dropped, reads_dropped, outside_denied;
+    __u32 slot, record_writes, record_reads, wrote, deny_killed, dropped, reads_dropped, pad;
     __u64 cmd_id, first_epoch, block_epoch;
 };
 struct inode_dedup_key { __u64 cgroup_id, mnt_id, ino; };
@@ -107,8 +108,7 @@ enum {
     EVT_DENY_KILL = 1,
     EVT_FIRST_WRITE,
     EVT_FILE_WRITE,
-    EVT_OUTSIDE_DENIED,
-    EVT_FILE_READ,
+    EVT_FILE_READ = 5,
     EVT_DIR_READ,
     EVT_FILE_CREATE,
     EVT_PATH_MISS,
@@ -479,11 +479,6 @@ static __always_inline int walk_resolved_path(struct mount *mnt, struct dentry *
     return 0;
 }
 
-static __always_inline int private_shm(const struct policy *policy, const struct dentry *dentry)
-{
-    return dentry && policy->shm_device && BPF_CORE_READ(dentry, d_sb, s_dev) == policy->shm_device;
-}
-
 static __always_inline int write_paths(const struct path *path, struct dentry *leaf,
                                        const struct path *other, struct dentry *other_leaf,
                                        int mount_check, int allow_d_path, __u32 record_kind)
@@ -529,22 +524,11 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
     if (mount_check != MOUNT_CHECK_NONE && internal_mount(path, mount_check) &&
         (!other || internal_mount(other, mount_check)))
         return 0;
-    const struct dentry *subject = path ? BPF_CORE_READ(path, dentry) : leaf;
-    if (private_shm(policy, subject) && (!other || private_shm(policy, BPF_CORE_READ(other, dentry))))
+    if ((path && !isolated(policy, path)) || (other && !isolated(policy, other)))
         return 0;
-    int outside = path && !isolated(policy, path);
-    if (!outside && other && !isolated(policy, other)) {
-        outside = 1;
-        path = other;
-        leaf = other_leaf;
-    }
     __u32 kind = 0;
     int emit_first_write = 0;
-    if (outside) {
-        if (!cmd || __sync_val_compare_and_swap(&cmd->outside_denied, 0, 1))
-            return -EACCES;
-        kind = EVT_OUTSIDE_DENIED;
-    } else if (policy->fs_write_mode == DENY) {
+    if (policy->fs_write_mode == DENY) {
         if (!cmd || __sync_val_compare_and_swap(&cmd->deny_killed, 0, 1))
             return kill_denied();
         kind = EVT_DENY_KILL;
@@ -563,8 +547,7 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
             return 0;
         }
     }
-    int record = cmd->record_writes && record_kind != 0 &&
-                 kind != EVT_DENY_KILL && kind != EVT_OUTSIDE_DENIED;
+    int record = cmd->record_writes && record_kind != 0 && kind != EVT_DENY_KILL;
     struct path_scratch *scratch = bpf_task_storage_get(&path_scratch_map, task, NULL, BPF_LOCAL_STORAGE_GET_F_CREATE);
     if (scratch) {
         struct event *event = &scratch->event;
@@ -584,7 +567,7 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
             event->epoch = policy->epoch;
             event->kind = kind;
             event->len = -1;
-            if (allow_d_path && (record || kind == EVT_OUTSIDE_DENIED))
+            if (allow_d_path && record)
                 read_path(path, leaf, event);
             if (bpf_ringbuf_output(&events_rb, event, sizeof(*event), 0) && record) {
                 __sync_fetch_and_add(&cmd->dropped, 1);
@@ -607,7 +590,7 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
     }
     if (kind == EVT_DENY_KILL)
         return kill_denied();
-    return outside ? -EACCES : 0;
+    return 0;
 }
 
 #define write_path(path, leaf, allow_d_path, record_kind) \
@@ -630,7 +613,8 @@ static __always_inline int unlinked_reg_dentry(const struct dentry *dentry)
 
 static __always_inline int write_inode(struct dentry *d)
 {
-    if (harmless_dentry(d))
+    // Inode hooks have no mount ID. Apply the policy only to OverlayFS dentries.
+    if (BPF_CORE_READ(d, d_sb, s_magic) != OVERLAYFS_SUPER_MAGIC || harmless_dentry(d))
         return 0;
     __u64 id = bpf_get_current_cgroup_id();
     __u32 record_kind = (unlinked_reg_dentry(d) || inode_already_recorded(id, d)) ? 0 : EVT_FILE_WRITE;

@@ -114,7 +114,7 @@ impl Processes {
             }
             let mut line = String::new();
             BufReader::new(stdout).read_line(&mut line).map_err(error)?;
-            let (pid, namespace, mount_ids, shm_device) = parse_status(&line)?;
+            let (pid, namespace, mount_ids) = parse_status(&line)?;
             let init = rustix::process::pidfd_open(
                 rustix::process::Pid::from_raw(pid as i32)
                     .ok_or_else(|| BackendError::new("invalid holder PID"))?,
@@ -127,11 +127,12 @@ impl Processes {
                     "namespace holder reported a mismatched mount namespace",
                 ));
             }
-            Ok((pid, namespace, namespace_fd, init, mount_ids, shm_device))
+            Ok((pid, namespace, namespace_fd, init, mount_ids))
         })();
-        let (inner_pid, mount_namespace, namespace_fd, init, mount_ids, shm_device) = prepared.inspect_err(|_| {
-            abort_launch(&mut child, process_group, &cgroup_path);
-        })?;
+        let (inner_pid, mount_namespace, namespace_fd, init, mount_ids) =
+            prepared.inspect_err(|_| {
+                abort_launch(&mut child, process_group, &cgroup_path);
+            })?;
         processes.insert(
             id.clone(),
             HolderProcess {
@@ -144,7 +145,6 @@ impl Processes {
                 cgroup_path,
                 control: Some(control),
                 mount_ids,
-                shm_device,
             },
         );
         Ok(())
@@ -180,7 +180,7 @@ pub(in super::super) fn holder_executable() -> Result<PathBuf, BackendError> {
     Ok(directory)
 }
 
-fn parse_status(line: &str) -> Result<(u32, u64, Vec<u64>, u32), BackendError> {
+fn parse_status(line: &str) -> Result<(u32, u64, Vec<u64>), BackendError> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).map_err(|failure| {
         BackendError::new(format!("invalid sandbox readiness status: {failure}"))
     })?;
@@ -199,8 +199,7 @@ fn parse_status(line: &str) -> Result<(u32, u64, Vec<u64>, u32), BackendError> {
         ));
     }
     let mount_ids = serde_json::from_value(value["isolated-mount-ids"].clone()).map_err(error)?;
-    let shm_device = serde_json::from_value(value["shm-device"].clone()).map_err(error)?;
-    Ok((child_pid, namespace, mount_ids, shm_device))
+    Ok((child_pid, namespace, mount_ids))
 }
 
 fn abort_launch(

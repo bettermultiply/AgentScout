@@ -301,8 +301,6 @@ pub fn run() -> io::Result<()> {
             _ => None,
         })
         .collect::<io::Result<Vec<_>>>()?;
-    let shm = fs::metadata("/dev/shm")?.dev();
-    let shm_device = (libc::major(shm) << 20) | libc::minor(shm);
     drop_identity(plan.target_uid, plan.target_gid)?;
     // Only the holder is running here. Install tool environment after the UID drop.
     for (name, value) in &plan.env {
@@ -319,7 +317,7 @@ pub fn run() -> io::Result<()> {
     writeln!(
         ready,
         "{}",
-        json!({"child-pid": pid, "mnt-namespace": namespace, "isolated-mount-ids": mount_ids, "shm-device": shm_device})
+        json!({"child-pid": pid, "mnt-namespace": namespace, "isolated-mount-ids": mount_ids})
     )?;
     ready.flush()?;
     drop(ready);

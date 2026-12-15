@@ -57,7 +57,7 @@ impl MountEntry {
 
 pub fn base_mount_entries() -> Vec<MountEntry> {
     vec![
-        MountEntry::RoBind {
+        MountEntry::Bind {
             source: PathBuf::from("/sys"),
             target: PathBuf::from("/sys"),
         },

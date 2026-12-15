@@ -8,21 +8,20 @@ const MAX_MOUNTS: usize = 32;
 pub struct CompiledPolicy {
     pub fs_write: EffectMode,
     pub isolated_mnt_ids: Vec<u64>,
-    shm_device: u32,
 }
 
 #[repr(C)]
 pub(super) struct KernelPolicy {
     epoch: u64,
     fs_write_mode: u32,
-    shm_device: u32,
+    pad: u32,
     mounts: [u64; MAX_MOUNTS],
 }
 
 impl CompiledPolicy {
     pub fn compile(
         rules: &DomainEffectRules,
-        (isolated_mnt_ids, shm_device): (Vec<u64>, u32),
+        isolated_mnt_ids: Vec<u64>,
     ) -> Result<Self, String> {
         if isolated_mnt_ids.len() > MAX_MOUNTS {
             return Err("too many isolated mounts".into());
@@ -34,7 +33,6 @@ impl CompiledPolicy {
         Ok(Self {
             fs_write,
             isolated_mnt_ids,
-            shm_device,
         })
     }
 
@@ -49,7 +47,7 @@ impl CompiledPolicy {
         KernelPolicy {
             epoch,
             fs_write_mode,
-            shm_device: self.shm_device,
+            pad: 0,
             mounts,
         }
     }

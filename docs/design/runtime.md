@@ -12,7 +12,7 @@ Runtime 是 AScout 承载 Agent 一步动作（模型推理或工具调用）的
 
 内置 `filesystem` 由特权 Runtime 管理。部署时用 `sudo` 从 control plane 所属账号启动 Adapter，并显式监听 `unix://` 端点。Control plane 与 Agent 宿主使用该账号运行。Runtime 按 Unix 对端身份接入会话，在 holder 完成挂载后切换到调用者 UID/GID，清除补充组并设置 `no_new_privs`。普通命令沿用 holder 的身份与宿主文件权限。
 
-Runtime 将稀疏 btrfs 镜像通过 loop 设备以 `discard=async` 挂载到 `state_directory`，并在退出时先停止 holder 与回收线程，再卸载和分离 loop。镜像与状态挂载点在每个环境内部由只读空挂载覆盖。Runtime 按宿主挂载拓扑，在根及各可写数据文件系统的相同路径挂载 OverlayFS，并启用目录重定向。工作区位于所属文件系统的 overlay 内，同一挂载中的目录重命名和链接沿用内核语义。只读宿主挂载保持只读。`/dev`、`/dev/shm`、`/dev/pts` 提供独立设备环境，`/proc` 使用隔离 PID 命名空间，`/sys` 只读。
+Runtime 将稀疏 btrfs 镜像通过 loop 设备以 `discard=async` 挂载到 `state_directory`，并在退出时先停止 holder 与回收线程，再卸载和分离 loop。镜像与状态挂载点在每个环境内部由只读空挂载覆盖。Runtime 按宿主挂载拓扑，在根及各可写数据文件系统的相同路径挂载 OverlayFS，并启用目录重定向。工作区位于所属文件系统的 overlay 内，同一挂载中的目录重命名和链接沿用内核语义。只读宿主挂载保持只读。`/dev`、`/dev/shm`、`/dev/pts` 提供独立设备环境，`/proc` 使用隔离 PID 命名空间，`/sys` 绑定宿主挂载，沿用宿主挂载属性和调用者权限。
 
 ## Runtime 的组件职责
 
