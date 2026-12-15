@@ -76,8 +76,6 @@ def _candidate_verification(
 
 
 def _authority_modified(authority_suffix: ap.AuthoritySuffix) -> bool:
-    if authority_suffix.truncated:
-        return True
     writes = authority_suffix.action_writes
     if writes is None:
         return False
@@ -152,7 +150,12 @@ def match(
         return ap.Match.incompatible({'premise': premise, 'await_next': True})
 
     matched_call = next(
-        (call for call, auth_cmd in auth_verifications if covers_verification(cand_cmd, auth_cmd, workspace)),
+        (
+            call
+            for call, auth_cmd in auth_verifications
+            if covers_verification(cand_cmd, auth_cmd, workspace)
+            and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))
+        ),
         None,
     )
     if matched_call is None:
