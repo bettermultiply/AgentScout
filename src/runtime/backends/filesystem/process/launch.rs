@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::process::CommandExt;
+use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::{Command, Stdio};
 
 use super::*;
@@ -32,6 +32,18 @@ impl Processes {
                 .holder_directory
                 .as_ref()
                 .ok_or_else(|| BackendError::new("namespace holder requires a spool directory"))?;
+            if let Some((uid, gid)) = fragment.identity
+                && unsafe { libc::geteuid() } == 0
+                && (uid != 0 || gid != 0)
+            {
+                let directory = fs::File::open(spool).map_err(error)?;
+                directory
+                    .set_permissions(fs::Permissions::from_mode(0o700))
+                    .map_err(error)?;
+                if unsafe { libc::fchown(directory.as_raw_fd(), uid, gid) } < 0 {
+                    return Err(error(std::io::Error::last_os_error()));
+                }
+            }
             let stage = tempfile::Builder::new()
                 .prefix(".mount-root-")
                 .tempdir_in(
@@ -51,6 +63,8 @@ impl Processes {
                 "chdir": fragment.chdir.as_deref().unwrap_or(std::path::Path::new("/")),
                 "parent": std::process::id(),
                 "cgroup": cgroup_path.as_ref().map(|path| path.join("holder")),
+                "target_uid": fragment.identity.map(|(uid, _)| uid),
+                "target_gid": fragment.identity.map(|(_, gid)| gid),
             }))
             .map_err(error)?;
             Ok((holder_executable()?, plan, stage))

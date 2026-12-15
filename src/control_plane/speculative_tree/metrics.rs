@@ -122,8 +122,8 @@ impl<'a> MountResolver<'a> {
             if let Some(m) = self.mounts.iter().find(|m| mount_matches(&m.target, path)) {
                 return Ok(vec![(m.target.clone(), m.publish, path.to_owned())]);
             }
-            if is_read && path.ends_with('/') {
-                let covered = self
+            if path.ends_with('/') {
+                let covered: Vec<_> = self
                     .mounts
                     .iter()
                     .filter(|m| path == "/" || m.target.starts_with(path))
@@ -136,7 +136,10 @@ impl<'a> MountResolver<'a> {
                         (m.target.clone(), m.publish, projected)
                     })
                     .collect();
-                return Ok(covered);
+                if is_read || !covered.is_empty() {
+                    return Ok(covered);
+                }
+                return Err(());
             }
             if is_read {
                 return Ok(Vec::new());
@@ -250,7 +253,7 @@ impl ActionPaths {
         &mut self,
         action_id: &str,
         evidence: Option<&Value>,
-        allow_trailing_slash: bool,
+        is_read: bool,
         resolver: &MountResolver<'_>,
     ) {
         let mut truncated = evidence
@@ -260,11 +263,8 @@ impl ActionPaths {
 
         if let Some(entries) = evidence.and_then(|v| v["paths"].as_array()) {
             for entry in entries {
-                if let Some(path) = entry
-                    .as_str()
-                    .filter(|path| valid_path(path, allow_trailing_slash))
-                {
-                    match resolver.attribute_entry(path, allow_trailing_slash, path.ends_with('/')) {
+                if let Some(path) = entry.as_str().filter(|path| valid_path(path, true)) {
+                    match resolver.attribute_entry(path, is_read, path.ends_with('/')) {
                         Ok(attributed) => {
                             for (target, publish, resolved_path) in attributed {
                                 Self::insert_path(
@@ -282,7 +282,7 @@ impl ActionPaths {
                     truncated = true;
                 }
             }
-            if allow_trailing_slash
+            if is_read
                 && let Some(dir_entries) = evidence.and_then(|v| v["dir_listings"].as_array())
             {
                 for entry in dir_entries {
@@ -471,9 +471,12 @@ impl ActionWrites {
         for (target, bucket) in &entry.mounts {
             let is_published = self.0.mounts.get(target).is_none_or(|m| m.publish);
             if is_published {
+                if bucket.paths.iter().any(|p| p.ends_with('/')) {
+                    return Some(Err("action write tracking contains folded directory prefix"));
+                }
                 published.extend(bucket.paths.iter().cloned());
             }
-            all.extend(bucket.paths.iter().cloned());
+            all.extend(bucket.paths.iter().filter(|p| !p.ends_with('/')).cloned());
         }
         Some(Ok((published, all)))
     }
@@ -906,7 +909,7 @@ impl BranchProgress {
                             bucket
                                 .paths
                                 .iter()
-                                .filter(|p| !yielded_files.contains(*p))
+                                .filter(|p| p.ends_with('/') || !yielded_files.contains(*p))
                                 .cloned(),
                         );
                     }
@@ -918,7 +921,7 @@ impl BranchProgress {
                             bucket
                                 .paths
                                 .iter()
-                                .filter(|p| yielded_files.contains(*p))
+                                .filter(|p| super::conflict::path_overlaps_set(p, yielded_files))
                                 .cloned(),
                         );
                     }

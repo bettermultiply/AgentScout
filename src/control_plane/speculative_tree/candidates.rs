@@ -591,7 +591,7 @@ impl SpeculativeTree {
         for id in ids {
             let status = self.branch(&id)?.status;
             if status.is_live_candidate()
-                || (after_acceptance && id == branch_id && status == BranchStatus::Promoting)
+                || (after_acceptance && status == BranchStatus::Promoting)
             {
                 self.change_status(&id, BranchStatus::Discarded, reason)?;
                 self.branches.get_mut(&id).unwrap().deferred_validation = None;

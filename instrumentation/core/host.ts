@@ -82,7 +82,7 @@ const actionKey = (branch: string | undefined, action: string | undefined) => JS
 const errorReason = (error: unknown) => String(error instanceof Error ? error.message : error);
 
 export function createHost({ socketPath, agentId, taskId, serviceName }: Options) {
-    const ascProxy = new AscProxy(branch => report({message: 'environment_requested', branch_id: branch}));
+    const ascProxy = new AscProxy();
     const activeActions = new Map<string, Event>();
     const reportedActions = new Set<string>();
     const candidatePhases = new Map<string, { phase: string; startedAt: number }>();
@@ -195,20 +195,15 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 command_id: command.command_id, branch_id: branch, operation, status, generation: command.generation ?? 0,
                 ...(command.operation_id ? {operation_id: command.operation_id} : {})});
             let reason: string | undefined;
-            let resumeBinding: (() => void) | undefined;
             try {
                 if (stale(command)) throw Error('Stale command generation');
                 if (command.generation !== undefined) generations.set(branch, command.generation);
-                // A queued start can register a branch after cancellation was received.
-                if (cancellationCommands.has(name)) resumeBinding = ascProxy.cancelBinding(branch, name !== 'abort');
                 if (operation && command.command_id) {
                     await report(acknowledgement('accepted'));
                     await report(acknowledgement('started'));
                 }
-                const outcome = command.outcome as {phase?: string; execution_access?: ExecutionAccess | null} | undefined;
                 if (name === 'start_branch' || name === 'start_candidate') {
-                    ascProxy.start(branch, command.execution_access as ExecutionAccess | null | undefined,
-                        name === 'start_candidate' && command.environment_id == null);
+                    ascProxy.start(branch, command.execution_access as ExecutionAccess | null | undefined);
                 }
                 if (name === 'start_candidate') {
                     telemetry.startBranch(branch, 'candidate', command.parent_branch_id);
@@ -216,28 +211,21 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 } else if (name === 'prompt') {
                     telemetry.prompt(branch);
                 }
-                if (name === 'resolve_pending' && outcome?.phase === 'bind_environment') {
-                    await access.control(command);
-                    ascProxy.completeBinding(branch, outcome.execution_access);
-                } else {
-                    try {
-                        if (name === 'discard') {
-                            const results = await Promise.allSettled([driver.handle(command), ascProxy.cancel(branch)]);
-                            for (const result of results) if (result.status === 'rejected') throw result.reason;
-                        } else {
-                            await driver.handle(command);
-                        }
-                    } catch (error) {
-                        if (name === 'start_branch' || name === 'start_candidate') ascProxy.unbind(branch);
-                        throw error;
-                    } finally {
-                        if (name === 'cleanup') ascProxy.unbind(branch);
+                try {
+                    if (name === 'discard') {
+                        const results = await Promise.allSettled([driver.handle(command), ascProxy.cancel(branch)]);
+                        for (const result of results) if (result.status === 'rejected') throw result.reason;
+                    } else {
+                        await driver.handle(command);
                     }
+                } catch (error) {
+                    if (name === 'start_branch' || name === 'start_candidate') ascProxy.unbind(branch);
+                    throw error;
+                } finally {
+                    if (name === 'cleanup') ascProxy.unbind(branch);
                 }
             } catch (error) {
                 reason = errorReason(error);
-            } finally {
-                resumeBinding?.();
             }
             if (operation && command.command_id) {
                 return {...acknowledgement(reason ? 'failed' : 'applied'), ...(reason ? {reason} : {})};
@@ -328,19 +316,12 @@ export function createHost({ socketPath, agentId, taskId, serviceName }: Options
                 }
                 const cancels = !old && !stale(command) && cancellationCommands.has(command.command);
                 // Release waits before draining work which may itself be waiting for them.
-                const resume = cancels ? ascProxy.cancelBinding(command.branch_id, command.command !== 'abort') : undefined;
                 if (cancels) {
                     ascProxy.cancelActions(command.branch_id);
                     access.gate.release(command.branch_id, 'effect_write_held');
                     driver.cancelPending(command.branch_id, command.command !== 'abort');
                 }
-                const dispatch = async () => {
-                    try {
-                        return await telemetry.command(command.command, wire.payload.trace_context, () => apply(command));
-                    } finally {
-                        resume?.();
-                    }
-                };
+                const dispatch = async () => telemetry.command(command.command, wire.payload.trace_context, () => apply(command));
                 let result = old?.result;
                 if (!result) {
                     if (immediateCommands.has(command.command)) result = dispatch();

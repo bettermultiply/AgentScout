@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from posixpath import normpath, relpath
 from typing import Any
 
@@ -13,9 +13,33 @@ from ascout_policy.shell_parse import iter_shell_tokens
 _SCRATCH_DIRS = frozenset({'.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache'})
 
 
+def path_overlaps(a: str, b: str) -> bool:
+    """Return True if paths `a` and `b` overlap, supporting trailing `/` directory prefixes on either side."""
+    if not a or not b:
+        return False
+    a_dir = a.endswith('/')
+    b_dir = b.endswith('/')
+    if a_dir and b_dir:
+        return a == '/' or b == '/' or a == b or a.startswith(b) or b.startswith(a)
+    if a_dir:
+        return a == '/' or b == a[:-1] or b.startswith(a)
+    if b_dir:
+        return b == '/' or a == b[:-1] or a.startswith(b)
+    return a == b
+
+
+def paths_overlap(paths_a: Iterable[str], paths_b: Iterable[str]) -> bool:
+    """Return True if any path in `paths_a` overlaps any path in `paths_b`."""
+    list_b = tuple(paths_b)
+    if not list_b:
+        return False
+    return any(path_overlaps(pa, pb) for pa in paths_a for pb in list_b)
+
+
 def is_scratch_write(path: Any, workspace: str = '', *, directory: bool = False) -> bool:
     if not isinstance(path, str) or not path or any(char in path for char in '$`'):
         return False
+    directory = directory or path.endswith('/')
     normalized = normpath(path)
     if workspace and normalized.startswith('/'):
         relative = relpath(normalized, workspace)

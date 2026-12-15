@@ -39,6 +39,7 @@ pub(super) enum DispatchedOperation {
         parent: String,
         agent: Option<AgentLaunch>,
         mark_id: Option<String>,
+        lazy: bool,
         bind_interception: bool,
         effect: (String, crate::protocol::contract::DomainEffectRules),
     },
@@ -319,9 +320,10 @@ impl SpeculationCoordinator {
                 parent,
                 agent,
                 mark_id,
+                lazy,
                 bind_interception,
                 effect,
-            } => Self::perform_establish(runtime, &parent, agent, mark_id, bind_interception, effect),
+            } => Self::perform_establish(runtime, &parent, agent, mark_id, lazy, bind_interception, effect),
             Accept { target, transfer, effect, commit } => self.perform_accept(runtime, &target, transfer, effect, commit),
             Evaluate(input) => self
                 .perform_evaluation(engine, policy, input)
@@ -826,27 +828,35 @@ impl SpeculationCoordinator {
             .get(branch_id)
             .and_then(|branch| branch.chance_id.as_deref())
             .and_then(|id| tree.chances.get(id));
-        let (parent, base_mark_id) = if base_chance_id.is_none()
+        let (parent, base_mark_id, lazy) = if base_chance_id.is_none()
             && let Some(deferred_env) = candidate_chance.and_then(|c| c.deferred_fork_env_id.as_deref())
         {
-            (deferred_env, None)
+            (deferred_env, None, false)
         } else {
             let parent = Self::environment_for(tree, parent_branch_id)?;
             let mark = if base_chance_id == Some("initial") {
                 Some("initial".to_string())
             } else {
-                base_chance_id
+                let target_chance = base_chance_id
                     .or_else(|| tree.branches.get(branch_id).and_then(|branch| branch.chance_id.as_deref()))
-                    .and_then(|id| tree.chances.get(id))
-                    .and_then(|chance| chance.base_mark_id.clone())
+                    .and_then(|id| tree.chances.get(id));
+                target_chance.and_then(|chance| {
+                    chance.base_mark_id.clone().or_else(|| {
+                        (chance.speculation_kind == Some(ActionKind::ToolExecution)
+                            && Some(chance.chance_id.as_str())
+                                == tree.branches.get(branch_id).and_then(|b| b.chance_id.as_deref()))
+                            .then(|| chance.chance_id.clone())
+                    })
+                })
             };
-            (parent, mark)
+            (parent, mark, true)
         };
         let agent = tree.agent_launch_for(branch_id);
         Ok(DispatchedOperation::Establish {
             parent: parent.into(),
             agent,
             mark_id: base_mark_id,
+            lazy,
             bind_interception: capabilities.effect_protection.fs_intercept,
             effect: (branch_id.clone(), policy.domain_effect_rules(rule_name.as_deref())),
         })
@@ -857,15 +867,15 @@ impl SpeculationCoordinator {
         parent: &str,
         agent: Option<AgentLaunch>,
         base_mark_id: Option<String>,
+        lazy: bool,
         bind_interception: bool,
         (branch, rules): (String, crate::protocol::contract::DomainEffectRules),
     ) -> Result<ControlResult, String> {
         let bind_before_launch = bind_interception || !rules.is_empty();
         let launch = if bind_before_launch { None } else { agent.clone() };
-        let result = match base_mark_id {
-            None => runtime.branch(parent, launch),
-            Some(_) => runtime.call(parent, Operation::BranchEnvironment { agent: launch, base_mark_id }),
-        }.map_err(|error| error.to_string())?;
+        let result = runtime
+            .call(parent, Operation::BranchEnvironment { agent: launch, base_mark_id, lazy })
+            .map_err(|error| error.to_string())?;
         if result.status != crate::protocol::contract::ResultStatus::Completed {
             let reason = result
                 .reason
@@ -1606,7 +1616,7 @@ impl SpeculationCoordinator {
 
         let match_data = json!({
             "proposal": proposal_view,
-            "evidence": evidence,
+            "evidence": compact_evidence(evidence),
             "context": match_ctx,
         });
         let exact = policy.exact_match(rule_name).map(|exact| {
@@ -2238,7 +2248,7 @@ pub(super) fn candidate_results(
                 "exit_code": crate::control_plane::action_exit_code(result),
                 "output_text": output_text,
                 "result": fact.result,
-                "evidence": fact.evidence,
+                "evidence": fact.evidence.as_ref().map(compact_evidence),
             });
             for key in ["tool_name", "arguments", "details"] {
                 if let Some(value) = fact.result.as_ref().and_then(|result| result.get(key)) {
@@ -2532,14 +2542,35 @@ fn match_facts(
         .and_then(|id| tree.chances.get(id))
         .and_then(|chance| chance.speculation_kind);
     let branch_view = branch.map(|record| {
-        let mut value = json!(record);
         let (status, blocked_reason) = record.status.status_fields();
-        if let Some(obj) = value.as_object_mut() {
-            obj.insert("status".into(), json!(status));
-            obj.insert("blocked_reason".into(), json!(blocked_reason));
-            obj.insert("assumption_depth".into(), json!(record.assumption_set.len()));
-        }
-        value
+        json!({
+            "version": record.version,
+            "prediction_version": record.prediction_version,
+            "branch_id": record.branch_id,
+            "environment_id": record.environment_id,
+            "parent_branch_id": record.parent_branch_id,
+            "role": record.role,
+            "is_candidate": record.role == BranchRole::Candidate,
+            "status": status,
+            "blocked_reason": blocked_reason,
+            "generation": record.generation,
+            "execution_position": record.execution_position,
+            "chance_id": record.chance_id,
+            "proposal_id": record.proposal_id,
+            "assumption_set": record.assumption_set,
+            "assumption_depth": record.assumption_set.len(),
+            "env_fork_started_at_ms": record.env_fork_started_at_ms,
+            "yielded_action_ids": record.yielded_action_ids,
+            "yielded_files": record.yielded_files,
+            "reused_source_actions": record.reused_source_actions,
+            "yielded": record.yielded,
+            "reattached": record.reattached,
+            "preempted": record.preempted,
+            "startup_deadline": record.startup_deadline,
+            "cleanup_state": record.cleanup_state,
+            "execution_state": record.execution_state,
+            "usage_totals": record.usage_totals,
+        })
     });
     json!({
         "branch": branch_view,
@@ -2553,11 +2584,27 @@ fn match_facts(
         "speculation_kind": speculation_kind,
         "model": selected_model,
         "result": selected_result,
-        "evidence": selected_evidence,
+        "evidence": selected_evidence.map(compact_evidence),
         "usage": usage,
         "tool_calls": selected_tool_calls,
         "pairing": {"operation_id": operation_id, "action_id": selected_action_id, "branch_id": branch_id},
     })
+}
+
+fn compact_evidence(evidence: &Value) -> Value {
+    let Some(obj) = evidence.as_object() else {
+        return evidence.clone();
+    };
+    let mut compacted = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if !matches!(
+            k.as_str(),
+            "action_reads" | "action_writes" | "action_writes_post_fork"
+        ) {
+            compacted.insert(k.clone(), v.clone());
+        }
+    }
+    Value::Object(compacted)
 }
 
 

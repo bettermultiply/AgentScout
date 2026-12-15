@@ -7,6 +7,7 @@ pub struct LaunchFragment {
     pub chdir: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub holder_directory: Option<PathBuf>,
+    pub identity: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]

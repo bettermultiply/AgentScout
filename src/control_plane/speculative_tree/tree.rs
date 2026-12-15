@@ -629,13 +629,16 @@ impl SpeculativeTree {
         if (branch.yielded || !self.can_promote_unclosed(branch)) && !part {
             return Err(invalid_input("Branch cannot be promoted"));
         }
+        let parent_branch_id = self
+            .chance_parent(branch)
+            .ok_or_else(|| invalid_input("missing acceptance parent"))?
+            .to_owned();
         let generation = branch.generation;
         let command_id = self.register(branch_id, CommandOperation::Promote, None, generation)?;
         Ok(AgentCommand::Promote {
             branch_id: branch_id.to_string(),
-            reuse_parent_environment: false,
+            parent_branch_id,
             notification,
-            parent_branch_id: None,
             execution_access: None,
             part,
             results: Vec::new(),

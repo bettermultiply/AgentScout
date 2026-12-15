@@ -29,9 +29,23 @@ pub struct BaseRuntime {
     next_session: AtomicU64,
     /// 部分创建失败时仅保留仍持有资源的参与者。清理后保留记录以解释最终状态。
     participants: Mutex<HashMap<String, Vec<String>>>,
+    lazy_environments: Mutex<HashMap<String, LazyEnvironment>>,
+    marks: Mutex<BTreeSet<(String, String)>>,
+    deferred_release_marks: Mutex<BTreeSet<(String, String)>>,
     coordination: Arc<Coordination>,
     effect_branches: Mutex<HashMap<String, String>>,
     eec: Arc<super::eec::Coordinator>,
+}
+
+struct LazyEnvironment {
+    parent_environment_id: String,
+    session_id: Option<u64>,
+    task_id: Option<String>,
+    base_mark_id: Option<String>,
+    agent_launch: Option<AgentLaunch>,
+    effect_rules: Option<(String, crate::protocol::contract::DomainEffectRules)>,
+    state: EnvironmentState,
+    materialize_lock: Arc<Mutex<()>>,
 }
 
 struct Sessions {
@@ -79,6 +93,9 @@ impl BaseRuntime {
             signal_routing: Once::new(),
             next_session: AtomicU64::new(1),
             participants: Mutex::new(HashMap::new()),
+            lazy_environments: Mutex::default(),
+            marks: Mutex::default(),
+            deferred_release_marks: Mutex::default(),
             effect_branches: Mutex::default(),
             eec: Arc::default(),
         }
@@ -300,6 +317,9 @@ impl BaseRuntime {
             signal_routing: Once::new(),
             next_session: AtomicU64::new(1),
             participants: Mutex::new(HashMap::new()),
+            lazy_environments: Mutex::default(),
+            marks: Mutex::default(),
+            deferred_release_marks: Mutex::default(),
             effect_branches: Mutex::default(),
             eec,
         })
@@ -368,6 +388,23 @@ impl BaseRuntime {
         launch: &AgentLaunch,
     ) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
+        if let Some(entry) = self
+            .lazy_environments
+            .lock()
+            .unwrap()
+            .get_mut(&context.environment_id)
+        {
+            entry.agent_launch = Some(launch.clone());
+            return Ok(());
+        }
+        self.launch_agent_materialized(context, launch)
+    }
+
+    fn launch_agent_materialized(
+        &self,
+        context: &BackendContext,
+        launch: &AgentLaunch,
+    ) -> Result<(), BackendError> {
         let fragment = self.launch_fragment(context, launch)?;
         let host = self
             .sessions
@@ -388,6 +425,7 @@ impl BaseRuntime {
         context: &BackendContext,
         mark_id: &str,
     ) -> Result<bool, BackendError> {
+        self.ensure_materialized(&context.environment_id)?;
         let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
         if !matches!(
             self.state(&context.environment_id),
@@ -401,6 +439,12 @@ impl BaseRuntime {
         for connection in connections {
             marked |= connection.backend.mark_environment(context, mark_id)?;
         }
+        if marked {
+            self.marks
+                .lock()
+                .unwrap()
+                .insert((context.environment_id.clone(), mark_id.to_owned()));
+        }
         Ok(marked)
     }
 
@@ -410,6 +454,29 @@ impl BaseRuntime {
         mark_id: &str,
     ) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
+        let needed_by_lazy = self.lazy_environments.lock().unwrap().values().any(|entry| {
+            entry.parent_environment_id == context.environment_id
+                && entry.base_mark_id.as_deref() == Some(mark_id)
+        });
+        if needed_by_lazy {
+            self.deferred_release_marks
+                .lock()
+                .unwrap()
+                .insert((context.environment_id.clone(), mark_id.to_owned()));
+            return Ok(());
+        }
+        self.marks
+            .lock()
+            .unwrap()
+            .remove(&(context.environment_id.clone(), mark_id.to_owned()));
+        self.release_mark_materialized(context, mark_id)
+    }
+
+    fn release_mark_materialized(
+        &self,
+        context: &BackendContext,
+        mark_id: &str,
+    ) -> Result<(), BackendError> {
         let (connections, _) = self.selected_existing(context, BackendOperation::ReleaseMark)?;
         for connection in connections {
             connection.backend.release_mark(context, mark_id)?;
@@ -424,6 +491,8 @@ impl BaseRuntime {
         files: &[String],
         dirs: &[String],
     ) -> Result<crate::protocol::contract::PathComparison, BackendError> {
+        self.ensure_materialized(&context.environment_id)?;
+        self.ensure_materialized(source_environment_id)?;
         let (connections, _) = self.selected_existing(context, BackendOperation::ComparePaths)?;
         let mut result = crate::protocol::contract::PathComparison::default();
         for connection in connections {
@@ -479,11 +548,56 @@ impl BaseRuntime {
             return Ok((source, full_receipt()));
         }
         if target_suspended {
-            if self.aggregate_state(&target.environment_id) != Some(EnvironmentState::Suspended) {
+            if self.state(&target.environment_id) != Some(EnvironmentState::Suspended) {
                 return Err(BackendError::new("acceptance target is not suspended"));
             }
         } else {
             self.ensure_available(target)?;
+        }
+        if self.is_lazy(source) {
+            let results_only = part.filter(|selection| selection.results_only());
+            let receipt = |selection: &PartSelection| FilesystemResult {
+                acceptance: Some(selection.results_only_receipt()),
+                ..Default::default()
+            };
+            if !target_suspended {
+                self.suspend_locked(target)?;
+            }
+            let mut result = (|| {
+                if full {
+                    self.eec.accept(source, &target.environment_id);
+                    let released_mark = {
+                        let mut lazy = self.lazy_environments.lock().unwrap();
+                        for entry in lazy.values_mut() {
+                            if entry.parent_environment_id == source {
+                                entry.parent_environment_id = target.environment_id.clone();
+                            }
+                        }
+                        lazy.remove(source)
+                            .map(|entry| (entry.parent_environment_id, entry.base_mark_id))
+                    };
+                    if let Some((parent_id, base_mark_id)) = released_mark {
+                        self.maybe_release_deferred_mark(&parent_id, base_mark_id.as_deref());
+                    }
+                    Ok(full_receipt())
+                } else if let Some(selection) = results_only {
+                    Ok(receipt(selection))
+                } else {
+                    Err(BackendError::new(
+                        "unmaterialized environment has no files to transfer",
+                    ))
+                }
+            })();
+            if !target_suspended
+                && let Err(resume) = self.resume_locked(target)
+            {
+                let mut failure = result
+                    .err()
+                    .unwrap_or_else(|| BackendError::new("could not resume acceptance target"));
+                failure.add_cleanup_failure("runtime", resume.to_string());
+                result = Err(failure);
+            }
+            return result.map(|receipt| (target.environment_id.as_str(), receipt));
         }
         let participants = self.participants_for(&target.environment_id);
         if participants != self.participants_for(source) {
@@ -568,8 +682,44 @@ impl BaseRuntime {
         &self,
         context: &BackendContext,
         launch: Option<&AgentLaunch>,
+        lazy: bool,
     ) -> Result<String, BackendError> {
         let parent = &context.environment_id;
+        if lazy {
+            let _control = self.control([parent.as_str()], Control::Exclusive)?;
+            if !matches!(
+                self.state(parent),
+                Some(EnvironmentState::Available | EnvironmentState::Suspended)
+            ) {
+                return Err(BackendError::new("parent Environment cannot be branched"));
+            }
+            let child = super::identity::allocate(|id| self.state(id).is_some());
+            let child_context = BackendContext {
+                environment_id: child.clone(),
+                parent_environment_id: Some(parent.clone()),
+                ..context.clone()
+            };
+            self.claim_environment(&child_context);
+            if let Err(error) = self.eec.fork(Some(parent), &child) {
+                self.forget_environment(&child);
+                return Err(BackendError::new(error.to_string()));
+            }
+            self.lazy_environments.lock().unwrap().insert(
+                child.clone(),
+                LazyEnvironment {
+                    parent_environment_id: parent.clone(),
+                    session_id: context.session_id,
+                    task_id: context.task_id.clone(),
+                    base_mark_id: context.base_mark_id.clone(),
+                    agent_launch: launch.cloned(),
+                    effect_rules: None,
+                    state: EnvironmentState::Available,
+                    materialize_lock: Arc::new(Mutex::new(())),
+                },
+            );
+            return Ok(child);
+        }
+        self.ensure_materialized(parent)?;
         let _control = self.control([parent.as_str()], Control::Exclusive)?;
         let child = super::identity::allocate(|id| self.state(id).is_some());
         let child_context = BackendContext {
@@ -588,6 +738,114 @@ impl BaseRuntime {
                 })?;
         }
         Ok(child)
+    }
+
+    fn is_lazy(&self, environment_id: &str) -> bool {
+        self.lazy_environments
+            .lock()
+            .unwrap()
+            .contains_key(environment_id)
+    }
+
+    fn ensure_materialized(&self, environment_id: &str) -> Result<(), BackendError> {
+        let lock = {
+            let lazy = self.lazy_environments.lock().unwrap();
+            let Some(entry) = lazy.get(environment_id) else {
+                return Ok(());
+            };
+            Arc::clone(&entry.materialize_lock)
+        };
+        let _guard = lock.lock().unwrap();
+        let (parent_id, session_id, task_id, base_mark_id, agent_launch, effect_rules, state) = {
+            let lazy = self.lazy_environments.lock().unwrap();
+            let Some(entry) = lazy.get(environment_id) else {
+                return Ok(());
+            };
+            (
+                entry.parent_environment_id.clone(),
+                entry.session_id,
+                entry.task_id.clone(),
+                entry.base_mark_id.clone(),
+                entry.agent_launch.clone(),
+                entry.effect_rules.clone(),
+                entry.state,
+            )
+        };
+        if state == EnvironmentState::Terminated {
+            return Err(BackendError::new("Environment has been terminated"));
+        }
+        // Materialize parent first so the backend snapshot/overlay chain stays strictly intact.
+        self.ensure_materialized(&parent_id)?;
+        let resolved_mark = base_mark_id.as_ref().and_then(|mark_id| {
+            if mark_id == "initial"
+                || self
+                    .marks
+                    .lock()
+                    .unwrap()
+                    .contains(&(parent_id.clone(), mark_id.clone()))
+            {
+                Some(mark_id.clone())
+            } else {
+                None
+            }
+        });
+        let child_context = BackendContext {
+            session_id,
+            execution_identity: None,
+            tool_call_id: None,
+            operation_id: format!("materialize-{environment_id}"),
+            generation: 0,
+            task_id,
+            environment_id: environment_id.to_owned(),
+            parent_environment_id: Some(parent_id.clone()),
+            base_mark_id: resolved_mark,
+            target_mount_pid: None,
+            target_mount_namespace: None,
+            isolated_paths: Vec::new(),
+        };
+        {
+            let _parent_control = self.control([parent_id.as_str()], Control::Exclusive)?;
+            if let Err(error) = self.create_participants_inner(
+                &child_context,
+                BackendOperation::Branch,
+                false,
+                |backend| backend.branch(&child_context, &parent_id, environment_id),
+            ) {
+                if error.created_environment_id.is_some() {
+                    self.lazy_environments.lock().unwrap().remove(environment_id);
+                }
+                return Err(error);
+            }
+        }
+        self.lazy_environments.lock().unwrap().remove(environment_id);
+        self.maybe_release_deferred_mark(&parent_id, base_mark_id.as_deref());
+        if let Some((branch_id, rules)) = effect_rules {
+            self.bind_effect_rules_materialized(&child_context, &branch_id, &rules)?;
+        }
+        if let Some(launch) = agent_launch {
+            self.launch_agent_materialized(&child_context, &launch)?;
+        }
+        if state == EnvironmentState::Suspended {
+            self.execute_lifecycle_existing(&child_context, BackendOperation::Suspend)?;
+        }
+        Ok(())
+    }
+
+    fn maybe_release_deferred_mark(&self, parent_id: &str, base_mark_id: Option<&str>) {
+        let Some(mark_id) = base_mark_id else { return };
+        let still_needed = self.lazy_environments.lock().unwrap().values().any(|entry| {
+            entry.parent_environment_id == parent_id
+                && entry.base_mark_id.as_deref() == Some(mark_id)
+        });
+        if still_needed {
+            return;
+        }
+        let key = (parent_id.to_owned(), mark_id.to_owned());
+        if self.deferred_release_marks.lock().unwrap().remove(&key) {
+            self.marks.lock().unwrap().remove(&key);
+            let context = BackendContext::new(parent_id);
+            let _ = self.release_mark_materialized(&context, mark_id);
+        }
     }
 
     fn validate_policy<'a>(
@@ -679,7 +937,7 @@ impl BaseRuntime {
     }
 
     fn ensure_available(&self, context: &BackendContext) -> Result<(), BackendError> {
-        if self.aggregate_state(&context.environment_id) == Some(EnvironmentState::Available) {
+        if self.state(&context.environment_id) == Some(EnvironmentState::Available) {
             Ok(())
         } else {
             Err(BackendError::new("Environment is not available"))
@@ -853,6 +1111,16 @@ impl BaseRuntime {
         &self,
         context: &BackendContext,
         operation: BackendOperation,
+        call: impl FnMut(&dyn Backend) -> Result<(), BackendError>,
+    ) -> Result<(), BackendError> {
+        self.create_participants_inner(context, operation, true, call)
+    }
+
+    fn create_participants_inner(
+        &self,
+        context: &BackendContext,
+        operation: BackendOperation,
+        fork_eec: bool,
         mut call: impl FnMut(&dyn Backend) -> Result<(), BackendError>,
     ) -> Result<(), BackendError> {
         let (connections, _) = self.selected(context, operation)?;
@@ -866,12 +1134,17 @@ impl BaseRuntime {
                 ));
             }
         }
-        self.eec.fork(context.parent_environment_id.as_deref(), &context.environment_id)
-            .map_err(|error| BackendError::new(error.to_string()))?;
+        if fork_eec {
+            self.eec
+                .fork(context.parent_environment_id.as_deref(), &context.environment_id)
+                .map_err(|error| BackendError::new(error.to_string()))?;
+        }
         let ids: Vec<_> = connections.iter().map(|c| c.id.clone()).collect();
         for (index, connection) in connections.iter().enumerate() {
             if let Err(mut error) = call(connection.backend.as_ref()) {
-                self.eec.discard(&context.environment_id);
+                if fork_eec {
+                    self.eec.discard(&context.environment_id);
+                }
                 let mut retained = Vec::new();
                 for attempted in connections[..=index].iter().rev() {
                     let state = attempted.backend.state(&context.environment_id);
@@ -917,15 +1190,43 @@ impl BaseRuntime {
 
     pub fn cleanup_environment(&self, context: &BackendContext) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Cleanup)?;
-        self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
-        self.eec.discard(&context.environment_id);
-        self.cleanup_all(context)?;
-        self.effect_branches
+        let id = context.environment_id.as_str();
+        let lock = self
+            .lazy_environments
             .lock()
             .unwrap()
-            .remove(&context.environment_id);
-        self.forget_environment(&context.environment_id);
+            .get(id)
+            .map(|entry| Arc::clone(&entry.materialize_lock));
+        if let Some(lock) = lock {
+            let _guard = lock.lock().unwrap();
+            let removed = self.lazy_environments.lock().unwrap().remove(id);
+            if let Some(entry) = removed {
+                self.release_environment_records(id);
+                self.maybe_release_deferred_mark(
+                    &entry.parent_environment_id,
+                    entry.base_mark_id.as_deref(),
+                );
+                return Ok(());
+            }
+        }
+        if self.participants_for(id).is_some() {
+            self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
+            self.eec.discard(id);
+            self.cleanup_all(context)?;
+        }
+        self.release_environment_records(id);
         Ok(())
+    }
+
+    fn release_environment_records(&self, id: &str) {
+        self.eec.discard(id);
+        self.marks.lock().unwrap().retain(|(env, _)| env != id);
+        self.deferred_release_marks
+            .lock()
+            .unwrap()
+            .retain(|(env, _)| env != id);
+        self.effect_branches.lock().unwrap().remove(id);
+        self.forget_environment(id);
     }
 
     fn cleanup_all(&self, context: &BackendContext) -> Result<(), BackendError> {
@@ -1038,16 +1339,47 @@ impl BaseRuntime {
         None
     }
 
-    pub fn bind_effect_rules(&self, context: &BackendContext, branch_id: &str, rules: &crate::protocol::contract::DomainEffectRules) -> Result<(), BackendError> {
+    pub fn bind_effect_rules(
+        &self,
+        context: &BackendContext,
+        branch_id: &str,
+        rules: &crate::protocol::contract::DomainEffectRules,
+    ) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Drain)?;
-        let participants = self.participants_for(&context.environment_id)
+        if let Some(entry) = self
+            .lazy_environments
+            .lock()
+            .unwrap()
+            .get_mut(&context.environment_id)
+        {
+            entry.effect_rules = Some((branch_id.to_owned(), rules.clone()));
+            self.effect_branches
+                .lock()
+                .unwrap()
+                .insert(context.environment_id.clone(), branch_id.to_owned());
+            return Ok(());
+        }
+        self.bind_effect_rules_materialized(context, branch_id, rules)
+    }
+
+    fn bind_effect_rules_materialized(
+        &self,
+        context: &BackendContext,
+        branch_id: &str,
+        rules: &crate::protocol::contract::DomainEffectRules,
+    ) -> Result<(), BackendError> {
+        let participants = self
+            .participants_for(&context.environment_id)
             .ok_or_else(|| BackendError::new("unknown Environment"))?;
         for connection in &self.connections {
             if participants.contains(&connection.id) {
                 connection.backend.bind_effect_rules(context, branch_id, rules)?;
             }
         }
-        self.effect_branches.lock().unwrap().insert(context.environment_id.clone(), branch_id.to_owned());
+        self.effect_branches
+            .lock()
+            .unwrap()
+            .insert(context.environment_id.clone(), branch_id.to_owned());
         Ok(())
     }
 
@@ -1111,6 +1443,7 @@ impl BaseRuntime {
     }
 
     pub fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
+        self.ensure_materialized(&context.environment_id)?;
         let _control = self.control([context.environment_id.as_str()], Control::Materialize)?;
         let (connections, _) = self.selected_existing(context, BackendOperation::Materialize)?;
         let mut result = FilesystemResult::default();
@@ -1230,6 +1563,7 @@ impl BaseRuntime {
         generation: Option<u64>,
         cancel: &CancelHandle,
     ) -> Result<ExecutionAdmission, BackendError> {
+        self.ensure_materialized(&context.environment_id)?;
         let operation = self.enter_operation().map_err(BackendError::new)?;
         let action = self
             .coordination
@@ -1283,11 +1617,13 @@ impl BaseRuntime {
 
     pub fn cancel_environment(&self, context: &BackendContext) -> Result<u64, BackendError> {
         let id = context.environment_id.as_str();
-        if self.participants_for(id).is_none() {
+        if self.participants_for(id).is_none() && !self.is_lazy(id) {
             return Err(BackendError::new("unknown Environment"));
         }
         let (admission, _operation) = self.control([id], Control::Cancel)?;
-        self.cancel_tool_writers(context)?;
+        if !self.is_lazy(id) {
+            self.cancel_tool_writers(context)?;
+        }
         Ok(admission.complete_cancellation(id))
     }
 
@@ -1364,24 +1700,69 @@ impl BaseRuntime {
         self.execute_lifecycle_existing(context, BackendOperation::Promote)
     }
 
+    fn suspend_locked(&self, context: &BackendContext) -> Result<(), BackendError> {
+        if let Some(entry) = self
+            .lazy_environments
+            .lock()
+            .unwrap()
+            .get_mut(&context.environment_id)
+        {
+            if entry.state != EnvironmentState::Available {
+                return Err(BackendError::new("Environment cannot be suspended"));
+            }
+            entry.state = EnvironmentState::Suspended;
+            return Ok(());
+        }
+        self.execute_lifecycle_existing(context, BackendOperation::Suspend)
+    }
+
+    fn resume_locked(&self, context: &BackendContext) -> Result<(), BackendError> {
+        if let Some(entry) = self
+            .lazy_environments
+            .lock()
+            .unwrap()
+            .get_mut(&context.environment_id)
+        {
+            if entry.state != EnvironmentState::Suspended {
+                return Err(BackendError::new("Environment cannot be resumed"));
+            }
+            entry.state = EnvironmentState::Available;
+            return Ok(());
+        }
+        self.execute_lifecycle_existing(context, BackendOperation::Resume)
+    }
+
     pub fn suspend(&self, context: &BackendContext) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Drain)?;
-        self.execute_lifecycle_existing(context, BackendOperation::Suspend)
+        self.suspend_locked(context)
     }
 
     pub fn resume(&self, context: &BackendContext) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Drain)?;
-        self.execute_lifecycle_existing(context, BackendOperation::Resume)
+        self.resume_locked(context)
     }
 
     pub fn terminate(&self, context: &BackendContext) -> Result<(), BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Cleanup)?;
+        if let Some(entry) = self
+            .lazy_environments
+            .lock()
+            .unwrap()
+            .get_mut(&context.environment_id)
+        {
+            entry.state = EnvironmentState::Terminated;
+            self.eec.discard(&context.environment_id);
+            return Ok(());
+        }
         self.execute_lifecycle_existing(context, BackendOperation::Terminate)?;
         self.eec.discard(&context.environment_id);
         Ok(())
     }
 
     pub fn state(&self, environment_id: &str) -> Option<EnvironmentState> {
+        if let Some(entry) = self.lazy_environments.lock().unwrap().get(environment_id) {
+            return Some(entry.state);
+        }
         self.aggregate_state(environment_id)
     }
 
@@ -1424,7 +1805,13 @@ impl BaseRuntime {
     }
 
     pub fn environments(&self) -> Vec<String> {
-        let mut environments = BTreeSet::new();
+        let mut environments: BTreeSet<String> = self
+            .lazy_environments
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
         for connection in &self.connections {
             environments.extend(connection.backend.environments());
         }

@@ -265,5 +265,8 @@ pub(super) fn merge_launch_fragment(
     if target.holder_directory.is_none() {
         target.holder_directory = source.holder_directory;
     }
+    if target.identity.is_none() {
+        target.identity = source.identity;
+    }
     Ok(())
 }

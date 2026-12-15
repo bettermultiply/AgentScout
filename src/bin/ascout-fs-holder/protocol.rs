@@ -86,15 +86,22 @@ pub fn serve(listener: UnixListener) -> io::Result<()> {
         .and_then(Path::parent)
         .ok_or_else(|| io::Error::other("missing socket directory"))?
         .to_owned();
-    serve_requests(spool_directory, || listener.accept().map(|(socket, _)| Some(socket)))
+    serve_requests(spool_directory, || {
+        listener.accept().map(|(socket, _)| Some(socket))
+    })
 }
 
 pub fn serve_control(control: UnixStream, spool_directory: PathBuf) -> io::Result<()> {
     set_subreaper()?;
-    serve_requests(spool_directory, || ascout::runtime::holder_control::receive(&control))
+    serve_requests(spool_directory, || {
+        ascout::runtime::holder_control::receive(&control)
+    })
 }
 
-fn serve_requests(spool_directory: PathBuf, mut receive: impl FnMut() -> io::Result<Option<UnixStream>>) -> io::Result<()> {
+fn serve_requests(
+    spool_directory: PathBuf,
+    mut receive: impl FnMut() -> io::Result<Option<UnixStream>>,
+) -> io::Result<()> {
     let holder = Arc::new(Holder {
         spool_directory,
         ..Holder::default()

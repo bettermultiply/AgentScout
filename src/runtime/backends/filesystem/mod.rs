@@ -338,11 +338,7 @@ impl FilesystemBackend {
             fs::create_dir_all(&mount.upper).map_err(error)?;
             if !existed {
                 let base = mount.base.as_deref().unwrap_or(&mount.target);
-                fs::set_permissions(
-                    &mount.upper,
-                    fs::metadata(base).map_err(error)?.permissions(),
-                )
-                .map_err(error)?;
+                mirror_dir_metadata(base, &mount.upper)?;
             }
             reset_dir(&mount.work)?;
             ensure_overlay_work(&mount.upper, &mount.work)?;

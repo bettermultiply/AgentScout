@@ -247,8 +247,13 @@ impl FilesystemBackend {
         launch: &crate::protocol::contract::AgentLaunch,
         native: bool,
     ) -> Result<LaunchFragment, BackendError> {
+        let identity = Some((
+            launch.uid.unwrap_or_else(|| unsafe { libc::geteuid() }),
+            launch.gid.unwrap_or_else(|| unsafe { libc::getegid() }),
+        ));
         let mut fragment = LaunchFragment {
             chdir: Some(environment.sandbox_path(&launch.cwd)),
+            identity,
             ..LaunchFragment::default()
         };
         let holder_dir = self
@@ -271,9 +276,7 @@ impl FilesystemBackend {
                 continue;
             }
             ensure_overlay_disjoint(&mount.target, &mount.upper)?;
-            fs::create_dir_all(&mount.upper).map_err(error)?;
-            reset_dir(&mount.work)?;
-            ensure_overlay_work(&mount.upper, &mount.work)?;
+            Self::prepare_mount_dirs(std::slice::from_ref(mount))?;
             fragment.mounts.push(MountEntry::Overlay {
                 lowers: self.launch_lowers(mount),
                 upper: mount.upper.clone(),

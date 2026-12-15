@@ -36,13 +36,11 @@ impl SpeculativeTree {
             }
             AgentMessage::BranchCreated { branch_id }
             | AgentMessage::BranchReady { branch_id }
+            | AgentMessage::EnvironmentRequested { branch_id }
             | AgentMessage::Output { branch_id, .. }
             | AgentMessage::AdapterCapabilityGap { branch_id, .. } => {
                 self.branch(&branch_id)?;
                 Ok(Vec::new())
-            }
-            AgentMessage::EnvironmentRequested { branch_id } => {
-                self.handle_environment_requested(&branch_id)
             }
             AgentMessage::BranchSuspended {
                 branch_id,
@@ -169,18 +167,6 @@ impl SpeculativeTree {
                 reason.as_deref(),
             ),
         }
-    }
-
-    fn handle_environment_requested(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
-        let branch = self.branch(branch_id)?;
-        if branch.role == BranchRole::Candidate
-            && branch.status.is_live_candidate()
-            && branch.environment_id.is_none()
-            && branch.execution_state.runtime == RuntimeExecutionState::Unknown
-        {
-            self.record_runtime_state(branch_id, RuntimeExecutionState::EnvironmentRequested)?;
-        }
-        Ok(Vec::new())
     }
 
     fn handle_turn_completed(&mut self, branch_id: &str) -> io::Result<Vec<AgentCommand>> {
@@ -984,7 +970,12 @@ impl SpeculativeTree {
             .ok_or_else(|| invalid_input("missing acceptance parent"))?.to_owned();
         let mut commands =
             self.discard_candidate_subtree(branch, DiscardedReason::Failed, reason, true)?;
-        if !self.is_stopping() {
+        if !self.is_stopping()
+            && self
+                .branches
+                .get(&authority_branch_id)
+                .is_some_and(|parent| !parent.status.is_discarded())
+        {
             if suspended {
                 self.pending_acceptance = Some(PendingAcceptance {
                     branch_id: branch.into(),
@@ -1044,10 +1035,16 @@ impl SpeculativeTree {
                 )
             }
             (CommandOperation::CancelAcceptance, CommandStatus::Applied) => Ok(vec![]),
-            (CommandOperation::CancelAcceptance, status) => Err(io::Error::other(format!(
-                "Agent acceptance cancellation {status:?}: {}",
-                reason.unwrap_or("no reason reported")
-            ))),
+            (CommandOperation::CancelAcceptance, status) => {
+                let detail = format!(
+                    "Agent acceptance cancellation {status:?}: {}",
+                    reason.unwrap_or("no reason reported")
+                );
+                if self.authority_branch_id.as_deref() != Some(branch_id) {
+                    return self.discard_speculative_target(branch_id, &detail);
+                }
+                Err(io::Error::other(detail))
+            }
             (CommandOperation::Promote, status)
                 if self
                     .pending_acceptance
@@ -1062,14 +1059,24 @@ impl SpeculativeTree {
                 }) = self.pending_acceptance.take() else {
                     return Err(io::Error::other("committed Runtime acceptance has no pending state"));
                 };
-                if status != CommandStatus::Applied {
-                    let reason = "Agent could not apply committed Runtime acceptance";
-                    // Keep both environment bindings for cleanup without selecting a winner.
-                    self.discard_candidate_subtree(branch_id, DiscardedReason::Failed, reason, true)?;
-                    return Err(io::Error::other(reason));
-                }
                 let old = self.chance_parent(self.branch(branch_id)?)
                     .ok_or_else(|| invalid_input("missing acceptance parent"))?.to_owned();
+                if status != CommandStatus::Applied {
+                    let reason = reason.unwrap_or("Agent could not apply committed Runtime acceptance");
+                    self.pending_post_promote.remove(&old);
+                    self.pending_post_promote.remove(branch_id);
+                    if self.authority_branch_id.as_deref() == Some(&old) {
+                        // Keep both environment bindings for cleanup without selecting a winner.
+                        self.discard_candidate_subtree(branch_id, DiscardedReason::Failed, reason, true)?;
+                        return Err(io::Error::other(reason));
+                    }
+                    let commands = if self.branch(&old)?.status.is_live_candidate() {
+                        self.discard_candidate_subtree(&old, DiscardedReason::Failed, reason, true)?
+                    } else {
+                        self.discard_candidate_subtree(branch_id, DiscardedReason::Failed, reason, true)?
+                    };
+                    return Ok(commands);
+                }
                 let part = !matches!(outcome, Acceptance::Full);
                 let invalidated = self.authority_branch_id.as_deref() != Some(&old)
                     && self.acceptance_target(self.branch(branch_id)?).is_none();

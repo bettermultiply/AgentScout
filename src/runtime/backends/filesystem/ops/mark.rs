@@ -226,7 +226,7 @@ impl FilesystemBackend {
                 if !produced.contains_key(&key) {
                     continue;
                 }
-                let perms = fs::metadata(&mount.upper).map_err(error)?.permissions();
+                let metadata = fs::metadata(&mount.upper).map_err(error)?;
                 let staged_upper = mount.layer_upper(&staging);
                 if let Some(parent) = staged_upper.parent() {
                     fs::create_dir_all(parent).map_err(error)?;
@@ -234,7 +234,7 @@ impl FilesystemBackend {
                 fs::rename(&mount.upper, &staged_upper).map_err(error)?;
                 renamed.push((mount.upper.clone(), staged_upper, mount.work.clone()));
                 fs::create_dir_all(&mount.upper).map_err(error)?;
-                fs::set_permissions(&mount.upper, perms).map_err(error)?;
+                mirror_dir_metadata_from(&metadata, &mount.upper)?;
                 reset_dir(&mount.work)?;
                 ensure_overlay_work(&mount.upper, &mount.work)?;
             }
