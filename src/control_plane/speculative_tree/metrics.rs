@@ -793,8 +793,21 @@ impl RuntimeMetrics {
 
 
 impl BranchProgress {
-    pub(crate) fn action_writes_json(&self) -> Value {
-        json!(self.action_writes.as_deref().unwrap_or(&ActionWrites::default()))
+    pub(crate) fn action_io_json(
+        &self,
+        writes: bool,
+        action_ids: Option<&std::collections::HashSet<&str>>,
+    ) -> Value {
+        let paths = if writes {
+            self.action_writes.as_deref().map(|w| &w.0)
+        } else {
+            self.action_reads.as_deref().map(|r| &r.0)
+        };
+        match (paths, action_ids) {
+            (Some(paths), Some(ids)) => paths.slice_for_actions(ids, None),
+            (Some(paths), None) => json!(paths),
+            (None, _) => json!(ActionPaths::default()),
+        }
     }
 
     pub(crate) fn action_write_selection(
@@ -820,10 +833,6 @@ impl BranchProgress {
         });
         let original = self.action_writes.as_deref().map(|w| &w.0);
         Some(original.unwrap_or(&ActionPaths::default()).slice_for_actions(action_ids, replace))
-    }
-
-    pub(crate) fn action_reads_json(&self) -> Value {
-        json!(self.action_reads.as_deref().unwrap_or(&ActionReads::default()))
     }
 
     pub(crate) fn unclosed_writes_at(

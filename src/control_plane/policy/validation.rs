@@ -8,9 +8,8 @@ use serde_json::Value;
 use yaml_rust2::parser::{Event, EventReceiver, Parser};
 use yaml_rust2::scanner::TScalarStyle;
 
-use super::compile::{Binding, CANDIDATE_FIELDS, EffectBinding, ExtentBinding, MatchBinding, PredictBinding, SelectBinding};
+use super::compile::{ActionIoScope, Binding, CANDIDATE_FIELDS, EffectBinding, ExtentBinding, MatchBinding, PredictBinding, SelectBinding};
 use crate::control_plane::gateway::agent::protocol::ActionKind;
-use super::compile::PolicyMetric;
 use super::decision::{ContextField, Decision};
 
 pub(super) fn invalid(message: impl std::fmt::Display) -> io::Error {
@@ -456,6 +455,21 @@ pub(super) fn validate_binding(
             "unknown or duplicate optional input",
         )?;
     }
+    let uses_action_io = binding.inputs.iter().any(|input| {
+        matches!(
+            ContextField::parse_input(input),
+            Some(ContextField::ActionReads | ContextField::ActionWrites)
+        )
+    });
+    require(
+        !uses_action_io || binding.action_io_scope.is_some(),
+        "action_reads/action_writes require explicit action_io_scope: since_chance | full",
+    )?;
+    require(
+        !(matches!(decision, Decision::Select | Decision::Rebalance)
+            && binding.action_io_scope == Some(ActionIoScope::SinceChance)),
+        "select/rebalance has no associated Chance; action_io_scope must be full",
+    )?;
     let parents: Vec<_> = binding.file.split('/').collect();
     for index in 1..parents.len() {
         require(
@@ -469,7 +483,6 @@ pub(super) fn validate_binding(
 pub(super) fn validate_data(
     decision: Decision,
     binding: &Binding,
-    metrics: &[PolicyMetric],
     data: &Value,
 ) -> io::Result<()> {
     check_json(data, 0)?;
@@ -515,11 +528,6 @@ pub(super) fn validate_data(
     }
 
     // Every key present in context must be allowed by this Decision's contract.
-    let enabled_metrics: BTreeSet<ContextField> = metrics
-        .iter()
-        .copied()
-        .map(ContextField::from_metric)
-        .collect();
     let scoped = decision.scoped_context_fields();
     for (key, value) in ctx {
         if scoped.contains(&key.as_str()) {
@@ -530,8 +538,7 @@ pub(super) fn validate_data(
         };
         let allowed = decision.has_default_field(field)
             || (decision.allows_optional_field(field)
-                && (inputs.iter().any(|i| i == field.input_path())
-                    || enabled_metrics.contains(&field)));
+                && inputs.iter().any(|i| i == field.input_path()));
         require(allowed, "input is outside this Decision's declared data")?;
         if field == ContextField::ActiveTime {
             require(

@@ -129,27 +129,6 @@ impl ContextField {
         }
     }
 
-    pub const fn from_metric(metric: PolicyMetric) -> Self {
-        match metric {
-            PolicyMetric::ActionWrites => Self::ActionWrites,
-            PolicyMetric::ActionReads => Self::ActionReads,
-            PolicyMetric::ActionNetAccesses => Self::ActionNetAccesses,
-            PolicyMetric::ToolLatency => Self::ToolLatency,
-            PolicyMetric::InferenceLoad => Self::InferenceLoad,
-        }
-    }
-
-    pub const fn is_metric(self) -> bool {
-        matches!(
-            self,
-            Self::ActionWrites
-                | Self::ActionReads
-                | Self::ActionNetAccesses
-                | Self::ToolLatency
-                | Self::InferenceLoad
-        )
-    }
-
     pub const fn required_metrics(self) -> &'static [PolicyMetric] {
         match self {
             Self::ActionWrites => &[PolicyMetric::ActionWrites],

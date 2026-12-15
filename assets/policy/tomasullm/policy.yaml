@@ -10,7 +10,6 @@ ignore_globs:
   - "**/.nox/**"
 requires:
   models: [deepseek/deepseek-flash]
-metrics: [action_reads, action_writes, action_net_accesses, tool_latency]
 policy_model_grant:
   decisions: [predict]
   models: [deepseek/deepseek-flash]
@@ -51,6 +50,7 @@ rules:
     match:
       function: match_runahead
       outcome: tool_output
+      action_io_scope: since_chance
     dispose:
       function: dispose_runahead
       policy_config:
@@ -80,6 +80,7 @@ rules:
     match:
       function: match_runahead
       outcome: tool_output
+      action_io_scope: since_chance
     dispose:
       function: dispose_runahead
       policy_config:

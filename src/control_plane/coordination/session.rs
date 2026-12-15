@@ -56,14 +56,6 @@ impl Prepared {
         let runtime_config = runtime_config.or_else(|| policy.runtime_config_path().map(Path::to_owned));
         let policy_record = policy.record(&selected_policy)?;
         tree.metrics.clone_from(&policy.metrics);
-        if policy.has_admit_check() {
-            use crate::control_plane::policy::PolicyMetric::{ActionReads, ActionWrites};
-            for metric in [ActionWrites, ActionReads] {
-                if !tree.metrics.contains(&metric) {
-                    tree.metrics.push(metric);
-                }
-            }
-        }
         let models = run_dir.join("models.json");
         if let Some(source) = &settings.models {
             use std::io::Write;

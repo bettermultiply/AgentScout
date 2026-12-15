@@ -77,13 +77,14 @@ pub enum ControlOperation {
 }
 
 impl ControlOperation {
-    pub fn targets_branch(&self, branch: &str) -> bool {
-        self.branch() == Some(branch)
-            || matches!(self, Self::Dispose(_, entries) if entries.iter().any(|id| id == branch))
+    pub fn validates_candidate(&self, candidate: &str) -> bool {
+        matches!(self, Self::Match(id) if id == candidate)
+            || matches!(self, Self::Dispose(_, entries) if entries.iter().any(|id| id == candidate))
     }
 
     pub fn references(&self, branch: &str) -> bool {
-        self.targets_branch(branch)
+        self.branch() == Some(branch)
+            || matches!(self, Self::Dispose(_, entries) if entries.iter().any(|id| id == branch))
             || matches!(self, Self::Dispose(parent, _) if parent == branch)
             || matches!(self, Self::Establish(command) if matches!(command.as_ref(), AgentCommand::StartCandidate { parent_branch_id, .. } if parent_branch_id == branch))
     }
@@ -740,10 +741,8 @@ impl SpeculativeTree {
                     && (candidate.preempted || self.yield_pending(&candidate.branch_id));
             }
             candidate.yield_boundary_results.is_some()
-                && (self.candidate_due(&candidate.branch_id) || self.work_operations().any(|work| {
-                    matches!(work, ControlOperation::Match(id) if id == &candidate.branch_id)
-                        || matches!(work, ControlOperation::Dispose(_, entries) if entries.iter().any(|id| id == &candidate.branch_id))
-                }))
+                && (self.candidate_due(&candidate.branch_id)
+                    || self.work_operations().any(|work| work.validates_candidate(&candidate.branch_id)))
         })
     }
 
@@ -2372,7 +2371,7 @@ impl SpeculativeTree {
     fn progress_cohort_dispose(&mut self, actions: &mut ControlActions) {
         let mut by_chance: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for candidate in self.pending_candidates() {
-            if self.work_operations().any(|work| work.targets_branch(&candidate)) {
+            if self.work_operations().any(|work| work.validates_candidate(&candidate)) {
                 continue;
             }
             if self.cross_boundary_tool_reuse_due(&self.branches[&candidate])
@@ -2497,7 +2496,7 @@ impl SpeculativeTree {
             self.progress_deferred_admits(&mut actions)?;
             self.progress_chances(&mut actions)?;
             for candidate in self.pending_candidates() {
-                if self.work_operations().any(|work| work.targets_branch(candidate.as_str())) {
+                if self.work_operations().any(|work| work.validates_candidate(&candidate)) {
                     continue;
                 }
                 let branch = &self.branches[&candidate];
@@ -2611,8 +2610,6 @@ impl SpeculativeTree {
                         RuntimeExecutionState::Cleaned
                             | RuntimeExecutionState::CleanupRequested
                     )
-                    && !self.work_operations()
-                        .any(|work| work.targets_branch(branch.branch_id.as_str()))
             })
             .map(|branch| branch.branch_id.clone())
             .collect();
