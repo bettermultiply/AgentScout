@@ -5,18 +5,15 @@ Policy / Speculative Tree / COW Runtime mechanisms:
   1. Two-stage non-blocking drafting pipeline:
      - Observation Drafter (D_obs) via ``capabilities.model_complete`` at in-flight
        bash boundaries, supporting nested run-ahead chains up to depth K.
-     - Action Drafter (D_act) guided by live mid-inference streaming sniffing
-       (``in_flight_inference`` / ``in_flight_content`` + ``Admit.recheck``).
-  2. Mid-action deferred fork (``Admit.deferred`` via ``match_or_fork_trigger``)
-     to isolate barrier prefixes from speculatable build/test/search suffixes.
-  3. Latency-weighted out-of-order scheduling (``select_weighted`` & ``rebalance``)
+     - Action Drafter (D_act) running in parallel with main-model inference.
+  2. Latency-weighted out-of-order scheduling (``select_weighted``)
      driven by online ``tool_latency`` metrics and tool-class priors.
-  4. Four-predicate commit validation (V_act & V_dep & V_record & V_effect) using
+  3. Four-predicate commit validation (V_act & V_dep & V_record & V_effect) using
      control-plane ``action_freshness``, fail-closed read/write evidence checks,
      COW write-delta transfer across published workspace + non-published managed
      mounts (``/tmp``, ``.cache``, ``.config``, ``.local/state``), scratch
      suppression, and intra-branch write causal closure.
-  5. Wrapper-canonical prediction consistency (V_pred, Paper Table 3): extracts
+  4. Wrapper-canonical prediction consistency (V_pred, Paper Table 3): extracts
      per-tool structural signatures (exit polarity, failed test symbols, error
      source files, error codes, search emptiness & matched file sets) to promote
      validated nested chains into their speculative parent or squash diverged
@@ -38,7 +35,6 @@ from ascout_policy.guards import (
     is_scratch_write,
     workspace_shell_boundary,
 )
-from ascout_policy.shell_split import match_or_fork_trigger
 
 TOOL_RUNAHEAD = 'tool_runahead'
 MODEL_ACTION_DRAFT = 'model_action_draft'
@@ -92,13 +88,6 @@ _ERROR_CODE_RE = re.compile(
     r'\b(?:[A-Z][A-Za-z0-9_]*(?:Error|Exception|Panic|Fault)|E\d{4}|TS\d{4,5})\b'
 )
 _SEARCH_PATH_LINE_RE = re.compile(r'^\s*(?:\./)?([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+)(?:[:\s]|$)', re.M)
-
-_DEFAULT_CANDIDATE_GUIDANCE = (
-    'Predict and execute the next inspection, build, check, or test tool calls in the workspace. '
-    'Do not use edit or write tools to invent source modifications, do not run destructive git or file '
-    'deletion commands, and do not access external networks.'
-)
-
 
 @dataclass(frozen=True, slots=True)
 class _SafeAction:
@@ -390,142 +379,17 @@ def select_weighted(
     return [item.chance_id for _, item in ranked[:available]]
 
 
-def rebalance(
-    active: list[ap.CandidateSummary],
-    paused: list[ap.CandidateSummary],
-    scheduling: ap.SchedulingView,
-    tool_latency: Mapping[str, Any],
-    policy_config: Mapping[str, Any],
-) -> list[ap.RebalanceAction]:
-    failed_limit = int(policy_config.get('preempt_failed_tools', 2))
-    preempt = [
-        branch for branch in (*active, *paused)
-        if branch.tool_counts.get('failed', 0) >= failed_limit
-    ]
-    removed = {branch.branch_id for branch in preempt}
-    waiting = scheduling.waiting_chance
-    limit = int(policy_config.get('max_active_candidates', 6))
-    running = [branch for branch in active if branch.branch_id not in removed]
-    excess = max(0, len(running) - limit + int(bool(waiting and limit > 0)))
-
-    def branch_priority(branch: ap.CandidateSummary) -> float:
-        prov = branch.proposal_provenance or {}
-        extra = prov.get('extra') if isinstance(prov.get('extra'), Mapping) else {}
-        base_w = float(extra.get('dispatch_weight') or 5.0)
-        for tool in branch.active_tools:
-            tname = tool.get('name') or tool.get('tool_name')
-            targs = tool.get('arguments') if isinstance(tool.get('arguments'), Mapping) else None
-            base_w = max(base_w, _estimate_weight(tname, targs, tool_latency))
-        return base_w
-
-    eviction_order = sorted(
-        running,
-        key=lambda b: (b.yielded, -b.assumption_depth, branch_priority(b), b.started_at_ms, b.branch_id),
-    )
-    evicted = eviction_order[:excess]
-    available = max(0, limit - len(running) + len(evicted) - int(bool(waiting)))
-    resumable = sorted(
-        (branch for branch in paused if branch.branch_id not in removed),
-        key=lambda b: (-int(b.yielded), b.assumption_depth, -branch_priority(b), b.started_at_ms, b.branch_id),
-    )
-    return (
-        [ap.RebalanceAction(branch_id=b.branch_id, action=ap.RebalanceOp.PREEMPT) for b in (*preempt, *evicted)]
-        + [ap.RebalanceAction(branch_id=b.branch_id, action=ap.RebalanceOp.RESUME) for b in resumable[:available]]
-    )
-
-
 def admit_tool_runahead(
     op: ap.AdmitOp,
     branch: ap.BranchView,
     policy_config: Mapping[str, Any],
-) -> bool | dict[str, Any]:
+) -> bool:
     max_depth = max(1, int(policy_config.get('chain_depth', 3)))
-    if branch.assumption_depth >= max_depth:
-        return False
-
-    if not _command_barrier(op.arguments, skip_trivial=True):
-        return True
-
-    command = op.arguments.get('command')
-    if isinstance(command, str) and command.strip() and workspace_shell_boundary(command):
-        trigger = match_or_fork_trigger(
-            command,
-            lambda stmt: not _command_barrier({'command': stmt}, skip_trivial=True),
-        )
-        if isinstance(trigger, ap.ForkTrigger):
-            return ap.Admit.deferred(trigger)
-    return False
+    return branch.assumption_depth < max_depth and not _command_barrier(op.arguments, skip_trivial=True)
 
 
-def admit_model_draft(
-    branch: ap.BranchView,
-    in_flight_inference: ap.InFlightInference | None,
-    in_flight_content: ap.InFlightContent | None,
-    policy_config: Mapping[str, Any],
-) -> bool | dict[str, Any]:
-    if branch.is_candidate or branch.assumption_depth > 0:
-        return False
-
-    sniff_delay_ms = max(0, int(policy_config.get('sniff_delay_ms', 250)))
-    max_sniff_ms = max(sniff_delay_ms, int(policy_config.get('max_sniff_ms', 600)))
-    min_sniff_chars = max(1, int(policy_config.get('min_sniff_chars', 48)))
-
-    if in_flight_inference is None:
-        if sniff_delay_ms > 0:
-            return ap.Admit.recheck(sniff_delay_ms)
-        return True
-
-    if any(t not in SPECULATABLE_TOOLS for t in in_flight_inference.tool_names):
-        return False
-
-    content_len = in_flight_inference.output_chars
-    if in_flight_content is not None:
-        content_len = max(
-            content_len,
-            len(in_flight_content.thinking) + len(in_flight_content.text) + len(in_flight_content.toolcall),
-        )
-
-    has_signal = bool(in_flight_inference.tool_names) or content_len >= min_sniff_chars
-    if not has_signal and in_flight_inference.elapsed_ms < max_sniff_ms:
-        step_ms = max(100, min(250, max_sniff_ms - in_flight_inference.elapsed_ms))
-        return ap.Admit.recheck(step_ms)
-
-    return True
-
-
-def _build_stream_sniff_guidance(
-    in_flight_inference: ap.InFlightInference | None,
-    in_flight_content: ap.InFlightContent | None,
-    max_hint_chars: int,
-) -> tuple[str | None, bool]:
-    """Build targeted Action Drafter guidance from Authority's live in-flight reasoning/tool stream."""
-    if in_flight_inference is None and in_flight_content is None:
-        return None, False
-
-    parts: list[str] = []
-    if in_flight_inference is not None and in_flight_inference.tool_names:
-        spec_tools = [t for t in in_flight_inference.tool_names if t in SPECULATABLE_TOOLS]
-        if spec_tools:
-            parts.append(f'Main agent is preparing tool call(s): {", ".join(spec_tools)}.')
-
-    if in_flight_content is not None:
-        if in_flight_content.toolcall.strip():
-            parts.append(f'Partial toolcall stream: {in_flight_content.toolcall.strip()[:240]}')
-        thought = (in_flight_content.thinking or in_flight_content.text or '').strip()
-        if thought:
-            compact = ' '.join(thought.split())[:max_hint_chars]
-            parts.append(f'Main agent live reasoning prefix: "{compact}"')
-
-    if not parts:
-        return None, False
-
-    hint_block = ' '.join(parts)
-    guidance = (
-        f'{_DEFAULT_CANDIDATE_GUIDANCE}\n'
-        f'[Live Authority Stream Hint] {hint_block}\n'
-        'Align your first predicted tool call closely with this live direction, then continue the chain.'
-    )
-    return guidance, True
+def admit_model_draft(branch: ap.BranchView) -> bool:
+    return not branch.is_candidate and branch.assumption_depth == 0
 
 
 def _format_history_context(history: ap.History, limit: int = 8) -> str:
@@ -701,32 +565,23 @@ def predict_model_action(
     runtime: ap.RuntimeView,
     runtime_backends: Sequence[str],
     authority_active_tools: Sequence[ap.ToolRecord],
-    in_flight_inference: ap.InFlightInference | None,
-    in_flight_content: ap.InFlightContent | None,
     policy_config: Mapping[str, Any],
 ) -> ap.PredictBatch | ap.Abstain:
     if branch.is_candidate or not _has_cow(runtime, runtime_backends):
         return ap.Abstain('not_authority_or_no_cow')
     if _has_inflight_write_producer(authority_active_tools):
         return ap.Abstain('in_flight_write_producer')
-    if in_flight_inference is not None and any(t not in SPECULATABLE_TOOLS for t in in_flight_inference.tool_names):
-        return ap.Abstain('authority_streaming_barrier_tool')
-
     depth = max(1, int(policy_config.get('chain_depth', 3)))
-    max_hint_chars = max(80, int(policy_config.get('max_hint_chars', 600)))
-    guidance, sniffed = _build_stream_sniff_guidance(in_flight_inference, in_flight_content, max_hint_chars)
 
     return ap.PredictBatch([
         ap.Proposal(
-            candidate_guidance=guidance,
             provenance=ap.Provenance(
                 source='draft_model',
                 label=MODEL_ACTION_DRAFT,
                 extra={
                     'chain_depth': depth,
                     'remaining_steps': depth,
-                    'dispatch_weight': 14.0 if sniffed else 10.0,
-                    'stream_sniffed': sniffed,
+                    'dispatch_weight': 10.0,
                 },
             ),
         )
@@ -1194,20 +1049,11 @@ def _dispose_one(
         aid for aid, writers in entry.action_writer_conflicts.items() if writers
     }
 
-    pw = getattr(entry, 'deferred_fork_post_writes', None)
-    if isinstance(pw, Mapping):
-        pw_ok = bool(pw.get('complete')) and bool(pw.get('empty'))
-    elif pw is not None:
-        pw_ok = bool(getattr(pw, 'complete', False)) and bool(getattr(pw, 'empty', False))
-    else:
-        pw_ok = True
-
     if (
         entry.match.premise_compatible
         and not entry.yielded
         and cand.full_acceptance_eligible
         and not conflicted_ids
-        and pw_ok
     ):
         return ap.Promote()
 
