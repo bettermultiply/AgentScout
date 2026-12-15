@@ -186,29 +186,32 @@ pub(super) fn parse_mountinfo(text: &str) -> Vec<HostMount> {
         let options = fields[5];
         let writable = options.split(',').any(|value| value == "rw");
         let fstype = right.split_whitespace().next().unwrap_or("");
-        if matches!(
-            fstype,
-            "proc"
-                | "sysfs"
-                | "devtmpfs"
-                | "devpts"
-                | "cgroup"
-                | "cgroup2"
-                | "securityfs"
-                | "pstore"
-                | "bpf"
-                | "configfs"
-                | "debugfs"
-                | "tracefs"
-                | "fusectl"
-                | "mqueue"
-                | "hugetlbfs"
-                | "autofs"
-                | "binfmt_misc"
-                | "efivarfs"
-                | "nsfs"
-                | "ramfs"
-        ) {
+        if fstype == "fuse"
+            || fstype.starts_with("fuse.")
+            || matches!(
+                fstype,
+                "proc"
+                    | "sysfs"
+                    | "devtmpfs"
+                    | "devpts"
+                    | "cgroup"
+                    | "cgroup2"
+                    | "securityfs"
+                    | "pstore"
+                    | "bpf"
+                    | "configfs"
+                    | "debugfs"
+                    | "tracefs"
+                    | "fusectl"
+                    | "mqueue"
+                    | "hugetlbfs"
+                    | "autofs"
+                    | "binfmt_misc"
+                    | "efivarfs"
+                    | "nsfs"
+                    | "ramfs"
+            )
+        {
             continue;
         }
         if target.starts_with("/proc") || target.starts_with("/sys") || target.starts_with("/dev") {
