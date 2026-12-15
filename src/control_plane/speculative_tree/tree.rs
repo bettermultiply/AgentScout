@@ -266,7 +266,12 @@ impl SpeculativeTree {
             self.prediction_mut(old)?.role = BranchRole::Candidate;
             self.record_session_interruption(Some(old), "Branch is no longer the authority");
         }
-        self.prediction_mut(id)?.role = BranchRole::Authority;
+        {
+            let promoted = self.prediction_mut(id)?;
+            promoted.role = BranchRole::Authority;
+            promoted.env_fork_started_at_ms = None;
+            promoted.unclosed_ancestor_writes = UnclosedAncestorWrites::default();
+        }
         self.observe(
             crate::control_plane::observation::ObservationContent::AuthorityChanged {
                 branch_id: id.into(),
@@ -664,5 +669,87 @@ impl SpeculativeTree {
             command_id,
             generation,
         })
+    }
+}
+
+#[cfg(test)]
+mod fork_anchor_tests {
+    use super::*;
+    use crate::control_plane::policy::PolicyMetric;
+    use serde_json::json;
+
+    fn spawn_candidate(tree: &mut SpeculativeTree, parent: &str, op: &str, ts: u64) -> (String, String) {
+        let chance_id = tree
+            .admit_chance(parent, op, "model", None, json!({}), None, Some(ts))
+            .unwrap();
+        let AgentCommand::StartCandidate { branch_id, .. } = tree
+            .create_candidate(&chance_id, &json!({"kind": "model_output"}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        (chance_id, branch_id)
+    }
+
+    #[test]
+    fn promoted_authority_clears_fork_anchor_for_subsequent_candidates() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.execution_id = "task-1".into();
+        tree.metrics.push(PolicyMetric::ActionWrites);
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+
+        let (_c1_id, c1) = spawn_candidate(&mut tree, "authority", "model-1", 100);
+        assert_eq!(tree.branches[&c1].env_fork_started_at_ms, Some(100));
+
+        tree.branch_mut(&c1).unwrap().unclosed_ancestor_writes.ephemeral.insert("/tmp/ephem".into());
+        tree.change_authority(&c1).unwrap();
+        assert_eq!(tree.branches[&c1].env_fork_started_at_ms, None);
+        assert!(tree.branches[&c1].unclosed_ancestor_writes.is_empty());
+
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(),
+            branch_id: c1.clone(),
+            action_id: "edit-1".into(),
+            action_kind: ActionKind::ToolExecution,
+            name: "edit".into(),
+            arguments: json!({}),
+            parent_action_id: None,
+            checkpoint: None,
+            timestamp_ms: 140,
+        }).unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: c1.clone(),
+            action_id: "edit-1".into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_name": "edit", "payload": "ok"}),
+            evidence: Some(json!({"action_writes": {"paths": ["/work/test.py"], "truncated": false}})),
+            timestamp_ms: 150,
+        }).unwrap();
+
+        let (c2_id, c2) = spawn_candidate(&mut tree, &c1, "model-2", 200);
+        assert_eq!(tree.branches[&c2].env_fork_started_at_ms, Some(200));
+
+        let suffix = crate::control_plane::coordination::extract_authority_suffix(
+            &tree, Some(&c2_id), Some(&c1), Some(&c2),
+        );
+        assert_eq!(suffix["action_writes"], json!({"by_action": [], "mounts": {}, "truncated": false}));
+    }
+
+    #[test]
+    fn nested_candidate_uses_own_fork_timestamp_relative_to_parent() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.create_authority("authority", "").unwrap();
+        let (_c1_id, b1) = spawn_candidate(&mut tree, "authority", "model-1", 100);
+        let (_c2_id, b2) = spawn_candidate(&mut tree, &b1, "model-2", 200);
+
+        assert_eq!(tree.branches[&b1].env_fork_started_at_ms, Some(100));
+        assert_eq!(tree.branches[&b2].env_fork_started_at_ms, Some(200));
+
+        tree.change_authority(&b1).unwrap();
+        assert_eq!(tree.branches[&b1].env_fork_started_at_ms, None);
+        assert_eq!(tree.branches[&b2].env_fork_started_at_ms, Some(200));
     }
 }
