@@ -1,4 +1,7 @@
 use super::*;
+
+#[cfg(test)]
+mod tests;
 use crate::protocol::contract::{MaterializationConflict, MaterializationResolution};
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat};
 use rustix::io::Errno;
@@ -151,7 +154,11 @@ impl FilesystemBackend {
                 if let Some(source) = selection.redirect {
                     // The origin identifies the redirect source's lower inode.
                     selection.origin = None;
-                    plan.redirects.push((source, path.clone()));
+                    plan.redirects.push(Redirect {
+                        source,
+                        destination: path.clone(),
+                        observed: Vec::new(),
+                    });
                 }
                 plan.select(&path, selection.subtree, selection.origin)?;
             }
@@ -360,12 +367,18 @@ struct Entry {
     identical: bool,
 }
 
+struct Redirect {
+    source: PathBuf,
+    destination: PathBuf,
+    observed: Vec<(PathBuf, Stat)>,
+}
+
 struct Plan {
     root: OwnedFd,
     authority: OwnedFd,
     target: PathBuf,
     entries: BTreeMap<PathBuf, Entry>,
-    redirects: Vec<(PathBuf, PathBuf)>,
+    redirects: Vec<Redirect>,
     conflicts: BTreeMap<PathBuf, (String, bool)>,
     t0: Timestamp,
     directories: Mutex<BTreeMap<PathBuf, Stat>>,
@@ -452,41 +465,53 @@ impl Plan {
                 entry.identical = true;
             }
         }
-        for (source, _) in &self.redirects {
-            Self::check_redirect(&self.root, source, self.t0, &mut self.conflicts)?;
+        for redirect in &mut self.redirects {
+            let source = &redirect.source;
+            let Some(info) = stat(&self.root, source)?.filter(is_dir) else {
+                self.conflicts.insert(
+                    source.clone(),
+                    (
+                        "redirect source disappeared or is no longer a directory".into(),
+                        false,
+                    ),
+                );
+                continue;
+            };
+            Self::observe_redirect(&self.root, source, info, &mut redirect.observed)?;
+            if redirect.observed.iter().any(|(_, info)| ctime(info) >= self.t0)
+                && self
+                    .conflicts
+                    .get(source)
+                    .is_none_or(|(_, overwritable)| *overwritable)
+            {
+                let reason = format!(
+                    "redirect source changed since the task began. Overwrite will move the host's current directory from {} to {} and overlay sandbox changes",
+                    self.target.join(source).display(),
+                    self.target.join(&redirect.destination).display(),
+                );
+                self.conflicts.insert(source.clone(), (reason, true));
+            }
         }
         Ok(())
     }
 
-    fn check_redirect(
-        root: &OwnedFd,
-        source: &Path,
-        t0: Timestamp,
-        conflicts: &mut BTreeMap<PathBuf, (String, bool)>,
-    ) -> Result<(), BackendError> {
-        Self::check_redirect_entry(root, source, t0, conflicts, true)
-    }
-
-    fn check_redirect_entry(
+    fn observe_redirect(
         root: &OwnedFd,
         path: &Path,
-        t0: Timestamp,
-        conflicts: &mut BTreeMap<PathBuf, (String, bool)>,
-        source_root: bool,
+        info: Stat,
+        observed: &mut Vec<(PathBuf, Stat)>,
     ) -> Result<(), BackendError> {
-        let info = stat(root, path)?;
-        if info.is_none_or(|info| ctime(&info) >= t0 || source_root && !is_dir(&info)) {
-            conflicts.insert(
-                path.to_owned(),
-                (
-                    "redirect source changed or disappeared since the task began".into(),
-                    false,
-                ),
-            );
-        }
-        if info.as_ref().is_some_and(is_dir) {
+        observed.push((path.to_owned(), info));
+        if is_dir(&info) {
             for name in children(root, path)? {
-                Self::check_redirect_entry(root, &path.join(name), t0, conflicts, false)?;
+                let child = path.join(name);
+                let info = stat(root, &child)?.ok_or_else(|| {
+                    BackendError::new(format!(
+                        "redirect source changed during preflight: {}",
+                        child.display()
+                    ))
+                })?;
+                Self::observe_redirect(root, &child, info, observed)?;
             }
         }
         Ok(())
@@ -494,12 +519,11 @@ impl Plan {
 
     fn skip_conflicts(&mut self) {
         let mut skipped: BTreeSet<_> = self.conflicts.keys().cloned().collect();
-        for (source, destination) in &self.redirects {
-            if skipped
-                .iter()
-                .any(|path| path.starts_with(source) || path.starts_with(destination))
-            {
-                skipped.extend([source.clone(), destination.clone()]);
+        for redirect in &self.redirects {
+            if skipped.iter().any(|path| {
+                path.starts_with(&redirect.source) || path.starts_with(&redirect.destination)
+            }) {
+                skipped.extend([redirect.source.clone(), redirect.destination.clone()]);
             }
         }
         self.entries.retain(|path, entry| {
@@ -510,20 +534,11 @@ impl Plan {
                         && !entry.desired.as_ref().is_some_and(is_dir)
             })
         });
+        self.redirects
+            .retain(|redirect| self.entries.contains_key(&redirect.destination));
     }
 
     fn apply(mut self) -> Result<(), BackendError> {
-        // Recheck redirected lower data before reading it. A redirect's source stays
-        // in place until all writes that consume the lower have finished.
-        for (source, destination) in &self.redirects {
-            if self.entries.contains_key(destination) {
-                let mut conflicts = BTreeMap::new();
-                Self::check_redirect(&self.root, source, self.t0, &mut conflicts)?;
-                if let Some(path) = conflicts.keys().next() {
-                    return Err(self.raced(path));
-                }
-            }
-        }
         let mut ordered: Vec<_> = self.entries.keys().cloned().collect();
         ordered.sort_by_key(|path| path.components().count());
         // Fail closed on late changes before structural mutations start. Mutating
@@ -538,13 +553,22 @@ impl Plan {
             if self
                 .redirects
                 .iter()
-                .any(|(_, destination)| path.starts_with(destination))
+                .any(|redirect| path.starts_with(&redirect.destination))
                 && self.entries[path]
                     .desired
                     .as_ref()
                     .is_some_and(|info| kind(info) == FileType::RegularFile)
             {
                 pinned.insert(path.clone(), read_file(&self.authority, path)?);
+            }
+        }
+        // Directory ctime also detects additions to the source since preflight.
+        for redirect in &self.redirects {
+            if redirect.observed.is_empty() {
+                return Err(self.raced(&redirect.source));
+            }
+            for (path, info) in &redirect.observed {
+                self.verify(path, Some(info))?;
             }
         }
         for path in &ordered {
@@ -643,10 +667,21 @@ impl Plan {
             }
             result
         })?;
+        // Directory attributes can still come from the redirect's lower tree.
+        // Keep source whiteouts and their ancestors until those reads finish.
+        let mut source_whiteouts = Vec::new();
         for path in ordered.iter().rev() {
             let entry = &self.entries[path];
             match (&entry.desired, &entry.observed) {
-                (None, Some(old)) => self.unlink(path, old)?,
+                (None, Some(old)) => {
+                    if self.redirects.iter().any(|redirect| {
+                        path.starts_with(&redirect.source) || redirect.source.starts_with(path)
+                    }) {
+                        source_whiteouts.push((path, old));
+                    } else {
+                        self.unlink(path, old)?;
+                    }
+                }
                 (Some(info), observed) if is_dir(info) && !entry.identical => {
                     self.commit(path, observed.as_ref(), |dir| {
                         let fd = open_relative(
@@ -666,6 +701,9 @@ impl Plan {
                 }
                 _ => (),
             }
+        }
+        for (path, old) in source_whiteouts {
+            self.unlink(path, old)?;
         }
         Ok(())
     }

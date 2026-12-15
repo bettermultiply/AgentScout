@@ -126,7 +126,7 @@ impl SpeculativeTree {
         if resolution == MaterializationResolution::Overwrite
             && matches!(phase, Materialization::Conflicted(conflicts) if conflicts.iter().any(|conflict| !conflict.overwritable))
         {
-            return Err("A redirect source conflict cannot be overwritten. Choose skip or discard.");
+            return Err("A redirect source is missing or no longer a directory. Choose skip or discard.");
         }
         *phase = Materialization::Resolving(resolution);
         Ok(())

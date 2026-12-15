@@ -133,7 +133,7 @@ impl Shared {
                         result.reason = Some(if *resolution == MaterializationResolution::Overwrite
                             && filesystem.materialization_conflicts.iter().any(|conflict| !conflict.overwritable)
                         {
-                            "a redirect source conflict cannot be overwritten; select skip or discard"
+                            "a redirect source is missing or no longer a directory. Select skip or discard"
                         } else {
                             "host writeback conflicts require resolution"
                         }.into());
