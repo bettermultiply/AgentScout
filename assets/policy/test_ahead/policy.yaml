@@ -27,10 +27,11 @@ rules:
         model: deepseek/deepseek-flash
         thinking: "low"
         candidate_guidance: >-
-          If the next step is to run a test, build, or type check, emit only that single bash
-          tool call now (covering the relevant test files or modules) with no extra text, and stop
-          once it finishes. Do not edit files or run non-verification commands; if verification is
-          not the next step, stop immediately without calling any tool.
+          If the next step is to run a test, build, or type check, emit only that single clean bash
+          tool call now with no extra text. Prefer covering the relevant test files or modules rather
+          than a single narrow test case, without running the entire repository suite. Do not edit
+          files or run non-verification commands. If verification is not the next step (for example,
+          more edits or inspection are needed first), stop immediately without calling any tool.
     extent:
       function: extent
       max_steps: 2
