@@ -5,7 +5,13 @@ use super::*;
 #[derive(Debug, Clone)]
 pub(super) struct HostMount {
     pub(super) target: PathBuf,
-    pub(super) writable: bool,
+    pub(super) overlayable: bool,
+}
+
+impl HostMount {
+    fn should_overlay(&self) -> bool {
+        self.overlayable && self.target.is_dir()
+    }
 }
 
 impl FilesystemBackend {
@@ -13,18 +19,16 @@ impl FilesystemBackend {
         let mounts = host_mounts()?;
         if !mounts
             .iter()
-            .any(|mount| mount.target == Path::new("/") && mount.writable)
+            .any(|mount| mount.target == Path::new("/") && mount.should_overlay())
         {
             return Err(BackendError::new(
-                "native isolation requires a writable host root",
+                "native isolation requires an overlayable host root",
             ));
         }
         Ok(mounts
             .into_iter()
             .filter(|mount| {
-                mount.writable
-                    && mount.target.is_dir()
-                    && !mount.target.starts_with(&self.config.state_directory)
+                mount.should_overlay() && !mount.target.starts_with(&self.config.state_directory)
             })
             .map(|mount| mount.target)
             .collect())
@@ -129,13 +133,10 @@ impl FilesystemBackend {
             });
         }
         for mount in host_mounts()? {
-            let target = mount.target;
-            if (!mount.writable || !target.is_dir())
-                && !target.starts_with(&self.config.state_directory)
-            {
+            if !mount.should_overlay() && !mount.target.starts_with(&self.config.state_directory) {
                 fragment.mounts.push(MountEntry::RoBind {
-                    source: target.clone(),
-                    target,
+                    source: mount.target.clone(),
+                    target: mount.target,
                 });
             }
         }
@@ -205,7 +206,6 @@ pub(super) fn parse_mountinfo(text: &str) -> Vec<HostMount> {
                 | "autofs"
                 | "binfmt_misc"
                 | "efivarfs"
-                | "fuse.portal"
                 | "nsfs"
                 | "ramfs"
         ) {
@@ -214,10 +214,29 @@ pub(super) fn parse_mountinfo(text: &str) -> Vec<HostMount> {
         if target.starts_with("/proc") || target.starts_with("/sys") || target.starts_with("/dev") {
             continue;
         }
+        let overlayable = writable
+            && matches!(
+                fstype,
+                "btrfs"
+                    | "ext2"
+                    | "ext3"
+                    | "ext4"
+                    | "xfs"
+                    | "tmpfs"
+                    | "f2fs"
+                    | "zfs"
+                    | "bcachefs"
+                    | "jfs"
+                    | "reiserfs"
+                    | "nilfs2"
+            );
         if let Some(existing) = mounts.iter_mut().find(|m| m.target == target) {
-            existing.writable = writable;
+            existing.overlayable = overlayable;
         } else {
-            mounts.push(HostMount { target, writable });
+            mounts.push(HostMount {
+                target,
+                overlayable,
+            });
         }
     }
     mounts
