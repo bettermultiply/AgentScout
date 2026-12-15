@@ -104,12 +104,14 @@ fn setup(plan: &Plan) -> io::Result<()> {
         None,
     )?;
     let preopened = preopen_sources(&plan.entries)?;
-    let empty = tempfile::tempfile_in(
+    let empty = tempfile::NamedTempFile::new_in(
         plan.stage
             .parent()
             .ok_or_else(|| io::Error::other("missing stage parent"))?,
     )?;
-    empty.set_permissions(fs::Permissions::from_mode(0o444))?;
+    empty
+        .as_file()
+        .set_permissions(fs::Permissions::from_mode(0o444))?;
     for (entry, opened) in plan.entries.iter().zip(preopened.iter()) {
         let path = |absolute: &Path| -> io::Result<PathBuf> {
             if !absolute.is_absolute()
@@ -176,8 +178,7 @@ fn setup(plan: &Plan) -> io::Result<()> {
                 sys_mount::readonly(&target)?;
             }
             (MountEntry::MaskFile { target }, _) => {
-                let source = PathBuf::from(format!("/proc/self/fd/{}", empty.as_raw_fd()));
-                sys_mount::bind_mount(&source, &path(target)?, true)?;
+                sys_mount::bind_mount(empty.path(), &path(target)?, true)?;
             }
             _ => unreachable!("mount sources are preopened"),
         }
