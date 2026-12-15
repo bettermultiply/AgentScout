@@ -166,40 +166,76 @@ def match(
     ):
         return ap.Match.compatible({'premise': premise, 'command_matched': True})
 
-    if action is None:
-        return ap.Match.incompatible({'premise': premise, 'command_matched': True, 'verification_running': True})
-
     target_id = matched_call.get('id')
-    if isinstance(target_id, str):
-        return ap.Match.incompatible(
-            {'premise': premise, 'command_matched': True},
-            reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
-            salvageable_results=[
-                ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
-            ],
-        )
-    return ap.Match.incompatible({'premise': premise, 'command_matched': False})
+    if not isinstance(target_id, str):
+        return ap.Match.incompatible({'premise': premise, 'command_matched': False})
+
+    if action is None:
+        return ap.Match.incompatible({
+            'premise': premise,
+            'command_matched': True,
+            'verification_running': True,
+            'target_action_id': target_id,
+        })
+
+    return ap.Match.incompatible(
+        {'premise': premise, 'command_matched': True},
+        reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
+        salvageable_results=[
+            ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
+        ],
+    )
 
 
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
-    dispositions: dict[str, ap.Disposition] = {}
-    for cand in candidates:
-        details = cand.match.details if isinstance(cand.match.details, Mapping) else {}
+    promotable = [
+        cand for cand in candidates
         if (
             cand.match.verdict is ap.MatchVerdict.COMPATIBLE
             and not cand.yielded
             and cand.candidate.full_acceptance_eligible
+        )
+    ]
+    if promotable:
+        winner = min(promotable, key=lambda c: not c.is_finished)
+        return ap.Dispose({
+            cand.branch_id: ap.Promote() if cand.branch_id == winner.branch_id else ap.Discard()
+            for cand in candidates
+        })
+
+    dispositions: dict[str, ap.Disposition] = {}
+    claimed_targets: set[str] = set()
+
+    for cand in candidates:
+        if not (cand.candidate.tool_reuse_eligible and cand.match.reusable_tools):
+            continue
+        reuses = [
+            reuse for reuse in cand.match.reusable_tools
+            if reuse.target_action_id not in claimed_targets
+        ]
+        if not reuses:
+            continue
+        source_ids = {reuse.source_action_id for reuse in reuses}
+        results = [res for res in cand.match.salvageable_results if res.id in source_ids]
+        claimed_targets.update(reuse.target_action_id for reuse in reuses)
+        dispositions[cand.branch_id] = ap.Salvage(results=results, reuse_tool_result=reuses)
+
+    for cand in candidates:
+        if cand.branch_id in dispositions:
+            continue
+        details = cand.match.details if isinstance(cand.match.details, Mapping) else {}
+        wait_target = details.get('target_action_id')
+        if (
+            not cand.is_finished
+            and details.get('verification_running')
+            and isinstance(wait_target, str)
+            and wait_target not in claimed_targets
         ):
-            dispositions[cand.branch_id] = ap.Promote()
-        elif cand.candidate.tool_reuse_eligible and cand.match.reusable_tools:
-            dispositions[cand.branch_id] = ap.Salvage(
-                results=list(cand.match.salvageable_results),
-                reuse_tool_result=list(cand.match.reusable_tools),
-            )
-        elif not cand.is_finished and details.get('verification_running'):
+            claimed_targets.add(wait_target)
             dispositions[cand.branch_id] = ap.Wait()
         elif details.get('await_next'):
             dispositions[cand.branch_id] = ap.Yield()
         else:
             dispositions[cand.branch_id] = ap.Discard()
+
     return ap.Dispose(dispositions)
