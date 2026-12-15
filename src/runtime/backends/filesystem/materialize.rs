@@ -147,8 +147,10 @@ impl FilesystemBackend {
                 directories: Mutex::default(),
                 links: Mutex::default(),
             };
-            for (path, selection) in delta {
+            for (path, mut selection) in delta {
                 if let Some(source) = selection.redirect {
+                    // The origin identifies the redirect source's lower inode.
+                    selection.origin = None;
                     plan.redirects.push((source, path.clone()));
                 }
                 plan.select(&path, selection.subtree, selection.origin)?;
