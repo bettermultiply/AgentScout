@@ -54,11 +54,12 @@ impl AgentSupervisor {
         let mut environment = launch.env.clone();
         environment.extend(env.clone());
         environment.entry("TMPDIR".into()).or_insert_with(|| temporary.display().to_string());
+        environment.entry("PATH".into()).or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".into());
         let mut command = std::process::Command::new(&launch.command);
         command.args(&launch.args).current_dir(&launch.cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(log.try_clone().map_err(error)?))
-            .stderr(std::process::Stdio::from(log)).envs(&environment);
+            .stderr(std::process::Stdio::from(log)).env_clear().envs(&environment);
         if elevated {
             command.uid(uid).gid(gid);
             unsafe {

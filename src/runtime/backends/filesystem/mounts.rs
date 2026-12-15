@@ -109,6 +109,7 @@ impl FilesystemBackend {
     ) -> Result<LaunchFragment, BackendError> {
         let identity = Some(crate::runtime::launch_plan::unprivileged_identity(launch)?);
         let mut fragment = LaunchFragment {
+            env: launch.env.clone(),
             chdir: Some(launch.cwd.clone()),
             identity,
             ..LaunchFragment::default()

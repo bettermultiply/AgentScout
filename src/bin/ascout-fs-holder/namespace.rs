@@ -306,8 +306,8 @@ pub fn run() -> io::Result<()> {
     for (name, value) in &plan.env {
         unsafe { std::env::set_var(name, value) };
     }
-    if !plan.env.contains_key("TMPDIR") {
-        unsafe { std::env::set_var("TMPDIR", "/tmp") };
+    if !plan.env.contains_key("PATH") {
+        unsafe { std::env::set_var("PATH", "/usr/local/bin:/usr/bin:/bin") };
     }
     check(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) })?;
     if plan.private_spool {

@@ -70,6 +70,7 @@ impl Processes {
         let (executable, plan, _stage) = prepared.inspect_err(|_| remove_cgroup(&cgroup_path))?;
         let mut command = Command::new(executable);
         command
+            .env_clear()
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
