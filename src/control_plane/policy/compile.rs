@@ -511,8 +511,6 @@ pub(super) struct Definition {
     #[serde(default)]
     pub(super) runtime: Option<String>,
     #[serde(default)]
-    isolated_paths: Option<Vec<crate::protocol::contract::IsolatedPathSpec>>,
-    #[serde(default)]
     pub(super) metrics: Vec<PolicyMetric>,
     #[serde(default)]
     pub(super) ignore_globs: Vec<String>,
@@ -747,8 +745,6 @@ pub struct CompiledPolicy {
     pub(super) builtin_files: BTreeMap<String, String>,
     #[serde(default)]
     pub(super) runtime: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) isolated_paths: Option<Vec<crate::protocol::contract::IsolatedPathSpec>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub metrics: Vec<PolicyMetric>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -1392,7 +1388,6 @@ impl PolicyEngine {
             files,
             builtin_files: builtin_sources(),
             runtime: definition.runtime,
-            isolated_paths: definition.isolated_paths.map(expand_isolated_paths).transpose()?,
             ignore_globs: definition.ignore_globs,
             metrics: {
                 let mut metrics = definition.metrics;
@@ -1487,21 +1482,6 @@ impl PolicyEngine {
         *slot = worker.map(|worker| (policy.digest.clone(), Arc::new(worker)));
         Ok(policy)
     }
-}
-
-fn expand_isolated_paths(mut specs: Vec<crate::protocol::contract::IsolatedPathSpec>) -> io::Result<Vec<crate::protocol::contract::IsolatedPathSpec>> {
-    use std::path::Path;
-    for spec in &mut specs {
-        for path in std::iter::once(&mut spec.path).chain(spec.target.iter_mut()) {
-            if let Ok(tail) = path.strip_prefix(Path::new("~")).or_else(|_| path.strip_prefix(Path::new("$HOME"))) {
-                let home = std::env::var_os("HOME").filter(|home| Path::new(home).is_absolute())
-                    .ok_or_else(|| invalid("isolated_paths requires an absolute HOME"))?;
-                *path = Path::new(&home).join(tail);
-            }
-            require(path.is_absolute(), "isolated_paths requires absolute paths")?;
-        }
-    }
-    Ok(specs)
 }
 
 const AST_SCAN_SCRIPT: &str = r#"

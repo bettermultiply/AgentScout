@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -174,55 +174,16 @@ pub struct RuntimeCapabilities {
     pub filesystem_btrfs_incremental_diff: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freeze_mechanism: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub filesystem_passthrough: Option<Vec<String>>,
-    /// 包含状态目录的 overlay 挂载点在 fork 时使用 flatten（O(upper)）。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub state_directory_overlaps_mount: Option<Vec<String>>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "IsolatedPathInput", deny_unknown_fields)]
-pub struct IsolatedPathSpec {
-    pub path: PathBuf,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target: Option<PathBuf>,
-    #[serde(default = "publish_by_default")]
-    pub publish: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum IsolatedPathInput {
-    Path(PathBuf),
-    Spec {
-        path: PathBuf,
-        #[serde(default)]
-        target: Option<PathBuf>,
-        #[serde(default = "publish_by_default")]
-        publish: bool,
-    },
-}
-
-fn publish_by_default() -> bool { true }
-
-impl From<IsolatedPathInput> for IsolatedPathSpec {
-    fn from(input: IsolatedPathInput) -> Self {
-        match input {
-            IsolatedPathInput::Path(path) => Self { path, target: None, publish: true },
-            IsolatedPathInput::Spec { path, target, publish } => Self { path, target, publish },
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "operation", rename_all = "snake_case")]
 pub enum Operation {
-    MaterializeAuthority,
-    EstablishEnvironment {
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        isolated_paths: Vec<IsolatedPathSpec>,
+    MaterializeAuthority {
+        #[serde(default)]
+        resolution: MaterializationResolution,
     },
+    EstablishEnvironment,
     BindEffectRules { branch_id: String, rules: DomainEffectRules },
     CommitEffects { receipt: Option<crate::runtime::eec::ReplayReceipt> },
     LaunchAgent {
@@ -349,6 +310,23 @@ pub enum Acceptance {
     PartResults { results: Vec<String> },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterializationResolution {
+    #[default]
+    Check,
+    Overwrite,
+    Skip,
+    Discard,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MaterializationConflict {
+    pub path: String,
+    pub reason: String,
+    pub overwritable: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct FilesystemResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -363,6 +341,10 @@ pub struct FilesystemResult {
     pub confirmation: FilesystemConfirmation,
     #[serde(default)]
     pub conflicts: Vec<FilesystemConflict>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub materialization_conflicts: Vec<MaterializationConflict>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub materialization_discarded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path_comparison: Option<PathComparison>,
 }

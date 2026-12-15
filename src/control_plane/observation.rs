@@ -186,6 +186,8 @@ pub enum ObservationContent {
         running: bool,
         notice: String,
         connected: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        materialization_conflicts: Vec<crate::protocol::contract::MaterializationConflict>,
     },
 }
 

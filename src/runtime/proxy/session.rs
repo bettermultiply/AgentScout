@@ -10,15 +10,25 @@ pub struct RuntimeProxy {
     pub adapter_instance: String,
     pub registry: Arc<crate::runtime::backend_registry::BackendRegistry>,
     pub runtime: Arc<BaseRuntime>,
+    pub caller_identity: Option<(u32, u32)>,
 }
 
 impl RuntimeProxy {
     pub fn serve(&self, stream: Stream) -> io::Result<()> {
+        if let Some(identity) = self.caller_identity {
+            use std::os::unix::fs::MetadataExt;
+            let peer = stream.unix_credentials()?;
+            let peer_namespace = std::fs::metadata(format!("/proc/{}/ns/mnt", peer.pid))?;
+            let runtime_namespace = std::fs::metadata("/proc/self/ns/mnt")?;
+            if (peer.uid, peer.gid) != identity || peer_namespace.ino() != runtime_namespace.ino() {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "untrusted runtime control peer"));
+            }
+        }
         stream.prepare()?;
         let mut reader = stream.try_clone()?;
         let (out, out_rx) = mpsc::channel::<AdapterMessage>();
         let id = self.runtime.open_session(out.clone());
-        let commands = match commands::Commands::start(self.runtime.clone(), Some(id)) {
+        let commands = match commands::Commands::start(self.runtime.clone(), Some(id), self.caller_identity) {
             Ok(commands) => commands,
             Err(error) => {
                 let _ = self.runtime.close_session(id);
@@ -54,7 +64,20 @@ impl RuntimeProxy {
         let watcher = shared.clone().start_state_watcher();
         let result = loop {
             match transport::read_message::<_, ControlMessage>(&mut reader) {
-                Ok(Some(ControlMessage::Request(request))) => shared.dispatch(request),
+                Ok(Some(ControlMessage::Request(mut request))) => {
+                    if let Some((uid, gid)) = self.caller_identity {
+                        let launch = match &mut request.operation {
+                            Operation::LaunchAgent { agent } => Some(agent),
+                            Operation::BranchEnvironment { agent, .. } => agent.as_mut(),
+                            _ => None,
+                        };
+                        if let Some(launch) = launch {
+                            launch.uid = Some(uid);
+                            launch.gid = Some(gid);
+                        }
+                    }
+                    shared.dispatch(request);
+                }
                 Ok(None) => break Ok(()),
                 Err(error) => break Err(error),
             }

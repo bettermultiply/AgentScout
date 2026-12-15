@@ -17,19 +17,17 @@ pub(super) struct DeleteWorker {
     shutdown: AtomicBool,
     trash_root: PathBuf,
     btrfs_path: PathBuf,
-    use_btrfs: bool,
     fast_delete: bool,
 }
 
 impl DeleteWorker {
-    pub(super) fn new(config: &FilesystemConfig, use_btrfs: bool, fast_delete: bool) -> Self {
+    pub(super) fn new(config: &FilesystemConfig, fast_delete: bool) -> Self {
         Self {
             signaled: Mutex::new(false),
             condvar: Condvar::new(),
             shutdown: AtomicBool::new(false),
             trash_root: config.state_directory.join("trash"),
             btrfs_path: config.btrfs_path.clone(),
-            use_btrfs,
             fast_delete,
         }
     }
@@ -44,6 +42,7 @@ impl DeleteWorker {
     }
 
     pub(super) fn shutdown(&self) {
+        let _signaled = self.signaled.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         self.shutdown.store(true, Ordering::SeqCst);
         self.condvar.notify_all();
     }
@@ -124,7 +123,7 @@ impl DeleteWorker {
             }
             let path = entry.path();
             if let Err(error) =
-                remove_path_with_mode(&self.btrfs_path, &path, self.use_btrfs, self.fast_delete)
+                remove_path_with_mode(&self.btrfs_path, &path, self.fast_delete)
             {
                 eprintln!(
                     "filesystem: background removal of {} failed: {error}",
@@ -149,7 +148,7 @@ fn trash_is_empty(path: &Path) -> bool {
     }
 }
 
-pub(super) fn spawn_delete_worker(worker: Arc<DeleteWorker>) {
+pub(super) fn spawn_delete_worker(worker: Arc<DeleteWorker>) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         while worker.wait_for_signal() {
             loop {
@@ -162,7 +161,7 @@ pub(super) fn spawn_delete_worker(worker: Arc<DeleteWorker>) {
                 worker.wait_for_retry();
             }
         }
-    });
+    })
 }
 
 impl FilesystemBackend {
@@ -230,7 +229,6 @@ impl FilesystemBackend {
                 ));
             }
         }
-        tokens.extend(self.compactions.pinned_tokens(&path_to_id));
         // Count lower references only from reachable snapshots so dead chains can be reclaimed.
         let mut pending: Vec<String> = tokens.iter().map(|(id, _)| id.clone()).collect();
         let mut visited = BTreeSet::new();
@@ -286,19 +284,6 @@ impl FilesystemBackend {
     pub(super) fn retire_path_in(&self, path: &Path, trash: &Path) -> Result<(), BackendError> {
         if !path_exists(path) {
             return Ok(());
-        }
-        if self.uses_btrfs_storage() {
-            let _ = Command::new(&self.config.btrfs_path)
-                .args([
-                    std::ffi::OsStr::new("property"),
-                    std::ffi::OsStr::new("set"),
-                    path.as_os_str(),
-                    std::ffi::OsStr::new("ro"),
-                    std::ffi::OsStr::new("false"),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
         }
         let token = self.token();
         fs::create_dir_all(trash).map_err(error)?;

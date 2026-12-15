@@ -18,12 +18,8 @@ fn cstr(value: &OsStr) -> io::Result<CString> {
     CString::new(value.as_bytes()).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
 }
 
-pub fn enter_user_mount_ns() -> io::Result<()> {
-    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    check(unsafe { libc::unshare(libc::CLONE_NEWUSER | libc::CLONE_NEWNS) })?;
-    fs::write("/proc/self/setgroups", "deny")?;
-    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1"))?;
-    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1"))?;
+pub fn enter_mount_ns() -> io::Result<()> {
+    check(unsafe { libc::unshare(libc::CLONE_NEWNS) })?;
     mount(
         None,
         Path::new("/"),
@@ -58,8 +54,12 @@ pub fn mount(
 }
 
 pub fn umount_detach(target: &Path) -> io::Result<()> {
+    unmount(target, libc::MNT_DETACH)
+}
+
+pub(super) fn unmount(target: &Path, flags: libc::c_int) -> io::Result<()> {
     let target_name = cstr(target.as_os_str())?;
-    check(unsafe { libc::umount2(target_name.as_ptr(), libc::MNT_DETACH) })
+    check(unsafe { libc::umount2(target_name.as_ptr(), flags) })
 }
 
 pub fn readonly(target: &Path) -> io::Result<()> {
@@ -160,17 +160,26 @@ pub fn mount_overlay_fds(
 ) -> io::Result<()> {
     let fd_path = |fd: &OwnedFd| format!("/proc/self/fd/{}", fd.as_raw_fd());
     let mut options = format!(
-        "userxattr,lowerdir={}",
+        "metacopy=off,lowerdir={}",
         lowers.iter().map(fd_path).collect::<Vec<_>>().join(":")
     );
     let mut flags = libc::MS_NOSUID | libc::MS_NODEV;
+    // The layer enforces the original mount's noexec policy even though its
+    // data now lives on the shared btrfs image.
+    if let Some(lower) = lowers.last() {
+        let info = rustix::fs::fstatvfs(lower).map_err(io::Error::from)?;
+        if info.f_flag.contains(rustix::fs::StatVfsMountFlags::NOEXEC) {
+            flags |= libc::MS_NOEXEC;
+        }
+    }
     if let Some((upper, work)) = writable {
         options.push_str(&format!(
-            ",upperdir={},workdir={}",
+            ",redirect_dir=on,index=on,upperdir={},workdir={}",
             fd_path(upper),
             fd_path(work)
         ));
     } else {
+        options.push_str(",redirect_dir=follow");
         flags |= libc::MS_RDONLY;
     }
     mount(

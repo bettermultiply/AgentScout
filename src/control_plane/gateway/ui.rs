@@ -40,6 +40,9 @@ pub enum Request {
     Prompt {
         prompt: String,
     },
+    ResolveMaterialization {
+        resolution: crate::protocol::contract::MaterializationResolution,
+    },
     Interrupt,
     Shutdown,
 }

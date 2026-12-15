@@ -188,12 +188,7 @@ pub(crate) fn resolve_path_in_layers(
             }
         }
     }
-    match resolve_path_in_upper(
-        mount
-            .base.as_deref()
-            .unwrap_or(&mount.target),
-        &lookup,
-    )? {
+    match resolve_path_in_upper(&mount.target, &lookup)? {
         PathResolution::Node(node) => Ok(Some(node)),
         PathResolution::Hidden | PathResolution::NotPresent => Ok(None),
     }

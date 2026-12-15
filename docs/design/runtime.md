@@ -10,7 +10,9 @@ Runtime 是 AScout 承载 Agent 一步动作（模型推理或工具调用）的
 
 节点主配置为 `~/.config/ascout/runtime.toml`，可用 `--config` 指定。同级 `backends.d/*.toml` 和 `service-adapters.d/*.toml` 分别登记 Backend 和 EEC Service Adapter，各自按文件名字典序加载；同类 ID 重复时拒绝启动。未显式指定配置且默认主文件与 Backend 登记均缺失时，使用内置 `filesystem`。
 
-初始 `EstablishEnvironment` 携带本次 run 的 workspace（可发布）及 Policy 的 `isolated_paths`；只有未声明该字段时才加入 `/tmp` 与安全的 HOME 子目录等不发布附加路径，并避开 run 目录。`filesystem` 将源、挂载目标和发布规则保存在 Environment；空清单兼容后端静态配置。节点可用 `allowed_roots` 限制请求的宿主源目录，Runtime 以规范化后的路径按目录边界检查；不匹配时明确拒绝。省略或空数组不增加限制，`filesystem` 仍拒绝与状态目录重叠。此护栏不是对抗性沙箱，也不限制可信节点静态配置的 `passthrough_rw`。
+内置 `filesystem` 由特权 Runtime 管理。部署时用 `sudo` 从 control plane 所属账号启动 Adapter，并显式监听 `unix://` 端点。Control plane 与 Agent 宿主使用该账号运行。Runtime 按 Unix 对端身份接入会话，在 holder 完成挂载后切换到调用者 UID/GID，清除补充组并设置 `no_new_privs`。普通命令沿用 holder 的身份与宿主文件权限。
+
+Runtime 将稀疏 btrfs 镜像通过 loop 设备以 `discard=async` 挂载到 `state_directory`，并在退出时先停止 holder 与回收线程，再卸载和分离 loop。镜像与状态挂载点在每个环境内部由只读空挂载覆盖。Runtime 按宿主挂载拓扑，在根及各可写数据文件系统的相同路径挂载 OverlayFS，并启用目录重定向。工作区位于所属文件系统的 overlay 内，同一挂载中的目录重命名和链接沿用内核语义。只读宿主挂载保持只读。`/dev`、`/dev/shm`、`/dev/pts` 提供独立设备环境，`/proc` 使用隔离 PID 命名空间，`/sys` 只读。
 
 ## Runtime 的组件职责
 
@@ -36,7 +38,9 @@ Runtime 是 AScout 承载 Agent 一步动作（模型推理或工具调用）的
 
 - **环境接受**：状态移交时，`BaseRuntime` 关闭来源和目标的准入并排空在飞动作，再按能力执行合并或接替。合并前暂停目标父环境并等待来源候选环境余下的写者收敛。仅通知的 Part 接受只协调目标。Full 合并后使用目标父环境或由来源候选环境直接接替，源依赖释放后清理；Part 仅移交获准结果所需状态。
 - **物化触发与规则**：Task 正常完成（等待用户输入）、被取消（`Ctrl-C` / 退出）或失败终止时，须在无存活候选、已淘汰分支资源收敛且任务相关写入完成后执行物化；control plane 必须等待 Runtime 报告物化成功后方能宣告任务成功，物化失败等同操作失败。
-- **文件系统增量物化**：按 Authority 增量最终视图直接覆盖工作区及受管挂载路径上的受影响文件与支持属性（首版权限位），保留未涉及路径，不检测宿主冲突或复制整个挂载；测试与环境注意见 [文件系统测试](../fs-backend/testing.md)。
+- **任务起点**：初始建立和物化后的新代次都等到 `CLOCK_REALTIME_COARSE` 推进，再记录新的 `T0`。在发布前，Runtime 读取 Authority 覆盖层中的受影响路径，并把宿主 `ctime >= T0` 视为并发变更。宿主目标缺失且无 OverlayFS origin 时，以宿主父目录的 `ctime` 保守判断删除冲突。宿主已具有相同的文件内容和类型时可跳过写入。
+- **目录重定向**：目录重命名可能引用仍在宿主上的源子树。Runtime 检查源目录和子树，检测到变更或缺失时报告不可覆盖冲突，因此用户可跳过这次重命名或舍弃本次写回。
+- **冲突与直接写回**：任何预检冲突都在修改宿主前返回并保留 Authority，等待用户选择覆盖、跳过或舍弃。通过预检后，多个 worker 直接从只读 Authority 视图写入宿主，由 `copy_file_range` 优先传输数据。提交前重新核对宿主目标及相关目录。常规文件的原子替换需要目标文件系统支持 `O_TMPFILE`。宿主保持运行，预检后发生的竞争可导致显式的部分写回失败。
 
 ## 可插拔能力与能力协商
 

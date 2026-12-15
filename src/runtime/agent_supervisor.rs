@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::path::PathBuf;
 use std::process::Child;
+use std::os::unix::process::CommandExt;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -37,32 +38,39 @@ impl AgentSupervisor {
                 }
             }
         }
-        let log = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&launch.log)
-            .map_err(error)?;
-        // Pi's temp path stays on the host. Tools use the holder's namespace.
-        let temporary = launch
-            .log
-            .parent()
-            .map(|parent| parent.join("agent-tmp"))
+        let (uid, gid) = super::launch_plan::unprivileged_identity(launch)?;
+        let elevated = unsafe { libc::geteuid() } == 0;
+        if elevated && launch.uid.is_none() {
+            return Err(BackendError::new("privileged runtime did not identify the Agent owner"));
+        }
+        // Pi runs on the host. Resolve its log and temporary directory with the
+        // caller's filesystem credentials, including for paths supplied by the caller.
+        let credentials = elevated.then(|| FilesystemCredentials::set(uid, gid));
+        let log = OpenOptions::new().create(true).append(true).open(&launch.log).map_err(error)?;
+        let temporary = launch.log.parent().map(|parent| parent.join("agent-tmp"))
             .unwrap_or_else(|| PathBuf::from("/tmp"));
         fs::create_dir_all(&temporary).map_err(error)?;
+        drop(credentials);
         let mut environment = launch.env.clone();
         environment.extend(env.clone());
-        environment
-            .entry("TMPDIR".into())
-            .or_insert_with(|| temporary.display().to_string());
-        let child = std::process::Command::new(&launch.command)
-            .args(&launch.args)
-            .current_dir(&launch.cwd)
+        environment.entry("TMPDIR".into()).or_insert_with(|| temporary.display().to_string());
+        let mut command = std::process::Command::new(&launch.command);
+        command.args(&launch.args).current_dir(&launch.cwd)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::from(log.try_clone().map_err(error)?))
-            .stderr(std::process::Stdio::from(log))
-            .envs(&environment)
-            .spawn()
-            .map_err(error)?;
+            .stderr(std::process::Stdio::from(log)).envs(&environment);
+        if elevated {
+            command.uid(uid).gid(gid);
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = command.spawn().map_err(error)?;
         *host = Some(child);
         Ok(())
     }
@@ -92,6 +100,28 @@ impl Drop for AgentSupervisor {
     fn drop(&mut self) {
         if let Err(failure) = self.stop() {
             eprintln!("agent supervisor: failed to stop Agent host: {failure}");
+        }
+    }
+}
+
+// Linux filesystem credentials are thread-local when set through the raw syscall.
+struct FilesystemCredentials(libc::c_long, libc::c_long);
+
+impl FilesystemCredentials {
+    fn set(uid: u32, gid: u32) -> Self {
+        unsafe {
+            let old_gid = libc::syscall(libc::SYS_setfsgid, gid);
+            let old_uid = libc::syscall(libc::SYS_setfsuid, uid);
+            Self(old_uid, old_gid)
+        }
+    }
+}
+
+impl Drop for FilesystemCredentials {
+    fn drop(&mut self) {
+        unsafe {
+            libc::syscall(libc::SYS_setfsuid, self.0);
+            libc::syscall(libc::SYS_setfsgid, self.1);
         }
     }
 }

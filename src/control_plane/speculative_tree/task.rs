@@ -1,3 +1,4 @@
+use crate::protocol::contract::{MaterializationConflict, MaterializationResolution};
 use super::*;
 use crate::protocol::contract::OperationResult;
 use serde_json::json;
@@ -51,6 +52,8 @@ enum TaskEnd {
 enum Materialization {
     #[default]
     Pending,
+    Resolving(MaterializationResolution),
+    Conflicted(Vec<MaterializationConflict>),
     InFlight,
     Received(Box<Result<OperationResult, String>>),
     Failed,
@@ -107,6 +110,26 @@ impl SpeculativeTree {
         {
             *phase = Materialization::Pending;
         }
+    }
+
+    pub(crate) fn materialization_conflicts(&self) -> &[MaterializationConflict] {
+        match self.task.finishing().map(|task| &task.materialization) {
+            Some(Materialization::Conflicted(conflicts)) => conflicts,
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn resolve_materialization(&mut self, resolution: MaterializationResolution) -> Result<(), &'static str> {
+        let Some(FinishingTask { materialization: phase @ Materialization::Conflicted(_), .. }) = self.task.finishing_mut() else {
+            return Err("No materialization conflict to resolve");
+        };
+        if resolution == MaterializationResolution::Overwrite
+            && matches!(phase, Materialization::Conflicted(conflicts) if conflicts.iter().any(|conflict| !conflict.overwritable))
+        {
+            return Err("A redirect source conflict cannot be overwritten. Choose skip or discard.");
+        }
+        *phase = Materialization::Resolving(resolution);
+        Ok(())
     }
 
     pub(crate) fn progress_cancellation(&mut self) -> io::Result<Vec<AgentCommand>> {
@@ -236,14 +259,13 @@ impl SpeculativeTree {
         Ok(self.is_stopping() && !self.cleanup_pending()? && !self.pending_work())
     }
 
-    pub(crate) fn start_materialization(&mut self) -> Option<String> {
-        if !self
-            .task
-            .finishing()
-            .is_some_and(|task| matches!(task.materialization, Materialization::Pending))
-            || self.authority_running()
-            || !self.task_writers_drained()
-        {
+    pub(crate) fn start_materialization(&mut self) -> Option<(String, MaterializationResolution)> {
+        let resolution = match self.task.finishing().map(|task| &task.materialization) {
+            Some(Materialization::Pending) => MaterializationResolution::Check,
+            Some(Materialization::Resolving(resolution)) => *resolution,
+            _ => return None,
+        };
+        if self.authority_running() || !self.task_writers_drained() {
             return None;
         }
         let authority = self.authority_branch_id.as_ref();
@@ -266,7 +288,7 @@ impl SpeculativeTree {
                 "authority Branch or Environment missing".into(),
             )));
         }
-        environment
+        environment.map(|environment| (environment, resolution))
     }
 
     pub(crate) fn materialized(&mut self, result: Result<OperationResult, String>) {
@@ -304,6 +326,12 @@ impl SpeculativeTree {
         };
         let authority = &self.authority_branch_id;
         match *result {
+            Ok(result) if result.filesystem.as_ref().is_some_and(|fs| !fs.materialization_conflicts.is_empty()) => {
+                let conflicts = result.filesystem.unwrap().materialization_conflicts;
+                self.pending_records.push(json!({"message":"materialization_conflicted","branch_id":authority,"conflicts":conflicts}));
+                *phase = Materialization::Conflicted(conflicts);
+                Ok(None)
+            }
             Ok(result) => {
                 let (exit, status) = match end {
                     TaskEnd::Completed => (false, if failed { "failed" } else { "succeeded" }),

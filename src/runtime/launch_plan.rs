@@ -36,10 +36,7 @@ pub enum MountEntry {
     Tmpfs {
         target: PathBuf,
     },
-    RemountRo {
-        target: PathBuf,
-    },
-    Dir {
+    MaskFile {
         target: PathBuf,
     },
 }
@@ -53,25 +50,16 @@ impl MountEntry {
             | MountEntry::Proc { target }
             | MountEntry::Dev { target }
             | MountEntry::Tmpfs { target }
-            | MountEntry::RemountRo { target }
-            | MountEntry::Dir { target } => Some(target),
+            | MountEntry::MaskFile { target } => Some(target),
         }
     }
-}
-
-/// A tmpfs root with read-only host binds allows mount targets absent from the host root.
-pub fn sandbox_root_needs_assembly(entries: &[MountEntry]) -> bool {
-    entries
-        .iter()
-        .filter_map(MountEntry::target)
-        .any(|target| !target.exists())
 }
 
 pub fn base_mount_entries() -> Vec<MountEntry> {
     vec![
         MountEntry::RoBind {
-            source: PathBuf::from("/"),
-            target: PathBuf::from("/"),
+            source: PathBuf::from("/sys"),
+            target: PathBuf::from("/sys"),
         },
         MountEntry::Proc {
             target: PathBuf::from("/proc"),
@@ -80,4 +68,15 @@ pub fn base_mount_entries() -> Vec<MountEntry> {
             target: PathBuf::from("/dev"),
         },
     ]
+}
+
+pub(crate) fn unprivileged_identity(
+    launch: &crate::protocol::contract::AgentLaunch,
+) -> Result<(u32, u32), crate::runtime::backend::BackendError> {
+    let (current_uid, current_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (uid, gid) = (launch.uid.unwrap_or(current_uid), launch.gid.unwrap_or(current_gid));
+    if uid == 0 || gid == 0 || uid == u32::MAX || gid == u32::MAX {
+        return Err(crate::runtime::backend::BackendError::new("a non-root caller UID and GID are required"));
+    }
+    Ok((uid, gid))
 }

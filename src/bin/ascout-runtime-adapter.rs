@@ -83,7 +83,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         config,
         state_dir.map(PathBuf::from),
     )?);
+    let identity = proxy.caller_identity;
+    if identity.is_some() && !endpoint.starts_with("unix://") {
+        return Err("the privileged runtime requires an explicit unix:// endpoint".into());
+    }
     let listener = Listener::bind(&endpoint)?;
+    if let (Some((uid, gid)), Listener::Unix { path, .. }) = (identity, &listener) {
+        use std::os::unix::fs::{PermissionsExt, chown};
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        chown(path, Some(uid), Some(gid))?;
+    }
     let result = serve(listener, &proxy, single_session);
     let shutdown = proxy.runtime.shutdown().map_err(io::Error::other);
     shutdown.and(result)?;

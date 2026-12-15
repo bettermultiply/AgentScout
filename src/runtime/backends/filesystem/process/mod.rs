@@ -29,6 +29,7 @@ struct HolderProcess {
     cgroup_path: Option<PathBuf>,
     control: Option<std::os::unix::net::UnixStream>,
     mount_ids: Vec<u64>,
+    shm_device: u32,
 }
 
 static NEXT_PROCESS_ID: AtomicU64 = AtomicU64::new(1);
@@ -212,13 +213,13 @@ impl Processes {
             .and_then(|process| process.cgroup_path.clone()))
     }
 
-    pub fn mount_ids(&self, id: &str) -> Result<Vec<u64>, BackendError> {
+    pub fn mount_ids(&self, id: &str) -> Result<(Vec<u64>, u32), BackendError> {
         Ok(self
             .processes
             .lock()
             .map_err(error)?
             .get(id)
-            .map(|process| process.mount_ids.clone())
+            .map(|process| (process.mount_ids.clone(), process.shm_device))
             .unwrap_or_default())
     }
 

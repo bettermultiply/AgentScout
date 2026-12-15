@@ -229,8 +229,7 @@ fn mount_target(entry: &super::launch_plan::MountEntry) -> &std::path::Path {
         | MountEntry::Proc { target }
         | MountEntry::Dev { target }
         | MountEntry::Tmpfs { target }
-        | MountEntry::RemountRo { target }
-        | MountEntry::Dir { target } => target,
+        | MountEntry::MaskFile { target } => target,
     }
 }
 

@@ -8,21 +8,6 @@ const RING_CAP: usize = 32;
 const MAX_TOOL_BUCKETS: usize = 32;
 const MAX_MODEL_BUCKETS: usize = 16;
 
-pub(crate) fn normalize_mount_target(path: &str) -> Option<String> {
-    if !valid_path(path, true) {
-        return None;
-    }
-    if path == "/" {
-        Some("/".to_owned())
-    } else {
-        Some(path.trim_end_matches('/').to_owned())
-    }
-}
-
-pub(crate) fn mount_specificity_key(target: &str) -> (bool, usize, usize) {
-    (target != "/", target.matches('/').count(), target.len())
-}
-
 pub(crate) fn mount_matches(target: &str, path: &str) -> bool {
     let clean = if path.len() > 1 {
         path.trim_end_matches('/')
@@ -39,32 +24,11 @@ pub(crate) fn mount_matches(target: &str, path: &str) -> bool {
 
 pub(crate) struct MountResolver<'a> {
     mounts: &'a [super::MountSpec],
-    default_workspace: String,
 }
 
 impl<'a> MountResolver<'a> {
-    pub(crate) fn new(mounts: &'a [super::MountSpec], workspace: &std::path::Path) -> Self {
-        let default_workspace = workspace
-            .to_str()
-            .and_then(normalize_mount_target)
-            .unwrap_or_default();
-        Self {
-            mounts,
-            default_workspace,
-        }
-    }
-
-    fn default_mounts(&self) -> Vec<(&str, bool)> {
-        let mut defaults = Vec::with_capacity(2);
-        if !self.default_workspace.is_empty() && self.default_workspace != "/tmp" {
-            defaults.push((self.default_workspace.as_str(), true));
-        }
-        defaults.push((
-            "/tmp",
-            self.default_workspace == "/tmp",
-        ));
-        defaults.sort_by(|a, b| mount_specificity_key(b.0).cmp(&mount_specificity_key(a.0)));
-        defaults
+    pub(crate) fn new(mounts: &'a [super::MountSpec]) -> Self {
+        Self { mounts }
     }
 
     fn synthetic_target(path: &str, is_dir_entry: bool) -> String {
@@ -87,12 +51,7 @@ impl<'a> MountResolver<'a> {
         if let Some(m) = self.mounts.iter().find(|m| m.target == target) {
             return m.publish;
         }
-        for (default_target, publish) in self.default_mounts() {
-            if default_target == target {
-                return publish;
-            }
-        }
-        target != "/tmp"
+        true
     }
 
     pub(crate) fn attribute_single(&self, path: &str, default_publish: bool) -> (String, bool) {
@@ -100,11 +59,6 @@ impl<'a> MountResolver<'a> {
             && let Some(m) = self.mounts.iter().find(|m| mount_matches(&m.target, path))
         {
             return (m.target.clone(), m.publish);
-        }
-        for (target, publish) in self.default_mounts() {
-            if mount_matches(target, path) {
-                return (target.to_owned(), publish);
-            }
         }
         (
             Self::synthetic_target(path, path.ends_with('/')),
@@ -147,11 +101,6 @@ impl<'a> MountResolver<'a> {
             return Err(());
         }
 
-        for (target, publish) in self.default_mounts() {
-            if mount_matches(target, path) {
-                return Ok(vec![(target.to_owned(), publish, path.to_owned())]);
-            }
-        }
         Ok(vec![(
             Self::synthetic_target(path, is_dir_entry),
             true,

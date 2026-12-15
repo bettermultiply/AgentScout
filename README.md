@@ -41,28 +41,26 @@ log_path = "~/.local/share/ascout/ascout.log"
 
 ### 3. 运行与交互
 
+使用内置 `filesystem` 时，先在一个终端启动特权 Adapter。安装需提供 `btrfs-progs` 和 `util-linux`。示例用 `/run/ascout` 保存控制套接字，用 `/var/lib/ascout/fs-state` 挂载 Runtime 自动创建的稀疏镜像。
+
 ```sh
-# 在当前项目目录启动并开启浏览器 Web UI（只绑定 loopback）
-ascout --web
-
-# 指定工作区、Web 地址、Policy 或手动 Runtime 配置
-ascout --cwd /path/to/project --web 127.0.0.1:8080 --policy coding
-ascout /path/to/pi --runtime-config /path/to/runtime.toml --policy pi-tool
-
-# 连接已独立运行的本机或远程 Runtime
-ascout /path/to/pi --runtime-endpoint 127.0.0.1:4321 --policy pi-tool
-
-# 查看历史运行或续聊已结束的权威会话
-ascout runs
-ascout --resume <run-id>
+sudo install -d -m 0755 /run/ascout /var/lib/ascout
+sudo "$(command -v ascout-runtime-adapter)" \
+  --listen unix:///run/ascout/runtime.sock --state-dir /var/lib/ascout/fs-state
 ```
 
-> Runtime 托管模式由 control plane 启动本机 Adapter；常驻或远程模式由 Adapter 监听 `--listen`（或 TOML 的 `listen`），control plane 使用 `--runtime-endpoint`、`runtime_endpoint` 或 `ASCOUT_RUNTIME_ENDPOINT` 主动连接。`--single-session` 仅用于托管的短生命周期 Adapter。
+在另一个终端用同一普通用户运行 control plane。
 
-> 也可通过 `PI_ROOT`、`ASCOUT_PI_ROOT` 或 `ASCOUT_RUNTIME_CONFIG` 指定路径；日常使用普通 `filesystem` 后端时无需手写 `runtime.toml`。
+```sh
+ascout --runtime-endpoint unix:///run/ascout/runtime.sock --web
+ascout runs
+ascout --resume <run-id> --runtime-endpoint unix:///run/ascout/runtime.sock
+```
 
-- **WebUI**：左侧为主对话权威窗口，右侧为可隐藏的只读投机树与分支详情面板（`--web` 支持并发多 run）。
-- **TUI 快捷键**：`/ascout` 查看当前 Tree 与分支详情，`/events` 查看事件记录，`Esc` 返回主对话，`↑/↓` 滚动；`Ctrl-C` 中断当前 task 并保留会话，`Ctrl-D` 请求收尾退出。
+其他 Backend 可由 control plane 托管或连接独立 Adapter。可用 `runtime_endpoint` 或 `ASCOUT_RUNTIME_ENDPOINT` 保存连接地址，可用 `PI_ROOT` 或 `ASCOUT_PI_ROOT` 指定 Pi 路径。
+
+- **WebUI** 显示权威对话、投机树、分支详情与宿主写回冲突。
+- **TUI** 用 `/ascout` 查看 Tree，`/events` 查看事件，`Esc` 返回对话。`Ctrl-C` 中断任务，`Ctrl-D` 请求收尾退出。写回冲突待处理时，用 `/overwrite`、`/skip` 或 `/discard` 作出选择。
 
 ### 4. Policy 独立编译与回放验收
 

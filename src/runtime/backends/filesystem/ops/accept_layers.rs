@@ -73,9 +73,6 @@ impl FilesystemBackend {
         prepared: &[PreparedMount],
         holder: Option<(u32, u64)>,
     ) -> Result<bool, BackendError> {
-        if self.fork_cost == ForkCost::Copy || !self.state_overlap_mounts().is_empty() {
-            return Ok(false);
-        }
         let (files, bytes) = prepared
             .iter()
             .flat_map(|mount| mount.delta.values())
@@ -136,7 +133,7 @@ impl FilesystemBackend {
                 let existing = resolve_path_in_environment(mount, &path)?;
                 let existing = match existing {
                     Some(node) => Some(node),
-                    None => layer_node_at(mount.base.as_deref().unwrap_or(&mount.target), &path)?,
+                    None => layer_node_at(&mount.target, &path)?,
                 };
                 if let Some(existing) = existing {
                     if existing.kind != NodeKind::Dir || !plain(&existing) {
@@ -223,13 +220,11 @@ impl FilesystemBackend {
                     .get_mut(&path.display().to_string())
                     .ok_or_else(|| BackendError::new("accept target mount disappeared"))?;
                 let volume = next.root.join(&mount.layer_key);
-                if mount.volume_is_subvolume {
-                    let parent = volume
-                        .parent()
-                        .ok_or_else(|| BackendError::new("missing accept volume parent"))?;
-                    fs::create_dir_all(parent).map_err(error)?;
-                    self.btrfs_create(&volume)?;
-                }
+                let parent = volume
+                    .parent()
+                    .ok_or_else(|| BackendError::new("missing accept volume parent"))?;
+                fs::create_dir_all(parent).map_err(error)?;
+                self.btrfs_create(&volume)?;
                 mount.upper = volume.join("upper");
                 mount.work = volume.join("work");
                 mount.lower = lower;

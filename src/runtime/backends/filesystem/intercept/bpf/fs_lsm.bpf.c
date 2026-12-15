@@ -53,9 +53,9 @@ struct mount {
     struct mnt_namespace *mnt_ns;
 } CORE;
 struct qstr { const unsigned char *name; unsigned int len; } CORE;
-struct super_block { unsigned long s_magic; } CORE;
+struct super_block { unsigned long s_magic; unsigned int s_dev; } CORE;
 struct inode { struct super_block *i_sb; unsigned short i_mode; unsigned int i_rdev; unsigned long i_ino; unsigned int i_nlink; } CORE;
-struct dentry { struct dentry *d_parent; struct qstr d_name; struct inode *d_inode; } CORE;
+struct dentry { struct super_block *d_sb; struct dentry *d_parent; struct qstr d_name; struct inode *d_inode; } CORE;
 struct path { struct vfsmount *mnt; struct dentry *dentry; } CORE;
 struct file { struct path f_path; unsigned int f_flags, f_mode; } CORE;
 struct filename { const char *name; } CORE;
@@ -75,7 +75,7 @@ struct task_struct {
     struct files_struct *files;
 } CORE;
 
-struct policy { __u64 epoch; __u32 fs_write_mode, pad; __u64 mounts[MAX_MOUNTS]; };
+struct policy { __u64 epoch; __u32 fs_write_mode, shm_device; __u64 mounts[MAX_MOUNTS]; };
 struct cached_path {
     int len;
     char path[PATH_BYTES];
@@ -479,6 +479,11 @@ static __always_inline int walk_resolved_path(struct mount *mnt, struct dentry *
     return 0;
 }
 
+static __always_inline int private_shm(const struct policy *policy, const struct dentry *dentry)
+{
+    return dentry && policy->shm_device && BPF_CORE_READ(dentry, d_sb, s_dev) == policy->shm_device;
+}
+
 static __always_inline int write_paths(const struct path *path, struct dentry *leaf,
                                        const struct path *other, struct dentry *other_leaf,
                                        int mount_check, int allow_d_path, __u32 record_kind)
@@ -524,8 +529,9 @@ static __always_inline int write_paths(const struct path *path, struct dentry *l
     if (mount_check != MOUNT_CHECK_NONE && internal_mount(path, mount_check) &&
         (!other || internal_mount(other, mount_check)))
         return 0;
-    // Pathless inode hooks run after VFS has acquired write access to the
-    // mount. The sandbox mounts all non-isolated filesystem trees read-only.
+    const struct dentry *subject = path ? BPF_CORE_READ(path, dentry) : leaf;
+    if (private_shm(policy, subject) && (!other || private_shm(policy, BPF_CORE_READ(other, dentry))))
+        return 0;
     int outside = path && !isolated(policy, path);
     if (!outside && other && !isolated(policy, other)) {
         outside = 1;
@@ -628,7 +634,7 @@ static __always_inline int write_inode(struct dentry *d)
         return 0;
     __u64 id = bpf_get_current_cgroup_id();
     __u32 record_kind = (unlinked_reg_dentry(d) || inode_already_recorded(id, d)) ? 0 : EVT_FILE_WRITE;
-    return write_paths(NULL, NULL, NULL, NULL, MOUNT_CHECK_NONE, 0, record_kind);
+    return write_paths(NULL, d, NULL, NULL, MOUNT_CHECK_NONE, 0, record_kind);
 }
 
 static __always_inline int record_read(struct file *file, struct dentry *dentry)

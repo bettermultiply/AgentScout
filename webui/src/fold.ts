@@ -230,6 +230,7 @@ export function applyEvent(state: RunState, event: ObservationEvent): RunState {
       ready: event.ready,
       running: event.running,
       notice: event.notice,
+      materialization_conflicts: event.materialization_conflicts,
       connected: event.connected,
     }
     runStatusSequence = event.sequence

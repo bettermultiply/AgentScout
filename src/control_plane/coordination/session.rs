@@ -2,7 +2,7 @@ use super::*;
 use super::{execution::runtime_call, resume::EndedRun};
 use crate::control_plane::gateway::ui::Request;
 use crate::control_plane::policy::{PolicyEngine, PolicyRecord};
-use crate::protocol::contract::{AgentLaunch, IsolatedPathSpec, ResultStatus};
+use crate::protocol::contract::{AgentLaunch, ResultStatus};
 use std::{
     collections::BTreeMap,
     fs,
@@ -160,30 +160,6 @@ impl Prepared {
     }
 }
 
-fn isolated_paths(workspace: &Path, run_dir: &Path, policy: &CompiledPolicy) -> io::Result<Vec<IsolatedPathSpec>> {
-    let mut paths = vec![IsolatedPathSpec { path: workspace.to_owned(), target: None, publish: true }];
-    if let Some(extra) = &policy.isolated_paths {
-        for spec in extra {
-            if spec.path == workspace || spec.path.canonicalize().is_ok_and(|path| path == workspace) {
-                return Err(io::Error::other("Policy isolated_paths must not redefine the run workspace"));
-            }
-            paths.push(spec.clone());
-        }
-        return Ok(paths);
-    }
-    let home = std::env::var_os("HOME").and_then(|path| fs::canonicalize(path).ok());
-    let tmp = PathBuf::from("/tmp");
-    let candidates = std::iter::once(tmp).chain(home.into_iter().filter(|home| home.parent().is_some())
-        .flat_map(|home| [".cache", ".config", ".local/state"].map(|name| home.join(name))));
-    for path in candidates {
-        if path != workspace && !run_dir.starts_with(&path) && !path.starts_with(run_dir)
-            && path.is_dir() && path.canonicalize().is_ok_and(|canonical| canonical == path) {
-            paths.push(IsolatedPathSpec { path, target: None, publish: false });
-        }
-    }
-    Ok(paths)
-}
-
 pub fn start(
     tree: &mut SpeculativeTree,
     runtime: &dyn Runtime,
@@ -197,11 +173,10 @@ pub fn start(
         |scope| format!("authority-{scope}"),
     );
     let mut command = tree.create_authority(&authority, "")?;
-    let workspace = tree.workspace();
-    let run_dir = tree.workspace_root().canonicalize()?;
-    let paths = isolated_paths(&workspace, &run_dir, policy)?;
-    tree.set_isolated_mounts(&paths);
-    let established = runtime.establish(paths)?;
+    if capabilities.effect_protection.fs_cow {
+        tree.bind_filesystem_mounts();
+    }
+    let established = runtime.establish()?;
     let environment = established.environment_id;
     if !environment.is_empty() {
         tree.bind_environment(&authority, environment.clone())?;
@@ -303,10 +278,21 @@ impl Session {
                 }
                 Vec::new()
             }
+            Request::ResolveMaterialization { resolution } => {
+                self.notice = match tree.resolve_materialization(resolution) {
+                    Ok(()) => "Resolving writeback conflicts…".into(),
+                    Err(reason) => reason.into(),
+                };
+                Vec::new()
+            }
             Request::Prompt { prompt } => {
                 self.input_sequence += 1;
                 if tree.shutdown_requested() {
                     self.input_error = Some("Input rejected: shutdown requested".into());
+                    return Ok(ControlActions::default());
+                }
+                if !tree.materialization_conflicts().is_empty() {
+                    self.notice = "Resolve writeback conflicts before sending another prompt".into();
                     return Ok(ControlActions::default());
                 }
                 let commands = if tree.task_finishing() {

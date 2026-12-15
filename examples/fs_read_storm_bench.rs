@@ -33,11 +33,11 @@ if scenario == "non-isolated-storm":
     paths = list(itertools.islice((p for p in files("/usr/lib") if os.path.isfile(p) and not os.path.islink(p)), 200))
     repeats = 5
 elif scenario == "isolated-repeat-read":
-    paths, repeats = [f"/app/repeat/f_{i:02d}.txt" for i in range(32)], 313
+    paths, repeats = [f"./repeat/f_{i:02d}.txt" for i in range(32)], 313
 elif scenario == "isolated-many-unique":
-    paths, repeats = itertools.chain(files("/app/src"), files("/app/node_modules")), 1
+    paths, repeats = itertools.chain(files("./src"), files("./node_modules")), 1
 else:
-    paths, repeats = [f"/app/shared/f_{i:02d}.txt" for i in range(64)], 40
+    paths, repeats = [f"./shared/f_{i:02d}.txt" for i in range(64)], 40
 
 for _ in range(repeats):
     for path in paths:
@@ -49,7 +49,7 @@ for _ in range(repeats):
                 raise
 
 if scenario == "concurrent-mixed-storm":
-    out = f"/app/out_{branch}_{iteration}"
+    out = f"./out_{branch}_{iteration}"
     os.makedirs(out, exist_ok=True)
     for i in range(8):
         with open(f"{out}/w_{i}.txt", "wb") as f:
@@ -93,10 +93,6 @@ fn run(
     seed_workspace(scenario, &workspace, unique_files)?;
 
     let mut config = FilesystemConfig::new(state);
-    config.force_overlay = true;
-    config.allow_overlapping_state_directory = true;
-    config.isolated_paths = Some(vec![workspace.clone()]);
-    config.isolated_targets = vec![(workspace.clone(), "/app".into())];
     config.action_reads_no_dedup = mode == "no-dedup";
     let backend = FilesystemBackend::new(config)?;
     if !backend.capabilities().effect_protection.fs_intercept {
@@ -110,6 +106,8 @@ fn run(
         cwd: workspace,
         log: Default::default(),
         instance_id: None,
+        uid: Some(std::env::var("SUDO_UID")?.parse()?),
+        gid: Some(std::env::var("SUDO_GID")?.parse()?),
         env: Default::default(),
     };
     if mode != "baseline" {
@@ -219,7 +217,7 @@ fn exec_in_env(backend: &FilesystemBackend, ctx: &BackendContext, command: &str)
             ctx,
             BackendAction::EnvironmentOperation {
                 operation: "exec",
-                arguments: &json!({"command": command, "cwd": "/app", "timeout": 120}).into(),
+                arguments: &json!({"command": command, "timeout": 120}).into(),
             },
             &CancelHandle::default(),
         )?

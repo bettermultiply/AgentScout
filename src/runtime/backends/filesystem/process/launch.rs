@@ -4,7 +4,6 @@ use std::os::unix::{fs::PermissionsExt, process::CommandExt};
 use std::process::{Command, Stdio};
 
 use super::*;
-use crate::runtime::launch_plan::MountEntry;
 use crate::runtime::process::cgroup::sanitize;
 
 impl Processes {
@@ -52,10 +51,9 @@ impl Processes {
                         .ok_or_else(|| BackendError::new("missing holder directory parent"))?,
                 )
                 .map_err(error)?;
-            let mut entries = fragment.mounts.clone();
-            entries.retain(|entry| !matches!(entry, MountEntry::RoBind { source, target } if source == target && target != std::path::Path::new("/")));
             let plan = serde_json::to_vec(&serde_json::json!({
-                "entries": entries,
+                "entries": fragment.mounts,
+                "env": fragment.env,
                 "stage": stage.path(),
                 "spool_directory": spool,
                 "private_spool": self.intercept.as_ref().is_some_and(crate::runtime::backends::filesystem::intercept::Instance::enabled),
@@ -74,16 +72,7 @@ impl Processes {
         command
             .process_group(0)
             .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .envs(&fragment.env);
-        if fragment.mounts.iter().any(|entry| {
-            matches!(entry,
-                MountEntry::Overlay { target, .. } if target == std::path::Path::new("/tmp")
-            )
-        }) && !fragment.env.contains_key("TMPDIR")
-        {
-            command.env("TMPDIR", "/tmp");
-        }
+            .stdout(Stdio::piped());
         unsafe {
             command.pre_exec(move || {
                 if libc::fcntl(inherited_fd, libc::F_SETFD, 0) < 0 {
@@ -112,7 +101,7 @@ impl Processes {
                 revents: 0,
             };
             loop {
-                match unsafe { libc::poll(&mut poll, 1, 2_000) } {
+                match unsafe { libc::poll(&mut poll, 1, 10_000) } {
                     0 => return Err(BackendError::new("namespace holder readiness timed out")),
                     n if n > 0 => break,
                     _ => {
@@ -125,7 +114,7 @@ impl Processes {
             }
             let mut line = String::new();
             BufReader::new(stdout).read_line(&mut line).map_err(error)?;
-            let (pid, namespace, mount_ids) = parse_status(&line)?;
+            let (pid, namespace, mount_ids, shm_device) = parse_status(&line)?;
             let init = rustix::process::pidfd_open(
                 rustix::process::Pid::from_raw(pid as i32)
                     .ok_or_else(|| BackendError::new("invalid holder PID"))?,
@@ -138,9 +127,9 @@ impl Processes {
                     "namespace holder reported a mismatched mount namespace",
                 ));
             }
-            Ok((pid, namespace, namespace_fd, init, mount_ids))
+            Ok((pid, namespace, namespace_fd, init, mount_ids, shm_device))
         })();
-        let (inner_pid, mount_namespace, namespace_fd, init, mount_ids) = prepared.inspect_err(|_| {
+        let (inner_pid, mount_namespace, namespace_fd, init, mount_ids, shm_device) = prepared.inspect_err(|_| {
             abort_launch(&mut child, process_group, &cgroup_path);
         })?;
         processes.insert(
@@ -155,6 +144,7 @@ impl Processes {
                 cgroup_path,
                 control: Some(control),
                 mount_ids,
+                shm_device,
             },
         );
         Ok(())
@@ -190,7 +180,7 @@ pub(in super::super) fn holder_executable() -> Result<PathBuf, BackendError> {
     Ok(directory)
 }
 
-fn parse_status(line: &str) -> Result<(u32, u64, Vec<u64>), BackendError> {
+fn parse_status(line: &str) -> Result<(u32, u64, Vec<u64>, u32), BackendError> {
     let value: serde_json::Value = serde_json::from_str(line.trim()).map_err(|failure| {
         BackendError::new(format!("invalid sandbox readiness status: {failure}"))
     })?;
@@ -209,7 +199,8 @@ fn parse_status(line: &str) -> Result<(u32, u64, Vec<u64>), BackendError> {
         ));
     }
     let mount_ids = serde_json::from_value(value["isolated-mount-ids"].clone()).map_err(error)?;
-    Ok((child_pid, namespace, mount_ids))
+    let shm_device = serde_json::from_value(value["shm-device"].clone()).map_err(error)?;
+    Ok((child_pid, namespace, mount_ids, shm_device))
 }
 
 fn abort_launch(

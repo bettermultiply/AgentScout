@@ -21,11 +21,6 @@ impl FilesystemBackend {
                 let (delta, redirects) =
                     self.delta_since(&source_environment, mount, &base_record.path)?;
                 changes_from_delta(&delta, &redirects)
-            } else if self.mechanism == FilesystemMechanism::Overlay {
-                // A mark is a detached upper copy, so diff cost depends only on upper entries.
-                let current = read_layer(&mount.upper)?;
-                let mark = read_layer_if_exists(&mount.layer_upper(&base_record.path))?;
-                changes_from_upper_copy(&current, &mark)
             } else if path_exists(&mount.layer_upper(&base_record.path)) {
                 let (_delta, _redirects, raw) =
                     self.btrfs_delta(&source_environment, mount, &base_record.path)?;
@@ -71,7 +66,7 @@ fn direct_dir_entries(
 ) -> Result<Option<BTreeSet<String>>, BackendError> {
     let mut names = BTreeSet::new();
     let mut exists = false;
-    let host_base = mount.base.as_deref().unwrap_or(&mount.target);
+    let host_base = &mount.target;
     let mut stack: Vec<PathBuf> = Vec::with_capacity(layers.len() + 1);
     stack.push(host_base.to_path_buf());
     stack.extend(layers.iter().cloned());

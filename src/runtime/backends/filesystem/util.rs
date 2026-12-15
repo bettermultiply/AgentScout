@@ -92,20 +92,8 @@ pub(super) fn remove_directory_force(path: &Path) -> Result<(), BackendError> {
     Ok(())
 }
 
-pub(super) fn ensure_overlay_disjoint(target: &Path, upper: &Path) -> Result<(), BackendError> {
-    let target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
-    let upper = fs::canonicalize(upper).unwrap_or_else(|_| upper.to_path_buf());
-    if target == upper {
-        return Err(BackendError::new(format!(
-            "overlay upper {} must not be the mount target itself",
-            upper.display()
-        )));
-    }
-    Ok(())
-}
-
-pub(super) fn remove_path(btrfs: &Path, path: &Path, use_btrfs: bool) -> Result<(), BackendError> {
-    remove_path_with_mode(btrfs, path, use_btrfs, use_btrfs)
+pub(super) fn remove_path(btrfs: &Path, path: &Path) -> Result<(), BackendError> {
+    remove_path_with_mode(btrfs, path, true)
 }
 
 /// Copy-up renames need upper and work to share `st_dev`. Each btrfs subvolume has its own.
@@ -115,9 +103,7 @@ pub(super) fn ensure_overlay_work(upper: &Path, work: &Path) -> Result<(), Backe
     if upper_device != work_device {
         return Err(BackendError::new(format!(
             "overlay upper {} and work {} are on different filesystems or btrfs subvolumes; \
-             copy-up rename would fail with EXDEV. Preserve this state directory and recreate \
-             the environment with upper/work inside one volume subvolume; automatic migration \
-             of the old upper-as-subvolume layout is not supported",
+             copy-up rename requires a single btrfs subvolume",
             upper.display(),
             work.display()
         )));
@@ -128,14 +114,13 @@ pub(super) fn ensure_overlay_work(upper: &Path, work: &Path) -> Result<(), Backe
 pub(super) fn remove_path_with_mode(
     btrfs: &Path,
     path: &Path,
-    use_btrfs: bool,
     fast_delete: bool,
 ) -> Result<(), BackendError> {
     if !path_exists(path) {
         return Ok(());
     }
     let mut btrfs_failed = None;
-    if use_btrfs && fast_delete {
+    if fast_delete {
         let output = Command::new(btrfs)
             .args([
                 std::ffi::OsStr::new("subvolume"),
@@ -149,7 +134,7 @@ pub(super) fn remove_path_with_mode(
         }
         btrfs_failed = Some(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
-    if path_exists(path) && use_btrfs {
+    if path_exists(path) {
         let _ = Command::new(btrfs)
             .args([
                 std::ffi::OsStr::new("property"),
@@ -163,11 +148,7 @@ pub(super) fn remove_path_with_mode(
             .status();
     }
     if path_exists(path) {
-        if use_btrfs {
-            remove_btrfs_tree(btrfs, path)?;
-        } else {
-            remove_directory_force(path)?;
-        }
+        remove_btrfs_tree(btrfs, path)?;
     }
     if path_exists(path) {
         return Err(BackendError::new(format!(

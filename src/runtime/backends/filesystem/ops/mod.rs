@@ -6,7 +6,7 @@ pub(super) mod discard;
 pub(super) mod fork;
 pub(super) mod mark;
 
-use fork::{ForkProducer, ForkTask};
+use fork::ForkTask;
 
 use super::*;
 

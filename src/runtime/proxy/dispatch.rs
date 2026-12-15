@@ -20,10 +20,6 @@ fn operation_context(environment_id: &str, request: &OperationRequest) -> Backen
         },
         target_mount_pid: None,
         target_mount_namespace: None,
-        isolated_paths: match &request.operation {
-            Operation::EstablishEnvironment { isolated_paths } => isolated_paths.clone(),
-            _ => Vec::new(),
-        },
     }
 }
 
@@ -97,7 +93,7 @@ impl Shared {
         request: &OperationRequest,
         cancel: &CancelHandle,
     ) -> OperationResult {
-        let establishing = matches!(request.operation, Operation::EstablishEnvironment { .. })
+        let establishing = matches!(request.operation, Operation::EstablishEnvironment)
             && environment_id.is_empty();
         let owns = |id: &str| self.runtime.owns_environment(self.session_id, id);
         if (!establishing && !owns(environment_id) && !self.is_cleaned(environment_id))
@@ -128,15 +124,26 @@ impl Shared {
             self.runtime.state(environment_id)
         };
         match &request.operation {
-            Operation::MaterializeAuthority => match self.runtime.materialize(&context) {
+            Operation::MaterializeAuthority { resolution } => match self.runtime.materialize(&context, *resolution) {
                 Ok(filesystem) => {
                     let mut result = self.success(request, state, can_accept(state));
+                    if !filesystem.materialization_conflicts.is_empty() {
+                        result.status = ResultStatus::Failed;
+                        result.can_accept_operations = false;
+                        result.reason = Some(if *resolution == MaterializationResolution::Overwrite
+                            && filesystem.materialization_conflicts.iter().any(|conflict| !conflict.overwritable)
+                        {
+                            "a redirect source conflict cannot be overwritten; select skip or discard"
+                        } else {
+                            "host writeback conflicts require resolution"
+                        }.into());
+                    }
                     result.filesystem = Some(filesystem);
                     result
                 }
                 Err(error) => self.backend_error(request, environment_id, error),
             },
-            Operation::EstablishEnvironment { .. } => {
+            Operation::EstablishEnvironment => {
                 self.execute_establish(environment_id, request, state, &context)
             }
             Operation::BindEffectRules { branch_id, rules } => {

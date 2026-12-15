@@ -19,7 +19,6 @@ use crate::protocol::contract::{
 
 pub struct BaseRuntime {
     id: String,
-    allowed_roots: Vec<std::path::PathBuf>,
     connections: Vec<BackendConnection>,
     policy: BackendPolicy,
     registry: Arc<BackendRegistry>,
@@ -80,7 +79,6 @@ impl BaseRuntime {
         let backend_id = backend.backend_id().to_owned();
         Self {
             id: id.into(),
-            allowed_roots: Vec::new(),
             connections: vec![BackendConnection {
                 id: backend_id.clone(),
                 backend,
@@ -307,7 +305,6 @@ impl BaseRuntime {
         }
         Ok(Self {
             id: id.into(),
-            allowed_roots: Vec::new(),
             connections,
             policy,
             registry: Arc::new(BackendRegistry::default()),
@@ -801,7 +798,6 @@ impl BaseRuntime {
             base_mark_id: resolved_mark,
             target_mount_pid: None,
             target_mount_namespace: None,
-            isolated_paths: Vec::new(),
         };
         {
             let _parent_control = self.control([parent_id.as_str()], Control::Exclusive)?;
@@ -1442,7 +1438,7 @@ impl BaseRuntime {
         &self.registry
     }
 
-    pub fn materialize(&self, context: &BackendContext) -> Result<FilesystemResult, BackendError> {
+    pub fn materialize(&self, context: &BackendContext, resolution: crate::protocol::contract::MaterializationResolution) -> Result<FilesystemResult, BackendError> {
         self.ensure_materialized(&context.environment_id)?;
         let _control = self.control([context.environment_id.as_str()], Control::Materialize)?;
         let (connections, _) = self.selected_existing(context, BackendOperation::Materialize)?;
@@ -1450,7 +1446,7 @@ impl BaseRuntime {
         for (index, connection) in connections.iter().enumerate() {
             let publication = connection
                 .backend
-                .materialize(context)
+                .materialize(context, resolution)
                 .map_err(|mut error| {
                     error.message = format!(
                         "Backend {} failed during Materialize: {}",
@@ -1462,6 +1458,8 @@ impl BaseRuntime {
                 })?;
             result.confirmation.published |= publication.confirmation.published;
             result.conflicts.extend(publication.conflicts);
+            result.materialization_conflicts.extend(publication.materialization_conflicts);
+            result.materialization_discarded |= publication.materialization_discarded;
         }
         Ok(result)
     }
@@ -1525,17 +1523,9 @@ impl BaseRuntime {
         Ok(())
     }
 
-    pub fn with_allowed_roots(mut self, roots: Vec<std::path::PathBuf>) -> Self {
-        self.allowed_roots = roots;
-        self
-    }
-
     pub fn create_environment(&self, context: &BackendContext) -> Result<String, BackendError> {
         let _control = self.control([context.environment_id.as_str()], Control::Exclusive)?;
         let mut context = context.clone();
-        for spec in &mut context.isolated_paths {
-            spec.path = validate_isolated_path(&spec.path, &self.allowed_roots)?;
-        }
         let id = super::identity::allocate(|id| self.state(id).is_some());
         context.environment_id.clone_from(&id);
         self.establish_ownership(&context, BackendOperation::Establish, |backend| {
@@ -1817,19 +1807,4 @@ impl BaseRuntime {
         }
         environments.into_iter().collect()
     }
-}
-
-fn validate_isolated_path(path: &std::path::Path, roots: &[std::path::PathBuf]) -> Result<std::path::PathBuf, BackendError> {
-    let invalid = |detail: &str| BackendError::new(format!("isolated path {}: {detail}", path.display()));
-    if !path.is_absolute() {
-        return Err(invalid("must be absolute"));
-    }
-    let normalized = path.canonicalize().map_err(|error| invalid(&error.to_string()))?;
-    if normalized.parent().is_none() || !normalized.is_dir() {
-        return Err(invalid("must resolve to an existing non-root directory"));
-    }
-    if !roots.is_empty() && !roots.iter().any(|root| normalized.starts_with(root)) {
-        return Err(invalid(&format!("{} is outside allowed_roots", normalized.display())));
-    }
-    Ok(normalized)
 }

@@ -24,9 +24,9 @@ fn benchmark(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let workspace = root.join("workspace");
     fs::create_dir(&workspace)?;
     fs::write(workspace.join("first.txt"), "ready")?;
-    let mut config = FilesystemConfig::new(root.join("state"));
-    config.force_overlay = true;
-    config.isolated_paths = Some(vec![workspace.clone()]);
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(root, fs::Permissions::from_mode(0o755))?;
+    let config = FilesystemConfig::new(root.join("state"));
     let backend = FilesystemBackend::new(config)?;
     let launch = AgentLaunch {
         command: "/bin/true".into(),
@@ -34,6 +34,8 @@ fn benchmark(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
         cwd: workspace,
         log: root.join("holder.log"),
         instance_id: None,
+        uid: Some(std::env::var("SUDO_UID")?.parse()?),
+        gid: Some(std::env::var("SUDO_GID")?.parse()?),
         env: BTreeMap::new(),
     };
     let iters: u32 = std::env::var("ASCOUT_BENCH_ITERS")

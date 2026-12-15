@@ -420,14 +420,14 @@ impl SpeculativeTree {
             self.runtime_metrics.inference_load.record_failure(&model);
         }
         let io_mounts = ((writes || reads) && action_kind == ActionKind::ToolExecution)
-            .then(|| (self.isolated_mounts.clone(), self.workspace()));
+            .then(|| self.isolated_mounts.clone());
         let branch = self.branch_mut(&branch_id)?;
         branch.progress.pending_hooks.remove(&action_id);
         if let Some(action) = branch.active_actions.get(&action_id) {
             use serde_json::json;
             let progress = &mut branch.progress;
-            if let Some((mounts, workspace)) = &io_mounts {
-                let resolver = metrics::MountResolver::new(mounts, workspace);
+            if let Some(mounts) = &io_mounts {
+                let resolver = metrics::MountResolver::new(mounts);
                 if writes {
                     progress.action_writes.get_or_insert_with(Default::default)
                         .record(&action_id, evidence.as_ref(), &resolver);
