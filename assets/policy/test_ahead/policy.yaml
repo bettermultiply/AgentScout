@@ -32,10 +32,8 @@ rules:
           than a single narrow test case, without running the entire repository suite. Do not edit
           files or run non-verification commands. If verification is not the next step (for example,
           more edits or inspection are needed first), stop immediately without calling any tool.
-    extent:
-      function: extent
-      max_steps: 2
-    effect: effect
+    extent: extent
+    effect: allow
     match:
       function: match
     dispose:

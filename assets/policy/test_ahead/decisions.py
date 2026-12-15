@@ -70,21 +70,12 @@ def extent(
     result_facts: ap.ResultFacts,
     semantic_facts: ap.SemanticFacts,
 ) -> ap.Extent:
+    if result_facts.completed_tools:
+        return ap.Extent.STOP
     if progress.phase is ap.Phase.TOOL_EXECUTION:
         if not is_verification_call(semantic_facts.next_action_name, semantic_facts.arguments):
             return ap.Extent.STOP
-        return ap.Extent.CONTINUE
-    if progress.phase is ap.Phase.MODEL_INFERENCE and result_facts.completed_tools:
-        return ap.Extent.STOP
     return ap.Extent.CONTINUE
-
-
-def effect(effect: ap.EffectAction) -> ap.Effect:
-    if effect.domain:
-        return ap.Effect.deny('external_network')
-    if not is_verification_call(effect.tool, effect.arguments):
-        return ap.Effect.deny('test_ahead_verification_only')
-    return ap.Effect.allow()
 
 
 def match(
