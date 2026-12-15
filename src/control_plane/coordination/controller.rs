@@ -1848,10 +1848,10 @@ impl SpeculationCoordinator {
                 "action_writer_conflicts": action_writer_conflicts,
             });
             if want_writes {
-                entry["action_writes"] = branch.progress.action_writes_json();
+                entry["action_writes"] = branch.progress.action_io_json(true, None);
             }
             if want_reads {
-                entry["action_reads"] = branch.progress.action_reads_json();
+                entry["action_reads"] = branch.progress.action_io_json(false, None);
             }
             let freshness_inputs = want_freshness.then(|| {
                 let inputs = build_freshness_inputs(

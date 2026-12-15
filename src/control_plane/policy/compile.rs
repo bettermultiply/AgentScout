@@ -48,6 +48,13 @@ pub(super) enum Binding {
     Dispose(DisposeBinding),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ActionIoScope {
+    SinceChance,
+    Full,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PythonBinding {
@@ -59,6 +66,8 @@ pub(super) struct PythonBinding {
     pub(super) inputs: Vec<String>,
     #[serde(default)]
     pub(super) history: Option<HistoryInput>,
+    #[serde(default)]
+    pub(super) action_io_scope: Option<ActionIoScope>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,8 +520,6 @@ pub(super) struct Definition {
     #[serde(default)]
     pub(super) runtime: Option<String>,
     #[serde(default)]
-    pub(super) metrics: Vec<PolicyMetric>,
-    #[serde(default)]
     pub(super) ignore_globs: Vec<String>,
     record: Option<RecordGrant>,
     on_task_end: Option<PythonBinding>,
@@ -897,10 +904,6 @@ impl CompiledPolicy {
         }
     }
 
-    pub(crate) fn has_admit_check(&self) -> bool {
-        self.rules.iter().any(|rule| rule.decisions.contains_key(&Decision::AdmitCheck))
-    }
-
     pub(crate) fn dispose_gathers(&self) -> BTreeMap<String, DisposeGather> {
         self.rules
             .iter()
@@ -983,6 +986,12 @@ impl CompiledPolicy {
         self.binding(decision, rule_name).map(Binding::inputs)
     }
 
+    pub(crate) fn action_io_scope(&self, decision: Decision, rule_name: Option<&str>) -> Option<ActionIoScope> {
+        self.binding(decision, rule_name)
+            .and_then(Binding::python)
+            .and_then(|binding| binding.action_io_scope)
+    }
+
     pub(crate) fn active_context_fields(&self, decision: Decision, rule_name: Option<&str>) -> BTreeSet<ContextField> {
         let mut fields: BTreeSet<ContextField> = decision.default_context_fields().iter().copied().collect();
         if let Some(inputs) = self.decision_inputs(decision, rule_name) {
@@ -990,12 +999,6 @@ impl CompiledPolicy {
                 if let Some(field) = ContextField::parse_input(input) {
                     fields.insert(field);
                 }
-            }
-        }
-        for &metric in &self.metrics {
-            let field = ContextField::from_metric(metric);
-            if decision.allows_optional_field(field) {
-                fields.insert(field);
             }
         }
         fields
@@ -1389,21 +1392,7 @@ impl PolicyEngine {
             builtin_files: builtin_sources(),
             runtime: definition.runtime,
             ignore_globs: definition.ignore_globs,
-            metrics: {
-                let mut metrics = definition.metrics;
-                for binding in decisions.values().chain(rules.iter().flat_map(|r| r.decisions.values())) {
-                    for input in binding.inputs() {
-                        let derived = ContextField::parse_input(input)
-                            .map_or(&[][..], ContextField::required_metrics);
-                        for &m in derived {
-                            if !metrics.contains(&m) {
-                                metrics.push(m);
-                            }
-                        }
-                    }
-                }
-                metrics
-            },
+            metrics: Vec::new(),
             decisions,
             rules,
             requires: definition.requires,
@@ -1462,21 +1451,21 @@ impl PolicyEngine {
                     }
                 }
             }
-            for binding in policy.decisions.values().chain(policy.rules.iter().flat_map(|r| r.decisions.values())) {
-                for input in binding.inputs() {
-                    let derived = ContextField::parse_input(input)
-                        .map_or(&[][..], ContextField::required_metrics);
-                    for &m in derived {
-                        if !policy.metrics.contains(&m) {
-                            policy.metrics.push(m);
-                        }
-                    }
-                }
-            }
             Some(worker)
         } else {
             None
         };
+        for binding in policy.decisions.values().chain(policy.rules.iter().flat_map(|r| r.decisions.values())) {
+            for input in binding.inputs() {
+                let derived = ContextField::parse_input(input)
+                    .map_or(&[][..], ContextField::required_metrics);
+                for &m in derived {
+                    if !policy.metrics.contains(&m) {
+                        policy.metrics.push(m);
+                    }
+                }
+            }
+        }
         policy.validate()?;
         policy.digest = policy.content_digest()?;
         *slot = worker.map(|worker| (policy.digest.clone(), Arc::new(worker)));
@@ -1650,7 +1639,7 @@ fn normalize_slot(
         }
         return Ok(Some(Value::Object(map)));
     }
-    let has_py = ["inputs", "history", "policy_config", "defaults", "independent", "outcome"]
+    let has_py = ["inputs", "history", "action_io_scope", "policy_config", "defaults", "independent", "outcome"]
         .iter()
         .any(|key| map.contains_key(*key));
     let requires_py = matches!(decision, Decision::Predict | Decision::Match | Decision::OnTaskEnd);

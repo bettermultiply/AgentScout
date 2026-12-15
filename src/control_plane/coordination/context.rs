@@ -1,11 +1,11 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
 use crate::control_plane::gateway::agent::protocol::{
     ActionKind, ActionStatus, BeforeActionRequest, BranchRole,
 };
-use crate::control_plane::policy::{CompiledPolicy, ContextField, Decision};
+use crate::control_plane::policy::{ActionIoScope, CompiledPolicy, ContextField, Decision};
 use crate::control_plane::speculative_tree::{BranchStatus, SpeculativeTree};
 use crate::protocol::contract::RuntimeCapabilities;
 
@@ -208,7 +208,7 @@ impl ContextBuilder {
                             .or(scope.branch_id)
                             .and_then(|id| scope.tree.branches.get(id))
                     {
-                        ctx.insert(field.as_str().into(), branch.progress.action_writes_json());
+                        ctx.insert(field.as_str().into(), action_io_json(scope, branch, true));
                     }
                 }
                 ContextField::ActionReads => {
@@ -218,7 +218,7 @@ impl ContextBuilder {
                             .or(scope.branch_id)
                             .and_then(|id| scope.tree.branches.get(id))
                     {
-                        ctx.insert(field.as_str().into(), branch.progress.action_reads_json());
+                        ctx.insert(field.as_str().into(), action_io_json(scope, branch, false));
                     }
                 }
                 ContextField::ActionNetAccesses => {
@@ -312,6 +312,27 @@ impl ContextBuilder {
         }
         ctx
     }
+}
+
+fn action_io_json(
+    scope: &ContextScope<'_>,
+    branch: &crate::control_plane::speculative_tree::BranchRecord,
+    writes: bool,
+) -> Value {
+    if scope.policy.action_io_scope(scope.decision, scope.rule_name) != Some(ActionIoScope::SinceChance)
+        || scope.candidate_id.is_some()
+        || branch.role == BranchRole::Candidate
+    {
+        return branch.progress.action_io_json(writes, None);
+    }
+    let cutoff = scope
+        .chance_id
+        .and_then(|id| scope.tree.chances.get(id))
+        .and_then(|c| branch.action_facts.get(&c.operation_id).map(|f| f.timestamp_ms).or(c.speculation_started_at_ms));
+    let action_ids: HashSet<&str> = cutoff
+        .map(|t| branch.action_facts.values().filter(|f| f.timestamp_ms >= t).map(|f| f.action_id.as_str()).collect())
+        .unwrap_or_default();
+    branch.progress.action_io_json(writes, Some(&action_ids))
 }
 
 pub(super) fn task_end(tree: &SpeculativeTree, policy: &CompiledPolicy, started: u64, prompt: String, outcome: &str, reason: Option<&str>) -> Value {

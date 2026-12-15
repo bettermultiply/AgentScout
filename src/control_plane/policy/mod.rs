@@ -7,7 +7,7 @@ mod record;
 mod validation;
 mod worker;
 
-pub(crate) use compile::{DisposeGather, EffectMode, ExactMatch, Launch, LaunchMode, ToolEffectRules, path_matches_any_glob};
+pub(crate) use compile::{ActionIoScope, DisposeGather, EffectMode, ExactMatch, Launch, LaunchMode, ToolEffectRules, path_matches_any_glob};
 pub use compile::{CompiledPolicy, PolicyMetric, PolicyModelGrant, PolicyRecord};
 pub use decision::{ContextField, Decision};
 pub use engine::{ModelCapability, PolicyEngine};

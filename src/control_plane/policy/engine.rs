@@ -75,7 +75,7 @@ impl PolicyEngine {
     ) -> io::Result<Value> {
         let binding = policy.binding(decision, rule_name)
             .ok_or_else(|| invalid(format!("missing Policy Decision {}", decision.route(rule_name))))?;
-        validate_data(decision, binding, &policy.metrics, data)?;
+        validate_data(decision, binding, data)?;
         if let Some(result) = declarative_decision(binding, data) {
             return Ok(result);
         }
