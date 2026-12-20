@@ -22,7 +22,7 @@ export function SpeculationPanelHeader({
   return (
     <header className="panel-header">
       <div className="panel-header-title">
-        <span className="panel-kicker">SPECULATION TREE</span>
+        <span className="panel-kicker">投机树</span>
         {nodeCountText ? <span className="panel-node-count">{nodeCountText}</span> : null}
       </div>
 

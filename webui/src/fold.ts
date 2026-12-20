@@ -402,16 +402,6 @@ export function authorityPath(task: TaskState | null): Set<string> {
   return path
 }
 
-export function authorityWindows(task: TaskState | null): BranchState[] {
-  if (!task) return []
-  const ids = task.authorityHistory.length
-    ? task.authorityHistory
-    : task.branchOrder.filter((id) => task.branches[id]?.role === 'authority')
-  return ids
-    .map((id) => task.branches[id])
-    .filter((branch): branch is BranchState => Boolean(branch))
-}
-
 export function isSalvageAccepted(chance: ChanceState): boolean {
   return (
     typeof chance.stage === 'object' &&
