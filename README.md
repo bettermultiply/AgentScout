@@ -66,12 +66,12 @@ ascout --resume <run-id> --runtime-endpoint unix:///run/ascout/runtime.sock
 
 ```sh
 # 独立编译与求值 Policy
-cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/opencode/policy.json
+cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/policy.json
 printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
-  | cargo run --example policy -- evaluate /tmp/opencode/policy.json model_explore/extent -
+  | cargo run --example policy -- evaluate /tmp/policy.json model_explore/extent -
 
 # 从已有运行读取模型输出进行系统外回放（不调用真实模型）
-node tools/replay/run.ts /path/to/source-run ../pi --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
+node tools/replay/run.ts /path/to/source-run ../pi --policy coding --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
 ```
 
 详见 [回放工具](tools/replay/README.md)、[OpenTelemetry 追踪](docs/usage/tracing.md) 与 [NLE 试用指南](docs/usage/try-speculation.md)。

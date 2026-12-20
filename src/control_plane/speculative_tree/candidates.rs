@@ -2,7 +2,8 @@
 use super::*;
 use serde_json::json;
 impl SpeculativeTree {
-    pub fn start_candidate(
+    #[cfg(test)]
+    pub(crate) fn start_candidate(
         &mut self,
         chance_id: &str,
         prediction: Value,

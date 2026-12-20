@@ -149,8 +149,6 @@ def specagent_predict(
         )
     ):
         settings = _candidate_overrides(policy_config, 'baseline_')
-        if settings is None:
-            settings = _candidate_overrides(policy_config, '')
         if settings is not None:
             proposals.append(ap.Proposal(
                 model=settings.get('model'),
@@ -332,7 +330,7 @@ def specagent_dispose(
                 raw[cand.branch_id] = ap.Salvage(results=results) if results else ap.Discard()
             continue
 
-        model = cand.proposal.model or (cand.proposal.payload.get('model') if isinstance(cand.proposal.payload, Mapping) else None)
+        model = cand.proposal.model
         authority_model = authority_outcome.get('model') if isinstance(authority_outcome, Mapping) else None
         fast = model != authority_model if model else bool((provenance.get('extra') or {}).get('uses_candidate_model'))
         if (

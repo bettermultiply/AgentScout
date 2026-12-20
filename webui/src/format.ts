@@ -1,9 +1,5 @@
 const numberFormat = new Intl.NumberFormat('zh-CN')
 
-export function formatCount(value: number): string {
-  return numberFormat.format(value)
-}
-
 export function formatTokens(value: number): string {
   return numberFormat.format(Math.round(value))
 }
@@ -38,7 +34,7 @@ export function formatSignedDuration(ms: number): string {
   return `${ms >= 0 ? '+' : '−'}${text}`
 }
 
-export function formatMoney(value: number, currency: string): string {
+function formatMoney(value: number, currency: string): string {
   if (!currency || currency === '未上报') {
     return `${value.toLocaleString('en-US', { maximumFractionDigits: 4 })}（币种未上报）`
   }

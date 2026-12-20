@@ -93,8 +93,6 @@ pub enum ActionStatus {
 pub struct AdapterCapabilities {
     #[serde(rename = "preExecutionInterception")]
     pub pre_execution_interception: bool,
-    #[serde(rename = "localDecisionEvaluation")]
-    pub local_decision_evaluation: bool,
     #[serde(rename = "modelInferencePreExecutionInterception")]
     pub model_inference_pre_execution_interception: bool,
     #[serde(rename = "subagentPreExecutionInterception")]

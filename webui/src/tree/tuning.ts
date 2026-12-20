@@ -19,9 +19,9 @@ const EXTRA_DEFAULTS = {
   startLeadRatio: .5,
 }
 type ExtraTuning = typeof EXTRA_DEFAULTS
-export interface TuneField { key: keyof TreeTuning; label: string; min: number; max: number; step: number; scale?: number; group: string; mode?: boolean; visibleWhen?: { key: keyof TreeTuning; value: number } }
+interface TuneField { key: keyof TreeTuning; label: string; min: number; max: number; step: number; scale?: number; group: string; mode?: boolean; visibleWhen?: { key: keyof TreeTuning; value: number } }
 const field = (key: keyof ExtraTuning, label: string, min: number, max: number, step: number, group: string, scale?: number): TuneField => ({ key, label, min, max, step, group, scale })
-export const EXTRA_FIELDS: TuneField[] = [
+const EXTRA_FIELDS: TuneField[] = [
   field('childAngleMin', '子枝夹角下限（°）', 5, 90, 1, '树枝'),
   field('childAngleMax', '子枝夹角上限（°）', 5, 90, 1, '树枝'),
   field('startLeadRatio', '起点提前量 / 本枝根宽', 0, 3, .05, '树枝'),
@@ -74,7 +74,7 @@ export const TUNE_FIELDS: TuneField[] = [
   ...EXTRA_FIELDS,
 ]
 
-export function stableRandom(value: string): number {
+function stableRandom(value: string): number {
   let h = 2166136261
   for (let i = 0; i < value.length; i++) h = Math.imul(h ^ value.charCodeAt(i), 16777619)
   return (h >>> 0) / 4294967296
@@ -119,7 +119,7 @@ export const DEFAULT_TUNING: TreeTuning = {
 
 type TuningRange = [min: number, max: number]
 
-export const TUNING_RANGES = Object.fromEntries(TUNE_FIELDS.map(f =>
+const TUNING_RANGES = Object.fromEntries(TUNE_FIELDS.map(f =>
   [f.key, [f.min * (f.scale ?? 1), f.max * (f.scale ?? 1)]],
 )) as Record<keyof TreeTuning, TuningRange>
 

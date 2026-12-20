@@ -62,16 +62,16 @@ Barrier 必须登记或排空在飞操作；资源或策略条件只能支持少
 
 在 speculation window 内，control plane 协调 parent 真实操作（若按策略发起）、验证依据（真实 outcome 或 validator 判断）就绪、candidate 推进与 `resolve`。Parent 可在等待期间挂起或继续；Parent 执行意外丢失时，children 不会自动成为 winner，无法确认生命周期可控时系统 fail closed 并停止相关受管活动。
 
-### 4.3 Commit
+### 4.3 父边界静止就绪（Boundary-Anchored Readiness）
 
-control plane 可将完整候选子树（允许含活跃 descendants）标记为达到提交条件；若验证依据（真实 outcome 或 validator 判断）尚未就绪，则进入 conditional commit，未验证 Proposal 作为 `obligation` 随子树保留，确认前不得向不携带该假设的上下文提交。
+候选分支在推进至 `extent_reached`、`effect_gate` 或自身执行完成时仅停留在受控暂停或待决终态，不存在脱离父边界确认的提前提交（也不保留跨上下文传播的未验证 `obligation`）；只要父分支仍有在飞动作或未达动作边界，控制面绝不抢跑结算。
 
-### 4.4 resolve
+### 4.4 resolve（`match` → `dispose`）
 
-`resolve` 依据父分支真实结果返回或独立 validator 直接裁决（含跳过原真实调用的路径）验证 Proposal、落实裁决并传播依赖变化：
-1. 进入 `Promoting` 后关闭相关分支的新调用和写入准入，暂停目标环境，等待候选在飞调用与受管写者收敛；
-2. Runtime 确认移交后，才允许胜者或原父分支继续；
-3. 依赖真实结果比对时，Proposal 须声明 compatibility 条件（exact payload、基于受保证字段的 predicate 或受控映射）；无真实结果返回、仅由 validator 裁决时，按 validator 的可接受性标准判定。未通过验证（不兼容或不可接受）时导向 discard 或重执行，AScout 不修补基于错误具体值完成的计算。
+父分支静止于动作边界后，`resolve` 按同一父分支汇聚待决候选，依次执行二值兼容审计与单调处置：
+1. 由规则绑定的 `match` Decision（内存 `exact` 匹配或自定义函数，Proposal 自身不携带兼容性谓词）独立产出二值裁决 `compatible | incompatible` 并界定允许移交的资产上限（`salvageable_results` 与 `reusable_tools`），再交由规则及可选全局 `dispose` 决策具体意图（`Promote` / `Salvage` / `Yield` / `Wait` / `Discard`）；未通过验证时导向部分回收或淘汰，AScout 不修补基于错误具体值完成的计算；
+2. 进入 `Promoting` 后关闭相关分支的新调用和写入准入，暂停目标环境，等待候选在飞调用与受管写者收敛；
+3. Runtime 确认环境或部分资产移交后，才允许胜者或原父分支继续推进。
 
 ### 4.5 Accept 与 winner continuation
 
@@ -141,6 +141,6 @@ Instrumentation 识别并规范化动作执行边界，在真实操作完成后�
 
 - [架构](../architecture.md)：三侧责任边界与模块结构
 - [心智模型](../mental-model.md)：全局定位与跨领域设计不变量
-- [效果管理设计](effect-management.md)：shared/external operation 与 obligation
+- [效果管理设计](effect-management.md)：文件与网络域外部效果门控、模拟与释放
 - [Instrumentation 设计](agent-integration.md)：接入组件与历史父链整理
 - [设计决策](decisions.md)：Branch 生命周期关键取舍速查

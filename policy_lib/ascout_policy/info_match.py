@@ -762,14 +762,6 @@ def match_cumulative_info(candidate_actions, authority_calls):
     return _match_info(*_cumulative_sets(candidate_actions, authority_calls))
 
 
-def directional_overlap(candidate_actions, authority_calls):
-    candidate, authority = _cumulative_sets(candidate_actions, authority_calls)
-    if not candidate.pure_readonly or not authority.pure_readonly:
-        return 0.0
-    strict = _coverage(*_aligned_info(candidate, authority))
-    aligned = _coverage(*_aligned_info(candidate, authority, include_upstream=True), directional=True)
-    return float(max(_coverage_ratio(strict), _coverage_ratio(aligned)))
-
 
 def _normalized_calls(calls, info):
     try:

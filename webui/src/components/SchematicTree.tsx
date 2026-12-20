@@ -18,7 +18,7 @@ import { groupBranchCalls, type CallGroup } from '../tree/calls'
 
 type SemanticStatus = 'committed' | 'salvaged' | 'speculative' | 'denied' | 'pruned'
 
-export interface AdoptionRef {
+interface AdoptionRef {
   chanceId: string
   fromBranchId: string
   toolName: string

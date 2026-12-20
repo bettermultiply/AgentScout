@@ -17,10 +17,9 @@ import type {
   SettlementEvent,
 } from './types'
 
-export type SpeculationReason = 'tool' | 'model' | 'other'
-export type BranchCallEvent = Extract<BranchObservationEvent, { event: 'model_usage' | 'tool_finished' }>
+type BranchCallEvent = Extract<BranchObservationEvent, { event: 'model_usage' | 'tool_finished' }>
 
-export interface EnvironmentState {
+interface EnvironmentState {
   state: RuntimeExecutionState
   independentInstance: boolean | null
   parentEnvironment: string | null
@@ -29,7 +28,7 @@ export interface EnvironmentState {
   timestampMs: number
 }
 
-export interface EnvironmentCleanState {
+interface EnvironmentCleanState {
   succeeded: boolean
   reason: string | null
   sequence: number
@@ -451,7 +450,7 @@ export function latestModel(branch: BranchState): string | null {
   return branch.modelUsages.at(-1)?.model ?? null
 }
 
-export function blockedReasonLabel(reason: BlockedReason): string {
+function blockedReasonLabel(reason: BlockedReason): string {
   switch (reason) {
     case 'extent_reached':
       return '达到 extent'
@@ -503,7 +502,7 @@ export function chanceStageLabel(stage: ChanceStage): string {
   }
 }
 
-export function discardedReasonLabel(reason: DiscardedReason): string {
+function discardedReasonLabel(reason: DiscardedReason): string {
   switch (reason) {
     case 'match_rejected':
       return '匹配失败'

@@ -1,10 +1,10 @@
 import type { BranchState } from '../fold'
 import type { ActionStatus, ModelUsageEvent, ToolFinishedEvent } from '../types'
 
-export type CallKind = 'tool' | 'model'
-export type LeafTone = 'success' | 'danger' | 'cancelled' | 'timeout'
-export type BranchTone = 'authority' | 'authority-finished' | 'candidate' | 'aborted'
-export type CallEvent = ToolFinishedEvent | ModelUsageEvent
+type CallKind = 'tool' | 'model'
+type LeafTone = 'success' | 'danger' | 'cancelled' | 'timeout'
+type BranchTone = 'authority' | 'authority-finished' | 'candidate' | 'aborted'
+type CallEvent = ToolFinishedEvent | ModelUsageEvent
 
 export interface CallGroup {
   id: string

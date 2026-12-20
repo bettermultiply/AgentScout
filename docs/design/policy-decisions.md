@@ -21,7 +21,7 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 
 ### 2.1 `admit` — 待选准入与延迟分叉触发
 
-静态过滤按 `include.some(match) && !exclude.some(match)`（支持 `kind`、`name`/`names`、`max_depth`）筛选后，可选经自定义 `admit.check` 进一步判定：
+静态过滤按 `include.some(match) && !exclude.some(match)`（支持 `kind`、`name`/`names`、`max_depth`）筛选后，可选经 `admit` 下直接声明的自定义函数（`function` / `inputs` / `policy_config`）进一步判定：
 - **在途推理复查**：对运行中的模型推理可返回 `recheck_after_ms` 非阻塞续约复查；首次准入后不再续约，迟到结果自动丢弃。
 - **语句级延迟分叉（Bash `fork_trigger`）**：放行 Bash 时可指定目标语句的 UTF-8 字节偏移 `statement_offset`。一次调用仍为单个 Action，Runtime 仅在支持的前台简单语句序列实际抵达该语句、目标程序启动前且 cgroup 确认写入者静止后才创建一致快照并生成 Chance（不注入额外环境变量或文件描述符；未知语法、跳过语句或无法确认静止时退化为普通执行）。延迟分叉候选若要 `Promote`，权威自快照起的后段写集必须完整且为空；凡依赖读写证据的复用遇到证据缺失或冲突一律拒绝。
 
@@ -33,7 +33,7 @@ Policy Decision 是策略针对投机执行作出的九类可替换选择，定�
 
 产出非空 `Proposal` 批次，或显式 `abstain`（使 Chance 以 `Discarded(NotSelected)` 收尾；非弃权返回空列表记为 `policy_error`）：
 - 携带 `payload` 时，候选将其作为假定输出跳过原动作；省略 `payload` 时使用候选模型/思考强度/`candidate_guidance` 自行推理（`Promote` 后自动恢复权威模型配置并剥离 `candidate_guidance`）。
-- `environment_base` 默认 `"parent"`（从父分支分叉点派生），设为 `"initial"` 时从任务初始工作区派生（物理上是否允许 `Promote` 或移交文件受环境派生关系与冲突规则约束）。
+- `base_chance_id` 省略时默认从父分支当前分叉点派生，设为 `"initial"` 时从任务初始工作区派生（物理上是否允许 `Promote` 或移交文件受环境派生关系与冲突规则约束）。
 
 ### 2.4 `launch` — 真实调用放行时机
 
