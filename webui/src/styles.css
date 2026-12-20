@@ -719,64 +719,6 @@ select, input {
   background: var(--surface);
 }
 
-.window-identity {
-  margin-left: auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-  min-width: 0;
-}
-
-.badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.badge {
-  display: inline-flex;
-  align-items: center;
-  border-radius: 999px;
-  padding: 1px 8px;
-  font-size: 10.5px;
-  font-weight: 600;
-  line-height: 1.65;
-  border: 1px solid transparent;
-  white-space: nowrap;
-}
-
-.badge-role-authority {
-  background: var(--tree-authority);
-  color: var(--surface);
-}
-
-.badge-role-candidate {
-  border-color: var(--accent);
-  color: var(--accent-strong);
-  background: transparent;
-}
-
-.badge-status-running, .badge-status-finished, .badge-status-promoting {
-  background: var(--accent-soft);
-  color: var(--accent-strong);
-}
-
-.badge-status-blocked {
-  background: var(--warning-soft);
-  color: var(--warning);
-}
-
-.badge-status-promoted {
-  background: var(--success-soft);
-  color: var(--success);
-}
-
-.badge-status-discarded {
-  background: var(--surface-sunken);
-  color: var(--muted);
-}
-
 .notice {
   flex: none;
   display: flex;
@@ -2060,9 +2002,6 @@ select, input {
   .window-bar {
       gap: 8px 12px;
     }
-  .window-identity {
-      margin-left: 0;
-    }
   .field select {
       min-width: 160px;
       max-width: 68vw;
@@ -2111,15 +2050,21 @@ select, input {
 .agent-commands {
   display: flex;
   flex-direction: column;
-  max-height: 180px;
-  overflow: auto;
-  gap: 3px;
+  overflow: hidden;
   padding: 4px;
   margin-bottom: 8px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-raised);
   box-shadow: var(--shadow-sm);
+}
+
+.agent-commands-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 156px;
+  overflow-y: auto;
 }
 
 .agent-commands button {
@@ -3010,12 +2955,12 @@ code, pre {
 .inspector-kv-v {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 2px 6px;
   color: var(--text-primary);
   min-width: 0;
-  white-space: nowrap;
   overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .inspector-kv-sub {
@@ -3151,35 +3096,6 @@ code, pre {
 }
 
 /* === Runtime UX enhancements === */
-
-.thinking-presets {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
-}
-
-.thinking-preset-btn {
-  padding: 5px 6px;
-  border-radius: 3px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text-secondary);
-  font-family: var(--font-mono);
-  font-size: 11px;
-  text-align: center;
-}
-
-.thinking-preset-btn:hover:not(:disabled) {
-  border-color: var(--border-strong);
-  color: var(--text-primary);
-}
-
-.thinking-preset-btn.active {
-  border-color: var(--accent);
-  background: var(--accent-soft);
-  color: var(--accent-strong);
-  font-weight: 600;
-}
 
 .popover-hint {
   font-size: 11px;

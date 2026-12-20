@@ -22,15 +22,6 @@ import { useAuthorityConversation } from '../useAuthorityConversation'
 import { ConversationView } from './ConversationView'
 import { AgentPrompt } from './AgentPrompt'
 
-const THINKING_LEVELS = [
-  { value: '', label: '默认' },
-  { value: 'off', label: '关闭' },
-  { value: 'minimal', label: '极简' },
-  { value: 'low', label: '低' },
-  { value: 'medium', label: '中' },
-  { value: 'high', label: '高' },
-] as const
-
 function connectionLabel(connection: string): string {
   switch (connection) {
     case 'idle':
@@ -122,16 +113,17 @@ export function ChatPane() {
 
   const [prompt, setPrompt] = useState('')
   const [model, setModel] = useState('')
-  const [thinking, setThinking] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [busy, setBusy] = useState(false)
   const [confirmOverwrite, setConfirmOverwrite] = useState(false)
   const [commandIndex, setCommandIndex] = useState(0)
+  const [dismissedCommandPrompt, setDismissedCommandPrompt] = useState<string | null>(null)
   const [requestError, setRequestError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [pendingMessages, setPendingMessages] = useState<ConversationMessage[]>([])
   const textarea = useRef<HTMLTextAreaElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
+  const commandListRef = useRef<HTMLDivElement>(null)
 
   const connected = connection === 'open'
   const isDormant = !activeRunLive && connection === 'dormant'
@@ -145,9 +137,14 @@ export function ChatPane() {
   )
   const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
   const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
-  const canOverwriteAll = conflicts.every((conflict) => conflict.overwritable)
+  const canOverwriteAll =
+    conflicts.length > 0 && conflicts.every((conflict) => conflict.overwritable)
+  const conflictSignature = useMemo(
+    () => conflicts.map((c) => `${c.path}\0${c.reason}\0${c.overwritable}`).join('\n'),
+    [conflicts],
+  )
   const activeModel = current?.modelUsages.at(-1)?.model ?? null
-  const effectiveModel = model.trim() || activeModel || ''
+  const trimmedModel = model.trim()
   const pendingAction = current?.latestAction
   const lastActionStarted = current?.lastActionStarted
   const elapsedSeconds = lastActionStarted
@@ -156,8 +153,13 @@ export function ChatPane() {
   const lastModelOutcome = current?.lastModelFinished ?? null
 
   const savedTimeText = useMemo(() => {
-    if (runStats.time.measured !== null && runStats.time.measured > 0) {
-      return `省时 ${formatDuration(runStats.time.measured)}`
+    if (runStats.time.measured !== null) {
+      if (runStats.time.measured > 0) {
+        return `省时 ${formatDuration(runStats.time.measured)}`
+      }
+      if (runStats.time.measured < 0) {
+        return null
+      }
     }
     if (runStats.time.estimated !== null && runStats.time.estimated > 0) {
       return `省时 ~${formatDuration(runStats.time.estimated)}`
@@ -177,11 +179,14 @@ export function ChatPane() {
     setPendingMessages([])
     setRequestError(null)
     setConfirmOverwrite(false)
+    setModel('')
+    setSettingsOpen(false)
+    setDismissedCommandPrompt(null)
   }, [activeRunId])
 
   useEffect(() => {
     setConfirmOverwrite(false)
-  }, [conflicts.length])
+  }, [conflictSignature])
 
   useEffect(() => {
     if (!running || (!pendingAction && !lastActionStarted)) return
@@ -191,24 +196,25 @@ export function ChatPane() {
 
   useEffect(() => {
     if (!settingsOpen) return
-    if (!model.trim() && activeModel) {
-      setModel(activeModel)
-    }
     const onPointerDown = (event: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
         setSettingsOpen(false)
       }
     }
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setSettingsOpen(false)
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopImmediatePropagation()
+        setSettingsOpen(false)
+      }
     }
     document.addEventListener('mousedown', onPointerDown)
-    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keydown', onKeyDown, true)
     return () => {
       document.removeEventListener('mousedown', onPointerDown)
-      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [settingsOpen, activeModel, model])
+  }, [settingsOpen])
 
   useEffect(() => {
     const el = textarea.current
@@ -272,21 +278,47 @@ export function ChatPane() {
   }, [requestError])
 
   const matchedCommands = useMemo(() => {
-    if (!activeRunLive || !isCurrent || !prompt.startsWith('/') || prompt.includes(' ') || !agentCommands) {
+    if (
+      !activeRunLive ||
+      !isCurrent ||
+      !prompt.startsWith('/') ||
+      /\s/.test(prompt) ||
+      prompt === dismissedCommandPrompt ||
+      !agentCommands
+    ) {
       return []
     }
     return agentCommands.commands.filter((command) =>
       `/${command.name}`.startsWith(prompt),
     )
-  }, [activeRunLive, isCurrent, prompt, agentCommands])
+  }, [activeRunLive, isCurrent, prompt, dismissedCommandPrompt, agentCommands])
 
   useEffect(() => {
     setCommandIndex(0)
   }, [matchedCommands.length, prompt])
 
+  useEffect(() => {
+    if (matchedCommands.length === 0) return
+    const activeOption = commandListRef.current?.querySelector<HTMLElement>(
+      '[data-command-active="true"]',
+    )
+    activeOption?.scrollIntoView({ block: 'nearest' })
+  }, [commandIndex, matchedCommands.length])
+
   function fillCommand(name: string) {
+    setDismissedCommandPrompt(null)
     setPrompt(`/${name} `)
     textarea.current?.focus()
+  }
+
+  function toggleSettings() {
+    setSettingsOpen((open) => {
+      const next = !open
+      if (next && !model.trim() && activeModel) {
+        setModel(activeModel)
+      }
+      return next
+    })
   }
 
   async function submit(text = prompt) {
@@ -338,13 +370,12 @@ export function ChatPane() {
   }
 
   async function applyModelSwitch() {
-    if (!activeRunId || !connected || running || !effectiveModel) return
+    if (!activeRunId || !connected || running || !trimmedModel) return
     setRequestError(null)
     try {
       await sendRunRequest(activeRunId, {
         action: 'model',
-        model: effectiveModel,
-        ...(thinking ? { thinking } : {}),
+        model: trimmedModel,
       })
       setSettingsOpen(false)
     } catch (failure) {
@@ -423,7 +454,7 @@ export function ChatPane() {
                 type="button"
                 className={`header-pill${settingsOpen ? ' active' : ''}`}
                 aria-expanded={settingsOpen}
-                onClick={() => setSettingsOpen((open) => !open)}
+                onClick={toggleSettings}
                 title={activeModel ? `当前模型：${activeModel}` : '模型与运行设置'}
               >
                 <SlidersHorizontal size={12} />
@@ -448,28 +479,13 @@ export function ChatPane() {
                         onChange={(event) => setModel(event.target.value)}
                       />
                     </label>
-                    <div className="popover-field">
-                      <span>思考深度</span>
-                      <div className="thinking-presets" role="group" aria-label="思考深度">
-                        {THINKING_LEVELS.map((level) => (
-                          <button
-                            key={level.value || 'default'}
-                            type="button"
-                            className={`thinking-preset-btn${thinking === level.value ? ' active' : ''}`}
-                            onClick={() => setThinking(level.value)}
-                          >
-                            {level.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
                     {running ? (
                       <div className="popover-hint">任务执行中，等待空闲后可切换模型</div>
                     ) : null}
                     <button
                       type="button"
                       className="popover-primary-btn"
-                      disabled={!connected || running || !effectiveModel}
+                      disabled={!connected || running || !trimmedModel}
                       onClick={() => void applyModelSwitch()}
                     >
                       应用
@@ -694,23 +710,31 @@ export function ChatPane() {
           ) : null}
 
           {matchedCommands.length > 0 ? (
-            <div className="agent-commands" role="listbox" aria-label="可用斜杠命令">
-              <div className="agent-commands-hint">↑↓ 选择 · Tab 补全 · Enter 发送</div>
-              {matchedCommands.map((command, index) => (
-                <button
-                  key={`${command.source}:${command.name}`}
-                  type="button"
-                  role="option"
-                  aria-selected={index === commandIndex}
-                  className={index === commandIndex ? 'active' : undefined}
-                  disabled={!canSend}
-                  onMouseEnter={() => setCommandIndex(index)}
-                  onClick={() => fillCommand(command.name)}
-                >
-                  <code>/{command.name}</code>
-                  {command.description ? <span>{command.description}</span> : null}
-                </button>
-              ))}
+            <div className="agent-commands">
+              <div className="agent-commands-hint">↑↓ 选择 · Tab 补全 · Enter 发送 · Esc 关闭</div>
+              <div
+                className="agent-commands-list"
+                ref={commandListRef}
+                role="listbox"
+                aria-label="可用斜杠命令"
+              >
+                {matchedCommands.map((command, index) => (
+                  <button
+                    key={`${command.source}:${command.name}`}
+                    type="button"
+                    role="option"
+                    aria-selected={index === commandIndex}
+                    data-command-active={index === commandIndex ? 'true' : undefined}
+                    className={index === commandIndex ? 'active' : undefined}
+                    disabled={!canSend}
+                    onMouseEnter={() => setCommandIndex(index)}
+                    onClick={() => fillCommand(command.name)}
+                  >
+                    <code>/{command.name}</code>
+                    {command.description ? <span>{command.description}</span> : null}
+                  </button>
+                ))}
+              </div>
             </div>
           ) : null}
 
@@ -739,7 +763,10 @@ export function ChatPane() {
                     : '输入消息或引导当前执行…'
               }
               aria-label="消息"
-              onChange={(event) => setPrompt(event.target.value)}
+              onChange={(event) => {
+                setDismissedCommandPrompt(null)
+                setPrompt(event.target.value)
+              }}
               onKeyDown={(event) => {
                 if (matchedCommands.length > 0 && !event.nativeEvent.isComposing) {
                   if (event.key === 'ArrowDown') {
@@ -752,6 +779,12 @@ export function ChatPane() {
                     setCommandIndex((idx) => (idx - 1 + matchedCommands.length) % matchedCommands.length)
                     return
                   }
+                  if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    setDismissedCommandPrompt(prompt)
+                    return
+                  }
                   if (event.key === 'Tab') {
                     event.preventDefault()
                     const chosen = matchedCommands[commandIndex] ?? matchedCommands[0]
@@ -760,9 +793,9 @@ export function ChatPane() {
                   }
                   if (event.key === 'Enter' && !event.shiftKey) {
                     const chosen = matchedCommands[commandIndex] ?? matchedCommands[0]
-                    if (chosen && prompt.trim() !== `/${chosen.name}`) {
+                    if (chosen) {
                       event.preventDefault()
-                      fillCommand(chosen.name)
+                      void submit(`/${chosen.name}`)
                       return
                     }
                   }

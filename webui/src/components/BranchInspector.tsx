@@ -148,15 +148,18 @@ export function BranchInspector({
               <span className="inspector-kv-sub">{formatTokens(runStats.tokens.value)} tok</span>
             ) : null}
             {hasMoneyDelta && primaryMoney ? (
-              primaryMoney.measured !== null ? (
-                <span className={primaryMoney.measured >= 0 ? 'val-positive' : 'val-negative'} title="投机精确成本变化">
-                  ({formatSignedMoney(primaryMoney.measured, primaryMoney.currency)})
-                </span>
-              ) : primaryMoney.estimated !== null ? (
-                <span className={primaryMoney.estimated >= 0 ? 'val-positive' : 'val-negative'} title="投机估计成本变化">
-                  (~{formatSignedMoney(primaryMoney.estimated, primaryMoney.currency)})
-                </span>
-              ) : null
+              <>
+                {primaryMoney.measured !== null ? (
+                  <span className={primaryMoney.measured >= 0 ? 'val-positive' : 'val-negative'} title="投机精确成本变化">
+                    ({formatSignedMoney(primaryMoney.measured, primaryMoney.currency)})
+                  </span>
+                ) : null}
+                {primaryMoney.estimated !== null ? (
+                  <span className={primaryMoney.estimated >= 0 ? 'val-positive' : 'val-negative'} title="投机估计成本变化">
+                    (~{formatSignedMoney(primaryMoney.estimated, primaryMoney.currency)})
+                  </span>
+                ) : null}
+              </>
             ) : null}
           </span>
         </div>
