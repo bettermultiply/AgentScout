@@ -32,7 +32,7 @@ curl -fsSL https://raw.githubusercontent.com/bettermultiply/AgentScout/main/scri
 ```sh
 ascout doctor          # 检查 Runtime 服务、依赖、Pi 与认证状态
 ascout                 # 启动前台 TUI（自动连接默认 /run/ascout/runtime.sock）
-ascout --web --open    # 启动并自动打开浏览器 WebUI（默认 127.0.0.1:8080，冲突自动顺延端口）
+ascout --web           # 启动并自动打开浏览器 WebUI（默认 127.0.0.1:8080，冲突自动顺延端口）
 ascout runs            # 查看历史运行
 ascout --resume <id>   # 恢复指定历史运行
 ```

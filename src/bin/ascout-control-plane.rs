@@ -29,8 +29,8 @@ const HELP: &str = "\
 Usage: ascout [options]
        ascout <command>
 
-Start AScout in the terminal UI (TUI) by default, or pass --web / --open for
-the browser UI. Connects to the local runtime service automatically when
+Start AScout in the terminal UI (TUI) by default, or pass --web to launch and
+open the browser UI. Connects to the local runtime service automatically when
 /run/ascout/runtime.sock is available.
 
 Commands:
@@ -39,8 +39,7 @@ Commands:
   uninstall [--purge]       Uninstall AScout (add --purge to also remove config and runs)
 
 Common options:
-  --web [<address>]         Start the browser UI (default: 127.0.0.1:8080, auto-shifts if busy)
-  --open                    Start and automatically open the browser UI (implies --web)
+  --web [<address>]         Start and open the browser UI (default: 127.0.0.1:8080, auto-shifts if busy)
   --cwd <dir>               Set the workspace directory (default: current directory)
   --model <provider/model>  Select the Agent model
   --thinking <level>        Set the Pi thinking level
@@ -66,15 +65,6 @@ Options:
   --purge     Also remove ~/.config/ascout, logs, runs, and isolated Pi state
   -h, --help  Show this help and exit
 ";
-
-fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
-    if let Some(index) = args.iter().position(|arg| arg == name) {
-        args.remove(index);
-        true
-    } else {
-        false
-    }
-}
 
 fn take_option(
     args: &mut Vec<String>,
@@ -153,7 +143,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let requested_agent = take_option(&mut args, "--agent", false)?;
     let model = take_option(&mut args, "--model", false)?;
     let thinking = take_option(&mut args, "--thinking", false)?;
-    let open_browser = take_flag(&mut args, "--open");
     let web_value = take_option(&mut args, "--web", true)?;
     let explicit_models = take_option(&mut args, "--models", false)?
         .map(|value| {
@@ -268,7 +257,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace.clone(),
     )?;
     let web_address = web_value
-        .or_else(|| open_browser.then(String::new))
         .map(|value| {
             if value.is_empty() {
                 config.web_address.clone()
@@ -293,7 +281,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             system_log: system_log.clone(),
             adapter_override: config.runtime_adapter,
         };
-        web::run(&address, open_browser, template, run_id, run_lock, prepared)
+        web::run(&address, template, run_id, run_lock, prepared)
     } else {
         let _run_lock = run_lock;
         foreground::run(
