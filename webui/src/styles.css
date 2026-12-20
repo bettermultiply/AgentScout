@@ -3149,3 +3149,211 @@ code, pre {
       display: none !important;
     }
 }
+
+/* === Runtime UX enhancements === */
+
+.thinking-presets {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.thinking-preset-btn {
+  padding: 5px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  text-align: center;
+}
+
+.thinking-preset-btn:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.thinking-preset-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.popover-hint {
+  font-size: 11px;
+  color: var(--warning);
+  background: var(--warning-soft);
+  padding: 5px 8px;
+  border-radius: 3px;
+}
+
+.spec-status-pill {
+  color: var(--state-committed);
+  border-color: color-mix(in srgb, var(--state-committed) 35%, var(--border-hairline));
+  background: color-mix(in srgb, var(--state-committed) 10%, transparent);
+}
+
+.spec-status-pill.spec-status-live {
+  color: var(--state-speculative);
+  border-color: color-mix(in srgb, var(--state-speculative) 40%, var(--border-hairline));
+  background: color-mix(in srgb, var(--state-speculative) 10%, transparent);
+}
+
+.conflict-card {
+  flex: none;
+  margin: 10px 18px 0;
+  padding: 12px 14px;
+  border: 1px solid color-mix(in srgb, var(--warning) 55%, var(--border));
+  border-left: 3px solid var(--warning);
+  border-radius: 6px;
+  background: var(--warning-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.conflict-header {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.conflict-icon {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warning);
+}
+
+.conflict-heading {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.conflict-heading strong {
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+.conflict-heading span {
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.conflict-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  max-height: 150px;
+  overflow-y: auto;
+}
+
+.conflict-item {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 11.5px;
+}
+
+.conflict-path {
+  font-family: var(--font-mono);
+  font-weight: 600;
+  color: var(--text);
+  word-break: break-all;
+}
+
+.conflict-reason {
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.conflict-tag {
+  margin-left: auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-weight: 600;
+}
+
+.conflict-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.conflict-confirm-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.conflict-btn {
+  padding: 5px 11px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 500;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
+.conflict-btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-contrast);
+}
+
+.conflict-btn-primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+.conflict-btn-danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+}
+
+.conflict-btn-danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: var(--danger);
+}
+
+.conflict-btn-danger-solid {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.conflict-btn-danger-solid:hover:not(:disabled) {
+  opacity: 0.92;
+  background: var(--danger);
+  border-color: var(--danger);
+}
+
+.agent-commands-hint {
+  padding: 3px 9px 4px;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 2px;
+}
+
+.agent-commands button.active {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}

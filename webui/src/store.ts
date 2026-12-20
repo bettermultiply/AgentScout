@@ -77,8 +77,6 @@ interface AppStore {
   connection: ConnectionState
   error: string | null
   selectedTaskId: string | null
-  /** null means "follow the current authority window". */
-  selectedAuthorityBranchId: string | null
   panelOpen: boolean
   panelView: 'tree' | 'detail'
   selectedBranchId: string | null
@@ -89,7 +87,6 @@ interface AppStore {
   stop: () => void
   resync: () => Promise<void>
   selectTask: (taskId: string) => void
-  selectAuthorityWindow: (branchId: string | null) => void
   setPanelOpen: (open: boolean) => void
   selectBranch: (branchId: string | null, anchor?: DetailAnchor | null) => void
   openBranch: (branchId: string, anchor?: DetailAnchor | null) => void
@@ -325,10 +322,6 @@ export const useAppStore = create<AppStore>((set, get) => {
       preferredTaskId ?? (keepSelection ? get().selectedTaskId : null),
     )
     const task = selectedTaskId ? state.tasks[selectedTaskId] : null
-    const explicit = keepSelection ? get().selectedAuthorityBranchId : null
-    const selectedAuthorityBranchId =
-      explicit && task?.branches[explicit] ? explicit : null
-
     const prevBranchId = keepSelection ? get().selectedBranchId : null
     const defaultBranchId =
       prevBranchId && task?.branches[prevBranchId]
@@ -339,7 +332,6 @@ export const useAppStore = create<AppStore>((set, get) => {
       ...interaction,
       state,
       selectedTaskId,
-      selectedAuthorityBranchId,
       conversationVersions: {},
       ...(keepSelection
         ? { selectedBranchId: defaultBranchId }
@@ -428,7 +420,6 @@ export const useAppStore = create<AppStore>((set, get) => {
     connection: 'idle',
     error: null,
     selectedTaskId: null,
-    selectedAuthorityBranchId: null,
     panelOpen: readPanelOpen(),
     panelView: 'tree',
     selectedBranchId: null,
@@ -597,10 +588,6 @@ export const useAppStore = create<AppStore>((set, get) => {
       const state = applyEvent(get().state, event)
       const selectedTaskId = pickTask(state, get().selectedTaskId)
       const task = selectedTaskId ? state.tasks[selectedTaskId] : null
-      const explicit = get().selectedAuthorityBranchId
-      const selectedAuthorityBranchId =
-        explicit && task?.branches[explicit] ? explicit : null
-
       let conversationVersions = get().conversationVersions
       if (event.event === 'conversation_updated') {
         conversationVersions = {
@@ -644,7 +631,6 @@ export const useAppStore = create<AppStore>((set, get) => {
         ...foldInteraction(get(), event),
         state,
         selectedTaskId,
-        selectedAuthorityBranchId,
         selectedBranchId,
         conversationVersions,
         treeFoldByTask,
@@ -659,16 +645,11 @@ export const useAppStore = create<AppStore>((set, get) => {
       const task = state.tasks[taskId] ?? null
       set({
         selectedTaskId: taskId,
-        selectedAuthorityBranchId: null,
         panelView: 'tree',
         selectedBranchId: task?.authority ?? task?.branchOrder.at(-1) ?? null,
         detailAnchor: null,
         treeGraph: graphFor(state, taskId, get().treeTuning, get().treeFoldByTask, activeRunId),
       })
-    },
-
-    selectAuthorityWindow(branchId) {
-      set({ selectedAuthorityBranchId: branchId })
     },
 
     setPanelOpen(open) {

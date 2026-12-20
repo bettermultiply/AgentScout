@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  AlertTriangle,
   ChevronDown,
   CornerDownLeft,
   Moon,
@@ -7,23 +8,28 @@ import {
   PanelRight,
   Power,
   SlidersHorizontal,
+  Sparkles,
   Square,
   Sun,
 } from 'lucide-react'
 import { sendRunRequest } from '../api'
-import {
-  authorityWindows,
-  currentAuthority,
-  roleLabel,
-  statusLabel,
-} from '../fold'
-import { shortId } from '../format'
+import { currentAuthority } from '../fold'
+import { formatDuration, shortId } from '../format'
+import { computeRunStats } from '../stats'
 import { useAppStore } from '../store'
-import type { BranchRole, BranchStatus, ConversationMessage } from '../types'
-import { useConversation } from '../useConversation'
+import type { ConversationMessage, MaterializationResolution } from '../types'
 import { useAuthorityConversation } from '../useAuthorityConversation'
 import { ConversationView } from './ConversationView'
 import { AgentPrompt } from './AgentPrompt'
+
+const THINKING_LEVELS = [
+  { value: '', label: '默认' },
+  { value: 'off', label: '关闭' },
+  { value: 'minimal', label: '极简' },
+  { value: 'low', label: '低' },
+  { value: 'medium', label: '中' },
+  { value: 'high', label: '高' },
+] as const
 
 function connectionLabel(connection: string): string {
   switch (connection) {
@@ -68,7 +74,7 @@ function isMatchingUserMessage(message: ConversationMessage, text: string): bool
 }
 
 function shortModelName(model: string | null): string {
-  if (!model) return 'model'
+  if (!model) return '模型'
   const parts = model.split('/')
   return parts.length > 1 ? parts[parts.length - 1] : model
 }
@@ -78,23 +84,6 @@ function workspaceShort(path: string | null | undefined): string | null {
   const parts = path.split(/[\\/]/).filter(Boolean)
   if (parts.length <= 2) return path
   return `…/${parts.slice(-2).join('/')}`
-}
-
-function BranchBadges({
-  role,
-  status,
-}: {
-  role: BranchRole
-  status: BranchStatus
-}) {
-  return (
-    <span className="badges">
-      <span className={`badge badge-role-${role}`}>{roleLabel(role)}</span>
-      <span className={`badge badge-status-${typeof status === 'string' ? status : 'blocked'}`}>
-        {statusLabel(status)}
-      </span>
-    </span>
-  )
 }
 
 export function ChatPane() {
@@ -107,7 +96,6 @@ export function ChatPane() {
   const activeRunResumable = useAppStore((store) => store.activeRunResumable)
   const runs = useAppStore((store) => store.runs)
   const selectedTaskId = useAppStore((store) => store.selectedTaskId)
-  const explicitAuthority = useAppStore((store) => store.selectedAuthorityBranchId)
   const connection = useAppStore((store) => store.connection)
   const historyOpen = useAppStore((store) => store.historyOpen)
   const setHistoryOpen = useAppStore((store) => store.setHistoryOpen)
@@ -117,7 +105,6 @@ export function ChatPane() {
   const theme = useAppStore((store) => store.theme)
   const toggleTheme = useAppStore((store) => store.toggleTheme)
   const selectTask = useAppStore((store) => store.selectTask)
-  const selectAuthorityWindow = useAppStore((store) => store.selectAuthorityWindow)
   const error = useAppStore((store) => store.error)
   const dismissError = useAppStore((store) => store.dismissError)
   const resync = useAppStore((store) => store.resync)
@@ -130,19 +117,16 @@ export function ChatPane() {
 
   const task = selectedTaskId ? state.tasks[selectedTaskId] ?? null : null
   const current = currentAuthority(task)
-  const selected = explicitAuthority
-    ? task?.branches[explicitAuthority] ?? current
-    : current
-  const windows = useMemo(() => authorityWindows(task), [task])
-  const branchConversation = useConversation(selected?.branchId ?? null, Boolean(selected))
-  const authorityConversation = useAuthorityConversation(task)
-  const conversation = explicitAuthority ? branchConversation : authorityConversation
+  const conversation = useAuthorityConversation(task)
+  const runStats = useMemo(() => computeRunStats(task), [task])
 
   const [prompt, setPrompt] = useState('')
   const [model, setModel] = useState('')
   const [thinking, setThinking] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [confirmOverwrite, setConfirmOverwrite] = useState(false)
+  const [commandIndex, setCommandIndex] = useState(0)
   const [requestError, setRequestError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [pendingMessages, setPendingMessages] = useState<ConversationMessage[]>([])
@@ -153,29 +137,51 @@ export function ChatPane() {
   const isDormant = !activeRunLive && connection === 'dormant'
   const ready = activeRunLive && (state.runStatus?.ready ?? false)
   const running = activeRunLive && Boolean(state.runStatus?.running)
-  const isCurrent = Boolean(
-    !explicitAuthority && (isDormant ? activeRunResumable : Boolean(selected && current && selected.branchId === current.branchId)),
-  )
+  const isCurrent = Boolean(isDormant ? activeRunResumable : Boolean(current))
   const canSend = Boolean(
     activeRunId &&
       !busy &&
-      !explicitAuthority &&
       ((activeRunLive && connected && ready) || (isDormant && activeRunResumable)),
   )
   const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
   const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
-  const activeModel = selected?.modelUsages.at(-1)?.model ?? null
-  const pendingAction = selected?.latestAction
-  const lastActionStarted = selected?.lastActionStarted
+  const canOverwriteAll = conflicts.every((conflict) => conflict.overwritable)
+  const activeModel = current?.modelUsages.at(-1)?.model ?? null
+  const effectiveModel = model.trim() || activeModel || ''
+  const pendingAction = current?.latestAction
+  const lastActionStarted = current?.lastActionStarted
   const elapsedSeconds = lastActionStarted
     ? Math.max(0, Math.floor((nowMs - lastActionStarted.timestamp_ms) / 1000))
     : null
-  const lastModelOutcome = selected?.lastModelFinished ?? null
+  const lastModelOutcome = current?.lastModelFinished ?? null
+
+  const savedTimeText = useMemo(() => {
+    if (runStats.time.measured !== null && runStats.time.measured > 0) {
+      return `省时 ${formatDuration(runStats.time.measured)}`
+    }
+    if (runStats.time.estimated !== null && runStats.time.estimated > 0) {
+      return `省时 ~${formatDuration(runStats.time.estimated)}`
+    }
+    return null
+  }, [runStats.time.measured, runStats.time.estimated])
+
+  const taskTitles = useMemo(() => {
+    const map = new Map<string, string>()
+    for (const summary of activeRunSummary?.tasks ?? []) {
+      if (summary.title) map.set(summary.task_id, summary.title)
+    }
+    return map
+  }, [activeRunSummary])
 
   useEffect(() => {
     setPendingMessages([])
     setRequestError(null)
+    setConfirmOverwrite(false)
   }, [activeRunId])
+
+  useEffect(() => {
+    setConfirmOverwrite(false)
+  }, [conflicts.length])
 
   useEffect(() => {
     if (!running || (!pendingAction && !lastActionStarted)) return
@@ -185,6 +191,9 @@ export function ChatPane() {
 
   useEffect(() => {
     if (!settingsOpen) return
+    if (!model.trim() && activeModel) {
+      setModel(activeModel)
+    }
     const onPointerDown = (event: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(event.target as Node)) {
         setSettingsOpen(false)
@@ -199,7 +208,7 @@ export function ChatPane() {
       document.removeEventListener('mousedown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [settingsOpen])
+  }, [settingsOpen, activeModel, model])
 
   useEffect(() => {
     const el = textarea.current
@@ -262,6 +271,24 @@ export function ChatPane() {
     return () => window.clearTimeout(timer)
   }, [requestError])
 
+  const matchedCommands = useMemo(() => {
+    if (!activeRunLive || !isCurrent || !prompt.startsWith('/') || prompt.includes(' ') || !agentCommands) {
+      return []
+    }
+    return agentCommands.commands.filter((command) =>
+      `/${command.name}`.startsWith(prompt),
+    )
+  }, [activeRunLive, isCurrent, prompt, agentCommands])
+
+  useEffect(() => {
+    setCommandIndex(0)
+  }, [matchedCommands.length, prompt])
+
+  function fillCommand(name: string) {
+    setPrompt(`/${name} `)
+    textarea.current?.focus()
+  }
+
   async function submit(text = prompt) {
     if (!activeRunId || !text.trim() || !canSend) return
     setBusy(true)
@@ -311,13 +338,13 @@ export function ChatPane() {
   }
 
   async function applyModelSwitch() {
-    if (!activeRunId || !connected || !model.trim()) return
+    if (!activeRunId || !connected || running || !effectiveModel) return
     setRequestError(null)
     try {
       await sendRunRequest(activeRunId, {
         action: 'model',
-        model: model.trim(),
-        ...(thinking.trim() ? { thinking: thinking.trim() } : {}),
+        model: effectiveModel,
+        ...(thinking ? { thinking } : {}),
       })
       setSettingsOpen(false)
     } catch (failure) {
@@ -325,15 +352,19 @@ export function ChatPane() {
     }
   }
 
-  const showContextBar =
-    state.taskOrder.length > 1 || windows.length > 1 || Boolean(explicitAuthority)
-
-  const matchedCommands =
-    activeRunLive && isCurrent && prompt.startsWith('/') && agentCommands
-      ? agentCommands.commands.filter((command) =>
-          `/${command.name}`.startsWith(prompt),
-        )
-      : []
+  async function resolveConflicts(resolution: MaterializationResolution) {
+    if (!activeRunId) return
+    setBusy(true)
+    setRequestError(null)
+    try {
+      await sendRunRequest(activeRunId, { action: 'resolve_materialization', resolution })
+      setConfirmOverwrite(false)
+    } catch (failure) {
+      setRequestError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <section className="chat-pane" aria-label="权威对话">
@@ -417,19 +448,28 @@ export function ChatPane() {
                         onChange={(event) => setModel(event.target.value)}
                       />
                     </label>
-                    <label className="popover-field">
-                      <span>Thinking</span>
-                      <input
-                        aria-label="thinking level"
-                        placeholder="low / medium / high"
-                        value={thinking}
-                        onChange={(event) => setThinking(event.target.value)}
-                      />
-                    </label>
+                    <div className="popover-field">
+                      <span>思考深度</span>
+                      <div className="thinking-presets" role="group" aria-label="思考深度">
+                        {THINKING_LEVELS.map((level) => (
+                          <button
+                            key={level.value || 'default'}
+                            type="button"
+                            className={`thinking-preset-btn${thinking === level.value ? ' active' : ''}`}
+                            onClick={() => setThinking(level.value)}
+                          >
+                            {level.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    {running ? (
+                      <div className="popover-hint">任务执行中，等待空闲后可切换模型</div>
+                    ) : null}
                     <button
                       type="button"
                       className="popover-primary-btn"
-                      disabled={!connected || !model.trim()}
+                      disabled={!connected || running || !effectiveModel}
                       onClick={() => void applyModelSwitch()}
                     >
                       应用
@@ -462,8 +502,24 @@ export function ChatPane() {
             aria-label={theme === 'dark' ? '切换浅色主题' : '切换深色主题'}
           >
             {theme === 'dark' ? <Sun size={12} /> : <Moon size={12} />}
-            <span className="hide-sm">{theme === 'dark' ? 'light' : 'dark'}</span>
+            <span className="hide-sm">{theme === 'dark' ? '浅色' : '深色'}</span>
           </button>
+
+          {runStats.activeCandidates > 0 || savedTimeText ? (
+            <button
+              type="button"
+              className={`header-pill spec-status-pill${runStats.activeCandidates > 0 ? ' spec-status-live' : ''}`}
+              onClick={() => setPanelOpen(true)}
+              title="点击打开投机树查看详情"
+            >
+              <Sparkles size={11} />
+              <span>
+                {runStats.activeCandidates > 0
+                  ? `投机中 · ${runStats.activeCandidates}`
+                  : savedTimeText}
+              </span>
+            </button>
+          ) : null}
 
           <button
             type="button"
@@ -474,83 +530,108 @@ export function ChatPane() {
             onClick={() => setPanelOpen(!panelOpen)}
           >
             <PanelRight size={12} />
-            <span>inspector</span>
+            <span>投机图</span>
           </button>
         </div>
       </header>
 
-      {showContextBar ? (
+      {state.taskOrder.length > 1 ? (
         <div className="window-bar">
-          {state.taskOrder.length > 1 ? (
-            <label className="inline-field">
-              <span>TASK</span>
-              <select
-                value={selectedTaskId ?? ''}
-                onChange={(event) => selectTask(event.target.value)}
-              >
-                {state.taskOrder.map((taskId) => (
-                  <option key={taskId} value={taskId}>
-                    {shortId(taskId)}
-                  </option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-
           <label className="inline-field">
-            <span>WINDOW</span>
+            <span>任务</span>
             <select
-              value={explicitAuthority ?? ''}
-              disabled={windows.length === 0}
-              onChange={(event) =>
-                selectAuthorityWindow(event.target.value || null)
-              }
+              value={selectedTaskId ?? ''}
+              onChange={(event) => selectTask(event.target.value)}
             >
-              <option value="">跟随权威窗口</option>
-              {windows.map((window) => (
-                <option key={window.branchId} value={window.branchId}>
-                  {window.branchId === current?.branchId
-                    ? `当前权威 · ${shortId(window.branchId)}`
-                    : `${shortId(window.branchId)} · ${statusLabel(window.status)}`}
+              {state.taskOrder.map((taskId) => (
+                <option key={taskId} value={taskId}>
+                  {taskTitles.get(taskId) ?? shortId(taskId)}
                 </option>
               ))}
             </select>
           </label>
-
-          {selected && explicitAuthority ? (
-            <div className="window-identity">
-              <BranchBadges role={selected.role} status={selected.status} />
-              <span className="readonly-note">只读</span>
-            </div>
-          ) : null}
         </div>
       ) : null}
 
-      {conflicts.length > 0 && (
-        <section aria-label="Writeback conflicts">
-          <ul>{conflicts.map((conflict) => (
-            <li key={conflict.path}>{conflict.path} · {conflict.reason}</li>
-          ))}</ul>
-          {(['overwrite', 'skip', 'discard'] as const).map((resolution) => (
-            <button key={resolution} type="button" disabled={busy || !connected ||
-              (resolution === 'overwrite' && conflicts.some((conflict) => !conflict.overwritable))}
-              onClick={async () => {
-                if (!activeRunId) return
-                setBusy(true)
-                setRequestError(null)
-                try {
-                  await sendRunRequest(activeRunId, { action: 'resolve_materialization', resolution })
-                } catch (error) {
-                  setRequestError(error instanceof Error ? error.message : String(error))
-                } finally {
-                  setBusy(false)
-                }
-              }}>
-              {resolution[0].toUpperCase() + resolution.slice(1)}
+      {conflicts.length > 0 ? (
+        <section className="conflict-card" aria-label="工作区写回冲突">
+          <div className="conflict-header">
+            <AlertTriangle size={14} className="conflict-icon" aria-hidden="true" />
+            <div className="conflict-heading">
+              <strong>工作区写回冲突（{conflicts.length} 个文件）</strong>
+              <span>以下文件在工作区中已发生变化，请选择如何处理本次写回：</span>
+            </div>
+          </div>
+
+          <ul className="conflict-list">
+            {conflicts.map((conflict) => (
+              <li key={conflict.path} className="conflict-item">
+                <code className="conflict-path">{conflict.path}</code>
+                <span className="conflict-reason">{conflict.reason}</span>
+                {!conflict.overwritable ? (
+                  <span className="conflict-tag">不可覆盖</span>
+                ) : null}
+              </li>
+            ))}
+          </ul>
+
+          <div className="conflict-actions">
+            <button
+              type="button"
+              className="conflict-btn conflict-btn-primary"
+              disabled={busy || !connected}
+              title="保留本地已修改的文件，仅写回无冲突文件"
+              onClick={() => void resolveConflicts('skip')}
+            >
+              跳过冲突文件
             </button>
-          ))}
+            <button
+              type="button"
+              className="conflict-btn"
+              disabled={busy || !connected}
+              title="放弃本次所有待写回改动，保持工作区原样"
+              onClick={() => void resolveConflicts('discard')}
+            >
+              放弃本次改动
+            </button>
+            {confirmOverwrite ? (
+              <div className="conflict-confirm-group">
+                <button
+                  type="button"
+                  className="conflict-btn conflict-btn-danger-solid"
+                  disabled={busy || !connected || !canOverwriteAll}
+                  onClick={() => void resolveConflicts('overwrite')}
+                >
+                  确认覆盖本地文件
+                </button>
+                <button
+                  type="button"
+                  className="conflict-btn"
+                  disabled={busy}
+                  onClick={() => setConfirmOverwrite(false)}
+                >
+                  取消
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                className="conflict-btn conflict-btn-danger"
+                disabled={busy || !connected || !canOverwriteAll}
+                title={
+                  canOverwriteAll
+                    ? '用 Agent 产物覆盖工作区中的冲突文件（本地修改将丢失）'
+                    : '存在不可覆盖的冲突项，无法执行覆盖'
+                }
+                onClick={() => setConfirmOverwrite(true)}
+              >
+                覆盖本地文件
+              </button>
+            )}
+          </div>
         </section>
-      )}
+      ) : null}
+
       {notice ? (
         <div className="notice" role="status">
           {notice}
@@ -581,15 +662,15 @@ export function ChatPane() {
       {connection === 'loading' ? (
         <div className="empty-chat">
           <span className="empty-chat-code">ascout</span>
-          <p className="muted">loading session…</p>
+          <p className="muted">正在加载会话…</p>
         </div>
-      ) : selected ? (
+      ) : current ? (
         <ConversationView
           entry={conversation}
           variant="main"
           pendingMessages={isCurrent ? pendingMessages : []}
           activity={isCurrent ? activity : null}
-          emptyText={isCurrent ? '' : '无消息'}
+          emptyText=""
         />
       ) : (
         <div className="empty-chat">
@@ -613,13 +694,18 @@ export function ChatPane() {
           ) : null}
 
           {matchedCommands.length > 0 ? (
-            <div className="agent-commands">
-              {matchedCommands.map((command) => (
+            <div className="agent-commands" role="listbox" aria-label="可用斜杠命令">
+              <div className="agent-commands-hint">↑↓ 选择 · Tab 补全 · Enter 发送</div>
+              {matchedCommands.map((command, index) => (
                 <button
                   key={`${command.source}:${command.name}`}
                   type="button"
+                  role="option"
+                  aria-selected={index === commandIndex}
+                  className={index === commandIndex ? 'active' : undefined}
                   disabled={!canSend}
-                  onClick={() => void submit(`/${command.name}`)}
+                  onMouseEnter={() => setCommandIndex(index)}
+                  onClick={() => fillCommand(command.name)}
                 >
                   <code>/{command.name}</code>
                   {command.description ? <span>{command.description}</span> : null}
@@ -630,14 +716,12 @@ export function ChatPane() {
 
           {requestError ? <div className="composer-error">{requestError}</div> : null}
 
-          {explicitAuthority ? (
-            <div className="composer-hint">分支窗口只读，切回“跟随权威窗口”可继续对话</div>
-          ) : isDormant && !activeRunResumable ? (
+          {isDormant && !activeRunResumable ? (
             <div className="composer-hint">该运行缺少可恢复的会话记录，仅支持只读回看</div>
           ) : !isDormant && !connected ? (
-            <div className="composer-hint">control plane 未连接，输入暂不可用。</div>
+            <div className="composer-hint">控制面未连接，输入暂不可用。</div>
           ) : !isDormant && !ready ? (
-            <div className="composer-hint">等待 control plane 就绪…</div>
+            <div className="composer-hint">等待控制面就绪…</div>
           ) : null}
 
           <div className="composer-box">
@@ -648,17 +732,41 @@ export function ChatPane() {
               value={prompt}
               disabled={!canSend}
               placeholder={
-                explicitAuthority
-                  ? '分支窗口只读'
-                  : isDormant && activeRunResumable
-                    ? 'Resume session or steer execution…'
-                    : isDormant
-                      ? '只读'
-                      : 'Send prompt or steer execution…'
+                isDormant && activeRunResumable
+                  ? '输入消息以恢复会话…'
+                  : isDormant
+                    ? '只读'
+                    : '输入消息或引导当前执行…'
               }
               aria-label="消息"
               onChange={(event) => setPrompt(event.target.value)}
               onKeyDown={(event) => {
+                if (matchedCommands.length > 0 && !event.nativeEvent.isComposing) {
+                  if (event.key === 'ArrowDown') {
+                    event.preventDefault()
+                    setCommandIndex((idx) => (idx + 1) % matchedCommands.length)
+                    return
+                  }
+                  if (event.key === 'ArrowUp') {
+                    event.preventDefault()
+                    setCommandIndex((idx) => (idx - 1 + matchedCommands.length) % matchedCommands.length)
+                    return
+                  }
+                  if (event.key === 'Tab') {
+                    event.preventDefault()
+                    const chosen = matchedCommands[commandIndex] ?? matchedCommands[0]
+                    if (chosen) fillCommand(chosen.name)
+                    return
+                  }
+                  if (event.key === 'Enter' && !event.shiftKey) {
+                    const chosen = matchedCommands[commandIndex] ?? matchedCommands[0]
+                    if (chosen && prompt.trim() !== `/${chosen.name}`) {
+                      event.preventDefault()
+                      fillCommand(chosen.name)
+                      return
+                    }
+                  }
+                }
                 if (
                   event.key === 'Enter' &&
                   !event.shiftKey &&

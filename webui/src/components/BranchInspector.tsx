@@ -25,11 +25,17 @@ import {
 import { computeRunStats } from '../stats'
 import { toolName } from '../tree'
 import { type DetailAnchor } from '../store'
+import type { ModelUsageEvent, SettlementEvent, ToolFinishedEvent } from '../types'
 import { useConversation } from '../useConversation'
 import { ConversationView } from './ConversationView'
 import { findBranchAdoptions } from './SchematicTree'
 
 type InspectorTab = 'calls' | 'stream' | 'runtime'
+
+type TimelineItem =
+  | { kind: 'settlement'; sequence: number; event: SettlementEvent }
+  | { kind: 'model'; sequence: number; event: ModelUsageEvent }
+  | { kind: 'tool'; sequence: number; event: ToolFinishedEvent }
 
 function semanticDotColor(branch: BranchState): string {
   if (branch.role === 'authority' || branch.status === 'promoted') return 'var(--state-committed)'
@@ -77,60 +83,54 @@ export function BranchInspector({
     return known ? sum : null
   }, [branch])
 
+  const timeline = useMemo<TimelineItem[]>(() => {
+    const items: TimelineItem[] = [
+      ...branch.settlements.map((event) => ({ kind: 'settlement' as const, sequence: event.sequence, event })),
+      ...branch.modelUsages.map((event) => ({ kind: 'model' as const, sequence: event.sequence, event })),
+      ...branch.tools.map((event) => ({ kind: 'tool' as const, sequence: event.sequence, event })),
+    ]
+    items.sort((a, b) => a.sequence - b.sequence)
+    return items
+  }, [branch.settlements, branch.modelUsages, branch.tools])
+
   const primaryMoney = runStats.money[0] ?? null
+  const hasTaskTime = runStats.time.measured !== null || runStats.time.estimated !== null
+  const hasMoneyDelta = Boolean(
+    primaryMoney && (primaryMoney.measured !== null || primaryMoney.estimated !== null),
+  )
 
   return (
     <div className="inspector-root">
-      {/* Prototype-style 2x2 Hairline Key-Value Strip: ONLY Status, Latency, Cost, Cost Delta */}
+      {/* 2x2 Hairline Key-Value Strip: explicit branch-level vs task-level scope */}
       <div className="inspector-kv-grid">
-        <div className="inspector-kv-cell">
-          <span className="inspector-kv-k">STATUS</span>
+        <div className="inspector-kv-cell" title="当前选中分支的角色与状态">
+          <span className="inspector-kv-k">分支状态</span>
           <span className="inspector-kv-v">
             <span className="runs-dot" style={{ backgroundColor: semanticDotColor(branch) }} />
             <span className="truncate">{roleLabel(branch.role)} · {statusLabel(branch.status)}</span>
           </span>
         </div>
 
-        <div className="inspector-kv-cell" title="本分支耗时 / 投机累计净时间收益（精确与估计严格分开）">
-          <span className="inspector-kv-k">LATENCY</span>
+        <div className="inspector-kv-cell" title="当前选中分支的模型与工具累计耗时">
+          <span className="inspector-kv-k">分支耗时</span>
           <span className="inspector-kv-v">
             <span>{branchLatencyMs !== null ? formatDuration(branchLatencyMs) : '—'}</span>
-            {runStats.time.measured !== null ? (
-              <span className={runStats.time.measured >= 0 ? 'val-positive' : 'val-negative'} title="精确净时间收益">
-                {formatSignedDuration(runStats.time.measured)}
-              </span>
-            ) : null}
-            {runStats.time.estimated !== null ? (
-              <span className={runStats.time.estimated >= 0 ? 'val-positive' : 'val-negative'} title="估计净时间收益">
-                ~{formatSignedDuration(runStats.time.estimated)}
-              </span>
-            ) : null}
           </span>
         </div>
 
-        <div className="inspector-kv-cell" title="任务累计费用与 Token">
-          <span className="inspector-kv-k">COST</span>
+        <div className="inspector-kv-cell" title="当前任务投机执行的累计净时间收益（精确与估计严格分开）">
+          <span className="inspector-kv-k">任务净省时</span>
           <span className="inspector-kv-v">
-            <span>{runStats.cost.value !== null ? formatCost(runStats.cost.value) : '—'}</span>
-            {runStats.tokens.value !== null ? (
-              <span className="inspector-kv-sub">{formatTokens(runStats.tokens.value)} tok</span>
-            ) : null}
-          </span>
-        </div>
-
-        <div className="inspector-kv-cell" title="投机系统带来的成本变化（精确与估计严格分开）">
-          <span className="inspector-kv-k">COST Δ</span>
-          <span className="inspector-kv-v">
-            {primaryMoney && (primaryMoney.measured !== null || primaryMoney.estimated !== null) ? (
+            {hasTaskTime ? (
               <>
-                {primaryMoney.measured !== null ? (
-                  <span className={primaryMoney.measured >= 0 ? 'val-positive' : 'val-negative'} title="精确成本变化">
-                    {formatSignedMoney(primaryMoney.measured, primaryMoney.currency)}
+                {runStats.time.measured !== null ? (
+                  <span className={runStats.time.measured >= 0 ? 'val-positive' : 'val-negative'} title="精确净时间收益">
+                    {formatSignedDuration(runStats.time.measured)}
                   </span>
                 ) : null}
-                {primaryMoney.estimated !== null ? (
-                  <span className={primaryMoney.estimated >= 0 ? 'val-positive' : 'val-negative'} title="估计成本变化">
-                    ~{formatSignedMoney(primaryMoney.estimated, primaryMoney.currency)}
+                {runStats.time.estimated !== null ? (
+                  <span className={runStats.time.estimated >= 0 ? 'val-positive' : 'val-negative'} title="估计净时间收益">
+                    ~{formatSignedDuration(runStats.time.estimated)}
                   </span>
                 ) : null}
               </>
@@ -139,94 +139,120 @@ export function BranchInspector({
             )}
           </span>
         </div>
+
+        <div className="inspector-kv-cell" title="当前任务累计费用、Token 与投机成本变化">
+          <span className="inspector-kv-k">任务费用</span>
+          <span className="inspector-kv-v">
+            <span>{runStats.cost.value !== null ? formatCost(runStats.cost.value) : '—'}</span>
+            {runStats.tokens.value !== null ? (
+              <span className="inspector-kv-sub">{formatTokens(runStats.tokens.value)} tok</span>
+            ) : null}
+            {hasMoneyDelta && primaryMoney ? (
+              primaryMoney.measured !== null ? (
+                <span className={primaryMoney.measured >= 0 ? 'val-positive' : 'val-negative'} title="投机精确成本变化">
+                  ({formatSignedMoney(primaryMoney.measured, primaryMoney.currency)})
+                </span>
+              ) : primaryMoney.estimated !== null ? (
+                <span className={primaryMoney.estimated >= 0 ? 'val-positive' : 'val-negative'} title="投机估计成本变化">
+                  (~{formatSignedMoney(primaryMoney.estimated, primaryMoney.currency)})
+                </span>
+              ) : null
+            ) : null}
+          </span>
+        </div>
       </div>
 
-      {/* Prototype-style Minimalist Underline Tabs */}
+      {/* Minimalist Underline Tabs */}
       <div className="inspector-tabs">
         <button
           type="button"
           className={`inspector-tab${tab === 'calls' ? ' active' : ''}`}
           onClick={() => setTab('calls')}
         >
-          Calls
+          调用
         </button>
         <button
           type="button"
           className={`inspector-tab${tab === 'stream' ? ' active' : ''}`}
           onClick={() => setTab('stream')}
         >
-          Stream
+          对话
         </button>
         <button
           type="button"
           className={`inspector-tab${tab === 'runtime' ? ' active' : ''}`}
           onClick={() => setTab('runtime')}
         >
-          Runtime
+          环境
         </button>
       </div>
 
-      {/* Prototype-style Clean Monospace Scrollable Body */}
+      {/* Clean Monospace Scrollable Body */}
       <div className="inspector-body" ref={bodyRef}>
         {tab === 'calls' ? (
           <div className="inspector-log">
-            {branch.settlements.map((s) => {
-              const timeParts: string[] = []
-              if (s.time_ms.measured !== null) timeParts.push(formatSignedDuration(s.time_ms.measured))
-              if (s.time_ms.estimated !== null) timeParts.push(`~${formatSignedDuration(s.time_ms.estimated)}`)
-              const moneyParts: string[] = []
-              if (s.money.measured !== null) moneyParts.push(formatSignedMoney(s.money.measured, s.currency ?? 'USD'))
-              if (s.money.estimated !== null) moneyParts.push(`~${formatSignedMoney(s.money.estimated, s.currency ?? 'USD')}`)
+            {timeline.map((item) => {
+              if (item.kind === 'settlement') {
+                const s = item.event
+                const timeParts: string[] = []
+                if (s.time_ms.measured !== null) timeParts.push(formatSignedDuration(s.time_ms.measured))
+                if (s.time_ms.estimated !== null) timeParts.push(`~${formatSignedDuration(s.time_ms.estimated)}`)
+                const moneyParts: string[] = []
+                if (s.money.measured !== null) moneyParts.push(formatSignedMoney(s.money.measured, s.currency ?? 'USD'))
+                if (s.money.estimated !== null) moneyParts.push(`~${formatSignedMoney(s.money.estimated, s.currency ?? 'USD')}`)
+                return (
+                  <div key={`settle-${s.sequence}`} className="log-line">
+                    <span className={s.hit ? 'val-positive' : 'val-negative'}>
+                      {s.hit ? '[命中]' : '[未命中]'}
+                    </span>
+                    {s.disposition && s.disposition !== 'Promote' && s.disposition !== 'Discard' ? (
+                      <span className="text-muted"> {s.disposition}</span>
+                    ) : null}{' '}
+                    <span className="text-secondary">
+                      耗时 {timeParts.length > 0 ? timeParts.join(' / ') : '—'}
+                      {'  '}费用 {moneyParts.length > 0 ? moneyParts.join(' / ') : '—'}
+                      {s.validation_duration_ms != null ? `  校验 ${formatDuration(s.validation_duration_ms)}` : ''}
+                    </span>
+                  </div>
+                )
+              }
+              if (item.kind === 'model') {
+                const u = item.event
+                return (
+                  <div
+                    key={`m-${u.sequence}`}
+                    className={`log-line${highlighted.has(u.sequence) ? ' log-line-active' : ''}`}
+                  >
+                    <span className="log-kind-llm">LLM</span>{' '}
+                    <span className="text-primary">{u.model.split('/').at(-1)}</span>{' '}
+                    <span className="text-muted">
+                      {u.total_tokens !== null ? `${formatTokens(u.total_tokens)} tok` : ''}
+                      {u.cost !== null ? ` · ${formatCost(u.cost)}` : ''}
+                      {u.duration_ms !== null ? ` · ${formatDuration(u.duration_ms)}` : ''}
+                    </span>
+                  </div>
+                )
+              }
+              const t = item.event
               return (
-                <div key={`settle-${s.sequence}`} className="log-line">
-                  <span className={s.hit ? 'val-positive' : 'val-negative'}>
-                    {s.hit ? '[HIT]' : '[MISS]'}
+                <div
+                  key={`t-${t.sequence}`}
+                  className={`log-line${highlighted.has(t.sequence) ? ' log-line-active' : ''}`}
+                >
+                  <span className="text-muted">TOOL</span>{' '}
+                  <span className="text-primary">{toolName(t)}</span>{' '}
+                  <span className={t.status === 'succeeded' ? 'val-positive' : 'val-negative'}>
+                    {actionStatusLabel(t.status)}
                   </span>
-                  {s.disposition && s.disposition !== 'Promote' && s.disposition !== 'Discard' ? (
-                    <span className="text-muted"> {s.disposition}</span>
-                  ) : null}{' '}
-                  <span className="text-secondary">
-                    time {timeParts.length > 0 ? timeParts.join(' / ') : '—'}
-                    {'  '}cost {moneyParts.length > 0 ? moneyParts.join(' / ') : '—'}
-                    {s.validation_duration_ms != null ? `  val ${formatDuration(s.validation_duration_ms)}` : ''}
-                  </span>
+                  {t.duration_ms !== null ? (
+                    <span className="text-muted"> · {formatDuration(t.duration_ms)}</span>
+                  ) : null}
                 </div>
               )
             })}
 
-            {branch.modelUsages.map((u) => (
-              <div
-                key={`m-${u.sequence}`}
-                className={`log-line${highlighted.has(u.sequence) ? ' log-line-active' : ''}`}
-              >
-                <span className="log-kind-llm">LLM</span>{' '}
-                <span className="text-primary">{u.model.split('/').at(-1)}</span>{' '}
-                <span className="text-muted">
-                  {u.total_tokens !== null ? `${formatTokens(u.total_tokens)} tok` : ''}
-                  {u.cost !== null ? ` · ${formatCost(u.cost)}` : ''}
-                  {u.duration_ms !== null ? ` · ${formatDuration(u.duration_ms)}` : ''}
-                </span>
-              </div>
-            ))}
-
-            {branch.tools.map((t) => (
-              <div
-                key={`t-${t.sequence}`}
-                className={`log-line${highlighted.has(t.sequence) ? ' log-line-active' : ''}`}
-              >
-                <span className="text-muted">TOOL</span>{' '}
-                <span className="text-primary">{toolName(t)}</span>{' '}
-                <span className={t.status === 'succeeded' ? 'val-positive' : 'val-negative'}>
-                  {actionStatusLabel(t.status)}
-                </span>
-                {t.duration_ms !== null ? (
-                  <span className="text-muted"> · {formatDuration(t.duration_ms)}</span>
-                ) : null}
-              </div>
-            ))}
-
-            {branch.modelUsages.length === 0 && branch.tools.length === 0 && branch.settlements.length === 0 ? (
-              <span className="text-muted">(no calls recorded)</span>
+            {timeline.length === 0 ? (
+              <span className="text-muted">暂无调用记录</span>
             ) : null}
           </div>
         ) : tab === 'stream' ? (
@@ -234,20 +260,20 @@ export function BranchInspector({
             <ConversationView
               entry={conversation}
               variant="detail"
-              emptyText="(no messages in this branch)"
+              emptyText="该分支暂无对话消息"
             />
           </div>
         ) : (
           <div className="inspector-log">
             {model ? (
               <div className="log-line">
-                <span className="text-muted">model      </span>
+                <span className="text-muted">模型       </span>
                 <span className="text-primary">{model}</span>
               </div>
             ) : null}
             {chance ? (
               <div className="log-line">
-                <span className="text-muted">chance     </span>
+                <span className="text-muted">投机点     </span>
                 <span className="text-primary">
                   {shortId(chance.chanceId)} ({chanceStageLabel(chance.stage)} · {authorityStateLabel(chance.authorityState)})
                 </span>
@@ -255,7 +281,7 @@ export function BranchInspector({
             ) : null}
             {adoptions.length > 0 ? (
               <div className="log-line">
-                <span className="text-muted">adopted    </span>
+                <span className="text-muted">采纳       </span>
                 <span className="val-spec">
                   → {adoptions.map((a) => `${shortId(a.chanceId)} (${a.toolName})`).join(', ')}
                 </span>
@@ -263,18 +289,18 @@ export function BranchInspector({
             ) : null}
             {branch.cleanupState !== 'not_needed' ? (
               <div className="log-line">
-                <span className="text-muted">cleanup    </span>
+                <span className="text-muted">清理       </span>
                 <span className="text-secondary">{cleanupStateLabel(branch.cleanupState)}</span>
               </div>
             ) : null}
             {branch.environment ? (
               <>
                 <div className="log-line">
-                  <span className="text-muted">runtime    </span>
+                  <span className="text-muted">运行环境   </span>
                   <span className="text-primary">
                     {runtimeStateLabel(branch.environment.state)}
                     {branch.environment.independentInstance !== null
-                      ? branch.environment.independentInstance ? ' · isolated' : ' · shared'
+                      ? branch.environment.independentInstance ? ' · 独立隔离' : ' · 共享'
                       : ''}
                   </span>
                 </div>
@@ -283,7 +309,7 @@ export function BranchInspector({
                 ) : null}
               </>
             ) : (
-              <div className="log-line text-muted">(no environment metadata)</div>
+              <div className="log-line text-muted">暂无运行环境信息</div>
             )}
           </div>
         )}

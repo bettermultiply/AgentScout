@@ -7,13 +7,13 @@ import type { HistoryRunSummary } from '../types'
 function formatRelativeTime(ms: number | null): string {
   if (ms === null || !Number.isFinite(ms)) return '—'
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000))
-  if (diffSec < 60) return 'just now'
+  if (diffSec < 60) return '刚刚'
   const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) return `${diffMin}m ago`
+  if (diffMin < 60) return `${diffMin} 分钟前`
   const diffHr = Math.floor(diffMin / 60)
-  if (diffHr < 24) return `${diffHr}h ago`
+  if (diffHr < 24) return `${diffHr} 小时前`
   const diffDay = Math.floor(diffHr / 24)
-  if (diffDay < 30) return `${diffDay}d ago`
+  if (diffDay < 30) return `${diffDay} 天前`
   const date = new Date(ms)
   return `${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
 }
@@ -21,7 +21,7 @@ function formatRelativeTime(ms: number | null): string {
 function runTitle(run: HistoryRunSummary): string {
   const titled = run.tasks.find((task) => task.title)?.title
   if (titled) return titled
-  return run.active ? 'New session' : shortId(run.run_id)
+  return run.active ? '新会话' : shortId(run.run_id)
 }
 
 function runStatusDotColor(run: HistoryRunSummary): string {
@@ -89,7 +89,7 @@ export function HistoryDrawer() {
     <aside className="runs-drawer" id="history-drawer" aria-label="会话列表">
       <header className="runs-drawer-header">
         <div className="runs-drawer-label">
-          <span>RUNS</span>
+          <span>会话</span>
           <span className="runs-count">{runs.length}</span>
         </div>
         <div className="runs-drawer-actions">
@@ -121,7 +121,7 @@ export function HistoryDrawer() {
           <input
             type="search"
             value={query}
-            placeholder="Filter runs…"
+            placeholder="筛选会话…"
             aria-label="筛选会话"
             onChange={(event) => setQuery(event.target.value)}
           />
@@ -137,9 +137,9 @@ export function HistoryDrawer() {
             </button>
           </div>
         ) : historyLoading && runs.length === 0 ? (
-          <div className="runs-empty">loading…</div>
+          <div className="runs-empty">加载中…</div>
         ) : filtered.length === 0 ? (
-          <div className="runs-empty">{query.trim() ? 'no matches' : 'no runs'}</div>
+          <div className="runs-empty">{query.trim() ? '无匹配会话' : '暂无会话'}</div>
         ) : (
           filtered.map((run) => {
             const isSelected = activeRunId === run.run_id
