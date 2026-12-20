@@ -4,6 +4,7 @@ pub use ascout::control_plane::gateway::ui::Request;
 use ascout::control_plane::observation::{ObservationContent, StateEventSet};
 use ascout::control_plane::speculative_tree::{BranchStatus, CleanupState, RuntimeExecutionState};
 use ascout::control_plane::ui_projection::UiProjection;
+use ascout::protocol::contract::MaterializationConflict;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -63,6 +64,9 @@ pub struct AScoutRunView {
     pub running: bool,
     pub notice: String,
     pub connected: bool,
+    pub materialization_conflicts: Vec<MaterializationConflict>,
+    pub saved_time_measured_ms: Option<f64>,
+    pub saved_time_estimated_ms: Option<f64>,
 }
 
 pub fn run_view(set: StateEventSet) -> AScoutRunView {
@@ -75,6 +79,9 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
         running: false,
         notice: String::new(),
         connected: true,
+        materialization_conflicts: Vec::new(),
+        saved_time_measured_ms: None,
+        saved_time_estimated_ms: None,
     };
     for event in set.events {
         view.events.push(serde_json::to_value(&event).unwrap());
@@ -151,6 +158,16 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
                     branch.runtime = Some(state);
                 }
             }
+            ObservationContent::Settlement { time_ms, .. } => {
+                if let Some(m) = time_ms.measured {
+                    view.saved_time_measured_ms =
+                        Some(view.saved_time_measured_ms.unwrap_or(0.0) + m);
+                }
+                if let Some(e) = time_ms.estimated {
+                    view.saved_time_estimated_ms =
+                        Some(view.saved_time_estimated_ms.unwrap_or(0.0) + e);
+                }
+            }
             ObservationContent::RunStatus {
                 ready,
                 running,
@@ -161,17 +178,7 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
                 view.ready = ready;
                 view.running = running;
                 view.notice = notice;
-                if !materialization_conflicts.is_empty() {
-                    view.notice = materialization_conflicts.iter().fold(
-                        format!("{}\n/overwrite, /skip, /discard", view.notice),
-                        |mut text, conflict| {
-                            use std::fmt::Write;
-                            let _ = write!(text, "\n{}: {}{}", conflict.path, conflict.reason,
-                                if conflict.overwritable { "" } else { " (cannot overwrite)" });
-                            text
-                        },
-                    );
-                }
+                view.materialization_conflicts = materialization_conflicts;
                 view.connected = connected;
                 if !connected {
                     view.prompts.clear();
