@@ -1,0 +1,139 @@
+name: Release Linux Prebuilt Bundle
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        type: string
+      pi_repo:
+        description: "Pi Git repository URL or owner/repo to bundle"
+        required: true
+        type: string
+      pi_ref:
+        description: "Pi Git ref (tag, branch, or commit SHA) to lock"
+        required: false
+        default: "main"
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout AgentScout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build WebUI and instrumentation dependencies
+        run: |
+          cd webui && npm ci && npm run build
+          cd ../instrumentation/core && npm ci
+
+      - name: Build release binaries
+        run: cargo build --release --bins
+
+      - name: Fetch locked Pi runtime
+        env:
+          PI_REPO: ${{ inputs.pi_repo }}
+          PI_REF: ${{ inputs.pi_ref }}
+          PI_REPO_TOKEN: ${{ secrets.PI_REPO_TOKEN }}
+        run: |
+          set -eu
+          repo="$PI_REPO"
+          case "$repo" in
+            http://*|https://*|git@*) ;;
+            *)
+              if [ -n "${PI_REPO_TOKEN:-}" ]; then
+                repo="https://x-access-token:${PI_REPO_TOKEN}@github.com/${repo}.git"
+              else
+                repo="https://github.com/${repo}.git"
+              fi
+              ;;
+          esac
+          git clone "$repo" /tmp/pi-src
+          git -C /tmp/pi-src checkout "$PI_REF"
+          if [ -f /tmp/pi-src/package-lock.json ]; then
+            npm ci --prefix /tmp/pi-src
+          elif [ -f /tmp/pi-src/package.json ]; then
+            npm install --prefix /tmp/pi-src
+          fi
+          rm -rf /tmp/pi-src/.git
+
+      - name: Stage release bundle
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -eu
+          stage="/tmp/ascout-linux-x86_64"
+          rm -rf "$stage"
+          mkdir -p \
+            "$stage/bin" \
+            "$stage/policies" \
+            "$stage/instrumentation/pi" \
+            "$stage/instrumentation/dsh" \
+            "$stage/instrumentation/core" \
+            "$stage/pi"
+
+          install -m 755 target/release/ascout-control-plane "$stage/bin/ascout-control-plane"
+          install -m 755 target/release/ascout-runtime-adapter "$stage/bin/ascout-runtime-adapter"
+          install -m 755 target/release/ascout-fs-holder "$stage/bin/ascout-fs-holder"
+
+          cp -a assets/policy/. "$stage/policies/"
+          cp -a instrumentation/pi/. "$stage/instrumentation/pi/"
+          cp -a instrumentation/dsh/. "$stage/instrumentation/dsh/"
+          cp -a instrumentation/core/. "$stage/instrumentation/core/"
+          cp -a /tmp/pi-src/. "$stage/pi/"
+          cp config.example.toml "$stage/config.example.toml"
+          install -m 755 scripts/uninstall.sh "$stage/uninstall.sh"
+          printf '%s\n' "$VERSION" > "$stage/VERSION"
+
+          mkdir -p dist
+          tar -C /tmp -czf "dist/ascout-linux-x86_64.tar.gz" "ascout-linux-x86_64"
+          install -m 755 scripts/install.sh dist/install.sh
+          install -m 755 scripts/uninstall.sh dist/uninstall.sh
+          (cd dist && sha256sum ascout-linux-x86_64.tar.gz > SHA256SUMS)
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -eu
+          if gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release upload "$VERSION" \
+              dist/ascout-linux-x86_64.tar.gz \
+              dist/SHA256SUMS \
+              dist/install.sh \
+              dist/uninstall.sh \
+              --clobber
+          else
+            flags=""
+            if [ "$PRERELEASE" = "true" ]; then
+              flags="--prerelease"
+            fi
+            gh release create "$VERSION" \
+              dist/ascout-linux-x86_64.tar.gz \
+              dist/SHA256SUMS \
+              dist/install.sh \
+              dist/uninstall.sh \
+              --title "AScout $VERSION" \
+              --generate-notes \
+              $flags
+          fi
