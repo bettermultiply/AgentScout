@@ -130,13 +130,14 @@ export function ChatPane() {
   const ready = activeRunLive && (state.runStatus?.ready ?? false)
   const running = activeRunLive && Boolean(state.runStatus?.running)
   const isCurrent = Boolean(isDormant ? activeRunResumable : Boolean(current))
+  const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
+  const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
   const canSend = Boolean(
     activeRunId &&
       !busy &&
+      conflicts.length === 0 &&
       ((activeRunLive && connected && ready) || (isDormant && activeRunResumable)),
   )
-  const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
-  const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
   const canOverwriteAll =
     conflicts.length > 0 && conflicts.every((conflict) => conflict.overwritable)
   const conflictSignature = useMemo(
@@ -312,13 +313,11 @@ export function ChatPane() {
   }
 
   function toggleSettings() {
-    setSettingsOpen((open) => {
-      const next = !open
-      if (next && !model.trim() && activeModel) {
-        setModel(activeModel)
-      }
-      return next
-    })
+    const next = !settingsOpen
+    if (next && !model.trim() && activeModel) {
+      setModel(activeModel)
+    }
+    setSettingsOpen(next)
   }
 
   async function submit(text = prompt) {
@@ -740,7 +739,9 @@ export function ChatPane() {
 
           {requestError ? <div className="composer-error">{requestError}</div> : null}
 
-          {isDormant && !activeRunResumable ? (
+          {conflicts.length > 0 ? (
+            <div className="composer-hint">存在未处理的写回冲突，请先在上方选择处理方式</div>
+          ) : isDormant && !activeRunResumable ? (
             <div className="composer-hint">该运行缺少可恢复的会话记录，仅支持只读回看</div>
           ) : !isDormant && !connected ? (
             <div className="composer-hint">控制面未连接，输入暂不可用。</div>
@@ -756,11 +757,13 @@ export function ChatPane() {
               value={prompt}
               disabled={!canSend}
               placeholder={
-                isDormant && activeRunResumable
-                  ? '输入消息以恢复会话…'
-                  : isDormant
-                    ? '只读'
-                    : '输入消息或引导当前执行…'
+                conflicts.length > 0
+                  ? '请先处理上方写回冲突'
+                  : isDormant && activeRunResumable
+                    ? '输入消息以恢复会话…'
+                    : isDormant
+                      ? '只读'
+                      : '输入消息或引导当前执行…'
               }
               aria-label="消息"
               onChange={(event) => {
