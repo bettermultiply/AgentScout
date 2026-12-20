@@ -9,7 +9,8 @@ on:
         type: string
       pi_repo:
         description: "Pi Git repository URL or owner/repo to bundle"
-        required: true
+        required: false
+        default: "earendil-works/pi"
         type: string
       pi_ref:
         description: "Pi Git ref (tag, branch, or commit SHA) to lock"

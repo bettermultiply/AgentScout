@@ -13,7 +13,7 @@ STATE_DIR="${STATE_ROOT}/fs-state"
 
 usage() {
     cat <<'EOF'
-Usage: uninstall.sh [options]
+Usage: ascout uninstall [options]
 
 Uninstall AScout cleanly without touching ~/.pi or ~/.pi/agent.
 
@@ -98,7 +98,7 @@ if [ "$need_sudo" -eq 1 ]; then
 fi
 
 # 3. Remove user binaries and installed runtime assets.
-rm -f "${USER_BINDIR}/ascout" "${USER_BINDIR}/ascout-control-plane" "${USER_BINDIR}/ascout-uninstall"
+rm -f "${USER_BINDIR}/ascout" "${USER_BINDIR}/ascout-control-plane"
 rm -rf "${DATADIR}/policies" "${DATADIR}/instrumentation" "${DATADIR}/pi" "${DATADIR}/uninstall.sh"
 
 if [ "$PURGE" -eq 1 ]; then

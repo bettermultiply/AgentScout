@@ -461,7 +461,6 @@ impl RunHost for WebRunManager {
 
 pub fn run(
     address: &str,
-    open_browser: bool,
     template: WebLaunchTemplate,
     initial_run_id: String,
     initial_lock: fs::File,
@@ -479,7 +478,9 @@ pub fn run(
         },
     )?;
 
-    if open_browser {
+    let has_gui = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    if has_gui {
         let url = format!("http://{}", server.address());
         let _ = std::process::Command::new("xdg-open")
             .arg(&url)
