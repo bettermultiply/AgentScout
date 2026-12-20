@@ -1,4 +1,10 @@
-"""Standalone read-only model exploration policy."""
+"""Standalone read-only model exploration policy.
+
+Admits authority model_inference boundaries prior to file edits (and optionally
+re-enters when the authority shifts back to reading untouched files), runs a
+bounded read-only fast-model scout draft, and salvages novel untainted read-only
+context back to the authority branch.
+"""
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
@@ -7,8 +13,8 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import check_workspace_effect, is_scratch_write, path_overlaps, workspace_shell_boundary
-from ascout_policy.info_match import extract_info_set
+from ascout_policy.guards import is_scratch_write, path_overlaps, workspace_shell_boundary
+from ascout_policy.info_match import extract_info_set, is_readonly_action
 from ascout_policy.readonly_salvage import collect_readonly_salvage
 
 
@@ -24,19 +30,18 @@ def _normalize_path(path: str, workspace: str) -> str:
 
 
 def _readonly_action(tool: str | None, arguments: Mapping[str, Any]) -> bool:
-    if tool in ('read', 'grep', 'glob'):
+    if tool in ('grep', 'glob'):
         path = arguments.get('path', '.')
-        return (
-            isinstance(path, str)
-            and '..' not in path.split('/')
-            and (tool != 'read' or extract_info_set([{'name': tool, 'arguments': dict(arguments)}]).pure_readonly)
-        )
+        return isinstance(path, str) and '..' not in path.split('/')
+    if tool == 'read':
+        path = arguments.get('path', '.')
+        return isinstance(path, str) and '..' not in path.split('/') and is_readonly_action(tool, dict(arguments))
     if tool == 'bash':
         command = arguments.get('command')
         return (
             isinstance(command, str)
             and bool(command.strip())
-            and extract_info_set([{'name': tool, 'arguments': dict(arguments)}]).pure_readonly
+            and is_readonly_action(tool, dict(arguments))
             and workspace_shell_boundary(command)
         )
     return False
@@ -56,7 +61,11 @@ def _entry_write_paths(
         }
         if paths:
             return True, paths
-        if record.truncated and entry.tool_name in ('edit', 'write', 'bash') and not _readonly_action(entry.tool_name, entry.arguments):
+        if (
+            record.truncated
+            and entry.tool_name in ('edit', 'write', 'bash')
+            and not _readonly_action(entry.tool_name, entry.arguments)
+        ):
             return True, set()
         return False, set()
 
@@ -153,7 +162,7 @@ def extent(
 
 def effect(effect: ap.EffectAction) -> ap.Effect:
     if _readonly_action(effect.tool, effect.arguments):
-        return check_workspace_effect(effect)
+        return ap.Effect.allow()
     return ap.Effect.deny('readonly_model_explore')
 
 
@@ -175,13 +184,17 @@ def match(
         workspace=workspace,
         config=policy_config,
     )
-    return ap.Match.incompatible(salvageable_results=safe)
+    return ap.Match.incompatible({'salvage_count': len(safe)}, salvageable_results=safe)
 
 
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    seen: set[str] = set()
     dispositions: dict[str, ap.Disposition] = {}
     for cand in candidates:
-        safe = list(cand.match.salvageable_results)
+        safe = [
+            res for res in cand.match.salvageable_results
+            if not (res.notification in seen or seen.add(res.notification))
+        ]
         if not cand.is_finished:
             dispositions[cand.branch_id] = ap.Yield(results=safe)
         else:

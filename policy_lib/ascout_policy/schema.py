@@ -1149,14 +1149,35 @@ class DisposeCandidate:
     usage: Mapping[str, Any]
     action_writer_conflicts: Mapping[str, tuple[str, ...]] = field(default_factory=lambda: _EMPTY_MAP)
     local_disposition: Disposition | None = None
+    deferred_fork_post_writes: Mapping[str, Any] | None = None
+    deferred_unsalvageable_actions: frozenset[str] = frozenset()
+    deferred_model_output_safe: bool = True
 
     def conflicts_with_writer(self, action_id: str, writer_branch_id: str | None) -> bool:
         if not writer_branch_id:
             return False
         return writer_branch_id in (self.action_writer_conflicts.get(action_id) or ())
 
+    @property
+    def deferred_promote_eligible(self) -> bool:
+        pw = self.deferred_fork_post_writes
+        return pw is None or (bool(pw.get('complete')) and bool(pw.get('empty')))
+
+    def filter_deferred_salvage(self, results: Sequence[DeliveredResult]) -> list[DeliveredResult]:
+        pw = self.deferred_fork_post_writes
+        if pw is None:
+            return list(results)
+        if not pw.get('complete'):
+            return []
+        empty = bool(pw.get('empty'))
+        blocked = self.deferred_unsalvageable_actions
+        return [
+            r for r in results
+            if r.id not in blocked and (empty or not r.files)
+        ]
+
     @classmethod
-    def _from_raw(cls, raw: Any) -> DisposeCandidate:
+    def _from_raw(cls, raw: Any, top_deferred: Any = None) -> DisposeCandidate:
         if isinstance(raw, DisposeCandidate):
             return raw
         raw_conflicts = raw.get('action_writer_conflicts')
@@ -1165,6 +1186,10 @@ class DisposeCandidate:
             if isinstance(raw_conflicts, Mapping) and raw_conflicts
             else _EMPTY_MAP
         )
+        raw_pw = raw.get('deferred_fork_post_writes')
+        if not isinstance(raw_pw, Mapping):
+            raw_pw = top_deferred if isinstance(top_deferred, Mapping) else None
+        raw_unsalvageable = raw.get('deferred_unsalvageable_actions') or ()
         return cls(
             branch_id=str(raw['branch_id']),
             chance_id=str(raw.get('chance_id') or ''),
@@ -1179,6 +1204,9 @@ class DisposeCandidate:
             usage=_freeze_map(raw.get('usage')),
             action_writer_conflicts=conflicts,
             local_disposition=_disposition_from_raw(raw.get('local_disposition')),
+            deferred_fork_post_writes=_freeze_map(raw_pw) if raw_pw is not None else None,
+            deferred_unsalvageable_actions=frozenset(str(a) for a in raw_unsalvageable),
+            deferred_model_output_safe=bool(raw.get('deferred_model_output_safe', True)),
         )
 
 
@@ -1666,6 +1694,7 @@ def _unpack_param(decision: str, name: str, data: Mapping[str, Any]) -> Any:
     if decision == 'launch' and name == 'authority':
         return val
     if decision == 'dispose' and name == 'candidates':
-        return _LazySeq(val or (), DisposeCandidate._from_raw)
+        top_pw = data.get('deferred_fork_post_writes')
+        return _LazySeq(val or (), lambda raw: DisposeCandidate._from_raw(raw, top_pw))
     unpack = _UNPACKERS.get(name)
     return unpack(val) if unpack is not None else val

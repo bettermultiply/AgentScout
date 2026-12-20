@@ -17,19 +17,19 @@ policy_model_grant:
   timeout_ms: 10000
 
 select:
-  max_active_candidates: 4
+  max_active_candidates: 2
 rebalance: false
+
 rules:
   - name: bash_verification
     admit:
       include: [{kind: tool, name: bash, max_depth: 1}]
-      function: verify_command
+      function: admit
     launch: eager
     predict:
+      function: predict
       history: {mode: transcript_tail, max_entries: 30}
-      action_io_scope: full
       policy_config:
-        outcome_predictor: model
         predictor_model: deepseek/deepseek-flash
         on_failure:
           model: deepseek/deepseek-flash
@@ -38,10 +38,13 @@ rules:
             The command failed. Do not rerun it.
             Inspect the source code you think may have caused the test failure.
     extent:
+      function: extent
       max_steps: 12
     effect: allow
     match:
+      function: match
       outcome: tool_output
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
+    dispose: dispose

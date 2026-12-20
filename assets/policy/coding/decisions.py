@@ -23,10 +23,8 @@ from ascout_policy.post_edit_test import (
 )
 from ascout_policy.shell_parse import (
     entry_output,
-    is_literal_readonly,
     iter_shell_tokens,
     may_expose_environment,
-    split_literal_and,
 )
 from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
@@ -413,101 +411,6 @@ def rebalance(
     )
 
 
-def _matched_tool_pairs(
-    calls: Sequence[Mapping[str, Any]] | None,
-    actions: Sequence[ap.ToolRecord],
-    candidate: ap.CandidateFacts,
-    workspace: str,
-) -> tuple[list[dict[str, Any]] | None, bool]:
-    """Pair completed tools in execution order and keep their effect dependencies together."""
-    if not calls or not candidate.tool_reuse_eligible:
-        return None, False
-    if any(not isinstance(call.get('id'), str) for call in calls):
-        return None, False
-
-    def relative(path: Any) -> bool:
-        return isinstance(path, str) and all(piece not in ('', '.', '..') and '\0' not in piece for piece in path.split('/'))
-
-    def separate(path: str, other: Any) -> bool:
-        return relative(other) and path != other and not path.startswith(other + '/') and not other.startswith(path + '/')
-
-    def pair(source: ap.ToolRecord | Mapping[str, Any], target: Mapping[str, Any], running: bool = False):
-        is_rec = isinstance(source, ap.ToolRecord)
-        name = source.tool_name if is_rec else source.get('tool_name')
-        args = dict(source.arguments if is_rec else (source.get('arguments') or {}))
-        target_args = target.get('arguments') or {}
-        if name != target.get('name'):
-            return None
-        result = (source.result if is_rec else source.get('result')) or {}
-        res_map = result if isinstance(result, Mapping) else {}
-        code = source.exit_code if is_rec else verification_exit_code(res_map)
-        if code is None and res_map:
-            code = verification_exit_code(res_map)
-        status = source.status if is_rec else source.get('status')
-        is_error = res_map.get('is_error', source.is_error if is_rec else None)
-        if not running and (
-            status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED, 'succeeded', 'failed')
-            or type(is_error) is not bool
-        ):
-            return None
-        action_id = source.action_id if is_rec else source['action_id']
-        mapping: dict[str, Any] = {'source_action_id': action_id, 'target_action_id': target['id']}
-        if name == 'write' and args == target_args and len(calls) > 1:
-            path = args.get('path')
-            if (
-                isinstance(workspace, str)
-                and workspace.startswith('/')
-                and relative(path)
-                and set(args) == {'path', 'content'}
-                and isinstance(args['content'], str)
-                and (running or not is_error)
-                and all(
-                    call is target or (call['name'] == 'read' and separate(path, (call.get('arguments') or {}).get('path')))
-                    for call in calls
-                )
-            ):
-                return mapping, path
-        if name != 'bash' or (not running and (code is None or (code != 0) != is_error)):
-            return None
-        command = args.get('command')
-        if not is_literal_readonly(command):
-            return None
-        if args == target_args and len(calls) > 1:
-            return mapping, None
-        parts = split_literal_and(target_args.get('command'))
-        if not parts or {**args, 'command': target_args['command']} != target_args:
-            return None
-        if command == parts[0]:
-            if running or code == 0:
-                mapping.update(arguments={**target_args, 'command': ' && '.join(parts[1:])}, output_position='before')
-            return mapping, None
-        if command == parts[-1]:
-            mapping.update(arguments={**target_args, 'command': ' && '.join(parts[:-1])}, output_position='after')
-            return mapping, None
-        return None
-
-    active = candidate.active_tools
-    if active:
-        return None, not actions and any(
-            entry.get('started_at_ms') is not None and pair(entry, target, True)
-            for entry in active
-            for target in calls
-        )
-    available = iter(calls)
-    pairs = []
-    for entry in actions:
-        for target in available:
-            paired = pair(entry, target)
-            if paired:
-                pairs.append(paired)
-                break
-        else:
-            return None, False
-    if not pairs:
-        return None, False
-    return [{'mapping': mapping, 'file_dependency': dependency} for mapping, dependency in pairs], False
-
-
 def _match_model(
     proposal: ap.ProposalView,
     outcome: Any,
@@ -521,38 +424,6 @@ def _match_model(
     payload_map = proposal.payload if isinstance(proposal.payload, Mapping) else {}
     predicted = candidate.tool_calls if proposal.payload is None else (payload_map.get('tool_calls') or ())
     proactive = (proposal.provenance or {}).get('label') == POST_EDIT_TEST
-    pairs, running = _matched_tool_pairs(calls, actions, candidate, workspace)
-    if pairs:
-        reusable = [
-            ap.ToolReuse(
-                source_action_id=p['mapping']['source_action_id'],
-                target_action_id=p['mapping']['target_action_id'],
-                arguments=p['mapping'].get('arguments'),
-                output_position=p['mapping'].get('output_position'),
-            )
-            for p in pairs
-        ]
-        pair_results = [
-            ap.DeliveredResult(
-                id=p['mapping']['source_action_id'],
-                notification='Matching tool result transferred.',
-                files=(),
-            )
-            for p in pairs
-            if p.get('file_dependency') is None
-        ]
-        seen_ids = {r.id for r in pair_results}
-        combined_results = [*pair_results, *(r for r in salvageable if r.id not in seen_ids)]
-        return ap.Match.incompatible(
-            {'matched_tool_pairs': pairs},
-            reusable_tools=reusable,
-            salvageable_results=combined_results,
-        )
-    if running:
-        return ap.Match.incompatible(
-            {'matching_tool_running': True, 'audit': 'waiting for matching candidate tool result'},
-            salvageable_results=salvageable,
-        )
     if proactive:
         if len(calls or ()) > 1:
             return ap.Match.incompatible(salvageable_results=salvageable)
@@ -853,18 +724,6 @@ def _dispose_one(
     fast = model != authority_model if model else bool((provenance.get('extra') or {}).get('uses_candidate_model'))
     compatible = entry.match.verdict == ap.MatchVerdict.COMPATIBLE
 
-    if details.get('matched_tool_pairs') and entry.match.reusable_tools:
-        pairs = details['matched_tool_pairs']
-        non_file_ids = {
-            p['mapping']['source_action_id']
-            for p in pairs
-            if p.get('file_dependency') is None
-        }
-        return ap.Salvage(
-            reuse_tool_result=list(entry.match.reusable_tools),
-            results=[r for r in entry.match.salvageable_results if r.id in non_file_ids],
-        )
-
     if (
         compatible
         and not entry.yielded
@@ -872,7 +731,7 @@ def _dispose_one(
         and (not fast or details.get('matched_tool_calls'))
     ):
         return ap.Promote()
-    if not entry.is_finished and (details.get('verification_running') or details.get('matching_tool_running')):
+    if not entry.is_finished and details.get('verification_running'):
         return ap.Wait()
 
     safe = list(entry.match.salvageable_results)

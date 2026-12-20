@@ -12,7 +12,7 @@ requires:
   models: [deepseek/deepseek-flash]
 
 select:
-  max_active_candidates: 4
+  max_active_candidates: 1
 rebalance: false
 
 rules:
@@ -20,8 +20,8 @@ rules:
     admit:
       include: [{kind: model_inference, max_depth: 1}]
       history: {mode: transcript_tail, max_entries: 64}
-      function: admit
       action_io_scope: full
+      function: admit
       policy_config:
         reenter_on_read_shift: false
     launch: eager
@@ -39,8 +39,6 @@ rules:
     match:
       function: match
       history: {mode: transcript_tail, max_entries: 30}
-      action_io_scope: since_chance
       policy_config:
         max_batch_chars: 24000
-    dispose:
-      function: dispose
+    dispose: dispose
