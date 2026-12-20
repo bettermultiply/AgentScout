@@ -2198,11 +2198,6 @@ impl SpeculativeTree {
         record["previous_status"] = json!(previous_status);
         record["full"] = json!(partial.is_none());
         record["part"] = partial.map_or(Value::Null, |part| part.ledger(disposition));
-        // These legacy ledger fields describe the steps completed before Runtime acceptance.
-        record["parked"] = json!(true);
-        record["suspend_requested"] = json!(true);
-        record["suspended"] = json!(true);
-        record["prepared"] = json!(true);
         let Some(outcome) = outcome else {
             self.record_runtime_state(&candidate, RuntimeExecutionState::Failed)?;
             record["disposition"] = json!("Discard");

@@ -1152,13 +1152,7 @@ impl SpeculationCoordinator {
             });
         let ended_at_ms = started_at_ms + started.elapsed().as_millis() as u64;
         if let Ok(value) = &result {
-            if let Some(allowed) = value.as_bool() { span.record("allowed", allowed); }
-            if let Some(items) = value.as_array() { span.record("result_count", items.len()); }
-            let outcome = value["actions"][0]["intent"].as_str()
-                .or_else(|| value["verdict"].as_str()).or_else(|| value.as_str());
-            if let Some(outcome @ ("Promote" | "Salvage" | "Yield" | "Wait" | "Discard" | "compatible" | "incompatible" | "continue" | "stop")) = outcome {
-                span.record("result", outcome);
-            }
+            record_policy_span_attributes(&span, decision, value);
         }
         crate::telemetry::finish(&span, &result);
         self.phase_timings.borrow_mut().push(json!({
@@ -2802,5 +2796,91 @@ fn build_freshness_inputs(
         action_reads: branch.progress.action_read_entries(),
         action_writes: branch.progress.action_write_entries(),
         authority_writes,
+    }
+}
+
+fn policy_span_result(decision: Decision, value: &Value) -> Option<String> {
+    if decision == Decision::Dispose {
+        let dispositions = value.as_object()?;
+        let intents: Vec<&str> = ["Promote", "Salvage", "Yield", "Wait", "Discard"]
+            .into_iter()
+            .filter(|&expected| {
+                dispositions
+                    .values()
+                    .any(|entry| entry["intent"].as_str() == Some(expected))
+            })
+            .collect();
+        return (!intents.is_empty()).then(|| intents.join(","));
+    }
+    let outcome = value["verdict"]
+        .as_str()
+        .or_else(|| value["mode"].as_str())
+        .or_else(|| value.as_str());
+    match outcome {
+        Some(
+            outcome @ ("compatible"
+            | "incompatible"
+            | "allow"
+            | "block"
+            | "deny"
+            | "simulate"
+            | "continue"
+            | "stop"),
+        ) => Some(outcome.to_owned()),
+        _ => None,
+    }
+}
+
+fn record_policy_span_attributes(span: &tracing::Span, decision: Decision, value: &Value) {
+    if let Some(allowed) = value.as_bool().or_else(|| value["admit"].as_bool()) {
+        span.record("allowed", allowed);
+    }
+    if let Some(items) = value.as_array() {
+        span.record("result_count", items.len());
+    } else if decision == Decision::Dispose
+        && let Some(dispositions) = value.as_object()
+    {
+        span.record("result_count", dispositions.len());
+    }
+    if let Some(outcome) = policy_span_result(decision, value) {
+        span.record("result", outcome.as_str());
+    }
+}
+
+#[cfg(test)]
+mod policy_span_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn policy_span_result_formats_cohort_dispose_dictionary() {
+        assert_eq!(
+            policy_span_result(
+                Decision::Dispose,
+                &json!({
+                    "candidate-2": {"intent": "Discard"},
+                    "candidate-1": {"intent": "Promote"},
+                    "candidate-3": {"intent": "Discard"},
+                })
+            )
+            .as_deref(),
+            Some("Promote,Discard")
+        );
+        assert_eq!(
+            policy_span_result(
+                Decision::Dispose,
+                &json!({"candidate-1": {"intent": "Yield"}})
+            )
+            .as_deref(),
+            Some("Yield")
+        );
+        assert_eq!(
+            policy_span_result(Decision::Dispose, &json!({})),
+            None
+        );
+        assert_eq!(
+            policy_span_result(Decision::Effect, &json!({"mode": "simulate"})).as_deref(),
+            Some("simulate")
+        );
     }
 }

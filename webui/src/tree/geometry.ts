@@ -5,14 +5,14 @@ import { makeWidthAt, ordinaryOutline, placeForks, placeStems, startLead } from 
 import { ellipseSides, sectionSides, outlineCurves, type ClosedPath, type Cubic } from '../geometry/curves'
 import { connectionSide, connectSides, type ConnectionSides } from '../geometry/connection'
 
-export const NODE_HALF_WIDTH = FIXED_GEOMETRY.nodeOrigin
-export const NODE_WIDTH = NODE_HALF_WIDTH * 2
+const NODE_HALF_WIDTH = FIXED_GEOMETRY.nodeOrigin
+const NODE_WIDTH = NODE_HALF_WIDTH * 2
 
 export interface TreeLayoutOptions {
   hiddenBranchIds?: ReadonlySet<string>
 }
 
-export interface TreeLayoutStats {
+interface TreeLayoutStats {
   computedBranches: number
   computedWalks: number
   incrementalWalks: number
@@ -22,7 +22,7 @@ export interface TreeLayoutStats {
   entries: number
 }
 
-export interface BranchSection {
+interface BranchSection {
   id: string
   twig: CallGroup | null
   leaves: CallGroup[]
@@ -88,11 +88,11 @@ export interface BranchGeometry {
   validationEnd: { x1: number; y1: number; x2: number; y2: number; validatedAtMs: number } | null
 }
 
-export function stemLength(durationMs: number | null, tuning: TreeTuning = DEFAULT_TUNING): number {
+function stemLength(durationMs: number | null, tuning: TreeTuning = DEFAULT_TUNING): number {
   return tuning.stemK * Math.log1p((durationMs ?? 0) / tuning.stemTauMs)
 }
 
-export function leafLength(durationMs: number | null, tuning: TreeTuning = DEFAULT_TUNING): number {
+function leafLength(durationMs: number | null, tuning: TreeTuning = DEFAULT_TUNING): number {
   const share = Math.min(1, Math.log1p((durationMs ?? 0) / tuning.leafTauMs) / Math.log1p(tuning.leafReferenceMs / tuning.leafTauMs))
   return tuning.leafMin + (tuning.leafMax - tuning.leafMin) * share
 }
@@ -123,7 +123,7 @@ function lowerBound(values: readonly number[], target: number): number {
   return low
 }
 
-export function sampleGeometry(geometry: BranchGeometry, distance: number): { x: number; y: number; width: number } {
+function sampleGeometry(geometry: BranchGeometry, distance: number): { x: number; y: number; width: number } {
   const points = geometry.pathPoints
   if (points.length === 1) return { ...points[0], width: geometry.trunkWidths[0] }
   const distances = geometry.pathDistances
@@ -169,7 +169,7 @@ function connectionPath(path: ClosedPath): PathGeometry {
   return { d: `${parts.join(' ')} Z`, points, stroke: 0 }
 }
 
-export function trunkOutline(points: Point[], widths: number[], initialAngle = 0, crossSectionStroke = 1): PathGeometry {
+function trunkOutline(points: Point[], widths: number[], initialAngle = 0, crossSectionStroke = 1): PathGeometry {
   const left: Point[] = []
   const right: Point[] = []
   points.forEach((point, index) => {
@@ -275,7 +275,7 @@ const inputKey = (value: unknown) => JSON.stringify(value, (_key, item: unknown)
   typeof item === 'number' && !Number.isFinite(item) ? String(item) : item)
 
 /** One latest entry per currently visible Branch, never an archive of input revisions. */
-export function createTreeLayoutCache() {
+function createTreeLayoutCache() {
   let entries = new Map<string, LayoutEntry>()
   let taskId: string | null = null
   const stats: TreeLayoutStats = {

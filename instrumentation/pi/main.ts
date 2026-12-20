@@ -373,7 +373,6 @@ async function reportSessionHistory(branch, manager) {
 const runtimeTools = JSON.parse(process.env.ASCOUT_RUNTIME_TOOLS ?? '[]');
 const capabilities = {
     preExecutionInterception:true,
-    localDecisionEvaluation:true,
     modelInferencePreExecutionInterception:true,
     subagentPreExecutionInterception:false,
     checkpointContinuation:true,
