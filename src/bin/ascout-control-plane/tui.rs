@@ -93,7 +93,7 @@ fn run_input(
                 let _ = connection.request(Request::Shutdown);
                 break;
             }
-            Err(mpsc::RecvTimeoutError::Timeout) => tui.handle_escape_timeout(connection, prompt),
+            Err(mpsc::RecvTimeoutError::Timeout) => tui.handle_escape_timeout(connection, &state, prompt),
         }
     }
     Ok(())
@@ -217,6 +217,8 @@ struct TuiState {
     conflict_choice: usize,
     confirm_overwrite: bool,
     conflict_signature: String,
+    command_index: usize,
+    dismissed_command_prompt: Option<String>,
 }
 
 impl TuiState {
@@ -252,6 +254,37 @@ impl TuiState {
             && !self.observing
             && !self.events
             && !state.materialization_conflicts.is_empty()
+    }
+
+    fn matched_commands<'a>(
+        &self,
+        state: &'a AScoutRunView,
+        prompt: Option<(&String, &UiPrompt)>,
+    ) -> Vec<(&'a str, &'a str)> {
+        if prompt.is_some()
+            || self.observing
+            || self.events
+            || !state.materialization_conflicts.is_empty()
+        {
+            return Vec::new();
+        }
+        let prefix = self.input.as_str();
+        if !prefix.starts_with('/')
+            || prefix.chars().any(char::is_whitespace)
+            || self.dismissed_command_prompt.as_deref() == Some(prefix)
+        {
+            return Vec::new();
+        }
+        state
+            .commands
+            .iter()
+            .filter_map(|c| {
+                let name = c["name"].as_str()?;
+                let full = format!("/{name}");
+                full.starts_with(prefix)
+                    .then_some((name, c["description"].as_str().unwrap_or("")))
+            })
+            .collect()
     }
 
     fn status_header(&self, state: &AScoutRunView, prompt: Option<(&String, &UiPrompt)>) -> String {
@@ -293,6 +326,11 @@ impl TuiState {
 
         let spec_part = if active_candidates > 0 {
             format!(" · 投机中({active_candidates})")
+        } else if let Some(saved) = format_saved_time(
+            state.saved_time_measured_ms,
+            state.saved_time_estimated_ms,
+        ) {
+            format!(" · {saved}")
         } else {
             String::new()
         };
@@ -450,16 +488,17 @@ impl TuiState {
                     label
                 ));
             }
-        } else if !self.observing && !self.events && self.input.as_str().starts_with('/') {
-            let prefix = self.input.as_str();
-            content.push_str("\n命令（Tab 补全第一项，Enter 执行）\n");
-            for command in &state.commands {
-                let name = format!("/{}", command["name"].as_str().unwrap_or(""));
-                if name.starts_with(prefix) {
+        } else {
+            let matched = self.matched_commands(state, prompt);
+            if !matched.is_empty() {
+                let active_idx = self.command_index.min(matched.len() - 1);
+                content.push_str("\n命令（↑/↓ 选择 · Tab 补全 · Enter 发送 · Esc 关闭）\n");
+                for (index, (name, desc)) in matched.iter().enumerate() {
                     content.push_str(&format!(
-                        "{}  {}\n",
+                        "{} /{}  {}\n",
+                        if index == active_idx { "❯" } else { " " },
                         name,
-                        command["description"].as_str().unwrap_or("")
+                        desc
                     ));
                 }
             }
@@ -518,6 +557,7 @@ impl TuiState {
         prompt: Option<(&String, &UiPrompt)>,
     ) {
         let in_conflict = self.conflict_mode(state, prompt);
+        let matched_len = self.matched_commands(state, prompt).len();
         let active_buf = if prompt.is_some() {
             &mut self.answer
         } else {
@@ -528,7 +568,6 @@ impl TuiState {
                 prompt.map(|(_, p)| p.kind.as_str()),
                 Some("confirm" | "select")
             );
-
         match self.escape.as_slice() {
             b"\x1b[A" => {
                 if prompt.is_some() {
@@ -536,6 +575,9 @@ impl TuiState {
                 } else if in_conflict {
                     self.conflict_choice = self.conflict_choice.saturating_sub(1);
                     self.confirm_overwrite = false;
+                } else if matched_len > 0 {
+                    let cur = self.command_index.min(matched_len - 1);
+                    self.command_index = (cur + matched_len - 1) % matched_len;
                 } else {
                     self.scroll = self.scroll.saturating_add(3);
                 }
@@ -550,6 +592,9 @@ impl TuiState {
                 } else if in_conflict {
                     self.conflict_choice = (self.conflict_choice + 1).min(2);
                     self.confirm_overwrite = false;
+                } else if matched_len > 0 {
+                    let cur = self.command_index.min(matched_len - 1);
+                    self.command_index = (cur + 1) % matched_len;
                 } else {
                     self.scroll = self.scroll.saturating_sub(3);
                 }
@@ -708,20 +753,31 @@ impl TuiState {
                 self.scroll = 0;
             }
             b'\t' if !self.observing && !self.events && self.input.as_str().starts_with('/') => {
-                let prefix = self.input.as_str();
-                if let Some(name) = state
-                    .commands
-                    .iter()
-                    .filter_map(|c| c["name"].as_str())
-                    .map(|n| format!("/{n}"))
-                    .find(|n| n.starts_with(prefix))
+                let matched = self.matched_commands(state, prompt);
+                if let Some(&(name, _)) = matched
+                    .get(self.command_index.min(matched.len().saturating_sub(1)))
                 {
-                    self.input.set(&name);
+                    self.dismissed_command_prompt = None;
+                    self.command_index = 0;
+                    self.input.set(&format!("/{name} "));
                 }
             }
-            127 | 8 => self.input.backspace(),
+            127 | 8 => {
+                self.dismissed_command_prompt = None;
+                self.command_index = 0;
+                self.input.backspace();
+            }
             b'\r' | b'\n' => {
-                let line = self.input.as_str().to_string();
+                let matched = self.matched_commands(state, prompt);
+                let line = if let Some(&(name, _)) = matched
+                    .get(self.command_index.min(matched.len().saturating_sub(1)))
+                {
+                    format!("/{name}")
+                } else {
+                    self.input.as_str().to_string()
+                };
+                self.dismissed_command_prompt = None;
+                self.command_index = 0;
                 self.input.clear();
                 self.scroll = 0;
                 if line == "/ascout" {
@@ -755,7 +811,11 @@ impl TuiState {
                     let _ = connection.request(request);
                 }
             }
-            byte if byte >= 32 => self.input.push_byte(byte),
+            byte if byte >= 32 => {
+                self.dismissed_command_prompt = None;
+                self.command_index = 0;
+                self.input.push_byte(byte);
+            }
             _ => {}
         }
     }
@@ -763,6 +823,7 @@ impl TuiState {
     fn handle_escape_timeout(
         &mut self,
         connection: &Connection,
+        state: &AScoutRunView,
         prompt: Option<(&String, &UiPrompt)>,
     ) {
         if self.escape == b"\x1b" {
@@ -776,6 +837,9 @@ impl TuiState {
                 }
             } else if self.confirm_overwrite {
                 self.confirm_overwrite = false;
+            } else if !self.matched_commands(state, prompt).is_empty() {
+                self.dismissed_command_prompt = Some(self.input.as_str().to_string());
+                self.command_index = 0;
             } else if self.observing || self.events {
                 if self.selected.is_some() {
                     self.selected = None;
@@ -933,6 +997,40 @@ fn message_text(entry: &serde_json::Value) -> String {
     }
     text.push('\n');
     text
+}
+
+fn format_duration_short(ms: f64) -> String {
+    let abs = ms.abs();
+    if abs < 1000.0 {
+        format!("{}ms", abs.round() as i64)
+    } else if abs < 60_000.0 {
+        let s = abs / 1000.0;
+        if s < 10.0 {
+            format!("{s:.1}s")
+        } else {
+            format!("{s:.0}s")
+        }
+    } else {
+        let total = (abs / 1000.0).round() as i64;
+        format!("{}m{}s", total / 60, total % 60)
+    }
+}
+
+fn format_saved_time(measured: Option<f64>, estimated: Option<f64>) -> Option<String> {
+    if let Some(m) = measured {
+        if m > 0.0 {
+            return Some(format!("省时 {}", format_duration_short(m)));
+        }
+        if m < 0.0 {
+            return None;
+        }
+    }
+    if let Some(e) = estimated
+        && e > 0.0
+    {
+        return Some(format!("省时 ~{}", format_duration_short(e)));
+    }
+    None
 }
 
 fn draw(

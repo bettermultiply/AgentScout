@@ -65,6 +65,8 @@ pub struct AScoutRunView {
     pub notice: String,
     pub connected: bool,
     pub materialization_conflicts: Vec<MaterializationConflict>,
+    pub saved_time_measured_ms: Option<f64>,
+    pub saved_time_estimated_ms: Option<f64>,
 }
 
 pub fn run_view(set: StateEventSet) -> AScoutRunView {
@@ -78,6 +80,8 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
         notice: String::new(),
         connected: true,
         materialization_conflicts: Vec::new(),
+        saved_time_measured_ms: None,
+        saved_time_estimated_ms: None,
     };
     for event in set.events {
         view.events.push(serde_json::to_value(&event).unwrap());
@@ -152,6 +156,16 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
             } => {
                 if let Some(branch) = view.tree.branches.get_mut(&branch_id) {
                     branch.runtime = Some(state);
+                }
+            }
+            ObservationContent::Settlement { time_ms, .. } => {
+                if let Some(m) = time_ms.measured {
+                    view.saved_time_measured_ms =
+                        Some(view.saved_time_measured_ms.unwrap_or(0.0) + m);
+                }
+                if let Some(e) = time_ms.estimated {
+                    view.saved_time_estimated_ms =
+                        Some(view.saved_time_estimated_ms.unwrap_or(0.0) + e);
                 }
             }
             ObservationContent::RunStatus {
