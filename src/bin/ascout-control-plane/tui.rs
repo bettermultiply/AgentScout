@@ -4,7 +4,9 @@ use super::{
 };
 use ascout::control_plane::gateway::agent::protocol::{BranchRole, UiPrompt};
 use ascout::control_plane::gateway::ui::Connection;
+use ascout::control_plane::speculative_tree::BranchStatus;
 use ascout::control_plane::ui_projection::UiProjection;
+use ascout::protocol::contract::MaterializationResolution;
 use std::io::{self, Read, Write};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -83,6 +85,7 @@ fn run_input(
             .find(|(_, (owner, _))| Some(owner) == state.tree.authority_branch_id.as_ref())
             .map(|(id, (_, prompt))| (id, prompt));
         tui.sync_prompt(prompt);
+        tui.sync_conflicts(&state);
         tui.render_content(interface, &state, prompt)?;
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(Ok(byte)) => tui.handle_byte(byte, connection, &state, prompt),
@@ -97,20 +100,123 @@ fn run_input(
 }
 
 #[derive(Default)]
+struct LineBuffer {
+    text: String,
+    cursor: usize,
+    pending_utf8: Vec<u8>,
+}
+
+impl LineBuffer {
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.cursor = 0;
+        self.pending_utf8.clear();
+    }
+
+    fn set(&mut self, value: &str) {
+        self.text = value.to_string();
+        self.cursor = self.text.len();
+        self.pending_utf8.clear();
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        self.text.insert(self.cursor, ch);
+        self.cursor += ch.len_utf8();
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        self.pending_utf8.push(byte);
+        match std::str::from_utf8(&self.pending_utf8) {
+            Ok(valid) => {
+                self.text.insert_str(self.cursor, valid);
+                self.cursor += valid.len();
+                self.pending_utf8.clear();
+            }
+            Err(err) if err.error_len().is_none() && self.pending_utf8.len() < 4 => {}
+            Err(_) => {
+                self.pending_utf8.clear();
+            }
+        }
+    }
+
+    fn backspace(&mut self) {
+        self.pending_utf8.clear();
+        if self.cursor == 0 {
+            return;
+        }
+        if let Some((idx, _)) = self.text[..self.cursor].char_indices().next_back() {
+            self.text.remove(idx);
+            self.cursor = idx;
+        }
+    }
+
+    fn delete(&mut self) {
+        self.pending_utf8.clear();
+        if self.cursor < self.text.len() {
+            self.text.remove(self.cursor);
+        }
+    }
+
+    fn move_left(&mut self) {
+        self.pending_utf8.clear();
+        if let Some((idx, _)) = self.text[..self.cursor].char_indices().next_back() {
+            self.cursor = idx;
+        }
+    }
+
+    fn move_right(&mut self) {
+        self.pending_utf8.clear();
+        if let Some(ch) = self.text[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn move_home(&mut self) {
+        self.pending_utf8.clear();
+        self.cursor = 0;
+    }
+
+    fn move_end(&mut self) {
+        self.pending_utf8.clear();
+        self.cursor = self.text.len();
+    }
+
+    fn clear_before_cursor(&mut self) {
+        self.pending_utf8.clear();
+        if self.cursor > 0 {
+            self.text.drain(..self.cursor);
+            self.cursor = 0;
+        }
+    }
+}
+
+#[derive(Default)]
 struct TuiState {
-    input: Vec<u8>,
+    input: LineBuffer,
     escape: Vec<u8>,
     observing: bool,
     events: bool,
     facts: bool,
     selected: Option<String>,
     scroll: usize,
+    page_step: usize,
     previous: String,
     hint: String,
     prompt_id: Option<String>,
     prompt_error: String,
-    answer: Vec<u8>,
+    answer: LineBuffer,
     choice: usize,
+    conflict_choice: usize,
+    confirm_overwrite: bool,
+    conflict_signature: String,
 }
 
 impl TuiState {
@@ -119,14 +225,81 @@ impl TuiState {
         if self.prompt_id != next_id {
             self.prompt_id = next_id;
             self.prompt_error.clear();
-            self.answer = prompt
-                .and_then(|(_, p)| p.prefill.as_ref())
-                .map(|s| s.as_bytes().to_vec())
-                .unwrap_or_default();
+            self.answer
+                .set(prompt.and_then(|(_, p)| p.prefill.as_deref()).unwrap_or(""));
             self.choice = 0;
             self.escape.clear();
             self.scroll = 0;
         }
+    }
+
+    fn sync_conflicts(&mut self, state: &AScoutRunView) {
+        let sig = state
+            .materialization_conflicts
+            .iter()
+            .map(|c| format!("{}\0{}\0{}", c.path, c.reason, c.overwritable))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if sig != self.conflict_signature {
+            self.conflict_signature = sig;
+            self.confirm_overwrite = false;
+            self.conflict_choice = 0;
+        }
+    }
+
+    fn conflict_mode(&self, state: &AScoutRunView, prompt: Option<(&String, &UiPrompt)>) -> bool {
+        prompt.is_none()
+            && !self.observing
+            && !self.events
+            && !state.materialization_conflicts.is_empty()
+    }
+
+    fn status_header(&self, state: &AScoutRunView, prompt: Option<(&String, &UiPrompt)>) -> String {
+        if prompt.is_some() {
+            return "AScout · 等待确认 · ↑/↓ 选择 · Enter 提交 · Esc 取消".into();
+        }
+        if self.events {
+            return "AScout · 事件流（只读）· ↑/↓ PgUp/PgDn 滚动 · Esc 返回".into();
+        }
+        if self.observing {
+            if self.selected.is_some() {
+                return format!(
+                    "AScout · 分支观察（{}）· Tab 切换事件/对话 · Esc 返回",
+                    if self.facts { "事件" } else { "对话" }
+                );
+            }
+            return "AScout · 投机树（只读）· 输入编号查看 · Esc 返回".into();
+        }
+
+        let active_candidates = state
+            .tree
+            .branches
+            .values()
+            .filter(|b| {
+                b.role == BranchRole::Candidate
+                    && matches!(b.status, BranchStatus::Running | BranchStatus::Blocked(_))
+            })
+            .count();
+
+        let run_label = if !state.materialization_conflicts.is_empty() {
+            format!("写回冲突({})", state.materialization_conflicts.len())
+        } else if state.running {
+            "运行中".into()
+        } else if state.ready {
+            "空闲".into()
+        } else {
+            "等待就绪".into()
+        };
+
+        let spec_part = if active_candidates > 0 {
+            format!(" · 投机中({active_candidates})")
+        } else {
+            String::new()
+        };
+
+        format!(
+            "AScout · {run_label}{spec_part} · /ascout 投机树 · /events 事件 · Ctrl-C 中断 · Ctrl-D 退出"
+        )
     }
 
     fn render_content(
@@ -141,28 +314,37 @@ impl TuiState {
             .or(state.tree.authority_branch_id.as_ref());
         let mut content = String::new();
         if self.events {
-            for event in &state.events {
-                content.push_str(&format!("{}\n", serde_json::to_string(event)?));
+            if state.events.is_empty() {
+                content.push_str("暂无事件记录。\n");
+            } else {
+                for event in &state.events {
+                    content.push_str(&view::event_summary(event));
+                    content.push('\n');
+                }
             }
         } else if self.observing && self.selected.is_none() {
-            content.push_str("Tree — 只读观察\n");
-            for (index, branch) in state.tree.branches.values().enumerate() {
-                content.push_str(&format!(
-                    "\n{}  {}  parent={}  {} / {}{}{}\n",
-                    index + 1,
-                    branch.branch_id,
-                    branch.parent_branch_id.as_deref().unwrap_or("root"),
-                    view::role_label(branch.role),
-                    view::status_label(branch.status),
-                    view::cleanup_label(branch.cleanup_state),
-                    if Some(&branch.branch_id) == state.tree.authority_branch_id.as_ref() {
-                        " [当前主对话]"
-                    } else {
-                        ""
-                    }
-                ));
+            content.push_str("投机树 — 只读观察\n");
+            let ordered = view::ordered_tree_branches(&state.tree);
+            if ordered.is_empty() {
+                content.push_str("\n暂无分支。\n");
+            } else {
+                for (index, (branch, prefix)) in ordered.iter().enumerate() {
+                    let is_authority =
+                        Some(&branch.branch_id) == state.tree.authority_branch_id.as_ref();
+                    content.push_str(&format!(
+                        "\n{:>2}  {}{}{}  {} / {}{}{}\n",
+                        index + 1,
+                        prefix,
+                        if is_authority { "★ " } else { "" },
+                        view::short_id(&branch.branch_id),
+                        view::role_label(branch.role),
+                        view::status_label(branch.status),
+                        view::cleanup_label(branch.cleanup_state),
+                        if is_authority { " [当前权威]" } else { "" },
+                    ));
+                }
             }
-            content.push_str("\n输入编号；Esc 返回主对话。查看不代表接受。\n");
+            content.push_str("\n输入编号查看详情；Esc 返回主对话。查看不代表接受。\n");
         } else if let Some(id) = id
             && let Some(branch) = state.tree.branches.get(id)
         {
@@ -194,6 +376,8 @@ impl TuiState {
                 content.push_str(&conversation.streaming);
             }
         }
+
+        let in_conflict = self.conflict_mode(state, prompt);
         if let Some((_, prompt)) = prompt {
             content = format!(
                 "{}\n{}\n",
@@ -216,17 +400,62 @@ impl TuiState {
             } else {
                 content.push_str(prompt.placeholder.as_deref().unwrap_or(""));
                 content.push('\n');
-                content.push_str(&String::from_utf8_lossy(&self.answer));
+                content.push_str(self.answer.as_str());
             }
             if !self.prompt_error.is_empty() {
                 content.push_str(&format!("\n{}\n", self.prompt_error));
             }
-        } else if !self.observing && !self.events && self.input.starts_with(b"/") {
-            let prefix = String::from_utf8_lossy(&self.input);
+        } else if in_conflict {
+            let can_overwrite_all = state
+                .materialization_conflicts
+                .iter()
+                .all(|c| c.overwritable);
+            content.push_str(&format!(
+                "\n━━ 工作区写回冲突（{} 个文件）━━\n以下文件在工作区中已发生变化，请选择处理方式：\n",
+                state.materialization_conflicts.len()
+            ));
+            for conflict in &state.materialization_conflicts {
+                content.push_str(&format!(
+                    "  • {}  ({}){}\n",
+                    conflict.path,
+                    conflict.reason,
+                    if conflict.overwritable {
+                        ""
+                    } else {
+                        " [不可覆盖]"
+                    }
+                ));
+            }
+            content.push('\n');
+            let overwrite_label = if !can_overwrite_all {
+                "覆盖本地文件（存在不可覆盖项，已禁用）"
+            } else if self.confirm_overwrite {
+                "确认覆盖本地文件？（本地修改将丢失，再次按 Enter 执行 / Esc 取消）"
+            } else {
+                "覆盖本地文件（用 Agent 产物覆盖冲突文件）"
+            };
+            let options = [
+                "跳过冲突文件（推荐：保留本地修改，仅写回无冲突文件）",
+                "放弃本次改动（保持工作区原样）",
+                overwrite_label,
+            ];
+            for (index, label) in options.iter().enumerate() {
+                content.push_str(&format!(
+                    "{} {}\n",
+                    if index == self.conflict_choice {
+                        "❯"
+                    } else {
+                        " "
+                    },
+                    label
+                ));
+            }
+        } else if !self.observing && !self.events && self.input.as_str().starts_with('/') {
+            let prefix = self.input.as_str();
             content.push_str("\n命令（Tab 补全第一项，Enter 执行）\n");
             for command in &state.commands {
                 let name = format!("/{}", command["name"].as_str().unwrap_or(""));
-                if name.starts_with(prefix.as_ref()) {
+                if name.starts_with(prefix) {
                     content.push_str(&format!(
                         "{}  {}\n",
                         name,
@@ -235,27 +464,110 @@ impl TuiState {
                 }
             }
         }
-        draw(
-            &content,
-            &String::from_utf8_lossy(if prompt.is_some() {
-                &self.answer
+
+        let header = self.status_header(state, prompt);
+        let notice = if let Some((_, p)) = prompt {
+            if p.kind == "editor" {
+                "Enter 换行；Ctrl-S 提交；Esc 取消；Ctrl-C 中断；Ctrl-D 退出"
             } else {
-                &self.input
-            }),
-            if let Some((_, p)) = prompt {
-                if p.kind == "editor" {
-                    "Enter 换行；Ctrl-S 提交；Esc 取消；Ctrl-C 中断；Ctrl-D 退出"
-                } else {
-                    "↑/↓ 选择；Enter 提交；Esc 取消；Ctrl-C 中断；Ctrl-D 退出"
-                }
-            } else if self.observing || self.events {
+                "↑/↓ 选择；Enter 提交；Esc 取消；Ctrl-C 中断；Ctrl-D 退出"
+            }
+        } else if in_conflict {
+            if !self.hint.is_empty() {
                 &self.hint
+            } else if self.confirm_overwrite {
+                "再次按 Enter 确认覆盖本地文件；Esc 取消确认"
             } else {
-                &state.notice
-            },
+                "↑/↓ 选择处理方式；Enter 确认；PgUp/PgDn 滚动；Ctrl-C 中断；Ctrl-D 退出"
+            }
+        } else if self.observing || self.events {
+            &self.hint
+        } else if !self.hint.is_empty() {
+            &self.hint
+        } else {
+            &state.notice
+        };
+
+        let show_cursor = !in_conflict
+            && !matches!(
+                prompt.map(|(_, p)| p.kind.as_str()),
+                Some("confirm" | "select")
+            );
+        let active_buf = if prompt.is_some() {
+            &self.answer
+        } else {
+            &self.input
+        };
+
+        let page_step = draw(
+            &header,
+            &content,
+            active_buf,
+            show_cursor,
+            notice,
             self.scroll,
             &mut self.previous,
-        )
+        )?;
+        self.page_step = page_step.max(1);
+        Ok(())
+    }
+
+    fn handle_escape_sequence(
+        &mut self,
+        state: &AScoutRunView,
+        prompt: Option<(&String, &UiPrompt)>,
+    ) {
+        let in_conflict = self.conflict_mode(state, prompt);
+        let active_buf = if prompt.is_some() {
+            &mut self.answer
+        } else {
+            &mut self.input
+        };
+        let editing_text = !in_conflict
+            && !matches!(
+                prompt.map(|(_, p)| p.kind.as_str()),
+                Some("confirm" | "select")
+            );
+
+        match self.escape.as_slice() {
+            b"\x1b[A" => {
+                if prompt.is_some() {
+                    self.choice = self.choice.saturating_sub(1);
+                } else if in_conflict {
+                    self.conflict_choice = self.conflict_choice.saturating_sub(1);
+                    self.confirm_overwrite = false;
+                } else {
+                    self.scroll = self.scroll.saturating_add(3);
+                }
+            }
+            b"\x1b[B" => {
+                if let Some((_, p)) = prompt {
+                    self.choice = (self.choice + 1).min(if p.kind == "confirm" {
+                        1
+                    } else {
+                        p.options.len().saturating_sub(1)
+                    });
+                } else if in_conflict {
+                    self.conflict_choice = (self.conflict_choice + 1).min(2);
+                    self.confirm_overwrite = false;
+                } else {
+                    self.scroll = self.scroll.saturating_sub(3);
+                }
+            }
+            b"\x1b[C" if editing_text => active_buf.move_right(),
+            b"\x1b[D" if editing_text => active_buf.move_left(),
+            b"\x1b[H" | b"\x1b[1~" if editing_text => active_buf.move_home(),
+            b"\x1b[F" | b"\x1b[4~" if editing_text => active_buf.move_end(),
+            b"\x1b[3~" if editing_text => active_buf.delete(),
+            b"\x1b[5~" if prompt.is_none() => {
+                self.scroll = self.scroll.saturating_add(self.page_step.max(5));
+            }
+            b"\x1b[6~" if prompt.is_none() => {
+                self.scroll = self.scroll.saturating_sub(self.page_step.max(5));
+            }
+            _ => {}
+        }
+        self.escape.clear();
     }
 
     fn handle_byte(
@@ -267,29 +579,20 @@ impl TuiState {
     ) {
         if !self.escape.is_empty() {
             self.escape.push(byte);
-            if self.escape == b"\x1b[A" {
-                if prompt.is_some() {
-                    self.choice = self.choice.saturating_sub(1);
-                } else {
-                    self.scroll = self.scroll.saturating_add(3);
-                }
-                self.escape.clear();
-            } else if self.escape == b"\x1b[B" {
-                if let Some((_, p)) = prompt {
-                    self.choice = (self.choice + 1).min(if p.kind == "confirm" {
-                        1
-                    } else {
-                        p.options.len().saturating_sub(1)
-                    });
-                } else {
-                    self.scroll = self.scroll.saturating_sub(3);
-                }
-                self.escape.clear();
-            } else if self.escape.len() > 3 || (self.escape.len() == 2 && byte != b'[') {
-                self.escape.clear();
+            let done = match self.escape.as_slice() {
+                b"\x1b[A" | b"\x1b[B" | b"\x1b[C" | b"\x1b[D" | b"\x1b[H" | b"\x1b[F"
+                | b"\x1b[1~" | b"\x1b[3~" | b"\x1b[4~" | b"\x1b[5~" | b"\x1b[6~" => true,
+                seq if seq.len() == 2 && seq[1] != b'[' => true,
+                seq if seq.len() >= 4 => true,
+                seq if seq.len() == 3 && !seq[2].is_ascii_digit() => true,
+                _ => false,
+            };
+            if done {
+                self.handle_escape_sequence(state, prompt);
             }
             return;
         }
+
         if let Some((id, p)) = prompt {
             match byte {
                 4 => {
@@ -298,11 +601,12 @@ impl TuiState {
                 3 => {
                     let _ = connection.request(Request::Interrupt);
                 }
-                27 => {
-                    self.escape.push(27);
-                }
-                127 | 8 => pop_utf8_char(&mut self.answer),
-                b'\r' | b'\n' if p.kind == "editor" => self.answer.push(b'\n'),
+                27 => self.escape.push(27),
+                1 if p.kind == "input" || p.kind == "editor" => self.answer.move_home(),
+                5 if p.kind == "input" || p.kind == "editor" => self.answer.move_end(),
+                21 if p.kind == "input" || p.kind == "editor" => self.answer.clear_before_cursor(),
+                127 | 8 if p.kind == "input" || p.kind == "editor" => self.answer.backspace(),
+                b'\r' | b'\n' if p.kind == "editor" => self.answer.insert_char('\n'),
                 b'\r' | b'\n' | 19 => {
                     let value = match p.kind.as_str() {
                         "confirm" => serde_json::json!(self.choice == 0),
@@ -311,7 +615,7 @@ impl TuiState {
                             .get(self.choice)
                             .map(|s| serde_json::json!(s))
                             .unwrap_or(serde_json::Value::Null),
-                        _ => serde_json::json!(String::from_utf8_lossy(&self.answer)),
+                        _ => serde_json::json!(self.answer.as_str()),
                     };
                     if let Err(error) = connection.request(Request::UiPromptAnswer {
                         prompt_id: id.clone(),
@@ -322,73 +626,123 @@ impl TuiState {
                     }
                 }
                 byte if byte >= 32 && (p.kind == "input" || p.kind == "editor") => {
-                    self.answer.push(byte)
+                    self.answer.push_byte(byte)
                 }
                 _ => {}
             }
             return;
+        }
+
+        if self.conflict_mode(state, prompt) {
+            self.hint.clear();
+            match byte {
+                4 => {
+                    let _ = connection.request(Request::Shutdown);
+                }
+                3 => {
+                    self.confirm_overwrite = false;
+                    let _ = connection.request(Request::Interrupt);
+                }
+                27 => self.escape.push(27),
+                b'\r' | b'\n' => {
+                    let can_overwrite_all = state
+                        .materialization_conflicts
+                        .iter()
+                        .all(|c| c.overwritable);
+                    match self.conflict_choice {
+                        0 => {
+                            let _ = connection.request(Request::ResolveMaterialization {
+                                resolution: MaterializationResolution::Skip,
+                            });
+                        }
+                        1 => {
+                            let _ = connection.request(Request::ResolveMaterialization {
+                                resolution: MaterializationResolution::Discard,
+                            });
+                        }
+                        2 => {
+                            if !can_overwrite_all {
+                                self.hint = "存在不可覆盖的文件，无法执行覆盖".into();
+                            } else if !self.confirm_overwrite {
+                                self.confirm_overwrite = true;
+                            } else {
+                                self.confirm_overwrite = false;
+                                let _ = connection.request(Request::ResolveMaterialization {
+                                    resolution: MaterializationResolution::Overwrite,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if !self.observing && !self.events {
+            self.hint.clear();
         }
         match byte {
             4 => {
                 let _ = connection.request(Request::Shutdown);
             }
             3 => {
-                self.input.clear();
-                let _ = connection.request(Request::Interrupt);
-            }
-            27 => {
-                if self.observing || self.events {
-                    self.observing = false;
-                    self.events = false;
-                    self.selected = None;
-                    self.facts = false;
+                if !self.input.is_empty() {
                     self.input.clear();
-                    self.scroll = 0;
-                } else {
-                    self.escape.push(27);
+                    if !self.observing && !self.events {
+                        self.hint = "已清空当前输入".into();
+                    }
+                } else if state.running {
+                    let _ = connection.request(Request::Interrupt);
+                } else if !self.observing && !self.events {
+                    self.hint = "当前空闲 · 按 Ctrl-D 退出".into();
                 }
             }
+            27 => self.escape.push(27),
+            1 => self.input.move_home(),
+            5 => self.input.move_end(),
+            21 => self.input.clear_before_cursor(),
             b'\t' if self.selected.is_some() => {
                 self.facts = !self.facts;
                 self.scroll = 0;
             }
-            b'\t' if !self.observing && !self.events && self.input.starts_with(b"/") => {
-                let prefix = String::from_utf8_lossy(&self.input);
+            b'\t' if !self.observing && !self.events && self.input.as_str().starts_with('/') => {
+                let prefix = self.input.as_str();
                 if let Some(name) = state
                     .commands
                     .iter()
                     .filter_map(|c| c["name"].as_str())
                     .map(|n| format!("/{n}"))
-                    .find(|n| n.starts_with(prefix.as_ref()))
+                    .find(|n| n.starts_with(prefix))
                 {
-                    self.input = name.into_bytes();
+                    self.input.set(&name);
                 }
             }
-            127 | 8 => pop_utf8_char(&mut self.input),
+            127 | 8 => self.input.backspace(),
             b'\r' | b'\n' => {
-                let line = String::from_utf8_lossy(&self.input).to_string();
+                let line = self.input.as_str().to_string();
                 self.input.clear();
                 self.scroll = 0;
                 if line == "/ascout" {
                     self.observing = true;
                     self.events = false;
                     self.selected = None;
-                    self.hint = "输入编号；Tab 切换运行事实；Esc 返回".into();
+                    self.hint = "输入编号查看分支；↑/↓ PgUp/PgDn 滚动；Esc 返回".into();
                 } else if line == "/events" {
                     self.events = true;
                     self.observing = false;
-                    self.hint = "事件（只读）；Esc 返回".into();
+                    self.hint = "事件流（只读）；↑/↓ PgUp/PgDn 滚动；Esc 返回".into();
                 } else if self.observing {
                     match view::select_branch(&state.tree, &line) {
                         Ok(id) => {
                             self.selected = Some(id);
                             self.facts = false;
-                            self.hint = "只读观察；Tab 切换运行事实；Esc 返回".into();
+                            self.hint = "只读观察；Tab 切换运行事实/对话；Esc 返回".into();
                         }
                         Err(error) => self.hint = error,
                     }
                 } else if !self.events && !line.trim().is_empty() {
-                    use ascout::protocol::contract::MaterializationResolution;
                     let resolution = match line.trim() {
                         "/overwrite" => Some(MaterializationResolution::Overwrite),
                         "/skip" => Some(MaterializationResolution::Skip),
@@ -401,7 +755,7 @@ impl TuiState {
                     let _ = connection.request(request);
                 }
             }
-            byte if byte >= 32 => self.input.push(byte),
+            byte if byte >= 32 => self.input.push_byte(byte),
             _ => {}
         }
     }
@@ -411,26 +765,149 @@ impl TuiState {
         connection: &Connection,
         prompt: Option<(&String, &UiPrompt)>,
     ) {
-        if self.escape == b"\x1b"
-            && let Some((id, _)) = prompt
-        {
-            if let Err(error) = connection.request(Request::UiPromptAnswer {
-                prompt_id: id.clone(),
-                answer: serde_json::Value::Null,
-                cancelled: true,
-            }) {
-                self.prompt_error = error;
+        if self.escape == b"\x1b" {
+            if let Some((id, _)) = prompt {
+                if let Err(error) = connection.request(Request::UiPromptAnswer {
+                    prompt_id: id.clone(),
+                    answer: serde_json::Value::Null,
+                    cancelled: true,
+                }) {
+                    self.prompt_error = error;
+                }
+            } else if self.confirm_overwrite {
+                self.confirm_overwrite = false;
+            } else if self.observing || self.events {
+                if self.selected.is_some() {
+                    self.selected = None;
+                    self.facts = false;
+                    self.scroll = 0;
+                    self.hint = "输入编号查看分支；↑/↓ PgUp/PgDn 滚动；Esc 返回".into();
+                } else {
+                    self.observing = false;
+                    self.events = false;
+                    self.facts = false;
+                    self.input.clear();
+                    self.scroll = 0;
+                    self.hint.clear();
+                }
             }
         }
         self.escape.clear();
     }
 }
 
-fn pop_utf8_char(buffer: &mut Vec<u8>) {
-    buffer.pop();
-    while !buffer.is_empty() && std::str::from_utf8(buffer).is_err() {
-        buffer.pop();
+fn char_display_width(ch: char) -> usize {
+    let cp = ch as u32;
+    // Combining marks & zero-width characters
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    ) {
+        return 0;
     }
+    // East Asian Wide / Fullwidth (CJK, Kana, Hangul, fullwidth punctuation, common emojis)
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2329..=0x232A
+            | 0x2E80..=0x303E
+            | 0x3040..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn wrap_display_lines(text: &str, max_width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut width = 0;
+        for ch in raw_line.chars() {
+            let w = char_display_width(ch);
+            if width + w > max_width && !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                width = 0;
+            }
+            current.push(ch);
+            width += w;
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+fn truncate_display_width(text: &str, max_width: usize) -> String {
+    let mut out = String::new();
+    let mut width = 0;
+    for ch in text.chars() {
+        let w = char_display_width(ch);
+        if width + w > max_width {
+            break;
+        }
+        out.push(ch);
+        width += w;
+    }
+    out
+}
+
+/// Returns the visible slice of `buf` fitting in `max_width` columns and the 0-based cursor column inside it.
+fn visible_input_window(buf: &LineBuffer, max_width: usize) -> (String, usize) {
+    let mut pieces: Vec<(String, usize)> = Vec::new();
+    let mut cursor_piece_idx = 0;
+    let mut byte_pos = 0;
+    for ch in buf.text.chars() {
+        if byte_pos == buf.cursor {
+            cursor_piece_idx = pieces.len();
+        }
+        if ch == '\n' {
+            pieces.push((" ↵ ".into(), 3));
+        } else if !ch.is_control() {
+            pieces.push((ch.to_string(), char_display_width(ch)));
+        }
+        byte_pos += ch.len_utf8();
+    }
+    if byte_pos == buf.cursor {
+        cursor_piece_idx = pieces.len();
+    }
+
+    // Determine window start so cursor stays within [0, max_width].
+    let mut start = 0;
+    let mut cursor_col: usize = pieces[..cursor_piece_idx].iter().map(|(_, w)| *w).sum();
+    while cursor_col > max_width && start < cursor_piece_idx {
+        cursor_col = cursor_col.saturating_sub(pieces[start].1);
+        start += 1;
+    }
+
+    let mut out = String::new();
+    let mut width = 0;
+    for (s, w) in &pieces[start..] {
+        if width + *w > max_width {
+            break;
+        }
+        out.push_str(s);
+        width += *w;
+    }
+    (out, cursor_col.min(max_width))
 }
 
 fn message_text(entry: &serde_json::Value) -> String {
@@ -459,40 +936,34 @@ fn message_text(entry: &serde_json::Value) -> String {
 }
 
 fn draw(
+    header: &str,
     content: &str,
-    input: &str,
+    input: &LineBuffer,
+    show_cursor: bool,
     notice: &str,
     scroll: usize,
     previous: &mut String,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let mut size = std::mem::MaybeUninit::<libc::winsize>::zeroed();
     unsafe {
         libc::ioctl(1, libc::TIOCGWINSZ, size.as_mut_ptr());
     }
     let size = unsafe { size.assume_init() };
+    let rows = usize::from(size.ws_row).max(8);
     let width = usize::from(size.ws_col).max(20) - 1;
-    let height = usize::from(size.ws_row).max(8) - 4;
+    let height = rows - 4;
     let clean = |s: &str| {
         s.chars()
             .filter(|c| !c.is_control() || *c == '\n')
             .collect::<String>()
     };
-    let mut lines = Vec::new();
-    for line in clean(content).lines() {
-        let chars: Vec<_> = line.chars().collect();
-        if chars.is_empty() {
-            lines.push(String::new())
-        } else {
-            for chunk in chars.chunks(width) {
-                lines.push(chunk.iter().collect::<String>())
-            }
-        }
-    }
+    let lines = wrap_display_lines(&clean(content), width);
     let end = lines
         .len()
         .saturating_sub(scroll.min(lines.len().saturating_sub(height)));
-    let mut frame =
-        String::from("\x1b[H\x1b[2JAScout · /ascout: Tree · /events: Events · Ctrl-D: exit\r\n");
+    let mut frame = String::from("\x1b[?25l\x1b[H\x1b[2J");
+    frame.push_str(&truncate_display_width(&clean(header).replace('\n', " "), width));
+    frame.push_str("\r\n");
     for index in 0..height {
         if let Some(line) = lines
             .get(end.saturating_sub(height) + index)
@@ -502,29 +973,24 @@ fn draw(
         }
         frame.push_str("\r\n");
     }
-    frame.push_str(
-        &clean(notice)
-            .replace('\n', " ")
-            .chars()
-            .take(width)
-            .collect::<String>(),
-    );
+    frame.push_str(&truncate_display_width(
+        &clean(notice).replace('\n', " "),
+        width,
+    ));
     frame.push_str("\r\n❯ ");
-    frame.push_str(
-        &clean(input)
-            .replace('\n', " ↵ ")
-            .chars()
-            .rev()
-            .take(width.saturating_sub(2))
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect::<String>(),
-    );
+    let input_width = width.saturating_sub(2);
+    let (visible_input, cursor_col) = visible_input_window(input, input_width);
+    frame.push_str(&visible_input);
+    if show_cursor {
+        // Row is 1-based: 1 (header) + height + 1 (notice) + 1 (input) = height + 3
+        let input_row = height + 3;
+        let col = 3 + cursor_col;
+        frame.push_str(&format!("\x1b[{input_row};{col}H\x1b[?25h"));
+    }
     if frame != *previous {
         io::stdout().write_all(frame.as_bytes())?;
         io::stdout().flush()?;
         *previous = frame;
     }
-    Ok(())
+    Ok(height.saturating_sub(2))
 }
