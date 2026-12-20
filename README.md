@@ -13,18 +13,44 @@ AScout（Agent Scout）是面向 Agent 投机执行的通用底座，位于投�
 - **Runtime 与 Backend**：提供文件系统 Backend（overlay / btrfs 数据面、namespace holder、cgroup 冻结）及进程隔离，Firecracker 与 NLE 验证 workload 作为独立 Backend 接入。
 - **当前边界**：Pi 与 NLE 是首个接入和验证载体，不属于 AScout 核心语义；完整嵌套端到端覆盖、跨组件故障恢复与通用 Agent 产品接入仍在完善中，文件系统测试与环境注意见 [文件系统测试](docs/fs-backend/testing.md)。
 
-## 快速开始
+## 快速开始（Linux x86_64）
 
-### 1. 构建与安装
+### 1. 一键安装
+
+前置运行依赖：`node`、`python3`、`btrfs-progs`、`util-linux`（无需 Rust 工具链）。
 
 ```sh
-make
-PI_ROOT=/path/to/pi make install
+curl -fsSL https://raw.githubusercontent.com/bettermultiply/AgentScout/main/scripts/install.sh | sh
 ```
 
-`make install` 会把安装配置写入 Pi 根目录，并在 `~/.config/ascout/config.toml` 生成默认配置与仓库自带 Policy。卸载使用 `make uninstall`，彻底清理配置与运行记录使用 `make purge`（均会拒绝清理被 `run.lock` 锁定的活跃运行）。
+安装脚本会自动下载并校验最新 Release 预编译包，将用户入口 `ascout` 安装至 `~/.local/bin`，将特权 Runtime 组件安装至 `/usr/local/bin` 并配置 `ascout-runtime.service`（自动管理 `/run/ascout` 与 `/var/lib/ascout/fs-state`），同时在 `~/.local/share/ascout/pi` 内置隔离版本的 Pi 运行时。
 
-### 2. 配置
+### 2. 启动与交互
+
+进入目标项目目录后直接运行：
+
+```sh
+ascout doctor          # 检查 Runtime 服务、依赖、Pi 与认证状态
+ascout                 # 启动前台 TUI（自动连接默认 /run/ascout/runtime.sock）
+ascout --web --open    # 启动并自动打开浏览器 WebUI（默认 127.0.0.1:8080，冲突自动顺延端口）
+ascout runs            # 查看历史运行
+ascout --resume <id>   # 恢复指定历史运行
+```
+
+- **认证与状态隔离**：AScout 将 Pi 的会话、设置与扩展隔离在 `~/.local/share/ascout/pi-agent`，不写入用户的 `~/.pi/agent`；模型认证与列表则按 `PI_CODING_AGENT_DIR` → 配置项 `models` 所在目录 → `~/.pi/agent` 顺序**只读**复用 `auth.json` 与 `models.json`（可用 `--model <provider>/<model>` 指定模型，`--models <file>` 追加 provider）。
+- **WebUI** 显示权威对话、投机树、分支详情与宿主写回冲突。
+- **TUI** 用 `/ascout` 查看 Tree，`/events` 查看事件，`Esc` 返回对话。`Ctrl-C` 中断任务，`Ctrl-D` 请求收尾退出。写回冲突待处理时，用 `/overwrite`、`/skip` 或 `/discard` 作出选择。
+
+### 3. 卸载
+
+```sh
+ascout-uninstall          # 卸载程序与 systemd 服务（保留配置与历史运行）
+ascout-uninstall --purge  # 彻底清理配置、日志、历史运行与隔离 Pi 状态（绝不触碰 ~/.pi/agent）
+```
+
+也可通过 `curl -fsSL https://raw.githubusercontent.com/bettermultiply/AgentScout/main/scripts/install.sh | sh -s -- --uninstall [--purge]` 执行卸载。存在活跃 `run.lock` 时会拒绝卸载。
+
+## 配置与从源码构建
 
 默认配置文件为 `~/.config/ascout/config.toml`（也可从 `config.example.toml` 复制）：
 
@@ -35,46 +61,23 @@ default_policy = "coding"
 log_path = "~/.local/share/ascout/ascout.log"
 ```
 
-- **仓库内调试策略**：可将 `policy_dir` 设为本仓库 `assets/policy` 的绝对路径；每份 Policy 为包含 `policy.yaml`（或同目录变体清单如 `reenter.yaml`）及 Python 策略源码的子目录（求值依赖 Linux 与 Python 3）。
-- **模型配置**：通过 `--model <provider>/<model>` 指定模型，认证复用 Pi 配置目录（查找顺序：`PI_CODING_AGENT_DIR` → 配置项 `models` 所在目录 → `~/.pi/agent`；`--models <file>` 可追加 provider）。
-- **系统运行日志**：`log_path` 写入固定格式 UTF-8 逐行日志，启动时无法打开即拒绝启动，不做轮转。
+- **从源码构建**：需要 Rust、Node.js 与 Python 3，执行 `make` 与 `PI_ROOT=/path/to/pi make install`（源码安装卸载使用 `make uninstall` / `make purge`）。
+- **手动启动特权 Adapter（无 systemd 环境）**：
+  ```sh
+  sudo install -d -m 0755 /run/ascout /var/lib/ascout
+  sudo /usr/local/bin/ascout-runtime-adapter \
+    --listen unix:///run/ascout/runtime.sock --state-dir /var/lib/ascout/fs-state
+  ```
+- **连接远程或自定义 Runtime**：通过 `--runtime-endpoint <addr>`、`ASCOUT_RUNTIME_ENDPOINT` 或 `config.toml` 中的 `runtime_endpoint` 指定；其他 Backend 可通过 `--runtime-config` 托管运行。
+- **仓库内调试策略与系统外回放**：
+  ```sh
+  cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/policy.json
+  printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
+    | cargo run --example policy -- evaluate /tmp/policy.json model_explore/extent -
 
-### 3. 运行与交互
-
-使用内置 `filesystem` 时，先在一个终端启动特权 Adapter。安装需提供 `btrfs-progs` 和 `util-linux`。示例用 `/run/ascout` 保存控制套接字，用 `/var/lib/ascout/fs-state` 挂载 Runtime 自动创建的稀疏镜像。
-
-```sh
-sudo install -d -m 0755 /run/ascout /var/lib/ascout
-sudo "$(command -v ascout-runtime-adapter)" \
-  --listen unix:///run/ascout/runtime.sock --state-dir /var/lib/ascout/fs-state
-```
-
-在另一个终端用同一普通用户运行 control plane。
-
-```sh
-ascout --runtime-endpoint unix:///run/ascout/runtime.sock --web
-ascout runs
-ascout --resume <run-id> --runtime-endpoint unix:///run/ascout/runtime.sock
-```
-
-其他 Backend 可由 control plane 托管或连接独立 Adapter。可用 `runtime_endpoint` 或 `ASCOUT_RUNTIME_ENDPOINT` 保存连接地址，可用 `PI_ROOT` 或 `ASCOUT_PI_ROOT` 指定 Pi 路径。
-
-- **WebUI** 显示权威对话、投机树、分支详情与宿主写回冲突。
-- **TUI** 用 `/ascout` 查看 Tree，`/events` 查看事件，`Esc` 返回对话。`Ctrl-C` 中断任务，`Ctrl-D` 请求收尾退出。写回冲突待处理时，用 `/overwrite`、`/skip` 或 `/discard` 作出选择。
-
-### 4. Policy 独立编译与回放验收
-
-```sh
-# 独立编译与求值 Policy
-cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/policy.json
-printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
-  | cargo run --example policy -- evaluate /tmp/policy.json model_explore/extent -
-
-# 从已有运行读取模型输出进行系统外回放（不调用真实模型）
-node tools/replay/run.ts /path/to/source-run ../pi --policy coding --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
-```
-
-详见 [回放工具](tools/replay/README.md)、[OpenTelemetry 追踪](docs/usage/tracing.md) 与 [NLE 试用指南](docs/usage/try-speculation.md)。
+  node tools/replay/run.ts /path/to/source-run ../pi --policy coding --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
+  ```
+  详见 [回放工具](tools/replay/README.md)、[OpenTelemetry 追踪](docs/usage/tracing.md) 与 [NLE 试用指南](docs/usage/try-speculation.md)。
 
 ## 文档导航
 

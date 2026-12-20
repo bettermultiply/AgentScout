@@ -80,9 +80,18 @@ impl DriverManifest {
     }
 }
 
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+fn data_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let home = home_dir().ok_or("HOME is not set")?;
+    Ok(home.join(".local/share/ascout"))
+}
+
 fn resolve_entry(entry: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let path = env::var_os("HOME")
-        .map(|home| PathBuf::from(home).join(".local/share/ascout").join(entry))
+    let path = home_dir()
+        .map(|home| home.join(".local/share/ascout").join(entry))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join(entry));
     if !path.is_file() {
@@ -102,9 +111,19 @@ fn prepare_pi(
             .display()
     )];
     let mut env = BTreeMap::from([("ASCOUT_PI_ROOT".into(), pi_root.display().to_string())]);
-    if let Some(directory) = resolve_pi_agent_dir(context)? {
-        let directory = directory.to_str().ok_or("Pi agent directory must be UTF-8")?;
-        env.insert("PI_CODING_AGENT_DIR".into(), directory.into());
+
+    // Isolate AScout's writable Pi runtime state (sessions, settings, resources)
+    // from the user's own ~/.pi/agent directory so different Pi versions never collide.
+    let state_dir = resolve_pi_state_dir()?;
+    fs::create_dir_all(&state_dir)?;
+    let state_dir_str = state_dir.to_str().ok_or("AScout Pi state directory must be UTF-8")?;
+    env.insert("PI_CODING_AGENT_DIR".into(), state_dir_str.into());
+
+    // Keep read-only credential & model discovery pointing to the user's Pi auth directory
+    // (PI_CODING_AGENT_DIR -> config.models parent -> ~/.pi/agent) for zero-config auth.
+    if let Some(auth_dir) = resolve_pi_auth_dir(context)? {
+        let auth_dir_str = auth_dir.to_str().ok_or("Pi auth directory must be UTF-8")?;
+        env.insert("ASCOUT_PI_AUTH_DIR".into(), auth_dir_str.into());
     }
     Ok((node_args, env))
 }
@@ -118,25 +137,33 @@ fn prepare_dsh(
     Ok((Vec::new(), BTreeMap::new()))
 }
 
-fn resolve_pi_root(context: &DriverContext) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub fn resolve_pi_state_dir() -> Result<PathBuf, Box<dyn std::error::Error>> {
+    Ok(data_dir()?.join("pi-agent"))
+}
+
+pub fn resolve_pi_root(context: &DriverContext) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let candidate = context
         .positional_arg
         .as_deref()
         .map(PathBuf::from)
-        .or_else(|| env::var_os("ASCOUT_PI_ROOT").map(PathBuf::from))
+        .or_else(|| env::var_os("ASCOUT_PI_ROOT").filter(|v| !v.is_empty()).map(PathBuf::from))
         .or_else(|| context.pi_root.clone())
+        .or_else(|| {
+            let bundled = home_dir()?.join(".local/share/ascout/pi");
+            bundled.is_dir().then_some(bundled)
+        })
         .or_else(|| {
             let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../pi");
             path.is_dir().then_some(path)
         })
         .ok_or(
-            "Pi root was not found. Set ASCOUT_PI_ROOT, configure pi_root, or run make install",
+            "Pi runtime was not found. Reinstall AScout, set ASCOUT_PI_ROOT, or configure pi_root in ~/.config/ascout/config.toml",
         )?;
     fs::canonicalize(&candidate)
         .map_err(|e| format!("Pi root {} cannot be opened: {e}", candidate.display()).into())
 }
 
-fn resolve_pi_agent_dir(
+pub fn resolve_pi_auth_dir(
     context: &DriverContext,
 ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     if let Some(value) = env::var_os("PI_CODING_AGENT_DIR").filter(|v| !v.is_empty()) {
@@ -149,15 +176,15 @@ fn resolve_pi_agent_dir(
         }
         return Ok(Some(env::current_dir()?.join(path)));
     }
-    let Some(path) = &context.models_config else {
-        return Ok(None);
-    };
-    if path.file_name().and_then(|name| name.to_str()) != Some("models.json") {
-        return Err("AScout config `models` must point to Pi's main models.json. Use --models for an additional provider file.".into());
+    if let Some(path) = &context.models_config {
+        if path.file_name().and_then(|name| name.to_str()) != Some("models.json") {
+            return Err("AScout config `models` must point to Pi's main models.json. Use --models for an additional provider file.".into());
+        }
+        if !path.is_file() {
+            return Err(format!("Pi models file {} cannot be opened", path.display()).into());
+        }
+        let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        return Ok(Some(fs::canonicalize(directory)?));
     }
-    if !path.is_file() {
-        return Err(format!("Pi models file {} cannot be opened", path.display()).into());
-    }
-    let directory = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    Ok(Some(fs::canonicalize(directory)?))
+    Ok(home_dir().map(|home| home.join(".pi/agent")))
 }

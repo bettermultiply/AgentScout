@@ -79,9 +79,11 @@ async function createAgentSession({beforeModelInference, ...options}) {
         extensionFactories: [api => { extension = api; }],
     });
     await resourceLoader.reload();
-    // Match the SDK's default runtime configuration when no CLI runtime was loaded.
+    // Read credentials and model registry from the read-only auth directory (e.g. ~/.pi/agent)
+    // while keeping sessions, settings, and extensions isolated inside agentDir.
+    const authDir = process.env.ASCOUT_PI_AUTH_DIR || agentDir;
     const runtime = options.modelRuntime ?? await ModelRuntime.create({
-        authPath: join(agentDir, 'auth.json'), modelsPath: join(agentDir, 'models.json'),
+        authPath: join(authDir, 'auth.json'), modelsPath: join(authDir, 'models.json'),
     });
     const result = await createNativeAgentSession({...options, agentDir, settingsManager, resourceLoader,
         modelRuntime: modelForkRuntime(runtime)});
@@ -208,7 +210,11 @@ while (args.length) {
 if (!thinkingLevel?.trim()) throw Error('Invalid thinking level');
 let modelRuntime, model;
 if (modelPattern || modelsPath) {
-    ({ runtime: modelRuntime } = await loadModelRuntime(() => ModelRuntime.create(), modelsPath));
+    const authDir = process.env.ASCOUT_PI_AUTH_DIR || getAgentDir();
+    ({ runtime: modelRuntime } = await loadModelRuntime(
+        () => ModelRuntime.create({ authPath: join(authDir, 'auth.json'), modelsPath: join(authDir, 'models.json') }),
+        modelsPath,
+    ));
     if (modelPattern) {
     const resolved = resolveCliModel({ cliModel:modelPattern, cliThinking:thinkingLevel, modelRuntime });
     if (resolved.error || !resolved.model) throw Error(resolved.error ?? 'Unknown model');
