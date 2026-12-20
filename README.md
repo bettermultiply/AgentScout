@@ -44,8 +44,8 @@ ascout --resume <id>   # 恢复指定历史运行
 ### 3. 卸载
 
 ```sh
-ascout-uninstall          # 卸载程序与 systemd 服务（保留配置与历史运行）
-ascout-uninstall --purge  # 彻底清理配置、日志、历史运行与隔离 Pi 状态（绝不触碰 ~/.pi/agent）
+ascout uninstall          # 卸载程序与 systemd 服务（保留配置与历史运行）
+ascout uninstall --purge  # 彻底清理配置、日志、历史运行与隔离 Pi 状态（绝不触碰 ~/.pi/agent）
 ```
 
 也可通过 `curl -fsSL https://raw.githubusercontent.com/bettermultiply/AgentScout/main/scripts/install.sh | sh -s -- --uninstall [--purge]` 执行卸载。存在活跃 `run.lock` 时会拒绝卸载。

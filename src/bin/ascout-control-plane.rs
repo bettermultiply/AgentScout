@@ -26,33 +26,45 @@ mod web;
 pub const DEFAULT_RUNTIME_SOCKET: &str = "/run/ascout/runtime.sock";
 
 const HELP: &str = "\
-Usage: ascout [pi-root] [options]
-       ascout runs
-       ascout doctor
+Usage: ascout [options]
+       ascout <command>
 
 Start AScout in the terminal UI (TUI) by default, or pass --web / --open for
 the browser UI. Connects to the local runtime service automatically when
 /run/ascout/runtime.sock is available.
 
 Commands:
-  runs                    List existing runs
-  doctor                  Check runtime service, dependencies, Pi runtime, and auth
+  runs                      List existing runs
+  doctor                    Check runtime service, dependencies, Pi runtime, and auth
+  uninstall [--purge]       Uninstall AScout (add --purge to also remove config and runs)
+
+Common options:
+  --web [<address>]         Start the browser UI (default: 127.0.0.1:8080, auto-shifts if busy)
+  --open                    Start and automatically open the browser UI (implies --web)
+  --cwd <dir>               Set the workspace directory (default: current directory)
+  --model <provider/model>  Select the Agent model
+  --thinking <level>        Set the Pi thinking level
+  --resume <run-id>         Reopen an existing run
+  --policy <name>           Select a Policy by name
+  -h, --help                Show this help and exit
+
+Advanced options:
+  --agent <pi|dsh>          Select the Agent driver (default: pi)
+  --backend <name>          Select the backend when no Runtime config is supplied (default: filesystem)
+  --runtime-endpoint <addr> Connect to a specific Runtime endpoint (TCP or unix://)
+  --runtime-config <file>   Use an explicit Runtime TOML config in managed mode
+  --models <file>           Load an additional provider models file
+";
+
+const UNINSTALL_HELP: &str = "\
+Usage: ascout uninstall [--purge]
+
+Uninstall AScout binaries, runtime service, and bundled assets without touching
+your own ~/.pi/agent directory.
 
 Options:
-  -h, --help              Show this help and exit
-  --web [<address>]       Use the browser UI on a loopback address (default: 127.0.0.1:8080, configurable)
-                          Also accepts --web=<address>
-  --open                  Open the browser UI automatically (implies --web)
-  --agent <pi|dsh>        Select the Agent driver (default: pi)
-  --cwd <dir>             Set the workspace (default: current directory)
-  --policy <name>         Select a Policy by name
-  --backend <name>        Select the backend when no Runtime config is supplied (filesystem by default)
-  --runtime-config <file> Use an explicit Runtime TOML config in managed mode
-  --runtime-endpoint <addr> Connect to an external Runtime (TCP or unix://)
-  --resume <run-id>       Reopen an existing run
-  --model <provider/model> Select the Agent model
-  --models <file>         Load an additional models file
-  --thinking <level>      Set the Pi thinking level
+  --purge     Also remove ~/.config/ascout, logs, runs, and isolated Pi state
+  -h, --help  Show this help and exit
 ";
 
 fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
@@ -89,9 +101,46 @@ fn take_option(
     }
 }
 
+fn run_uninstall(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::process::CommandExt;
+    let mut purge = false;
+    for arg in rest {
+        match arg.as_str() {
+            "--purge" => purge = true,
+            "-h" | "--help" => {
+                print!("{UNINSTALL_HELP}");
+                return Ok(());
+            }
+            other => {
+                return Err(format!("Unknown option for uninstall: {other}. See `ascout uninstall --help`.").into());
+            }
+        }
+    }
+    let home = env::var_os("HOME").filter(|v| !v.is_empty()).ok_or("HOME is not set")?;
+    let script = PathBuf::from(home).join(".local/share/ascout/uninstall.sh");
+    if !script.is_file() {
+        return Err(format!(
+            "Uninstall script not found at {}. If installed from source, run `make uninstall`; otherwise run `curl -fsSL https://raw.githubusercontent.com/bettermultiply/AgentScout/main/scripts/install.sh | sh -s -- --uninstall{}`.",
+            script.display(),
+            if purge { " --purge" } else { "" }
+        )
+        .into());
+    }
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg(&script);
+    if purge {
+        cmd.arg("--purge");
+    }
+    let err = cmd.exec();
+    Err(format!("Failed to run {}: {err}", script.display()).into())
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _telemetry = ascout::telemetry::init("ascout-control");
     let mut args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("uninstall") {
+        return run_uninstall(&args[1..]);
+    }
     if args.iter().any(|arg| matches!(arg.as_str(), "--help" | "-h")) {
         print!("{HELP}");
         return Ok(());

@@ -151,7 +151,6 @@ cp -a "${bundle}/policies" "${DATADIR}/policies"
 cp -a "${bundle}/instrumentation" "${DATADIR}/instrumentation"
 cp -a "${bundle}/pi" "${DATADIR}/pi"
 install -m 755 "${bundle}/uninstall.sh" "${DATADIR}/uninstall.sh"
-ln -sfn "${DATADIR}/uninstall.sh" "${USER_BINDIR}/ascout-uninstall"
 
 if [ ! -e "${CONFIGDIR}/config.toml" ]; then
     sed -e "s|^policy_dir = .*|policy_dir = \"${DATADIR}/policies\"|" \
@@ -221,5 +220,5 @@ echo "  ascout                 # start terminal UI"
 echo "  ascout --web --open    # start and open browser UI"
 echo ""
 echo "To uninstall later:"
-echo "  ascout-uninstall          # remove binaries & service (keep config/runs)"
-echo "  ascout-uninstall --purge  # remove everything (never touches ~/.pi/agent)"
+echo "  ascout uninstall          # remove binaries & service (keep config/runs)"
+echo "  ascout uninstall --purge  # remove everything (never touches ~/.pi/agent)"
