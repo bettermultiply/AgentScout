@@ -1,6 +1,15 @@
 version: 1
 language: python
 files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
 
 select:
   max_active_candidates: 1
@@ -15,16 +24,21 @@ rules:
       function: admit
     launch: eager
     predict:
+      function: predict
       defaults:
         model: deepseek/deepseek-flash
         thinking: "low"
         candidate_guidance: >-
-          Based on the current task and edits, run baseline tests covering the files or modules
-          affected or likely to be affected. Cover relevant test files or modules rather than a
-          single narrow test case, without running the entire repository suite. Do not modify
-          repository files.
-      function: predict
-    extent: extent
-    effect: effect
+          Based on the current task, run baseline tests covering the files or modules likely to be
+          affected. Prefer covering the relevant test files or modules rather than a single narrow
+          test case, without running the entire repository suite. Do not modify repository files.
+    extent:
+      function: extent
+      max_steps: 4
+    effect:
+      tools:
+        edit: deny
+        write: deny
+      default: allow
     match: match
     dispose: dispose

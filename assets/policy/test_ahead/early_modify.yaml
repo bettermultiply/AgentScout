@@ -1,0 +1,45 @@
+version: 1
+language: python
+files: [decisions.py]
+ignore_globs:
+  - "**/__pycache__/**"
+  - "**/.pytest_cache/**"
+  - "**/.mypy_cache/**"
+  - "**/.ruff_cache/**"
+  - "**/.tox/**"
+  - "**/.nox/**"
+requires:
+  models: [deepseek/deepseek-flash]
+
+select:
+  max_active_candidates: 1
+rebalance: false
+
+rules:
+  - name: test_ahead
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: full
+      function: admit
+    launch: eager
+    predict:
+      draft:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          If the edits are ready to verify, emit only a single clean bash verification command
+          covering the relevant test files or modules without running the entire repository suite.
+          If a small, clear follow-up edit is needed first (or to test a candidate fix after a
+          failure), make that minimal edit and then run the relevant verification command once.
+          Do not loop on repeated retries.
+    extent:
+      function: extent_early_modify
+      max_steps: 6
+    effect: allow
+    match:
+      function: match_early_modify
+      history: {mode: transcript_tail, max_entries: 16}
+      policy_config:
+        max_notification_chars: 12000
+    dispose: dispose

@@ -8,9 +8,21 @@ from typing import Any
 import ascout_policy as ap
 from ascout_policy.info_match import filter_novel_readonly
 from ascout_policy.shell_parse import entry_output
-from ascout_policy.verification import is_verification_command
+from ascout_policy.verification import contains_verification, is_verification_command
 
 _REFERENCE_HEADER = 'Additional message for reference:'
+
+
+def truncate_text(text: str, max_chars: int | None) -> str:
+    if max_chars is None or len(text) <= max_chars:
+        return text
+    marker = '\n... [truncated {} chars] ...\n'
+    kept = max_chars - len(marker.format(len(text)))
+    if kept >= 2:
+        head = (kept + 1) // 2
+        tail = kept // 2
+        return text[:head] + marker.format(len(text) - kept) + text[-tail:]
+    return '...'[:max(0, max_chars)]
 
 
 def _format_salvage(
@@ -52,20 +64,7 @@ def _format_salvage(
         if entry.get('candidate_shell_reference'):
             label = 'candidate shell observation (candidate workspace)'
             output = f'Original command:\n{target}\n\n{output}'
-        notification = f'{_REFERENCE_HEADER} {label}\n{output}'
-        if max_chars is not None and len(notification) > max_chars:
-            marker = '\n... [truncated {} chars] ...\n'
-            kept = max_chars - len(marker.format(len(notification)))
-            if kept >= 2:
-                head = (kept + 1) // 2
-                tail = kept // 2
-                notification = (
-                    notification[:head]
-                    + marker.format(len(notification) - kept)
-                    + notification[-tail:]
-                )
-            else:
-                notification = '...'[:max(0, max_chars)]
+        notification = truncate_text(f'{_REFERENCE_HEADER} {label}\n{output}', max_chars)
         batch_chars += len(notification)
         if results and max_batch_chars and batch_chars > max_batch_chars:
             break
@@ -89,9 +88,10 @@ def collect_readonly_salvage(
     authority_entries = authority_observations if authority_observations is not None else history
 
     def exclude(entry: ap.ToolRecord) -> bool:
-        return entry.tool_name == 'bash' and is_verification_command(
-            entry.arguments.get('command')
-        )
+        if entry.tool_name != 'bash':
+            return False
+        cmd = entry.arguments.get('command')
+        return is_verification_command(cmd) or contains_verification(str(cmd or ''))
 
     readonly = filter_novel_readonly(
         actions,
