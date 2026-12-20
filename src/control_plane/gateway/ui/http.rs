@@ -9,12 +9,17 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 pub struct Server {
+    address: std::net::SocketAddr,
     stopped: Arc<AtomicBool>,
     wake: Arc<dyn Fn() + Send + Sync>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 
 impl Server {
+    pub fn address(&self) -> std::net::SocketAddr {
+        self.address
+    }
+
     pub fn stop(&mut self) -> io::Result<()> {
         self.stopped.store(true, Ordering::Release);
         (self.wake)();
@@ -47,7 +52,7 @@ pub fn start<H: RunHost + Clone + 'static>(
             "Browser UI must bind a loopback address",
         ));
     }
-    let listener = TcpListener::bind(address)?;
+    let listener = bind_loopback(address)?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
     eprintln!("AScout browser UI: http://{address}");
@@ -109,10 +114,30 @@ pub fn start<H: RunHost + Clone + 'static>(
             result
         })?;
     Ok(Server {
+        address,
         stopped,
         wake: Arc::new(move || wake_host.wake_all_readers()),
         worker: Some(worker),
     })
+}
+
+fn bind_loopback(address: std::net::SocketAddr) -> io::Result<TcpListener> {
+    match TcpListener::bind(address) {
+        Ok(listener) => Ok(listener),
+        Err(error) if error.kind() == io::ErrorKind::AddrInUse && address.port() != 0 => {
+            for offset in 1..=20u16 {
+                let Some(port) = address.port().checked_add(offset) else {
+                    break;
+                };
+                let candidate = std::net::SocketAddr::new(address.ip(), port);
+                if let Ok(listener) = TcpListener::bind(candidate) {
+                    return Ok(listener);
+                }
+            }
+            Err(error)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 struct ParsedRequest {

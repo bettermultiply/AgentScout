@@ -1,11 +1,13 @@
 use ascout::control_plane::{coordination::{resume::EndedRun, session}, policy::PolicyRecord};
 use std::{
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[path = "ascout-control-plane/config.rs"]
 mod config;
+#[path = "ascout-control-plane/doctor.rs"]
+mod doctor;
 #[path = "ascout-control-plane/driver.rs"]
 mod driver;
 #[path = "ascout-control-plane/execution.rs"]
@@ -21,20 +23,26 @@ mod view;
 #[path = "ascout-control-plane/web.rs"]
 mod web;
 
+pub const DEFAULT_RUNTIME_SOCKET: &str = "/run/ascout/runtime.sock";
+
 const HELP: &str = "\
 Usage: ascout [pi-root] [options]
        ascout runs
+       ascout doctor
 
-Start AScout in the terminal UI (TUI) by default. The Pi root is optional
-when it can be discovered from ASCOUT_PI_ROOT, config, or a sibling checkout.
+Start AScout in the terminal UI (TUI) by default, or pass --web / --open for
+the browser UI. Connects to the local runtime service automatically when
+/run/ascout/runtime.sock is available.
 
 Commands:
   runs                    List existing runs
+  doctor                  Check runtime service, dependencies, Pi runtime, and auth
 
 Options:
   -h, --help              Show this help and exit
   --web [<address>]       Use the browser UI on a loopback address (default: 127.0.0.1:8080, configurable)
                           Also accepts --web=<address>
+  --open                  Open the browser UI automatically (implies --web)
   --agent <pi|dsh>        Select the Agent driver (default: pi)
   --cwd <dir>             Set the workspace (default: current directory)
   --policy <name>         Select a Policy by name
@@ -46,6 +54,15 @@ Options:
   --models <file>         Load an additional models file
   --thinking <level>      Set the Pi thinking level
 ";
+
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    if let Some(index) = args.iter().position(|arg| arg == name) {
+        args.remove(index);
+        true
+    } else {
+        false
+    }
+}
 
 fn take_option(
     args: &mut Vec<String>,
@@ -79,10 +96,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         print!("{HELP}");
         return Ok(());
     }
+    let config = config::Config::load()?;
+    if args == ["doctor"] {
+        return doctor::run(&config);
+    }
     execution::install_shutdown_handlers()?;
     let requested_agent = take_option(&mut args, "--agent", false)?;
     let model = take_option(&mut args, "--model", false)?;
     let thinking = take_option(&mut args, "--thinking", false)?;
+    let open_browser = take_flag(&mut args, "--open");
     let web_value = take_option(&mut args, "--web", true)?;
     let explicit_models = take_option(&mut args, "--models", false)?
         .map(|value| {
@@ -97,8 +119,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let backend_option = take_option(&mut args, "--backend", false)?;
     let cwd = take_option(&mut args, "--cwd", false)?;
     let resume = resume_id.is_some();
-    let config = config::Config::load()?;
-    let (runtime_option_resolved, runtime_endpoint) = match (runtime_option, endpoint_option) {
+    let (runtime_option_resolved, mut runtime_endpoint) = match (runtime_option, endpoint_option) {
         (Some(_), Some(_)) => return Err("--runtime-endpoint conflicts with --runtime-config".into()),
         (Some(path), None) => (Some(PathBuf::from(path)), None),
         (None, Some(endpoint)) => (None, Some(endpoint)),
@@ -115,6 +136,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if args.len() > 1 {
         return Err("Usage: ascout [pi-root] [options]. See ascout --help.".into());
+    }
+    let effective_backend = backend_option.unwrap_or_else(|| config.default_backend.clone());
+    if runtime_endpoint.is_none() && runtime_option_resolved.is_none() {
+        if effective_backend != "filesystem" {
+            return Err("No Runtime selected. Configure runtime_config, use --runtime-config, or select filesystem backend".into());
+        }
+        if Path::new(DEFAULT_RUNTIME_SOCKET).exists() {
+            runtime_endpoint = Some(format!("unix://{DEFAULT_RUNTIME_SOCKET}"));
+        } else if unsafe { libc::geteuid() } != 0 {
+            return Err(format!(
+                "Runtime service is not running at {DEFAULT_RUNTIME_SOCKET}. Start it with: sudo systemctl start ascout-runtime (or run `ascout doctor` to inspect your setup)."
+            )
+            .into());
+        }
     }
     let (run_id, run_dir) = config.run(resume_id.as_deref())?;
     let run_lock = foreground::lock_run(&run_id, &run_dir)?;
@@ -147,14 +182,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     let selected_policy = config.select_policy(policy_name)?;
     if run_dir.starts_with(&workspace) {
-        return Err(format!("Workspace {} contains the run directory {}. Choose a project subdirectory or use --cwd so AScout's internal fs-state does not overlap the isolated workspace.", workspace.display(), run_dir.display()).into());
-    }
-    let effective_backend = backend_option.unwrap_or(config.default_backend);
-    if runtime_endpoint.is_none()
-        && runtime_option_resolved.is_none()
-        && effective_backend != "filesystem"
-    {
-        return Err("No Runtime selected. Configure runtime_config, use --runtime-config, or select filesystem backend".into());
+        return Err(format!(
+            "Workspace {} contains AScout's run directory {}. Switch into a project directory or pass --cwd <project-dir>.",
+            workspace.display(),
+            run_dir.display()
+        )
+        .into());
     }
     let _run_notice = RunNotice::new(&run_id);
     let effective_model = model.or_else(|| {
@@ -186,6 +219,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         workspace.clone(),
     )?;
     let web_address = web_value
+        .or_else(|| open_browser.then(String::new))
         .map(|value| {
             if value.is_empty() {
                 config.web_address.clone()
@@ -210,7 +244,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             system_log: system_log.clone(),
             adapter_override: config.runtime_adapter,
         };
-        web::run(&address, template, run_id, run_lock, prepared)
+        web::run(&address, open_browser, template, run_id, run_lock, prepared)
     } else {
         let _run_lock = run_lock;
         foreground::run(

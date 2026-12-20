@@ -9,10 +9,21 @@ use ascout::runtime::{
 };
 use serde_json::Value;
 
+fn valid_caller((uid, gid): (u32, u32)) -> Option<(u32, u32)> {
+    (uid > 0 && gid > 0 && uid != u32::MAX && gid != u32::MAX).then_some((uid, gid))
+}
+
+fn sudo_caller() -> Option<(u32, u32)> {
+    let uid = std::env::var("SUDO_UID").ok()?.parse::<u32>().ok()?;
+    let gid = std::env::var("SUDO_GID").ok()?.parse::<u32>().ok()?;
+    valid_caller((uid, gid))
+}
+
 pub(super) fn assemble(
     path: &Path,
     config: RuntimeConfig,
     state_dir: Option<PathBuf>,
+    caller: Option<(u32, u32)>,
 ) -> Result<RuntimeProxy, Box<dyn Error>> {
     let mut registry = BackendRegistry::default();
     use BackendInterface::{Environment, Filesystem, Network};
@@ -82,10 +93,12 @@ pub(super) fn assemble(
         runtime.eec().register(adapter.id, Box::new(process))?;
     }
     let caller_identity = if unsafe { libc::geteuid() } == 0 {
-        let uid = std::env::var("SUDO_UID").ok().and_then(|value| value.parse::<u32>().ok());
-        let gid = std::env::var("SUDO_GID").ok().and_then(|value| value.parse::<u32>().ok());
-        Some(uid.zip(gid).filter(|(uid, gid)| *uid > 0 && *gid > 0 && *uid != u32::MAX && *gid != u32::MAX)
-            .ok_or("run the privileged adapter via sudo from the control plane user's account")?)
+        Some(
+            caller
+                .and_then(valid_caller)
+                .or_else(sudo_caller)
+                .ok_or("privileged adapter requires --caller <uid>:<gid> or running via sudo from the control plane user's account")?,
+        )
     } else {
         None
     };

@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::{
     fs,
-    io::{self, IsTerminal, Write},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -111,24 +111,7 @@ impl Config {
         &self,
         explicit: Option<String>,
     ) -> Result<PathBuf, Box<dyn std::error::Error>> {
-        let mut selected = explicit
-            .clone()
-            .unwrap_or_else(|| self.default_policy.clone());
-        validate_policy_selector(&selected)?;
-        if explicit.is_none() && !self.default_policy_configured && io::stdin().is_terminal() {
-            let policies = list_policies(&self.policy_dir)?;
-            if !policies.is_empty() {
-                eprintln!("Available Policies: {}", policies.join(", "));
-                eprint!("Policy [{selected}]: ");
-                io::stderr().flush()?;
-                let mut input = String::new();
-                io::stdin().read_line(&mut input)?;
-                if !input.trim().is_empty() {
-                    selected = input.trim().into();
-                }
-                validate_policy_selector(&selected)?;
-            }
-        }
+        let selected = explicit.unwrap_or_else(|| self.default_policy.clone());
         let path = resolve_policy_path(&self.policy_dir, &selected)?;
         if !path.is_file() {
             return Err(format!("Policy not found: {}", path.display()).into());
@@ -207,35 +190,4 @@ pub fn resolve_policy_path(
         Some((group, variant)) => policy_dir.join(group).join(format!("{variant}.yaml")),
         None => policy_dir.join(selected).join("policy.yaml"),
     })
-}
-
-fn list_policies(policy_dir: &Path) -> io::Result<Vec<String>> {
-    let mut policies = Vec::new();
-    let Ok(entries) = fs::read_dir(policy_dir) else {
-        return Ok(policies);
-    };
-    for entry in entries {
-        let entry = entry?;
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let group = entry.file_name().to_string_lossy().into_owned();
-        let Ok(children) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for child in children {
-            let child = child?.path();
-            if !child.is_file() || child.extension().and_then(|e| e.to_str()) != Some("yaml") {
-                continue;
-            }
-            if child.file_name().and_then(|n| n.to_str()) == Some("policy.yaml") {
-                policies.push(group.clone());
-            } else if let Some(stem) = child.file_stem().and_then(|s| s.to_str()) {
-                policies.push(format!("{group}/{stem}"));
-            }
-        }
-    }
-    policies.sort();
-    Ok(policies)
 }

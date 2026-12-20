@@ -461,6 +461,7 @@ impl RunHost for WebRunManager {
 
 pub fn run(
     address: &str,
+    open_browser: bool,
     template: WebLaunchTemplate,
     initial_run_id: String,
     initial_lock: fs::File,
@@ -477,6 +478,16 @@ pub fn run(
             favicon_svg: include_bytes!("../../../webui/dist/favicon.svg"),
         },
     )?;
+
+    if open_browser {
+        let url = format!("http://{}", server.address());
+        let _ = std::process::Command::new("xdg-open")
+            .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
 
     let initial_driver = manager.template.default_driver.clone();
     if let Err(error) = manager.spawn_run(initial_run_id, initial_lock, initial_prepared, initial_driver) {
