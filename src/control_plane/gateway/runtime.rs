@@ -239,7 +239,6 @@ impl ControlSession {
                         Ok(message) => message,
                         Err(error) => {
                             eprintln!("control plane: failed to read Adapter message: {error}");
-                            disconnected.store(true, Ordering::SeqCst);
                             break;
                         }
                     };
@@ -312,14 +311,17 @@ impl ControlSession {
                                 wake();
                             }
                         }
-                        None => {
-                            disconnected.store(true, Ordering::SeqCst);
-                            break;
-                        }
+                        None => break,
                     }
                 }
-                hello.1.notify_all();
+                // Hold the mutex used by wait_result so the disconnect cannot
+                // be missed between checking the flag and going to sleep.
+                {
+                    let _results = results.0.lock().unwrap();
+                    disconnected.store(true, Ordering::SeqCst);
+                }
                 results.1.notify_all();
+                hello.1.notify_all();
                 events.1.notify_all();
             })?;
         *session.reader.lock().unwrap() = Some(reader);
@@ -408,9 +410,22 @@ impl ControlSession {
         environment_id: &str,
         operation: Operation,
     ) -> io::Result<OperationResult> {
+        let timeout = match operation {
+            // Once accepted, writeback can change the real workspace.
+            Operation::MaterializeAuthority { .. } => None,
+            _ => Some(RESULT_TIMEOUT),
+        };
         self.send(request_id, environment_id, operation)?;
-        self.wait_result(request_id, RESULT_TIMEOUT)
-            .ok_or_else(|| no_result(request_id))
+        self.wait_result(request_id, timeout).ok_or_else(|| {
+            if timeout.is_none() {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("Runtime disconnected while waiting for request {request_id}"),
+                )
+            } else {
+                no_result(request_id)
+            }
+        })
     }
 
     fn next_request_id(&self) -> String {
@@ -425,11 +440,14 @@ impl ControlSession {
     ) -> io::Result<OperationResult> {
         let id = self.next_request_id();
         let sent = self.send(&id, target, operation);
-        let accepted = self.wait_result(&id, if sent.is_ok() { timeout } else { Duration::ZERO });
+        let accepted = self.wait_result(
+            &id,
+            Some(if sent.is_ok() { timeout } else { Duration::ZERO }),
+        );
         resume_acceptance_target(self, target)?;
         // Resume is queued on the same target. Its receipt follows the original
         // terminal result even if Accept outlasted the first wait.
-        accepted.or_else(|| self.wait_result(&id, Duration::ZERO))
+        accepted.or_else(|| self.wait_result(&id, Some(Duration::ZERO)))
             .ok_or_else(|| sent.err().unwrap_or_else(|| no_result(&id)))
     }
 
@@ -437,8 +455,8 @@ impl ControlSession {
         self.call_with_id(&self.next_request_id(), environment_id, operation)
     }
 
-    fn wait_result(&self, request_id: &str, timeout: Duration) -> Option<OperationResult> {
-        let deadline = Instant::now() + timeout;
+    fn wait_result(&self, request_id: &str, timeout: Option<Duration>) -> Option<OperationResult> {
+        let deadline = timeout.map(|limit| Instant::now() + limit);
         let mut results = self.results.0.lock().unwrap();
         loop {
             if let Some(result) = results.get(request_id) {
@@ -447,16 +465,19 @@ impl ControlSession {
             if self.disconnected.load(Ordering::SeqCst) {
                 return None;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let (guard, _) = self
-                .results
-                .1
-                .wait_timeout(results, deadline - now)
-                .unwrap();
-            results = guard;
+            results = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                self.results
+                    .1
+                    .wait_timeout(results, deadline - now)
+                    .unwrap()
+                    .0
+            } else {
+                self.results.1.wait(results).unwrap()
+            };
         }
     }
 
