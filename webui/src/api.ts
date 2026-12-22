@@ -45,10 +45,11 @@ export async function fetchRunStateEventSet(
 export async function fetchRunConversation(
   runId: string,
   branchId: string,
+  signal?: AbortSignal,
 ): Promise<Conversation> {
   const response = await fetch(
     `/api/runs/${encodeURIComponent(runId)}/branches/${encodeURIComponent(branchId)}/conversation`,
-    { headers: { Accept: 'application/json' } },
+    { headers: { Accept: 'application/json' }, signal },
   )
   if (!response.ok) throw new Error(`读取对话失败：${await readError(response)}`)
   return (await response.json()) as Conversation
