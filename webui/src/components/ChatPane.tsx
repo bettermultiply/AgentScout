@@ -121,6 +121,7 @@ export function ChatPane() {
   const [requestError, setRequestError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [pendingMessages, setPendingMessages] = useState<ConversationMessage[]>([])
+  const lastSubmission = useRef<{ runId: string; text: string; pending: ConversationMessage; sequence: number } | null>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const commandListRef = useRef<HTMLDivElement>(null)
@@ -131,6 +132,10 @@ export function ChatPane() {
   const running = activeRunLive && Boolean(state.runStatus?.running)
   const isCurrent = Boolean(isDormant ? activeRunResumable : Boolean(current))
   const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
+  const runError = state.runStatus?.error
+  const failedSubmission = runError && lastSubmission.current?.runId === activeRunId
+    && state.runStatusSequence > lastSubmission.current.sequence
+    ? lastSubmission.current : null
   const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
   const canSend = Boolean(
     activeRunId &&
@@ -257,6 +262,11 @@ export function ChatPane() {
   }, [conversation.data, pendingMessages.length])
 
   useEffect(() => {
+    if (!failedSubmission) return
+    setPendingMessages((messages) => messages.filter((pending) => pending !== failedSubmission.pending))
+  }, [failedSubmission])
+
+  useEffect(() => {
     if (pendingMessages.length === 0) return
     const timers = pendingMessages.map((pending) => {
       const sentAt =
@@ -330,16 +340,18 @@ export function ChatPane() {
       pending: true,
       pendingAt: Date.now(),
     }
+    lastSubmission.current = { runId: activeRunId, text, pending, sequence: state.runStatusSequence }
     setPendingMessages((messages) => [...messages, pending])
+    setPrompt('')
     try {
       const result = await sendRunRequest(activeRunId, { action: 'prompt', prompt: text })
-      setPrompt('')
       if (result.resumed) {
         attachActiveRunStream()
       }
       textarea.current?.focus()
     } catch (failure) {
       setPendingMessages((messages) => messages.filter((message) => message !== pending))
+      setPrompt((draft) => draft || text)
       setRequestError(failure instanceof Error ? failure.message : String(failure))
     } finally {
       setBusy(false)
@@ -737,7 +749,18 @@ export function ChatPane() {
             </div>
           ) : null}
 
-          {requestError ? <div className="composer-error">{requestError}</div> : null}
+          {requestError ? <div className="composer-error" role="alert">{requestError}</div> : null}
+          {runError ? (
+            <div className="composer-error" role="alert">
+              <span>{runError}</span>
+              {failedSubmission && !prompt ? (
+                <button type="button" className="notice-dismiss" onClick={() => {
+                  setPrompt(failedSubmission.text)
+                  textarea.current?.focus()
+                }}>取回上一条消息</button>
+              ) : null}
+            </div>
+          ) : null}
 
           {conflicts.length > 0 ? (
             <div className="composer-hint">存在未处理的写回冲突，请先在上方选择处理方式</div>
@@ -745,7 +768,7 @@ export function ChatPane() {
             <div className="composer-hint">该运行缺少可恢复的会话记录，仅支持只读回看</div>
           ) : !isDormant && !connected ? (
             <div className="composer-hint">控制面未连接，输入暂不可用。</div>
-          ) : !isDormant && !ready ? (
+          ) : !isDormant && !ready && !runError ? (
             <div className="composer-hint">等待控制面就绪…</div>
           ) : null}
 

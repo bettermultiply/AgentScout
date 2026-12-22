@@ -104,8 +104,19 @@ pub enum Listener {
 }
 impl Listener {
     pub fn bind(value: &str) -> io::Result<Self> {
+        Self::bind_endpoint(value, false)
+    }
+
+    pub fn bind_with_parent(value: &str) -> io::Result<Self> {
+        Self::bind_endpoint(value, true)
+    }
+
+    fn bind_endpoint(value: &str, create_parent: bool) -> io::Result<Self> {
         match endpoint(value)? {
             Ok(path) => {
+                if create_parent && let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
                 // Never unlink a pre-existing pathname: it can belong to another listener.
                 let socket = UnixListener::bind(path)?;
                 let metadata = std::fs::symlink_metadata(path)?;

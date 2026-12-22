@@ -136,10 +136,14 @@ impl SpeculativeTree {
         // A Promote receipt can select a new writer while cancellation is in transit.
         let commands_pending = self.pending_commands();
         let accepting = self.pending_acceptance.is_some();
+        let running = self.authority_running();
         if let Some(FinishingTask {
-            end: TaskEnd::Terminating { aborted, .. },
+            end: TaskEnd::Terminating { aborted, exit, failed },
             ..
         }) = self.task.finishing_mut()
+            // A failed turn sends TurnCompleted after reporting the error. Let it finish
+            // instead of aborting the retained session while it is settling.
+            && (!*failed || *exit || !running)
             && !commands_pending
             && !accepting
             && self
@@ -314,6 +318,7 @@ impl SpeculativeTree {
         {
             return Ok(None);
         }
+        let fatal_authority = self.authority_failure().is_some();
         let Some(FinishingTask {
             end,
             materialization: phase,
@@ -363,7 +368,14 @@ impl SpeculativeTree {
             Err(error) => {
                 *phase = Materialization::Failed;
                 self.pending_records.push(json!({"message":"materialization_failed","branch_id":authority,"reason":error}));
-                Ok(Some((Vec::new(), false, Err(error))))
+                let commands = if fatal_authority {
+                    self.pending_records.push(json!({"message":"task_completed","branch_id":authority,"status":"failed"}));
+                    self.complete_task();
+                    self.begin_shutdown()?
+                } else {
+                    Vec::new()
+                };
+                Ok(Some((commands, false, Err(error))))
             }
         }
     }

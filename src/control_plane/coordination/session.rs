@@ -312,14 +312,11 @@ impl Session {
         message: &AgentMessage,
     ) -> io::Result<ControlActions> {
         match message {
-            AgentMessage::TurnFailed {
-                branch_id, reason, ..
-            } => {
-                if tree.authority_branch_id.as_ref() == Some(branch_id) {
-                    self.input_error = Some(reason.clone());
-                    tree.fail_task(false);
-                }
-                self.notice = format!("Turn failed; session retained: {reason}");
+            AgentMessage::TurnFailed { branch_id, reason }
+                if tree.authority_branch_id.as_ref() == Some(branch_id) =>
+            {
+                self.input_error = Some(reason.clone());
+                self.notice = "Turn failed; session retained".into();
             }
             AgentMessage::ModelChanged { model, error, .. } => {
                 self.model_changing = false;
@@ -350,7 +347,10 @@ impl Session {
             && !tree.is_stopping()
         {
             self.input_error = Some(reason.to_string());
-            tree.fail_task(false);
+            self.notice = "Agent session failed; closing".into();
+            self.model_changing = false;
+            self.pending_model = None;
+            tree.fail_task(true);
         }
         let progress =
             if self.model_changing || self.pending_model.is_some() {
@@ -413,13 +413,17 @@ impl Session {
                 .into();
             }
             Some(Err(error)) => {
-                self.input_error = Some(format!("Materialization failed: {error}"));
-                self.notice = format!("Materialization failed; retained for retry: {error}");
+                self.input_error.get_or_insert_with(|| format!("Materialization failed: {error}"));
+                self.notice = if tree.is_stopping() {
+                    format!("Materialization failed: {error}")
+                } else {
+                    format!("Materialization failed; retained for retry: {error}")
+                };
             }
             None => {}
         }
         if !tree.task_finishing()
-            && !self.notice.starts_with("Turn failed")
+            && self.input_error.is_none()
             && !self.notice.starts_with("Model ")
         {
             self.notice = if tree.is_stopping() {
@@ -431,5 +435,86 @@ impl Session {
             }
             .into();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::control_plane::gateway::agent::protocol::{CommandOperation, CommandStatus};
+    use crate::protocol::contract::OperationResult;
+    use serde_json::json;
+
+    fn authority(path: &Path) -> SpeculativeTree {
+        let mut tree = SpeculativeTree::with_workspace_path("agent", path, path).unwrap();
+        tree.create_authority("authority", "").unwrap();
+        tree.bind_environment("authority", "env".into()).unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        assert!(tree.continue_authority("hi".into()).unwrap().is_some());
+        tree
+    }
+
+    fn progress(session: &mut Session, tree: &mut SpeculativeTree) -> Vec<AgentCommand> {
+        session.progress(tree, &RuntimeCapabilities::default(), ControlActions::default(), |_| Vec::new())
+            .unwrap().commands
+    }
+
+    fn finish_materialization(tree: &mut SpeculativeTree) {
+        assert!(tree.start_materialization().is_some());
+        let result: OperationResult = serde_json::from_value(json!({
+            "request_id": "writeback", "status": "completed", "can_accept_operations": true,
+            "follow_up": [], "resources": [], "remaining": []
+        })).unwrap();
+        tree.materialized(Ok(result));
+        assert!(tree.finish_materialization(false).unwrap().unwrap().2.is_ok());
+    }
+
+    fn turn_completed(session: &mut Session, tree: &mut SpeculativeTree) {
+        session.agent(tree, &AgentMessage::TurnCompleted { branch_id: "authority".into() }).unwrap();
+    }
+
+    #[test]
+    fn authority_branch_failure_finishes_once() {
+        let path = tempfile::tempdir().unwrap();
+        let mut tree = authority(path.path());
+        let mut session = Session::new();
+        session.agent(&mut tree, &AgentMessage::BranchFailed {
+            branch_id: "authority".into(), reason: "Pi session failed".into(),
+        }).unwrap();
+        for command in progress(&mut session, &mut tree) {
+            if let AgentCommand::Abort { branch_id, command_id, generation } = command {
+                turn_completed(&mut session, &mut tree);
+                session.agent(&mut tree, &AgentMessage::CommandResult {
+                    branch_id, command_id, generation, operation_id: None,
+                    operation: CommandOperation::Abort, status: CommandStatus::Applied, reason: None,
+                }).unwrap();
+            }
+        }
+        finish_materialization(&mut tree);
+        assert_eq!(session.input_error().as_deref(), Some("Pi session failed"));
+        assert!(tree.is_stopping());
+        assert!(!session.input_ready(&tree));
+        for _ in 0..3 {
+            assert!(!progress(&mut session, &mut tree).iter().any(|cmd| matches!(cmd, AgentCommand::Abort { .. })));
+            assert!(!tree.task_finishing());
+            assert!(tree.start_materialization().is_none());
+        }
+    }
+
+    #[test]
+    fn authority_turn_failure_preserves_error_and_reopens_input() {
+        let path = tempfile::tempdir().unwrap();
+        let mut tree = authority(path.path());
+        let mut session = Session::new();
+        session.agent(&mut tree, &AgentMessage::TurnFailed {
+            branch_id: "authority".into(), reason: "No API key found".into(),
+        }).unwrap();
+        assert!(progress(&mut session, &mut tree).is_empty());
+        turn_completed(&mut session, &mut tree);
+        assert!(progress(&mut session, &mut tree).is_empty());
+        finish_materialization(&mut tree);
+        assert!(!tree.authority_running());
+        assert!(session.input_ready(&tree));
+        assert_eq!(session.input_error().as_deref(), Some("No API key found"));
     }
 }

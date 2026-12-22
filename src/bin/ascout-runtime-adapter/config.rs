@@ -9,6 +9,9 @@ use ascout::runtime::{
 };
 use serde_json::Value;
 
+pub(super) const PRIVILEGED_LISTEN: &str = "unix:///run/ascout/runtime.sock";
+pub(super) const PRIVILEGED_STATE_DIR: &str = "/var/lib/ascout/fs-state";
+
 fn valid_caller((uid, gid): (u32, u32)) -> Option<(u32, u32)> {
     (uid > 0 && gid > 0 && uid != u32::MAX && gid != u32::MAX).then_some((uid, gid))
 }

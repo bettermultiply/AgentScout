@@ -93,20 +93,32 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     install_shutdown_handlers()?;
     let config = RuntimeConfig::load(&path, optional)?;
+    let privileged_defaults = optional && unsafe { libc::geteuid() } == 0;
     let endpoint = listen
         .or_else(|| config.listen.clone())
-        .unwrap_or_else(|| "127.0.0.1:0".into());
+        .unwrap_or_else(|| if privileged_defaults {
+            config::PRIVILEGED_LISTEN.into()
+        } else {
+            "127.0.0.1:0".into()
+        });
     let proxy = Arc::new(config::assemble(
         &path,
         config,
-        state_dir.map(PathBuf::from),
+        state_dir.map(PathBuf::from).or_else(|| {
+            // The filesystem backend creates its state directory and parents.
+            privileged_defaults.then(|| PathBuf::from(config::PRIVILEGED_STATE_DIR))
+        }),
         caller,
     )?);
     let identity = proxy.caller_identity;
     if identity.is_some() && !endpoint.starts_with("unix://") {
         return Err("the privileged runtime requires an explicit unix:// endpoint".into());
     }
-    let listener = Listener::bind(&endpoint)?;
+    let listener = if privileged_defaults {
+        Listener::bind_with_parent(&endpoint)?
+    } else {
+        Listener::bind(&endpoint)?
+    };
     if let (Some((uid, gid)), Listener::Unix { path, .. }) = (identity, &listener) {
         use std::os::unix::fs::{PermissionsExt, chown};
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;

@@ -688,7 +688,7 @@ mod fork_anchor_tests {
         tree.branch_mut(&c1).unwrap().unclosed_ancestor_writes.ephemeral.insert("/tmp/ephem".into());
         tree.change_authority(&c1).unwrap();
         assert_eq!(tree.branches[&c1].env_fork_started_at_ms, None);
-        assert!(tree.branches[&c1].unclosed_ancestor_writes.is_empty());
+        assert_eq!(tree.branches[&c1].unclosed_ancestor_writes, UnclosedAncestorWrites::default());
 
         tree.handle_message(AgentMessage::ActionStarted {
             task_id: "task-1".into(),

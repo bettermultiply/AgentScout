@@ -18,7 +18,16 @@ impl RuntimeProxy {
         if let Some(identity) = self.caller_identity {
             use std::os::unix::fs::MetadataExt;
             let peer = stream.unix_credentials()?;
-            let peer_namespace = std::fs::metadata(format!("/proc/{}/ns/mnt", peer.pid))?;
+            if peer.pid == 0 {
+                // The connecting process disappeared before accept.
+                return Ok(());
+            }
+            let peer_namespace = match std::fs::metadata(format!("/proc/{}/ns/mnt", peer.pid)) {
+                Ok(namespace) => namespace,
+                // A short-lived probe can exit before its namespace is inspected.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            };
             let runtime_namespace = std::fs::metadata("/proc/self/ns/mnt")?;
             if (peer.uid, peer.gid) != identity || peer_namespace.ino() != runtime_namespace.ino() {
                 return Err(io::Error::new(io::ErrorKind::PermissionDenied, "untrusted runtime control peer"));
@@ -79,6 +88,7 @@ impl RuntimeProxy {
                     shared.dispatch(request);
                 }
                 Ok(None) => break Ok(()),
+                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => break Ok(()),
                 Err(error) => break Err(error),
             }
         };
