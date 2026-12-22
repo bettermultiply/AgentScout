@@ -123,8 +123,9 @@ enum { MOUNT_CHECK_NONE, MOUNT_CHECK_PATH, MOUNT_CHECK_BACKING };
 struct policy_array {
     __uint(type, BPF_MAP_TYPE_ARRAY);
     __uint(max_entries, 1);
-    __type(key, __u32);
-    __type(value, struct policy);
+    // The inner template must not depend on complete key/value types in BTF.
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(struct policy));
 };
 struct {
     __uint(type, BPF_MAP_TYPE_ARRAY_OF_MAPS);
