@@ -1,7 +1,7 @@
 use crate::control_plane::history::{HistoryError, HistoryRunsResponse};
 use crate::control_plane::observation::StateEventSet;
 use crate::control_plane::ui_projection::UiProjection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 mod http;
@@ -109,7 +109,14 @@ impl RequestError {
     }
 }
 
+#[derive(Serialize)]
+pub struct PoliciesResponse {
+    pub default_policy: String,
+    pub policies: Vec<String>,
+}
+
 pub trait RunHost: Send + Sync {
+    fn list_policies(&self) -> Result<PoliciesResponse, HistoryError>;
     fn list_runs(&self) -> Result<HistoryRunsResponse, HistoryError>;
     fn create_run(&self, request: CreateRunRequest) -> Result<String, RequestError>;
     fn live_projection(&self, run_id: &str) -> Option<UiProjection>;

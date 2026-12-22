@@ -247,15 +247,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let runs_dir = config::canonicalize_missing(&config.runs_dir)
         .map_err(|e| format!("Cannot open runs directory {}: {e}", config.runs_dir.display()))?;
-    let run_location = existing_run.as_ref().map_or(&runs_dir, |(_, dir, _)| dir);
-    if run_location.starts_with(&workspace) {
-        return Err(format!(
-            "Workspace {} contains AScout's run directory {}. Switch into a project directory or pass --cwd <project-dir>.",
-            workspace.display(),
-            run_location.display()
-        )
-        .into());
-    }
     let driver_context = driver::DriverContext::from_config(&config, args.pop());
     let resolved_driver = manifest.resolve(&driver_context)?;
     let policy_name = policy_name
@@ -266,7 +257,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .flatten()
                 .map(str::to_owned)
         });
-    let selected_policy = config.select_policy(policy_name)?;
+    let default_policy = policy_name.unwrap_or_else(|| config.default_policy.clone());
+    let selected_policy = config.select_policy(Some(default_policy.clone()))?;
     execution::install_shutdown_handlers()?;
     let system_log = ascout::control_plane::system_log::SystemLog::open(&config.log_path)?;
     // Keep new directories temporary until policy compilation and model-file validation pass.
@@ -323,6 +315,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let template = web::WebLaunchTemplate {
             runs_dir,
             policy_dir: config.policy_dir,
+            default_policy: default_policy
+                .strip_suffix("/policy")
+                .unwrap_or(&default_policy)
+                .to_owned(),
             default_policy_path: selected_policy,
             default_driver: resolved_driver,
             driver_context,
