@@ -1,6 +1,7 @@
 use ascout::control_plane::{coordination::{resume::EndedRun, session}, policy::PolicyRecord};
 use std::{
     env, fs,
+    io::{self, IsTerminal},
     path::{Path, PathBuf},
 };
 
@@ -110,8 +111,9 @@ fn run_uninstall(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let script = PathBuf::from(home).join(".local/share/ascout/uninstall.sh");
     if !script.is_file() {
         return Err(format!(
-            "Uninstall script not found at {}. If installed from source, run `make uninstall`; otherwise run `curl -fsSL https://raw.githubusercontent.com/bettermultiply/AgentScout/main/scripts/install.sh | sh -s -- --uninstall{}`.",
+            "Uninstall script not found at {}. If installed from source, run `make {}`; otherwise run `curl -fsSL https://raw.githubusercontent.com/bettermultiply/AgentScout/main/scripts/install.sh | sh -s -- --uninstall{}`.",
             script.display(),
+            if purge { "purge" } else { "uninstall" },
             if purge { " --purge" } else { "" }
         )
         .into());
@@ -149,11 +151,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if args == ["doctor"] {
         return doctor::run(&config);
     }
-    execution::install_shutdown_handlers()?;
     let requested_agent = take_option(&mut args, "--agent", false)?;
     let model = take_option(&mut args, "--model", false)?;
     let thinking = take_option(&mut args, "--thinking", false)?;
-    let web_address = take_option(&mut args, "--web", true)?
+    let web_option = take_option(&mut args, "--web", true)?;
+    let models_option = take_option(&mut args, "--models", false)?;
+    let runtime_option = take_option(&mut args, "--runtime-config", false)?;
+    let endpoint_option = take_option(&mut args, "--runtime-endpoint", false)?;
+    let policy_name = take_option(&mut args, "--policy", false)?;
+    let resume_id = take_option(&mut args, "--resume", false)?;
+    let backend_option = take_option(&mut args, "--backend", false)?;
+    let cwd = take_option(&mut args, "--cwd", false)?;
+    if args == ["runs"] {
+        return config.list();
+    }
+    if let Some(arg) = args.iter().find(|arg| arg.starts_with('-')) {
+        return Err(format!("Unknown option: {arg}. See 'ascout --help'.").into());
+    }
+    if args.len() > 1 {
+        return Err("Usage: ascout [pi-root] [options]. See ascout --help.".into());
+    }
+    if web_option.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
+        return Err("Interactive TUI requires a terminal (TTY). Use 'ascout --web' in non-interactive environments.".into());
+    }
+    let web_address = web_option
         .map(|value| {
             if value.is_empty() {
                 config.web_address.parse()
@@ -162,18 +183,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .transpose()?;
-    let explicit_models = take_option(&mut args, "--models", false)?
+    let explicit_models = models_option
         .map(|value| {
             fs::canonicalize(&value)
                 .map_err(|e| format!("Models file {value} cannot be opened: {e}"))
         })
         .transpose()?;
-    let runtime_option = take_option(&mut args, "--runtime-config", false)?;
-    let endpoint_option = take_option(&mut args, "--runtime-endpoint", false)?;
-    let policy_name = take_option(&mut args, "--policy", false)?;
-    let resume_id = take_option(&mut args, "--resume", false)?;
-    let backend_option = take_option(&mut args, "--backend", false)?;
-    let cwd = take_option(&mut args, "--cwd", false)?;
     let resume = resume_id.is_some();
     let (runtime_option_resolved, mut runtime_endpoint) = match (runtime_option, endpoint_option) {
         (Some(_), Some(_)) => return Err("--runtime-endpoint conflicts with --runtime-config".into()),
@@ -186,13 +201,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             (None, None) => (config.runtime_config.clone(), config.runtime_endpoint.clone()),
         },
     };
-    let system_log = ascout::control_plane::system_log::SystemLog::open(&config.log_path)?;
-    if args == ["runs"] {
-        return config.list();
-    }
-    if args.len() > 1 {
-        return Err("Usage: ascout [pi-root] [options]. See ascout --help.".into());
-    }
     let effective_backend = backend_option.unwrap_or_else(|| config.default_backend.clone());
     if runtime_endpoint.is_none() && runtime_option_resolved.is_none() {
         if effective_backend != "filesystem" {
@@ -202,11 +210,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             runtime_endpoint = Some(format!("unix://{DEFAULT_RUNTIME_SOCKET}"));
         } else if unsafe { libc::geteuid() } != 0 {
             return Err(format!(
-                "Runtime service is not running at {DEFAULT_RUNTIME_SOCKET}. Start it with: sudo systemctl start ascout-runtime (or run `ascout doctor` to inspect your setup)."
+                "Runtime service is not running at {DEFAULT_RUNTIME_SOCKET}. Start it with: {}\nRun `ascout doctor` to inspect your setup.",
+                doctor::runtime_start_command()
             )
             .into());
         }
     }
+    execution::install_shutdown_handlers()?;
+    let system_log = ascout::control_plane::system_log::SystemLog::open(&config.log_path)?;
     let (run_id, run_dir) = config.run(resume_id.as_deref())?;
     let run_lock = foreground::lock_run(&run_id, &run_dir)?;
     let ended = resume.then(|| EndedRun::open(&run_dir)).transpose()?;

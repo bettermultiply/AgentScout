@@ -1,23 +1,53 @@
 use super::{DEFAULT_RUNTIME_SOCKET, config, driver};
 use std::{
     env,
-    os::unix::net::UnixStream,
+    os::unix::{fs::PermissionsExt, net::UnixStream},
     path::{Path, PathBuf},
 };
+
+fn is_executable(path: &Path) -> bool {
+    path.metadata()
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
 
 fn find_in_path(name: &str) -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
     env::split_paths(&path)
         .map(|dir| dir.join(name))
-        .find(|candidate| candidate.is_file())
+        .find(|candidate| is_executable(candidate))
+}
+
+fn find_sibling_binary(name: &str) -> Option<PathBuf> {
+    let candidate = env::current_exe().ok()?.with_file_name(name);
+    is_executable(&candidate).then_some(candidate)
 }
 
 fn find_privileged_binary(name: &str) -> Option<PathBuf> {
     let system_path = PathBuf::from("/usr/local/bin").join(name);
-    if system_path.is_file() {
-        return Some(system_path);
+    find_sibling_binary(name)
+        .or_else(|| is_executable(&system_path).then_some(system_path))
+        .or_else(|| find_in_path(name))
+}
+
+pub(super) fn runtime_start_command() -> String {
+    if [
+        "/etc/systemd/system/ascout-runtime.service",
+        "/usr/lib/systemd/system/ascout-runtime.service",
+    ]
+    .iter()
+    .any(|path| Path::new(path).exists())
+    {
+        return "sudo systemctl start ascout-runtime".into();
     }
-    find_in_path(name)
+
+    let name = "ascout-runtime-adapter";
+    let adapter = find_sibling_binary(name)
+        .or_else(|| find_in_path(name).and_then(|path| std::path::absolute(path).ok()))
+        .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''")))
+        .unwrap_or_else(|| format!(r#""$HOME/.local/bin/{name}""#));
+    format!(
+        r#"sudo install -d -m 0755 /run/ascout /var/lib/ascout && sudo {adapter} --listen unix://{DEFAULT_RUNTIME_SOCKET} --state-dir /var/lib/ascout/fs-state --caller "$(id -u):$(id -g)""#
+    )
 }
 
 pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -53,7 +83,7 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
                 false,
                 false,
                 bin,
-                "not found in /usr/local/bin or PATH; reinstall AScout",
+                "not found next to ascout, in /usr/local/bin, or in PATH; reinstall AScout",
             ),
         }
     }
@@ -106,7 +136,8 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
                         false,
                         "Runtime service",
                         &format!(
-                            "cannot connect to {DEFAULT_RUNTIME_SOCKET} ({err}); try: sudo systemctl restart ascout-runtime"
+                            "cannot connect to {DEFAULT_RUNTIME_SOCKET} ({err}); start it with: {}",
+                            runtime_start_command()
                         ),
                     ),
                 }
@@ -116,7 +147,8 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
                     false,
                     "Runtime service",
                     &format!(
-                        "{DEFAULT_RUNTIME_SOCKET} not found; start it with: sudo systemctl start ascout-runtime"
+                        "{DEFAULT_RUNTIME_SOCKET} not found; start it with: {}",
+                        runtime_start_command()
                     ),
                 );
             }

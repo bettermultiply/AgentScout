@@ -44,7 +44,15 @@ install: frontend pi-deps
 		    -e 's|^log_path = .*|log_path = "$(DATADIR)/ascout.log"|' \
 		    -e 's|^# pi_root = .*|pi_root = "$(PI_ROOT)"|' \
 		    -e 's|^pi_root = .*|pi_root = "$(PI_ROOT)"|' config.example.toml > "$(CONFIGDIR)/config.toml"; \
-		echo "Created $(CONFIGDIR)/config.toml"; fi
+		echo "Created $(CONFIGDIR)/config.toml"; fi; \
+	printf '\n%s\n' 'Next steps:'; \
+	case ":$$PATH:" in \
+		*:"$(BINDIR)":*) ;; \
+		*) printf '  Add AScout to your PATH:\n    export PATH="%s:$$PATH"\n' "$(BINDIR)" ;; \
+	esac; \
+	printf '%s\n' '  Start the Runtime Adapter and leave it running in a separate terminal:'; \
+	printf '    sudo install -d -m 0755 /run/ascout /var/lib/ascout && sudo "%s/ascout-runtime-adapter" --listen unix:///run/ascout/runtime.sock --state-dir /var/lib/ascout/fs-state --caller "$$(id -u):$$(id -g)"\n' "$(BINDIR)"; \
+	printf '%s\n' '  Verify the setup and launch AScout from your project directory:' '    ascout doctor' '    ascout          # terminal UI' '    ascout --web    # browser UI'
 
 check-active-runs:
 	@set -eu; \
