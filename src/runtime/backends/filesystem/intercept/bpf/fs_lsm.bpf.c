@@ -908,7 +908,7 @@ HOOK(path_chmod, const struct path *path, unsigned short mode, int ret)
 { CHAIN; return write_path(path, NULL, 1, EVT_FILE_WRITE); }
 HOOK(path_chown, const struct path *path, __u32 uid, __u32 gid, int ret)
 { CHAIN; return write_path(path, NULL, 1, EVT_FILE_WRITE); }
-HOOK(inode_setattr, struct mnt_idmap *idmap, struct dentry *d, struct iattr *attr, int ret)
+static __always_inline int check_inode_setattr(struct dentry *d, struct iattr *attr, int ret)
 {
     CHAIN;
     unsigned int valid;
@@ -918,6 +918,11 @@ HOOK(inode_setattr, struct mnt_idmap *idmap, struct dentry *d, struct iattr *att
         return 0;
     return write_inode(d);
 }
+HOOK(inode_setattr, struct mnt_idmap *idmap, struct dentry *d, struct iattr *attr, int ret)
+{ return check_inode_setattr(d, attr, ret); }
+SEC("lsm/inode_setattr")
+int BPF_PROG(inode_setattr_legacy, struct dentry *d, struct iattr *attr, int ret)
+{ return check_inode_setattr(d, attr, ret); }
 HOOK(inode_setxattr, struct mnt_idmap *idmap, struct dentry *d, const char *name,
      const void *value, unsigned long size, int flags, int ret)
 { CHAIN; return write_inode(d); }
@@ -1230,7 +1235,7 @@ int BPF_PROG(fexit_do_utimes, int dfd, const char *filename, void *times, int fl
 
 SEC("fexit/filename_lookup")
 int BPF_PROG(fexit_filename_lookup, int dfd, struct filename *name, unsigned int flags,
-             struct path *path, struct path *root, int ret)
+             struct path *path, const struct path *root, int ret)
 {
     if (ret == 0 && path) {
         struct task_struct *task = bpf_get_current_task_btf();

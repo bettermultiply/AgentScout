@@ -3,7 +3,18 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::ptr::{NonNull, null, null_mut};
 
+#[repr(C)]
+struct BtfType {
+    name_off: u32,
+    info: u32,
+    type_id: u32,
+}
+
 unsafe extern "C" {
+    fn btf__load_vmlinux_btf() -> *mut c_void;
+    fn btf__free(btf: *mut c_void);
+    fn btf__find_by_name_kind(btf: *const c_void, name: *const c_char, kind: u32) -> c_int;
+    fn btf__type_by_id(btf: *const c_void, id: u32) -> *const BtfType;
     fn bpf_object__open_mem(
         data: *const c_void,
         size: usize,
@@ -13,6 +24,7 @@ unsafe extern "C" {
     fn bpf_object__close(object: *mut c_void);
     fn bpf_object__next_program(object: *const c_void, previous: *mut c_void) -> *mut c_void;
     fn bpf_program__section_name(program: *const c_void) -> *const c_char;
+    fn bpf_program__name(program: *const c_void) -> *const c_char;
     fn bpf_program__set_autoload(program: *mut c_void, autoload: bool) -> c_int;
     fn bpf_program__attach(program: *const c_void) -> *mut c_void;
     fn bpf_program__attach_lsm(program: *const c_void) -> *mut c_void;
@@ -61,13 +73,31 @@ fn checked_pointer(pointer: *mut c_void) -> io::Result<NonNull<c_void>> {
     NonNull::new(pointer).ok_or_else(io::Error::last_os_error)
 }
 
-fn is_tracing_program(program: *const c_void) -> bool {
-    let section = unsafe { bpf_program__section_name(program) };
-    if section.is_null() {
-        return false;
+fn inode_setattr_program() -> io::Result<&'static CStr> {
+    const BTF_KIND_FUNC: u32 = 12;
+    const BTF_KIND_FUNC_PROTO: u32 = 13;
+
+    let btf = checked_pointer(unsafe { btf__load_vmlinux_btf() })?.as_ptr();
+    let arity = unsafe {
+        let id = btf__find_by_name_kind(btf, c"bpf_lsm_inode_setattr".as_ptr(), BTF_KIND_FUNC);
+        let arity = u32::try_from(id)
+            .ok()
+            .and_then(|id| btf__type_by_id(btf, id).as_ref())
+            .and_then(|func| btf__type_by_id(btf, func.type_id).as_ref())
+            .filter(|proto| (proto.info >> 24) & 0x1f == BTF_KIND_FUNC_PROTO)
+            .map(|proto| proto.info & 0xffff);
+        btf__free(btf);
+        arity
+    };
+    // BTF lists the kernel parameters, not the BPF LSM chaining return value.
+    match arity {
+        Some(2) => Ok(c"inode_setattr_legacy"),
+        Some(3) => Ok(c"inode_setattr"),
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!("unsupported bpf_lsm_inode_setattr prototype in kernel BTF (arity: {arity:?})"),
+        )),
     }
-    let bytes = unsafe { CStr::from_ptr(section) }.to_bytes();
-    bytes.starts_with(b"fentry/") || bytes.starts_with(b"fexit/")
 }
 
 // libbpf object and links have a single owner; worker threads use only map fds.
@@ -96,24 +126,32 @@ impl Lsm {
         if !enabled {
             return Err(io::Error::new(io::ErrorKind::Unsupported, "BPF LSM is not enabled"));
         }
-        match Self::attach_fs(true) {
+        let setattr = inode_setattr_program()?;
+        match Self::attach_fs(true, setattr) {
             Ok(lsm) => Ok(lsm),
             Err(err) => {
                 tracing::warn!(
                     %err,
                     "VFS tracing (fentry/fexit) hooks unavailable; falling back to 19 LSM hooks with fail-closed read truncation"
                 );
-                Self::attach_fs(false)
+                Self::attach_fs(false, setattr)
             }
         }
     }
 
-    fn attach_fs(include_tracing: bool) -> io::Result<Self> {
+    fn attach_fs(include_tracing: bool, setattr: &CStr) -> io::Result<Self> {
         let expected = if include_tracing { 23 } else { 19 };
         let mut lsm = Self::attach_programs_filtered(
             super::LSM_OBJECT,
             expected,
-            |program| include_tracing || !is_tracing_program(program),
+            |program| unsafe {
+                let section = CStr::from_ptr(bpf_program__section_name(program)).to_bytes();
+                if section == b"lsm/inode_setattr" {
+                    CStr::from_ptr(bpf_program__name(program)) == setattr
+                } else {
+                    include_tracing || !(section.starts_with(b"fentry/") || section.starts_with(b"fexit/"))
+                }
+            },
             |program| unsafe {
                 if include_tracing {
                     bpf_program__attach(program)
@@ -156,22 +194,22 @@ impl Lsm {
             if program.is_null() {
                 break;
             }
-            if keep(program) {
+            let autoload = keep(program);
+            check(unsafe { bpf_program__set_autoload(program, autoload) })?;
+            if autoload {
                 enabled.push(program);
-            } else {
-                check(unsafe { bpf_program__set_autoload(program, false) })?;
             }
             previous = program;
         }
-        check(unsafe { bpf_object__load(object.as_ptr()) })?;
-        for program in enabled {
-            lsm.links.push(checked_pointer(attach(program))?);
-        }
-        if lsm.links.len() != programs {
+        if enabled.len() != programs {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "incomplete BPF object",
             ));
+        }
+        check(unsafe { bpf_object__load(object.as_ptr()) })?;
+        for program in enabled {
+            lsm.links.push(checked_pointer(attach(program))?);
         }
         Ok(lsm)
     }
