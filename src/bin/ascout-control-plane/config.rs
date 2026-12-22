@@ -1,8 +1,10 @@
+use ascout::control_plane::history::HistoryStore;
 use serde::Deserialize;
 use std::{
-    fs,
-    io,
-    path::{Path, PathBuf},
+    cmp::Reverse,
+    fs, io,
+    path::{Component, Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Default, Deserialize)]
@@ -119,54 +121,143 @@ impl Config {
         Ok(path)
     }
 
-    pub fn run(
-        &self,
-        resume: Option<&str>,
-    ) -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
-        if let Some(id) = resume {
-            name(id)?;
-            let path = self.runs_dir.join(id);
-            if !path.is_dir() {
-                return Err(format!("Unknown run id: {id}").into());
-            }
-            return Ok((
-                id.into(),
-                fs::canonicalize(&path)
-                    .map_err(|e| format!("Cannot canonicalize run {}: {e}", path.display()))?,
-            ));
+    pub fn reopen_run(&self, id: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+        name(id)?;
+        let path = self.runs_dir.join(id);
+        if !path.is_dir() {
+            return Err(format!("Unknown run id: {id}").into());
         }
-        fs::create_dir_all(&self.runs_dir).map_err(|e| {
-            format!(
-                "Cannot create runs directory {}: {e}",
-                self.runs_dir.display()
-            )
-        })?;
-        let directory = tempfile::Builder::new()
-            .prefix("run-")
-            .tempdir_in(&self.runs_dir)?
-            .keep();
-        let id = directory.file_name().unwrap().to_str().unwrap().to_string();
-        Ok((id, fs::canonicalize(directory)?))
+        fs::canonicalize(&path)
+            .map_err(|e| format!("Cannot canonicalize run {}: {e}", path.display()).into())
     }
 
     pub fn list(&self) -> Result<(), Box<dyn std::error::Error>> {
         let entries = match fs::read_dir(&self.runs_dir) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Ok(entries) => Some(entries),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
-        let mut ids = Vec::new();
-        for entry in entries {
+        let mut history = HistoryStore::new(self.runs_dir.clone(), String::new())
+            .list_runs()
+            .map_err(|e| format!("Cannot read run history: {e}"))?
+            .runs
+            .into_iter()
+            .map(|run| (run.run_id, run.workspace_path))
+            .collect::<std::collections::HashMap<_, _>>();
+        let mut rows = Vec::new();
+        for entry in entries.into_iter().flatten() {
             let entry = entry?;
-            if entry.file_type()?.is_dir() {
-                ids.push(entry.file_name());
+            if !entry.file_type()?.is_dir() {
+                continue;
             }
+            let dir = entry.path();
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let events = match fs::metadata(dir.join("events.jsonl")) {
+                Ok(metadata) if metadata.is_file() => Some(metadata),
+                Ok(_) => None,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e.into()),
+            };
+            let active = match fs::File::open(dir.join("run.lock")) {
+                Ok(lock) => match lock.try_lock_shared() {
+                    Ok(()) => false,
+                    Err(fs::TryLockError::WouldBlock) => true,
+                    Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+                },
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            let status = if active {
+                "active"
+            } else if events.as_ref().is_some_and(|meta| meta.len() > 0) {
+                "stopped"
+            } else {
+                "empty"
+            };
+            let updated = match events {
+                Some(meta) => meta.modified()?,
+                None => match entry.metadata() {
+                    Ok(meta) => meta.modified()?,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.into()),
+                },
+            };
+            let workspace = history.remove(&id).flatten();
+            rows.push((Reverse(updated), id, status, workspace));
         }
-        ids.sort();
-        for id in ids {
-            println!("{}", id.to_string_lossy());
+        if rows.is_empty() {
+            println!("No runs found.");
+            return Ok(());
+        }
+        rows.sort_unstable();
+        let width = rows
+            .iter()
+            .map(|(_, id, _, _)| id.chars().count())
+            .max()
+            .unwrap()
+            .max(6);
+        println!(
+            "{:<width$}  {:<7}  {:<20}  {}",
+            "RUN ID", "STATUS", "UPDATED (UTC)", "WORKSPACE"
+        );
+        for (Reverse(updated), id, status, workspace) in rows {
+            println!(
+                "{id:<width$}  {status:<7}  {:<20}  {}",
+                utc_time(updated),
+                workspace.as_deref().unwrap_or("-")
+            );
         }
         Ok(())
+    }
+}
+
+fn utc_time(time: SystemTime) -> String {
+    let seconds = match time.duration_since(UNIX_EPOCH) {
+        Ok(elapsed) => elapsed.as_secs() as libc::time_t,
+        Err(error) => {
+            let elapsed = error.duration();
+            -(elapsed.as_secs() as libc::time_t) - libc::time_t::from(elapsed.subsec_nanos() > 0)
+        }
+    };
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::gmtime_r(&seconds, &mut tm) }.is_null() {
+        return "-".into();
+    }
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec
+    )
+}
+
+/// Resolve symlinks in the existing prefix without creating missing directories.
+pub fn canonicalize_missing(path: &Path) -> io::Result<PathBuf> {
+    match fs::canonicalize(path) {
+        Ok(path) => Ok(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let (Some(parent), Some(component)) = (path.parent(), path.components().next_back())
+            else {
+                return Err(e);
+            };
+            let mut resolved = if parent.as_os_str().is_empty() {
+                std::env::current_dir()?
+            } else {
+                canonicalize_missing(parent)?
+            };
+            match component {
+                Component::ParentDir => {
+                    resolved.pop();
+                }
+                Component::Normal(name) => resolved.push(name),
+                _ => return Err(e),
+            }
+            Ok(resolved)
+        }
+        Err(e) => Err(e),
     }
 }
 

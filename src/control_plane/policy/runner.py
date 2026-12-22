@@ -150,8 +150,11 @@ def send(message):
         raise ValueError('Policy response exceeds size limit')
     frame = len(encoded).to_bytes(4, 'big') + encoded
     with _write_lock:
-        while frame:
-            frame = frame[_output.write(frame):]
+        try:
+            while frame:
+                frame = frame[_output.write(frame):]
+        except BrokenPipeError:
+            os._exit(0)
 
 
 def _serialize_result(value):
@@ -224,6 +227,8 @@ def main():
                 )
             except Exception as error:
                 raise ValueError(f'{decision_route} binding: {error}') from error
+    except KeyboardInterrupt:
+        raise
     except BaseException as error:
         load_error = str(error)
 
@@ -288,4 +293,8 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    try:
+        main()
+    except (KeyboardInterrupt, BrokenPipeError):
+        # A pending Policy evaluation may be waiting on the disconnected host.
+        os._exit(0)

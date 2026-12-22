@@ -211,9 +211,12 @@ pub fn lock_run(run_id: &str, run_dir: &Path) -> Result<fs::File, Box<dyn std::e
         .create(true)
         .truncate(false)
         .open(run_dir.join("run.lock"))?;
-    run_lock
-        .try_lock()
-        .map_err(|error| format!("Cannot lock run {run_id}: {error}"))?;
+    run_lock.try_lock().map_err(|error| match error {
+        fs::TryLockError::WouldBlock => {
+            format!("Run {run_id} is already active in another AScout process.")
+        }
+        fs::TryLockError::Error(error) => format!("Cannot lock run {run_id}: {error}"),
+    })?;
     Ok(run_lock)
 }
 
