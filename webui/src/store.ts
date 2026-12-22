@@ -578,10 +578,20 @@ export const useAppStore = create<AppStore>((set, get) => {
         const targetId =
           get().activeRunId && runsResponse.runs.some((r) => r.run_id === get().activeRunId)
             ? get().activeRunId!
-            : runsResponse.default_run_id || runsResponse.runs[0]?.run_id || null
+            : runsResponse.default_run_id || null
         set({ runs: runsResponse.runs })
         if (!targetId) {
-          set({ activeRunId: null, activeRunLive: false, connection: 'dormant' })
+          set({
+            activeRunId: null,
+            activeRunLive: false,
+            connection: 'idle',
+            state: emptyRunState(),
+            selectedTaskId: null,
+            selectedBranchId: null,
+            detailAnchor: null,
+            treeGraph: EMPTY_TREE_GRAPH,
+            uiPrompts: {},
+          })
           return
         }
         const summary = runsResponse.runs.find((run) => run.run_id === targetId) ?? null

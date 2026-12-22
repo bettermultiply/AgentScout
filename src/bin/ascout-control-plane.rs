@@ -261,6 +261,66 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let selected_policy = config.select_policy(Some(default_policy.clone()))?;
     execution::install_shutdown_handlers()?;
     let system_log = ascout::control_plane::system_log::SystemLog::open(&config.log_path)?;
+    let effective_model = model.or_else(|| {
+        resolved_driver
+            .use_config_model_defaults
+            .then_some(config.default_model)
+            .flatten()
+    });
+    let effective_thinking = thinking.or_else(|| {
+        resolved_driver
+            .use_config_model_defaults
+            .then_some(config.default_thinking)
+            .flatten()
+    });
+    if let Some(address) = web_address {
+        let template = web::WebLaunchTemplate {
+            runs_dir: runs_dir.clone(),
+            policy_dir: config.policy_dir,
+            default_policy: default_policy
+                .strip_suffix("/policy")
+                .unwrap_or(&default_policy)
+                .to_owned(),
+            default_policy_path: selected_policy.clone(),
+            default_driver: resolved_driver.clone(),
+            driver_context,
+            default_workspace: workspace.clone(),
+            runtime_option: runtime_option_resolved.clone(),
+            runtime_endpoint: runtime_endpoint.clone(),
+            default_model: effective_model.clone(),
+            default_thinking: effective_thinking.clone(),
+            explicit_models: explicit_models.clone(),
+            log_path: config.log_path,
+            system_log,
+            adapter_override: config.runtime_adapter,
+        };
+        // Without --resume the Web UI starts on a new-conversation draft and
+        // creates the run on the first message, so no directory or lock is taken here.
+        let initial = match existing_run {
+            Some((run_id, run_dir, run_lock)) => {
+                let prepared = session::Prepared::new(
+                    run_id.clone(),
+                    run_dir,
+                    resolved_driver.id.to_owned(),
+                    ended,
+                    selected_policy,
+                    saved_policy,
+                    runtime_option_resolved,
+                    runtime_endpoint,
+                    session::AgentSettings {
+                        model: effective_model,
+                        models: explicit_models,
+                        thinking: effective_thinking,
+                    },
+                    workspace,
+                )?;
+                eprintln!("Run id: {run_id}");
+                Some((run_id, run_lock, prepared))
+            }
+            None => None,
+        };
+        return web::run(address, template, initial);
+    }
     // Keep new directories temporary until policy compilation and model-file validation pass.
     let mut new_run = None;
     let (run_id, run_dir, run_lock) = match existing_run {
@@ -279,67 +339,31 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             (id, dir, lock)
         }
     };
-    let effective_model = model.or_else(|| {
-        resolved_driver
-            .use_config_model_defaults
-            .then_some(config.default_model)
-            .flatten()
-    });
-    let effective_thinking = thinking.or_else(|| {
-        resolved_driver
-            .use_config_model_defaults
-            .then_some(config.default_thinking)
-            .flatten()
-    });
     let prepared = session::Prepared::new(
         run_id.clone(),
         run_dir,
         resolved_driver.id.to_owned(),
         ended,
-        selected_policy.clone(),
+        selected_policy,
         saved_policy,
-        runtime_option_resolved.clone(),
-        runtime_endpoint.clone(),
+        runtime_option_resolved,
+        runtime_endpoint,
         session::AgentSettings {
-            model: effective_model.clone(),
-            models: explicit_models.clone(),
-            thinking: effective_thinking.clone(),
+            model: effective_model,
+            models: explicit_models,
+            thinking: effective_thinking,
         },
-        workspace.clone(),
+        workspace,
     )?;
     if let Some(directory) = new_run {
         let _ = directory.keep();
     }
     eprintln!("Run id: {run_id}");
-    if let Some(address) = web_address {
-        let template = web::WebLaunchTemplate {
-            runs_dir,
-            policy_dir: config.policy_dir,
-            default_policy: default_policy
-                .strip_suffix("/policy")
-                .unwrap_or(&default_policy)
-                .to_owned(),
-            default_policy_path: selected_policy,
-            default_driver: resolved_driver,
-            driver_context,
-            default_workspace: workspace,
-            runtime_option: runtime_option_resolved,
-            runtime_endpoint,
-            default_model: effective_model,
-            default_thinking: effective_thinking,
-            explicit_models,
-            log_path: config.log_path,
-            system_log,
-            adapter_override: config.runtime_adapter,
-        };
-        web::run(address, template, run_id, run_lock, prepared)
-    } else {
-        let _run_lock = run_lock;
-        foreground::run(
-            prepared,
-            &resolved_driver,
-            &system_log,
-            config.runtime_adapter.as_deref(),
-        )
-    }
+    let _run_lock = run_lock;
+    foreground::run(
+        prepared,
+        &resolved_driver,
+        &system_log,
+        config.runtime_adapter.as_deref(),
+    )
 }

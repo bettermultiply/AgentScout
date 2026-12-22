@@ -12,7 +12,7 @@ import {
   Square,
   Sun,
 } from 'lucide-react'
-import { sendRunRequest } from '../api'
+import { createRun, sendRunRequest } from '../api'
 import { currentAuthority } from '../fold'
 import { formatDuration, shortId } from '../format'
 import { computeRunStats } from '../stats'
@@ -111,7 +111,18 @@ export function ChatPane() {
   const conversation = useAuthorityConversation(task)
   const runStats = useMemo(() => computeRunStats(task), [task])
 
-  const [prompt, setPrompt] = useState('')
+  const draftKey = activeRunId ?? ''
+  const [drafts, setDrafts] = useState<Record<string, string>>({})
+  const prompt = drafts[draftKey] ?? ''
+  const updateDraft = (key: string, value: string | ((current: string) => string)) => {
+    setDrafts((all) => {
+      const current = all[key] ?? ''
+      const next = typeof value === 'function' ? value(current) : value
+      if (next === current) return all
+      return { ...all, [key]: next }
+    })
+  }
+  const setPrompt = (value: string | ((current: string) => string)) => updateDraft(draftKey, value)
   const [model, setModel] = useState('')
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -121,16 +132,20 @@ export function ChatPane() {
   const [requestError, setRequestError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [pendingMessages, setPendingMessages] = useState<ConversationMessage[]>([])
+  const seedPending = useRef<{ runId: string; pending: ConversationMessage } | null>(null)
   const lastSubmission = useRef<{ runId: string; pending: ConversationMessage; sequence: number; transcriptLength: number } | null>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const commandListRef = useRef<HTMLDivElement>(null)
 
   const connected = connection === 'open'
+  const newChat = activeRunId === null && connection !== 'loading' && connection !== 'error'
+  const connectionText = activeRunId || connection !== 'idle' ? connectionLabel(connection) : '新对话'
   const isDormant = !activeRunLive && connection === 'dormant'
   const ready = activeRunLive && (state.runStatus?.ready ?? false)
   const running = activeRunLive && Boolean(state.runStatus?.running)
   const isCurrent = Boolean(isDormant ? activeRunResumable : Boolean(current))
+  const pendingVisible = Boolean(activeRunId) && (isCurrent || !isDormant)
   const notice = activeRunLive ? (state.runStatus?.notice ?? '') : ''
   const runError = state.runStatus?.error
   const failedSubmission = runError && lastSubmission.current?.runId === activeRunId
@@ -160,10 +175,11 @@ export function ChatPane() {
     : pendingMessages
   const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
   const canSend = Boolean(
-    activeRunId &&
-      !busy &&
+    !busy &&
       conflicts.length === 0 &&
-      ((activeRunLive && connected && ready) || (isDormant && activeRunResumable)),
+      (newChat ||
+        (activeRunId &&
+          ((activeRunLive && connected && ready) || (isDormant && activeRunResumable)))),
   )
   const canOverwriteAll =
     conflicts.length > 0 && conflicts.every((conflict) => conflict.overwritable)
@@ -204,8 +220,17 @@ export function ChatPane() {
   }, [activeRunSummary])
 
   useEffect(() => {
-    setPendingMessages([])
-    lastSubmission.current = null
+    const seeded = seedPending.current
+    seedPending.current = null
+    if (seeded && seeded.runId === activeRunId) {
+      setPendingMessages([seeded.pending])
+      lastSubmission.current = {
+        runId: activeRunId, pending: seeded.pending, sequence: 0, transcriptLength: 0,
+      }
+    } else {
+      setPendingMessages([])
+      lastSubmission.current = null
+    }
     setRequestError(null)
     setConfirmOverwrite(false)
     setModel('')
@@ -348,7 +373,11 @@ export function ChatPane() {
   }
 
   async function submit(text = prompt) {
-    if (!activeRunId || !text.trim() || !canSend) return
+    if (!text.trim() || !canSend) return
+    if (!activeRunId) {
+      await startNewChat(text)
+      return
+    }
     setBusy(true)
     setRequestError(null)
     const pending: ConversationMessage = {
@@ -374,6 +403,37 @@ export function ChatPane() {
       if (lastSubmission.current?.pending === pending) lastSubmission.current = null
       setPendingMessages((messages) => messages.filter((message) => message !== pending))
       setPrompt((draft) => draft || text)
+      setRequestError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function startNewChat(text: string) {
+    setBusy(true)
+    setRequestError(null)
+    setPrompt('')
+    let pending: ConversationMessage | null = null
+    try {
+      const { run_id } = await createRun({})
+      pending = {
+        role: 'user',
+        content: text,
+        pending: true,
+        pendingAt: Date.now(),
+        transcriptLength: 0,
+      }
+      seedPending.current = { runId: run_id, pending }
+      await useAppStore.getState().selectRun(run_id)
+      await sendRunRequest(run_id, { action: 'prompt', prompt: text })
+      textarea.current?.focus()
+    } catch (failure) {
+      seedPending.current = null
+      if (pending) {
+        if (lastSubmission.current?.pending === pending) lastSubmission.current = null
+        setPendingMessages((messages) => messages.filter((message) => message !== pending))
+      }
+      updateDraft(useAppStore.getState().activeRunId ?? '', text)
       setRequestError(failure instanceof Error ? failure.message : String(failure))
     } finally {
       setBusy(false)
@@ -473,10 +533,10 @@ export function ChatPane() {
           <span
             className={`connection connection-${connection}`}
             role="status"
-            title={connectionLabel(connection)}
+            title={connectionText}
           >
             <span className="connection-dot" aria-hidden="true" />
-            <span className="connection-text hide-sm">{connectionLabel(connection)}</span>
+            <span className="connection-text hide-sm">{connectionText}</span>
           </span>
 
           <span className="header-divider" aria-hidden="true" />
@@ -718,14 +778,19 @@ export function ChatPane() {
           <span className="empty-chat-code">ascout</span>
           <p className="muted">正在加载会话…</p>
         </div>
-      ) : current ? (
+      ) : current || (pendingVisible && displayedPending.length > 0) ? (
         <ConversationView
           entry={displayedConversation}
           variant="main"
-          pendingMessages={isCurrent ? displayedPending : []}
+          pendingMessages={pendingVisible ? displayedPending : []}
           activity={isCurrent ? activity : null}
           emptyText=""
         />
+      ) : newChat ? (
+        <div className="empty-chat">
+          <span className="empty-chat-code">ascout</span>
+          <p className="muted">输入消息开始新对话</p>
+        </div>
       ) : (
         <div className="empty-chat">
           <span className="empty-chat-code">ascout</span>
@@ -778,7 +843,7 @@ export function ChatPane() {
 
           {requestError ? <div className="composer-error" role="alert">{requestError}</div> : null}
 
-          {conflicts.length > 0 ? (
+          {newChat ? null : conflicts.length > 0 ? (
             <div className="composer-hint">存在未处理的写回冲突，请先在上方选择处理方式</div>
           ) : isDormant && !activeRunResumable ? (
             <div className="composer-hint">该运行缺少可恢复的会话记录，仅支持只读回看</div>
@@ -796,13 +861,15 @@ export function ChatPane() {
               value={prompt}
               disabled={!canSend}
               placeholder={
-                conflicts.length > 0
-                  ? '请先处理上方写回冲突'
-                  : isDormant && activeRunResumable
-                    ? '输入消息以恢复会话…'
-                    : isDormant
-                      ? '只读'
-                      : '输入消息或引导当前执行…'
+                newChat
+                  ? '输入消息开始新对话…'
+                  : conflicts.length > 0
+                    ? '请先处理上方写回冲突'
+                    : isDormant && activeRunResumable
+                      ? '输入消息以恢复会话…'
+                      : isDormant
+                        ? '只读'
+                        : '输入消息或引导当前执行…'
               }
               aria-label="消息"
               onChange={(event) => {

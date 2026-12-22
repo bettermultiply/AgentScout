@@ -38,7 +38,7 @@ ascout --resume <id>   # 恢复指定历史运行
 ```
 
 - **认证与状态隔离**：AScout 将 Pi 的会话、设置与扩展隔离在 `~/.local/share/ascout/pi-agent`；模型认证与列表按 `PI_CODING_AGENT_DIR` → 配置项 `models` 所在目录 → `~/.pi/agent` 顺序复用 `auth.json` 与 `models.json`。`models.json` 只读（可用 `--model <provider>/<model>` 指定模型，`--models <file>` 追加 provider）。在 WebUI 或 TUI 主动执行 `/login` 或 `/logout` 会更新同一目录的 `auth.json`，可能影响其他 Pi 会话；仅在命令打开的密码输入框中填写 API key，不要把 key 附在命令后。
-- **WebUI** 显示权威对话、投机树、分支详情与宿主写回冲突。
+- **WebUI** 显示权威对话、投机树、分支详情与宿主写回冲突。启动（未指定 `--resume`）后停在“新对话”空态，首次发送消息时才创建会话；历史会话从侧栏列表打开，输入草稿按会话各自保留。
 - **TUI** 用 `/ascout` 查看 Tree，`/events` 查看事件，`Esc` 返回对话。`Ctrl-C` 中断任务，`Ctrl-D` 请求收尾退出。写回冲突待处理时，用 `/overwrite`、`/skip` 或 `/discard` 作出选择。
 
 ### 3. 卸载
