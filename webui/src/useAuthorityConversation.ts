@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
-import { fetchRunConversation } from './api'
 import { currentAuthority, type TaskState } from './fold'
 import type { ConversationMessage } from './types'
 import type { ConversationEntry } from './useConversation'
+import { useConversationRefresh } from './useConversation'
 import { useAppStore } from './store'
 
 function messageIdentity(message: ConversationMessage, index: number): string {
@@ -38,6 +38,7 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
   const [error, setError] = useState<string | null>(null)
   const previous = useRef<ConversationEntry['data']>(null)
   const previousRunRef = useRef<string | null>(activeRunId)
+  const enabled = Boolean(activeRunId && current && currentId)
 
   useEffect(() => {
     if (previousRunRef.current !== activeRunId) {
@@ -45,18 +46,22 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
       previous.current = null
       setData(null)
     }
-    if (!activeRunId || !current || !currentId) {
+    if (!enabled) {
       setData(null)
       setStatus('idle')
-      return
     }
-    let cancelled = false
-    setStatus(previous.current ? 'refreshing' : 'loading')
-    // The backend already reconstructs the exact fork_len-sliced ancestor chain in
-    // `inherited + messages` for the current authority branch. Fetching and concatenating
-    // retired authority branches leaks their post-fork aborted/superseded messages.
-    fetchRunConversation(activeRunId, currentId).then((conversation) => {
-      if (cancelled) return
+  }, [activeRunId, enabled])
+
+  useConversationRefresh(activeRunId, currentId, enabled, currentVersion, {
+    onStart: (runId, branchId) => {
+      if (runId !== activeRunId || branchId !== currentId) return
+      setStatus(previous.current ? 'refreshing' : 'loading')
+    },
+    onData: (runId, branchId, conversation) => {
+      if (runId !== activeRunId || branchId !== currentId || !current) return
+      // The backend already reconstructs the exact fork_len-sliced ancestor chain in
+      // `inherited + messages` for the current authority branch. Fetching and concatenating
+      // retired authority branches leaks their post-fork aborted/superseded messages.
       const combined = [...conversation.inherited, ...conversation.messages]
       const stablePrevious = previous.current
       const next = {
@@ -70,16 +75,13 @@ export function useAuthorityConversation(task: TaskState | null): ConversationEn
       setData(next)
       setStatus('ready')
       setError(null)
-    }).catch((failure: unknown) => {
-      if (!cancelled) {
-        setStatus('error')
-        setError(failure instanceof Error ? failure.message : String(failure))
-      }
-    })
-    return () => { cancelled = true }
-    // Only observation version of the current authority and activeRunId invalidate the transcript.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeRunId, currentId, currentVersion])
+    },
+    onError: (runId, branchId, failure) => {
+      if (runId !== activeRunId || branchId !== currentId) return
+      setStatus('error')
+      setError(failure instanceof Error ? failure.message : String(failure))
+    },
+  })
 
   return { branchId: currentId, status, data, error }
 }
