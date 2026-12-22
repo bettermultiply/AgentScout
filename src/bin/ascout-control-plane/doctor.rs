@@ -104,11 +104,11 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
     check(
         bpf_lsm,
         true,
-        "Live write tracking (optional)",
+        "BPF LSM",
         if bpf_lsm {
-            "available"
+            "enabled in /sys/kernel/security/lsm"
         } else {
-            "optional system feature unavailable; AScout still works normally with standard sandbox isolation. No action needed."
+            "/sys/kernel/security/lsm does not include 'bpf'; real-time file read/write interception is disabled (basic sandbox isolation still works). Optional: add 'bpf' to the kernel lsm= boot parameter to enable."
         },
     );
 
@@ -174,7 +174,7 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // 7. Read-only Pi auth & models
+    // 7. Pi authentication
     match driver::resolve_pi_auth_dir(&driver_ctx) {
         Ok(Some(auth_dir)) => {
             let auth_file = auth_dir.join("auth.json");
@@ -182,33 +182,28 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
                 .iter()
                 .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
             if auth_file.is_file() {
-                check(
-                    true,
-                    false,
-                    "Pi auth (read-only)",
-                    &auth_file.display().to_string(),
-                );
+                check(true, false, "Pi auth", &auth_file.display().to_string());
             } else if has_env_key {
                 check(
                     true,
                     false,
-                    "Pi auth (read-only)",
+                    "Pi auth",
                     "using provider API key from environment",
                 );
             } else {
                 check(
                     false,
                     true,
-                    "Pi auth (read-only)",
+                    "Pi auth",
                     &format!(
-                        "{} not found and no provider API key env var set; configure Pi auth or export OPENAI_API_KEY / ANTHROPIC_API_KEY",
+                        "{} not found and no provider API key env var set; use /login in an AScout Pi session or set a provider API key environment variable",
                         auth_file.display()
                     ),
                 );
             }
         }
-        Ok(None) => check(false, true, "Pi auth (read-only)", "HOME is not set"),
-        Err(err) => check(false, false, "Pi auth (read-only)", &err.to_string()),
+        Ok(None) => check(false, true, "Pi auth", "HOME is not set"),
+        Err(err) => check(false, false, "Pi auth", &err.to_string()),
     }
 
     if failures > 0 {

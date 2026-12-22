@@ -148,7 +148,7 @@ impl Interaction {
                 "select" => answer
                     .as_str()
                     .is_some_and(|s| prompt.options.iter().any(|o| o == s)),
-                "input" | "editor" => answer.is_string(),
+                "input" | "editor" | "secret" => answer.is_string(),
                 _ => false,
             }
         {
@@ -196,7 +196,7 @@ impl Interaction {
         };
         if !matches!(
             prompt.kind.as_str(),
-            "confirm" | "select" | "input" | "editor"
+            "confirm" | "select" | "input" | "editor" | "secret"
         ) {
             return cancel("Unsupported text prompt kind");
         }

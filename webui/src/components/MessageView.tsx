@@ -231,7 +231,8 @@ export const MessageView = memo(function MessageView({ message }: { message: Con
   const toolName =
     typeof message.toolName === 'string' ? message.toolName : null
   const errorMessage =
-    typeof message.errorMessage === 'string' ? message.errorMessage : null
+    typeof message.errorMessage === 'string' ? message.errorMessage
+      : message.stopReason === 'error' ? '回合失败' : null
   const isError = Boolean(errorMessage || message.isError === true)
 
   if (role === 'toolResult') {
@@ -299,7 +300,7 @@ export const MessageView = memo(function MessageView({ message }: { message: Con
         </div>
       </header>
       <MessageParts content={message.content} isUser={false} />
-      {errorMessage ? <div className="message-error">{errorMessage}</div> : null}
+      {errorMessage ? <div className="message-error" role="alert">{errorMessage}</div> : null}
     </article>
   )
 })

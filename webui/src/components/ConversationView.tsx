@@ -59,24 +59,14 @@ export function ConversationView({
     )
   }
 
-  if (entry.status === 'error' && !data) {
-    return (
-      <div className={variant === 'main' ? 'conversation-stage' : ''}>
-        <div className={variant === 'main' ? 'conversation-scroll' : ''}>
-          <div className="conversation-column">
-            <div className="inline-error">{entry.error ?? '读取对话失败'}</div>
-          </div>
-        </div>
-      </div>
-    )
-  }
-
   if (!data) {
     return (
       <div className={variant === 'main' ? 'conversation-stage' : ''}>
         <div className={variant === 'main' ? 'conversation-scroll' : ''}>
           <div className="conversation-column">
-            <div className="muted conversation-empty">{emptyText}</div>
+            {entry.status === 'error'
+              ? <div className="inline-error">{entry.error ?? '读取对话失败'}</div>
+              : <div className="muted conversation-empty">{emptyText}</div>}
             {pendingMessages.map((message, index) => (
               <MessageView key={`pending-empty-${index}`} message={message} />
             ))}

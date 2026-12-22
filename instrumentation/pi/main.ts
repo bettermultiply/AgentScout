@@ -69,6 +69,12 @@ function syntheticModelStream(message) {
         async *[Symbol.asyncIterator]() { for (const event of events) yield event; },
     };
 }
+const { BUILTIN_SLASH_COMMANDS } = require(resolve(root, 'packages/coding-agent/src/core/slash-commands.ts'));
+const { defaultModelPerProvider } = require(resolve(root, 'packages/coding-agent/src/core/model-resolver.ts'));
+const builtInCommands = BUILTIN_SLASH_COMMANDS
+    .filter(({name}) => ['model', 'login', 'logout', 'compact', 'thinking'].includes(name))
+    .map(command => ({...command, source:'builtin'}));
+const builtInNames = new Set(builtInCommands.map(({name}) => name));
 const nativeCommandSources = new WeakMap();
 async function createAgentSession({beforeModelInference, ...options}) {
     const agentDir = options.agentDir ?? getAgentDir();
@@ -126,7 +132,13 @@ async function createAgentSession({beforeModelInference, ...options}) {
         result.session.agent.streamFunction = wrappedStream;
         if (result.session.modelRuntime) markRuntimeStreamFunction?.(wrappedStream, result.session.modelRuntime);
     }
-    nativeCommandSources.set(result.session, () => extension.getCommands());
+    nativeCommandSources.set(result.session, () => {
+        const commands = new Map(builtInCommands.map(command => [command.name, command]));
+        for (const command of extension.getCommands()) {
+            if (!commands.has(command.name)) commands.set(command.name, command);
+        }
+        return [...commands.values()];
+    });
     return result;
 }
 const nativeReference = JSON.parse(process.env.ASCOUT_OPEN_SESSION ?? 'null');
@@ -968,30 +980,134 @@ function reusedToolResult(branch, parent, mapping: ToolReuse): ToolResultMessage
     return source;
 }
 
+async function runBuiltIn(session, branch, name, argument) {
+    const runtime = session.modelRuntime;
+    const ui = interaction.context(branch);
+    switch (name) {
+        case 'model': {
+            let pattern = argument;
+            if (!pattern) {
+                const choices = (await runtime.getAvailable()).map(model => `${model.provider}/${model.id}`);
+                if (!choices.length) throw Error('No available models. Use /login <provider> to configure authentication.');
+                pattern = await ui.select('Select model', choices);
+                if (pattern === undefined) break;
+            }
+            const resolved = resolveCliModel({cliModel:pattern, cliThinking:session.thinkingLevel, modelRuntime:runtime});
+            if (resolved.error || !resolved.model) throw Error(resolved.error ?? 'Unknown model');
+            await session.setModel(resolved.model);
+            model = resolved.model;
+            return `Model changed to ${model.provider}/${model.id}`;
+        }
+        case 'thinking': {
+            const levels = session.getAvailableThinkingLevels();
+            const level = argument || await ui.select('Select thinking level', levels);
+            if (level === undefined) break;
+            if (!levels.includes(level)) throw Error(`Available thinking levels: ${levels.join(', ')}`);
+            session.setThinkingLevel(level);
+            return `Thinking level: ${session.thinkingLevel}`;
+        }
+        case 'compact': {
+            await session.compact(argument || undefined);
+            return 'Session compacted';
+        }
+        case 'login': {
+            // Credentials must go through a masked prompt, never the command transcript.
+            const choices = runtime.getProviders().filter(provider => provider.auth.apiKey?.login).map(provider => provider.id);
+            if (!choices.length) throw Error('No providers support API-key login');
+            const provider = argument || await ui.select('Select provider for API-key login', choices);
+            if (provider === undefined) break;
+            if (!choices.includes(provider)) throw Error('Choose a supported provider with /login (do not put an API key in the command)');
+            let dismissed = false;
+            try {
+                await runtime.login(provider, 'api_key', {
+                    prompt: async prompt => {
+                        const opts = {signal:prompt.signal};
+                        const answer = prompt.type === 'select'
+                            ? await ui.select(prompt.message, prompt.options.map(option => option.id), opts)
+                            : await ui.secret(prompt.message, prompt.placeholder, opts);
+                        if (answer !== undefined) {
+                            if (prompt.type !== 'select' && /^\s*!|\$/.test(answer)) {
+                                throw Error('Enter a literal API key, not a command or environment reference');
+                            }
+                            return answer;
+                        }
+                        dismissed = true;
+                        throw Error('Login cancelled');
+                    },
+                    notify: event => { if (event.type === 'info' || event.type === 'progress') ui.notify(event.message); },
+                });
+            } catch (error) {
+                if (dismissed) break;
+                throw error;
+            }
+            if (!session.model) {
+                const available = await runtime.getAvailable(provider);
+                const selected = available.find(model => model.id === defaultModelPerProvider[provider]) ?? available[0];
+                if (selected) { await session.setModel(selected); model = selected; }
+            }
+            return `Authentication saved for ${provider}`;
+        }
+        case 'logout': {
+            const choices = (await runtime.listCredentials()).map(credential => credential.providerId);
+            if (!choices.length) return 'No saved provider credentials';
+            const provider = argument || await ui.select('Select provider to log out', choices);
+            if (provider === undefined) break;
+            if (!choices.includes(provider)) throw Error('No saved credentials for that provider');
+            await runtime.logout(provider);
+            return `Saved authentication removed for ${provider}`;
+        }
+    }
+    return `/${name} cancelled`;
+}
+
+function executePrompt(session, branch, prompt) {
+    const [, name, argument = ''] = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(prompt.trim()) ?? [];
+    if (!builtInNames.has(name)) {
+        executeTurn(session, branch, () => session.prompt(prompt, {streamingBehavior:'followUp'}), prompt);
+        return;
+    }
+    const entry = {role:'user', content:prompt, timestamp:Date.now(), id:randomUUID()};
+    executeTurn(session, branch, async () => {
+        await report({message:'transcript', branch_id:branch, entry});
+        const result = await runBuiltIn(session, branch, name, argument);
+        await report({message:'transcript', branch_id:branch, entry:{role:'assistant', content:result, id:randomUUID(), timestamp:Date.now()}});
+    });
+}
+
 function completeTurn(branch) {
     if (branch === authority && !host.closing) tree.settle();
     return report({message:'turn_completed',branch_id:branch});
 }
 
-async function run(session,branch,operation) {
+async function run(session,branch,operation,prompt) {
     let failure;
+    const priorMessages = new Set(session.messages);
     try {
         try { await operation(); }
         finally { parkedModels.delete(branch);appendPartialResults(branch);syncTranscript(branch);await finishActions(branch,cancelled.has(branch)||aborting.has(branch)?'cancelled':'failed'); }
-        const last = session.messages.findLast(message => message.role === 'assistant');
-        if (last?.stopReason === 'error') failure = last.errorMessage ?? 'Model failed';
     } catch (error) {
         failure = String(error instanceof Error ? error.message : error);
     }
+    const last = session.messages.findLast(message => message.role === 'assistant');
+    const nativeError = last?.stopReason === 'error' && !priorMessages.has(last);
+    if (nativeError) failure = last.errorMessage ?? failure ?? 'Model failed';
     if (failure !== undefined) {
         const isAuthority = branch === authority;
+        if (isAuthority && !nativeError) {
+            // Preflight can fail before Pi records the user turn. Keep display-only
+            // entries out of native session history and subsequent model context.
+            if (prompt !== undefined && !session.messages.some(message => message.role === 'user' && !priorMessages.has(message))) {
+                await report({message:'transcript',branch_id:branch,entry:{role:'user',content:prompt,id:randomUUID(),timestamp:Date.now()}});
+            }
+            await report({message:'transcript',branch_id:branch,entry:{role:'assistant',stopReason:'error',errorMessage:failure,id:randomUUID(),timestamp:Date.now()}});
+        }
         await report({message:isAuthority ? 'turn_failed' : 'branch_failed',branch_id:branch,reason:failure});
     }
     await completeTurn(branch);
 }
 // A turn can await a later command, so the queue only orders its setup.
-function executeTurn(session,branch,operation) {
-    const task=run(session,branch,async()=>{await extensionBindings.get(branch);if(cancelled.has(branch)||host.closing) return;await operation()});
+function executeTurn(session,branch,operation,prompt?) {
+    const task=run(session,branch,async()=>{await extensionBindings.get(branch);if(cancelled.has(branch)||host.closing) return;await operation()},prompt);
     host.track(task);
     const running=branchTasks.get(branch)??new Set();running.add(task);branchTasks.set(branch,running);
     void task.finally(()=>{running.delete(task);if(!running.size)branchTasks.delete(branch)}).catch(()=>ascProxy.destroy());
@@ -1027,7 +1143,7 @@ async function handle(command) {
             }
             await report({message:'branch_started',branch_id:branch});
             await report({message:'branch_ready',branch_id:branch});
-            if(command.prompt)executeTurn(session,branch,()=>session.prompt(command.prompt));
+            if(command.prompt)executePrompt(session,branch,command.prompt);
             return;
         }
         case 'prompt': {
@@ -1035,7 +1151,7 @@ async function handle(command) {
             const session=sessions.get(branch);if(!session)throw Error('Session missing');
             tree.readOnlyUntilPrompt=false;
             interaction.resume(branch);
-            executeTurn(session,branch,()=>session.prompt(command.prompt,{streamingBehavior:'followUp'}));
+            executePrompt(session,branch,command.prompt);
             return;
         }
         case 'start_candidate': {

@@ -121,7 +121,7 @@ export function ChatPane() {
   const [requestError, setRequestError] = useState<string | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [pendingMessages, setPendingMessages] = useState<ConversationMessage[]>([])
-  const lastSubmission = useRef<{ runId: string; text: string; pending: ConversationMessage; sequence: number } | null>(null)
+  const lastSubmission = useRef<{ runId: string; pending: ConversationMessage; sequence: number; transcriptLength: number } | null>(null)
   const textarea = useRef<HTMLTextAreaElement>(null)
   const popoverRef = useRef<HTMLDivElement>(null)
   const commandListRef = useRef<HTMLDivElement>(null)
@@ -136,6 +136,28 @@ export function ChatPane() {
   const failedSubmission = runError && lastSubmission.current?.runId === activeRunId
     && state.runStatusSequence > lastSubmission.current.sequence
     ? lastSubmission.current : null
+  // Prefer authoritative entries, but don't wait for a transcript fetch to
+  // acknowledge a failed submission.
+  const messages = conversation.data?.messages ?? []
+  const submittedIndex = failedSubmission
+    ? messages.findIndex((message, index) => index >= failedSubmission.transcriptLength
+      && isMatchingUserMessage(message, messageText(failedSubmission.pending.content)))
+    : -1
+  const replyStart = submittedIndex >= 0 ? submittedIndex + 1 : failedSubmission?.transcriptLength ?? messages.length
+  const nextUser = messages.findIndex((message, index) => index >= replyStart && message.role === 'user')
+  const recordedReply = messages.slice(replyStart, nextUser < 0 ? undefined : nextUser).some((message) =>
+    message.role === 'assistant' && (message.stopReason === 'error' || message.errorMessage === runError),
+  )
+  const failedReply: ConversationMessage = { role: 'assistant', stopReason: 'error', errorMessage: runError }
+  const displayedConversation = failedSubmission && !recordedReply && submittedIndex >= 0 && conversation.data
+    ? { ...conversation, data: { ...conversation.data, messages: [
+        ...messages.slice(0, replyStart), failedReply, ...messages.slice(replyStart),
+      ] } }
+    : conversation
+  const displayedPending = failedSubmission
+    ? [...pendingMessages.filter((message) => message !== failedSubmission.pending),
+        ...(submittedIndex < 0 && !recordedReply ? [{ ...failedSubmission.pending, pending: false }, failedReply] : [])]
+    : pendingMessages
   const conflicts = activeRunLive ? (state.runStatus?.materialization_conflicts ?? []) : []
   const canSend = Boolean(
     activeRunId &&
@@ -183,6 +205,7 @@ export function ChatPane() {
 
   useEffect(() => {
     setPendingMessages([])
+    lastSubmission.current = null
     setRequestError(null)
     setConfirmOverwrite(false)
     setModel('')
@@ -246,14 +269,15 @@ export function ChatPane() {
   useEffect(() => {
     if (!conversation.data || pendingMessages.length === 0) return
     setPendingMessages((messages) => {
-      const unmatched = [...conversation.data!.messages]
+      const matched = new Set<number>()
       let removed = false
       const remaining = messages.filter((pending) => {
-        const index = unmatched.findIndex((message) =>
-          isMatchingUserMessage(message, messageText(pending.content)),
+        const after = typeof pending.transcriptLength === 'number' ? pending.transcriptLength : 0
+        const index = conversation.data!.messages.findIndex((message, index) =>
+          index >= after && !matched.has(index) && isMatchingUserMessage(message, messageText(pending.content)),
         )
         if (index < 0) return true
-        unmatched.splice(index, 1)
+        matched.add(index)
         removed = true
         return false
       })
@@ -262,19 +286,12 @@ export function ChatPane() {
   }, [conversation.data, pendingMessages.length])
 
   useEffect(() => {
-    if (!failedSubmission) return
-    setPendingMessages((messages) => messages.filter((pending) => pending !== failedSubmission.pending))
-  }, [failedSubmission])
-
-  useEffect(() => {
     if (pendingMessages.length === 0) return
     const timers = pendingMessages.map((pending) => {
       const sentAt =
         typeof pending.pendingAt === 'number' ? pending.pendingAt : Date.now()
       return window.setTimeout(() => {
         setPendingMessages((messages) => {
-          if (!messages.includes(pending)) return messages
-          setRequestError('消息等待确认超时')
           return messages.filter((message) => message !== pending)
         })
       }, Math.max(0, sentAt + 30_000 - Date.now()))
@@ -339,8 +356,12 @@ export function ChatPane() {
       content: text,
       pending: true,
       pendingAt: Date.now(),
+      transcriptLength: conversation.data?.messages.length ?? 0,
     }
-    lastSubmission.current = { runId: activeRunId, text, pending, sequence: state.runStatusSequence }
+    lastSubmission.current = {
+      runId: activeRunId, pending, sequence: state.runStatusSequence,
+      transcriptLength: conversation.data?.messages.length ?? 0,
+    }
     setPendingMessages((messages) => [...messages, pending])
     setPrompt('')
     try {
@@ -350,6 +371,7 @@ export function ChatPane() {
       }
       textarea.current?.focus()
     } catch (failure) {
+      if (lastSubmission.current?.pending === pending) lastSubmission.current = null
       setPendingMessages((messages) => messages.filter((message) => message !== pending))
       setPrompt((draft) => draft || text)
       setRequestError(failure instanceof Error ? failure.message : String(failure))
@@ -693,9 +715,9 @@ export function ChatPane() {
         </div>
       ) : current ? (
         <ConversationView
-          entry={conversation}
+          entry={displayedConversation}
           variant="main"
-          pendingMessages={isCurrent ? pendingMessages : []}
+          pendingMessages={isCurrent ? displayedPending : []}
           activity={isCurrent ? activity : null}
           emptyText=""
         />
@@ -750,17 +772,6 @@ export function ChatPane() {
           ) : null}
 
           {requestError ? <div className="composer-error" role="alert">{requestError}</div> : null}
-          {runError ? (
-            <div className="composer-error" role="alert">
-              <span>{runError}</span>
-              {failedSubmission && !prompt ? (
-                <button type="button" className="notice-dismiss" onClick={() => {
-                  setPrompt(failedSubmission.text)
-                  textarea.current?.focus()
-                }}>取回上一条消息</button>
-              ) : null}
-            </div>
-          ) : null}
 
           {conflicts.length > 0 ? (
             <div className="composer-hint">存在未处理的写回冲突，请先在上方选择处理方式</div>
