@@ -1009,7 +1009,10 @@ static __always_inline int build_relative_miss_path(const struct resolved_path *
     if (base_len == 0) {
         event->path[0] = '/';
         if (!overlong && rel_len > 0 && rel_len < PATH_BYTES) {
-            __u32 safe_rel = rel_len & (PATH_BYTES - 1);
+            // Keep the helper size mask visible to the BPF verifier.
+            __u32 safe_rel = rel_len;
+            asm volatile("" : "+r"(safe_rel));
+            safe_rel &= (PATH_BYTES - 1);
             if (safe_rel == 0 || bpf_probe_read_kernel(event->path + 1, safe_rel, scratch->leaf_slack))
                 return -1;
             event->len = 1 + (int)safe_rel;
@@ -1022,14 +1025,18 @@ static __always_inline int build_relative_miss_path(const struct resolved_path *
 
     if (base_len >= PATH_BYTES)
         return -1;
-    __u32 safe_base = base_len & (PATH_BYTES - 1);
+    __u32 safe_base = base_len;
+    asm volatile("" : "+r"(safe_base));
+    safe_base &= (PATH_BYTES - 1);
     __u32 safe_pos = pos & (PATH_BYTES - 1);
     if (safe_base == 0 || bpf_probe_read_kernel(event->path, safe_base, scratch->rev + safe_pos))
         return -1;
     event->path[safe_base] = '/';
 
     if (!overlong && rel_len > 0 && rel_len < PATH_BYTES && safe_base + 1 + rel_len <= PATH_BYTES) {
-        __u32 safe_rel = rel_len & (PATH_BYTES - 1);
+        __u32 safe_rel = rel_len;
+        asm volatile("" : "+r"(safe_rel));
+        safe_rel &= (PATH_BYTES - 1);
         if (safe_rel == 0 || bpf_probe_read_kernel(event->path + safe_base + 1, safe_rel, scratch->leaf_slack))
             return -1;
         event->len = (int)(safe_base + 1 + safe_rel);
