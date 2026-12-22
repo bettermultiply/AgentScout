@@ -974,16 +974,24 @@ function completeTurn(branch) {
 }
 
 async function run(session,branch,operation) {
-    try { await operation(); }
-    finally { parkedModels.delete(branch);appendPartialResults(branch);syncTranscript(branch);await finishActions(branch,cancelled.has(branch)||aborting.has(branch)?'cancelled':'failed'); }
-    const last=[...session.messages].reverse().find(m=>m.role==='assistant');
-    if(last?.stopReason==='error')await report({message:branch===authority?'turn_failed':'branch_failed',branch_id:branch,reason:last.errorMessage??'Model failed'});
+    let failure;
+    try {
+        try { await operation(); }
+        finally { parkedModels.delete(branch);appendPartialResults(branch);syncTranscript(branch);await finishActions(branch,cancelled.has(branch)||aborting.has(branch)?'cancelled':'failed'); }
+        const last = session.messages.findLast(message => message.role === 'assistant');
+        if (last?.stopReason === 'error') failure = last.errorMessage ?? 'Model failed';
+    } catch (error) {
+        failure = String(error instanceof Error ? error.message : error);
+    }
+    if (failure !== undefined) {
+        const isAuthority = branch === authority;
+        await report({message:isAuthority ? 'turn_failed' : 'branch_failed',branch_id:branch,reason:failure});
+    }
     await completeTurn(branch);
 }
 // A turn can await a later command, so the queue only orders its setup.
 function executeTurn(session,branch,operation) {
-    const task=run(session,branch,async()=>{await extensionBindings.get(branch);if(cancelled.has(branch)||host.closing) return;await operation()})
-        .catch(error=>report({message:'branch_failed',branch_id:branch,reason:String(error instanceof Error?error.message:error)}));
+    const task=run(session,branch,async()=>{await extensionBindings.get(branch);if(cancelled.has(branch)||host.closing) return;await operation()});
     host.track(task);
     const running=branchTasks.get(branch)??new Set();running.add(task);branchTasks.set(branch,running);
     void task.finally(()=>{running.delete(task);if(!running.size)branchTasks.delete(branch)}).catch(()=>ascProxy.destroy());

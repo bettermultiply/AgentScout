@@ -13,8 +13,13 @@ impl SpeculativeTree {
             | AgentMessage::UiPromptCancelled { .. }
             | AgentMessage::UiNotification { .. }
             | AgentMessage::CommandsListed { .. }
-            | AgentMessage::TurnFailed { .. }
             | AgentMessage::ModelChanged { .. } => Ok(Vec::new()),
+            AgentMessage::TurnFailed { branch_id, .. } => {
+                if !self.is_stopping() && self.authority_branch_id.as_deref() == Some(&branch_id) {
+                    self.fail_task(false);
+                }
+                Ok(Vec::new())
+            }
             AgentMessage::AgentConnected { agent_id, .. } => {
                 self.check_agent(&agent_id)?;
                 Ok(Vec::new())

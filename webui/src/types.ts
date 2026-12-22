@@ -273,13 +273,8 @@ export interface MaterializationConflict {
 
 export type MaterializationResolution = 'overwrite' | 'skip' | 'discard'
 
-interface RunStatusEvent extends EventBase {
+interface RunStatusEvent extends EventBase, RunStatus {
   event: 'run_status'
-  ready: boolean
-  running: boolean
-  notice: string
-  connected: boolean
-  materialization_conflicts?: MaterializationConflict[]
 }
 
 export type BranchObservationEvent =
@@ -337,6 +332,7 @@ export interface RunStatus {
   ready: boolean
   running: boolean
   notice: string
+  error?: string
   connected: boolean
   materialization_conflicts?: MaterializationConflict[]
 }

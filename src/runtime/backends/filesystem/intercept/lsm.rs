@@ -91,6 +91,11 @@ impl Lsm {
     }
 
     pub fn attach() -> io::Result<Self> {
+        let enabled = std::fs::read_to_string("/sys/kernel/security/lsm")
+            .is_ok_and(|lsms| lsms.trim().split(',').any(|lsm| lsm == "bpf"));
+        if !enabled {
+            return Err(io::Error::new(io::ErrorKind::Unsupported, "BPF LSM is not enabled"));
+        }
         match Self::attach_fs(true) {
             Ok(lsm) => Ok(lsm),
             Err(err) => {

@@ -281,7 +281,7 @@ impl<'a> Execution<'a> {
         policy.confirm_models(&connection.models)?;
         let commands = session::connected(tree, policy, capabilities, command)?;
         let _ = self.flush_observations(tree);
-        let _ = self.publish(tree.execution_id(), false, false, "Starting Agent session…", &[]);
+        let _ = self.publish(tree.execution_id(), false, false, "Starting Agent session…", None, &[]);
         Ok((connection, commands))
     }
 
@@ -300,13 +300,18 @@ impl<'a> Execution<'a> {
         let runtime_result = cleanup(runtime, capabilities, tree);
         let mut observation_result = self.flush_observations(tree);
         let task_id = tree.execution_id();
-        observation_result = observation_result.and(self.publish(task_id, false, false, "Stopped", &[]));
+        let error = match &self.last_status {
+            Some(ObservationContent::RunStatus { error, .. }) => error.clone(),
+            _ => None,
+        };
+        observation_result = observation_result.and(self.publish(task_id, false, false, "Stopped", error.as_deref(), &[]));
         observation_result = observation_result.and(self.append_observation(
             task_id,
             ObservationContent::RunStatus {
                 ready: false,
                 running: false,
                 notice: "Control plane disconnected".into(),
+                error,
                 connected: false,
                 materialization_conflicts: Vec::new(),
             },
@@ -344,11 +349,13 @@ impl<'a> Execution<'a> {
         ready: bool,
         running: bool,
         notice: &str,
+        error: Option<&str>,
         conflicts: &[crate::protocol::contract::MaterializationConflict],
     ) -> io::Result<()> {
         if matches!(&self.last_status, Some(ObservationContent::RunStatus {
-            ready: previous_ready, running: previous_running, notice: previous_notice, connected: true, materialization_conflicts: previous_conflicts,
-        }) if (ready, running, notice, conflicts) == (*previous_ready, *previous_running, previous_notice.as_str(), previous_conflicts.as_slice()))
+            ready: previous_ready, running: previous_running, notice: previous_notice, error: previous_error,
+            connected: true, materialization_conflicts: previous_conflicts,
+        }) if (ready, running, notice, error, conflicts) == (*previous_ready, *previous_running, previous_notice.as_str(), previous_error.as_deref(), previous_conflicts.as_slice()))
         {
             return Ok(());
         }
@@ -356,6 +363,7 @@ impl<'a> Execution<'a> {
             ready,
             running,
             notice: notice.into(),
+            error: error.map(str::to_owned),
             connected: true,
             materialization_conflicts: conflicts.to_vec(),
         };
@@ -1023,9 +1031,12 @@ impl<'a> Task<'a, '_> {
             });
         let _ = self.execution.publish(
             self.tree.execution_id(),
-            self.tree.authority_ready() && self.tree.materialization_conflicts().is_empty(),
+            self.tree.authority_ready()
+                && !self.tree.shutdown_requested()
+                && self.tree.materialization_conflicts().is_empty(),
             self.tree.authority_running(),
             self.control.notice(),
+            self.control.input_error().as_deref(),
             self.tree.materialization_conflicts(),
         );
         Ok(())
@@ -1224,7 +1235,6 @@ impl Execution<'_> {
             if let Err(error) = &result {
                 task.dispatch_task_end(scope, policy, engine, "failed", Some(&error.to_string()));
             }
-            let _ = task.execution.publish(task.tree.execution_id(), false, false, "Stopped", &[]);
             coordinator.cancel();
             drop(deliveries);
             for (_, token) in &pending_deliveries {
@@ -1236,7 +1246,7 @@ impl Execution<'_> {
         let _ = task.execution.flush_observations(task.tree);
         let _ = task
             .execution
-            .publish(task.tree.execution_id(), false, false, "Stopped", &[]);
+            .publish(task.tree.execution_id(), false, false, "Stopped", task.control.input_error().as_deref(), &[]);
         result.map_err(Into::into)
     }
 }

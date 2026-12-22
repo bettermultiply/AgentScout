@@ -41,13 +41,11 @@ pub(super) fn runtime_start_command() -> String {
     }
 
     let name = "ascout-runtime-adapter";
-    let adapter = find_sibling_binary(name)
-        .or_else(|| find_in_path(name).and_then(|path| std::path::absolute(path).ok()))
+    let adapter = find_privileged_binary(name)
+        .and_then(|path| std::path::absolute(path).ok())
         .map(|path| format!("'{}'", path.to_string_lossy().replace('\'', "'\\''")))
         .unwrap_or_else(|| format!(r#""$HOME/.local/bin/{name}""#));
-    format!(
-        r#"sudo install -d -m 0755 /run/ascout /var/lib/ascout && sudo {adapter} --listen unix://{DEFAULT_RUNTIME_SOCKET} --state-dir /var/lib/ascout/fs-state --caller "$(id -u):$(id -g)""#
-    )
+    format!("sudo {adapter}")
 }
 
 pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -106,11 +104,11 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
     check(
         bpf_lsm,
         true,
-        "BPF LSM",
+        "Live write tracking (optional)",
         if bpf_lsm {
-            "enabled by the kernel"
+            "available"
         } else {
-            "not enabled or could not be verified; without BPF LSM, real-time filesystem write interception is degraded, but basic isolation remains available"
+            "optional system feature unavailable; AScout still works normally with standard sandbox isolation. No action needed."
         },
     );
 
@@ -136,7 +134,7 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
                         false,
                         "Runtime service",
                         &format!(
-                            "cannot connect to {DEFAULT_RUNTIME_SOCKET} ({err}); start it with: {}",
+                            "cannot connect to {DEFAULT_RUNTIME_SOCKET} ({err}); start the local service that isolates files and processes: {}",
                             runtime_start_command()
                         ),
                     ),
@@ -147,7 +145,7 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
                     false,
                     "Runtime service",
                     &format!(
-                        "{DEFAULT_RUNTIME_SOCKET} not found; start it with: {}",
+                        "{DEFAULT_RUNTIME_SOCKET} not found; start the local service that isolates files and processes: {}",
                         runtime_start_command()
                     ),
                 );

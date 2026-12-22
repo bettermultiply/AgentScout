@@ -174,6 +174,7 @@ pub fn run_view(set: StateEventSet) -> AScoutRunView {
                 notice,
                 connected,
                 materialization_conflicts,
+                ..
             } => {
                 view.ready = ready;
                 view.running = running;

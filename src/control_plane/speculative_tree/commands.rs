@@ -182,7 +182,9 @@ impl SpeculativeTree {
         for branch in promoting {
             commands.push(self.make_abort_command(&branch)?);
         }
-        if let Some(branch_id) = self.authority_branch_id.clone() {
+        if let Some(branch_id) = self.authority_branch_id.clone()
+            && (self.authority_running() || !self.branch(&branch_id)?.active_actions.is_empty())
+        {
             commands.push(self.make_abort_command(&branch_id)?);
         }
         Ok(commands)

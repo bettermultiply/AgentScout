@@ -197,9 +197,8 @@ EOF
     sudo systemctl enable --now ascout-runtime.service
     echo "Started systemd service: ascout-runtime.service"
 elif [ "$INSTALL_SERVICE" -eq 1 ]; then
-    echo "Note: systemd not detected; start the runtime adapter manually when needed:"
-    echo "  sudo install -d -m 0755 /run/ascout /var/lib/ascout"
-    echo "  sudo ${SYS_BINDIR}/ascout-runtime-adapter --listen unix:///run/ascout/runtime.sock --state-dir /var/lib/ascout/fs-state"
+    echo "Note: systemd not detected; start the local service that isolates files and processes:"
+    echo "  sudo '${SYS_BINDIR}/ascout-runtime-adapter'"
 fi
 
 # 3. PATH check & quickstart summary.
