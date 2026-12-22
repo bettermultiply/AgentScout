@@ -6,6 +6,8 @@ fn redirect_plan(host: &Path, authority: &Path, t0: Timestamp) -> Plan {
     let mut plan = Plan {
         root: open_root(host).unwrap(),
         authority: open_root(authority).unwrap(),
+        backing_layers: Vec::new(),
+        reflink_enabled: AtomicBool::new(true),
         target: host.to_owned(),
         entries: BTreeMap::new(),
         redirects: vec![Redirect {

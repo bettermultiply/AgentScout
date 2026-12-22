@@ -79,8 +79,12 @@ pub struct FilesystemBackend {
 
 impl FilesystemBackend {
     pub fn new(config: FilesystemConfig) -> Result<Self, BackendError> {
-        fs::create_dir_all(&config.state_directory).map_err(error)?;
-        let state_directory = fs::canonicalize(&config.state_directory).map_err(error)?;
+        let configured_path: PathBuf = config.state_directory.components().collect();
+        fs::create_dir_all(&configured_path).map_err(error)?;
+        if fs::symlink_metadata(&configured_path).map_err(error)?.is_symlink() {
+            return Err(BackendError::new("filesystem state directory must not be a symlink"));
+        }
+        let state_directory = fs::canonicalize(configured_path).map_err(error)?;
         let config = FilesystemConfig {
             state_directory,
             ..config
