@@ -13,25 +13,177 @@ from ascout_policy.info_match import (
     is_readonly_action,
 )
 from ascout_policy.shell_parse import entry_output
-from decisions import (
-    _baseline_salvageable,
-    _candidate_overrides,
-    _history_verifications,
-    _mutation,
-    _started_after,
-    _unverified_mutations,
-    _verification_proposal,
-    _with_delivered_results,
-)
+from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
     contains_verification,
+    history_verification_commands,
     is_verification_call,
+    is_verification_command,
     is_verification_entry,
     tool_succeeded,
+    verification_exit_code,
     verification_outcome,
+    verification_stage_index,
+    workspace_verification,
 )
 
 _REFERENCE_HEADER = 'Additional message for reference:'
+_BASELINE_MAX_CHARS = 12000
+
+
+def _mutation_call(
+    tool: str | None,
+    args: Mapping[str, Any],
+    status: ap.ActionStatus | str | None,
+    succeeded: bool,
+    workspace: str | None,
+) -> bool:
+    if tool == 'bash' and status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED, 'succeeded', 'failed'):
+        return not is_readonly_action(tool, args) and not is_verification_command(args.get('command'))
+    path = args.get('path')
+    return (
+        tool in ('edit', 'write')
+        and succeeded
+        and isinstance(path, str)
+        and not is_scratch_write(path, workspace or '')
+    )
+
+
+def _mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
+    if entry.custom_type == 'delivered_verification':
+        return False
+    return _mutation_call(entry.tool_name, entry.arguments, entry.status, tool_succeeded(entry), workspace)
+
+
+def _started_after(started: int | None, edited: int | None) -> bool:
+    return started is None or edited is None or started >= edited
+
+
+def _history_verifications(entry: ap.ToolRecord, workspace: str | None):
+    if entry.tool_name == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
+        code = entry.exit_code
+        if code is None and isinstance(entry.result, Mapping):
+            code = verification_exit_code(entry.result)
+        if code in (None, 0, 1):
+            for command in history_verification_commands(entry.arguments.get('command')):
+                if workspace_verification(command, workspace):
+                    yield (entry.started_at_ms, command)
+
+
+def _with_delivered_results(
+    history: Sequence[ap.ToolRecord],
+    policy_state: ap.PolicyState,
+    workspace: str,
+) -> list[ap.ToolRecord]:
+    delivered: list[ap.ToolRecord] = []
+    for raw in (policy_state.get('delivered_results') or ()):
+        if not isinstance(raw, Mapping) or raw.get('started_at_ms') is None:
+            continue
+        rec = ap.ToolRecord._from_raw({**raw, 'custom_type': 'delivered_verification'})
+        if any(_history_verifications(rec, workspace)):
+            delivered.append(rec)
+    if not delivered:
+        return list(history)
+    return sorted([*history, *delivered], key=lambda entry: entry.timestamp_ms)
+
+
+def _unverified_mutations(
+    history: Sequence[ap.ToolRecord],
+    verifications: Sequence[Sequence[tuple[int | None, str]]],
+    workspace: str | None,
+):
+    latest: tuple[int | None, str] | None = None
+    for entry, checks in zip(reversed(history), reversed(verifications)):
+        if _mutation(entry, workspace) and (latest is None or not _started_after(latest[0], entry.timestamp_ms)):
+            yield entry
+        if latest is None and checks:
+            latest = checks[-1]
+
+
+def _candidate_overrides(config: Mapping[str, Any], prefix: str) -> dict[str, Any] | None:
+    model_key = prefix + 'candidate_model'
+    if model_key not in config:
+        return {}
+    model = config.get(model_key)
+    if not model:
+        return None
+    thinking = config.get(prefix + 'candidate_thinking', 'off')
+    settings: dict[str, Any] = {
+        'model': model,
+        'thinking': 'off' if thinking is False else thinking,
+    }
+    guidance = config.get(prefix + 'candidate_guidance')
+    if isinstance(guidance, str) and guidance.strip():
+        settings['candidate_guidance'] = guidance
+    return settings
+
+
+def _verification_proposal(failure: bool, phase: str, config: Mapping[str, Any]) -> ap.Proposal:
+    if failure:
+        kind = 'expected_test_failure'
+        message = (
+            'The command failed. Do not rerun it. '
+            'Inspect the source code you think may have caused the test failure.'
+        )
+    else:
+        kind, message = 'verification_pass', 'All tests passed.'
+    settings = _candidate_overrides(config, 'fail_') if failure else None
+    if settings is not None and (guidance := config.get('fail_candidate_guidance')):
+        settings['candidate_guidance'] = guidance
+    return ap.Proposal(
+        payload=ap.ToolOutput(text=message, is_error=failure),
+        provenance=ap.Provenance(
+            source='fast_model' if settings is not None else 'rule',
+            label=kind,
+            extra={'phase': phase, 'uses_candidate_model': settings is not None},
+        ),
+        model=settings.get('model') if settings is not None else None,
+        thinking=settings.get('thinking') if settings is not None else None,
+        candidate_guidance=settings.get('candidate_guidance') if settings is not None else None,
+    )
+
+
+def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
+    command = op.arguments.get('command')
+    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
+    if isinstance(result, ap.ForkTrigger):
+        return ap.Admit.deferred(result)
+    return bool(result)
+
+
+def _truncate_baseline_notification(text: str) -> str:
+    if len(text) <= _BASELINE_MAX_CHARS:
+        return text
+    marker = '\n... [truncated {} chars] ...\n'
+    kept = _BASELINE_MAX_CHARS - len(marker.format(len(text)))
+    if kept >= 2:
+        head = (kept + 1) // 2
+        tail = kept // 2
+        return text[:head] + marker.format(len(text) - kept) + text[-tail:]
+    return text[:_BASELINE_MAX_CHARS]
+
+
+def _baseline_salvageable(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.DeliveredResult]:
+    outputs = [
+        (item, item.exit_code, item.output_text)
+        for item in candidate_results
+        if item.tool_name == 'bash'
+        and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
+        and (item.output_text or item.exit_code is not None)
+    ]
+    outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
+    if not outputs:
+        return []
+    notice = (
+        'Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
+        'so it does not reflect your edits and does not touch your workspace.\n'
+    )
+    for item, code, text in outputs:
+        notice += (
+            f"\nCommand: {item.arguments.get('command', '')}\n"
+            f"Exit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
+        )
+    return [ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
 
 
 def _readonly_action(tool: str | None, arguments: Mapping[str, Any]) -> bool:

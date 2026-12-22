@@ -1,6 +1,6 @@
 version: 1
 language: python
-files: [decisions.py, specagent.py]
+files: [specagent.py]
 ignore_globs:
   - "**/__pycache__/**"
   - "**/.pytest_cache/**"
