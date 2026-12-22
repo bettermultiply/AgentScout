@@ -67,7 +67,7 @@ export interface UiPromptEvent extends EventBase {
   event: 'ui_prompt_requested'
   branch_id: string
   prompt_id: string
-  kind: 'confirm' | 'select' | 'input' | 'editor'
+  kind: 'confirm' | 'select' | 'input' | 'editor' | 'secret'
   title: string
   message_text: string | null
   options: string[]

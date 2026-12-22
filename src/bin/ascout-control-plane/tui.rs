@@ -428,7 +428,10 @@ impl TuiState {
                 } else {
                     prompt.options.clone()
                 };
-                for (index, option) in options.iter().enumerate() {
+                // Keep the selection visible even when the catalog is larger than the terminal.
+                let start = self.choice.saturating_sub(4);
+                let end = self.choice.saturating_add(2);
+                for (index, option) in options.iter().enumerate().take(end).skip(start) {
                     content.push_str(&format!(
                         "{} {}\n",
                         if index == self.choice { "❯" } else { " " },
@@ -438,7 +441,9 @@ impl TuiState {
             } else {
                 content.push_str(prompt.placeholder.as_deref().unwrap_or(""));
                 content.push('\n');
-                content.push_str(self.answer.as_str());
+                if prompt.kind != "secret" {
+                    content.push_str(self.answer.as_str());
+                }
             }
             if !self.prompt_error.is_empty() {
                 content.push_str(&format!("\n{}\n", self.prompt_error));
@@ -532,10 +537,18 @@ impl TuiState {
                 prompt.map(|(_, p)| p.kind.as_str()),
                 Some("confirm" | "select")
             );
-        let active_buf = if prompt.is_some() {
-            &self.answer
-        } else {
-            &self.input
+        let masked;
+        let active_buf = match prompt.map(|(_, p)| p.kind.as_str()) {
+            Some("secret") => {
+                masked = LineBuffer {
+                    text: "*".repeat(self.answer.text.chars().count()),
+                    cursor: self.answer.text[..self.answer.cursor].chars().count(),
+                    ..Default::default()
+                };
+                &masked
+            }
+            Some(_) => &self.answer,
+            None => &self.input,
         };
 
         let page_step = draw(
@@ -639,6 +652,7 @@ impl TuiState {
         }
 
         if let Some((id, p)) = prompt {
+            let editing_text = matches!(p.kind.as_str(), "input" | "editor" | "secret");
             match byte {
                 4 => {
                     let _ = connection.request(Request::Shutdown);
@@ -647,10 +661,10 @@ impl TuiState {
                     let _ = connection.request(Request::Interrupt);
                 }
                 27 => self.escape.push(27),
-                1 if p.kind == "input" || p.kind == "editor" => self.answer.move_home(),
-                5 if p.kind == "input" || p.kind == "editor" => self.answer.move_end(),
-                21 if p.kind == "input" || p.kind == "editor" => self.answer.clear_before_cursor(),
-                127 | 8 if p.kind == "input" || p.kind == "editor" => self.answer.backspace(),
+                1 if editing_text => self.answer.move_home(),
+                5 if editing_text => self.answer.move_end(),
+                21 if editing_text => self.answer.clear_before_cursor(),
+                127 | 8 if editing_text => self.answer.backspace(),
                 b'\r' | b'\n' if p.kind == "editor" => self.answer.insert_char('\n'),
                 b'\r' | b'\n' | 19 => {
                     let value = match p.kind.as_str() {
@@ -670,9 +684,7 @@ impl TuiState {
                         self.prompt_error = error;
                     }
                 }
-                byte if byte >= 32 && (p.kind == "input" || p.kind == "editor") => {
-                    self.answer.push_byte(byte)
-                }
+                byte if byte >= 32 && editing_text => self.answer.push_byte(byte),
                 _ => {}
             }
             return;

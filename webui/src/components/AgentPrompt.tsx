@@ -21,10 +21,10 @@ export function AgentPrompt({ prompt, connected }: { prompt: UiPromptEvent; conn
     <fieldset disabled={busy || !connected || !activeRunId}>
       {prompt.kind === 'confirm' && <><button onClick={() => void answer(true)}>是</button><button onClick={() => void answer(false)}>否</button></>}
       {prompt.kind === 'select' && prompt.options.map((option, index) => <button key={index} onClick={() => void answer(option)}>{option}</button>)}
-      {(prompt.kind === 'input' || prompt.kind === 'editor') && <>
+      {(prompt.kind === 'input' || prompt.kind === 'editor' || prompt.kind === 'secret') && <>
         {prompt.kind === 'editor'
           ? <textarea aria-label={prompt.title} value={text} onChange={event => setText(event.target.value)} />
-          : <input aria-label={prompt.title} placeholder={prompt.placeholder ?? ''} value={text} onChange={event => setText(event.target.value)} />}
+          : <input type={prompt.kind === 'secret' ? 'password' : 'text'} aria-label={prompt.title} placeholder={prompt.placeholder ?? ''} value={text} onChange={event => setText(event.target.value)} />}
         <button onClick={() => void answer(text)}>提交</button>
       </>}
       <button onClick={() => void answer(null, true)}>取消</button>

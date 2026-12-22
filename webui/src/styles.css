@@ -1039,6 +1039,7 @@ select, input {
   background: var(--danger-soft);
   color: var(--danger);
   font-size: 12px;
+  overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
 

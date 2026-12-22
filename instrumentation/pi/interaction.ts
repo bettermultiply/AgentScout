@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
 type Report = (message: Record<string, unknown>) => Promise<void>;
-type Kind = 'confirm' | 'select' | 'input' | 'editor';
+type Kind = 'confirm' | 'select' | 'input' | 'editor' | 'secret';
 type Pending = { branch: string; kind: Kind; resolve: (answer: any) => void };
 
 /** Match Pi RPC's dismissal values. Unanswered prompts have no timeout. */
@@ -59,6 +59,7 @@ export class Interaction {
             confirm: (title: string, message: string, opts?: { signal?: AbortSignal }) => request('confirm', title, { message_text: message }, opts),
             select: (title: string, options: string[], opts?: { signal?: AbortSignal }) => request('select', title, { options }, opts),
             input: (title: string, placeholder?: string, opts?: { signal?: AbortSignal }) => request('input', title, { placeholder: placeholder ?? null }, opts),
+            secret: (title: string, placeholder?: string, opts?: { signal?: AbortSignal }) => request('secret', title, { placeholder: placeholder ?? null }, opts),
             editor: (title: string, prefill?: string) => request('editor', title, { prefill: prefill ?? null }),
             custom: () => Promise.reject(Error('AScout does not support Pi custom UI components; use text prompts')),
             notify: (text: string, level = 'info') => { void this.report({ message: 'ui_notification', branch_id: branch, text, level }).catch(() => {}); },
