@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Plus, RefreshCw } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Plus, RefreshCw, X } from 'lucide-react'
 import { shortId } from '../format'
 import { useAppStore } from '../store'
 import type { HistoryRunSummary } from '../types'
@@ -54,6 +54,8 @@ export function HistoryDrawer() {
   const [policy, setPolicy] = useState('')
   const [workspace, setWorkspace] = useState('')
   const [query, setQuery] = useState('')
+  const formRef = useRef<HTMLFormElement>(null)
+  const toggleRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (newRunOpen) setPolicy(defaultPolicy)
@@ -84,6 +86,18 @@ export function HistoryDrawer() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [setHistoryOpen])
 
+  useEffect(() => {
+    if (!newRunOpen) return
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (formRef.current && formRef.current.contains(target)) return
+      if (toggleRef.current && toggleRef.current.contains(target)) return
+      setNewRunOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [newRunOpen])
+
   const filtered = useMemo(() => {
     const trimmed = query.trim().toLowerCase()
     if (!trimmed) return runs
@@ -110,6 +124,7 @@ export function HistoryDrawer() {
             type="button"
             className="runs-icon-btn"
             disabled={creatingRun}
+            ref={toggleRef}
             onClick={() => {
               setNewRunOpen(!newRunOpen)
               if (!newRunOpen) void fetchPolicies()
@@ -138,6 +153,7 @@ export function HistoryDrawer() {
         <form
           id="new-run-form"
           className="new-run-form"
+          ref={formRef}
           onSubmit={(event) => {
             event.preventDefault()
             void createNewRun({ policy, workspace: workspace.trim() || undefined }).then(() => {
@@ -145,6 +161,18 @@ export function HistoryDrawer() {
             })
           }}
         >
+          <div className="new-run-form-header">
+            <span className="new-run-form-title">新建会话</span>
+            <button
+              type="button"
+              className="runs-icon-btn"
+              onClick={() => setNewRunOpen(false)}
+              aria-label="取消"
+              title="取消"
+            >
+              <X size={13} />
+            </button>
+          </div>
           <label className="popover-field">
             <span>Policy</span>
             <select
