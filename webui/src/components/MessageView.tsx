@@ -239,7 +239,7 @@ export const MessageView = memo(function MessageView({ message }: { message: Con
     const summary = summarizeToolResult(message.content)
     return (
       <article className={`message message-toolResult${isError ? ' message-toolResult-error' : ''}`}>
-        <details className="part-disclosure part-tool-result" open={isError}>
+        <details className="part-disclosure part-tool-result" open={isError && message.ascoutOrigin !== 'salvage' ? true : undefined}>
           <summary>
             <ChevronRight size={12} className="part-chevron" />
             <span className={`part-status-icon${isError ? ' is-error' : ' is-ok'}`}>
@@ -280,6 +280,7 @@ export const MessageView = memo(function MessageView({ message }: { message: Con
   }
 
   if (role === 'system') {
+    if (!extractPlainText(message.content).trim()) return null
     return (
       <article className="message message-system">
         <MessageParts content={message.content} isUser={false} />

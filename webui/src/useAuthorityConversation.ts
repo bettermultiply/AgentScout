@@ -16,8 +16,14 @@ function appendStable(
   previous: ConversationMessage[],
   next: ConversationMessage[],
 ): ConversationMessage[] {
-  const previousById = new Map(previous.map((message, index) => [messageIdentity(message, index), message]))
-  return next.map((message, index) => previousById.get(messageIdentity(message, index)) ?? message)
+  // A recovered assistant message can be split across several tool calls with the same timestamp.
+  const previousById = new Map<string, ConversationMessage>()
+  previous.forEach((message, index) => {
+    if (message.ascoutOrigin !== 'salvage') previousById.set(messageIdentity(message, index), message)
+  })
+  return next.map((message, index) => message.ascoutOrigin === 'salvage'
+    ? message
+    : previousById.get(messageIdentity(message, index)) ?? message)
 }
 
 export function useAuthorityConversation(task: TaskState | null): ConversationEntry {

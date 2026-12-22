@@ -351,7 +351,7 @@ function syncTranscript(branch) {
         const entries = manager.getEntries();
         for (let index = scan.entryIndex; index < entries.length; index++) {
             const entry = entries[index];
-            if ((entry.type === 'message' || entry.type === 'custom_message') && !reportedEntries.has(entry.id)) {
+            if ((entry.type === 'custom_message' || (entry.type === 'message' && entry.message?.role !== 'system')) && !reportedEntries.has(entry.id)) {
                 scan.entries.push(entry);
             }
         }
@@ -369,11 +369,12 @@ function syncTranscript(branch) {
         queue.splice(queue.indexOf(item),1);
         reportedEntries.add(entry.id);
         tree.tails.set(branch,manager.getLeafId());
-        void report({message:'transcript',branch_id:branch,entry:item.message,session_entry_id:entry.id});
+        const message = item.origin ? {...item.message, ascoutOrigin: item.origin} : item.message;
+        void report({message:'transcript',branch_id:branch,entry:message,session_entry_id:entry.id});
     }
 }
 async function reportSessionHistory(branch, manager) {
-    const entries = manager.getBranch().filter(entry => entry.type === 'message');
+    const entries = manager.getBranch().filter(entry => entry.type === 'message' && entry.message?.role !== 'system');
     const messages = entries.map(entry => entry.message);
     replacePredictedResults(branch, messages);
     for (const [index, entry] of entries.entries()) {
@@ -827,7 +828,7 @@ function install(session,branch) {
             if(action)action.seen_message=true;
         }
         if(event.type==='message_update'&&event.assistantMessageEvent.type==='text_delta')void report({message:'output',branch_id:branch,text:event.assistantMessageEvent.delta});
-        if(event.type==='message_end'){
+        if(event.type==='message_end'&&event.message.role!=='system'){
             if(event.message.role==='toolResult'){
                 const resultKey = key(branch,event.message.toolCallId);
                 // Pi also emits tool results for calls that never ran the tool hooks.
@@ -964,7 +965,7 @@ function appendPartialResults(parent, command?, source?) {
     if (parkedModels.has(parent)) {
         acceptanceInputs.set(parent, [...(acceptanceInputs.get(parent) ?? []), ...messages]);
     }
-    transcriptQueues.set(parent, [...(transcriptQueues.get(parent) ?? []), ...messages.map(message => ({message}))]);
+    transcriptQueues.set(parent, [...(transcriptQueues.get(parent) ?? []), ...messages.map(message => ({message, origin:'salvage'}))]);
     syncTranscript(parent);
 }
 
