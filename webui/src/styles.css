@@ -782,6 +782,14 @@ select, input {
   gap: 12px;
 }
 
+.conversation-column > .message-toolResult:not(:first-child) {
+  margin-top: -12px;
+}
+
+.conversation-inline-inner > .message-toolResult:not(:first-child) {
+  margin-top: -4px;
+}
+
 .scroll-bottom-btn {
   position: absolute;
   right: 22px;
@@ -834,14 +842,10 @@ select, input {
 .salvage-group-messages {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   margin-top: 8px;
   padding-left: 12px;
   border-left: 1px solid var(--border);
-}
-
-.salvage-group-messages > .message-toolResult {
-  margin-top: 0;
 }
 
 .message {
@@ -862,10 +866,6 @@ select, input {
   border: 1px dashed var(--border-strong);
   color: var(--muted);
   font-size: 12px;
-}
-
-.message-toolResult {
-  margin-top: -8px;
 }
 
 .message-head {
