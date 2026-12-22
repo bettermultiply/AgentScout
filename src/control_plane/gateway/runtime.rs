@@ -90,7 +90,7 @@ impl Runtime for ControlSession {
     ) -> io::Result<OperationResult> {
         self.accept_then_resume(target, Operation::AcceptEnvironment {
             source_environment_id, full, part, target_suspended: true,
-        }, RESULT_TIMEOUT)
+        })
     }
     fn drain_delivery_errors(&self) -> Vec<String> {
         self.results
@@ -171,6 +171,7 @@ pub struct HelloInfo {
 pub struct ControlSession {
     writer: Mutex<Stream>,
     next_request: AtomicU64,
+    result_timeout: Duration,
     #[allow(clippy::type_complexity)]
     hello: Arc<(Mutex<Option<HelloInfo>>, Condvar)>,
     results: Arc<(Mutex<ResultStore>, Condvar)>,
@@ -216,6 +217,7 @@ impl ControlSession {
         let session = Self {
             writer: Mutex::new(stream),
             next_request: AtomicU64::new(1),
+            result_timeout: RESULT_TIMEOUT,
             hello: Arc::new((Mutex::new(None), Condvar::new())),
             results: Arc::new((Mutex::new(ResultStore::default()), Condvar::new())),
             receipts: Arc::new((Mutex::new(HashMap::new()), Condvar::new())),
@@ -413,7 +415,7 @@ impl ControlSession {
         let timeout = match operation {
             // Once accepted, writeback can change the real workspace.
             Operation::MaterializeAuthority { .. } => None,
-            _ => Some(RESULT_TIMEOUT),
+            _ => Some(self.result_timeout),
         };
         self.send(request_id, environment_id, operation)?;
         self.wait_result(request_id, timeout).ok_or_else(|| {
@@ -436,13 +438,16 @@ impl ControlSession {
         &self,
         target: &str,
         operation: Operation,
-        timeout: Duration,
     ) -> io::Result<OperationResult> {
         let id = self.next_request_id();
         let sent = self.send(&id, target, operation);
         let accepted = self.wait_result(
             &id,
-            Some(if sent.is_ok() { timeout } else { Duration::ZERO }),
+            Some(if sent.is_ok() {
+                self.result_timeout
+            } else {
+                Duration::ZERO
+            }),
         );
         resume_acceptance_target(self, target)?;
         // Resume is queued on the same target. Its receipt follows the original
@@ -503,5 +508,126 @@ impl ControlSession {
             let (guard, _) = self.events.1.wait_timeout(events, deadline - now).unwrap();
             events = guard;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::contract::ResultStatus;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    const REQUEST_ID: &str = "req-1";
+    const ENVIRONMENT_ID: &str = "env-1";
+    const TEST_TIMEOUT: Duration = Duration::from_millis(50);
+    const WATCHDOG: Duration = Duration::from_millis(500);
+
+    fn with_received_call<T>(
+        operation: Operation,
+        finish: impl FnOnce(UnixStream) -> T,
+    ) -> io::Result<OperationResult> {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(WATCHDOG)).unwrap();
+        let mut session = ControlSession::start(Stream::Unix(stream)).unwrap();
+        session.result_timeout = TEST_TIMEOUT;
+        let session = Arc::new(session);
+        let caller = Arc::clone(&session);
+        let (completed, result) = mpsc::channel();
+        let call = thread::spawn(move || {
+            let _ = completed.send(caller.call_with_id(REQUEST_ID, ENVIRONMENT_ID, operation));
+        });
+        let ControlMessage::Request(request) = transport::read_message(&mut peer).unwrap().unwrap();
+        assert_eq!(request.request_id, REQUEST_ID);
+        transport::write_message(
+            &mut peer,
+            &AdapterMessage::Received {
+                request_id: request.request_id,
+            },
+        )
+        .unwrap();
+
+        // Start the peer delay after the caller has consumed the receipt.
+        let deadline = Instant::now() + WATCHDOG;
+        while session.receipts.0.lock().unwrap().contains_key(REQUEST_ID) {
+            assert!(Instant::now() < deadline, "caller did not consume receipt");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _peer = finish(peer);
+        let result = result
+            .recv_timeout(WATCHDOG)
+            .expect("caller did not wake after the peer responded");
+        call.join().unwrap();
+        result
+    }
+
+    fn materialize() -> Operation {
+        Operation::MaterializeAuthority {
+            resolution: Default::default(),
+        }
+    }
+
+    fn completed_result() -> OperationResult {
+        OperationResult {
+            request_id: REQUEST_ID.into(),
+            environment_id: ENVIRONMENT_ID.into(),
+            execution_access: None,
+            status: ResultStatus::Completed,
+            environment_state: None,
+            can_accept_operations: true,
+            follow_up: Vec::new(),
+            resources: Vec::new(),
+            remaining: Vec::new(),
+            backend_states: Vec::new(),
+            outputs: Vec::new(),
+            reason: None,
+            output: None,
+            filesystem: None,
+        }
+    }
+
+    fn send_late_result(mut peer: UnixStream) -> UnixStream {
+        thread::sleep(TEST_TIMEOUT * 3);
+        transport::write_message(
+            &mut peer,
+            &AdapterMessage::Result(Box::new(completed_result())),
+        )
+        .unwrap();
+        peer
+    }
+
+    #[test]
+    fn resume_times_out_waiting_for_a_late_result() {
+        let error = with_received_call(Operation::ResumeEnvironment, send_late_result).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), no_result(REQUEST_ID).to_string());
+    }
+
+    #[test]
+    fn materialize_waits_for_a_late_result() {
+        let result = with_received_call(materialize(), send_late_result).unwrap();
+        assert_eq!(result, completed_result());
+    }
+
+    #[test]
+    fn materialize_wakes_on_eof() {
+        let error = with_received_call(materialize(), |peer| {
+            thread::sleep(Duration::from_millis(10));
+            drop(peer);
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn materialize_wakes_on_invalid_message() {
+        let error = with_received_call(materialize(), |mut peer| {
+            thread::sleep(Duration::from_millis(10));
+            transport::write_message(&mut peer, &"not an AdapterMessage").unwrap();
+            // Leave the connection open: the invalid message, not EOF, must wake the caller.
+            peer
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
     }
 }
