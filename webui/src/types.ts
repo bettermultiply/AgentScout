@@ -337,7 +337,7 @@ export interface RunStatus {
   materialization_conflicts?: MaterializationConflict[]
 }
 
-export type ConversationMessage = Record<string, unknown>
+export type ConversationMessage = Record<string, unknown> & { ascoutOrigin?: string }
 
 export interface Conversation {
   inherited: ConversationMessage[]

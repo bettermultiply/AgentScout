@@ -1,4 +1,4 @@
-import { ArrowDown } from 'lucide-react'
+import { ArrowDown, ChevronRight } from 'lucide-react'
 import type { ConversationMessage } from '../types'
 import type { ConversationEntry } from '../useConversation'
 import { MarkdownContent } from './MarkdownContent'
@@ -76,11 +76,42 @@ export function ConversationView({
     )
   }
 
-  const hasContent =
-    data.inherited.length > 0 ||
-    data.messages.length > 0 ||
-    Boolean(data.streaming) ||
-    pendingMessages.length > 0
+  const messages = [...data.inherited, ...data.messages]
+  const renderedMessages = []
+  for (let index = 0; index < messages.length;) {
+    const message = messages[index]
+    const key = stableMessageKey(message, index)
+    if (message.ascoutOrigin !== 'salvage') {
+      renderedMessages.push(<MessageView key={key} message={message} />)
+      index++
+      continue
+    }
+
+    const start = index
+    let count = 0
+    do {
+      const item = messages[index++]
+      // Each salvaged tool call is paired with a result; count the result only.
+      if (item.role !== 'assistant' || !Array.isArray(item.content) || !item.content.some(part => part?.type === 'toolCall')) {
+        count++
+      }
+    } while (messages[index]?.ascoutOrigin === 'salvage')
+    renderedMessages.push(
+      <details className="salvage-group" key={`salvage-${key}`}>
+        <summary>
+          <ChevronRight size={12} className="part-chevron" aria-hidden="true" />
+          <span>已吸收 {count} 条后台上下文</span>
+        </summary>
+        <div className="salvage-group-messages">
+          {messages.slice(start, index).map((item, offset) => (
+            <MessageView key={stableMessageKey(item, start + offset)} message={item} />
+          ))}
+        </div>
+      </details>,
+    )
+  }
+
+  const hasContent = messages.length > 0 || Boolean(data.streaming) || pendingMessages.length > 0
 
   const content = (
     <div className={variant === 'main' ? 'conversation-column' : 'conversation-inline-inner'}>
@@ -88,19 +119,7 @@ export function ConversationView({
         <div className="inline-error">{entry.error ?? '读取对话失败'}</div>
       ) : null}
 
-      {data.inherited.map((message, index) => (
-        <MessageView
-          key={`inherited-${stableMessageKey(message, index)}`}
-          message={message}
-        />
-      ))}
-
-      {data.messages.map((message, index) => (
-        <MessageView
-          key={`message-${stableMessageKey(message, index)}`}
-          message={message}
-        />
-      ))}
+      {renderedMessages}
 
       {pendingMessages.map((message, index) => (
         <MessageView key={`pending-${index}`} message={message} />
