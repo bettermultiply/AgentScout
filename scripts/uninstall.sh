@@ -98,7 +98,8 @@ if [ "$need_sudo" -eq 1 ]; then
 fi
 
 # 3. Remove user binaries and installed runtime assets.
-rm -f "${USER_BINDIR}/ascout" "${USER_BINDIR}/ascout-control-plane"
+rm -f "${USER_BINDIR}/ascout" "${USER_BINDIR}/ascout-control-plane" \
+    "${USER_BINDIR}/ascout-runtime-adapter" "${USER_BINDIR}/ascout-fs-holder"
 rm -rf "${DATADIR}/policies" "${DATADIR}/instrumentation" "${DATADIR}/pi" "${DATADIR}/uninstall.sh"
 
 if [ "$PURGE" -eq 1 ]; then
