@@ -174,6 +174,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if web_option.is_none() && !(io::stdin().is_terminal() && io::stdout().is_terminal()) {
         return Err("Interactive TUI requires a terminal (TTY). Use 'ascout --web' in non-interactive environments.".into());
     }
+    let (existing_run, ended, saved_policy) = if let Some(id) = resume_id {
+        let dir = config.reopen_run(&id)?;
+        let lock = foreground::lock_run(&id, &dir)?;
+        let ended = EndedRun::open(&dir)?;
+        let policy = if policy_name.is_none() {
+            PolicyRecord::read(&dir)?
+        } else {
+            None
+        };
+        (Some((id, dir, lock)), Some(ended), policy)
+    } else {
+        (None, None, None)
+    };
     let web_address = web_option
         .map(|value| {
             if value.is_empty() {
@@ -189,7 +202,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| format!("Models file {value} cannot be opened: {e}"))
         })
         .transpose()?;
-    let resume = resume_id.is_some();
     let (runtime_option_resolved, mut runtime_endpoint) = match (runtime_option, endpoint_option) {
         (Some(_), Some(_)) => return Err("--runtime-endpoint conflicts with --runtime-config".into()),
         (Some(path), None) => (Some(PathBuf::from(path)), None),
@@ -216,29 +228,36 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             .into());
         }
     }
-    execution::install_shutdown_handlers()?;
-    let system_log = ascout::control_plane::system_log::SystemLog::open(&config.log_path)?;
-    let (run_id, run_dir) = config.run(resume_id.as_deref())?;
-    let run_lock = foreground::lock_run(&run_id, &run_dir)?;
-    let ended = resume.then(|| EndedRun::open(&run_dir)).transpose()?;
     let driver_id = requested_agent
         .as_deref()
         .or_else(|| ended.as_ref().and_then(|run| run.driver.as_deref()))
         .unwrap_or("pi");
     let manifest = driver::lookup(driver_id)?;
+    let workspace = match cwd
+        .map(PathBuf::from)
+        .or_else(|| ended.as_ref().and_then(|run| run.workspace.clone()))
+    {
+        Some(path) => path,
+        None => env::current_dir()?,
+    };
+    let workspace = fs::canonicalize(&workspace)
+        .map_err(|e| format!("Workspace cannot be opened: {}: {e}", workspace.display()))?;
+    if !workspace.is_dir() {
+        return Err(format!("Workspace {} is not a directory.", workspace.display()).into());
+    }
+    let runs_dir = config::canonicalize_missing(&config.runs_dir)
+        .map_err(|e| format!("Cannot open runs directory {}: {e}", config.runs_dir.display()))?;
+    let run_location = existing_run.as_ref().map_or(&runs_dir, |(_, dir, _)| dir);
+    if run_location.starts_with(&workspace) {
+        return Err(format!(
+            "Workspace {} contains AScout's run directory {}. Switch into a project directory or pass --cwd <project-dir>.",
+            workspace.display(),
+            run_location.display()
+        )
+        .into());
+    }
     let driver_context = driver::DriverContext::from_config(&config, args.pop());
     let resolved_driver = manifest.resolve(&driver_context)?;
-    let workspace = fs::canonicalize(
-        cwd.map(PathBuf::from)
-            .or_else(|| ended.as_ref().and_then(|ended| ended.workspace.clone()))
-            .unwrap_or(env::current_dir()?),
-    )
-    .map_err(|e| format!("Workspace cannot be opened: {e}"))?;
-    let saved_policy = if resume && policy_name.is_none() {
-        PolicyRecord::read(&run_dir)?
-    } else {
-        None
-    };
     let policy_name = policy_name
         .or_else(|| saved_policy.as_ref().map(|record| record.name.clone()))
         .or_else(|| {
@@ -248,15 +267,26 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map(str::to_owned)
         });
     let selected_policy = config.select_policy(policy_name)?;
-    if run_dir.starts_with(&workspace) {
-        return Err(format!(
-            "Workspace {} contains AScout's run directory {}. Switch into a project directory or pass --cwd <project-dir>.",
-            workspace.display(),
-            run_dir.display()
-        )
-        .into());
-    }
-    eprintln!("Run id: {run_id}");
+    execution::install_shutdown_handlers()?;
+    let system_log = ascout::control_plane::system_log::SystemLog::open(&config.log_path)?;
+    // Keep new directories temporary until policy compilation and model-file validation pass.
+    let mut new_run = None;
+    let (run_id, run_dir, run_lock) = match existing_run {
+        Some(run) => run,
+        None => {
+            fs::create_dir_all(&runs_dir).map_err(|e| {
+                format!("Cannot create runs directory {}: {e}", runs_dir.display())
+            })?;
+            let directory = tempfile::Builder::new()
+                .prefix("run-")
+                .tempdir_in(&runs_dir)?;
+            let dir = directory.path().to_path_buf();
+            let id = dir.file_name().unwrap().to_str().unwrap().to_owned();
+            let lock = foreground::lock_run(&id, &dir)?;
+            new_run = Some(directory);
+            (id, dir, lock)
+        }
+    };
     let effective_model = model.or_else(|| {
         resolved_driver
             .use_config_model_defaults
@@ -285,9 +315,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         workspace.clone(),
     )?;
+    if let Some(directory) = new_run {
+        let _ = directory.keep();
+    }
+    eprintln!("Run id: {run_id}");
     if let Some(address) = web_address {
         let template = web::WebLaunchTemplate {
-            runs_dir: config.runs_dir,
+            runs_dir,
             policy_dir: config.policy_dir,
             default_policy_path: selected_policy,
             default_driver: resolved_driver,
