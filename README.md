@@ -61,12 +61,13 @@ default_policy = "coding"
 log_path = "~/.local/share/ascout/ascout.log"
 ```
 
-- **从源码构建**：需要 Rust、Node.js 与 Python 3，执行 `make` 与 `PI_ROOT=/path/to/pi make install`（源码安装卸载使用 `make uninstall` / `make purge`）。
-- **手动启动特权 Adapter（无 systemd 环境）**：
+- **从源码构建**：需要 Rust、Node.js 22+ 与 Python 3；编译 eBPF 还需要支持 BPF 目标的 `clang`、`libbpf-dev`、`libelf-dev` 和 `zlib1g-dev`（包名以 Debian/Ubuntu 为例，其他发行版请安装对应的开发包）。执行 `make` 与 `PI_ROOT=/path/to/pi make install`（源码安装卸载使用 `make uninstall` / `make purge`）。
+- **手动启动特权 Adapter（无 systemd 环境）**：一键安装的二进制位于 `/usr/local/bin/ascout-runtime-adapter`；源码 `make install` 默认装在 `~/.local/bin/ascout-runtime-adapter`。源码安装时请替换下方命令中的路径；从将要运行 `ascout` 的普通用户 shell 执行，以便 `--caller` 使用该用户的 UID/GID。
   ```sh
   sudo install -d -m 0755 /run/ascout /var/lib/ascout
   sudo /usr/local/bin/ascout-runtime-adapter \
-    --listen unix:///run/ascout/runtime.sock --state-dir /var/lib/ascout/fs-state
+    --listen unix:///run/ascout/runtime.sock --state-dir /var/lib/ascout/fs-state \
+    --caller "$(id -u):$(id -g)"
   ```
 - **连接远程或自定义 Runtime**：通过 `--runtime-endpoint <addr>`、`ASCOUT_RUNTIME_ENDPOINT` 或 `config.toml` 中的 `runtime_endpoint` 指定；其他 Backend 可通过 `--runtime-config` 托管运行。
 - **仓库内调试策略与系统外回放**：

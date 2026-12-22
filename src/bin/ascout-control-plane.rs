@@ -125,7 +125,17 @@ fn run_uninstall(rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     Err(format!("Failed to run {}: {err}", script.display()).into())
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> Result<(), Box<dyn std::error::Error>> {
     let _telemetry = ascout::telemetry::init("ascout-control");
     let mut args: Vec<String> = env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("uninstall") {
@@ -143,7 +153,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let requested_agent = take_option(&mut args, "--agent", false)?;
     let model = take_option(&mut args, "--model", false)?;
     let thinking = take_option(&mut args, "--thinking", false)?;
-    let web_value = take_option(&mut args, "--web", true)?;
+    let web_address = take_option(&mut args, "--web", true)?
+        .map(|value| {
+            if value.is_empty() {
+                config.web_address.parse()
+            } else {
+                value.parse()
+            }
+        })
+        .transpose()?;
     let explicit_models = take_option(&mut args, "--models", false)?
         .map(|value| {
             fs::canonicalize(&value)
@@ -227,7 +245,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let _run_notice = RunNotice::new(&run_id);
+    eprintln!("Run id: {run_id}");
     let effective_model = model.or_else(|| {
         resolved_driver
             .use_config_model_defaults
@@ -256,15 +274,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         workspace.clone(),
     )?;
-    let web_address = web_value
-        .map(|value| {
-            if value.is_empty() {
-                config.web_address.clone()
-            } else {
-                value
-            }
-        })
-        .filter(|value| !value.is_empty());
     if let Some(address) = web_address {
         let template = web::WebLaunchTemplate {
             runs_dir: config.runs_dir,
@@ -278,10 +287,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             default_model: effective_model,
             default_thinking: effective_thinking,
             explicit_models,
-            system_log: system_log.clone(),
+            log_path: config.log_path,
+            system_log,
             adapter_override: config.runtime_adapter,
         };
-        web::run(&address, template, run_id, run_lock, prepared)
+        web::run(address, template, run_id, run_lock, prepared)
     } else {
         let _run_lock = run_lock;
         foreground::run(
@@ -290,18 +300,5 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &system_log,
             config.runtime_adapter.as_deref(),
         )
-    }
-}
-
-struct RunNotice(String);
-impl RunNotice {
-    fn new(run_id: &str) -> Self {
-        eprintln!("Run id: {run_id}");
-        Self(run_id.into())
-    }
-}
-impl Drop for RunNotice {
-    fn drop(&mut self) {
-        eprintln!("Run id: {}", self.0);
     }
 }

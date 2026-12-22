@@ -5,7 +5,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 mod http;
-pub use http::{Server, start};
+pub use http::{LoopbackAddress, Server, start};
 
 pub trait Presentation: Send + Sync {
     fn input_status(&self) -> serde_json::Value;
