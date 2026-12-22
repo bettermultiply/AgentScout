@@ -279,7 +279,7 @@ export class AscProxy {
             const identityContext = context as {tool_call_id?: string} | undefined;
             this.phase?.({branch_id: branch,
                 action_id: identityContext?.tool_call_id ?? operation, request_id: requestId, phase: 'runtime_request',
-                started_at_ms: phaseStartedAt, ended_at_ms: Math.max(phaseStartedAt, Date.now())});
+                operation, started_at_ms: phaseStartedAt, ended_at_ms: Math.max(phaseStartedAt, Date.now())});
         }
     }
     operation(branch:string,toolCall:string,operation:string,args:unknown,context:unknown,signal?:AbortSignal,output?:(value:any)=>void){
