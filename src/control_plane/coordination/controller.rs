@@ -1119,43 +1119,51 @@ impl SpeculationCoordinator {
         policy: &CompiledPolicy,
         input: &mut PolicyInput,
     ) -> io::Result<Value> {
-        let decision = input.decision;
-        let branch = &input.branch;
-        let rule_name = &input.rule_name;
-        let data = &mut input.data;
-        let branch = branch.as_deref();
-        let rule_name = rule_name.as_deref();
+        let branch = input.branch.as_deref();
         if let Some(patch) = branch.and_then(|id| self.state_updates.borrow().get(id).cloned()) {
-            data["policy_state"].as_object_mut().unwrap().extend(patch);
+            input.data["policy_state"]
+                .as_object_mut()
+                .unwrap()
+                .extend(patch);
         }
+        self.evaluate_with(input, || {
+            let output = self.evaluate_inner(
+                engine,
+                policy,
+                input.decision,
+                input.rule_name.as_deref(),
+                &input.data,
+            )?;
+            let Some(patch) = output.get("policy_state_patch").and_then(Value::as_object) else {
+                return Ok(output);
+            };
+            let branch = branch
+                .ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
+            self.state_updates
+                .borrow_mut()
+                .entry(branch.into())
+                .or_default()
+                .extend(patch.clone());
+            Ok(output["result"].clone())
+        })
+    }
+
+    fn evaluate_with(
+        &self,
+        input: &PolicyInput,
+        evaluate: impl FnOnce() -> io::Result<Value>,
+    ) -> io::Result<Value> {
+        let decision = input.decision;
+        let rule_name = input.rule_name.as_deref();
         let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.evaluate",
             decision = decision.as_str(), rule_name = rule_name, result = tracing::field::Empty, allowed = tracing::field::Empty,
             result_count = tracing::field::Empty);
         crate::telemetry::parent(&span, crate::telemetry::current());
         let started_at_ms = super::execution::now_ms();
         let started = Instant::now();
-        let result = span
-            .in_scope(|| self.evaluate_inner(engine, policy, decision, rule_name, data))
-            .and_then(|output| {
-                let Some(patch) = output.get("policy_state_patch").and_then(Value::as_object)
-                else {
-                    return Ok(output);
-                };
-                let branch = branch
-                    .ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
-                self.state_updates
-                    .borrow_mut()
-                    .entry(branch.into())
-                    .or_default()
-                    .extend(patch.clone());
-                Ok(output["result"].clone())
-            });
+        let result = span.in_scope(evaluate);
         let ended_at_ms = started_at_ms + started.elapsed().as_millis() as u64;
-        if let Ok(value) = &result {
-            record_policy_span_attributes(&span, decision, value);
-        }
-        crate::telemetry::finish(&span, &result);
-        self.phase_timings.borrow_mut().push(json!({
+        let mut timing = json!({
             "message": "phase_timing",
             "source": "control_plane",
             "decision": decision.as_str(),
@@ -1163,7 +1171,23 @@ impl SpeculationCoordinator {
             "phase": "policy_evaluation",
             "started_at_ms": started_at_ms,
             "ended_at_ms": ended_at_ms,
-        }));
+        });
+        if let Some(branch_id) = input.branch.as_deref().filter(|id| !id.is_empty()) {
+            timing["branch_id"] = json!(branch_id);
+        }
+        if let Some(chance_id) = [&input.data["chance_id"], &input.data["chance"]["chance_id"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|id| !id.is_empty())
+        {
+            timing["chance_id"] = json!(chance_id);
+        }
+        match &result {
+            Ok(value) => record_policy_outcome(&span, &mut timing, decision, value),
+            Err(err) => timing["error"] = json!(err.to_string()),
+        }
+        crate::telemetry::finish(&span, &result);
+        self.phase_timings.borrow_mut().push(timing);
         result
     }
 
@@ -1654,14 +1678,19 @@ impl SpeculationCoordinator {
             .and_then(|duration| u64::try_from(duration.as_millis()).ok());
         let MatchInput { mut input, exact } = matching;
         let result = match exact {
-            Some((exact, calls, authority_outcome, failed)) => exact.evaluate(
-                &input.data["proposal"]["payload"],
-                &calls,
-                &authority_outcome,
-                &input.data["evidence"],
-                &input.data["context"]["authority"]["tool_calls"],
-                failed,
-            ),
+            Some((exact, calls, authority_outcome, failed)) => {
+                input.rule_name.get_or_insert_with(|| "exact".into());
+                self.evaluate_with(&input, || {
+                    Ok(exact.evaluate(
+                        &input.data["proposal"]["payload"],
+                        &calls,
+                        &authority_outcome,
+                        &input.data["evidence"],
+                        &input.data["context"]["authority"]["tool_calls"],
+                        failed,
+                    ))
+                })?
+            }
             None => self.evaluate(engine, policy, &mut input)?,
         };
         let verdict = result["verdict"]
@@ -2831,19 +2860,31 @@ fn policy_span_result(decision: Decision, value: &Value) -> Option<String> {
     }
 }
 
-fn record_policy_span_attributes(span: &tracing::Span, decision: Decision, value: &Value) {
+fn record_policy_outcome(
+    span: &tracing::Span,
+    timing: &mut Value,
+    decision: Decision,
+    value: &Value,
+) {
     if let Some(allowed) = value.as_bool().or_else(|| value["admit"].as_bool()) {
         span.record("allowed", allowed);
+        timing["allowed"] = json!(allowed);
     }
-    if let Some(items) = value.as_array() {
-        span.record("result_count", items.len());
-    } else if decision == Decision::Dispose
-        && let Some(dispositions) = value.as_object()
-    {
-        span.record("result_count", dispositions.len());
+    let result_count = match value {
+        Value::Array(items) => Some(items.len()),
+        Value::Object(dispositions) if decision == Decision::Dispose => Some(dispositions.len()),
+        _ => None,
+    };
+    if let Some(count) = result_count {
+        span.record("result_count", count);
+        timing["result_count"] = json!(count);
     }
     if let Some(outcome) = policy_span_result(decision, value) {
         span.record("result", outcome.as_str());
+        timing["result"] = Value::String(outcome);
+    }
+    if let Some(reason) = value["reason"].as_str().filter(|reason| !reason.is_empty()) {
+        timing["reason"] = json!(reason);
     }
 }
 
