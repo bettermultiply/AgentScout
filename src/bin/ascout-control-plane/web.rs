@@ -1,7 +1,7 @@
 use super::{config, driver, execution, foreground, ui};
 use ascout::control_plane::{
     coordination::{execution as coordinator, resume::EndedRun, session},
-    gateway::ui::{Assets, CreateRunRequest, Request, RequestError, RunHost},
+    gateway::ui::{Assets, CreateRunRequest, LoopbackAddress, Request, RequestError, RunHost},
     history::{HistoryError, HistoryRunsResponse, HistoryStore},
     ledger::Ledger,
     observation::StateEventSet,
@@ -36,6 +36,7 @@ pub struct WebLaunchTemplate {
     pub default_model: Option<String>,
     pub default_thinking: Option<String>,
     pub explicit_models: Option<PathBuf>,
+    pub log_path: PathBuf,
     pub system_log: SystemLog,
     pub adapter_override: Option<PathBuf>,
 }
@@ -120,11 +121,16 @@ impl WebRunManager {
                     template.adapter_override.as_deref(),
                 );
                 if let Err(error) = result {
+                    let detail = error.to_string().replace(['\r', '\n'], " ");
                     let _ = template.system_log.write(
                         "ERROR",
                         "web-run",
                         Some(&worker_run_id),
-                        &error.to_string(),
+                        &detail,
+                    );
+                    eprintln!(
+                        "Web run {worker_run_id} failed: {detail}. See {} for details.",
+                        template.log_path.display(),
                     );
                 }
                 live_map.lock().unwrap().remove(&worker_run_id);
@@ -460,7 +466,7 @@ impl RunHost for WebRunManager {
 }
 
 pub fn run(
-    address: &str,
+    address: LoopbackAddress,
     template: WebLaunchTemplate,
     initial_run_id: String,
     initial_lock: fs::File,
@@ -491,9 +497,25 @@ pub fn run(
     }
 
     let initial_driver = manager.template.default_driver.clone();
-    if let Err(error) = manager.spawn_run(initial_run_id, initial_lock, initial_prepared, initial_driver) {
+    if let Err(error) = manager.spawn_run(
+        initial_run_id.clone(),
+        initial_lock,
+        initial_prepared,
+        initial_driver,
+    ) {
+        let detail = error.message();
+        let _ = manager.template.system_log.write(
+            "ERROR",
+            "web-run",
+            Some(&initial_run_id),
+            detail,
+        );
         let _ = server.stop();
-        return Err(error.message().to_owned().into());
+        return Err(format!(
+            "Web run {initial_run_id} failed to start: {detail}. See {} for details.",
+            manager.template.log_path.display(),
+        )
+        .into());
     }
 
     while !manager.should_exit() {

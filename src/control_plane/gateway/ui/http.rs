@@ -2,7 +2,8 @@ use super::{Assets, CreateRunRequest, Request, RequestError, RunHost};
 use crate::control_plane::history::{HistoryError, HistoryStore};
 use crate::control_plane::ui_projection::UiProjection;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
@@ -38,21 +39,34 @@ impl Drop for Server {
     }
 }
 
+pub struct LoopbackAddress(SocketAddr);
+
+impl FromStr for LoopbackAddress {
+    type Err = io::Error;
+
+    fn from_str(value: &str) -> io::Result<Self> {
+        let address: SocketAddr = value.parse().map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Invalid Browser UI address {value:?}: {error}"),
+            )
+        })?;
+        if !address.ip().is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Browser UI must bind a loopback address",
+            ));
+        }
+        Ok(Self(address))
+    }
+}
+
 pub fn start<H: RunHost + Clone + 'static>(
-    address: &str,
+    address: LoopbackAddress,
     host: H,
     assets: Assets,
 ) -> io::Result<Server> {
-    let address: std::net::SocketAddr = address
-        .parse()
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    if !address.ip().is_loopback() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Browser UI must bind a loopback address",
-        ));
-    }
-    let listener = bind_loopback(address)?;
+    let listener = bind_loopback(address.0)?;
     listener.set_nonblocking(true)?;
     let address = listener.local_addr()?;
     eprintln!("AScout browser UI: http://{address}");
@@ -236,7 +250,13 @@ fn serve<H: RunHost>(
     }
 
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/") | ("GET", "/index.html") | ("GET", "/map") => reply(
+        ("HEAD", "/" | "/index.html") => reply_headers(
+            stream,
+            "200 OK",
+            "text/html; charset=utf-8",
+            assets.index_html.len(),
+        ),
+        ("GET", "/" | "/index.html" | "/map") => reply(
             stream,
             "200 OK",
             "text/html; charset=utf-8",
@@ -587,10 +607,13 @@ fn decode_segment(value: &str) -> Option<String> {
 }
 
 fn reply(stream: &mut TcpStream, status: &str, kind: &str, body: &[u8]) -> io::Result<()> {
+    reply_headers(stream, status, kind, body.len())?;
+    stream.write_all(body)
+}
+
+fn reply_headers(stream: &mut TcpStream, status: &str, kind: &str, length: usize) -> io::Result<()> {
     write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; object-src 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n",
-        body.len()
-    )?;
-    stream.write_all(body)
+        "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; object-src 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n"
+    )
 }

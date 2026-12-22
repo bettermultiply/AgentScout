@@ -71,6 +71,19 @@ pub fn run(config: &config::Config) -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    let bpf_lsm = std::fs::read_to_string("/sys/kernel/security/lsm")
+        .is_ok_and(|lsms| lsms.trim().split(',').any(|lsm| lsm == "bpf"));
+    check(
+        bpf_lsm,
+        true,
+        "BPF LSM",
+        if bpf_lsm {
+            "enabled by the kernel"
+        } else {
+            "not enabled or could not be verified; without BPF LSM, real-time filesystem write interception is degraded, but basic isolation remains available"
+        },
+    );
+
     // 4. Runtime endpoint reachability
     let endpoint = env::var("ASCOUT_RUNTIME_ENDPOINT")
         .ok()
