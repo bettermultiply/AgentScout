@@ -85,11 +85,14 @@ fn run(
     unique_files: usize,
     branches: usize,
 ) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let root = ScratchDir::new("/var/tmp", "ascout-read-storm-")?;
+    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o755))?;
     let state = root.path().join("state");
     let workspace = root.path().join("workspace");
     fs::create_dir(&state)?;
     fs::create_dir(&workspace)?;
+    fs::set_permissions(&workspace, fs::Permissions::from_mode(0o777))?;
     seed_workspace(scenario, &workspace, unique_files)?;
 
     let mut config = FilesystemConfig::new(state);
@@ -179,6 +182,7 @@ fn run(
         let _ = backend.terminate(&ctx);
         let _ = backend.cleanup(&ctx);
     }
+    drop(backend);
     let cleanup = root.close();
     result?;
     cleanup.map_err(Into::into)
