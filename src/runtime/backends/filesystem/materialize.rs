@@ -16,6 +16,50 @@ const WITHIN_MOUNT: ResolveFlags = ResolveFlags::NO_SYMLINKS.union(ResolveFlags:
 
 type Timestamp = (i64, i64);
 
+// Temporary measurement branch: durations from different worker threads overlap.
+use std::cell::RefCell;
+use std::time::Instant;
+
+thread_local! {
+    static MEASURE: RefCell<BTreeMap<&'static str, (u64, u64, u128)>> = RefCell::default();
+}
+
+fn sample(phase: &'static str, count: u64, bytes: u64, nanos: u128) {
+    MEASURE.with(|data| {
+        let mut data = data.borrow_mut();
+        let entry = data.entry(phase).or_default();
+        entry.0 += count;
+        entry.1 += bytes;
+        entry.2 += nanos;
+    });
+}
+
+struct Timer(&'static str, Instant);
+
+impl Timer {
+    fn start(phase: &'static str) -> Self {
+        Self(phase, Instant::now())
+    }
+}
+
+impl Drop for Timer {
+    fn drop(&mut self) {
+        sample(self.0, 1, 0, self.1.elapsed().as_nanos());
+    }
+}
+
+fn report(label: &str) {
+    let data = MEASURE.with(|data| std::mem::take(&mut *data.borrow_mut()));
+    let values = data
+        .into_iter()
+        .map(|(phase, (count, bytes, nanos))| {
+            format!("{phase}={:.3}ms/{count}/{bytes}", nanos as f64 / 1e6)
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    eprintln!("perf {label} {values}");
+}
+
 pub(super) fn generation_start() -> Result<Timestamp, BackendError> {
     fn now() -> Result<Timestamp, BackendError> {
         let mut time = libc::timespec {
@@ -42,6 +86,7 @@ impl FilesystemBackend {
         id: &str,
         resolution: MaterializationResolution,
     ) -> Result<FilesystemResult, BackendError> {
+        let total = Timer::start("authority_total");
         let _writeback = self.writeback.lock().map_err(error)?;
         let environment = {
             let mut state = self.lock()?;
@@ -75,12 +120,15 @@ impl FilesystemBackend {
         next.writeback_pending = false;
         next.parent_snapshot_id = None;
         next.marks.clear();
+        let prepare = Timer::start("next_generation");
         let prepared = (|| {
             for mount in next.mounts.values_mut() {
                 mount.lower.clear();
                 let volume = next.root.join(&mount.layer_key);
                 fs::create_dir_all(volume.parent().unwrap()).map_err(error)?;
+                let create = Timer::start("btrfs_create");
                 self.btrfs_create(&volume)?;
+                drop(create);
                 mount.upper = volume.join("upper");
                 mount.work = volume.join("work");
                 let host = fs::metadata(&mount.target).map_err(error)?;
@@ -94,6 +142,8 @@ impl FilesystemBackend {
             let _ = self.retire_path(&next.root);
             return Err(failure);
         }
+        drop(prepare);
+        let gc = Timer::start("gc_retire");
         let mut state = self.lock()?;
         self.retain_retired_root(&mut state, &environment.root)?;
         state.environments.insert(next.id.clone(), next);
@@ -105,6 +155,9 @@ impl FilesystemBackend {
         } else if !referenced && let Err(failure) = self.retire_path(&environment.root) {
             eprintln!("filesystem: retained old generation: {failure}");
         }
+        drop(gc);
+        drop(total);
+        report("authority");
         result.confirmation.published = resolution != MaterializationResolution::Discard;
         result.materialization_discarded = resolution == MaterializationResolution::Discard;
         Ok(result)
@@ -116,6 +169,7 @@ impl FilesystemBackend {
         views: &Path,
         resolution: MaterializationResolution,
     ) -> Result<Vec<MaterializationConflict>, BackendError> {
+        let total = Timer::start("writeback_total");
         sys_mount::enter_mount_ns().map_err(error)?;
         let mut plans = Vec::new();
         let mut conflicts = Vec::new();
@@ -123,7 +177,10 @@ impl FilesystemBackend {
             let lowers = self.launch_lowers(mount);
             let mut layers = lowers.iter().skip(1).chain(std::iter::once(&mount.upper));
             let mut delta = BTreeMap::new();
+            let scan = Timer::start("scan_layer");
             layers.try_for_each(|layer| scan_layer(layer, Path::new("."), &mut delta))?;
+            drop(scan);
+            sample("delta_entries", delta.len() as u64, 0, 0);
             let upper = fs::metadata(&mount.upper).map_err(error)?;
             if (upper.mode(), upper.uid(), upper.gid()) != mount.root_permissions {
                 delta.insert(PathBuf::from("."), Selection::default());
@@ -131,6 +188,7 @@ impl FilesystemBackend {
             if delta.is_empty() {
                 continue;
             }
+            let view = Timer::start("mount_view");
             let target = views.join(index.to_string());
             fs::create_dir(&target).map_err(error)?;
             let lower_fds = std::iter::once(&mount.upper)
@@ -150,6 +208,8 @@ impl FilesystemBackend {
                 directories: Mutex::default(),
                 links: Mutex::default(),
             };
+            drop(view);
+            let select = Timer::start("select");
             for (path, mut selection) in delta {
                 if let Some(source) = selection.redirect {
                     // The origin identifies the redirect source's lower inode.
@@ -162,7 +222,22 @@ impl FilesystemBackend {
                 }
                 plan.select(&path, selection.subtree, selection.origin)?;
             }
+            drop(select);
+            sample(
+                "plan_entries",
+                plan.entries.len() as u64,
+                plan.entries
+                    .values()
+                    .filter_map(|entry| entry.desired.as_ref())
+                    .filter(|info| kind(info) == FileType::RegularFile)
+                    .map(|info| info.st_size as u64)
+                    .sum(),
+                0,
+            );
+            let check = Timer::start("check");
             plan.check()?;
+            drop(check);
+            sample("conflicts", plan.conflicts.len() as u64, 0, 0);
             conflicts.extend(plan.conflicts.iter().map(|(path, (reason, overwritable))| {
                 MaterializationConflict {
                     path: plan.target.join(path).display().to_string(),
@@ -185,6 +260,8 @@ impl FilesystemBackend {
             }
             plan.apply()?;
         }
+        drop(total);
+        report("writeback");
         Ok(Vec::new())
     }
 }
@@ -478,7 +555,10 @@ impl Plan {
                 continue;
             };
             Self::observe_redirect(&self.root, source, info, &mut redirect.observed)?;
-            if redirect.observed.iter().any(|(_, info)| ctime(info) >= self.t0)
+            if redirect
+                .observed
+                .iter()
+                .any(|(_, info)| ctime(info) >= self.t0)
                 && self
                     .conflicts
                     .get(source)
@@ -539,6 +619,7 @@ impl Plan {
     }
 
     fn apply(mut self) -> Result<(), BackendError> {
+        let verify = Timer::start("verify_and_pin");
         let mut ordered: Vec<_> = self.entries.keys().cloned().collect();
         ordered.sort_by_key(|path| path.components().count());
         // Fail closed on late changes before structural mutations start. Mutating
@@ -571,6 +652,8 @@ impl Plan {
                 self.verify(path, Some(info))?;
             }
         }
+        drop(verify);
+        let mkdirs = Timer::start("mkdirs");
         for path in &ordered {
             let entry = &self.entries[path];
             if entry.desired.as_ref().is_some_and(is_dir)
@@ -592,6 +675,8 @@ impl Plan {
                 self.entries.get_mut(path).unwrap().observed = observed;
             }
         }
+        drop(mkdirs);
+        let preparation = Timer::start("apply_prepare");
         // A directory changing type must be removed bottom-up before its replacement.
         // Ordinary whiteouts wait until all redirect readers have finished.
         let mut removed = BTreeSet::new();
@@ -634,14 +719,21 @@ impl Plan {
             .min(16)
             .min(work.len());
         let work = Mutex::new(work.into_iter());
+        drop(preparation);
+        let parallel = Timer::start("parallel_write");
+        let active = std::sync::atomic::AtomicUsize::new(0);
+        let peak = std::sync::atomic::AtomicUsize::new(0);
+        use std::sync::atomic::Ordering::Relaxed;
         thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
                 .map(|_| {
                     scope.spawn(|| {
+                        let worker = Timer::start("worker_total");
                         loop {
                             let Some(group) = work.lock().map_err(error)?.next() else {
                                 break;
                             };
+                            peak.fetch_max(active.fetch_add(1, Relaxed) + 1, Relaxed);
                             let first = group[0];
                             let entry = &self.entries[first];
                             if !entry.identical {
@@ -650,7 +742,10 @@ impl Plan {
                             for path in &group[1..] {
                                 self.link(first, path, &self.entries[*path])?;
                             }
+                            active.fetch_sub(1, Relaxed);
                         }
+                        drop(worker);
+                        report("worker");
                         Ok::<_, BackendError>(())
                     })
                 })
@@ -667,6 +762,12 @@ impl Plan {
             }
             result
         })?;
+        drop(parallel);
+        eprintln!(
+            "perf concurrency workers={workers} peak_active_groups={}",
+            peak.load(Relaxed)
+        );
+        let _finish = Timer::start("dir_attrs_and_delete");
         // Directory attributes can still come from the redirect's lower tree.
         // Keep source whiteouts and their ancestors until those reads finish.
         let mut source_whiteouts = Vec::new();
@@ -765,7 +866,10 @@ impl Plan {
     ) -> Result<T, BackendError> {
         // File data copies run in parallel. Serialize the short pathname changes so
         // the expected parent ctime accounts for our own mkdir, unlink and rename.
+        let wait = Timer::start("commit_wait");
         let mut directories = self.directories.lock().map_err(error)?;
+        drop(wait);
+        let hold = Timer::start("commit_hold");
         let dir = self.target_parent(path)?;
         let parent = parent_path(path);
         let now = at::fstat(&dir).map_err(error)?;
@@ -797,6 +901,8 @@ impl Plan {
             self.record_inode(observed, at::fstat(pinned).map_err(error)?)?;
         }
         directories.insert(parent.to_owned(), at::fstat(&dir).map_err(error)?);
+        drop(directories);
+        drop(hold);
         Ok(value)
     }
 
@@ -1042,6 +1148,7 @@ fn identical_directory(
     path: &Path,
     entry: &Entry,
 ) -> Result<bool, BackendError> {
+    let _elapsed = Timer::start("identical_directory");
     let (Some(old), Some(new)) = (&entry.observed, &entry.desired) else {
         return Ok(false);
     };
@@ -1067,6 +1174,7 @@ fn identical_contents(
     path: &Path,
     entry: &Entry,
 ) -> Result<bool, BackendError> {
+    let _elapsed = Timer::start("identical_contents");
     let (Some(old), Some(new)) = (&entry.observed, &entry.desired) else {
         return Ok(false);
     };
@@ -1087,11 +1195,15 @@ fn identical_contents(
         FileType::RegularFile if old.st_size == new.st_size => {
             let mut old = BufReader::new(read_file(root, path)?);
             let mut new = BufReader::new(read_file(authority, path)?);
+            let _elapsed = Timer::start("compare_regular");
+            let mut bytes = 0;
             loop {
                 let left = old.fill_buf().map_err(error)?;
                 let right = new.fill_buf().map_err(error)?;
+                bytes += (left.len() + right.len()) as u64;
                 let count = left.len().min(right.len());
                 if count == 0 || left[..count] != right[..count] {
+                    sample("compare_bytes", 1, bytes, 0);
                     return Ok(left == right);
                 }
                 old.consume(count);
@@ -1103,12 +1215,15 @@ fn identical_contents(
 }
 
 fn copy_data(input: &mut fs::File, output: &mut fs::File) -> io::Result<()> {
+    let _elapsed = Timer::start("copy_data");
     loop {
         match at::copy_file_range(&*input, None, &*output, None, 16 * 1024 * 1024) {
             Ok(0) => return Ok(()),
-            Ok(_) | Err(Errno::INTR) => (),
+            Ok(n) => sample("copy_file_range", 1, n as u64, 0),
+            Err(Errno::INTR) => (),
             Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-                io::copy(input, output)?;
+                let n = io::copy(input, output)?;
+                sample("io_copy", 1, n, 0);
                 return Ok(());
             }
             Err(failure) => return Err(failure.into()),
@@ -1119,6 +1234,7 @@ fn copy_data(input: &mut fs::File, output: &mut fs::File) -> io::Result<()> {
 fn file_attributes(
     fd: &impl std::os::fd::AsFd,
 ) -> Result<BTreeMap<OsString, Vec<u8>>, BackendError> {
+    let _elapsed = Timer::start("read_xattrs");
     let mut names = vec![0; at::flistxattr_query(fd).map_err(error)?];
     let length = at::flistxattr(fd, names.as_mut_slice()).map_err(error)?;
     let mut attributes = BTreeMap::new();
@@ -1135,6 +1251,12 @@ fn file_attributes(
         value.truncate(length);
         attributes.insert(name.to_owned(), value);
     }
+    sample(
+        "xattr_bytes",
+        1,
+        attributes.values().map(|value| value.len() as u64).sum(),
+        0,
+    );
     Ok(attributes)
 }
 
@@ -1143,6 +1265,7 @@ fn copy_attributes(
     output: &fs::File,
     info: &Stat,
 ) -> Result<(), BackendError> {
+    let _elapsed = Timer::start("copy_attributes");
     at::fchown(
         output,
         Some(Uid::from_raw(info.st_uid)),
