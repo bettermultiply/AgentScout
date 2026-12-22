@@ -1107,8 +1107,12 @@ fn copy_data(input: &mut fs::File, output: &mut fs::File) -> io::Result<()> {
         match at::copy_file_range(&*input, None, &*output, None, 16 * 1024 * 1024) {
             Ok(0) => return Ok(()),
             Ok(_) | Err(Errno::INTR) => (),
-            Err(Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
-                io::copy(input, output)?;
+            Err(failure @ (Errno::XDEV | Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP)) => {
+                let copied = io::copy(input, output)?;
+                if failure == Errno::XDEV && copied >= 256 * 1024 {
+                    // The pinned redirect handle, if any, is only read once per path.
+                    let _ = at::fadvise(&*input, 0, None, at::Advice::DontNeed);
+                }
                 return Ok(());
             }
             Err(failure) => return Err(failure.into()),
