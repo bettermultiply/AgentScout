@@ -1,6 +1,7 @@
 import { create } from 'zustand'
 import {
   createRun,
+  fetchPolicies,
   fetchRuns,
   fetchRunStateEventSet,
   runEventStreamUrl,
@@ -67,6 +68,11 @@ interface AppStore {
   historyLoading: boolean
   historyError: string | null
   runs: HistoryRunSummary[]
+  policies: string[]
+  defaultPolicy: string
+  policiesLoading: boolean
+  policiesError: string | null
+  fetchPolicies: () => Promise<void>
   creatingRun: boolean
   setHistoryOpen: (open: boolean) => void
   refreshRuns: () => Promise<void>
@@ -497,6 +503,24 @@ export const useAppStore = create<AppStore>((set, get) => {
       } catch (error) {
         if (currentGeneration !== generation) return
         set({ connection: 'error', error: errorText(error) })
+      }
+    },
+
+    policies: [],
+    defaultPolicy: '',
+    policiesLoading: false,
+    policiesError: null,
+    async fetchPolicies() {
+      set({ policiesLoading: true, policiesError: null })
+      try {
+        const response = await fetchPolicies()
+        set({
+          policies: response.policies,
+          defaultPolicy: response.default_policy,
+          policiesLoading: false,
+        })
+      } catch (error) {
+        set({ policiesLoading: false, policiesError: errorText(error) })
       }
     },
 

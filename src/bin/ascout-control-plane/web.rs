@@ -1,7 +1,9 @@
 use super::{config, driver, execution, foreground, ui};
 use ascout::control_plane::{
     coordination::{execution as coordinator, resume::EndedRun, session},
-    gateway::ui::{Assets, CreateRunRequest, LoopbackAddress, Request, RequestError, RunHost},
+    gateway::ui::{
+        Assets, CreateRunRequest, LoopbackAddress, PoliciesResponse, Request, RequestError, RunHost,
+    },
     history::{HistoryError, HistoryRunsResponse, HistoryStore},
     ledger::Ledger,
     observation::StateEventSet,
@@ -27,6 +29,7 @@ use std::{
 pub struct WebLaunchTemplate {
     pub runs_dir: PathBuf,
     pub policy_dir: PathBuf,
+    pub default_policy: String,
     pub default_policy_path: PathBuf,
     pub default_driver: driver::ResolvedDriver,
     pub driver_context: driver::DriverContext,
@@ -177,13 +180,6 @@ impl WebRunManager {
                 workspace_raw.display()
             ))
         })?;
-        if run_dir.starts_with(&workspace) {
-            return Err(RequestError::BadRequest(format!(
-                "Workspace {} contains the run directory {}",
-                workspace.display(),
-                run_dir.display()
-            )));
-        }
         let saved_policy = PolicyRecord::read(&run_dir)
             .map_err(|error| RequestError::Unavailable(error.to_string()))?;
         let policy_path = saved_policy
@@ -226,6 +222,12 @@ impl WebRunManager {
 }
 
 impl RunHost for WebRunManager {
+    fn list_policies(&self) -> Result<PoliciesResponse, HistoryError> {
+        Ok(PoliciesResponse {
+            default_policy: self.template.default_policy.clone(),
+            policies: config::list_policies(&self.template.policy_dir)?,
+        })
+    }
 
     fn list_runs(&self) -> Result<HistoryRunsResponse, HistoryError> {
         let mut response = self.history.list_runs()?;
@@ -314,14 +316,6 @@ impl RunHost for WebRunManager {
             .to_owned();
         let run_dir = fs::canonicalize(&directory)
             .map_err(|error| RequestError::Unavailable(error.to_string()))?;
-        if run_dir.starts_with(&workspace) {
-            let _ = fs::remove_dir_all(&run_dir);
-            return Err(RequestError::BadRequest(format!(
-                "Workspace {} contains the run directory {}",
-                workspace.display(),
-                run_dir.display()
-            )));
-        }
         let run_lock = foreground::lock_run(&run_id, &run_dir)
             .map_err(|error| RequestError::Conflict(error.to_string()))?;
         let resolved_driver = self.template.default_driver.clone();

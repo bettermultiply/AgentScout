@@ -278,6 +278,7 @@ fn serve<H: RunHost>(
             reply(stream, "200 OK", "text/css; charset=utf-8", assets.app_css)
         }
         ("GET", "/favicon.svg") => reply(stream, "200 OK", "image/svg+xml", assets.favicon_svg),
+        ("GET", "/api/policies") => reply_json_result(stream, run_host.list_policies()),
         ("GET", "/api/runs") => reply_json_result(stream, run_host.list_runs()),
         ("POST", "/api/runs") => serve_create_run(stream, run_host, http_host, req),
         ("POST", "/api/shutdown") => serve_shutdown_server(stream, run_host, http_host, req),

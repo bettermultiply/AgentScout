@@ -639,7 +639,30 @@ select, input {
   color: var(--muted);
 }
 
-.popover-field input {
+.new-run-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.new-run-form-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.new-run-form-title {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-muted-readable);
+}
+
+.popover-field input,
+.new-run-form select {
   width: 100%;
   font-size: 12px;
   padding: 6px 9px;

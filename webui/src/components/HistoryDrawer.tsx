@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Plus, RefreshCw } from 'lucide-react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { Plus, RefreshCw, X } from 'lucide-react'
 import { shortId } from '../format'
 import { useAppStore } from '../store'
 import type { HistoryRunSummary } from '../types'
@@ -44,7 +44,22 @@ export function HistoryDrawer() {
   const selectRun = useAppStore((store) => store.selectRun)
   const createNewRun = useAppStore((store) => store.createNewRun)
 
+  const policies = useAppStore((store) => store.policies)
+  const defaultPolicy = useAppStore((store) => store.defaultPolicy)
+  const policiesLoading = useAppStore((store) => store.policiesLoading)
+  const policiesError = useAppStore((store) => store.policiesError)
+  const fetchPolicies = useAppStore((store) => store.fetchPolicies)
+  const creationError = useAppStore((store) => store.error)
+  const [newRunOpen, setNewRunOpen] = useState(false)
+  const [policy, setPolicy] = useState('')
+  const [workspace, setWorkspace] = useState('')
   const [query, setQuery] = useState('')
+  const formRef = useRef<HTMLFormElement>(null)
+  const toggleRef = useRef<HTMLButtonElement>(null)
+
+  useEffect(() => {
+    if (newRunOpen) setPolicy(defaultPolicy)
+  }, [defaultPolicy, newRunOpen])
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -70,6 +85,18 @@ export function HistoryDrawer() {
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [setHistoryOpen])
+
+  useEffect(() => {
+    if (!newRunOpen) return
+    const onPointerDown = (event: MouseEvent) => {
+      const target = event.target as Node
+      if (formRef.current && formRef.current.contains(target)) return
+      if (toggleRef.current && toggleRef.current.contains(target)) return
+      setNewRunOpen(false)
+    }
+    document.addEventListener('mousedown', onPointerDown)
+    return () => document.removeEventListener('mousedown', onPointerDown)
+  }, [newRunOpen])
 
   const filtered = useMemo(() => {
     const trimmed = query.trim().toLowerCase()
@@ -97,7 +124,13 @@ export function HistoryDrawer() {
             type="button"
             className="runs-icon-btn"
             disabled={creatingRun}
-            onClick={() => void createNewRun()}
+            ref={toggleRef}
+            onClick={() => {
+              setNewRunOpen(!newRunOpen)
+              if (!newRunOpen) void fetchPolicies()
+            }}
+            aria-expanded={newRunOpen}
+            aria-controls="new-run-form"
             aria-label="新建会话"
             title="新建会话"
           >
@@ -115,6 +148,68 @@ export function HistoryDrawer() {
           </button>
         </div>
       </header>
+
+      {newRunOpen ? (
+        <form
+          id="new-run-form"
+          className="new-run-form"
+          ref={formRef}
+          onSubmit={(event) => {
+            event.preventDefault()
+            void createNewRun({ policy, workspace: workspace.trim() || undefined }).then(() => {
+              if (!useAppStore.getState().error) setNewRunOpen(false)
+            })
+          }}
+        >
+          <div className="new-run-form-header">
+            <span className="new-run-form-title">新建会话</span>
+            <button
+              type="button"
+              className="runs-icon-btn"
+              onClick={() => setNewRunOpen(false)}
+              aria-label="取消"
+              title="取消"
+            >
+              <X size={13} />
+            </button>
+          </div>
+          <label className="popover-field">
+            <span>Policy</span>
+            <select
+              value={policy}
+              onChange={(event) => setPolicy(event.target.value)}
+              disabled={policiesLoading || creatingRun}
+              required
+            >
+              <option value="" disabled>{policiesLoading ? '加载中…' : '选择 Policy'}</option>
+              {policies.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>
+          </label>
+          <label className="popover-field">
+            <span>Workspace（可选）</span>
+            <input
+              value={workspace}
+              onChange={(event) => setWorkspace(event.target.value)}
+              placeholder="默认工作目录"
+              disabled={creatingRun}
+            />
+          </label>
+          {policiesError ? (
+            <div className="popover-hint" role="alert">
+              {policiesError}
+              <button type="button" className="micro-btn" onClick={() => void fetchPolicies()}>重试</button>
+            </div>
+          ) : null}
+          {creationError ? <div className="popover-hint" role="alert">{creationError}</div> : null}
+          <button
+            type="submit"
+            className="popover-primary-btn"
+            disabled={creatingRun || policiesLoading || !!policiesError || !policies.includes(policy)}
+          >
+            {creatingRun ? '创建中…' : '创建'}
+          </button>
+        </form>
+      ) : null}
 
       {runs.length > 4 ? (
         <div className="runs-search">

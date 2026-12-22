@@ -498,6 +498,11 @@ export function ChatPane() {
               {settingsOpen ? (
                 <div className="settings-popover" role="dialog" aria-label="模型与运行设置">
                   <div className="popover-section">
+                    <div className="popover-current">
+                      Policy：<code>{activeRunSummary?.policy_name ?? '未知'}</code>
+                    </div>
+                  </div>
+                  <div className="popover-section">
                     {activeModel ? (
                       <div className="popover-current">
                         当前：<code>{activeModel}</code>

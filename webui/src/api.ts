@@ -1,6 +1,7 @@
 import type {
   Conversation,
   CreateRunPayload,
+  PoliciesResponse,
   HistoryRunsResponse,
   Request,
   StateEventSet,
@@ -9,6 +10,14 @@ import type {
 async function readError(response: Response): Promise<string> {
   const text = (await response.text()).trim()
   return text || `HTTP ${response.status}`
+}
+
+export async function fetchPolicies(): Promise<PoliciesResponse> {
+  const response = await fetch('/api/policies', {
+    headers: { Accept: 'application/json' },
+  })
+  if (!response.ok) throw new Error(`读取 Policy 列表失败：${await readError(response)}`)
+  return (await response.json()) as PoliciesResponse
 }
 
 export async function fetchRuns(): Promise<HistoryRunsResponse> {

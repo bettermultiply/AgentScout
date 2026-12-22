@@ -378,6 +378,11 @@ interface HistoryTaskSummary {
   miss_count: number
 }
 
+export interface PoliciesResponse {
+  default_policy: string
+  policies: string[]
+}
+
 export interface HistoryRunSummary {
   run_id: string
   is_current: boolean

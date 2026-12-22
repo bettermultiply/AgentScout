@@ -272,6 +272,40 @@ pub fn validate_policy_selector(value: &str) -> Result<(), Box<dyn std::error::E
     }
 }
 
+pub fn list_policies(policy_dir: &Path) -> io::Result<Vec<String>> {
+    let mut policies = Vec::new();
+    for group in fs::read_dir(policy_dir)? {
+        let group = group?;
+        let Some(group_name) = group.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name(&group_name).is_err() || !group.path().is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(group.path())? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("yaml") {
+                continue;
+            }
+            let Some(variant) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name(variant).is_err() {
+                continue;
+            }
+            policies.push(if variant == "policy" {
+                group_name.clone()
+            } else {
+                format!("{group_name}/{variant}")
+            });
+        }
+    }
+    policies.sort();
+    policies.dedup();
+    Ok(policies)
+}
+
 pub fn resolve_policy_path(
     policy_dir: &Path,
     selected: &str,
