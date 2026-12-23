@@ -135,6 +135,36 @@ class Batch:
     checks_first_in_chain: bool = True
 
 
+def _verification_prefix(words):
+    environment = []
+    i = 0
+    while i < len(words):
+        word = words[i]
+        i += 1
+        if word == 'env':
+            while i < len(words):
+                option = words[i]
+                if option == '-u' and i + 1 < len(words):
+                    variable = words[i + 1]
+                    i += 2
+                elif option.startswith('--unset='):
+                    variable = option.removeprefix('--unset=')
+                    i += 1
+                else:
+                    break
+                # Unsetting HOME can change which user config or toolchain is found.
+                if variable == 'HOME' or variable not in VERIFICATION_SPEC.environment_noise:
+                    return [], ()
+        elif word in ('command', '--'):
+            continue
+        elif re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', word):
+            if word.partition('=')[0] not in VERIFICATION_SPEC.environment_noise:
+                environment.append(word)
+        else:
+            return words[i - 1:], environment
+    return [], environment
+
+
 def _unwrap_timeout(words):
     if not words or words[0].rsplit('/', 1)[-1] != 'timeout':
         return words
@@ -338,13 +368,7 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
         return []
     if directories is not None:
         directories.extend(local_dirs)
-    while words:
-        if words[0] in ('env', 'command', '--'):
-            words.pop(0)
-            continue
-        if not re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]):
-            break
-        words.pop(0)
+    words, _ = _verification_prefix(words)
     words = _unwrap_timeout(words)
     if (len(words) >= 4 and re.fullmatch(r'python(?:[23](?:\.\d+)?)?', words[0].rsplit('/', 1)[-1])
             and words[1] == '-B' and words[2] == '-m'):
@@ -577,16 +601,7 @@ def _signature(command, directories=None, *, cwd=()):
         first = shlex.split(prefix, comments=True)
     except ValueError:
         return None
-    environment = []
-    index = 0
-    for word in first:
-        if word not in ('env', 'command', '--'):
-            if not re.match(r'[A-Za-z_]\w*=', word):
-                break
-            if word.partition('=')[0] not in VERIFICATION_SPEC.environment_noise:
-                environment.append(word)
-        index += 1
-    argv = first[index:]
+    argv, environment = _verification_prefix(first)
     if argv and re.fullmatch(_PYTHON, argv[0]) and argv[1:3] == ['-B', '-c']:
         del argv[1]
     if argv and re.fullmatch(_PYTHON, argv[0]) and argv[1:2] == ['-c']:
@@ -853,6 +868,13 @@ def is_verification_command(command):
 
 
 
+def is_non_mutating_verification(command):
+    """Recognize checks without explicit setup writes or output files."""
+    batch = _command(command)
+    return bool(batch and batch.checks and not batch.has_scratch_setup
+                and not any(token['operator'] == '>' for token in shell._shell_tokens(command)))
+
+
 def verification_ran_all_commands(command, succeeded):
     batch = _command(command)
     return bool(batch and batch.checks and (not batch.short_circuits
@@ -1012,14 +1034,7 @@ def _stage_words(stage):
         words = shlex.split(stage, comments=True)
     except ValueError:
         return []
-    while words:
-        if words[0] in ('env', 'command', '--'):
-            words.pop(0)
-            continue
-        if re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', words[0]):
-            words.pop(0)
-            continue
-        break
+    words, _ = _verification_prefix(words)
     return _unwrap_timeout(words)
 
 
@@ -1097,6 +1112,18 @@ def covers_verification(previous: str, command: str, workspace: str | None = Non
         return False
     _, remaining = _cover_checks(candidate.checks, required.checks, workspace)
     return not remaining
+
+
+def covers_verification_statement(previous: str, command: str, workspace: str | None = None) -> bool:
+    """Does the candidate cover a full check within a compound command?"""
+    if len(top_level_statements(command) or ()) < 2:
+        return False
+    candidate, required = _command(previous), _command(command)
+    if not (candidate and required):
+        return False
+    # Use the parsed checks so a preceding `cd` still applies to each statement.
+    return any(not _cover_checks(candidate.checks, [check], workspace)[1]
+               for check in required.checks)
 
 
 def contains_verification(source: str) -> bool:

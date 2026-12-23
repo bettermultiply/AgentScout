@@ -106,6 +106,8 @@ def test_ahead_match(
     candidate_results: Sequence[ap.ToolRecord],
     action_freshness: ap.ActionFreshness,
     workspace: str,
+    history: ap.History,
+    authority_observations: Sequence[ap.ToolRecord],
 ) -> ap.Match:
     return test_ahead.match(
         authority,
@@ -114,6 +116,8 @@ def test_ahead_match(
         candidate_results,
         action_freshness,
         workspace,
+        history,
+        authority_observations,
     )
 
 
