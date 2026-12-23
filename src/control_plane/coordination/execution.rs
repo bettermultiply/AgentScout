@@ -726,7 +726,7 @@ impl<'a> Task<'a, '_> {
         for (id, operation) in operations {
             let at_ms = now_ms();
             let evidence = self.execution.policy_evidence.as_ref()
-                .and_then(|writer| writer.capture(self.tree, &operation, id, at_ms));
+                .and_then(|writer| writer.capture(self.tree, &operation, capabilities, id, at_ms));
             let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 SpeculationCoordinator::prepare(self.tree, policy, capabilities, &operation, at_ms)
             }))
@@ -744,7 +744,7 @@ impl<'a> Task<'a, '_> {
                 let span = tracing::info_span!(target: "ascout_otel", "ascout.control.operation");
                 telemetry::parent(&span, telemetry::current());
                 let _entered = span.enter();
-                if evidence.as_ref().is_some_and(Capture::has_scene) {
+                if evidence.as_ref().is_some_and(Capture::trace_enabled) {
                     *coordinator.settlement_trace.borrow_mut() = Some(SettlementTrace::default());
                 }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -925,14 +925,9 @@ impl<'a> Task<'a, '_> {
                     self.record(timing)?;
                 }
                 let actions = self.tree.complete_work(id, result)?;
-                if (actions.settlement_applied || actions.settlement_partial)
-                    && let (Some(writer), Some(evidence)) = (&mut self.execution.policy_evidence, evidence)
-                {
-                    let CompletedEvidence(capture, mut trace) = *evidence;
-                    if actions.settlement_partial {
-                        trace.stage("settlement_not_fully_applied", json!("candidate eligibility or available assets changed before application"));
-                    }
-                    writer.record(capture, trace, self.tree);
+                if let (Some(writer), Some(evidence)) = (&mut self.execution.policy_evidence, evidence) {
+                    let CompletedEvidence(capture, trace) = *evidence;
+                    writer.record_applied(capture, trace, self.tree, &actions);
                 }
                 actions
             }

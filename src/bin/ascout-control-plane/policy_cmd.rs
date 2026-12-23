@@ -5,7 +5,7 @@ use std::{
 };
 
 use ascout::control_plane::{
-    coordination::policy_eval,
+    coordination::policy_eval::{self, DecisionFilter},
     policy::{CompiledPolicy, Decision, PolicyEngine},
 };
 use serde_json::Value;
@@ -14,8 +14,9 @@ const HELP: &str = "\
 Usage:
   ascout policy compile <policy.yaml> <artifact.json>
   ascout policy evaluate <artifact.json|policy.yaml> <[rule/]decision> <input.json|->
-  ascout policy calibrate <run_dir|evidence_dir> [--json]
-  ascout policy compare <run_dir|evidence_dir> --candidate <policy.yaml> [--baseline <policy.yaml>] [--rule <name>] [--json]
+  ascout policy calibrate <run_dir|evidence_dir> [--decision <all|admit|extent|effect|match|dispose>] [--json]
+  ascout policy compare <run_dir|evidence_dir> --candidate <policy.yaml> [--baseline <policy.yaml>] [--rule <name>] [--decision <all|admit|extent|effect|match|dispose>] [--holdout] [--json]
+  ascout policy check <policy.yaml> [--evidence <run_dir|evidence_dir>] [--json]
 ";
 
 pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -51,25 +52,31 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             let data = serde_json::from_slice(&bytes)?;
             println!("{}", engine.evaluate(&policy, decision, rule, &data, None)?);
         }
-        ["calibrate", dir, flags @ ..] if flags.is_empty() || flags == ["--json"] => {
-            print_report(policy_eval::calibrate(Path::new(dir))?, !flags.is_empty())?;
-        }
-        ["compare", dir, flags @ ..] => {
+        [mode @ ("calibrate" | "compare" | "check"), path, flags @ ..] => {
             let mut flags = flags;
-            let (mut candidate, mut baseline, mut rule, mut json) = (None, None, None, false);
+            let (mut candidate, mut baseline, mut rule, mut decision, mut evidence) =
+                (None, None, None, None, None);
+            let (mut json, mut holdout) = (false, false);
             while let [option, rest @ ..] = flags {
-                let slot = match *option {
-                    "--candidate" => &mut candidate,
-                    "--baseline" => &mut baseline,
-                    "--rule" => &mut rule,
-                    "--json" if !json => {
+                let slot = match (*mode, *option) {
+                    (_, "--json") if !json => {
                         json = true;
                         flags = rest;
                         continue;
                     }
+                    ("compare", "--holdout") if !holdout => {
+                        holdout = true;
+                        flags = rest;
+                        continue;
+                    }
+                    ("compare", "--candidate") => &mut candidate,
+                    ("compare", "--baseline") => &mut baseline,
+                    ("compare", "--rule") => &mut rule,
+                    ("compare" | "calibrate", "--decision") => &mut decision,
+                    ("check", "--evidence") => &mut evidence,
                     _ => {
                         return Err(
-                            format!("Unknown or duplicate compare option {option}\n{HELP}").into(),
+                            format!("Unknown or duplicate {mode} option {option}\n{HELP}").into(),
                         );
                     }
                 };
@@ -82,39 +89,117 @@ pub fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
                 *slot = Some(*value);
                 flags = tail;
             }
-            let candidate =
-                Path::new(candidate.ok_or("compare requires --candidate <policy.yaml>")?);
-            print_report(
-                policy_eval::compare(Path::new(dir), candidate, baseline.map(Path::new), rule)?,
-                json,
-            )?;
+            let path = Path::new(path);
+            let decision = decision.map(str::parse).transpose()?;
+            let report = match *mode {
+                "calibrate" => {
+                    policy_eval::calibrate_decisions(path, decision.unwrap_or(DecisionFilter::All))?
+                }
+                "compare" => {
+                    let result = policy_eval::compare_decisions(
+                        path,
+                        Path::new(candidate.ok_or("compare requires --candidate <policy.yaml>")?),
+                        baseline.map(Path::new),
+                        rule,
+                        decision.unwrap_or(DecisionFilter::Dispose),
+                        holdout,
+                    );
+                    if holdout {
+                        result.map_err(|_| "Holdout comparison failed; validate the evidence and policy files separately")?
+                    } else {
+                        result?
+                    }
+                }
+                _ => policy_eval::check(path, evidence.map(Path::new))?,
+            };
+            let failed = *mode == "check" && report["passed"] != true;
+            print_report(&mut io::stdout().lock(), &report, json)?;
+            if failed {
+                return Err("Policy check failed".into());
+            }
         }
         _ => return Err(HELP.into()),
     }
     Ok(())
 }
 
-fn print_report(report: Value, json: bool) -> io::Result<()> {
-    if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        for classification in ["calibrated", "diagnostic"] {
-            let Some(rows) = report[classification].as_array() else {
-                continue;
-            };
-            println!("{classification}: {}", report[format!("{classification}_count")]);
-            for row in rows {
-                if let Some(id) = row["record_id"].as_str() {
-                    println!("  {id}");
-                }
-                if !row["first_difference"].is_null()
-                    || !row["calibration"].is_null()
-                    || classification == "diagnostic"
-                {
-                    println!("  {}", serde_json::to_string_pretty(row)?);
-                }
+fn print_report(out: &mut impl io::Write, report: &Value, json: bool) -> io::Result<()> {
+    if json || report["mode"] == "check" {
+        return writeln!(out, "{}", serde_json::to_string_pretty(report)?);
+    }
+    if report["mode"] == "holdout" {
+        writeln!(out, "Holdout summary (aggregate only)")?;
+    }
+    if let Some(summary) = report.get("summary") {
+        writeln!(out, "{}", serde_json::to_string_pretty(summary)?)?;
+    }
+    for classification in ["calibrated", "diagnostic"] {
+        let Some(rows) = report[classification].as_array() else {
+            continue;
+        };
+        writeln!(
+            out,
+            "{classification}: {}",
+            report[format!("{classification}_count")]
+        )?;
+        for row in rows {
+            if let Some(id) = row["record_id"].as_str() {
+                writeln!(out, "  {id}")?;
+            }
+            if !row["first_difference"].is_null()
+                || !row["calibration"].is_null()
+                || classification == "diagnostic"
+            {
+                writeln!(out, "  {}", serde_json::to_string_pretty(row)?)?;
             }
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn holdout_text_and_json_hide_unreadable_record_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("policy_bundle.json"),
+            r#"{"format":1,"bundles":{}}"#,
+        )
+        .unwrap();
+        fs::write(dir.path().join("records.jsonl"), concat!(
+            "{\"state\":\"incomplete\",\"boundary\":\"admit\",\"record_id\":\"private-record\",",
+            "\"reason\":\"private-command private-branch secret-sentinel\"}\n")).unwrap();
+        let policy = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml");
+        let report = policy_eval::compare_decisions(
+            dir.path(),
+            &policy,
+            None,
+            None,
+            DecisionFilter::All,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            report["summary"]["by_decision"]["admit"]["diagnostic"]["incomplete"],
+            1
+        );
+        for json in [false, true] {
+            let mut bytes = Vec::new();
+            print_report(&mut bytes, &report, json).unwrap();
+            let text = String::from_utf8(bytes).unwrap();
+            for forbidden in [
+                "record_id",
+                "private-record",
+                "private-command",
+                "private-branch",
+                "secret-sentinel",
+                "first_difference",
+            ] {
+                assert!(!text.contains(forbidden), "{text}");
+            }
+        }
+    }
 }

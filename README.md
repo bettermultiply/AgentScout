@@ -73,10 +73,13 @@ log_path = "~/.local/share/ascout/ascout.log"
   ascout policy compile assets/policy/coding/policy.yaml /tmp/policy.json
   printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
     | ascout policy evaluate /tmp/policy.json model_explore/extent -
-  ascout policy calibrate /path/to/run
-  ascout policy compare /path/to/run --candidate /path/to/policy.yaml --json
+  ascout policy calibrate /path/to/run --decision all
+  ascout policy compare /path/to/run --candidate /path/to/policy.yaml --decision all --holdout --json
+  ascout policy check assets/policy/coding/policy.yaml
   ```
-  `calibrate` 检查原策略能否复现历史的 Match 和 Dispose 结算；`compare` 默认比较完整批次，也可通过 `--rule <name>` 单独比较一条规则。复现不一致或证据不完整的样本单列为诊断。留证默认开启，保存在运行目录下的 `policy_evidence/`；其中可能含会话内容与工具结果。不需要留证时使用 `--no-policy-evidence`，或在配置中指定 `policy_evidence = false`。
+  `calibrate` 检查历史策略裁决能否复现，并定位首个差异。两条命令的 `--decision` 都接受 `all`、`admit`、`extent`、`effect`、`match`、`dispose`；不指定时，`calibrate` 检查全部，`compare` 仍比较 Dispose 批次。`compare --baseline <policy.yaml>` 可替换原策略作为基线，`--rule <name>` 可缩小范围。留出集使用 `--holdout`，只输出统计。复现不一致或证据不完整的样本单列为诊断。
+
+  `check` 无需模型，检查安全底线和等价变体，把敏感性变化单独报告；可用 `--evidence <run_dir|evidence_dir>` 在已校准的历史样本上追加探针。留证默认开启，保存在运行目录下的 `policy_evidence/`；其中可能含会话内容与工具结果。不需要留证时使用 `--no-policy-evidence`，或在配置中指定 `policy_evidence = false`。
 - **会话回放**：
   ```sh
   node tools/replay/run.ts /path/to/source-run ../pi --policy coding --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080

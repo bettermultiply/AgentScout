@@ -193,7 +193,7 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
     let mut stale_tree = tree.clone();
     stale_tree.schedule(stale.clone(), &mut actions);
     let stale_id = actions.operations.pop().unwrap().0;
-    let stale_scene = writer.capture(&stale_tree, &stale, stale_id, 199).unwrap();
+    let stale_scene = writer.capture(&stale_tree, &stale, &RuntimeCapabilities::default(), stale_id, 199).unwrap();
     let (result, _) = settle(
         &policy,
         &engine,
@@ -211,7 +211,7 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
         let work = ControlOperation::Match(branch.clone());
         tree.schedule(work.clone(), &mut actions);
         let id = actions.operations.pop().unwrap().0;
-        let scene = writer.capture(&tree, &work, id, 200).unwrap();
+        let scene = writer.capture(&tree, &work, &RuntimeCapabilities::default(), id, 200).unwrap();
         let (result, trace) = settle(
             &policy,
             &engine,
@@ -231,7 +231,7 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
         for id in 0..1000 {
             std::hint::black_box(
                 std::hint::black_box(writer)
-                    .and_then(|writer| writer.capture(&tree, &work, id, 200)),
+                    .and_then(|writer| writer.capture(&tree, &work, &RuntimeCapabilities::default(), id, 200)),
             );
         }
         start.elapsed() / 1000
@@ -243,7 +243,7 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
     );
     tree.schedule(work.clone(), &mut actions);
     let id = actions.operations.pop().unwrap().0;
-    let scene = writer.capture(&tree, &work, id, 200).unwrap();
+    let scene = writer.capture(&tree, &work, &RuntimeCapabilities::default(), id, 200).unwrap();
     let work =
         SpeculationCoordinator::prepare_dispose(&policy, &tree, "root", &entries, 200, false)
             .unwrap();
@@ -467,7 +467,7 @@ fn compare_paths_gaps_and_missing_query_evidence_are_diagnostic() {
         .unwrap()
         .unwrap();
     let work = ControlOperation::Match(a.clone());
-    let snapshot = writer.capture(&tree, &work, 1, 200).unwrap();
+    let snapshot = writer.capture(&tree, &work, &RuntimeCapabilities::default(), 1, 200).unwrap();
     let (result, mut trace) = settle(
         &policy,
         &engine,
@@ -493,6 +493,7 @@ fn compare_paths_gaps_and_missing_query_evidence_are_diagnostic() {
         .capture(
             &tree,
             &ControlOperation::Dispose("root".into(), entries.clone()),
+            &RuntimeCapabilities::default(),
             2,
             200,
         )

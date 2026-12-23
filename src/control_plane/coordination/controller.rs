@@ -1,11 +1,14 @@
 
 use super::*;
+
+mod action_policy;
+use action_policy::ActionInput;
 use super::context::{ContextBuilder, ContextScope};
 use super::policy_eval::{Comparison, SettlementTrace};
 use crate::protocol::contract::PathComparison;
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest, BlockedReason, BranchRole};
 use crate::control_plane::gateway::agent::Channel;
-use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
+use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability};
 use crate::control_plane::speculative_tree::{
     AcceptanceKind, BeforeActionOutcome, DispositionIntent, MidInferenceAdmitOutcome, NotifiedResult, PartialDisposition,
     BranchDispositionOutcome, MatchOutcome, ToolReuse, ValidationOutcome,
@@ -26,8 +29,8 @@ use std::{
 };
 
 pub(super) enum DispatchedOperation {
-    BeforeAction(Box<BeforeActionInput>),
-    MidInferenceAdmit(Box<MidInferenceAdmitInput>),
+    BeforeAction(Box<ActionInput>),
+    MidInferenceAdmit(Box<ActionInput>),
     Ready(ControlResult),
     Runtime {
         environment: String,
@@ -96,25 +99,21 @@ impl PolicyInput {
     }
 }
 
-pub(super) struct BeforeActionInput {
-    request: BeforeActionRequest,
-    extent: Option<PolicyInput>,
-    extent_stop: bool,
-    admit: Option<BTreeMap<String, PolicyInput>>,
-    effect: Option<(ToolEffectRules, PolicyInput)>,
-    depth: usize,
-}
-
-pub(super) struct MidInferenceAdmitInput {
-    request: BeforeActionRequest,
-    admit: BTreeMap<String, PolicyInput>,
-    depth: usize,
-}
-
 pub(super) struct MatchWorkInput {
     matching: MatchInput,
     overlap_check: Option<OverlapCheck>,
     freshness: Option<FreshnessInputs>,
+}
+
+impl MatchWorkInput {
+    pub(super) fn probe(
+        &mut self, compare: impl FnOnce(OverlapCheck) -> Option<PathComparison>, ignore_globs: &[String],
+        vary: impl FnOnce(&mut Value),
+    ) {
+        let paths = self.overlap_check.take().and_then(compare);
+        apply_comparison(&mut self.matching.input.data["context"], self.freshness.take(), paths, ignore_globs);
+        vary(&mut self.matching.input.data["context"]);
+    }
 }
 
 pub(super) struct CohortDisposeInput {
@@ -188,8 +187,10 @@ impl SpeculationCoordinator {
             })
         };
         match work {
-            ControlOperation::EvaluateBeforeAction(request) => Self::prepare_before_action(tree, policy, capabilities, request),
-            ControlOperation::EvaluateMidInferenceAdmit(request) => Self::prepare_mid_inference_admit(tree, policy, capabilities, request),
+            ControlOperation::EvaluateBeforeAction(request) => Self::prepare_action(tree, policy, capabilities, request, false, now_ms, None)
+                .map(|input| DispatchedOperation::BeforeAction(Box::new(input))),
+            ControlOperation::EvaluateMidInferenceAdmit(request) => Self::prepare_action(tree, policy, capabilities, request, true, now_ms, None)
+                .map(|input| DispatchedOperation::MidInferenceAdmit(Box::new(input))),
             ControlOperation::Select(ids) => Ok(Self::prepare_select(tree, policy, ids)),
             ControlOperation::Predict(tool) => {
                 let tool_context = capabilities
@@ -407,118 +408,6 @@ impl SpeculationCoordinator {
         }
     }
 
-    fn prepare_before_action(
-        tree: &SpeculativeTree, policy: &CompiledPolicy, capabilities: &RuntimeCapabilities, request: &BeforeActionRequest,
-    ) -> Result<DispatchedOperation, String> {
-        let id = request.branch_id.as_str();
-        let branch = tree.branch(id).map_err(|error| error.to_string())?;
-        let candidate = branch.role == BranchRole::Candidate;
-        let progress = &branch.progress;
-        let chance = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id));
-        let rule = chance.filter(|_| candidate).and_then(|chance| chance.rule_name.as_deref());
-        let (extent_stop, custom) = rule.and_then(|rule| policy.before_action_extent(rule, progress.steps_completed, request.action_kind)).unwrap_or_default();
-        let extent = if let Some(rule) = rule.filter(|_| custom && !extent_stop) {
-            let ctx = ContextBuilder::build(&ContextScope {
-                tree,
-                policy,
-                decision: Decision::Extent,
-                rule_name: Some(rule),
-                branch_id: Some(id),
-                parent_branch_id: tree.chance_parent(branch),
-                chance_id: branch.chance_id.as_deref(),
-                operation_id: None,
-                request: Some(request),
-                runtime_capabilities: Some(capabilities),
-                authority_outcome: None,
-                candidate_id: None,
-            });
-            Some(PolicyInput::new(
-                Decision::Extent,
-                Some(id),
-                Some(rule),
-                json!({
-                    "progress": {"steps_completed": progress.steps_completed, "phase": request.action_kind},
-                    "context": ctx,
-                }),
-            ))
-        } else { None };
-        let tool = request.action_kind == ActionKind::ToolExecution;
-        let kind = if tool { json!(request.name) } else { json!(request.action_kind) };
-        let depth = branch.assumption_set.len();
-        let admit = (request.policy_digest.is_some() && request.admit && !branch.yielded).then(|| {
-            let mut by_rule = BTreeMap::new();
-            for (rule_name, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
-                if !checked { continue; }
-                let ctx = ContextBuilder::build(&ContextScope {
-                    tree,
-                    policy,
-                    decision: Decision::AdmitCheck,
-                    rule_name: Some(rule_name),
-                    branch_id: Some(id),
-                    parent_branch_id: tree.chance_parent(branch),
-                    chance_id: branch.chance_id.as_deref(),
-                    operation_id: None,
-                    request: Some(request),
-                    runtime_capabilities: Some(capabilities),
-                    authority_outcome: None,
-                    candidate_id: None,
-                });
-                by_rule.insert(
-                    rule_name.to_owned(),
-                    PolicyInput::new(
-                        Decision::AdmitCheck,
-                        Some(id),
-                        Some(rule_name),
-                        json!({
-                            "op": {
-                                "kind": kind,
-                                "name": request.name,
-                                "arguments": request.arguments,
-                                "branch_id": id,
-                                "authority": !candidate,
-                                "predicting": !tool && !request.admit,
-                            },
-                            "context": ctx,
-                        }),
-                    ),
-                );
-            }
-            by_rule
-        });
-        let effect = tool.then(|| {
-            let (mut rules, _) = policy.effect_rules(rule, capabilities.effect_protection);
-            if candidate && rule.is_none() {
-                rules.block_detail = Some("Candidate has no bound effect rules");
-            }
-            let ctx = ContextBuilder::build(&ContextScope {
-                tree,
-                policy,
-                decision: Decision::Effect,
-                rule_name: rule,
-                branch_id: Some(id),
-                parent_branch_id: tree.chance_parent(branch),
-                chance_id: branch.chance_id.as_deref(),
-                operation_id: None,
-                request: Some(request),
-                runtime_capabilities: Some(capabilities),
-                authority_outcome: None,
-                candidate_id: None,
-            });
-            (rules, PolicyInput::new(
-                Decision::Effect,
-                Some(id),
-                rule,
-                json!({
-                    "effect": {"kind": request.action_kind, "tool": request.name, "arguments": request.arguments},
-                    "context": ctx,
-                }),
-            ))
-        });
-        Ok(DispatchedOperation::BeforeAction(Box::new(BeforeActionInput {
-            request: request.clone(), extent, extent_stop, admit, effect, depth,
-        })))
-    }
-
     pub(super) fn held_action_input(
         tree: &SpeculativeTree, policy: &CompiledPolicy, branch_id: &str, descriptor: Value,
     ) -> Option<PolicyInput> {
@@ -563,173 +452,6 @@ impl SpeculationCoordinator {
                 ActionEffectResolution::Discard
             }
         }
-    }
-
-    fn perform_before_action(&self, policy: &CompiledPolicy, engine: &PolicyEngine, input: BeforeActionInput) -> io::Result<BeforeActionOutcome> {
-        use BeforeActionOutcome::*;
-        let BeforeActionInput { request, extent, extent_stop, admit, effect, depth } = input;
-        if extent_stop || match extent {
-            Some(mut extent) => self.evaluate(engine, policy, &mut extent)? == "stop",
-            None => false,
-        } {
-            return Ok(Suspend { reason: BlockedReason::ExtentReached, detail: None });
-        }
-        if let Some((rules, mut effect)) = effect {
-            let declared = rules.tools.get(&request.name).copied();
-            if declared == Some(EffectMode::Deny) {
-                return Ok(Deny { reason: "Effect denied by Policy".into() });
-            }
-            if let Some(detail) = rules.block_detail {
-                return Ok(Suspend { reason: BlockedReason::EffectGate, detail: Some(detail.into()) });
-            }
-            let default = rules.default;
-            let mut detail = None;
-            let mode = if let Some(mode) = declared { mode } else if rules.custom {
-                let result = self.evaluate(engine, policy, &mut effect)?;
-                detail = result["reason"].as_str().map(str::to_owned);
-                match result["mode"].as_str() {
-                    Some("allow") => EffectMode::Allow,
-                    Some("deny") => EffectMode::Deny,
-                    Some("block") => EffectMode::Block,
-                    Some("simulate") => EffectMode::Simulate,
-                    _ => default,
-                }
-            } else { default };
-            match mode {
-                EffectMode::Deny => return Ok(Deny { reason: detail.unwrap_or_else(|| "Effect denied by Policy".into()) }),
-                EffectMode::Allow => {},
-                EffectMode::Simulate if rules.eec => return Ok(Simulate),
-                EffectMode::Simulate | EffectMode::Block => {
-                    if mode == EffectMode::Simulate {
-                        detail = Some("Runtime has no Service Adapters".into());
-                    }
-                    return Ok(Suspend { reason: BlockedReason::EffectGate, detail });
-                }
-            }
-        }
-        let Some(mut admit_by_rule) = admit else { return Ok(Allow) };
-        let mut min_recheck: Option<u64> = None;
-        for (rule, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
-            if !checked {
-                if request.admit {
-                    return Ok(Admit { rule_name: rule.into() });
-                }
-                continue;
-            }
-            let Some(admit) = admit_by_rule.get_mut(rule) else { continue };
-            let result = self.evaluate(engine, policy, admit)?;
-            if request.admit {
-                let (admitted, recheck_after_ms) = parse_admit_result(&result);
-                if admitted {
-                    if let Some(raw_trigger) = result.get("fork_trigger")
-                        && let Ok(trigger) = serde_json::from_value::<crate::protocol::contract::ForkTrigger>(raw_trigger.clone())
-                        && trigger.is_valid()
-                    {
-                        return Ok(AdmitDeferred { rule_name: rule.into(), trigger });
-                    }
-                    return Ok(Admit { rule_name: rule.into() });
-                }
-                if request.action_kind == ActionKind::ModelInference
-                    && let Some(delay) = recheck_after_ms
-                {
-                    min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
-                }
-            }
-        }
-        if let Some(recheck_after_ms) = min_recheck {
-            return Ok(Defer { recheck_after_ms });
-        }
-        Ok(Allow)
-    }
-
-    fn prepare_mid_inference_admit(
-        tree: &SpeculativeTree,
-        policy: &CompiledPolicy,
-        capabilities: &RuntimeCapabilities,
-        request: &BeforeActionRequest,
-    ) -> Result<DispatchedOperation, String> {
-        let id = request.branch_id.as_str();
-        let branch = tree.branch(id).map_err(|error| error.to_string())?;
-        let candidate = branch.role == BranchRole::Candidate;
-        let depth = branch.assumption_set.len();
-        let kind = if request.action_kind == ActionKind::ToolExecution {
-            json!(request.name)
-        } else {
-            json!(request.action_kind)
-        };
-        let mut admit = BTreeMap::new();
-        for (rule_name, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
-            if !checked {
-                continue;
-            }
-            let ctx = ContextBuilder::build(&ContextScope {
-                tree,
-                policy,
-                decision: Decision::AdmitCheck,
-                rule_name: Some(rule_name),
-                branch_id: Some(id),
-                parent_branch_id: tree.chance_parent(branch),
-                chance_id: branch.chance_id.as_deref(),
-                operation_id: Some(&request.action_id),
-                request: Some(request),
-                runtime_capabilities: Some(capabilities),
-                authority_outcome: None,
-                candidate_id: None,
-            });
-            admit.insert(
-                rule_name.to_owned(),
-                PolicyInput::new(
-                    Decision::AdmitCheck,
-                    Some(id),
-                    Some(rule_name),
-                    json!({
-                        "op": {
-                            "kind": kind,
-                            "name": request.name,
-                            "arguments": request.arguments,
-                            "branch_id": id,
-                            "authority": !candidate,
-                            "predicting": false,
-                        },
-                        "context": ctx,
-                    }),
-                ),
-            );
-        }
-        Ok(DispatchedOperation::MidInferenceAdmit(Box::new(MidInferenceAdmitInput {
-            request: request.clone(),
-            admit,
-            depth,
-        })))
-    }
-
-    fn perform_mid_inference_admit(
-        &self,
-        policy: &CompiledPolicy,
-        engine: &PolicyEngine,
-        input: MidInferenceAdmitInput,
-    ) -> io::Result<MidInferenceAdmitOutcome> {
-        let MidInferenceAdmitInput { request, mut admit, depth } = input;
-        let mut min_recheck: Option<u64> = None;
-        for (rule, checked) in policy.matching_admit_rules(request.action_kind, &request.name, depth) {
-            if !checked {
-                continue;
-            }
-            if let Some(input) = admit.get_mut(rule) {
-                let result = self.evaluate(engine, policy, input)?;
-                let (admitted, recheck_after_ms) = parse_admit_result(&result);
-                if admitted {
-                    return Ok(MidInferenceAdmitOutcome::Admit { rule_name: rule.into() });
-                }
-                if let Some(delay) = recheck_after_ms {
-                    min_recheck = Some(min_recheck.map_or(delay, |prev| prev.min(delay)));
-                }
-            }
-        }
-        Ok(match min_recheck {
-            Some(recheck_after_ms) => MidInferenceAdmitOutcome::Defer { recheck_after_ms },
-            None => MidInferenceAdmitOutcome::GiveUp,
-        })
     }
 
     fn environment_for<'a>(tree: &'a SpeculativeTree, branch: &str) -> Result<&'a str, String> {
@@ -2101,6 +1823,9 @@ impl SpeculationCoordinator {
             resolved.push(intent);
         }
 
+        if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+            trace.pre_pruning = resolved.iter().map(|intent| json!(intent)).collect();
+        }
         // Stage 3: Unified priority-ordered mechanical physical pruning across the parent cohort.
         let priority_tier = |intent: &DispositionIntent| -> u8 {
             match intent {

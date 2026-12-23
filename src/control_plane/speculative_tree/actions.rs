@@ -170,6 +170,8 @@ pub struct ControlActions {
     pub operations: Vec<(u64, ControlOperation)>,
     pub records: Vec<Value>,
     pub(crate) settlement_applied: bool,
+    pub(crate) action_policy_applied: bool,
+    pub(crate) admit_policy_applied: bool,
     pub(crate) settlement_partial: bool,
 }
 
@@ -471,6 +473,10 @@ impl SpeculativeTree {
     fn complete_before_action(&mut self, request: BeforeActionRequest, result: Result<ControlResult, String>, actions: &mut ControlActions) -> io::Result<()> {
         let branch = self.branch(&request.branch_id)?;
         if self.is_stopping() || branch.status.is_discarded() { return Ok(()); }
+        actions.action_policy_applied = true;
+        actions.admit_policy_applied = !branch.yielded && branch.status != BranchStatus::Promoting
+            && !self.chances.values().any(|chance| chance.parent_branch_id == request.branch_id
+                && chance.operation_id == request.action_id);
         let request_snapshot = request.clone();
         let BeforeActionRequest { branch_id, action_id, action_kind, name, arguments, checkpoint, timestamp_ms, .. } = request;
         let outcome = match result {
@@ -559,24 +565,23 @@ impl SpeculativeTree {
         Ok(())
     }
 
+    fn recheck_eligible(&self, request: &BeforeActionRequest) -> bool {
+        !self.is_stopping() && self.branches.get(&request.branch_id).is_some_and(|branch| {
+            !branch.status.is_discarded() && !branch.yielded && branch.status != BranchStatus::Promoting
+                && branch.active_actions.contains_key(&request.action_id)
+        }) && !self.chances.values().any(|chance| {
+            chance.parent_branch_id == request.branch_id && chance.operation_id == request.action_id
+        })
+    }
+
     fn complete_mid_inference_admit(
         &mut self,
         request: BeforeActionRequest,
         result: Result<ControlResult, String>,
         actions: &mut ControlActions,
     ) -> io::Result<()> {
-        let Ok(branch) = self.branch(&request.branch_id) else { return Ok(()) };
-        if self.is_stopping()
-            || branch.status.is_discarded()
-            || branch.yielded
-            || branch.status == BranchStatus::Promoting
-            || !branch.active_actions.contains_key(&request.action_id)
-            || self.chances.values().any(|chance| {
-                chance.parent_branch_id == request.branch_id && chance.operation_id == request.action_id
-            })
-        {
-            return Ok(());
-        }
+        actions.action_policy_applied = true;
+        actions.admit_policy_applied = true;
         let outcome = match result {
             Ok(ControlResult::MidInferenceAdmit(outcome)) => outcome,
             Err(error) => {
@@ -837,6 +842,9 @@ impl SpeculativeTree {
                 return Ok(actions);
             }
             self.discard_expired_validation(&work, &mut actions)?;
+            return Ok(actions);
+        }
+        if matches!(&work, ControlOperation::EvaluateMidInferenceAdmit(request) if !self.recheck_eligible(request)) {
             return Ok(actions);
         }
         // Filter against the versions used for evaluation before applying its own writes.
