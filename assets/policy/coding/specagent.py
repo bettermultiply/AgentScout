@@ -13,8 +13,8 @@ from ascout_policy.info_match import (
     is_readonly_action,
 )
 from ascout_policy.shell_parse import entry_output
-from ascout_policy.shell_split import match_or_fork_trigger
 from ascout_policy.verification import (
+    admit_verification,
     contains_verification,
     history_verification_commands,
     is_verification_call,
@@ -23,7 +23,6 @@ from ascout_policy.verification import (
     tool_succeeded,
     verification_exit_code,
     verification_outcome,
-    verification_stage_index,
     workspace_verification,
 )
 
@@ -144,11 +143,7 @@ def _verification_proposal(failure: bool, phase: str, config: Mapping[str, Any])
 
 
 def verify_command(op: ap.AdmitOp) -> bool | dict[str, Any]:
-    command = op.arguments.get('command')
-    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, ap.ForkTrigger):
-        return ap.Admit.deferred(result)
-    return bool(result)
+    return admit_verification(op.arguments.get('command'))
 
 
 def _truncate_baseline_notification(text: str) -> str:
