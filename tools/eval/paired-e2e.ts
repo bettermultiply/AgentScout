@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { cp, mkdir, mkdtemp, readdir, readlink, realpath, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -90,6 +91,7 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
     if (!Array.isArray(task.verifier) || !task.verifier.length) throw Error('Missing verifier argv');
     const work = obj(task.workspace);
     if (work.template === undefined && work.prepare === undefined) throw Error('Expected a workspace template or prepare command');
+    let order: Pair['order'] = 'AB';
     for (let repeat = 0; repeat < repeats && !interrupted; repeat++) {
       // Prepare once, then snapshot both arms before the first can mutate anything.
       const pairDir = await mkdtemp(path.join(root, 'pair-'));
@@ -152,7 +154,7 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
         }
         return { status, wall_s, run_dir: ledger, detail: verifier === undefined ? undefined : `verifier: ${verifier}` };
       };
-      const order = rng() < 0.5 ? 'AB' : 'BA';
+      order = repeat % 2 === 0 ? (rng() < 0.5 ? 'AB' : 'BA') : (order === 'AB' ? 'BA' : 'AB');
       const results = order === 'AB' ? { control: await run(control, armDirs.control), treatment: await run(treatment, armDirs.treatment) } :
         { treatment: await run(treatment, armDirs.treatment), control: await run(control, armDirs.control) };
       pairs.push({ ...fields, repeat, order, ...results });
@@ -169,9 +171,15 @@ function parseRun(raw: unknown): Run {
   if (!statuses.includes(status)) throw Error('Invalid result status');
   return { status, wall_s: nonnegative(row.wall_s, 'wall_s'), run_dir: str(row.run_dir), detail: str(row.detail) };
 }
-function penalized(pairs: Pair[], arm: 'control' | 'treatment') {
-  const weight = pairs.reduce((sum, pair) => sum + pair.weight, 0);
-  return weight ? pairs.reduce((sum, pair) => sum + pair.weight * (pair[arm].status === 'passed' ? pair[arm].wall_s : pair.timeout_s), 0) / weight : null;
+function penalized(groups: Pair[][], arm: 'control' | 'treatment') {
+  let sum = 0, weight = 0;
+  // A sampled family contributes its tasks each time it is drawn.
+  for (const pairs of groups) for (const task of Map.groupBy(pairs, pair => pair.task_id).values()) {
+    const w = task[0].weight;
+    sum += w * task.reduce((n, pair) => n + (pair[arm].status === 'passed' ? pair[arm].wall_s : pair.timeout_s), 0) / task.length;
+    weight += w;
+  }
+  return weight ? sum / weight : null;
 }
 const speedup = (a: number | null, b: number | null) => a && b !== null ? 1 - b / a : null;
 
@@ -191,16 +199,21 @@ export function reportResults(input: unknown, bootstrap = 10_000, seed = 1, base
     const bill = emptyBill(), unobserved: { task_id: string; repeat: number }[] = [], runs = [];
     for (const pair of all) {
       const dir = pair[arm].run_dir;
-      if (!dir) { unobserved.push({ task_id: pair.task_id, repeat: pair.repeat }); continue; }
-      const report = reconcile(path.resolve(base, dir));
+      const ledger = dir && path.resolve(base, dir);
+      if (!ledger || !existsSync(path.join(ledger, 'events.jsonl'))) {
+        unobserved.push({ task_id: pair.task_id, repeat: pair.repeat });
+        continue;
+      }
+      const report = reconcile(ledger);
       addBill(bill, report.bill);
+      if (!report.bill.calls) unobserved.push({ task_id: pair.task_id, repeat: pair.repeat });
       runs.push({ task_id: pair.task_id, repeat: pair.repeat, excluded_from_timing: excludedSet.has(pair), bill: report.bill });
     }
-    if (unobserved.length) bill.cost_complete = false;
+    if (unobserved.length || !bill.calls) bill.cost_complete = false;
     return { pass_rate: pairs.length ? durations.length / pairs.length : null,
       successful_wall_s: { count: durations.length, mean: durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null,
         min: durations.length ? Math.min(...durations) : null, max: durations.length ? Math.max(...durations) : null },
-      weighted_mean_penalized_s: penalized(pairs, arm), bill: { ...bill, unobserved_runs: unobserved, runs } };
+      weighted_mean_penalized_s: penalized([pairs], arm), bill: { ...bill, unobserved_runs: unobserved, runs } };
   };
   const control = stats('control'), treatment = stats('treatment');
   const families = new Map<string, Pair[]>();
@@ -211,7 +224,7 @@ export function reportResults(input: unknown, bootstrap = 10_000, seed = 1, base
   }
   const rng = random(seed), groups = [...families.values()], values: number[] = [];
   if (groups.length > 1) for (let i = 0; i < bootstrap; i++) {
-    const sample = groups.flatMap(() => groups[Math.floor(rng() * groups.length)]);
+    const sample = groups.map(() => groups[Math.floor(rng() * groups.length)]);
     const value = speedup(penalized(sample, 'control'), penalized(sample, 'treatment'));
     if (value !== null) values.push(value);
   }

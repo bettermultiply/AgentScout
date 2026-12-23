@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import { createServer } from 'node:http';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { once } from 'node:events';
 import { test } from 'node:test';
 import { reconcile } from './reconcile.ts';
 import { pairedStep } from './paired-step.ts';
@@ -43,8 +41,10 @@ test('reconciliation joins exact receipt and request IDs, counts retries and sep
     obs('model_finished', { branch_id: 'other', action_id: 'm1', status: 'cancelled' }),
     obs('settlement', { branch_id: 'candidate', disposition: 'Salvage', time_ms: { measured: -75, estimated: 200 }, money: {} }),
     { ...point('file', { results: [{ id: 'file', files: ['a'], notification: '' }] }), outcome: { part_results: { results: ['file'] } } },
-    point('reuse', { reuse_tool_result: [{ source_action_id: 'asset', target_action_id: 't1' }] }),
-    { message: 'action_finished', branch_id: 'main', action_id: 't1', action_kind: 'tool_execution', evidence: { reused_tool_result: true } },
+    { ...point('reuse', { reuse_tool_result: [{ source_action_id: 'asset', target_action_id: 't1' }] }),
+      outcome: { part_results: { results: ['asset'] } }, sent_reuse_tool_result: [{ source_action_id: 'asset', target_action_id: 't1' }] },
+    { message: 'action_finished', branch_id: 'main', action_id: 't1', action_kind: 'tool_execution',
+      evidence: { reused_tool_result: true, reused_tool_origin: { command_id: 'reuse', source_branch_id: 'candidate', source_action_id: 'asset' } } },
   ]);
   const report = reconcile(dir);
   const notification = report.channels.notification;
@@ -74,54 +74,122 @@ test('paired step rejects all stateful paths and removes aliases without running
   for (const part of [{ results: [{ ...result, files: ['a'] }] }, { model_output: { text: 'hi' } },
     { reuse_tool_result: [{ source_action_id: 'asset' }] }]) {
     events([point('c1', part)]);
-    await assert.rejects(pairedStep(cases, { model: 'mock' }), /not a pure text/);
+    await assert.rejects(pairedStep(cases, { model: 'mock', mock: true }), /not a pure text/);
   }
-  await assert.rejects(pairedStep(cases, { model: 'mock', endpoint: 'http://example.invalid' }), /allow-live-model/);
+  for (const endpoint of ['http://example.invalid', 'http://localhost', 'http://127.0.0.1', 'http://[::1]']) {
+    await assert.rejects(pairedStep(cases, { model: 'mock', endpoint }), /allow-live-model/);
+  }
+  await assert.rejects(pairedStep(cases, { model: 'mock', endpoint: 'http://localhost', 'allow-live-model': true,
+    'max-calls': 1, 'max-cost-usd': 1, 'reserve-cost-usd': 0, 'approval-note': 'test' }), /positive --reserve-cost-usd/);
   const custom = (command: string) => ({ origin: asset(command), message: { role: 'user', content: note } });
-  events([point('c1'), point('c2'), request('r1', 'm1', 'c1', { messages: [{ message: { role: 'user', content: 'What next?' } }, custom('c2'), custom('c1')] })]);
+  const frozen = { messages: [{ message: { role: 'user', content: 'What next?' } }, custom('c2'), custom('c1')] };
+  const aliases = [point('c1'), point('c2')];
+  events([...aliases, request('synthetic', 'm0', 'c1', { ...frozen, synthetic: true }), request('r1', 'm1', 'c2', {messages:[custom('c2')]}),
+    request('r3', 'm3', 'c1', frozen)]);
+  await assert.rejects(pairedStep([{ ...cases[0], request_id: 'r3' }], { model: 'mock', mock: true }), /not the first/);
+  events([point('c1'), point('c2', { model_output: { text: 'mixed' } }), request('r1', 'm1', 'c1', frozen)]);
+  await assert.rejects(pairedStep(cases, { model: 'mock', mock: true }), /c2 is not a pure text/);
+  events([...aliases, {message:'transcript', entry:{ascoutDelivery:{command_id:'c2', action_id:'other', channel:'native_message'}}},
+    request('r1', 'm1', 'c1', frozen)]);
+  await assert.rejects(pairedStep(cases, { model: 'mock', mock: true }), /non-notification delivery alias/);
+  events([...aliases, request('r1', 'm1', 'c1', frozen)]);
   let requests = 0;
   const seen: number[] = [];
-  const server = createServer(async (req, res) => {
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
-    const payload = JSON.parse(raw);
-    const copies = payload.messages.filter((m: Row) => m.content === note).length;
+  const mock = async (payload: Row) => {
+    const copies = (payload.messages as Row[]).filter(m => m.content === note).length;
     seen.push(copies);
     requests++;
-    res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify({ choices: [{ message: copies ? { content: 'Continue' } : { content: null,
+    return { choices: [{ message: copies ? { content: 'Continue' } : { content: null,
       tool_calls: [{ function: { name: 'read', arguments: '{"path":"asset.txt"}' } }] } }],
-      usage: { prompt_tokens: 10 + copies * 2, completion_tokens: 3 - copies, cost_usd: payload.model === 'unpriced' ? undefined : 0.125 } }));
-  });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  t.after(() => { server.closeAllConnections(); server.close(); });
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  const flags = { endpoint: `http://127.0.0.1:${address.port}`, model: 'mock', 'reserve-cost-usd': 0.125,
-    'max-cost-usd': 10, 'max-calls': 30, seed: 84 };
-  const a = await pairedStep(cases, flags);
+      usage: { prompt_tokens: 10 + copies * 2, completion_tokens: 3 - copies, cost_usd: payload.model === 'unpriced' ? undefined : 0.125 } };
+  };
+  const flags = { model: 'mock', 'reserve-cost-usd': 0.125, 'max-cost-usd': 10, 'max-calls': 30, seed: 84 };
+  const run = (overrides: Row = {}) => pairedStep(cases, { ...flags, ...overrides }, process.cwd(), mock);
+  const a = await run();
   assert.equal(requests, 10);
   assert.equal(seen.filter(x => x === 0).length, 5);
   assert.equal(seen.filter(x => x === 1).length, 5);
   assert.equal(new Set(a.pairs.map(p => p.order)).size, 2);
-  const b = await pairedStep(cases, flags);
+  const b = await run();
   assert.deepEqual(a.pairs.map(p => p.order), b.pairs.map(p => p.order));
   assert.deepEqual(a.pairs[0].difference?.tools_only_without, [{ name: 'read', arguments: { path: 'asset.txt' } }]);
   assert.equal(a.pairs[0].difference?.input_tokens, 2);
   assert.equal(a.pairs[0].difference?.output_tokens, -1);
-  const capped = await pairedStep(cases, { ...flags, 'max-calls': 1 });
+  const capped = await run({ 'max-calls': 1 });
   assert.equal(capped.budget.stop_reason, 'max_calls');
   assert.equal(capped.budget.calls.length, 1);
   assert.equal(capped.pairs[0].difference, null);
-  const spent = await pairedStep(cases, { ...flags, 'max-cost-usd': 0.125 });
+  const spent = await run({ 'max-cost-usd': 0.125 });
   assert.equal(spent.budget.stop_reason, 'max_cost_usd');
   assert.equal(spent.budget.calls.length, 1);
-  const unknown = await pairedStep(cases, { ...flags, model: 'unpriced', 'max-cost-usd': 0.125 });
+  const unknown = await run({ model: 'unpriced', 'max-cost-usd': 0.125 });
   assert.equal(unknown.budget.stop_reason, 'max_cost_usd');
   assert.equal(unknown.budget.missing_cost_calls, 1);
   assert.equal(unknown.budget.cost_complete, false);
   assert.equal(requests, 23);
+});
+
+test('billing keeps same-action requests separate and leaves cancelled zero usage unpriced', t => {
+  const { dir, events } = fixture(t);
+  const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
+  events([authority, ...['cancelled', 'succeeded'].flatMap(status => {
+    const fields = { branch_id: 'main', action_id: 'same', request_id: status, status };
+    return [obs('model_usage', { ...fields, input_tokens: 0, cost: 0 }), { message: 'usage', ...fields, usage: zero }];
+  })]);
+  const { bill } = reconcile(dir);
+  assert.equal(bill.bill_granularity, 'request');
+  assert.equal(bill.calls, 2);
+  assert.equal(bill.missing_cost_calls, 1);
+  assert.equal(bill.cost_complete, false);
+  assert.deepEqual(bill.call_details.map(call => [call.request_id, call.cost_usd]), [['cancelled', null], ['succeeded', 0]]);
+  assert.equal(bill.missing[0].reason, 'aborted_zero_placeholder');
+  events([cost('main', 'legacy-action', 0)]);
+  assert.equal(reconcile(dir).bill.bill_granularity, 'action');
+  events([]);
+  assert.equal(reconcile(dir).bill.cost_complete, false);
+  const arm = { status: 'passed', wall_s: 1, run_dir: dir };
+  const report = reportResults({ pairs: [{ task_id: 'empty', family: 'empty', weight: 1, timeout_s: 2,
+    repeat: 0, order: 'AB', control: arm, treatment: arm }] });
+  assert.equal(report.control.bill.cost_complete, false);
+  assert.deepEqual(report.control.bill.unobserved_runs, [{ task_id: 'empty', repeat: 0 }]);
+});
+
+test('reconciliation uses actual representations and restricts reuse to the sent and accepted mapping', t => {
+  const { dir, events } = fixture(t);
+  const mapped = { source_action_id: 'asset', target_action_id: 'tool' };
+  const other = { ...mapped, source_action_id: 'not-selected' };
+  const notSent = { ...mapped, source_action_id: 'not-sent' };
+  const reuse = { ...point('reuse', { reuse_tool_result: [mapped, other, notSent] }),
+    sent_reuse_tool_result: [mapped, other], outcome: { part_results: { results: ['asset', 'not-sent'] } } };
+  const executed = { message: 'action_finished', branch_id: 'main', action_id: 'tool', evidence: { reused_tool_result: true,
+    reused_tool_origin: { command_id: 'reuse', source_branch_id: 'candidate', source_action_id: 'asset' } } };
+  const followup = { ...point('followup'), validation_id: 7, target_branch_id: 'winner' };
+  const native = { ...asset('followup'), channel: 'native_message', source_branch_id: 'candidate' };
+  const transcript = { message: 'transcript', branch_id: 'winner', session_entry_id: 'native-1', entry: { role: 'assistant', ascoutDelivery: native } };
+  const captured = request('r1', 'm1', 'followup', { branch_id: 'winner', assets: [native] });
+  const part = { model_action_id: 'source-model', model_output: { text: 'answer' } };
+  const original = { ...point('promote', part), validation_id: 8 };
+  const replacement = { ...point('replace', { ...part, results: [] }), validation_id: 8, promote_command_id: 'promote', target_action_id: 'held-model' };
+  const modelFinished = { message: 'action_finished', branch_id: 'main', action_id: 'held-model', evidence: { reused_model_output: true } };
+  events([reuse, executed, followup, transcript, captured, original, replacement, modelFinished]);
+  const report = reconcile(dir).channels;
+  assert.deepEqual(report.tool_reuse.assets.map(asset => asset.attempts[0].receipt), ['accepted', 'unverifiable', 'unverifiable']);
+  assert.equal(report.notification.assets[0].attempts[0].receipt, 'unverifiable');
+  const nativeAsset = report.native_message.assets[0];
+  assert.deepEqual(nativeAsset.attempts[0].native_entry_ids, ['native-1']);
+  assert.equal(nativeAsset.attempts[0].target_branch_id, 'winner');
+  assert.equal(nativeAsset.attempts[0].validation_id, 7);
+  assert.equal(nativeAsset.requests[0].request_id, 'r1');
+  assert.equal(report.model_output.assets[0].source_action_id, 'source-model');
+  assert.deepEqual(report.model_output.assets[0].attempts.map(a => [a.command_id, a.promote_command_id, a.receipt]),
+    [['replace', 'promote', 'accepted']]);
+  for (const terminal of [{ record: reuse, event: { message: 'command_result', command_id: 'reuse', status: 'failed' } },
+    { record: { ...reuse, runtime_promote_error: 'runtime declined' } }]) {
+    events([terminal.record, executed, ...(terminal.event ? [terminal.event] : [])]);
+    const failure = reconcile(dir).channels.tool_reuse.assets[0].attempts[0];
+    assert.equal(failure.receipt, 'rejected');
+    assert.equal(failure.evidence_conflict, true);
+  }
 });
 
 test('E2E penalty arithmetic, paired family bootstrap, and whole-pair exclusions', () => {
@@ -139,6 +207,12 @@ test('E2E penalty arithmetic, paired family bootstrap, and whole-pair exclusions
   assert.deepEqual(report.bootstrap, reportResults(data, 10_000, 27).bootstrap);
   assert.equal(reportResults({ pairs: [pair('t1', 0, 'failed')] }).S, null);
   assert.equal(reportResults({ pairs: [pair('t1', 0, 'failed')] }).bootstrap.reason, 'insufficient_families');
+  const weighted = reportResults({ exclude_interrupted: true, pairs: [pair('t1', 10, 'passed'),
+    { ...pair('t1', 20, 'passed'), repeat: 1 }, { ...pair('t2', 20, 'failed'), weight: 2 },
+    { ...pair('t2', 20, 'interrupted'), repeat: 1, weight: 2 }] }, 0);
+  assert.equal(weighted.control.weighted_mean_penalized_s, 55 / 3);
+  assert.equal(weighted.treatment.weighted_mean_penalized_s, 68 / 3);
+  assert.ok(Math.abs(weighted.S! - (-13 / 55)) < 1e-10);
 });
 
 test('E2E builds identical independent workspaces, respects verifier and reconciles mock fees', async t => {
@@ -150,7 +224,8 @@ test('E2E builds identical independent workspaces, respects verifier and reconci
     treatment: { name: 'treatment', driver: 'mock', mock: { files: { answer: 'wrong' }, events: [authority, cost('main', 'm1', 0.02)] } },
   }, { seed: 84 });
   t.after(() => rmSync(path.dirname(path.dirname(path.dirname(data.pairs[0].control.run_dir!))), { recursive: true, force: true }));
-  assert.equal(new Set(data.pairs.map(p => p.order)).size, 2);
+  assert.notEqual(data.pairs[0].order, data.pairs[1].order);
+  assert.notEqual(data.pairs[2].order, data.pairs[3].order);
   assert.ok(data.pairs.every(p => p.control.status === 'passed' && p.treatment.status === 'failed'));
   const report = reportResults(data);
   assert.equal(report.control.bill.cache_read_tokens, 20);

@@ -23,10 +23,10 @@ node tools/eval/reconcile.ts RUN_DIR [OTHER_RUN_DIR ...] --json
 ```
 
 ```sh
-node tools/eval/paired-step.ts cases.json --model mock --endpoint http://127.0.0.1:18080/v1/chat/completions --max-calls 8 --max-cost-usd 0 --seed 17 --json
+node tools/eval/paired-step.ts cases.json --mock --model mock --max-calls 8 --seed 17 --json
 ```
 
-Anthropic 兼容服务使用 `--api anthropic` 和该服务的 messages URL。API 凭据从 `EVAL_MODEL_API_KEY` 读取。远程必须提供 `--allow-live-model`、`--max-calls`、`--max-cost-usd`、`--approval-note`，还必须提供正数 `--reserve-cost-usd`（**供应商对一次请求可保证的费用上界**，不是预期费用；无法得到上界就不要运行）。没有返回费用的请求不会释放预留；服务报告超过约定上界会停止，并披露已经发生的超额。工具不会跟随重定向或执行任何工具调用。单步差异不直接等同于整任务净加速。
+Anthropic 兼容服务使用 `--api anthropic` 和该服务的 messages URL。API 凭据从 `EVAL_MODEL_API_KEY` 读取。`--mock` 不发网络请求。任何 `--endpoint` HTTP 请求（包括本机回环地址）都必须提供 `--allow-live-model`、`--max-calls`、`--max-cost-usd`、`--approval-note`，还必须提供正数 `--reserve-cost-usd`（**供应商对一次请求可保证的费用上界**，不是预期费用；无法得到上界就不要运行）。没有返回费用的请求不会释放预留；服务报告超过约定上界会停止，并披露已经发生的超额。工具不会跟随重定向或执行任何工具调用。单步差异不直接等同于整任务净加速。
 
 ## 端到端实验
 

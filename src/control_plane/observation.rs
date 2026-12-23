@@ -130,6 +130,12 @@ pub enum ObservationContent {
     ModelUsage {
         branch_id: String,
         action_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        status: Option<ActionStatus>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        synthetic: Option<bool>,
         model: String,
         input_tokens: Option<u64>,
         output_tokens: Option<u64>,

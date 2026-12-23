@@ -939,7 +939,7 @@ impl SpeculativeTree {
             return Ok(vec![]);
         }
         self.pending_commands.remove(command_id);
-        self.apply_command_result(branch_id, pending.operation, status, reason)
+        self.apply_command_result(branch_id, command_id, pending.operation, status, reason)
     }
 
     pub(in crate::control_plane) fn has_live_environment_dependents(&self, branch: &str) -> bool {
@@ -998,6 +998,7 @@ impl SpeculativeTree {
     fn apply_command_result(
         &mut self,
         branch_id: &str,
+        command_id: &str,
         operation: CommandOperation,
         status: CommandStatus,
         reason: Option<&str>,
@@ -1060,7 +1061,7 @@ impl SpeculativeTree {
                     }) =>
             {
                 let Some(PendingAcceptance {
-                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded, reuse, model_output },
+                    stage: AcceptanceStage::Committing { outcome, kept_source_environment, previous_status, accepted, yielded, reuse, model_output, validation_id },
                     ..
                 }) = self.pending_acceptance.take() else {
                     return Err(io::Error::other("committed Runtime acceptance has no pending state"));
@@ -1124,6 +1125,12 @@ impl SpeculativeTree {
                         && let Some(chance_id) = self.branch(branch_id)?.chance_id.clone()
                     {
                         let mut commands = Vec::new();
+                        let mut record = serde_json::json!({
+                            "branch_id": branch_id, "validation_id": validation_id,
+                            "disposition": "Salvage", "promote_command_id": command_id,
+                            "part": {"intent": "Salvage", "results": [], "model_output": model_output,
+                                "model_action_id": self.chance(&chance_id)?.operation_id},
+                        });
                         self.finish_salvage_with_model_output(
                             branch_id,
                             &chance_id,
@@ -1132,6 +1139,8 @@ impl SpeculativeTree {
                             true,
                             &mut commands,
                         )?;
+                        super::actions::record_delivery_target(&mut record, &commands);
+                        self.pending_records.push(record);
                         return Ok(commands);
                     }
                     if accepted {
@@ -1348,7 +1357,7 @@ impl SpeculativeTree {
                 }
             }
             if !followup.part.results.is_empty() {
-                commands.push(self.resolve_pending(
+                let command = self.resolve_pending(
                     winner,
                     operation_id,
                     serde_json::json!({
@@ -1357,7 +1366,14 @@ impl SpeculativeTree {
                         "results": followup.part.results,
                         "yield_candidate": Value::Null,
                     }),
-                )?);
+                )?;
+                let mut record = serde_json::json!({
+                    "branch_id": followup.branch_id, "validation_id": followup.validation_id,
+                    "disposition": "Salvage", "part": followup.part.ledger("Salvage"),
+                });
+                super::actions::record_delivery_target(&mut record, std::slice::from_ref(&command));
+                self.pending_records.push(record);
+                commands.push(command);
             }
             self.record_policy_deliveries(&followup.branch_id, winner, references.iter());
             if !references.is_empty() {
@@ -1477,5 +1493,70 @@ impl SpeculativeTree {
             .retain(|_, command| command.branch_id != branch_id);
         self.refresh_cleanup(branch_id)?;
         Ok(vec![])
+    }
+}
+
+#[cfg(test)]
+mod delivery_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn candidate(tree: &mut SpeculativeTree, operation: &str) -> String {
+        let chance = tree.admit_chance("authority", operation, "model", None, json!({}), None, Some(100)).unwrap();
+        let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(&chance, &json!({"kind": "model_output"})).unwrap() else {
+            unreachable!()
+        };
+        branch_id
+    }
+
+    #[test]
+    fn post_promote_followup_records_actual_delivery() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let sibling = candidate(&mut tree, "fallback-model");
+        let winner = candidate(&mut tree, "fallback-model");
+        let part = PartialDisposition { results: vec![NotifiedResult { id: "remaining".into(), files: vec![], notification: "new".into() }],
+            reuse: None, model_output: None };
+        tree.pending_post_promote.insert(winner.clone(), vec![PostPromoteFollowup {
+            branch_id: sibling.clone(), part: part.clone(), validation_id: 17,
+        }]);
+        let mut commands = Vec::new();
+        tree.apply_post_promote_followups(&winner, "inner-model", &mut commands).unwrap();
+        let [AgentCommand::ResolvePending { command_id, outcome: Some(outcome), .. }] = commands.as_slice() else { panic!("missing followup") };
+        assert_eq!(outcome["results"], json!(part.results));
+        let records = tree.drain_records();
+        let record = records.iter().find(|record| record["command_id"] == json!(command_id)).unwrap();
+        assert_eq!(record["part"], part.ledger("Salvage"));
+        assert_eq!(record["branch_id"], json!(sibling));
+        assert_eq!(record["target_branch_id"], json!(winner));
+        assert_eq!(record["validation_id"], 17);
+    }
+
+    #[test]
+    fn mixed_salvage_records_model_command_after_agent_promote() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        let source = candidate(&mut tree, "held-model-action");
+        let output = json!({"kind":"text", "text":"answer"});
+        tree.pending_acceptance = Some(PendingAcceptance { branch_id: source.clone(), interrupted: false,
+            stage: AcceptanceStage::Committing {
+                outcome: Acceptance::PartResults { results: vec!["file-action".into()] }, kept_source_environment: false,
+                previous_status: BranchStatus::Finished, accepted: true, yielded: None, reuse: vec![],
+                model_output: Some(output.clone()), validation_id: 18,
+            },
+        });
+        let commands = tree.apply_command_result(&source, "part-promote", CommandOperation::Promote, CommandStatus::Applied, None).unwrap();
+        let (command_id, operation_id) = commands.iter().find_map(|command| match command {
+            AgentCommand::ResolvePending { command_id, operation_id, outcome: Some(outcome), .. }
+                if outcome["model_output"] == output => Some((command_id, operation_id)),
+            _ => None,
+        }).unwrap();
+        let records = tree.drain_records();
+        let record = records.iter().find(|record| record["command_id"] == json!(command_id)).unwrap();
+        assert_eq!(record["promote_command_id"], "part-promote");
+        assert_eq!(record["validation_id"], 18);
+        assert_eq!(record["target_action_id"], json!(operation_id));
+        assert_eq!(record["part"]["model_action_id"], "held-model-action");
     }
 }

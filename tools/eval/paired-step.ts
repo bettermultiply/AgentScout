@@ -15,20 +15,34 @@ function freezeCase(input: Row, base: string) {
   const ledger = resolveRunLedger(run, true).events.map(obj);
   const points = ledger.filter(row => row.command_id === command && row.part != null);
   if (!points.length) throw Error(`No partial disposition for ${command}`);
-  const parts = points.map(row => obj(row.part));
-  for (const part of parts) {
-    if (!['Salvage', 'Yield'].includes(String(part.intent)) || part.model_output != null ||
-        rows(part.reuse_tool_result).length || rows(part.results).some(r => !Array.isArray(r.files) || r.files.length)) {
-      throw Error(`${command} is not a pure text Salvage/Yield delivery`);
-    }
-  }
   const point = points[0];
   const source = required(point.branch_id, 'source branch');
-  const text = required(rows(parts[0].results).find(r => r.id === action)?.notification, 'notification');
+  const text = required(rows(obj(point.part).results).find(r => r.id === action)?.notification, 'notification');
   const aliases = new Set(ledger.filter(row => row.branch_id === source && rows(obj(row.part).results).some(r => r.id === action))
     .flatMap(row => str(row.command_id) ?? []));
-  const request = ledger.find(row => row.message === 'model_request' && row.branch_id === branch && row.request_id === requestId);
-  if (!request || request.authority !== true || request.synthetic !== false || !Array.isArray(request.messages)) {
+  for (const row of ledger.filter(row => aliases.has(String(row.command_id)) && row.part != null)) {
+    const part = obj(row.part);
+    if (row.branch_id !== source || !['Salvage', 'Yield'].includes(String(part.intent)) || part.model_output != null ||
+        rows(part.reuse_tool_result).length || rows(part.results).some(r => !Array.isArray(r.files) || r.files.length)) {
+      throw Error(`${row.command_id} is not a pure text Salvage/Yield delivery`);
+    }
+  }
+  const aliasOrigin = (origin: Row) => aliases.has(String(origin.command_id)) &&
+    (origin.source_branch_id == null || origin.source_branch_id === source);
+  const sameOrigin = (origin: Row) => aliasOrigin(origin) && origin.action_id === action;
+  const carries = (origin: Row) => sameOrigin(origin) && origin.channel === 'notification';
+  const authorityRequests = ledger.filter(row => row.message === 'model_request' && row.authority === true && row.synthetic === false);
+  const origins = (row: Row) => [...rows(row.assets), ...rows(row.messages).map(entry => obj(entry.origin))];
+  const nonNotification = (origin: Row) => aliasOrigin(origin) && origin.channel !== 'notification';
+  if (ledger.some(row => nonNotification(obj(obj(row.entry).ascoutDelivery))) ||
+      authorityRequests.some(row => origins(row).some(nonNotification))) {
+    throw Error(`${command} has a non-notification delivery alias`);
+  }
+  const request = authorityRequests.find(row => origins(row).some(carries));
+  if (request && (request.branch_id !== branch || request.request_id !== requestId)) {
+    throw Error(`${requestId} is not the first real authority request carrying this notification`);
+  }
+  if (!request || !Array.isArray(request.messages)) {
     throw Error(`${requestId} requires a frozen, real authority request with message provenance`);
   }
   const withNotification: Row[] = [], withoutNotification: Row[] = [];
@@ -36,10 +50,13 @@ function freezeCase(input: Row, base: string) {
   for (const entry of rows(request.messages)) {
     const message = obj(entry.message), origin = obj(entry.origin);
     required(message.role, 'frozen message role');
-    const tagged = origin.channel === 'notification' && origin.action_id === action && aliases.has(String(origin.command_id));
-    const content = typeof message.content === 'string' ? message.content : rows(message.content).map(p => p.text).join('');
+    const tagged = carries(origin);
+    const parts = rows(message.content);
+    const content = typeof message.content === 'string' ? message.content : parts.map(p => p.text).join('');
     if (tagged) {
-      if (content !== text || message.role !== 'user') throw Error(`Unsupported notification representation in ${requestId}`);
+      if (content !== text || message.role !== 'user' || parts.some(part => part.type !== 'text')) {
+        throw Error(`Unsupported notification representation in ${requestId}`);
+      }
       if (!seen) withNotification.push(message);
       seen = true;
       selected ||= origin.command_id === command;
@@ -106,11 +123,11 @@ function summarize(response: Row, dialect: string) {
   };
 }
 
-export async function pairedStep(cases: unknown, flags: Row, base = process.cwd()) {
-  const { endpoint, remote } = modelEndpoint(flags.endpoint ?? 'http://127.0.0.1:18080/v1/chat/completions');
-  const budget = new ModelBudget(flags, remote);
-  const reserve = nonnegative(flags['reserve-cost-usd'] ?? (remote ? undefined : 0), 'reserve-cost-usd');
-  if (remote && reserve === 0) throw Error('Remote requests require a positive per-request maximum price (--reserve-cost-usd)');
+export async function pairedStep(cases: unknown, flags: Row, base = process.cwd(), mock?: (payload: Row) => Promise<Row>) {
+  if ((mock || flags.mock === true) && flags.endpoint !== undefined) throw Error('Choose either a mock or an HTTP endpoint');
+  const fake = mock ?? (flags.mock === true ? async () => ({ usage: { cost_usd: 0 } }) : undefined);
+  const budget = new ModelBudget(flags, !fake);
+  const endpoint = fake ? undefined : modelEndpoint(flags.endpoint);
   const model = required(flags.model, 'model');
   const dialect = flags.api ?? 'openai';
   if (dialect !== 'openai' && dialect !== 'anthropic') throw Error('api must be openai or anthropic');
@@ -136,8 +153,8 @@ export async function pairedStep(cases: unknown, flags: Row, base = process.cwd(
     for (const arm of order) {
       const start = process.hrtime.bigint();
       const payload = { ...(arm === 'with_notification' ? sample.a : sample.b), model, temperature, max_tokens: maxTokens, stream: false };
-      const result = await budget.call(key(sample.id, repeat, arm), reserve,
-        () => postModel(endpoint, payload, auth, AbortSignal.timeout(60_000)));
+      const result = await budget.call(key(sample.id, repeat, arm),
+        () => fake ? fake(payload) : postModel(endpoint!, payload, auth, AbortSignal.timeout(60_000)));
       if (!result) break;
       arms[arm] = { ...(result.response ? summarize(result.response, dialect) : {}), cost_usd: result.cost_usd,
         error: result.error, latency_ms: Number(process.hrtime.bigint() - start) / 1e6 };
@@ -165,9 +182,9 @@ export async function pairedStep(cases: unknown, flags: Row, base = process.cwd(
 
 if (import.meta.main) {
   const { positionals: [file, ...extra], values } = parseArgs({ allowPositionals: true, options: {
-    ...options, endpoint: { type: 'string' }, model: { type: 'string' }, api: { type: 'string' },
+    ...options, mock: { type: 'boolean' }, endpoint: { type: 'string' }, model: { type: 'string' }, api: { type: 'string' },
     'reserve-cost-usd': { type: 'string' }, 'max-output-tokens': { type: 'string' }, temperature: { type: 'string' },
   } });
-  if (!file || extra.length) throw Error('usage: node tools/eval/paired-step.ts CASES --model MODEL [--endpoint URL] [--json]');
+  if (!file || extra.length) throw Error('usage: node tools/eval/paired-step.ts CASES --model MODEL (--mock | --endpoint URL) [--json]');
   output(await pairedStep(jsonFile(file), values, path.dirname(path.resolve(file))), values.json);
 }

@@ -95,6 +95,7 @@ pub struct BranchDispositionOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PostPromoteFollowup {
     pub branch_id: String,
+    pub validation_id: u64,
     pub part: PartialDisposition,
 }
 
@@ -154,6 +155,7 @@ pub enum AcceptanceKind {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidationRecord {
+    pub(super) validation_id: u64,
     pub(super) branch_id: String,
     pub(super) hypothesis: Option<Value>,
     pub(super) verdict: String,
@@ -200,6 +202,7 @@ pub(super) enum AcceptanceStage {
         reuse: Vec<ToolReuse>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_output: Option<Value>,
+        validation_id: u64,
     },
     ResumingTarget {
         parent_branch_id: String,

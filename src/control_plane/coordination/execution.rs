@@ -474,6 +474,9 @@ impl<'a> Execution<'a> {
             AgentMessage::Usage {
                 branch_id,
                 action_id,
+                request_id,
+                status,
+                synthetic,
                 model,
                 usage,
                 started_at_ms,
@@ -482,6 +485,9 @@ impl<'a> Execution<'a> {
             } => Some(ObservationContent::ModelUsage {
                 branch_id: branch_id.clone(),
                 action_id: action_id.clone(),
+                request_id: request_id.clone(),
+                status: *status,
+                synthetic: *synthetic,
                 model: model.clone(),
                 input_tokens: usage["input"].as_u64(),
                 output_tokens: usage["output"].as_u64(),

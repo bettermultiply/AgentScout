@@ -485,6 +485,12 @@ pub enum AgentMessage {
         branch_id: String,
         #[serde(default)]
         action_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<ActionStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        synthetic: Option<bool>,
         model: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking_level: Option<String>,

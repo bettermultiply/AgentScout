@@ -9,17 +9,22 @@ export class ModelBudget {
   #committed = 0;
   stopReason?: string;
 
-  constructor(flags: Row, remote: boolean) {
-    if (remote && (flags['allow-live-model'] !== true || !String(flags['approval-note'] ?? '').trim() ||
-        flags['max-calls'] === undefined || flags['max-cost-usd'] === undefined)) {
-      throw Error('Remote model requires --allow-live-model, --max-calls, --max-cost-usd, and --approval-note');
+  readonly reserve: number;
+
+  constructor(flags: Row, http: boolean) {
+    if (http && (flags['allow-live-model'] !== true || !String(flags['approval-note'] ?? '').trim() ||
+        ['max-calls', 'max-cost-usd', 'reserve-cost-usd'].some(flag => flags[flag] === undefined))) {
+      throw Error('HTTP models require --allow-live-model, --max-calls, --max-cost-usd, --reserve-cost-usd, and --approval-note');
     }
+    this.reserve = nonnegative(flags['reserve-cost-usd'] ?? 0, 'reserve-cost-usd');
+    if (http && !this.reserve) throw Error('HTTP models require a positive --reserve-cost-usd');
     this.maxCalls = nonnegative(flags['max-calls'] ?? 100, 'max-calls', true);
     this.maxCost = nonnegative(flags['max-cost-usd'] ?? 0, 'max-cost-usd');
     this.approvalNote = typeof flags['approval-note'] === 'string' ? flags['approval-note'] : undefined;
   }
 
-  async call(id: string, reserve: number, send: () => Promise<Row>) {
+  async call(id: string, send: () => Promise<Row>) {
+    const reserve = this.reserve;
     if (this.stopReason) return;
     if (this.calls.length >= this.maxCalls) { this.stopReason = 'max_calls'; return; }
     if (reserve > this.maxCost - this.#committed) { this.stopReason = 'max_cost_usd'; return; }
@@ -56,7 +61,7 @@ export class ModelBudget {
 export function modelEndpoint(raw: unknown) {
   const endpoint = new URL(required(raw, 'endpoint'));
   if (!['http:', 'https:'].includes(endpoint.protocol) || endpoint.username || endpoint.password) throw Error('Invalid HTTP model endpoint');
-  return { endpoint, remote: !/^https?:\/\/(localhost|127\.0\.0\.1)([:/?#]|$)/i.test(String(raw)) };
+  return endpoint;
 }
 
 export async function postModel(endpoint: URL, body: Row, headers: Record<string, string>, signal: AbortSignal) {

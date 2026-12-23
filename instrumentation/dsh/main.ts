@@ -596,7 +596,8 @@ const driver: ProductDriver = {
                     const mappings = (command.reuse_tool_result as ToolReuseMapping[] | undefined) ?? [];
                     const reused = mappings.map(mapping => [
                         `${parent.id}:${mapping.target_action_id}`,
-                        { source: reusedToolResult(branch, parent, mapping), remainder: mapping.arguments ? mapping : undefined },
+                        { source: reusedToolResult(branch, parent, mapping), remainder: mapping.arguments ? mapping : undefined,
+                            origin: { command_id: command.command_id, source_branch_id: id, source_action_id: mapping.source_action_id } },
                     ] as const);
                     for (const [key, entry] of reused) boundaries.reusedToolResults.set(key, entry);
                     appendPartialResults(parent, command, branch);
