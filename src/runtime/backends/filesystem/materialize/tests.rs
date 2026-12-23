@@ -31,6 +31,119 @@ fn test_plan(host: &Path, authority: &Path, t0: Timestamp) -> Plan {
 }
 
 #[test]
+fn new_file_writeback_ignores_unrelated_sibling_changes() {
+    let host = tempfile::tempdir().unwrap();
+    let authority = tempfile::tempdir().unwrap();
+    let path = Path::new("new");
+    let unrelated = host.path().join("unrelated");
+    fs::write(authority.path().join(path), "sandbox").unwrap();
+    let mut plan = test_plan(host.path(), authority.path(), generation_start().unwrap());
+    fs::write(&unrelated, "host").unwrap();
+    plan.select(path, false, None).unwrap();
+    plan.check().unwrap();
+    assert!(plan.conflicts.is_empty(), "{:?}", plan.conflicts);
+
+    // Exercise the commit-time parent check as well as the preflight check.
+    generation_start().unwrap();
+    fs::remove_file(&unrelated).unwrap();
+    plan.apply().unwrap();
+    assert_eq!(fs::read(host.path().join(path)).unwrap(), b"sandbox");
+}
+
+#[test]
+fn same_path_edit_and_origin_deletion_conflict_in_preflight() {
+    let host = tempfile::tempdir().unwrap();
+    let authority = tempfile::tempdir().unwrap();
+    for path in ["edited", "deleted"] {
+        fs::write(host.path().join(path), "original").unwrap();
+        fs::write(authority.path().join(path), "sandbox").unwrap();
+    }
+    let mut plan = test_plan(host.path(), authority.path(), generation_start().unwrap());
+    fs::write(host.path().join("edited"), "host edit").unwrap();
+    fs::remove_file(host.path().join("deleted")).unwrap();
+    for path in ["edited", "deleted"] {
+        plan.select(Path::new(path), false, Some(b"host".to_vec()))
+            .unwrap();
+    }
+    plan.check().unwrap();
+    assert_eq!(
+        plan.conflicts[Path::new("edited")],
+        ("host path changed since the task began".into(), true)
+    );
+    assert_eq!(
+        plan.conflicts[Path::new("deleted")],
+        ("host deleted or moved the original path".into(), true)
+    );
+}
+
+#[test]
+fn new_file_writeback_rejects_a_destination_created_after_preflight() {
+    let host = tempfile::tempdir().unwrap();
+    let authority = tempfile::tempdir().unwrap();
+    let path = Path::new("new");
+    fs::write(authority.path().join(path), "sandbox").unwrap();
+    let mut plan = test_plan(host.path(), authority.path(), generation_start().unwrap());
+    plan.select(path, false, None).unwrap();
+    plan.check().unwrap();
+    assert!(plan.conflicts.is_empty());
+
+    fs::write(host.path().join(path), "host").unwrap();
+    let failure = plan.apply().unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("host changed during writeback")
+    );
+    assert_eq!(fs::read(host.path().join(path)).unwrap(), b"host");
+}
+
+#[test]
+fn new_file_writeback_rejects_a_replaced_parent() {
+    let host = tempfile::tempdir().unwrap();
+    let authority = tempfile::tempdir().unwrap();
+    let path = Path::new("parent/new");
+    fs::create_dir(host.path().join("parent")).unwrap();
+    fs::create_dir(authority.path().join("parent")).unwrap();
+    fs::write(authority.path().join(path), "sandbox").unwrap();
+    let mut plan = test_plan(host.path(), authority.path(), generation_start().unwrap());
+    plan.select(path, false, None).unwrap();
+    plan.check().unwrap();
+    assert!(plan.conflicts.is_empty());
+
+    fs::rename(host.path().join("parent"), host.path().join("old")).unwrap();
+    fs::create_dir(host.path().join("parent")).unwrap();
+    let failure = plan.apply().unwrap_err();
+    assert!(
+        failure
+            .to_string()
+            .contains("host changed during writeback")
+    );
+    assert!(!host.path().join(path).exists());
+    assert!(!host.path().join("old/new").exists());
+}
+
+#[test]
+fn staged_creation_rejects_a_destination_created_after_commit_check() {
+    let host = tempfile::tempdir().unwrap();
+    let authority = tempfile::tempdir().unwrap();
+    let path = Path::new("new");
+    fs::write(authority.path().join(path), "sandbox").unwrap();
+    let staged = authority.path().join(path);
+    let target = host.path().join(path);
+    let mut plan = test_plan(host.path(), authority.path(), generation_start().unwrap());
+    plan.select(path, false, None).unwrap();
+    plan.check().unwrap();
+
+    let entry = &plan.entries[path];
+    let result = plan.commit(path, entry.observed.as_ref(), |dir| {
+        fs::write(&target, "host").unwrap();
+        plan.publish_staged(dir, path, entry, &staged)
+    });
+    assert!(result.is_err());
+    assert_eq!(fs::read(target).unwrap(), b"host");
+}
+
+#[test]
 fn overwrite_redirect_uses_current_source_with_sandbox_changes() {
     let host = tempfile::tempdir().unwrap();
     let authority = tempfile::tempdir().unwrap();
