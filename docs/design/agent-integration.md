@@ -38,7 +38,7 @@ ASC-Proxy 是 Instrumentation 进程内的受管 Unix socket 客户端（不是�
 Interposer 负责产品无关的执行前拦截和等待点管理。
 
 - **无状态静态过滤**：用操作种类、名称和控制面已绑定的规则判断是否需要上报。静态条件可排除准入检查，可标记候选需要检查 `extent`，也可识别已隔离且静态允许的工具。没有裁决或 `Yield` 结算需求时，执行前无需往返控制面，action 生命周期事实仍照常上报。
-- **合并请求**：需要准入、候选推进或效果检查，或权威模型边界需要结算 `Yield` 时，发送一次 `before_action_request` 并挂起。控制面检查适用的 `extent`、`effect` 和 `admit`，Interposer 落实放行、挂起或拒绝。策略可在放行 Bash 时附带 `fork_trigger`；Runtime 原样执行命令，在确认外层 Bash 抵达策略选定的语句且该语句即将启动程序时尝试创建快照，不增加新的 Action。
+- **合并请求**：需要准入、候选推进或效果检查，或权威模型边界需要结算 `Yield` 时，发送一次 `before_action_request` 并挂起。控制面检查适用的 `extent`、`effect` 和 `admit`，Interposer 落实放行、挂起或拒绝。策略可在放行 Bash 时附带 `fork_trigger`；Runtime 保留原命令文本，外层 Bash 在执行所选语句之前同步触发一次执行中快照（支持单行管道和常见重定向）；触发与快照机制分离，不增加新的 Action。
 - **通用 action 协议**：围绕 action（模型推理、工具执行、启动 sub-agent 等）而非角色组织事件，关联 `task_id`、`branch_id`、`action_id`、`action_kind` 与可选 `parent_action_id`：
   - `before_action_request` 在执行前登记等待点和 action 身份；`ActionStarted` 记录动作实际开始时刻。
   - `ActionFinished`：报告终态（成功/失败/取消/超时）与 `evidence`，配对原 `action_id`。

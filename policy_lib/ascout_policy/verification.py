@@ -9,6 +9,7 @@ from fnmatch import fnmatchcase
 
 from . import info_match as shell
 from .schema import Admit, ForkTrigger
+from .shell_parse import SHELL_TOKEN_RE
 from .shell_split import match_or_fork_trigger, split_pipeline_stages, top_level_statements
 
 _PYTHON = r'python(?:[23](?:\.\d+)?)?'
@@ -1136,6 +1137,27 @@ def verification_tail(command: str | None) -> str | None:
     return None
 
 
+def _debug_stage_key(stage):
+    """Ignore printer whitespace without changing shell word or FD boundaries."""
+    tokens = []
+    position = end = 0
+    while position < len(stage):
+        token = SHELL_TOKEN_RE.match(stage, position)
+        if not token:
+            return (stage.strip(),)
+        position = token.end()
+        word = token[0]
+        if not word.strip(' \t'):
+            continue
+        if (word.startswith(('<', '>')) and tokens and token.start() == end
+                and re.fullmatch(r'[0-9]+', tokens[-1])):
+            tokens[-1] += word
+        else:
+            tokens.append(word)
+        end = position
+    return tuple(tokens)
+
+
 def _observed_verification_outcome(command, outcome):
     statements = top_level_statements(command)
     overall = verification_exit_code(outcome)
@@ -1155,7 +1177,7 @@ def _observed_verification_outcome(command, outcome):
         stages = split_pipeline_stages(statement)
         targets = list(_verification_stage_indices(stages))
         if targets:
-            expected.append((tuple(stages), targets))
+            expected.append((tuple(map(_debug_stage_key, stages)), targets))
     if not expected:
         return None
     if len(statements) == len(expected) == len(expected[0][0]) == 1:
@@ -1175,7 +1197,7 @@ def _observed_verification_outcome(command, outcome):
         stages = record.get('pipeline_commands', [source])
         if not isinstance(stages, list) or not all(isinstance(stage, str) for stage in stages):
             return None
-        stages = tuple(stage.strip() for stage in stages)
+        stages = tuple(map(_debug_stage_key, stages))
         if stages not in expected_commands:
             continue
         if next_check == len(expected) or stages != expected[next_check][0]:

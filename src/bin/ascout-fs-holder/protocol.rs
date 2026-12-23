@@ -590,12 +590,11 @@ impl Holder {
         let admission_fd = admission.as_ref().map(AsRawFd::as_raw_fd);
         let restrict_io_uring = enabled(request, "_fs_intercept");
         let fork_trigger = request["_fork_trigger"].as_u64().and_then(|offset| usize::try_from(offset).ok());
-        let expect_listener = fork_trigger.is_some();
-        let observation = match &spec {
+        let mut observation = match &spec {
             ExecSpec::Shell { script } => BashObservation::attach(&mut command, script, fork_trigger),
             ExecSpec::Argv { .. } => None,
         };
-        let marker = observation.as_ref().and_then(BashObservation::exec_marker);
+        let trigger_host = observation.as_mut().and_then(BashObservation::take_trigger_host);
         unsafe {
             command.pre_exec(move || {
                 if libc::setsid() < 0 {
@@ -607,8 +606,7 @@ impl Holder {
                 if let Some(fd) = admission_fd {
                     ascout::runtime::process::handshake::await_admission(
                         fd,
-                        expect_listener,
-                        marker,
+                        trigger_host.as_ref().map(AsRawFd::as_raw_fd),
                     )?;
                 }
                 Ok(())
@@ -616,6 +614,7 @@ impl Holder {
         }
         self.writers.lock().unwrap().spawning += 1;
         let spawned = command.spawn();
+        drop(command);
         drop(admission);
         let mut writers = self.writers.lock().unwrap();
         writers.spawning -= 1;

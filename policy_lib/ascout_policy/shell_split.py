@@ -34,7 +34,7 @@ def match_or_fork_trigger(command, predicate):
         if predicate(part.source):
             if not index:
                 return True
-            if len(part.lines) > 1:
+            if "\n" in part.source:
                 return False
             return ForkTrigger(statement_offset=len(command[:part.start].encode('utf-8')))
     return False

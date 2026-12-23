@@ -10,6 +10,10 @@ SHELL_HEREDOC_RE = re.compile(r"""(['"])([A-Za-z_][A-Za-z_0-9]*)\1""")
 SHELL_OPERATOR_RE = re.compile(
     r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<!\S)#.*|(?P<operator>(?<!\S)2>&1|[;&|<>()\n`$])"""
 )
+_SHELL_WORD_PART = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<substitution>`|\$\()""")
+_DOUBLE_QUOTED_SUBSTITUTION = re.compile(r"\\.|(?P<substitution>`|\$\()")
+
+
 SHELL_RESERVED = {
     '!', '{', '}', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until',
     'do', 'done', 'case', 'esac', 'select', 'function', 'time', 'coproc', '[[',
@@ -22,6 +26,16 @@ class Command:
     lines: list[int]
     before: str | None
     start: int
+
+
+def _has_command_substitution(word):
+    for part in _SHELL_WORD_PART.finditer(word):
+        if part['substitution']:
+            return True
+        if part[0].startswith('"'):
+            if any(inner['substitution'] for inner in _DOUBLE_QUOTED_SUBSTITUTION.finditer(part[0][1:-1])):
+                return True
+    return False
 
 
 def iter_shell_tokens(command):
@@ -67,7 +81,7 @@ def split_shell_commands(source):
                     return None
                 start = token.start() if start is None else start
                 stage_line = line + raw.count('\n')
-            if '`' in raw or '$(' in raw:
+            if ('`' in raw or '$(' in raw) and _has_command_substitution(raw):
                 return None
             if raw.startswith('<<'):
                 delimiter = SHELL_HEREDOC_RE.match(

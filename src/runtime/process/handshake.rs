@@ -1,5 +1,5 @@
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -23,30 +23,41 @@ pub(crate) fn admit(
     socket: &UnixStream,
     path: Option<&Path>,
     cancel: &CancelHandle,
-    expect_listener: bool,
     register: impl FnOnce() -> io::Result<()>,
-) -> Result<(Option<super::seccomp_notify::ExecAdmission>, GoGate), BackendError> {
+) -> Result<(Option<OwnedFd>, GoGate), BackendError> {
     let io_error = |error: io::Error| BackendError::new(error.to_string());
-    socket.set_read_timeout(Some(Duration::from_secs(2))).map_err(io_error)?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .map_err(io_error)?;
     let mut ready = [0];
     (&*socket).read_exact(&mut ready).map_err(io_error)?;
     if ready != [1] {
         return Err(BackendError::new("invalid command admission readiness"));
     }
     let (host, holder) = UnixStream::pair().map_err(io_error)?;
-    enable(&host).map_err(io_error)?;
-    host.set_read_timeout(Some(Duration::from_millis(20))).map_err(io_error)?;
+    enable(host.as_raw_fd()).map_err(io_error)?;
+    host.set_read_timeout(Some(Duration::from_millis(20)))
+        .map_err(io_error)?;
     crate::runtime::holder_control::send(socket, &holder).map_err(io_error)?;
     drop(holder);
     let deadline = Instant::now() + Duration::from_secs(2);
-    let child = loop {
+    let (child, trigger) = loop {
         if cancel.is_cancelled() {
             return Err(BackendError::interrupted());
         }
-        match pid(&host) {
-            Ok(pid) => break pid,
-            Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
-                && Instant::now() < deadline => continue,
+        match receive(host.as_raw_fd(), 0) {
+            Ok(Some((1, Some(pid), trigger))) => break (pid, trigger),
+            Ok(_) => return Err(BackendError::new("invalid command admission")),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::TimedOut
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                ) && Instant::now() < deadline =>
+            {
+                continue;
+            }
             Err(error) => return Err(io_error(error)),
         }
     };
@@ -54,33 +65,17 @@ pub(crate) fn admit(
         std::fs::write(path.join("cgroup.procs"), child.to_string()).map_err(io_error)?;
     }
     register().map_err(io_error)?;
-    let listener_fd = if expect_listener {
-        let fd = loop {
-            if cancel.is_cancelled() {
-                return Err(BackendError::interrupted());
-            }
-            match super::seccomp_notify::recv_admission(host.as_raw_fd()) {
-                Ok(fd) => break fd,
-                Err(error) if matches!(error.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
-                    && Instant::now() < deadline => continue,
-                Err(error) => return Err(io_error(error)),
-            }
-        };
-        fd
-    } else {
-        None
-    };
     if cancel.is_cancelled() {
         return Err(BackendError::interrupted());
     }
-    Ok((listener_fd, GoGate { host, pid: child }))
+    Ok((trigger, GoGate { host, pid: child }))
 }
 
-pub fn enable(socket: &UnixStream) -> io::Result<()> {
+pub(super) fn enable(fd: RawFd) -> io::Result<()> {
     let enabled: libc::c_int = 1;
     let result = unsafe {
         libc::setsockopt(
-            socket.as_raw_fd(),
+            fd,
             libc::SOL_SOCKET,
             libc::SO_PASSCRED,
             (&raw const enabled).cast(),
@@ -93,7 +88,12 @@ pub fn enable(socket: &UnixStream) -> io::Result<()> {
     Ok(())
 }
 
-pub fn pid(socket: &UnixStream) -> io::Result<u32> {
+// A zero-length seqpacket may carry credentials too; only a bare zero is EOF.
+// Own all received rights even when discarding a malformed message.
+pub(super) fn receive(
+    fd: RawFd,
+    flags: i32,
+) -> io::Result<Option<(u8, Option<u32>, Option<OwnedFd>)>> {
     let mut byte = 0_u8;
     let mut control = [0_usize; 8];
     let mut iov = libc::iovec {
@@ -105,60 +105,80 @@ pub fn pid(socket: &UnixStream) -> io::Result<u32> {
     msg.msg_iovlen = 1;
     msg.msg_control = control.as_mut_ptr().cast();
     msg.msg_controllen = size_of_val(&control);
-    let received = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    let received = unsafe { libc::recvmsg(fd, &mut msg, flags | libc::MSG_CMSG_CLOEXEC) };
     if received < 0 {
         return Err(io::Error::last_os_error());
     }
+    let mut pid = None;
+    let mut right = None;
+    let mut valid = received == 1 && msg.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) == 0;
     unsafe {
-        let hdr = libc::CMSG_FIRSTHDR(&msg);
-        if received == 1
-            && byte == 1
-            && msg.msg_flags & libc::MSG_CTRUNC == 0
-            && !hdr.is_null()
-            && (*hdr).cmsg_level == libc::SOL_SOCKET
-            && (*hdr).cmsg_type == libc::SCM_CREDENTIALS
-            && (*hdr).cmsg_len == libc::CMSG_LEN(size_of::<libc::ucred>() as u32) as usize
-        {
-            let credentials = libc::CMSG_DATA(hdr).cast::<libc::ucred>().read_unaligned();
-            if credentials.pid > 0 {
-                return Ok(credentials.pid as u32);
+        let mut hdr = libc::CMSG_FIRSTHDR(&msg);
+        while !hdr.is_null() {
+            let len = (*hdr).cmsg_len - libc::CMSG_LEN(0) as usize;
+            let data = libc::CMSG_DATA(hdr);
+            match ((*hdr).cmsg_level, (*hdr).cmsg_type) {
+                (libc::SOL_SOCKET, libc::SCM_CREDENTIALS) if len == size_of::<libc::ucred>() => {
+                    let credentials = data.cast::<libc::ucred>().read_unaligned();
+                    pid = u32::try_from(credentials.pid).ok().filter(|&pid| pid != 0);
+                }
+                (libc::SOL_SOCKET, libc::SCM_RIGHTS) => {
+                    for index in 0..len / size_of::<RawFd>() {
+                        let fd =
+                            OwnedFd::from_raw_fd(data.cast::<RawFd>().add(index).read_unaligned());
+                        valid &= right.replace(fd).is_none();
+                    }
+                }
+                _ => valid = false,
             }
+            hdr = libc::CMSG_NXTHDR(&msg, hdr);
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::InvalidData,
-        "missing command process credentials",
-    ))
+    if received == 0 && msg.msg_controllen == 0 && msg.msg_flags & libc::MSG_CTRUNC == 0 {
+        return Ok(None);
+    }
+    Ok(Some(if valid {
+        (byte, pid, right)
+    } else {
+        (0, None, None)
+    }))
 }
 
 /// Called from pre_exec, after the holder has consumed the full request.
-pub fn await_admission(
-    fd: libc::c_int,
-    expect_listener: bool,
-    marker: Option<(libc::c_int, libc::c_int)>,
-) -> io::Result<()> {
+pub fn await_admission(fd: RawFd, trigger: Option<RawFd>) -> io::Result<()> {
     let mut byte = 1_u8;
-    loop {
-        let status = unsafe { libc::send(fd, (&raw const byte).cast(), 1, libc::MSG_NOSIGNAL) };
-        if status == 1 {
-            break;
-        }
-        let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINTR) {
-            return Err(error);
+    let mut iov = libc::iovec {
+        iov_base: (&raw mut byte).cast(),
+        iov_len: 1,
+    };
+    let mut control = [0_usize; 8];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if let Some(trigger) = trigger {
+        msg.msg_control = control.as_mut_ptr().cast();
+        unsafe {
+            let size = size_of::<RawFd>() as u32;
+            msg.msg_controllen = libc::CMSG_SPACE(size) as usize;
+            let hdr = libc::CMSG_FIRSTHDR(&msg);
+            (*hdr).cmsg_level = libc::SOL_SOCKET;
+            (*hdr).cmsg_type = libc::SCM_RIGHTS;
+            (*hdr).cmsg_len = libc::CMSG_LEN(size) as usize;
+            libc::CMSG_DATA(hdr)
+                .cast::<RawFd>()
+                .write_unaligned(trigger);
         }
     }
-    if expect_listener {
-        use super::seccomp_notify::{install_exec_notify_filter, send_admission};
-
-        if let Some((slot, records, listener)) = marker.and_then(|(slot, records)| {
-            install_exec_notify_filter().ok().map(|listener| (slot, records, listener))
-        }) {
-            let sent = send_admission(fd, Some((slot, listener, records)));
-            unsafe { libc::close(listener) };
-            sent?;
-        } else {
-            send_admission(fd, None)?;
+    loop {
+        match unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) } {
+            1 => break,
+            0 => return Err(io::ErrorKind::WriteZero.into()),
+            _ => {
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
         }
     }
     loop {

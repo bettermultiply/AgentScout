@@ -35,7 +35,21 @@ class VerificationAdmissionTest(unittest.TestCase):
         for prefix in ('echo x > a && ', 'mkdir -p .scratch && '):
             with self.subTest(prefix=prefix):
                 self.assert_admission(prefix + 'pytest', Admit.deferred(ForkTrigger(len(prefix))))
-                self.assert_admission(prefix + 'pytest 2>&1 | tail -40', False)
+                self.assert_admission(prefix + 'pytest 2>&1 | tail -30', Admit.deferred(ForkTrigger(len(prefix))))
+                self.assert_admission(prefix + 'pytest 2>&1 |\n tail -30', False)
+
+    def test_deferred_offsets_in_original_source(self):
+        for prefix, target in (
+            ('mkdir -p .test-tmp/tmp\n', 'TMPDIR="$PWD/.test-tmp/tmp" python -m pytest -q'),
+            ('printf "中文" >/dev/null; ', 'pytest -q'),
+            ('echo x > a && ', "python -m pytest -W 'ignore:Deprecated call to `pkg_resources:DeprecationWarning'"),
+            ("python - <<'PY'\nprint('inspection')\nPY\n", 'pytest -q'),
+        ):
+            with self.subTest(prefix=prefix):
+                self.assert_admission(prefix + target, Admit.deferred(ForkTrigger(len(prefix.encode('utf-8')))))
+        for command in ('cache_dir=$(mktemp -d) && pytest -q',
+                        'cache_dir="$(mktemp -d)" && pytest -q', '(cd repo && pytest -q)'):
+            self.assert_admission(command, False)
 
     def test_cargo_fmt_without_check_is_not_verification(self):
         self.assert_admission('cargo fmt', False)
