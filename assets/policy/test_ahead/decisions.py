@@ -20,6 +20,7 @@ from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import entry_output, may_expose_environment
 from ascout_policy.verification import (
     covers_verification,
+    covers_verification_statement,
     is_non_mutating_verification,
     is_verification_call,
     is_verification_command,
@@ -157,7 +158,6 @@ def _fresh_verification_summary(
     action: ap.ToolRecord,
     command: str,
     candidate: ap.CandidateFacts,
-    authority_calls: Sequence[Mapping[str, Any]],
     observations: Sequence[ap.ToolRecord],
     workspace: str,
 ) -> ap.DeliveredResult | None:
@@ -168,8 +168,6 @@ def _fresh_verification_summary(
         or action.action_id in candidate.reused_source_actions
         or may_expose_environment(command)
         or not is_non_mutating_verification(command)
-        or not all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
-                   for call in authority_calls)
     ):
         return None
 
@@ -318,12 +316,21 @@ def match(
     if premise == 'conflict':
         return ap.Match.incompatible({'premise': 'conflict'})
 
+    calls = authority.tool_calls
+    latest = None
+    if candidate.yielded and not candidate.tool_reuse_eligible:
+        # Outside a live reuse boundary, the authority facts may still describe the fork.
+        latest = next((entry for entry in reversed(authority_suffix.completed_actions)
+                       if entry.kind == 'model_inference' and isinstance(entry.result, Mapping)), None)
+        if latest is not None:
+            calls = tuple(latest.result.get('tool_calls') or ())
+
     claimed = set(authority.claimed_targets)
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
     target_id = next(
         (
             call['id']
-            for call in authority.tool_calls
+            for call in calls
             if isinstance(call.get('id'), str) and call['id'] not in claimed
             and is_non_mutating_verification(auth_cmd := _verification_command(call))
             and match_verification_calls([source], [call], workspace=workspace)['matched']
@@ -335,16 +342,16 @@ def match(
     if target_id is not None:
         if (
             premise == 'unmodified'
-            and len(authority.tool_calls) == 1
+            and len(calls) == 1
             and not candidate.yielded
             and candidate.full_acceptance_eligible
         ):
             return ap.Match.compatible(details)
-        if action is None:
-            return ap.Match.incompatible({
-                **details, 'verification_running': True, 'target_action_id': target_id,
-            })
         if candidate.tool_reuse_eligible:
+            if action is None:
+                return ap.Match.incompatible({
+                    **details, 'verification_running': True, 'target_action_id': target_id,
+                })
             return ap.Match.incompatible(
                 details,
                 reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
@@ -353,20 +360,24 @@ def match(
                 ],
             )
 
-    # An absent outcome is not a text-only turn: its write intent is still unknown.
-    if action is None or (not authority.tool_calls and authority.status is None and authority.result is None):
-        return ap.Match.incompatible({**details, 'await_next': True})
-    # A yielded candidate can finish on a later turn with no pending reuse
-    # boundary. In that case, authority.tool_calls may still describe its fork.
-    calls = authority.tool_calls
-    if candidate.yielded:
-        latest = next((entry for entry in reversed(authority_suffix.completed_actions)
-                       if entry.kind == 'model_inference'), None)
-        if latest is not None and isinstance(latest.result, Mapping):
-            calls = (*calls, *(latest.result.get('tool_calls') or ()))
-    summary = _fresh_verification_summary(
-        action, cand_cmd, candidate, (*calls, *authority.active_tools), authority_observations, workspace,
+    if not calls:
+        # An absent outcome is not a text-only turn.
+        if latest is None and authority.status is None and authority.result is None:
+            return ap.Match.incompatible({**details, 'await_next': True})
+        return ap.Match.incompatible(details)
+    if not all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
+               for call in (*calls, *authority.active_tools)):
+        return ap.Match.incompatible(details)
+
+    corresponding = target_id is not None or any(
+        call.get('id') not in claimed
+        and (command := _verification_command(call)) is not None
+        and covers_verification_statement(cand_cmd, command, workspace)
+        for call in calls
     )
+    if action is None or not corresponding:
+        return ap.Match.incompatible({**details, 'await_next': premise == 'unmodified'})
+    summary = _fresh_verification_summary(action, cand_cmd, candidate, authority_observations, workspace)
     if summary is not None:
         return ap.Match.incompatible({**details, 'fresh_verification': True}, salvageable_results=[summary])
     return ap.Match.incompatible(details)
@@ -446,6 +457,10 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
 
     for cand in candidates:
         if cand.branch_id in dispositions:
+            continue
+        if cand.match.reusable_tools:
+            # A reuse-only result must not turn into a text handoff if its target was claimed.
+            dispositions[cand.branch_id] = ap.Discard()
             continue
         details = cand.match.details if isinstance(cand.match.details, Mapping) else {}
         safe = [

@@ -44,9 +44,9 @@ class VerificationPrefixTest(unittest.TestCase):
 class TestAheadSalvageTest(unittest.TestCase):
     def disposition(self, calls=(), *, action=result(), observations=(), eligible=False,
                     yielded_ids=(), finished=True, writes=(), freshness=None, authority_status='succeeded',
-                    completed_actions=(), yielded=False):
+                    completed_actions=(), yielded=False, reuse_eligible=True):
         candidate = ap.CandidateFacts._from_raw({
-            'full_acceptance_eligible': eligible, 'tool_reuse_eligible': True,
+            'full_acceptance_eligible': eligible, 'tool_reuse_eligible': reuse_eligible,
             'yielded_action_ids': yielded_ids, 'yielded': yielded, 'active_tools': [bash(COMMAND)] if action is None else [],
         })
         match = policy.match(
@@ -70,16 +70,38 @@ class TestAheadSalvageTest(unittest.TestCase):
                      bash(COMMAND + ' >check.log; tail -15 check.log'),
                      bash('mkdir -p .cache && ' + COMMAND)):
             with self.subTest(call=call):
-                self.assertIsInstance(self.disposition([bash('git diff'), call]), ap.Discard)
+                self.assertIsInstance(self.disposition([bash(COMMAND + '; git diff --check'), call]), ap.Discard)
 
-    def test_yielded_candidate_checks_later_turn_write_intent(self):
-        later = {'kind': 'model_inference', 'output': {'tool_calls': [bash('touch src/lib.rs')]}}
-        self.assertIsInstance(self.disposition(yielded=True, completed_actions=[later]), ap.Discard)
+    def test_yielded_candidate_uses_latest_turn_not_fork_calls(self):
+        for calls, expected in (
+            ([], ap.Discard),
+            ([bash('git status')], ap.Yield),
+            ([bash('touch src/lib.rs')], ap.Discard),
+            ([bash(COMMAND)], ap.Salvage),
+        ):
+            with self.subTest(calls=calls):
+                later = {'kind': 'model_inference', 'output': {'tool_calls': calls}}
+                self.assertIsInstance(self.disposition(
+                    [bash(COMMAND)], yielded=True, reuse_eligible=False, completed_actions=[later],
+                ), expected)
 
-    def test_pass_summary_on_readonly_and_text_turns(self):
-        for calls in ([], [bash('git diff')], [bash(COMMAND + '; git diff --check')],
-                      [{'name': 'grep', 'arguments': {'pattern': 'test'}},
-                       {'name': 'glob', 'arguments': {'pattern': '*.rs'}}]):
+    def test_text_only_turn_discards_even_while_candidate_is_running(self):
+        self.assertEqual(self.disposition(), ap.Discard())
+        self.assertEqual(self.disposition(action=None, finished=False), ap.Discard())
+
+    def test_unrelated_readonly_turn_yields_without_text(self):
+        for calls in ([bash('git status')], [bash('git diff')],
+                      [{'name': 'read', 'arguments': {'path': 'src/lib.rs'}},
+                       {'name': 'grep', 'arguments': {'pattern': 'test'}}],
+                      [bash('cargo test --doc; git diff --check')],
+                      [bash('cd other && ' + COMMAND + '; git status')]):
+            with self.subTest(calls=calls):
+                self.assertEqual(self.disposition(calls), ap.Yield())
+
+    def test_pass_summary_only_for_covered_statement_in_compound_command(self):
+        for calls in ([bash(COMMAND + '; git diff --check')],
+                      [bash('env -u TMPDIR ' + COMMAND + ' && git status')],
+                      [bash('cargo test --doc; ' + COMMAND + '; git status')]):
             with self.subTest(calls=calls):
                 action = result(output='old warning\n' * 200 + 'test result: ok. 10 passed\n')
                 disp = self.disposition(calls, action=action, eligible=True)
@@ -94,10 +116,11 @@ class TestAheadSalvageTest(unittest.TestCase):
                 self.assertLessEqual(len(note), 1500)
 
     def test_failure_summary_ends_candidate_and_preserves_exit_code(self):
-        disp = self.disposition([bash('git status')], finished=False, action=result(
+        disp = self.disposition([bash(COMMAND)], reuse_eligible=False, finished=False, action=result(
             code=101, output='error[E1234]: failed to compile\n' + 'details\n' * 600 + 'test failed\n',
         ))
         self.assertIsInstance(disp, ap.Salvage)
+        self.assertFalse(disp.reuse_tool_result)
         note = disp.results[0].notification
         self.assertIn('Exit code: 101', note)
         self.assertIn('error[E1234]', note)
@@ -106,29 +129,48 @@ class TestAheadSalvageTest(unittest.TestCase):
 
     def test_match_still_prefers_promote_and_reuse(self):
         self.assertIsInstance(self.disposition([bash(COMMAND)], eligible=True), ap.Promote)
-        disp = self.disposition([bash('env -u TMPDIR ' + COMMAND), bash('git diff')])
+        disp = self.disposition([bash('env -u TMPDIR ' + COMMAND)])
         self.assertIsInstance(disp, ap.Salvage)
         self.assertEqual(disp.reuse_tool_result[0].target_action_id, 'target')
         self.assertNotIn('Fresh speculative verification', disp.results[0].notification)
 
-    def test_running_invalid_and_stale_results_are_not_delivered(self):
-        self.assertIsInstance(self.disposition(action=None, finished=False), ap.Yield)
+    def test_losing_same_reuse_target_does_not_deliver_text(self):
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        match = policy.match(
+            ap.CandidateFacts._from_raw({'tool_calls': [bash(COMMAND)]}),
+            ap.AuthoritySuffix._from_raw(None), candidate, [result()],
+            ap.ActionFreshness._from_raw(None), '/workspace', (), (),
+        )
+        dispositions = policy.dispose([ap.DisposeCandidate._from_raw({
+            'branch_id': branch_id, 'is_finished': True,
+            'candidate': candidate, 'match': match.to_dict(),
+        }) for branch_id in ('first', 'second')]).by_branch
+        self.assertTrue(dispositions['first'].reuse_tool_result)
+        self.assertEqual(dispositions['second'], ap.Discard())
+
+    def test_waits_for_running_matching_verification_when_reuse_is_eligible(self):
+        calls = [bash(COMMAND)]
+        self.assertEqual(self.disposition(calls, action=None, finished=False), ap.Wait())
+        self.assertEqual(self.disposition(calls, action=None, finished=False, reuse_eligible=False), ap.Yield())
+
+    def test_invalid_and_stale_results_are_not_delivered(self):
         self.assertIsInstance(self.disposition(authority_status=None), ap.Yield)
-        self.assertIsInstance(self.disposition(action=result(code=127)), ap.Discard)
-        self.assertIsInstance(self.disposition(writes=['src/lib.rs']), ap.Discard)
-        self.assertIsInstance(self.disposition(writes=['README.md'], freshness={
+        self.assertIsInstance(self.disposition([bash(COMMAND)], action=result(code=127)), ap.Discard)
+        self.assertIsInstance(self.disposition([bash(COMMAND)], writes=['src/lib.rs']), ap.Discard)
+        self.assertIsInstance(self.disposition([bash(COMMAND)], reuse_eligible=False, writes=['README.md'], freshness={
             'available': True, 'statuses': {'source': 'fresh'},
         }), ap.Salvage)
 
     def test_suppresses_already_delivered_conclusion(self):
-        first = self.disposition()
+        calls = [bash(COMMAND)]
+        first = self.disposition(calls, reuse_eligible=False)
         self.assertIsInstance(first, ap.Salvage)
         previous = ap.ToolRecord._from_raw(dict(
             bash('env -u TMPDIR ' + COMMAND), action_id='other', status='succeeded',
             result={'exit_code': 0}, source_branch_id='other-branch', timestamp_ms=5,
             notification=first.results[0].notification,
         ))
-        self.assertIsInstance(self.disposition(observations=[previous]), ap.Discard)
-        self.assertIsInstance(self.disposition(yielded_ids=['source']), ap.Discard)
+        self.assertIsInstance(self.disposition(calls, reuse_eligible=False, observations=[previous]), ap.Discard)
+        self.assertIsInstance(self.disposition(calls, reuse_eligible=False, yielded_ids=['source']), ap.Discard)
         edit = ap.ToolRecord._from_raw({'tool_name': 'edit', 'status': 'succeeded', 'timestamp_ms': 8})
-        self.assertIsInstance(self.disposition(observations=[edit, previous]), ap.Salvage)
+        self.assertIsInstance(self.disposition(calls, reuse_eligible=False, observations=[edit, previous]), ap.Salvage)

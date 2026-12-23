@@ -1114,6 +1114,18 @@ def covers_verification(previous: str, command: str, workspace: str | None = Non
     return not remaining
 
 
+def covers_verification_statement(previous: str, command: str, workspace: str | None = None) -> bool:
+    """Does the candidate cover a full check within a compound command?"""
+    if len(top_level_statements(command) or ()) < 2:
+        return False
+    candidate, required = _command(previous), _command(command)
+    if not (candidate and required):
+        return False
+    # Use the parsed checks so a preceding `cd` still applies to each statement.
+    return any(not _cover_checks(candidate.checks, [check], workspace)[1]
+               for check in required.checks)
+
+
 def contains_verification(source: str) -> bool:
     from .guards import bash_commands
     from .shell_parse import iter_shell_tokens, split_shell_commands
