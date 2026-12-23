@@ -16,8 +16,9 @@ from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import is_scratch_write
 from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import collect_readonly_salvage
-from ascout_policy.shell_split import match_or_fork_trigger, top_level_statements
+from ascout_policy.shell_split import top_level_statements
 from ascout_policy.verification import (
+    admit_verification,
     is_verification_call,
     is_verification_command,
     is_verification_entry,
@@ -60,11 +61,7 @@ def _passing_verification(entry: ap.ToolRecord) -> bool:
 
 
 def admit(op: ap.AdmitOp) -> bool | dict[str, Any]:
-    command = op.arguments.get('command')
-    result = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
-    if isinstance(result, ap.ForkTrigger):
-        return ap.Admit.deferred(result)
-    return bool(result)
+    return admit_verification(op.arguments.get('command'))
 
 
 def predict(

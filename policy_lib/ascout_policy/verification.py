@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 
 from . import info_match as shell
+from .schema import Admit, ForkTrigger
+from .shell_split import match_or_fork_trigger, split_pipeline_stages, top_level_statements
 
 _PYTHON = r'python(?:[23](?:\.\d+)?)?'
 _FRAMEWORKS = {'pytest', 'unittest'}
@@ -125,6 +127,7 @@ VERIFICATION_SPEC = VerificationSpec()
 class Batch:
     checks: list = field(default_factory=list)
     observations: list = field(default_factory=list)
+    has_scratch_setup: bool = False
     masks_exit: bool = False
     short_circuits: bool = False
     masks_short_circuit: bool = False
@@ -355,12 +358,13 @@ _RUNNERS = {
     'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
     'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc',
 }
+_PACKAGE_SCRIPTS = frozenset({'test', 'build', 'check', 'lint', 'typecheck'})
 _TARGETS = {
     'cargo': {'test', 'check', 'clippy', 'build'},
     'go': {'test', 'build', 'vet'},
-    'npm': {'test', 'build', 'check', 'lint'},
-    'pnpm': {'test', 'build', 'check', 'lint'},
-    'yarn': {'test', 'build', 'check', 'lint'},
+    'npm': _PACKAGE_SCRIPTS,
+    'pnpm': _PACKAGE_SCRIPTS,
+    'yarn': _PACKAGE_SCRIPTS,
     'make': {'test', 'check', 'build'},
     'mvn': {'test', 'verify'},
     'gradle': {'test', 'check', 'build'},
@@ -383,6 +387,8 @@ def _matches_verification_runner(words, *, skip_flags):
                 return True
             return bool(args and args[0] in _RUNNERS)
         return bool(args and (args[0].rsplit('/', 1)[-1] in _RUNNERS or args[0].split('/')[-2:] == ['bin', 'test']))
+    if name == 'cargo' and args[:1] == ['fmt']:
+        return '--check' in args[:args.index('--') if '--' in args else len(args)]
     if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
         args = args[1:]
     return name in _RUNNERS or runner.split('/')[-2:] == ['bin', 'test'] or bool(args and args[0] in _TARGETS.get(name, ()))
@@ -734,7 +740,9 @@ def _parse_command(command):
             batch.checks_first_in_chain &= first
             batch.checks.append((check, tuple(cwd)))
             batch.masks_exit |= masked or sequence_continues
-        elif not _scratch_setup(part, cwd):
+        elif _scratch_setup(part, cwd):
+            batch.has_scratch_setup = True
+        else:
             observed = ' && '.join([*(f'cd {shlex.quote(path)}' for path in cwd), part])
             args = {'command': observed}
             if not shell.is_readonly_action('bash', args):
@@ -1007,16 +1015,28 @@ def _stage_words(stage):
     return _unwrap_timeout(words)
 
 
+def _verification_stage_indices(stages):
+    for index, stage in enumerate(stages):
+        if _matches_verification_runner(_stage_words(stage), skip_flags=_NON_RUN_FLAGS):
+            yield index
+
+
 def verification_stage_index(command):
     """Return the 0-based pipeline stage index of the first verification runner, or None."""
-    from .shell_split import split_pipeline_stages
+    return next(_verification_stage_indices(split_pipeline_stages(command)), None)
 
-    if not isinstance(command, str) or not command.strip():
-        return None
-    for index, stage in enumerate(split_pipeline_stages(command)):
-        if _matches_verification_runner(_stage_words(stage), skip_flags=_NON_RUN_FLAGS):
-            return index
-    return None
+
+def admit_verification(command) -> bool | dict:
+    """Admit a whole verification batch or defer to a later verification statement."""
+    batch = _command(command)
+    if batch and batch.checks and not batch.has_scratch_setup:
+        # Whole-command recognition can include inline checks invisible to the
+        # Bash observer. Only bypass the trigger when it can see every check.
+        statements = top_level_statements(command) or ()
+        if sum(verification_stage_index(stmt) is not None for _, stmt in statements) == len(batch.checks):
+            return True
+    trigger = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
+    return Admit.deferred(trigger) if isinstance(trigger, ForkTrigger) else trigger
 
 
 def tool_succeeded(entry) -> bool:
@@ -1096,8 +1116,6 @@ def contains_verification(source: str) -> bool:
 
 def verification_tail(command: str | None) -> str | None:
     """Return the verification statement (or command itself) for single or compound Bash commands."""
-    from .shell_split import top_level_statements
-
     if not isinstance(command, str) or not command.strip():
         return None
     if is_verification_command(command):
@@ -1112,8 +1130,6 @@ def verification_tail(command: str | None) -> str | None:
 
 
 def _observed_verification_outcome(command, outcome):
-    from .shell_split import split_pipeline_stages, top_level_statements
-
     statements = top_level_statements(command)
     overall = verification_exit_code(outcome)
     details = outcome.get('details')
@@ -1128,8 +1144,7 @@ def _observed_verification_outcome(command, outcome):
     expected = []
     for _, statement in statements:
         stages = split_pipeline_stages(statement)
-        targets = [i for i, stage in enumerate(stages)
-                   if _matches_verification_runner(_stage_words(stage), skip_flags=_NON_RUN_FLAGS)]
+        targets = list(_verification_stage_indices(stages))
         if targets:
             expected.append((tuple(stages), targets))
     if not expected:
