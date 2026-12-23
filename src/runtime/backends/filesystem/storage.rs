@@ -67,9 +67,18 @@ impl Storage {
                 return Err(failure);
             }
         }
-        let device = run(Command::new("losetup")
-            .args(["--find", "--show"])
-            .arg(&source))?;
+        let device = match run(Command::new("losetup")
+            .args(["--find", "--show", "--direct-io=on"])
+            .arg(&source))
+        {
+            Ok(device) => device,
+            Err(failure) => {
+                eprintln!("filesystem: loop direct I/O failed; retrying buffered: {failure}");
+                run(Command::new("losetup")
+                    .args(["--find", "--show"])
+                    .arg(&source))?
+            }
+        };
         let mut storage = Self {
             directory: directory.to_owned(),
             image,
