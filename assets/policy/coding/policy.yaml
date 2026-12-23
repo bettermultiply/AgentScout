@@ -94,7 +94,9 @@ rules:
           more edits or inspection are needed first), stop immediately without calling any tool.
     extent: test_ahead_extent
     effect: allow
-    match: test_ahead_match
+    match:
+      function: test_ahead_match
+      history: {mode: transcript_tail, max_entries: 16}
     dispose: test_ahead_dispose
   - name: bash_verification
     admit:

@@ -35,5 +35,7 @@ rules:
           more edits or inspection are needed first), stop immediately without calling any tool.
     extent: extent
     effect: allow
-    match: match
+    match:
+      function: match
+      history: {mode: transcript_tail, max_entries: 16}
     dispose: dispose

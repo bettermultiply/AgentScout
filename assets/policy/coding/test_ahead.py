@@ -20,15 +20,18 @@ from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import entry_output, may_expose_environment
 from ascout_policy.verification import (
     covers_verification,
+    is_non_mutating_verification,
     is_verification_call,
     is_verification_command,
     is_verification_entry,
+    match_verification_calls,
     tool_succeeded,
     verification_outcome,
     verification_ran_all_commands,
 )
 
 _DEFAULT_MAX_NOTIFICATION_CHARS = 12000
+_FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
 
 
 def _last_turn_tools(history: ap.History) -> list[ap.ToolRecord]:
@@ -142,6 +145,59 @@ def _check_premise(
     return 'conflict'
 
 
+def _no_write_intent(tool: str | None, args: Mapping[str, Any] | None) -> bool:
+    return (
+        tool in ('read', 'grep', 'glob')
+        or is_readonly_action(tool, args)
+        or tool == 'bash' and isinstance(args, Mapping) and is_non_mutating_verification(args.get('command'))
+    )
+
+
+def _fresh_verification_summary(
+    action: ap.ToolRecord,
+    command: str,
+    candidate: ap.CandidateFacts,
+    authority_calls: Sequence[Mapping[str, Any]],
+    observations: Sequence[ap.ToolRecord],
+    workspace: str,
+) -> ap.DeliveredResult | None:
+    code = _verification_exit(action)
+    if (
+        code is None
+        or action.action_id in candidate.yielded_action_ids
+        or action.action_id in candidate.reused_source_actions
+        or may_expose_environment(command)
+        or not is_non_mutating_verification(command)
+        or not all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
+                   for call in authority_calls)
+    ):
+        return None
+
+    # Only compare prior handoffs from this workspace state. The observation
+    # carries the check's execution time, not the later delivery time.
+    last_write = max((entry.timestamp_ms for entry in observations
+                      if not entry.source_branch_id and entry.tool_name
+                      and not _no_write_intent(entry.tool_name, entry.arguments)), default=0)
+    for entry in observations:
+        if (entry.source_branch_id and (entry.notification or '').startswith(_FRESH_VERIFICATION)
+                and (entry.started_at_ms or entry.timestamp_ms) >= last_write
+                and (previous := _verification_command(entry)) is not None
+                and _verification_exit(entry) == code
+                and covers_verification(previous, command, workspace)
+                and covers_verification(command, previous, workspace)):
+            return None
+
+    limit = 1500 if code == 0 else 3500
+    header = f'{_FRESH_VERIFICATION}\nCommand: {truncate_text(command, 500)}\nExit code: {code}\n'
+    output = entry_output(action).rstrip()
+    budget = limit - len(header)
+    if code == 0:
+        output = '\n'.join(output.splitlines()[-20:])[-budget:]
+    else:
+        output = truncate_text(output, budget)
+    return ap.DeliveredResult(id=action.action_id, notification=header + output, files=())
+
+
 def _fixture_experiment(
     actions: Sequence[ap.ToolRecord],
     candidate: ap.CandidateFacts,
@@ -248,7 +304,10 @@ def match(
     candidate_results: Sequence[ap.ToolRecord],
     action_freshness: ap.ActionFreshness,
     workspace: str,
+    history: ap.History,
+    authority_observations: Sequence[ap.ToolRecord],
 ) -> ap.Match:
+    _ = history  # Requests authority_observations from context.rs.
     actions = _completed_tool_actions(candidate_results)
     cand = _candidate_verification(actions, candidate.active_tools)
     if cand is None:
@@ -260,53 +319,57 @@ def match(
         return ap.Match.incompatible({'premise': 'conflict'})
 
     claimed = set(authority.claimed_targets)
-    auth_verifications = [
-        (call, cmd)
-        for call in authority.tool_calls
-        if call.get('id') not in claimed and (cmd := _verification_command(call)) is not None
-    ]
-    if not auth_verifications:
-        return ap.Match.incompatible({'premise': premise, 'await_next': True})
-
-    matched_call = next(
+    source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
+    target_id = next(
         (
-            call
-            for call, auth_cmd in auth_verifications
-            if covers_verification(cand_cmd, auth_cmd, workspace)
+            call['id']
+            for call in authority.tool_calls
+            if isinstance(call.get('id'), str) and call['id'] not in claimed
+            and is_non_mutating_verification(auth_cmd := _verification_command(call))
+            and match_verification_calls([source], [call], workspace=workspace)['matched']
             and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))
         ),
         None,
     )
-    if matched_call is None:
-        return ap.Match.incompatible({'premise': premise, 'command_matched': False})
+    details = {'premise': premise, 'command_matched': target_id is not None}
+    if target_id is not None:
+        if (
+            premise == 'unmodified'
+            and len(authority.tool_calls) == 1
+            and not candidate.yielded
+            and candidate.full_acceptance_eligible
+        ):
+            return ap.Match.compatible(details)
+        if action is None:
+            return ap.Match.incompatible({
+                **details, 'verification_running': True, 'target_action_id': target_id,
+            })
+        if candidate.tool_reuse_eligible:
+            return ap.Match.incompatible(
+                details,
+                reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
+                salvageable_results=[
+                    ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
+                ],
+            )
 
-    if (
-        premise == 'unmodified'
-        and len(authority.tool_calls) == 1
-        and not candidate.yielded
-        and candidate.full_acceptance_eligible
-    ):
-        return ap.Match.compatible({'premise': premise, 'command_matched': True})
-
-    target_id = matched_call.get('id')
-    if not isinstance(target_id, str):
-        return ap.Match.incompatible({'premise': premise, 'command_matched': False})
-
-    if action is None:
-        return ap.Match.incompatible({
-            'premise': premise,
-            'command_matched': True,
-            'verification_running': True,
-            'target_action_id': target_id,
-        })
-
-    return ap.Match.incompatible(
-        {'premise': premise, 'command_matched': True},
-        reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
-        salvageable_results=[
-            ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
-        ],
+    # An absent outcome is not a text-only turn: its write intent is still unknown.
+    if action is None or (not authority.tool_calls and authority.status is None and authority.result is None):
+        return ap.Match.incompatible({**details, 'await_next': True})
+    # A yielded candidate can finish on a later turn with no pending reuse
+    # boundary. In that case, authority.tool_calls may still describe its fork.
+    calls = authority.tool_calls
+    if candidate.yielded:
+        latest = next((entry for entry in reversed(authority_suffix.completed_actions)
+                       if entry.kind == 'model_inference'), None)
+        if latest is not None and isinstance(latest.result, Mapping):
+            calls = (*calls, *(latest.result.get('tool_calls') or ()))
+    summary = _fresh_verification_summary(
+        action, cand_cmd, candidate, (*calls, *authority.active_tools), authority_observations, workspace,
     )
+    if summary is not None:
+        return ap.Match.incompatible({**details, 'fresh_verification': True}, salvageable_results=[summary])
+    return ap.Match.incompatible(details)
 
 
 def match_early_modify(
@@ -320,10 +383,12 @@ def match_early_modify(
     authority_observations: Sequence[ap.ToolRecord],
     policy_config: Mapping[str, Any],
 ) -> ap.Match:
-    _ = history  # Requested so context.rs populates authority_observations for deduplication.
     actions = _completed_tool_actions(candidate_results)
     if not any(_is_mutation(entry, workspace) for entry in actions):
-        return match(authority, authority_suffix, candidate, candidate_results, action_freshness, workspace)
+        return match(
+            authority, authority_suffix, candidate, candidate_results, action_freshness, workspace,
+            history, authority_observations,
+        )
 
     premise = _check_premise(actions, authority_suffix, action_freshness)
     if premise == 'conflict':
@@ -397,7 +462,10 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             claimed_targets.add(wait_target)
             dispositions[cand.branch_id] = ap.Wait()
         elif safe:
-            dispositions[cand.branch_id] = ap.Salvage(results=safe) if cand.is_finished else ap.Yield(results=safe)
+            dispositions[cand.branch_id] = (
+                ap.Salvage(results=safe) if cand.is_finished or details.get('fresh_verification')
+                else ap.Yield(results=safe)
+            )
         elif details.get('await_next'):
             dispositions[cand.branch_id] = ap.Yield()
         else:
