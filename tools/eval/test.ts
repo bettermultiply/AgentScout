@@ -486,6 +486,10 @@ for (const pricing of [undefined, { input: 0, output: 0, cacheRead: 0, cacheWrit
 
 test('live E2E isolates credentials, preserves AB/BA and stops whole suite at the shared cap', async t => {
   const { dir } = fixture(t);
+  // Exercise a nested TMPDIR, where the old arm names exceeded the socket budget.
+  const oldTmp = process.env.TMPDIR;
+  process.env.TMPDIR = fixture(t).dir;
+  t.after(() => { if (oldTmp === undefined) delete process.env.TMPDIR; else process.env.TMPDIR = oldTmp; });
   const keyEnv = 'EVAL_TEST_UPSTREAM_KEY';
   const secret = 'parent-only-test-key';
   process.env[keyEnv] = secret;
@@ -500,6 +504,7 @@ test('live E2E isolates credentials, preserves AB/BA and stops whole suite at th
   const child = `
     const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
     const env = process.env;
+    assert.ok(Buffer.byteLength(path.join(env.HOME, '.local/share/ascout/runs/run-XXXXXX/agent.sock')) < 100);
     assert.equal(env.${keyEnv}, undefined);
     assert.equal(fs.existsSync(path.join(env.HOME, '.pi/agent/auth.json')), false);
     const model = JSON.parse(fs.readFileSync(env.ASCOUT_EVAL_MODELS)).providers.local;

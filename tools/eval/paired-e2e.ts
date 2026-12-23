@@ -92,7 +92,7 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
   const pairs: Pair[] = [];
   const tasks = rows(suite.tasks);
   if (!tasks.length || new Set(tasks.map(t => t.task_id)).size !== tasks.length || !repeats) throw Error('Expected unique tasks and positive repeats');
-  const root = await mkdtemp(path.join(tmpdir(), 'ascout-eval-'));
+  const root = await mkdtemp(path.join(tmpdir(), 'ae-'));
   const env = { PATH: process.env.PATH, LANG: 'C.UTF-8' };
   let interrupted = false;
   try {
@@ -122,9 +122,10 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
       let order: Pair['order'] = 'AB';
       for (let repeat = 0; repeat < repeats && !interrupted && !proxy?.signal.aborted; repeat++) {
         // Prepare once, then snapshot both arms before the first can mutate anything.
-        const pairDir = await mkdtemp(path.join(root, 'pair-'));
-        const baseline = path.join(pairDir, 'start');
-        await mkdir(baseline);
+        // Keep the isolated HOME short enough for the control plane's Unix socket.
+        const pairDir = path.join(root, `p${pairs.length}`);
+        const baseline = path.join(pairDir, 's');
+        await mkdir(baseline, { recursive: true });
         if (work.template !== undefined) {
           const template = await realpath(path.resolve(base, required(work.template, 'template')));
           await checkWorkspace(template);
@@ -134,7 +135,7 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
         await mkdir(prepareEnv.HOME);
         const prepared = work.prepare === undefined ? 'passed' : await command(work.prepare, baseline, prepareEnv, fields.timeout_s, proxy?.signal);
         if (prepared === 'passed') await checkWorkspace(baseline);
-        const armDirs = { control: path.join(pairDir, 'control'), treatment: path.join(pairDir, 'treatment') };
+        const armDirs = { control: path.join(pairDir, 'c'), treatment: path.join(pairDir, 't') };
         if (prepared === 'passed') for (const dir of Object.values(armDirs)) {
           await cp(baseline, path.join(dir, 'workspace'), { recursive: true, verbatimSymlinks: true });
           await mkdir(path.join(dir, 'run'));
