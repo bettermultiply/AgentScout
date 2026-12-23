@@ -1403,7 +1403,7 @@ impl PolicyEngine {
         let mut slot = self.worker.lock().unwrap();
         Self::clear_worker(&mut slot)?;
         let worker = if policy.bindings().any(|(_, _, binding)| binding.python().is_some()) {
-            let worker = Worker::start(&policy.manifest(), &self.python)?;
+            let worker = Worker::start(&policy.manifest(), &self.python, self.offline)?;
             let check = worker.evaluate(
                 json!({"check": true}),
                 Instant::now() + self.timeout,

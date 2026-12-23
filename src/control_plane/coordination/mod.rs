@@ -3,6 +3,7 @@ mod context;
 pub(crate) use context::extract_authority_suffix;
 mod controller;
 pub mod execution;
+pub mod policy_eval;
 pub(crate) mod interaction;
 pub mod resume;
 pub mod session;

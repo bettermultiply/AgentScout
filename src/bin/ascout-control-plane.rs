@@ -15,6 +15,8 @@ mod driver;
 mod execution;
 #[path = "ascout-control-plane/foreground.rs"]
 mod foreground;
+#[path = "ascout-control-plane/policy_cmd.rs"]
+mod policy_cmd;
 #[path = "ascout-control-plane/tui.rs"]
 mod tui;
 #[path = "ascout-control-plane/ui.rs"]
@@ -36,6 +38,7 @@ open the browser UI. Connects to the local runtime service automatically when
 
 Commands:
   runs                      List existing runs
+  policy                    Compile, evaluate, calibrate, or compare policies
   doctor                    Check runtime service, dependencies, Pi runtime, and auth
   uninstall [--purge]       Uninstall AScout (add --purge to also remove config and runs)
 
@@ -46,6 +49,7 @@ Common options:
   --thinking <level>        Set the Pi thinking level
   --resume <run-id>         Reopen an existing run
   --policy <name>           Select a Policy by name
+  --no-policy-evidence      Do not save policy settlement evidence
   -h, --help                Show this help and exit
 
 Advanced options:
@@ -138,8 +142,11 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let _telemetry = ascout::telemetry::init("ascout-control");
     let mut args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("policy") {
+        return policy_cmd::run(&args[1..]);
+    }
+    let _telemetry = ascout::telemetry::init("ascout-control");
     if args.first().map(String::as_str) == Some("uninstall") {
         return run_uninstall(&args[1..]);
     }
@@ -159,6 +166,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let runtime_option = take_option(&mut args, "--runtime-config", false)?;
     let endpoint_option = take_option(&mut args, "--runtime-endpoint", false)?;
     let policy_name = take_option(&mut args, "--policy", false)?;
+    let no_policy_evidence = args.iter().position(|arg| arg == "--no-policy-evidence")
+        .map(|index| args.remove(index)).is_some();
+    let policy_evidence = config.policy_evidence && !no_policy_evidence;
     let resume_id = take_option(&mut args, "--resume", false)?;
     let backend_option = take_option(&mut args, "--backend", false)?;
     let cwd = take_option(&mut args, "--cwd", false)?;
@@ -282,6 +292,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or(&default_policy)
                 .to_owned(),
             default_policy_path: selected_policy.clone(),
+            policy_evidence,
             default_driver: resolved_driver.clone(),
             driver_context,
             default_workspace: workspace.clone(),
@@ -313,6 +324,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                         thinking: effective_thinking,
                     },
                     workspace,
+                    policy_evidence,
                 )?;
                 eprintln!("Run id: {run_id}");
                 Some((run_id, run_lock, prepared))
@@ -354,6 +366,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             thinking: effective_thinking,
         },
         workspace,
+        policy_evidence,
     )?;
     if let Some(directory) = new_run {
         let _ = directory.keep();

@@ -1,5 +1,6 @@
 use super::interaction::Interaction;
 use super::session::{self, Prepared, Session};
+use super::policy_eval::{Capture, EvidenceWriter, SettlementTrace};
 use super::{ControlActions, ControlResult, SpeculationCoordinator};
 use super::{Operation, Runtime, RuntimeCapabilities, RuntimeExecutionState, SpeculativeTree};
 use crate::control_plane::gateway::agent::protocol::{ActionKind, AgentCommand, AgentMessage};
@@ -99,11 +100,13 @@ pub fn cleanup(
     Ok(())
 }
 
+pub struct CompletedEvidence(Capture, SettlementTrace);
+
 pub enum Event {
     Interaction(Request, mpsc::Sender<Result<(), String>>),
     Agent(io::Result<Option<AgentMessage>>, Option<Carrier>),
     Request(Request),
-    Completed(u64, Result<ControlResult, String>, Vec<Value>),
+    Completed(u64, Result<ControlResult, String>, Vec<Value>, Option<Box<CompletedEvidence>>),
     Materialized(Result<OperationResult, String>),
     Delivered(AgentCommand, io::Result<()>),
     ActionEffectResolution(AgentCommand),
@@ -177,6 +180,7 @@ pub fn execute<Guard>(
         policy,
         engine,
         policy_record,
+        policy_evidence,
         ..
     } = prepared;
     let mut execution = Execution::new(
@@ -194,6 +198,17 @@ pub fn execute<Guard>(
         drop(context);
         policy_record.save(&run_dir)?;
         let _guard = before_run()?;
+        let evidence_log = system_log.clone();
+        let evidence_run = tree.run_id().to_owned();
+        execution.policy_evidence = EvidenceWriter::start(&run_dir, &policy, policy_evidence,
+            move |error| {
+                let message = format!("incomplete: {error}");
+                if let Err(log_error) = evidence_log.write("WARN", "policy-evidence", Some(&evidence_run), &message) {
+                    eprintln!("Policy evidence {message}; logging failed: {log_error}");
+                }
+            })
+            .inspect_err(|error| eprintln!("Policy evidence incomplete: {error}"))
+            .ok().flatten();
         execution.run(
             &mut connection,
             &mut tree,
@@ -219,6 +234,7 @@ pub struct Execution<'a> {
     trace_context: Context,
     interaction: Interaction,
     action_starts: BTreeMap<(String, String), (u64, String)>,
+    policy_evidence: Option<EvidenceWriter>,
 }
 
 impl<'a> Execution<'a> {
@@ -258,6 +274,7 @@ impl<'a> Execution<'a> {
             trace_context: Context::new(),
             interaction: Interaction::default(),
             action_starts: BTreeMap::new(),
+            policy_evidence: None,
         }
     }
 
@@ -701,8 +718,11 @@ impl<'a> Task<'a, '_> {
     {
         let capabilities = self.capabilities;
         for (id, operation) in operations {
+            let at_ms = now_ms();
+            let evidence = self.execution.policy_evidence.as_ref()
+                .and_then(|writer| writer.capture(self.tree, &operation, id, at_ms));
             let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                SpeculationCoordinator::prepare(self.tree, policy, capabilities, &operation)
+                SpeculationCoordinator::prepare(self.tree, policy, capabilities, &operation, at_ms)
             }))
             .unwrap_or_else(|_| Err("Control operation preparation panicked".into()));
             let task_id = self.tree.execution_id().to_owned();
@@ -718,6 +738,9 @@ impl<'a> Task<'a, '_> {
                 let span = tracing::info_span!(target: "ascout_otel", "ascout.control.operation");
                 telemetry::parent(&span, telemetry::current());
                 let _entered = span.enter();
+                if evidence.as_ref().is_some_and(Capture::has_scene) {
+                    *coordinator.settlement_trace.borrow_mut() = Some(SettlementTrace::default());
+                }
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     prepared.and_then(|operation| {
                         coordinator.perform(policy, engine, runtime, operation)
@@ -730,7 +753,12 @@ impl<'a> Task<'a, '_> {
                     timing["run_id"] = json!(run_id);
                 }
                 telemetry::finish(&span, &result);
-                let _ = sender.send(Event::Completed(id, result, phase_timings));
+                let evidence = evidence.map(|capture| {
+                    let mut trace = coordinator.settlement_trace.take().unwrap_or_default();
+                    trace.finish(&result);
+                    Box::new(CompletedEvidence(capture, trace))
+                });
+                let _ = sender.send(Event::Completed(id, result, phase_timings, evidence));
             });
         }
     }
@@ -883,14 +911,24 @@ impl<'a> Task<'a, '_> {
                 }
             }
             Event::Request(request) => self.control.request(self.tree, request)?,
-            Event::Completed(id, result, timings) => {
+            Event::Completed(id, result, timings, evidence) => {
                 for timing in timings {
                     if timing["message"] == "policy_model_usage" {
                         self.tree.record_policy_model_usage(&timing["usage"]);
                     }
                     self.record(timing)?;
                 }
-                self.tree.complete_work(id, result)?
+                let actions = self.tree.complete_work(id, result)?;
+                if (actions.settlement_applied || actions.settlement_partial)
+                    && let (Some(writer), Some(evidence)) = (&mut self.execution.policy_evidence, evidence)
+                {
+                    let CompletedEvidence(capture, mut trace) = *evidence;
+                    if actions.settlement_partial {
+                        trace.stage("settlement_not_fully_applied", json!("candidate eligibility or available assets changed before application"));
+                    }
+                    writer.record(capture, trace, self.tree);
+                }
+                actions
             }
             Event::Materialized(result) => {
                 self.tree.materialized(result);

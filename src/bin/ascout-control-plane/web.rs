@@ -31,6 +31,7 @@ pub struct WebLaunchTemplate {
     pub policy_dir: PathBuf,
     pub default_policy: String,
     pub default_policy_path: PathBuf,
+    pub policy_evidence: bool,
     pub default_driver: driver::ResolvedDriver,
     pub driver_context: driver::DriverContext,
     pub default_workspace: PathBuf,
@@ -202,6 +203,7 @@ impl WebRunManager {
                 thinking: self.template.default_thinking.clone(),
             },
             workspace,
+            self.template.policy_evidence,
         )
         .map_err(|error| RequestError::Unavailable(error.to_string()))?;
 
@@ -336,6 +338,7 @@ impl RunHost for WebRunManager {
                     .or_else(|| self.template.default_thinking.clone()),
             },
             workspace,
+            self.template.policy_evidence,
         )
         .map_err(|error| RequestError::Unavailable(error.to_string()))?;
 

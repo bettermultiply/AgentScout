@@ -1,6 +1,8 @@
 
 use super::*;
 use super::context::{ContextBuilder, ContextScope};
+use super::policy_eval::{Comparison, SettlementTrace};
+use crate::protocol::contract::PathComparison;
 use crate::control_plane::gateway::agent::protocol::{ActionKind, ActionStatus, BeforeActionRequest, BlockedReason, BranchRole};
 use crate::control_plane::gateway::agent::Channel;
 use crate::control_plane::policy::{EffectMode, ExactMatch, ModelCapability, ToolEffectRules};
@@ -134,6 +136,7 @@ struct CohortCandidateMeta {
     verdict: String,
     match_policy_error: Option<String>,
     yielded: bool,
+    yielded_action_ids: std::collections::BTreeSet<String>,
     full_acceptance_eligible: bool,
     action_writer_conflicts: BTreeMap<String, Vec<String>>,
     results: BTreeMap<String, ResultMetadata>,
@@ -150,10 +153,10 @@ impl CohortCandidateMeta {
 }
 
 pub(super) struct OverlapCheck {
-    target_environment_id: String,
-    source_environment_id: String,
-    files: Vec<String>,
-    dirs: Vec<String>,
+    pub target_environment_id: String,
+    pub source_environment_id: String,
+    pub files: Vec<String>,
+    pub dirs: Vec<String>,
 }
 
 pub(super) struct MatchInput {
@@ -175,6 +178,7 @@ impl SpeculationCoordinator {
         policy: &CompiledPolicy,
         capabilities: &RuntimeCapabilities,
         work: &ControlOperation,
+        now_ms: u64,
     ) -> Result<DispatchedOperation, String> {
         use DispatchedOperation::*;
         let call = |branch, operation| {
@@ -222,10 +226,10 @@ impl SpeculationCoordinator {
             ),
             ControlOperation::Rebalance => Ok(Self::prepare_rebalance(tree, policy)),
             ControlOperation::Match(candidate) => {
-                Self::prepare_match_work(tree, policy, candidate)
+                Self::prepare_match_work(tree, policy, candidate, now_ms)
             }
             ControlOperation::Dispose(parent_branch_id, entries) => {
-                Self::prepare_cohort_dispose(tree, policy, parent_branch_id, entries)
+                Self::prepare_cohort_dispose(tree, policy, parent_branch_id, entries, now_ms)
             }
             ControlOperation::Establish(command) => {
                 Self::prepare_establish(tree, policy, capabilities, command)
@@ -355,78 +359,51 @@ impl SpeculationCoordinator {
                 self.perform_evaluation(engine, policy, input)
                     .map_err(|error| error.to_string())
             }
-            Match(mut input) => {
-                if let Some(check) = input.overlap_check.take()
-                    && let Ok(result) = super::execution::runtime_call(
-                        runtime,
-                        &check.target_environment_id,
-                        Operation::ComparePaths {
-                            source_environment_id: check.source_environment_id,
-                            files: check.files,
-                            dirs: check.dirs,
-                        },
-                    )
-                    && let Some(comp) = result
-                        .filesystem
-                        .and_then(|fs| fs.path_comparison)
-                        .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
-                {
-                    if input.matching.input.data["context"].get("unchanged_overlaps").is_some() {
-                        input.matching.input.data["context"]["unchanged_overlaps"] = json!({
-                            "files": comp.unchanged_files,
-                            "dirs": comp.unchanged_dirs,
-                        });
+            work @ (Match(_) | Dispose(_)) => self.settle(policy, engine, work,
+                |_, check| Comparison::query(runtime, check)),
+        }
+    }
+
+    pub(super) fn settle(
+        &self,
+        policy: &CompiledPolicy,
+        engine: &PolicyEngine,
+        work: DispatchedOperation,
+        mut compare: impl FnMut(&str, OverlapCheck) -> Comparison,
+    ) -> Result<ControlResult, String> {
+        match work {
+            DispatchedOperation::Match(mut input) => {
+                if let Some(check) = input.overlap_check.take() {
+                    let comparison = compare("match", check);
+                    apply_comparison(&mut input.matching.input.data["context"], input.freshness.take(),
+                        comparison.paths(), &policy.ignore_globs);
+                    if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                        trace.comparisons.insert("match".into(), comparison);
                     }
-                    if let Some(freshness) = input.freshness.take() {
-                        input.matching.input.data["context"]["action_freshness"] =
-                            compute_action_freshness(
-                                &freshness,
-                                &comp.unchanged_files,
-                                &comp.unchanged_dirs,
-                                &policy.ignore_globs,
-                            );
-                    }
+                } else if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                    trace.comparisons.insert("match".into(), Comparison::NotCalled);
                 }
                 self.perform_match(policy, engine, input.matching)
-                    .map(ControlResult::Match)
-                    .map_err(|error| error.to_string())
+                    .map(ControlResult::Match).map_err(|error| error.to_string())
             }
-            Dispose(mut input) => {
+            DispatchedOperation::Dispose(mut input) => {
+                if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                    trace.stage("candidate_order", json!(input.candidates.iter().map(|meta| &meta.branch_id).collect::<Vec<_>>()));
+                    trace.comparisons.extend(input.candidates.iter().map(|meta| (meta.branch_id.clone(), Comparison::NotCalled)));
+                }
                 for (idx, check) in std::mem::take(&mut input.overlap_checks) {
-                    if let Ok(result) = super::execution::runtime_call(
-                        runtime,
-                        &check.target_environment_id,
-                        Operation::ComparePaths {
-                            source_environment_id: check.source_environment_id,
-                            files: check.files,
-                            dirs: check.dirs,
-                        },
-                    ) && let Some(comp) = result
-                        .filesystem
-                        .and_then(|fs| fs.path_comparison)
-                        .filter(|c| !c.unchanged_files.is_empty() || !c.unchanged_dirs.is_empty())
-                    {
-                        if input.candidates_json[idx].get("unchanged_overlaps").is_some() {
-                            input.candidates_json[idx]["unchanged_overlaps"] = json!({
-                                "files": comp.unchanged_files,
-                                "dirs": comp.unchanged_dirs,
-                            });
-                        }
-                        if let Some(freshness) = input.freshness_checks.remove(&idx) {
-                            input.candidates_json[idx]["action_freshness"] =
-                                compute_action_freshness(
-                                    &freshness,
-                                    &comp.unchanged_files,
-                                    &comp.unchanged_dirs,
-                                    &policy.ignore_globs,
-                                );
-                        }
+                    let key = &input.candidates[idx].branch_id;
+                    let comparison = compare(key, check);
+                    apply_comparison(&mut input.candidates_json[idx], input.freshness_checks.remove(&idx),
+                        comparison.paths(), &policy.ignore_globs);
+                    if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                        trace.comparisons.insert(key.clone(), comparison);
                     }
                 }
                 self.perform_cohort_dispose(policy, engine, *input)
-                    .map(ControlResult::Dispositions)
-                    .map_err(|error| error.to_string())
+                    .map(ControlResult::Dispositions).map_err(|error| error.to_string())
             }
+            _ => Err("Not a Match or Dispose operation".into()),
         }
     }
 
@@ -762,10 +739,11 @@ impl SpeculationCoordinator {
             .ok_or_else(|| format!("unknown Branch {branch}"))
     }
 
-    fn prepare_match_work(
+    pub(super) fn prepare_match_work(
         tree: &SpeculativeTree,
         policy: &CompiledPolicy,
         candidate: &str,
+        now_ms: u64,
     ) -> Result<DispatchedOperation, String> {
         let branch = tree.branch(candidate).map_err(|error| error.to_string())?;
         let Some(chance_id) = branch.chance_id.as_ref() else {
@@ -788,6 +766,7 @@ impl SpeculationCoordinator {
             &chance.operation_id,
             tree.candidate_evidence(candidate).unwrap_or(&Value::Null),
             tree.candidate_outcome(candidate).unwrap_or(&Value::Null),
+            now_ms,
         )
         .map(|input| DispatchedOperation::Match(Box::new(input)))
         .map_err(|error| error.to_string())
@@ -798,8 +777,9 @@ impl SpeculationCoordinator {
         policy: &CompiledPolicy,
         parent_branch_id: &str,
         entries: &[String],
+        now_ms: u64,
     ) -> Result<DispatchedOperation, String> {
-        Self::prepare_dispose(policy, tree, parent_branch_id, entries)
+        Self::prepare_dispose(policy, tree, parent_branch_id, entries, now_ms, false)
             .map(|input| DispatchedOperation::Dispose(Box::new(input)))
             .map_err(|error| error.to_string())
     }
@@ -1086,13 +1066,19 @@ impl SpeculationCoordinator {
 #[derive(Clone, Default)]
 pub struct SpeculationCoordinator {
     provider: Option<Arc<Channel>>,
+    offline: bool,
     cancelled: Arc<AtomicBool>,
     // Each operation runs on its own clone, so it can return timings with its result.
     phase_timings: RefCell<Vec<Value>>,
     state_updates: RefCell<BTreeMap<String, serde_json::Map<String, Value>>>,
+    pub(super) settlement_trace: RefCell<Option<SettlementTrace>>,
 }
 
 impl SpeculationCoordinator {
+    pub(super) fn offline() -> Self {
+        Self { offline: true, settlement_trace: RefCell::new(Some(SettlementTrace::default())), ..Self::default() }
+    }
+
     pub(super) fn with_provider(provider: Arc<Channel>) -> Self {
         Self {
             provider: Some(provider),
@@ -1120,11 +1106,10 @@ impl SpeculationCoordinator {
         input: &mut PolicyInput,
     ) -> io::Result<Value> {
         let branch = input.branch.as_deref();
-        if let Some(patch) = branch.and_then(|id| self.state_updates.borrow().get(id).cloned()) {
-            input.data["policy_state"]
-                .as_object_mut()
-                .unwrap()
-                .extend(patch);
+        if let Some(patch) = branch.and_then(|id| self.state_updates.borrow().get(id).cloned())
+            && let Some(state) = input.data["context"].get_mut("policy_state").and_then(Value::as_object_mut)
+        {
+            state.extend(patch);
         }
         self.evaluate_with(input, || {
             let output = self.evaluate_inner(
@@ -1139,6 +1124,9 @@ impl SpeculationCoordinator {
             };
             let branch = branch
                 .ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
+            if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                trace.stage("policy_state_patch", json!({"branch_id":branch, "decision":input.decision.as_str(), "patch":patch}));
+            }
             self.state_updates
                 .borrow_mut()
                 .entry(branch.into())
@@ -1153,6 +1141,9 @@ impl SpeculationCoordinator {
         input: &PolicyInput,
         evaluate: impl FnOnce() -> io::Result<Value>,
     ) -> io::Result<Value> {
+        if self.offline {
+            return evaluate();
+        }
         let decision = input.decision;
         let rule_name = input.rule_name.as_deref();
         let span = tracing::info_span!(target: "ascout_otel", "ascout.policy.evaluate",
@@ -1195,11 +1186,16 @@ impl SpeculationCoordinator {
         &self, engine: &PolicyEngine, policy: &CompiledPolicy,
         decision: Decision, rule_name: Option<&str>, data: &Value,
     ) -> io::Result<Value> {
+        let rejected = |output: &Value| {
+            if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                trace.stage(format!("rejected/{}", decision.route(rule_name)), output.clone());
+            }
+        };
         if let Some((grant, provider)) = policy.policy_model_grant()
             .filter(|grant| grant.decisions.contains(&decision))
             .zip(self.provider.as_ref())
         {
-            engine.evaluate(policy, decision, rule_name, data, Some(ModelCapability {
+            engine.evaluate_observed(policy, decision, rule_name, data, Some(ModelCapability {
                 models: &grant.models,
                 requests: grant.max_requests,
                 complete: &mut |request, deadline| {
@@ -1221,9 +1217,9 @@ impl SpeculationCoordinator {
                 },
                 cancelled: Some(&self.cancelled),
                 timeout: Some(Duration::from_millis(grant.timeout_ms)),
-            }))
+            }), rejected)
         } else {
-            engine.evaluate(policy, decision, rule_name, data, None)
+            engine.evaluate_observed(policy, decision, rule_name, data, None, rejected)
         }
     }
     fn prepare_select(
@@ -1526,6 +1522,7 @@ impl SpeculationCoordinator {
         operation_id: &str,
         evidence: &Value,
         outcome: &Value,
+        now_ms: u64,
     ) -> Result<MatchWorkInput, Box<dyn std::error::Error>> {
         let branch = tree.branch(candidate_id)?;
         let parent = tree.chance_parent(branch);
@@ -1594,7 +1591,7 @@ impl SpeculationCoordinator {
             })
             .count();
 
-        let mut match_ctx = ContextBuilder::build(&ContextScope {
+        let mut match_ctx = ContextBuilder::build_at(&ContextScope {
             tree,
             policy,
             decision: Decision::Match,
@@ -1607,7 +1604,7 @@ impl SpeculationCoordinator {
             runtime_capabilities: None,
             authority_outcome: Some(policy_outcome),
             candidate_id: Some(candidate_id),
-        });
+        }, now_ms);
         match_ctx.insert("operation_id".into(), json!(authority_action));
         match_ctx.insert("authority".into(), authority_facts.clone());
         match_ctx.insert("candidate".into(), candidate_facts);
@@ -1693,6 +1690,9 @@ impl SpeculationCoordinator {
             }
             None => self.evaluate(engine, policy, &mut input)?,
         };
+        if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+            trace.stage("match", result.clone());
+        }
         let verdict = result["verdict"]
             .as_str()
             .unwrap_or("incompatible")
@@ -1734,6 +1734,8 @@ impl SpeculationCoordinator {
         tree: &SpeculativeTree,
         parent_or_chance_id: &str,
         entries: &[String],
+        now_ms: u64,
+        rule_only: bool,
     ) -> Result<CohortDisposeInput, Box<dyn std::error::Error>> {
         if entries.is_empty() {
             return Err("dispose cohort must contain at least one candidate".into());
@@ -1757,7 +1759,8 @@ impl SpeculationCoordinator {
         };
         let parent = Some(parent_branch_id.as_str());
 
-        let mut union_fields = if policy.has_global_dispose() {
+        let global_dispose = !rule_only && policy.has_global_dispose();
+        let mut union_fields = if global_dispose {
             policy.active_context_fields(Decision::Dispose, None)
         } else {
             std::collections::BTreeSet::new()
@@ -1889,7 +1892,7 @@ impl SpeculationCoordinator {
                 entry["unchanged_overlaps"] = json!({"files": [], "dirs": []});
             }
             let mut rule_fields = policy.active_context_fields(Decision::Dispose, rule_name);
-            if policy.has_global_dispose() {
+            if global_dispose {
                 rule_fields.extend(policy.active_context_fields(Decision::Dispose, None));
             }
             let need_overlap = rule_fields.contains(&crate::control_plane::policy::ContextField::UnchangedOverlaps)
@@ -1943,6 +1946,7 @@ impl SpeculationCoordinator {
                 verdict: cached.verdict.clone(),
                 match_policy_error: cached.policy_error.clone(),
                 yielded: branch.yielded,
+                yielded_action_ids: branch.yielded_action_ids.clone(),
                 full_acceptance_eligible,
                 action_writer_conflicts,
                 results,
@@ -1953,7 +1957,7 @@ impl SpeculationCoordinator {
 
         let build_dispose_ctx = |r_name: Option<&str>, cid: &str| -> Result<serde_json::Map<String, Value>, Box<dyn std::error::Error>> {
             let ch = tree.chances.get(cid).ok_or("candidate Chance is missing")?;
-            Ok(ContextBuilder::build(&ContextScope {
+            Ok(ContextBuilder::build_at(&ContextScope {
                 tree,
                 policy,
                 decision: Decision::Dispose,
@@ -1966,7 +1970,7 @@ impl SpeculationCoordinator {
                 runtime_capabilities: None,
                 authority_outcome: Some(ch.authority_outcome.as_ref().unwrap_or(&Value::Null)),
                 candidate_id: None,
-            }))
+            }, now_ms))
         };
 
         let mut rule_groups = Vec::with_capacity(rule_group_indices.len());
@@ -1974,7 +1978,7 @@ impl SpeculationCoordinator {
             let ctx = build_dispose_ctx(rule_name.as_deref(), &rep_chance_id)?;
             rule_groups.push((rule_name, indices, ctx));
         }
-        let global_ctx = if policy.has_global_dispose() {
+        let global_ctx = if global_dispose {
             Some(build_dispose_ctx(None, first_chance_id)?)
         } else {
             None
@@ -2021,7 +2025,11 @@ impl SpeculationCoordinator {
                 rule_name.as_deref(),
                 json!({"parent_branch_id": parent_branch_id, "candidates": group_candidates, "context": rule_ctx}),
             );
-            let out = self.evaluate(engine, policy, &mut rule_input)?;
+            let out = self.evaluate(engine, policy, &mut rule_input)
+                .map_err(|e| format!("rule.dispose ({}): {e}", rule_name.as_deref().unwrap_or("default")))?;
+            if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                trace.stage(format!("rule.dispose/{}", rule_name.as_deref().unwrap_or("default")), out.clone());
+            }
             for (bid, val) in out.as_object().ok_or("rule dispose output must be a branch disposition map")? {
                 local_dispositions.insert(bid.clone(), val.clone());
             }
@@ -2043,8 +2051,12 @@ impl SpeculationCoordinator {
                 None,
                 json!({"parent_branch_id": parent_branch_id, "candidates": global_candidates, "context": g_ctx}),
             );
-            self.evaluate(engine, policy, &mut global_input)?
-                .as_object()
+            let out = self.evaluate(engine, policy, &mut global_input)
+                .map_err(|e| format!("global_dispose: {e}"))?;
+            if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                trace.stage("global_dispose", out.clone());
+            }
+            out.as_object()
                 .ok_or("global dispose output must be a branch disposition map")?
                 .clone()
         } else {
@@ -2165,11 +2177,21 @@ impl SpeculationCoordinator {
             };
         }
 
+        if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+            trace.stage("physical_pruning", json!(candidates.iter().zip(&resolved).map(|(meta, intent)|
+                (&meta.branch_id, intent)).collect::<Vec<_>>()));
+        }
         let has_promote = promote_winner.is_some();
-        Ok(candidates
+        let outcomes: Vec<_> = candidates
             .into_iter()
             .zip(resolved)
-            .map(|(meta, intent)| {
+            .map(|(meta, mut intent)| {
+                if has_promote && let DispositionIntent::Salvage(part) = &mut intent {
+                    part.results.retain(|r| !meta.yielded_action_ids.contains(&r.id));
+                    if part.results.is_empty() {
+                        intent = DispositionIntent::Discard;
+                    }
+                }
                 let builtin_dispose = if policy.has_global_dispose() {
                     policy.builtin_dispose(None)
                 } else {
@@ -2199,7 +2221,15 @@ impl SpeculationCoordinator {
                     },
                 }
             })
-            .collect())
+            .collect();
+        if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+            trace.stage("final_disposition", json!(outcomes.iter().map(|entry| json!({
+                "branch_id": entry.branch_id, "compatible": entry.outcome.compatible,
+                "verdict": entry.outcome.verdict, "policy_error": entry.outcome.policy_error,
+                "intent": entry.outcome.intent,
+            })).collect::<Vec<_>>()));
+        }
+        Ok(outcomes)
     }
 }
 
@@ -2767,6 +2797,16 @@ fn build_candidate_facts_view<'a>(
         deferred_unsalvageable,
         deferred_model_safe,
     )
+}
+
+fn apply_comparison(context: &mut Value, freshness: Option<FreshnessInputs>, paths: Option<PathComparison>, ignore_globs: &[String]) {
+    let Some(paths) = paths else { return };
+    if context.get("unchanged_overlaps").is_some() {
+        context["unchanged_overlaps"] = json!({"files": paths.unchanged_files, "dirs": paths.unchanged_dirs});
+    }
+    if let Some(inputs) = freshness {
+        context["action_freshness"] = compute_action_freshness(&inputs, &paths.unchanged_files, &paths.unchanged_dirs, ignore_globs);
+    }
 }
 
 fn build_overlap_check_if(

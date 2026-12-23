@@ -156,6 +156,8 @@ pub struct ControlActions {
     pub commands: Vec<AgentCommand>,
     pub operations: Vec<(u64, ControlOperation)>,
     pub records: Vec<Value>,
+    pub(crate) settlement_applied: bool,
+    pub(crate) settlement_partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1514,27 +1516,23 @@ impl SpeculativeTree {
                     "branch_id": candidate,
                     "reason": error,
                 }));
-                MatchOutcome {
-                    verdict: "incompatible".into(),
-                    reusable_tools: Vec::new(),
-                    salvageable_results: Vec::new(),
-                    details: Value::Null,
-                    audit: None,
-                    policy_error: Some(error),
-                    validated_at_ms: None,
-                    validation_duration_ms: None,
-                }
+                MatchOutcome::failed(error)
             }
             _ => return Err(io::Error::other("unexpected match result")),
         };
         if let Some(speculation) = self.branches.get_mut(&candidate).and_then(|branch| branch.speculation.as_mut()) {
             speculation.record_validation_duration(outcome.validation_duration_ms);
         }
-        let versions = self.validation_versions(&candidate);
-        if let Some(branch) = self.branches.get_mut(&candidate) {
+        self.cache_match(&candidate, outcome);
+        actions.settlement_applied = true;
+        Ok(())
+    }
+
+    pub(crate) fn cache_match(&mut self, candidate: &str, outcome: MatchOutcome) {
+        let versions = self.validation_versions(candidate);
+        if let Some(branch) = self.branches.get_mut(candidate) {
             branch.cached_match = Some(CachedMatch { versions, outcome });
         }
-        Ok(())
     }
 
     fn complete_dispose(
@@ -1591,10 +1589,16 @@ impl SpeculativeTree {
             let (winner_id, winner_outcome) = outcomes.remove(winner_idx);
             let mut followups = Vec::new();
             for (sibling_id, sibling_outcome) in &outcomes {
+                if !self.candidate_due(sibling_id) {
+                    actions.settlement_partial = true;
+                    continue;
+                }
                 if let Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part), .. }) = sibling_outcome {
                     let mut part = part.clone();
                     if let Some(branch) = self.branches.get(sibling_id) {
+                        let before = part.results.len();
                         part.results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
+                        actions.settlement_partial |= part.results.len() != before;
                     }
                     if !part.results.is_empty() {
                         followups.push(PostPromoteFollowup {
@@ -1669,6 +1673,7 @@ impl SpeculativeTree {
             || self.task_terminating()
             || !self.candidate_due(&candidate)
         {
+            actions.settlement_partial = true;
             return Ok(());
         }
         let (outcome, error) = match result {
@@ -1715,8 +1720,10 @@ impl SpeculativeTree {
             }
         }
         let Some(chance_id) = branch.chance_id.clone() else {
+            actions.settlement_partial = true;
             return Ok(());
         };
+        actions.settlement_applied = true;
         let proposal = self.branch_proposal(&candidate).cloned();
         let salvage = matches!(intent, DispositionIntent::Salvage(_));
         let cross_boundary = self.cross_boundary_tool_reuse_due(branch);

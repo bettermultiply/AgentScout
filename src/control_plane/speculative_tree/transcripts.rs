@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 struct Transcript {
@@ -6,7 +7,8 @@ struct Transcript {
     inherited: Option<String>,
     #[serde(default)]
     fork_len: usize,
-    entries: Vec<Value>,
+    // Frozen settlement views share immutable payloads with the live transcript.
+    entries: Vec<Arc<Value>>,
 }
 
 impl Transcript {
@@ -37,11 +39,11 @@ impl Transcripts {
     }
 
     pub(super) fn append(&mut self, branch: String, entry: Value) {
-        self.0.entry(branch).or_default().entries.push(entry);
+        self.0.entry(branch).or_default().entries.push(Arc::new(entry));
     }
 
     // Each segment contributes only the entries visible at the descendant's fork.
-    fn segments(&self, branch: &str, end: usize) -> impl Iterator<Item = &[Value]> {
+    fn segments(&self, branch: &str, end: usize) -> impl Iterator<Item = &[Arc<Value>]> {
         std::iter::successors(
             self.0
                 .get(branch)
@@ -55,10 +57,10 @@ impl Transcripts {
     }
 
     pub(super) fn history(&self, branch: &str) -> impl Iterator<Item = &Value> {
-        self.prefix(branch, usize::MAX)
+        self.prefix(branch, usize::MAX).map(Arc::as_ref)
     }
 
-    fn prefix(&self, branch: &str, len: usize) -> impl Iterator<Item = &Value> {
+    fn prefix(&self, branch: &str, len: usize) -> impl Iterator<Item = &Arc<Value>> {
         self.segments(branch, len)
             .collect::<Vec<_>>()
             .into_iter()
@@ -109,5 +111,6 @@ impl SpeculativeTree {
             .segments(branch, usize::MAX)
             .flat_map(|entries| entries.iter().rev())
             .take(max_entries)
+            .map(Arc::as_ref)
     }
 }

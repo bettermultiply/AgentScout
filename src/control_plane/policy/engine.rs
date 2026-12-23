@@ -30,6 +30,7 @@ pub struct ModelCapability<'a> {
 pub struct PolicyEngine {
     pub(super) python: PathBuf,
     pub(super) timeout: Duration,
+    pub(super) offline: bool,
     pub(super) worker: Mutex<Option<(String, Arc<Worker>)>>,
 }
 
@@ -46,6 +47,7 @@ impl Default for PolicyEngine {
                     }
                 }),
             timeout: Duration::from_secs(5),
+            offline: false,
             worker: Mutex::default(),
         }
     }
@@ -61,8 +63,14 @@ impl PolicyEngine {
         Ok(Self {
             python,
             timeout,
+            offline: false,
             worker: Mutex::default(),
         })
+    }
+
+    /// Engine for local evaluation without access to model or record capabilities.
+    pub fn offline() -> Self {
+        Self { python: "/usr/bin/python3".into(), offline: true, ..Self::default() }
     }
 
     pub fn evaluate(
@@ -71,7 +79,19 @@ impl PolicyEngine {
         decision: Decision,
         rule_name: Option<&str>,
         data: &Value,
+        capability: Option<ModelCapability<'_>>,
+    ) -> io::Result<Value> {
+        self.evaluate_observed(policy, decision, rule_name, data, capability, |_| {})
+    }
+
+    pub(crate) fn evaluate_observed(
+        &self,
+        policy: &CompiledPolicy,
+        decision: Decision,
+        rule_name: Option<&str>,
+        data: &Value,
         mut capability: Option<ModelCapability<'_>>,
+        rejected: impl FnOnce(&Value),
     ) -> io::Result<Value> {
         let binding = policy.binding(decision, rule_name)
             .ok_or_else(|| invalid(format!("missing Policy Decision {}", decision.route(rule_name))))?;
@@ -79,17 +99,21 @@ impl PolicyEngine {
         if let Some(result) = declarative_decision(binding, data) {
             return Ok(result);
         }
+        let record_dir = (!self.offline).then(|| policy.record_dir.as_deref()).flatten();
+        if self.offline {
+            capability = None;
+        }
         let deadline = Instant::now() + capability.as_ref().and_then(|grant| grant.timeout).unwrap_or(self.timeout);
         let cancelled = capability.as_ref().and_then(|grant| grant.cancelled);
         let route = decision.route(rule_name);
-        let request = json!({"decision": route, "data": data, "capabilities": capability.is_some() || policy.record_dir.is_some()});
-        let result = self.worker(policy)?.evaluate(
+        let request = json!({"decision": route, "data": data, "capabilities": capability.is_some() || record_dir.is_some()});
+        let mut result = self.worker(policy)?.evaluate(
             request,
             deadline,
             &mut |operation, request| {
                 match operation {
                     "record_read" | "record_write" | "record_delete" | "record_list" =>
-                        return super::record::access(policy.record_dir.as_deref(), operation, request),
+                        return super::record::access(record_dir, operation, request),
                     "model_complete" => {},
                     _ => return Err(invalid("unknown Policy capability")),
                 }
@@ -124,7 +148,11 @@ impl PolicyEngine {
             },
             cancelled,
         )?;
-        finish_evaluation(decision, binding, data, result)
+        if let Err(error) = finish_evaluation(decision, binding, data, &mut result) {
+            rejected(&result);
+            return Err(error);
+        }
+        Ok(result)
     }
 
     pub(super) fn clear_worker(slot: &mut Option<(String, Arc<Worker>)>) -> io::Result<()> {
@@ -150,7 +178,7 @@ impl PolicyEngine {
             return Ok(Arc::clone(worker));
         }
         Self::clear_worker(&mut slot)?;
-        let worker = Arc::new(Worker::start(&policy.manifest(), &self.python)?);
+        let worker = Arc::new(Worker::start(&policy.manifest(), &self.python, self.offline)?);
         *slot = Some((policy.digest.clone(), Arc::clone(&worker)));
         Ok(worker)
     }
@@ -246,13 +274,12 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
     }
 }
 
-fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, mut output: Value) -> io::Result<Value> {
-    check_json(&output, 0)?;
+fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, output: &mut Value) -> io::Result<()> {
+    check_json(output, 0)?;
     if decision == Decision::OnTaskEnd {
-        validate_result(decision, data, &output)?;
-        return Ok(output);
+        return validate_result(decision, data, output);
     }
-    let result = evaluation_result(data, &mut output)?;
+    let result = evaluation_result(data, output)?;
     if let Binding::Predict(PredictBinding::Python(binding)) = binding
         && let Some(proposals) = result.get_mut("proposals").and_then(Value::as_array_mut) {
         for proposal in proposals.iter_mut().filter_map(Value::as_object_mut) {
@@ -282,5 +309,5 @@ fn finish_evaluation(decision: Decision, binding: &Binding, data: &Value, mut ou
         }
         _ => {}
     }
-    Ok(output)
+    Ok(())
 }
