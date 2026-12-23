@@ -111,6 +111,9 @@ fn prepare_pi(
             .display()
     )];
     let mut env = BTreeMap::from([("ASCOUT_PI_ROOT".into(), pi_root.display().to_string())]);
+    if env::var("ASCOUT_CAPTURE_MODEL_REQUESTS").as_deref() == Ok("1") {
+        env.insert("ASCOUT_CAPTURE_MODEL_REQUESTS".into(), "1".into());
+    }
 
     // Isolate AScout's writable Pi runtime state (sessions, settings, resources)
     // from the user's own ~/.pi/agent directory so different Pi versions never collide.

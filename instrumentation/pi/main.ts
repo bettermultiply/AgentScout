@@ -76,6 +76,11 @@ const builtInCommands = BUILTIN_SLASH_COMMANDS
     .map(command => ({...command, source:'builtin'}));
 const builtInNames = new Set(builtInCommands.map(({name}) => name));
 const nativeCommandSources = new WeakMap();
+// Capture is opt-in: frozen contexts can contain sensitive user and tool data.
+const captureModelRequests = process.env.ASCOUT_CAPTURE_MODEL_REQUESTS === '1';
+const requestOrigins = new WeakMap();
+let nextCapturedRequest = 1;
+
 async function createAgentSession({beforeModelInference, ...options}) {
     const agentDir = options.agentDir ?? getAgentDir();
     const settingsManager = options.settingsManager ?? SettingsManager.create(options.cwd, agentDir);
@@ -88,6 +93,27 @@ async function createAgentSession({beforeModelInference, ...options}) {
     const result = await createNativeAgentSession({...options, agentDir, settingsManager, resourceLoader,
         modelRuntime: modelForkRuntime(options.modelRuntime)});
     if (beforeModelInference) {
+        if (captureModelRequests) {
+            const agent = result.session.agent;
+            const convert = agent.convertToLlm.bind(agent);
+            agent.convertToLlm = async messages => {
+                const converted = [];
+                let start = 0;
+                for (let i = 0; i < messages.length; i++) {
+                    const message = messages[i];
+                    const details = message.role === 'custom' && message.customType === 'notification' && message.details;
+                    if (!details?.command_id || !details?.action_id) continue;
+                    if (start < i) converted.push(...await convert(messages.slice(start, i)));
+                    for (const value of await convert([message])) {
+                        requestOrigins.set(value, {channel:'notification', command_id:details.command_id, action_id:details.action_id});
+                        converted.push(value);
+                    }
+                    start = i + 1;
+                }
+                if (start < messages.length) converted.push(...await convert(messages.slice(start)));
+                return converted;
+            };
+        }
         const baseStream = result.session.agent.streamFunction.bind(result.session.agent);
         const wrappedStream = async (model, context, streamOptions) => {
             const finishModelInference = await beforeModelInference(model, context, streamOptions?.signal);
@@ -567,14 +593,20 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     // Pi's running turn can hold a separate array captured before Promote.
     replacePredictedResults(branch, context.messages);
     // Queued deliveries also contain native session messages. Compare them after Pi converts them.
+    const suppressedAssets = [];
     for (const input of acceptanceInputs.get(branch) ?? []) {
         const [message] = convertToLlm([typeof input === 'string'
             ? {role:'user', content:input, timestamp:Date.now()}
             : input]);
+        const origin = captureModelRequests && input.role === 'custom' && input.customType === 'notification' && input.details?.action_id
+            ? {channel:'notification', command_id:input.details.command_id, action_id:input.details.action_id} : undefined;
         if (message && !context.messages.some(existing => typeof input === 'string'
             ? existing.role === 'user' && existing.content === input
             : existing === message || JSON.stringify(existing) === JSON.stringify(message))) {
+            if (origin) requestOrigins.set(message, origin);
             context.messages.push(message);
+        } else if (message && origin) {
+            suppressedAssets.push(origin);
         }
     }
     acceptanceInputs.delete(branch);
@@ -600,6 +632,18 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     // Scope the guidance to this request. Promotion can release a parked hook.
     if (fork && branch !== authority && modelForks.get(branch) === fork && fork.candidateGuidance) {
         context.messages = [...context.messages, {role:'user', content:fork.candidateGuidance, timestamp:0}];
+    }
+    if (captureModelRequests) {
+        const assets = [];
+        const messages = context.messages.map(message => {
+            const origin = requestOrigins.get(message);
+            if (origin) assets.push({...origin, context_chars:typeof message.content === 'string'
+                ? message.content.length : message.content.reduce((size, part) => size + (part.text?.length ?? 0), 0)});
+            return {message, origin};
+        });
+        await report({message:'model_request', branch_id:branch, action_id:actionId,
+            request_id:`request-${nextCapturedRequest++}`, authority:branch===authority, synthetic:Boolean(reusedModelOutput),
+            assets, suppressed_assets:suppressedAssets, messages, parameters:{format:'pi', system:context.systemPrompt, tools:context.tools}});
     }
     let streamEnded = false;
     const finish = async status=>{

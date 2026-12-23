@@ -452,6 +452,20 @@ pub enum AgentMessage {
         toolcall: Option<String>,
         timestamp_ms: u64,
     },
+    ModelRequest {
+        branch_id: String,
+        action_id: String,
+        request_id: String,
+        authority: bool,
+        synthetic: bool,
+        assets: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        suppressed_assets: Vec<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        messages: Option<Vec<Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parameters: Option<Value>,
+    },
     PhaseTiming {
         task_id: String,
         branch_id: String,

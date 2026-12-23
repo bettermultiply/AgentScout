@@ -7,6 +7,7 @@ impl SpeculativeTree {
         match message {
             AgentMessage::SessionHistory { .. }
             | AgentMessage::PhaseTiming { .. }
+            | AgentMessage::ModelRequest { .. }
             | AgentMessage::EffectWriteHeld { .. }
             | AgentMessage::ActionEffectHeld { .. }
             | AgentMessage::UiPromptRequested { .. }

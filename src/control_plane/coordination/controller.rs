@@ -1201,18 +1201,17 @@ impl SpeculationCoordinator {
                 complete: &mut |request, deadline| {
                     let started_at_ms = super::execution::now_ms();
                     let (result, usage) = provider.complete(request, deadline, &self.cancelled);
-                    if let Some(usage) = usage {
-                        let finished_at_ms = super::execution::now_ms();
-                        let p = request["provider"].as_str().unwrap_or_default();
-                        let m = request["model"].as_str().unwrap_or_default();
-                        let model = if p.is_empty() { m.to_owned() } else { format!("{p}/{m}") };
-                        self.phase_timings.borrow_mut().push(json!({
-                            "source": "control_plane", "message": "policy_model_usage",
-                            "decision": decision.as_str(), "model": model, "usage": usage,
-                            "started_at_ms": started_at_ms, "finished_at_ms": finished_at_ms,
-                            "duration_ms": finished_at_ms.saturating_sub(started_at_ms),
-                        }));
-                    }
+                    let finished_at_ms = super::execution::now_ms();
+                    let p = request["provider"].as_str().unwrap_or_default();
+                    let m = request["model"].as_str().unwrap_or_default();
+                    let model = if p.is_empty() { m.to_owned() } else { format!("{p}/{m}") };
+                    self.phase_timings.borrow_mut().push(json!({
+                        "source": "control_plane", "message": "policy_model_usage",
+                        "decision": decision.as_str(), "model": model, "usage": usage,
+                        "status": if result.is_ok() { "succeeded" } else { "failed" },
+                        "started_at_ms": started_at_ms, "finished_at_ms": finished_at_ms,
+                        "duration_ms": finished_at_ms.saturating_sub(started_at_ms),
+                    }));
                     result
                 },
                 cancelled: Some(&self.cancelled),

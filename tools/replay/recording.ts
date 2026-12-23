@@ -40,15 +40,22 @@ export interface Event {
 
 export interface ResolvedRunLedger {
   sessionFile: string;
+  sessionFiles: string[];
   driver: string;
   events: Event[];
 }
 
-export function resolveRunLedger(runDir: string): ResolvedRunLedger {
-  const eventRows: unknown[] = fs.readFileSync(path.join(runDir, "events.jsonl"), "utf8")
-    .split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line));
+export function readJsonLines(file: string): unknown[] {
+  return fs.readFileSync(file, "utf8").split(/\r?\n/).filter(line => line.trim()).map(line => JSON.parse(line));
+}
+
+export function resolveRunLedger(runDir: string): ResolvedRunLedger;
+export function resolveRunLedger(runDir: string, optionalSession: true): Omit<ResolvedRunLedger, "sessionFile"> & { sessionFile?: string };
+export function resolveRunLedger(runDir: string, optionalSession = false): Omit<ResolvedRunLedger, "sessionFile"> & { sessionFile?: string } {
+  const eventRows = readJsonLines(path.join(runDir, "events.jsonl"));
   let driver = "pi";
   let sessionFile: string | undefined;
+  const sessionFiles = new Set<string>();
   for (const row of eventRows) {
     if (!isObject(row)) throw Error("Invalid native event");
     if (row.observation !== undefined && !isObject(row.observation)) throw Error("Invalid native observation");
@@ -57,11 +64,14 @@ export function resolveRunLedger(runDir: string): ResolvedRunLedger {
     }
     if ((row.message === "agent_ready" || row.message === "agent_released") && isObject(row.session)) {
       if (typeof row.session.driver === "string" && row.session.driver) driver = row.session.driver;
-      if (typeof row.session.file === "string" && row.session.file) sessionFile = row.session.file;
+      if (typeof row.session.file === "string" && row.session.file) {
+        sessionFile = path.resolve(runDir, row.session.file);
+        sessionFiles.add(sessionFile);
+      }
     }
   }
-  if (!sessionFile) throw Error(`Missing session.file reference in ${path.join(runDir, "events.jsonl")}`);
-  return { sessionFile, driver, events: eventRows as unknown as Event[] };
+  if (!sessionFile && !optionalSession) throw Error(`Missing session.file reference in ${path.join(runDir, "events.jsonl")}`);
+  return { sessionFile, sessionFiles: [...sessionFiles], driver, events: eventRows as unknown as Event[] };
 }
 
 function parseDshArgs(raw: unknown): unknown {
