@@ -1578,6 +1578,15 @@ fn is_builtin_impl(decision: Decision, value: &Value) -> bool {
     match (decision, value) {
         (Decision::Rebalance, Value::Bool(false)) => true,
         (Decision::Launch, Value::String(s)) => matches!(s.as_str(), "eager" | "lazy" | "absent"),
+        (Decision::Effect, Value::String(s)) => matches!(s.as_str(), "allow" | "simulate" | "block" | "deny"),
+        (Decision::Effect, Value::Object(m)) => m.keys().all(|key| {
+            matches!(key.as_str(), "tools" | "default" | "fs_write" | "net_access")
+        }),
+        (Decision::Select, Value::Object(m)) => m.contains_key("max_active_candidates")
+            && m.keys().all(|key| matches!(key.as_str(), "max_active_candidates" | "order")),
+        (Decision::Extent, Value::Object(m)) => (m.contains_key("max_steps") || m.contains_key("stop_at"))
+            && m.keys().all(|key| matches!(key.as_str(), "max_steps" | "stop_at")),
+        (Decision::AdmitCheck, Value::Object(m)) => m.keys().all(|key| matches!(key.as_str(), "include" | "exclude")),
         (Decision::Predict, Value::Object(m)) => m.contains_key("draft"),
         (Decision::Match, Value::Object(m)) => m.contains_key("exact"),
         (Decision::Dispose, Value::String(s)) => s == "promote_or_discard",
@@ -1607,9 +1616,6 @@ fn normalize_slot(
     let omitted = slot.is_none();
     let mut map = match slot {
         None => serde_json::Map::new(),
-        Some(Value::String(s)) if decision == Decision::Effect && matches!(s.as_str(), "allow" | "simulate" | "block" | "deny") => {
-            serde_json::Map::from_iter([("default".into(), Value::String(s))])
-        }
         Some(Value::String(s)) => {
             let mut m = serde_json::Map::from_iter([("function".into(), Value::String(s))]);
             if decision == Decision::AdmitCheck {
@@ -1716,4 +1722,58 @@ fn glob_part_match(pat: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn coding_policy_does_not_bind_declarative_effects_to_model_explore() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml");
+        let policy = PolicyEngine::default().compile(&path).unwrap();
+        for name in ["baseline_verification", "test_ahead", "bash_verification"] {
+            let rule = policy.rules.iter().find(|rule| rule.name == name).unwrap();
+            let (options, custom) = rule.effect();
+            assert!(!custom, "{name} unexpectedly bound to Python");
+            assert_eq!(options.default, Some(EffectMode::Allow));
+            if name == "baseline_verification" {
+                assert_eq!(options.tools, BTreeMap::from([
+                    ("edit".into(), EffectMode::Deny),
+                    ("write".into(), EffectMode::Deny),
+                ]));
+            }
+        }
+        let model_explore = policy.rules.iter().find(|rule| rule.name == "model_explore").unwrap();
+        let python = model_explore.decisions[&Decision::Effect].python().unwrap();
+        assert_eq!(python.file, "decisions.py");
+        assert_eq!(python.function, "model_explore_effect");
+    }
+
+    #[test]
+    fn declarative_slots_ignore_same_named_python_functions() {
+        let index = FunctionIndex { defs: BTreeMap::from([
+            ("effect".into(), vec!["effects.py".into()]),
+            ("select".into(), vec!["decisions.py".into()]),
+            ("extent".into(), vec!["decisions.py".into()]),
+            ("admit".into(), vec!["decisions.py".into()]),
+        ]) };
+        for (decision, value) in [
+            (Decision::Effect, json!("allow")),
+            (Decision::Effect, json!("simulate")),
+            (Decision::Effect, json!("block")),
+            (Decision::Effect, json!("deny")),
+            (Decision::Effect, json!({"tools": {"edit": "deny"}, "default": "allow"})),
+            (Decision::Select, json!({"max_active_candidates": 2})),
+            (Decision::Extent, json!({"max_steps": 4})),
+            (Decision::AdmitCheck, json!({"include": [{"kind": "tool"}]})),
+        ] {
+            let normalized = normalize_slot(decision, Some(value.clone()), false, &index).unwrap();
+            assert_eq!(normalized, Some(value), "{decision:?}");
+        }
+        let value = json!({"default": "allow", "policy_config": {"enabled": true}});
+        let normalized = normalize_slot(Decision::Effect, Some(value), false, &index).unwrap().unwrap();
+        assert_eq!(normalized["file"], "effects.py");
+        assert_eq!(normalized["function"], "effect");
+    }
 }
