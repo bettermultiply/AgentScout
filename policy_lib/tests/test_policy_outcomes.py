@@ -28,6 +28,37 @@ class VerificationOutcomeTest(unittest.TestCase):
                         }]}}
                         self.assertEqual(verification_outcome(pipeline, result, compound=compound), expected)
 
+    def test_replays_historical_cargo_failure(self):
+        cargo = 'cargo test --lib runtime::backends::filesystem'
+        stage = cargo + ' 2>&1'
+        command = stage + ' | tail -40'
+        record = dict(command=stage, exit_code=0, pipestatus=[101, 0])
+        self.assertEqual(verification_outcome(command, dict(exit_code=0, subcommands=[record])), 101)
+        # Legacy results lack downstream command identity, so cannot support
+        # compound verification; the modern record can.
+        self.assertIsNone(verification_outcome(command, dict(exit_code=0, subcommands=[record]), compound=True))
+        record['pipeline_commands'] = [stage, 'tail -40']
+        self.assertEqual(verification_outcome(command, dict(exit_code=0, subcommands=[record]), compound=True), 101)
+
+        source = 'TMPDIR=/dev/shm cargo test >log 2>&1'
+        command = source + '; code=$?; tail -65 log; exit "$code"'
+        records = [dict(command=text, exit_code=code, pipestatus=[code]) for text, code in (
+            (source.replace('>log', '> log'), 101), ('code=$?', 0), ('tail -65 log', 0), ('exit "$code"', 101),
+        )]
+        for compound in (False, True):
+            self.assertEqual(verification_outcome(command, dict(exit_code=101, subcommands=records), compound=compound), 101)
+        records[0]['command'] = source.replace('2>&1', '2 >&1')
+        self.assertIsNone(verification_outcome(command, dict(exit_code=101, subcommands=records), compound=True))
+
+    def test_later_passing_check_does_not_hide_cargo_failure(self):
+        stages = ['cargo test --offline --lib', 'git diff --check',
+                  'PYTHONPATH=.:policy_lib python3 -m unittest discover -s policy_lib/tests -v']
+        records = [dict(command=stage, exit_code=code, pipestatus=[code])
+                   for stage, code in zip(stages, [101, 0, 0])]
+        for compound in (False, True):
+            self.assertEqual(verification_outcome('; '.join(stages),
+                             dict(exit_code=0, subcommands=records), compound=compound), 101)
+
     def test_batch_keeps_failures_but_rejects_invalid_or_missing_checks(self):
         command = 'cargo test; tsc --noEmit'
         for compound in (False, True):

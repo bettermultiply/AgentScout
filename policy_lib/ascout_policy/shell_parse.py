@@ -4,12 +4,16 @@ from dataclasses import dataclass
 
 
 SHELL_TOKEN_RE = re.compile(
-    r"""[ \t]+|&&|\|\||<<-?|&>>?|[<>]&|>>?|<|[;|\n]|(?<!\S)\#[^\n]*|(?:\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()`'"\\])+"""
+    r"""[ \t]+|&&|\|\||<<-?|&>>?|[<>]&|>>?|<|\$\(|[();|\n]|\#[^\n]*|(?:\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|\$(?!\()|[^\s;&|<>()$`'"\\])+"""
 )
 SHELL_HEREDOC_RE = re.compile(r"""(['"])([A-Za-z_][A-Za-z_0-9]*)\1""")
 SHELL_OPERATOR_RE = re.compile(
     r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?<!\S)#.*|(?P<operator>(?<!\S)2>&1|[;&|<>()\n`$])"""
 )
+_SHELL_WORD_PART = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<substitution>`|\$\()""")
+_DOUBLE_QUOTED_SUBSTITUTION = re.compile(r"\\.|(?P<substitution>`|\$\()")
+
+
 SHELL_RESERVED = {
     '!', '{', '}', 'if', 'then', 'else', 'elif', 'fi', 'for', 'while', 'until',
     'do', 'done', 'case', 'esac', 'select', 'function', 'time', 'coproc', '[[',
@@ -24,6 +28,44 @@ class Command:
     start: int
 
 
+def _has_command_substitution(word):
+    for part in _SHELL_WORD_PART.finditer(word):
+        if part['substitution']:
+            return True
+        if part[0].startswith('"'):
+            if any(inner['substitution'] for inner in _DOUBLE_QUOTED_SUBSTITUTION.finditer(part[0][1:-1])):
+                return True
+    return False
+
+
+def shell_token(source, position):
+    """Return one token, treating a balanced subshell as opaque to its caller."""
+    token = SHELL_TOKEN_RE.match(source, position)
+    if not token:
+        return None
+    raw, end = token[0], token.end()
+    if raw in ('$(', ')') or (('`' in raw or '$(' in raw) and _has_command_substitution(raw)):
+        return None
+    if raw != '(':
+        return raw, end
+
+    depth = 1
+    while depth:
+        token = SHELL_TOKEN_RE.match(source, end)
+        if not token:
+            return None
+        raw, end = token[0], token.end()
+        if raw == '(':
+            depth += 1
+        elif raw == ')':
+            depth -= 1
+        elif (raw == '$(' or raw.startswith('<<')
+              or (('`' in raw or '$(' in raw) and _has_command_substitution(raw))):
+            # Cannot count parentheses in a substitution or a heredoc body.
+            return None
+    return source[position:end], end
+
+
 def iter_shell_tokens(command):
     return SHELL_OPERATOR_RE.finditer(command)
 
@@ -34,10 +76,10 @@ def split_shell_commands(source):
     line = 1
     start = stage_line = before = heredoc = None
     while position < len(source):
-        token = SHELL_TOKEN_RE.match(source, position)
+        token = shell_token(source, position)
         if not token:
             return None
-        raw = token[0]
+        raw, end_token = token
         if raw in ('&&', '||', ';', '\n', '|'):
             if stage_line is None:
                 if raw != '\n':
@@ -48,9 +90,9 @@ def split_shell_commands(source):
                 if raw != '|':
                     if heredoc and raw != '\n':
                         return None
-                    end = token.start()
+                    end = position
                     if heredoc:
-                        closing = re.compile(r'^' + re.escape(heredoc) + r'\n?$', re.M).search(source, token.end())
+                        closing = re.compile(r'^' + re.escape(heredoc) + r'\n?$', re.M).search(source, end_token)
                         if not closing:
                             return None
                         end = closing.end()
@@ -58,27 +100,27 @@ def split_shell_commands(source):
                     commands.append(Command(source[start:end].strip(), stages, before, start))
                     start, stages, before, heredoc = None, [], raw, None
                     line += source[position:end].count('\n')
-                    position = end
-                    if end != token.start():
+                    if end != position:
+                        position = end
                         continue
         elif not raw.isspace() and not raw.startswith('#'):
+            if raw.startswith('(') and stage_line is not None:
+                return None
             if stage_line is None:
                 if raw in SHELL_RESERVED:
                     return None
-                start = token.start() if start is None else start
+                start = position if start is None else start
                 stage_line = line + raw.count('\n')
-            if '`' in raw or '$(' in raw:
-                return None
             if raw.startswith('<<'):
                 delimiter = SHELL_HEREDOC_RE.match(
                     source,
-                    token.end() + len(source[token.end():]) - len(source[token.end():].lstrip(' \t')),
+                    end_token + len(source[end_token:]) - len(source[end_token:].lstrip(' \t')),
                 )
                 if raw != '<<' or heredoc or not delimiter:
                     return None
                 heredoc = delimiter[2]
         line += raw.count('\n')
-        position = token.end()
+        position = end_token
     if start is not None:
         if stage_line is None or heredoc:
             return None

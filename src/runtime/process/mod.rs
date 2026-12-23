@@ -1,6 +1,6 @@
 pub(crate) mod cgroup;
 pub mod handshake;
-pub mod seccomp_notify;
+pub(crate) mod fork_trigger;
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};

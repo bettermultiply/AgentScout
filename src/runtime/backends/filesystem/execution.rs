@@ -292,6 +292,35 @@ impl FilesystemBackend {
         Ok(())
     }
 
+    pub(super) fn fork_during_execution(
+        &self,
+        id: &str,
+        child: &str,
+        cancel: &CancelHandle,
+        rotate_write_epoch: impl FnOnce() -> HolderResult,
+    ) -> HolderResult {
+        Self::resolve_environment(&*self.lock()?, id)?;
+        // Only a confirmed cgroup freeze is a barrier against all writers.
+        if self.process.freeze_mechanism() != FreezeMechanism::Cgroup {
+            return Err(BackendError::new("execution snapshot requires the cgroup freezer"));
+        }
+        // freeze_with_timeout already thaws on failure (including timeout).
+        self.process.freeze_with_timeout(id, std::time::Duration::from_millis(70))?;
+        let snapshot = (|| {
+            if cancel.is_cancelled() {
+                return Err(BackendError::interrupted());
+            }
+            rotate_write_epoch()?;
+            self.fork(id, child).map(|_| ())
+        })();
+        if let Err(thaw) = self.process.thaw(id) {
+            let mut failure = snapshot.err().unwrap_or_else(|| BackendError::new("failed to resume Environment"));
+            failure.add_cleanup_failure("filesystem", thaw.to_string());
+            return Err(failure);
+        }
+        snapshot
+    }
+
     pub(super) fn execute_environment_operation(
         &self,
         context: &BackendContext,
@@ -432,13 +461,12 @@ impl FilesystemBackend {
             .write(&mut socket)
             .map_err(io_error)?;
             let mut admitted_gate = None;
-            let mut listener_fd = None;
+            let mut trigger_host = None;
             if command_path.is_some() {
-                let (lfd, gate) = crate::runtime::process::handshake::admit(
+                let (host, gate) = crate::runtime::process::handshake::admit(
                     &socket,
                     command_path.as_deref(),
                     cancel,
-                    active_fork_trigger.is_some(),
                     || {
                         if let Some(path) = &command_path {
                             if let Some(network) = network {
@@ -471,37 +499,28 @@ impl FilesystemBackend {
                         Ok(())
                     },
                 )?;
-                listener_fd = lfd;
+                trigger_host = host;
                 admitted_gate = Some(gate);
             }
             let mut barrier_failure = None;
             let output = std::thread::scope(|scope| {
-                let listener = if let (Some(lfd), Some(gate)) = (listener_fd, admitted_gate.as_ref()) {
+                let listener = if let (Some(host), Some(gate)) = (trigger_host, admitted_gate.as_ref()) {
                     let command_ref = command.as_ref();
                     let watcher_ref = watcher.as_ref();
                     let failure = &mut barrier_failure;
-                    Some(crate::runtime::process::seccomp_notify::ExecNotifyListener::spawn(
-                        scope, lfd, gate.pid, move || {
+                    Some(crate::runtime::process::fork_trigger::Listener::spawn(
+                        scope, host, gate.pid, cancel, move || {
                             let Some(sink) = self.fork_point_sink.lock().unwrap().clone() else { return };
                             let result = sink(context, cancel, &mut |child| {
-                                Self::resolve_environment(&*self.lock()?, id)?;
-                                self.process.freeze_with_timeout(id, std::time::Duration::from_millis(70))?;
-                                let snapshot = (|| {
-                                    if cancel.is_cancelled() { return Err(BackendError::interrupted()) }
+                                self.fork_during_execution(id, child, cancel, || {
                                     if let Some(cmd) = command_ref {
                                         cmd.rotate_write_epoch().map_err(error)?;
                                     }
                                     if let Some(w) = watcher_ref {
                                         w.lock().map_err(error)?.rotate_write_epoch();
                                     }
-                                    self.fork(id, child).map(|_| ())
-                                })();
-                                if let Err(thaw) = self.process.thaw(id) {
-                                    let mut failure = snapshot.err().unwrap_or_else(|| BackendError::new("failed to resume Environment"));
-                                    failure.add_cleanup_failure("filesystem", thaw.to_string());
-                                    return Err(failure);
-                                }
-                                snapshot
+                                    Ok(())
+                                })
                             });
                             if let Err(err) = result {
                                 if err.cleanup_failures.is_empty() && err.created_environment_id.is_none() {
@@ -535,13 +554,7 @@ impl FilesystemBackend {
                 } else {
                     crate::runtime::execution_wire::operation_result(&socket, &socket, cancel)
                 };
-                // Red line: on cancel/error, kill command cgroup FIRST so any racing NOTIF_RECV returns ENOENT.
                 if let Some(listener) = listener {
-                    if op_result.is_err() || cancel.is_cancelled() {
-                        if let Some(path) = &command_path {
-                            let _ = crate::runtime::process::cgroup::kill(path);
-                        }
-                    }
                     listener.stop().map_err(io_error)?;
                 }
                 op_result
