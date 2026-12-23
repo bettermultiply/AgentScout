@@ -2,6 +2,19 @@
 use super::*;
 use crate::control_plane::gateway::agent::protocol::BeforeActionRequest;
 
+pub(super) fn record_delivery_target(record: &mut Value, commands: &[AgentCommand]) {
+    if let Some((branch, action, command)) = commands.iter().find_map(|command| match command {
+        AgentCommand::ResolvePending { branch_id, operation_id, command_id, outcome: Some(outcome), .. }
+            if outcome.get("results").is_some() || outcome["phase"] == "reuse_model_output" =>
+                Some((branch_id, operation_id, command_id)),
+        _ => None,
+    }) {
+        record["command_id"] = json!(command);
+        record["target_branch_id"] = json!(branch);
+        record["target_action_id"] = json!(action);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BeforeActionOutcome {
     Allow,
@@ -1594,16 +1607,17 @@ impl SpeculativeTree {
                     continue;
                 }
                 if let Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part), .. }) = sibling_outcome {
-                    let mut part = part.clone();
+                    let mut results = part.results.clone();
                     if let Some(branch) = self.branches.get(sibling_id) {
-                        let before = part.results.len();
-                        part.results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
-                        actions.settlement_partial |= part.results.len() != before;
+                        let before = results.len();
+                        results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
+                        actions.settlement_partial |= results.len() != before;
                     }
-                    if !part.results.is_empty() {
+                    if !results.is_empty() {
                         followups.push(PostPromoteFollowup {
                             branch_id: sibling_id.clone(),
-                            part,
+                            validation_id,
+                            part: PartialDisposition { results, reuse: None, model_output: None },
                         });
                     }
                 }
@@ -1739,6 +1753,7 @@ impl SpeculativeTree {
         let compatible = compatible && !yielded && !preempted && self.can_promote_unclosed(branch);
         let stopped = self.candidate_execution_retired(branch);
         let mut record = ValidationRecord {
+            validation_id,
             branch_id: candidate.clone(),
             hypothesis: proposal.as_ref().and_then(|proposal| proposal.payload.clone()),
             verdict: verdict.as_str().to_owned(),
@@ -1746,6 +1761,7 @@ impl SpeculativeTree {
             accepted: compatible,
             notification: None,
         };
+        let delivery_start = actions.commands.len();
         if let DispositionIntent::Yield(part) = &intent
             && (!self.task_finishing() || yielded)
             && !preempted
@@ -1767,6 +1783,7 @@ impl SpeculativeTree {
                 let mut record = json!(record);
                 record["disposition"] = json!("Yield");
                 record["part"] = part.ledger("Yield");
+                record_delivery_target(&mut record, &actions.commands[delivery_start..]);
                 actions.records.push(record);
             }
             let keep_stopped_assets = !self.task_finishing()
@@ -1794,6 +1811,7 @@ impl SpeculativeTree {
             let mut record = json!(record);
             record["disposition"] = json!("Salvage");
             record["part"] = part.ledger("Salvage");
+            record_delivery_target(&mut record, &actions.commands[delivery_start..]);
             actions.records.push(record);
             self.queue_disposition_settlement(&candidate, false, "Salvage")?;
             self.discard_candidate_and_release(
@@ -1859,13 +1877,13 @@ impl SpeculativeTree {
         if let DispositionIntent::Salvage(part) = &intent
             && part.results.is_empty()
             && let Some(model_output) = part.model_output.clone()
-            && self.model_output_boundary(self.branch(&candidate)?).is_some()
+            && let Some(model_action_id) = self.model_output_boundary(self.branch(&candidate)?)
             && self.can_accept(&candidate, true, false)
         {
             let mut ledger = json!(record);
             ledger["disposition"] = json!("Salvage");
             ledger["part"] = part.ledger("Salvage");
-            actions.records.push(ledger);
+            ledger["part"]["model_action_id"] = json!(model_action_id);
             self.finish_salvage_with_model_output(
                 &candidate,
                 &chance_id,
@@ -1874,6 +1892,8 @@ impl SpeculativeTree {
                 false,
                 &mut actions.commands,
             )?;
+            record_delivery_target(&mut ledger, &actions.commands[delivery_start..]);
+            actions.records.push(ledger);
             return Ok(());
         }
         let branch = self.branch(&candidate)?;
@@ -2205,6 +2225,9 @@ impl SpeculativeTree {
         record["previous_status"] = json!(previous_status);
         record["full"] = json!(partial.is_none());
         record["part"] = partial.map_or(Value::Null, |part| part.ledger(disposition));
+        if partial.is_some_and(|part| part.model_output.is_some()) {
+            record["part"]["model_action_id"] = json!(self.model_output_boundary(self.branch(&candidate)?));
+        }
         let Some(outcome) = outcome else {
             self.record_runtime_state(&candidate, RuntimeExecutionState::Failed)?;
             record["disposition"] = json!("Discard");
@@ -2239,7 +2262,10 @@ impl SpeculativeTree {
         let kept_source_environment = !part && access.as_ref().is_some_and(|access| {
             self.branches[&candidate].environment_id() == Some(&access.environment_id)
         });
-        if let AgentCommand::Promote { execution_access, reuse_tool_result, results, .. } = &mut command {
+        if let AgentCommand::Promote { command_id, parent_branch_id, execution_access, reuse_tool_result, results, .. } = &mut command {
+            record["command_id"] = json!(command_id);
+            record["target_branch_id"] = json!(parent_branch_id);
+            record["sent_reuse_tool_result"] = json!(reuse);
             *results = delivered.clone();
             *reuse_tool_result = (!reuse.is_empty()).then(|| json!(reuse));
             if !kept_source_environment {
@@ -2262,6 +2288,7 @@ impl SpeculativeTree {
                 yielded: keep_candidate.then_some(PartialDisposition { results: delivered, reuse: None, model_output: None }),
                 reuse,
                 model_output: (!keep_candidate).then(|| partial.and_then(|part| part.model_output.clone())).flatten(),
+                validation_id: metadata.validation_id,
             },
         });
         actions.commands.push(command);

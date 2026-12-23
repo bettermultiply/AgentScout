@@ -22,6 +22,7 @@ export type Checkpoint = {
 export type ReusedToolEntry = {
     source: ToolExecutionResult;
     remainder?: ToolReuseMapping;
+    origin: { command_id?: string; source_branch_id: string; source_action_id: string };
 };
 export type Branch = {
     id: string;
@@ -143,12 +144,15 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
 
                 const reuse = reusedToolResults.get(key);
                 if (reuse) {
-                    const { source, remainder } = reuse;
-                    executionEvidence.set(branch.id, exec.callId, { evidence: { reused_tool_result: true } });
-                    if (!remainder) return structuredClone(source);
+                    const { source, remainder, origin } = reuse;
+                    const evidence = { reused_tool_result: true, reused_tool_origin: origin };
+                    if (!remainder) {
+                        executionEvidence.set(branch.id, exec.callId, { evidence });
+                        return structuredClone(source);
+                    }
                     const rest = await runBypassed(exec, exec.name, remainder.arguments);
-                    executionEvidence.mergeEvidence(branch.id, exec.callId, { reused_tool_result: true });
                     if (remainder.output_position === 'after' && rest.isError) return rest;
+                    executionEvidence.mergeEvidence(branch.id, exec.callId, evidence);
                     const before = remainder.output_position === 'before';
                     const content = mergeReusedContent(
                         source.content as { type: string; text?: string }[],

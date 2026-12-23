@@ -76,6 +76,13 @@ const builtInCommands = BUILTIN_SLASH_COMMANDS
     .map(command => ({...command, source:'builtin'}));
 const builtInNames = new Set(builtInCommands.map(({name}) => name));
 const nativeCommandSources = new WeakMap();
+// Capture is opt-in: frozen contexts can contain sensitive user and tool data.
+const captureModelRequests = process.env.ASCOUT_CAPTURE_MODEL_REQUESTS === '1';
+const requestOrigins = new WeakMap();
+const deliveryOrigin = message => requestOrigins.get(message) ??
+    (message.role === 'custom' && message.customType === 'notification' ? message.details?.ascoutDelivery : undefined);
+let nextModelRequest = 1;
+
 async function createAgentSession({beforeModelInference, ...options}) {
     const agentDir = options.agentDir ?? getAgentDir();
     const settingsManager = options.settingsManager ?? SettingsManager.create(options.cwd, agentDir);
@@ -88,6 +95,27 @@ async function createAgentSession({beforeModelInference, ...options}) {
     const result = await createNativeAgentSession({...options, agentDir, settingsManager, resourceLoader,
         modelRuntime: modelForkRuntime(options.modelRuntime)});
     if (beforeModelInference) {
+        if (captureModelRequests) {
+            const agent = result.session.agent;
+            const convert = agent.convertToLlm.bind(agent);
+            agent.convertToLlm = async messages => {
+                const converted = [];
+                let start = 0;
+                for (let i = 0; i < messages.length; i++) {
+                    const message = messages[i];
+                    const origin = deliveryOrigin(message);
+                    if (!origin) continue;
+                    if (start < i) converted.push(...await convert(messages.slice(start, i)));
+                    for (const value of await convert([message])) {
+                        requestOrigins.set(value, origin);
+                        converted.push(value);
+                    }
+                    start = i + 1;
+                }
+                if (start < messages.length) converted.push(...await convert(messages.slice(start)));
+                return converted;
+            };
+        }
         const baseStream = result.session.agent.streamFunction.bind(result.session.agent);
         const wrappedStream = async (model, context, streamOptions) => {
             const finishModelInference = await beforeModelInference(model, context, streamOptions?.signal);
@@ -200,7 +228,7 @@ type ToolReuse = {
     target_action_id: string;
     model_action_id: string;
 } & ({arguments: Record<string, unknown>; output_position: 'before' | 'after'} | {arguments?: never; output_position?: never});
-const reusedToolResults = new Map<string, {source: ToolResultMessage; remainder?: ToolReuse}>();
+const reusedToolResults = new Map<string, {source: ToolResultMessage; remainder?: ToolReuse; origin: object}>();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
 let modelPattern, modelsPath;
@@ -361,6 +389,7 @@ function syncTranscript(branch) {
     for(const item of [...queue]){
         const index=scan.entries.findIndex(e=>{
             if(reportedEntries.has(e.id))return false;
+            if(item.entryId !== undefined)return e.id === item.entryId;
             if(e.type==='custom_message'&&item.message.role==='custom')return e.customType===item.message.customType&&JSON.stringify(e.content)===JSON.stringify(item.message.content)&&JSON.stringify(e.details)===JSON.stringify(item.message.details);
             return e.type==='message'&&(e.message===item.message||JSON.stringify(e.message)===JSON.stringify(item.message));
         });
@@ -369,7 +398,8 @@ function syncTranscript(branch) {
         queue.splice(queue.indexOf(item),1);
         reportedEntries.add(entry.id);
         tree.tails.set(branch,manager.getLeafId());
-        const message = item.origin ? {...item.message, ascoutOrigin: item.origin} : item.message;
+        const message = item.delivery ? {...item.message, ascoutOrigin:item.origin, ascoutDelivery:item.delivery} :
+            item.origin ? {...item.message, ascoutOrigin:item.origin} : item.message;
         void report({message:'transcript',branch_id:branch,entry:message,session_entry_id:entry.id});
     }
 }
@@ -567,14 +597,19 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     // Pi's running turn can hold a separate array captured before Promote.
     replacePredictedResults(branch, context.messages);
     // Queued deliveries also contain native session messages. Compare them after Pi converts them.
+    const suppressedAssets = [];
     for (const input of acceptanceInputs.get(branch) ?? []) {
         const [message] = convertToLlm([typeof input === 'string'
             ? {role:'user', content:input, timestamp:Date.now()}
             : input]);
+        const origin = captureModelRequests && typeof input !== 'string' ? deliveryOrigin(input) : undefined;
         if (message && !context.messages.some(existing => typeof input === 'string'
             ? existing.role === 'user' && existing.content === input
             : existing === message || JSON.stringify(existing) === JSON.stringify(message))) {
+            if (origin) requestOrigins.set(message, origin);
             context.messages.push(message);
+        } else if (message && origin) {
+            suppressedAssets.push(origin);
         }
     }
     acceptanceInputs.delete(branch);
@@ -593,7 +628,8 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     }
     const startedAt=Date.now();
     const queue=modelActions.get(branch)??[];
-    const action={action_id:actionId,started_at_ms:startedAt,seen_message:false,reusedModelOutput:Boolean(reusedModelOutput)};
+    const request_id = `request-${nextModelRequest++}`;
+    const action={action_id:actionId,request_id,started_at_ms:startedAt,seen_message:false,reusedModelOutput:Boolean(reusedModelOutput)};
     queue.push(action);
     modelActions.set(branch,queue);
     await report({message:'action_started',task_id:taskId,branch_id:branch,action_id:actionId,action_kind:'model_inference',name:'model',arguments:modelArguments,timestamp_ms:startedAt});
@@ -601,6 +637,16 @@ async function beforeModelInference(branch, modelValue, context, signal) {
     if (fork && branch !== authority && modelForks.get(branch) === fork && fork.candidateGuidance) {
         context.messages = [...context.messages, {role:'user', content:fork.candidateGuidance, timestamp:0}];
     }
+    const assets = [];
+    const messages = captureModelRequests ? context.messages.map(message => {
+        const origin = requestOrigins.get(message);
+        if (origin) assets.push({...origin, context_chars:typeof message.content === 'string'
+            ? message.content.length : message.content.reduce((size, part) => size + (part.text?.length ?? 0), 0)});
+        return {message, origin};
+    }) : undefined;
+    await report({message:'model_request', branch_id:branch, action_id:actionId, request_id, authority:branch===authority,
+        synthetic:Boolean(reusedModelOutput), assets, suppressed_assets:suppressedAssets, messages,
+        parameters:captureModelRequests ? {format:'pi', system:context.systemPrompt, tools:context.tools} : undefined});
     let streamEnded = false;
     const finish = async status=>{
         streamEnded = true;
@@ -713,12 +759,15 @@ function ensureToolWrapped(tool) {
         }
         const reuse = reusedToolResults.get(actionKey);
         if (!reuse) return rawExecute(operation, args, signal, onUpdate, ...rest);
-        const {source, remainder} = reuse;
-        executionResults.set(branch, operation, {evidence: {reused_tool_result: true}});
-        if (!remainder) return structuredClone(source);
+        const {source, remainder, origin} = reuse;
+        const evidence = {reused_tool_result:true, reused_tool_origin:origin};
+        if (!remainder) {
+            executionResults.set(branch, operation, {evidence});
+            return structuredClone(source);
+        }
         const result = await rawExecute(operation, remainder.arguments, signal, onUpdate, ...rest);
-        executionResults.mergeEvidence(branch, operation, {reused_tool_result: true});
         if (remainder.output_position === 'after' && result.isError) return result;
+        executionResults.mergeEvidence(branch, operation, evidence);
         const before = remainder.output_position === 'before';
         const content = mergeReusedContent(source.content, result.content, remainder.output_position);
         const last = before ? result : source;
@@ -848,6 +897,7 @@ function install(session,branch) {
                     checkpoint.assistant = structuredClone(event.message);
                     checkpoints.set(id, checkpoint);
                 }
+                const status = action?.terminalStatus ?? (event.message.stopReason==='aborted'?'cancelled':event.message.stopReason==='error'?'failed':'succeeded');
                 if(action){
                     const fork = modelForks.get(branch);
                     if (fork) delete fork.operation_id;
@@ -859,11 +909,11 @@ function install(session,branch) {
                     const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped) || hasLiveCandidate);
                     if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
                     const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
-                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status:event.message.stopReason==='aborted'?'cancelled':event.message.stopReason==='error'?'failed':'succeeded',result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
+                    void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
                 }
                 const started_at_ms=Number.isFinite(event.message.timestamp)?event.message.timestamp:(action?.started_at_ms??Date.now());
                 const duration_ms=Number.isFinite(event.message.durationMs)?event.message.durationMs:Math.max(0,Date.now()-started_at_ms);
-                void report({message:'usage',branch_id:branch,action_id:action?.action_id??null,started_at_ms,finished_at_ms:started_at_ms+duration_ms,model:event.message.model,thinking_level:event.message.thinkingLevel,usage:event.message.usage??{}});
+                void report({message:'usage',branch_id:branch,action_id:action?.action_id??null,request_id:action?.request_id,status,synthetic:action?.reusedModelOutput,started_at_ms,finished_at_ms:started_at_ms+duration_ms,model:event.message.model,thinking_level:event.message.thinkingLevel,usage:event.message.usage??{}});
             }
         }
     });
@@ -916,7 +966,7 @@ function appendPartialResults(parent, command?, source?) {
         const reused = new Set((command.reuse_tool_result ?? []).map(mapping => mapping.source_action_id));
         for (const item of command.results ?? []) {
             if (!reused.has(item.id)) queue.push({id:item.id, notification:item.notification,
-                messages:partialMessages(source, item.id), commandId:command.command_id});
+                messages:partialMessages(source, item.id), commandId:command.command_id, source});
         }
     }
     if (!queue.length) return;
@@ -934,8 +984,14 @@ function appendPartialResults(parent, command?, source?) {
     }
     partialDeliveries.delete(parent);
     const manager = session.sessionManager;
-    const messages = [];
+    const deliveries = [];
     for (const item of queue) {
+        const delivery = {channel:item.messages ? 'native_message' : 'notification',
+            command_id:item.commandId, action_id:item.id, source_branch_id:item.source};
+        const record = (message, entryId) => {
+            requestOrigins.set(message, delivery);
+            deliveries.push({message, entryId, origin:'salvage', delivery});
+        };
         if (item.messages) {
             const [assistant, tool] = item.messages;
             if (tool) {
@@ -947,13 +1003,14 @@ function appendPartialResults(parent, command?, source?) {
                 }
                 calls.add(call.id);
             }
-            for (const message of item.messages) manager.appendMessage(message);
-            messages.push(...item.messages);
+            for (const message of item.messages) record(message, manager.appendMessage(message));
         } else {
-            manager.appendCustomMessageEntry('notification', item.notification, false, {command_id:item.commandId, action_id:item.id});
-            messages.push(manager.buildSessionContext().messages.at(-1));
+            const entryId = manager.appendCustomMessageEntry('notification', item.notification, false,
+                {command_id:item.commandId, action_id:item.id, ascoutDelivery:delivery});
+            record(manager.buildSessionContext().messages.at(-1), entryId);
         }
     }
+    const messages = deliveries.map(item => item.message);
     SessionTree.persist(manager);
     session.agent.state.messages = [...session.agent.state.messages, ...messages];
     const pending = actions.find(parent, 'model_inference');
@@ -965,7 +1022,7 @@ function appendPartialResults(parent, command?, source?) {
     if (parkedModels.has(parent)) {
         acceptanceInputs.set(parent, [...(acceptanceInputs.get(parent) ?? []), ...messages]);
     }
-    transcriptQueues.set(parent, [...(transcriptQueues.get(parent) ?? []), ...messages.map(message => ({message, origin:'salvage'}))]);
+    transcriptQueues.set(parent, [...(transcriptQueues.get(parent) ?? []), ...deliveries]);
     syncTranscript(parent);
 }
 
@@ -1424,6 +1481,7 @@ async function handle(command) {
                     return [key(parent, target), {
                         source: {...structuredClone(source), toolCallId: target},
                         remainder: mapping.arguments ? mapping : undefined,
+                        origin: {command_id:command.command_id, source_branch_id:branch, source_action_id:mapping.source_action_id},
                     }] as const;
                 });
                 for (const [id, reuse] of reused) reusedToolResults.set(id, reuse);
