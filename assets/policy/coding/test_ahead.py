@@ -149,7 +149,7 @@ def _fixture_experiment(
     workspace: str,
     max_chars: int | None = _DEFAULT_MAX_NOTIFICATION_CHARS,
 ) -> ap.DeliveredResult | None:
-    """Package an attempted edit + failing verification (exit 1) as a reference note."""
+    """Package an attempted edit + failing verification as a reference note."""
     source = candidate.branch.branch_id if candidate.branch else None
     delivered = [
         entry for entry in observations
@@ -193,7 +193,7 @@ def _fixture_experiment(
             and check
             and changed
             and _started_after(entry.started_at_ms, edited)
-            and _verification_exit(entry) == 1
+            and _verification_exit(entry) not in (None, 0)
         ):
             latest = (action_id, len(material))
 

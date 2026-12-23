@@ -20,15 +20,15 @@ from ascout_policy.verification import is_verification_entry, verification_outco
 _BASELINE_MAX_CHARS = 12000
 
 
-def _completed_verification(item: ap.ToolRecord) -> bool:
+def _verification_exit(item: ap.ToolRecord) -> int | None:
     if not is_verification_entry(item) or item.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return False
+        return None
     res_obj: Mapping[str, Any] = (
         item.result
         if isinstance(item.result, Mapping) and item.result
         else {'exit_code': item.exit_code, 'content': item.output_text}
     )
-    return verification_outcome(item.arguments.get('command'), res_obj) is not None
+    return verification_outcome(item.arguments.get('command'), res_obj)
 
 
 def _has_non_scratch_edit(history: ap.History, action_writes: ap.ActionWrites, workspace: str) -> bool:
@@ -51,7 +51,7 @@ def admit(
 ) -> bool:
     if policy_state.get('baseline_prompt_count') == len(user_task.prompts):
         return False
-    if any(_completed_verification(entry) for entry in history):
+    if any(_verification_exit(entry) is not None for entry in history):
         return False
     return _has_non_scratch_edit(history, action_writes, workspace)
 
@@ -73,7 +73,7 @@ def extent(
 ) -> ap.Extent:
     completed = list(result_facts.completed_tools)
     if progress.phase is ap.Phase.MODEL_INFERENCE and any(
-        _completed_verification(item) for item in completed
+        _verification_exit(item) is not None for item in completed
     ):
         return ap.Extent.STOP
     if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
@@ -83,8 +83,8 @@ def extent(
 
 def _baseline_salvage(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.DeliveredResult]:
     selected = [
-        item for item in candidate_results
-        if _completed_verification(item) and (item.output_text or item.exit_code is not None)
+        (item, code) for item in candidate_results
+        if (code := _verification_exit(item)) is not None
     ]
     if not selected:
         return []
@@ -92,12 +92,11 @@ def _baseline_salvage(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.Del
         'Initial baseline verification (ran in an isolated unmodified initial-repository snapshot; '
         'does not reflect your edits):'
     ]
-    for item in selected:
+    for item, code in selected:
         cmd = str(item.arguments.get('command') or '')
-        code = item.exit_code if item.exit_code is not None else 'unavailable'
         sections.append(f'Command: {cmd}\nExit code: {code}\nOutput:\n{item.output_text}')
     notice = truncate_text('\n\n'.join(sections), _BASELINE_MAX_CHARS)
-    return [ap.DeliveredResult(id=selected[0].action_id, notification=notice, files=())]
+    return [ap.DeliveredResult(id=selected[0][0].action_id, notification=notice, files=())]
 
 
 def match(candidate_results: Sequence[ap.ToolRecord]) -> ap.Match:

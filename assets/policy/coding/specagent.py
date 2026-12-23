@@ -63,7 +63,7 @@ def _history_verifications(entry: ap.ToolRecord, workspace: str | None):
         code = entry.exit_code
         if code is None and isinstance(entry.result, Mapping):
             code = verification_exit_code(entry.result)
-        if code in (None, 0, 1):
+        if code is None or type(code) is int and 0 <= code < 126:
             for command in history_verification_commands(entry.arguments.get('command')):
                 if workspace_verification(command, workspace):
                     yield (entry.started_at_ms, command)
@@ -159,14 +159,14 @@ def _truncate_baseline_notification(text: str) -> str:
 
 
 def _baseline_salvageable(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.DeliveredResult]:
-    outputs = [
-        (item, item.exit_code, item.output_text)
-        for item in candidate_results
-        if item.tool_name == 'bash'
-        and item.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED)
-        and (item.output_text or item.exit_code is not None)
-    ]
-    outputs = [item for item in outputs if item[1] in (0, 1)] or outputs
+    outputs = []
+    for item in candidate_results:
+        if not is_verification_entry(item) or item.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
+            continue
+        result = item.result if isinstance(item.result, Mapping) and item.result else {'exit_code': item.exit_code}
+        code = verification_outcome(item.arguments.get('command'), result)
+        if code is not None:
+            outputs.append((item, code, item.output_text))
     if not outputs:
         return []
     notice = (
@@ -176,7 +176,7 @@ def _baseline_salvageable(candidate_results: Sequence[ap.ToolRecord]) -> list[ap
     for item, code, text in outputs:
         notice += (
             f"\nCommand: {item.arguments.get('command', '')}\n"
-            f"Exit code: {code if code is not None else 'unavailable'}\nOutput:\n{text}\n"
+            f"Exit code: {code}\nOutput:\n{text}\n"
         )
     return [ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
 
@@ -330,7 +330,7 @@ def verify_extent(
         done = any(
             is_verification_entry(entry)
             and workspace_verification(entry.arguments.get('command'), workspace)
-            and verification_outcome(entry.arguments.get('command'), entry.result if isinstance(entry.result, Mapping) else {'exit_code': entry.exit_code, 'content': entry.output_text}) is not None
+            and verification_outcome(entry.arguments.get('command'), entry.result if isinstance(entry.result, Mapping) and entry.result else {'exit_code': entry.exit_code, 'content': entry.output_text}) is not None
             for entry in completed
         )
         return ap.Extent.STOP if model_boundary and (progress.steps_completed >= limit or done) else ap.Extent.CONTINUE

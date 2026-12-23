@@ -89,6 +89,8 @@ def split_shell_commands(source):
 def entry_output(entry):
     if hasattr(entry, 'output_text'):
         return entry.output_text
+    if entry.get('output_text') is not None:
+        return entry['output_text']
     result = entry.get('result') or entry
     content = result.get('content')
     if isinstance(content, str):
