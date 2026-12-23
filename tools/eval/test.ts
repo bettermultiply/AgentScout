@@ -444,6 +444,25 @@ for (const incomplete of [false, true]) {
   });
 }
 
+test('live E2E writes Pi compatibility settings unchanged to proxy models.json', async t => {
+  const { dir } = fixture(t);
+  const { local } = providers('http://127.0.0.1:1');
+  const compat = { maxTokensField: 'max_tokens', supportsDeveloperRole: false };
+  const child = `
+    const assert = require('node:assert/strict'), fs = require('node:fs');
+    const [model] = JSON.parse(fs.readFileSync(process.env.ASCOUT_EVAL_MODELS)).providers.local.models;
+    assert.deepEqual(model.compat, ${JSON.stringify(compat)});`;
+  const { pairs } = await runSuite({ comparison: 'ablation',
+    live_providers: { local: { ...local, models: [{ ...local.models[0], compat }] } },
+    control: { name: 'control', driver: 'ascout', argv: [process.execPath, '-e', child, '--'] },
+    treatment: { name: 'treatment', driver: 'mock', mock: { events: [] } },
+    tasks: [{ task_id: 'compat', family: 'fixture', weight: 1, timeout_s: 4, prompt: 'fixture',
+      workspace: { template: dir }, verifier: [process.execPath, '-e', '0'] }],
+  }, approved);
+  t.after(() => rmSync(path.resolve(pairs[0].treatment.run_dir!, '../../..'), { recursive: true, force: true }));
+  assert.equal(pairs[0].control.status, 'passed');
+});
+
 for (const pricing of [undefined, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }]) {
   test(`live E2E distinguishes missing pricing from a known $0 price (priced=${!!pricing})`, async t => {
     const { dir } = fixture(t);

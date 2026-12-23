@@ -209,9 +209,10 @@ export class BudgetProxy {
       const key = config.api_key_env === undefined ? undefined : process.env[required(config.api_key_env, 'api_key_env')];
       if (!key && (!local || config.api_key_env !== undefined)) throw Error(`Missing upstream API key for ${id}`);
       const models = rows(config.models).map(model => ({ id: required(model.id, 'model.id'), name: model.name ?? model.id,
-        reasoning: model.reasoning === true, input: ['text'], contextWindow: nonnegative(model.contextWindow, 'model.contextWindow', true),
+        reasoning: model.reasoning === true, input: model.input ?? ['text'], contextWindow: nonnegative(model.contextWindow, 'model.contextWindow', true),
         maxTokens: nonnegative(model.maxTokens, 'model.maxTokens', true),
         ...(model.cost === undefined ? {} : { cost: model.cost }),
+        ...(model.compat === undefined ? {} : { compat: model.compat }),
       }));
       if (!models.length || new Set(models.map(model => model.id)).size !== models.length || models.some(m => !m.contextWindow || !m.maxTokens)) {
         throw Error(`Expected unique models with positive contextWindow and maxTokens for ${id}`);
