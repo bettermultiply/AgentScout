@@ -626,8 +626,6 @@ impl Plan {
                         path.clone(),
                         ("host deleted or moved the original path".into(), true),
                     );
-                } else if parent.is_some_and(|info| ctime(&info) >= self.t0) {
-                    self.conflicts.insert(path.clone(), ("host parent changed since the task began and the destination is absent".into(), true));
                 }
             } else {
                 entry.identical = true;
@@ -941,7 +939,18 @@ impl Plan {
         let parent = parent_path(path);
         let now = at::fstat(&dir).map_err(error)?;
         if let Some(expected) = directories.get(parent) {
-            self.verify_stat(parent, Some(&now), Some(expected))?;
+            // An exclusive creation in a directory outside the plan need not
+            // reject sibling changes, but must still use the same directory.
+            if observed.is_none()
+                && self.entries[path].origin.is_none()
+                && !self.entries.contains_key(parent)
+            {
+                if (now.st_dev, now.st_ino) != (expected.st_dev, expected.st_ino) {
+                    return Err(self.raced(parent));
+                }
+            } else {
+                self.verify_stat(parent, Some(&now), Some(expected))?;
+            }
         }
         let expected = if observed.is_some_and(is_dir) {
             directories.get(path).or(observed)
@@ -1169,12 +1178,7 @@ impl Plan {
                         AtFlags::SYMLINK_NOFOLLOW,
                     )
                     .map_err(error)?;
-                    self.verify_stat(
-                        path,
-                        stat_at(dir, name(path))?.as_ref(),
-                        entry.observed.as_ref(),
-                    )?;
-                    at::renameat(at::CWD, &link, dir, name(path)).map_err(error)
+                    self.publish_staged(dir, path, entry, &link)
                 })?;
             }
             _ => {
@@ -1224,12 +1228,9 @@ impl Plan {
             if (linked.st_dev, linked.st_ino) != (source_stat.st_dev, source_stat.st_ino) {
                 return Err(self.raced(source));
             }
-            self.verify_stat(
-                path,
-                stat_at(dir, name(path))?.as_ref(),
-                entry.observed.as_ref(),
-            )?;
-            at::renameat(at::CWD, &link, dir, name(path)).map_err(error)?;
+            self.publish_staged(dir, path, entry, &link)?;
+            // Removing the staging link also updates the source inode's ctime.
+            drop(temp);
             if let Some(current) = stat_at(&source_dir, name(source))? {
                 self.record_inode(&source_stat, current)?;
             }
