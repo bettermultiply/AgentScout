@@ -1,6 +1,6 @@
 version: 1
 language: python
-files: [decisions.py]
+files: [decisions.py, baseline_verification.py, model_explore.py, test_ahead.py, verification.py]
 ignore_globs:
   - "**/__pycache__/**"
   - "**/.pytest_cache/**"
@@ -11,26 +11,24 @@ ignore_globs:
 requires:
   models: [deepseek/deepseek-flash]
 policy_model_grant:
-  decisions: [predict, dispose]
+  decisions: [predict]
   models: [deepseek/deepseek-flash]
   max_requests: 1
   timeout_ms: 10000
 
 select:
-  max_active_candidates: 6
-rebalance:
-  policy_config:
-    max_active_candidates: 6
-    preempt_failed_tools: 2
+  max_active_candidates: 4
+rebalance: false
+
 dispose:
   function: global_dispose
 rules:
   - name: baseline_verification
     admit:
       include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 64}
+      action_io_scope: full
       function: baseline_admit
-      policy_config:
-        baseline_enabled: true
     launch: eager
     predict:
       function: baseline_predict
@@ -38,67 +36,90 @@ rules:
         model: deepseek/deepseek-flash
         thinking: "low"
         candidate_guidance: >-
-          Based on the current task, run baseline tests covering the files or modules already
-          affected or likely to be affected (including files that may be modified next). Cover relevant test files
-          or modules rather than a single narrow test case, without running the entire repository suite. Stop as
-          soon as you have the test results; do not modify repository files.
-      policy_config:
-        baseline_enabled: true
+          Based on the current task, run baseline tests covering the files or modules likely to be
+          affected. Prefer covering the relevant test files or modules rather than a single narrow
+          test case, without running the entire repository suite. Do not modify repository files.
     extent:
       function: baseline_extent
       max_steps: 4
-    match:
-      function: baseline_match
-    dispose:
-      function: baseline_dispose
+    effect:
+      tools:
+        edit: deny
+        write: deny
+      default: allow
+    match: baseline_match
+    dispose: baseline_dispose
   - name: model_explore
     admit:
       include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 64}
+      action_io_scope: full
+      function: model_explore_admit
+      policy_config:
+        reenter_on_read_shift: false
     launch: eager
     predict:
-      history: {mode: transcript_tail, max_entries: 30}
-      defaults:
+      draft:
         model: deepseek/deepseek-flash
         thinking: "low"
         candidate_guidance: >-
           Focus on targeted read-only inspection of the most relevant unread source and test files.
           Do not edit files; gather concise, high-signal context for the main agent.
-      policy_config:
-        readonly_reset_steps: 2
-        candidate_count: 1
-        active_post_edit_test: true
     extent:
-      max_steps: 12
+      function: model_explore_extent
+      max_steps: 4
+    effect: model_explore_effect
     match:
-      function: match_proposal
-      outcome: tool_output
+      function: model_explore_match
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
-    dispose:
-      function: dispose
-  - name: bash_verification
+    dispose: model_explore_dispose
+  - name: test_ahead
     admit:
-      include: [{kind: tool, name: bash, max_depth: 1}]
-      function: verify_command
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: full
+      function: test_ahead_admit
     launch: eager
     predict:
-      history: {mode: transcript_tail, max_entries: 30}
-      defaults:
+      draft:
         model: deepseek/deepseek-flash
         thinking: "low"
         candidate_guidance: >-
-          The command failed. Do not rerun it.
-          Inspect the source code you think may have caused the test failure.
+          If the next step is to run a test, build, or type check, emit only that single clean bash
+          tool call now with no extra text. Prefer covering the relevant test files or modules rather
+          than a single narrow test case, without running the entire repository suite. Do not edit
+          files or run non-verification commands. If verification is not the next step (for example,
+          more edits or inspection are needed first), stop immediately without calling any tool.
+    extent: test_ahead_extent
+    effect: allow
+    match: test_ahead_match
+    dispose: test_ahead_dispose
+  - name: bash_verification
+    admit:
+      include: [{kind: tool, name: bash, max_depth: 1}]
+      function: verification_admit
+    launch: eager
+    predict:
+      function: verification_predict
+      history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        adaptive_dual_tool_speculation: true
+        predictor_model: deepseek/deepseek-flash
+        on_failure:
+          model: deepseek/deepseek-flash
+          thinking: "low"
+          guidance: >-
+            The command failed. Do not rerun it.
+            Inspect the source code you think may have caused the test failure.
     extent:
+      function: verification_extent
       max_steps: 12
+    effect: allow
     match:
-      function: match_proposal
+      function: verification_match
       outcome: tool_output
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
         max_batch_chars: 24000
-    dispose:
-      function: dispose
+    dispose: verification_dispose
