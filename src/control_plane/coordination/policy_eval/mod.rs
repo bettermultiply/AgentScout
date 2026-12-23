@@ -184,6 +184,8 @@ pub(super) struct SettlementTrace {
     pub answers: Answers,
     #[serde(skip)]
     pub actions: Vec<ActionTrace>,
+    #[serde(skip)]
+    pub pre_pruning: Vec<Value>,
 }
 
 impl SettlementTrace {
@@ -371,31 +373,39 @@ fn replay(
         capabilities,
         is_recheck,
         prior_state,
+        rule: binding,
         ..
     } = &record.settlement
     {
-        let scene = evidence.scene(record)?;
-        let input = SpeculationCoordinator::prepare_action(
-            &scene,
-            policy,
-            capabilities,
-            request,
-            *is_recheck,
-            record.at_ms,
-            Some(*decision),
-        )?;
-        let coordinator = SpeculationCoordinator::offline();
-        coordinator.replay_action(policy, engine, input, *is_recheck, prior_state.clone());
-        let answers = coordinator
-            .settlement_trace
-            .into_inner()
-            .unwrap()
-            .actions
-            .pop()
-            .map_or_else(
-                || vec![("not_evaluated".to_owned(), Value::Null)],
-                |action| action.answers,
-            );
+        let missing = binding.as_deref().filter(|bound| {
+            *decision != ActionDecision::Admit && !policy.rule_names().any(|name| name == *bound)
+        });
+        let answers = if let Some(bound) = missing {
+            vec![("rule_missing".to_owned(), json!(bound))]
+        } else {
+            let scene = evidence.scene(record)?;
+            let input = SpeculationCoordinator::prepare_action(
+                &scene,
+                policy,
+                capabilities,
+                request,
+                *is_recheck,
+                record.at_ms,
+                Some(*decision),
+            )?;
+            let coordinator = SpeculationCoordinator::offline();
+            coordinator.replay_action(policy, engine, input, *is_recheck, prior_state.clone());
+            coordinator
+                .settlement_trace
+                .into_inner()
+                .unwrap()
+                .actions
+                .pop()
+                .map_or_else(
+                    || vec![("not_evaluated".to_owned(), Value::Null)],
+                    |action| action.answers,
+                )
+        };
         let difference = if calibration {
             first_difference(original(record)?, &answers)
         } else {

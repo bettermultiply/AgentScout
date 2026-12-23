@@ -1824,6 +1824,9 @@ impl SpeculationCoordinator {
             resolved.push(intent);
         }
 
+        if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+            trace.pre_pruning = resolved.iter().map(|intent| json!(intent)).collect();
+        }
         // Stage 3: Unified priority-ordered mechanical physical pruning across the parent cohort.
         let priority_tier = |intent: &DispositionIntent| -> u8 {
             match intent {

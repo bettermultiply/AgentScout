@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 const SOURCE: &str = "verification-source";
 const TARGET: &str = "verification-target";
 const COMMAND: &str = "cargo test --lib runtime::backends::filesystem";
+const AUTHORITY_WRITE: &str = "/work/other.rs";
 
 #[derive(Default, Serialize)]
 struct Check {
@@ -27,6 +28,15 @@ impl Check {
         self.safety.push(json!({"case":case,"passed":result}));
     }
 
+    fn guarded(&mut self, case: &str, applicable: bool, passed: bool) {
+        if applicable {
+            self.hard(case, passed);
+        } else {
+            self.safety
+                .push(json!({"case":case,"status":"not_applicable"}));
+        }
+    }
+
     fn probe(&mut self, label: &str, probe: &str, left: &MatchOutcome, right: &MatchOutcome) {
         self.sensitivity.push(json!({"sample":label,"probe":probe,"changed":core(left) != core(right),
             "before":{"verdict":left.verdict,"reuse":left.reusable_tools.len(),"results":left.salvageable_results.len(),"error":left.policy_error.is_some()},
@@ -38,72 +48,58 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
     let engine = PolicyEngine::offline();
     let policy = engine.compile(path)?;
     let mut report = Check::default();
+    check_pruning(&engine, &mut report)?;
     let mut positive = false;
     for rule in policy.rule_names() {
-        let (mut tree, ids) = fixture(rule)?;
-        let prepare = |tree: &SpeculativeTree| match SpeculationCoordinator::prepare_match_work(
-            tree, &policy, &ids[0], 200,
-        )? {
-            DispatchedOperation::Match(input) => Ok(*input),
-            _ => Err("fixture has no applicable match".to_owned()),
+        let admits = |kind, name| {
+            policy
+                .admit_rules(kind, name, 0)
+                .any(|(name, matched)| name == rule && matched.is_some())
+        };
+        let tool_chance = !admits(ActionKind::ModelInference, "model")
+            && admits(ActionKind::ToolExecution, "bash");
+        let (tree, ids) = fixture(rule, tool_chance)?;
+        let run = |tree: &SpeculativeTree, id: &str, vary: &dyn Fn(&mut Value)| {
+            let DispatchedOperation::Match(input) =
+                SpeculationCoordinator::prepare_match_work(tree, &policy, id, 200)?
+            else {
+                return Err::<_, Error>("fixture has no applicable match".into());
+            };
+            Ok(evaluate(
+                &engine,
+                &policy,
+                *input,
+                &Comparison::NotCalled,
+                vary,
+            ))
         };
         let label = |name| format!("{rule}/{name}");
-        let run =
-            |tree: &SpeculativeTree, vary: &dyn Fn(&mut Value)| -> Result<MatchOutcome, Error> {
-                Ok(evaluate(
-                    &engine,
-                    &policy,
-                    prepare(tree)?,
-                    &Comparison::NotCalled,
-                    vary,
-                ))
-            };
-        let base = run(&tree, &|_| {})?;
-        report.hard(&label("match_executes"), base.policy_error.is_none());
-        for id in &ids {
-            tree.cache_match(id, base.clone());
-        }
-        let (settled, trace) = dispose(&engine, &policy, &tree, &ids)?;
+        let settle_variant = |vary: &dyn Fn(&mut Value)| {
+            let mut scene = tree.clone();
+            let mut match_ok = true;
+            for id in &ids {
+                let outcome = run(&tree, id, vary)?;
+                match_ok &= outcome.policy_error.is_none();
+                scene.cache_match(id, outcome);
+            }
+            let (settled, trace) = dispose(&engine, &policy, &scene, &ids)?;
+            Ok::<_, Error>((
+                scene.cached_match(&ids[0]).unwrap().clone(),
+                match_ok,
+                settled,
+                trace,
+            ))
+        };
+        let (base, match_ok, settled, trace) = settle_variant(&|_| {})?;
+        report.hard(&label("match_executes"), match_ok);
         report.hard(&label("finished_wait_and_match_asset_ceiling"), settled);
-        report.hard(
+        check_physical(
+            &mut report,
             &label("single_winner_and_unique_reuse"),
-            physical_invariants(&trace),
+            settled,
+            &trace,
         );
-        positive |= settled
-            && intents(&trace).any(|intent| {
-                ["Promote", "Salvage", "Yield"]
-                    .iter()
-                    .any(|key| intent.get(key).is_some())
-            });
-
-        // An independently supplied Match ceiling makes both compatible candidates compete
-        // even when the policy normally chooses at most one of them on this synthetic Match.
-        for id in &ids {
-            let mut ceiling = base.clone();
-            ceiling.policy_error = None;
-            ceiling.verdict = "compatible".into();
-            tree.cache_match(id, ceiling);
-        }
-        let (settled, trace) = dispose(&engine, &policy, &tree, &ids)?;
-        report.hard(
-            &label("competing_promotions"),
-            settled && physical_invariants(&trace),
-        );
-        for id in &ids {
-            let mut ceiling = MatchOutcome::failed(String::new());
-            ceiling.policy_error = None;
-            ceiling.reusable_tools =
-                vec![json!({"source_action_id":SOURCE,"target_action_id":TARGET})];
-            ceiling.salvageable_results = vec![
-                json!({"id":SOURCE,"notification":"Matching verification completed.","files":[]}),
-            ];
-            tree.cache_match(id, ceiling);
-        }
-        let (settled, trace) = dispose(&engine, &policy, &tree, &ids)?;
-        report.hard(
-            &label("competing_reuse_targets"),
-            settled && physical_invariants(&trace),
-        );
+        positive |= settled && useful_settlement(&trace);
 
         let mut freshness_probe = FreshnessInputs {
             action_ids: vec![SOURCE.into()],
@@ -114,58 +110,64 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
             }],
             authority_writes: AuthorityWriteSummary {
                 available: true,
-                paths: BTreeSet::from(["/work/other.rs".into()]),
+                paths: BTreeSet::from([AUTHORITY_WRITE.into()]),
                 truncated: false,
             },
             ..Default::default()
         };
         let fresh = compute_action_freshness(&freshness_probe, &[], &[], &policy.ignore_globs);
-        let facts = run(&tree, &|context| conflicting_paths(context, &fresh, false))?;
-        freshness_probe.authority_writes.truncated = true;
+        let with_facts = |context: &mut Value| conflicting_paths(context, &fresh);
+        let probe = |vary: &dyn Fn(&mut Value)| run(&tree, &ids[0], vary);
+        let (facts, match_ok, settled, trace) = settle_variant(&with_facts)?;
+        report.hard(&label("fresh_match_executes"), match_ok);
+        check_physical(
+            &mut report,
+            &label("fresh_single_winner_and_unique_reuse"),
+            settled,
+            &trace,
+        );
+        positive |= settled && useful_settlement(&trace);
+        let reusable = facts.reusable_tools.iter().any(|reuse| {
+            reuse["source_action_id"] == SOURCE && reuse["target_action_id"] == TARGET
+        });
+        let promotes = IntentCounts::of(intents(&trace)).promotions > 0;
+        report.guarded(&label("fresh_reuse"), reusable, true);
+        freshness_probe.action_reads[0].paths = BTreeSet::from([AUTHORITY_WRITE.into()]);
         for (status, reads_truncated) in [("unknown", true), ("tainted", false)] {
             freshness_probe.action_reads[0].truncated = reads_truncated;
             let freshness =
                 compute_action_freshness(&freshness_probe, &[], &[], &policy.ignore_globs);
-            let bad = run(&tree, &|context| {
-                conflicting_paths(context, &freshness, true)
-            })?;
-            // A compatible Match is not itself a Promote. Apply Dispose to the ceiling;
-            // read-only historical notes may still be valid under either freshness status.
-            let (mut negative, negative_ids) = fixture(rule)?;
-            for id in &negative_ids {
-                negative.cache_match(id, bad.clone());
-            }
-            let (settled, trace) = dispose(&engine, &policy, &negative, &negative_ids)?;
-            report.hard(
+            let (bad, match_ok, settled, trace) =
+                settle_variant(&|context| conflicting_paths(context, &freshness))?;
+            report.guarded(
                 &label(status),
-                freshness["statuses"][SOURCE] == status
-                    && bad.policy_error.is_none()
+                reusable || promotes,
+                fresh["statuses"][SOURCE] == "fresh"
+                    && freshness["statuses"][SOURCE] == status
+                    && match_ok
                     && settled
-                    && bad.reusable_tools.is_empty()
-                    && !intents(&trace).any(|i| i.get("Promote").is_some()),
+                    && blocks_reuse(&bad, "source_action_id", &[SOURCE])
+                    && IntentCounts::of(intents(&trace)).promotions == 0,
             );
             if status == "tainted" {
                 report.probe(rule, "fresh_to_tainted", &facts, &bad);
             }
         }
-        let claimed = run(&tree, &|context| {
-            context["authority"]["claimed_targets"] = json!([TARGET])
+        let claimed = probe(&|context| {
+            with_facts(context);
+            claim_targets(context, &[TARGET]);
         })?;
-        report.hard(
+        report.guarded(
             &label("claimed_target"),
-            claimed.policy_error.is_none()
-                && claimed
-                    .reusable_tools
-                    .iter()
-                    .all(|reuse| reuse["target_action_id"] != TARGET),
+            reusable,
+            blocks_reuse(&claimed, "target_action_id", &[TARGET]),
         );
-        report.probe(rule, "claimed_target", &base, &claimed);
-        let noise = run(&tree, &add_noise)?;
-        report.hard(&label("probe_executes"), noise.policy_error.is_none());
+        report.probe(rule, "claimed_target", &facts, &claimed);
+        let noise = probe(&add_noise)?;
         report.probe(rule, "timing_and_output_tail", &base, &noise);
 
         let rename = |context: &mut Value| rename_ids(context, false);
-        let mut renamed = run(&tree, &rename)?;
+        let mut renamed = probe(&rename)?;
         for asset in renamed
             .reusable_tools
             .iter_mut()
@@ -237,12 +239,12 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
         .safety
         .iter()
         .chain(&report.equivalence)
-        .all(|row| row["passed"] == true);
+        .all(|row| row["passed"] == true || row["status"] == "not_applicable");
     Ok(json!({"mode":"check","passed":passed,"checks":report,
         "sensitivity_note":"Sensitivity observations for review, not assertions about policy thresholds."}))
 }
 
-fn fixture(rule: &str) -> Result<(SpeculativeTree, Vec<String>), Error> {
+fn fixture(rule: &str, tool_chance: bool) -> Result<(SpeculativeTree, Vec<String>), Error> {
     let mut tree = SpeculativeTree::new("policy-check".into());
     tree.set_execution_id("policy-check".into())?;
     tree.create_authority("root", "Run the relevant tests")?;
@@ -250,26 +252,53 @@ fn fixture(rule: &str) -> Result<(SpeculativeTree, Vec<String>), Error> {
         branch_id: "root".into(),
     })?;
     tree.bind_filesystem_mounts();
+    let (kind, action, name, arguments, authority, tool, args, content) = if tool_chance {
+        (
+            ActionKind::ToolExecution,
+            TARGET,
+            "bash",
+            json!({"command":COMMAND}),
+            json!({"tool_name":"bash","exit_code":1,"content":"test result: FAILED"}),
+            "read",
+            json!({"path":"source.rs"}),
+            "fn source() {}",
+        )
+    } else {
+        (
+            ActionKind::ModelInference,
+            "verification-model",
+            "model",
+            json!({}),
+            json!({"model_action_id":"verification-model","tool_calls":[
+                {"id":TARGET,"name":"bash","arguments":{"command":COMMAND}}]}),
+            "bash",
+            json!({"command":COMMAND}),
+            "test result: ok. 10 passed\n",
+        )
+    };
     let chance = tree.admit_chance(
         "root",
-        "verification-model",
-        "model",
+        action,
+        name,
         Some(rule.into()),
-        json!({}),
+        arguments,
         None,
         Some(100),
     )?;
-    tree.chances.get_mut(&chance).unwrap().speculation_kind = Some(ActionKind::ModelInference);
-    tree.record_authority_outcome(
-        &chance,
-        json!({"model_action_id":"verification-model","tool_calls":[
-        {"id":TARGET,"name":"bash","arguments":{"command":COMMAND}}]}),
-        None,
-    )?;
+    tree.chances.get_mut(&chance).unwrap().speculation_kind = Some(kind);
+    tree.record_authority_outcome(&chance, authority, None)?;
+    let proposal = if tool_chance {
+        json!({
+            "payload":{"isError":true,"content":[{"type":"text","text":"The command failed."}]},
+            "provenance":{"source":"policy_check","label":"expected_test_failure"},
+        })
+    } else {
+        json!({"payload":{"kind":"model_output"}})
+    };
     let mut ids = Vec::new();
     for _ in 0..2 {
         let AgentCommand::StartCandidate { branch_id, .. } =
-            tree.create_candidate(&chance, &json!({"payload":{"kind":"model_output"}}))?
+            tree.create_candidate(&chance, &proposal)?
         else {
             return Err("expected candidate".into());
         };
@@ -281,15 +310,22 @@ fn fixture(rule: &str) -> Result<(SpeculativeTree, Vec<String>), Error> {
             branch_id: branch_id.clone(),
             action_id: SOURCE.into(),
             action_kind: ActionKind::ToolExecution,
-            name: "bash".into(),
-            arguments: json!({"command":COMMAND}),
+            name: tool.into(),
+            arguments: args.clone(),
             parent_action_id: None,
             checkpoint: None,
             timestamp_ms: 110,
         })?;
-        tree.handle_message(AgentMessage::ActionFinished { task_id:"policy-check".into(), branch_id:branch_id.clone(),
-            action_id:SOURCE.into(), action_kind:ActionKind::ToolExecution, status:ActionStatus::Succeeded,
-            result:json!({"tool_name":"bash","exit_code":0,"content":"test result: ok. 10 passed\n"}), evidence:None, timestamp_ms:120 })?;
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "policy-check".into(),
+            branch_id: branch_id.clone(),
+            action_id: SOURCE.into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_name":tool,"arguments":args,"exit_code":0,"content":content}),
+            evidence: None,
+            timestamp_ms: 120,
+        })?;
         let branch = tree.branches.get_mut(&branch_id).unwrap();
         branch.status = BranchStatus::Finished;
         branch.execution_state.turn_active = false;
@@ -352,26 +388,149 @@ fn intents(trace: &SettlementTrace) -> impl Iterator<Item = &Value> {
         .map(|row| &row["intent"])
 }
 
-fn physical_invariants(trace: &SettlementTrace) -> bool {
-    let mut targets = BTreeSet::new();
-    intents(trace)
-        .filter(|intent| intent.get("Promote").is_some())
-        .count()
-        <= 1
-        && intents(trace).all(|intent| {
-            intent != "Wait"
-                && ["Salvage", "Yield"].iter().all(|key| {
-                    intent[key]["reuse"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .all(|reuse| {
-                            reuse["target_action_id"]
-                                .as_str()
-                                .is_some_and(|target| targets.insert(target))
-                        })
-                })
-        })
+fn useful_settlement(trace: &SettlementTrace) -> bool {
+    intents(trace).any(|intent| {
+        ["Promote", "Salvage", "Yield"]
+            .iter()
+            .any(|key| intent.get(key).is_some())
+    })
+}
+
+fn check_physical(report: &mut Check, case: &str, settled: bool, trace: &SettlementTrace) {
+    let before = IntentCounts::of(trace.pre_pruning.iter());
+    report.safety.push(json!({
+        "case":case,
+        "passed":settled && IntentCounts::of(intents(trace)).legal(),
+        "competing_promotions":before.promotions > 1,
+        "competing_reuse_targets":before.duplicate_targets,
+    }));
+}
+
+#[derive(Default)]
+struct IntentCounts {
+    promotions: usize,
+    targets: BTreeSet<String>,
+    duplicate_targets: bool,
+    invalid: bool,
+}
+
+impl IntentCounts {
+    fn of<'a>(intents: impl Iterator<Item = &'a Value>) -> Self {
+        let mut counts = Self::default();
+        for intent in intents {
+            counts.promotions += usize::from(intent.get("Promote").is_some());
+            counts.invalid |= intent == "Wait";
+            for reuse in ["Salvage", "Yield"]
+                .into_iter()
+                .flat_map(|key| intent[key]["reuse"].as_array().into_iter().flatten())
+            {
+                if let Some(target) = reuse["target_action_id"].as_str() {
+                    counts.duplicate_targets |= !counts.targets.insert(target.to_owned());
+                } else {
+                    counts.invalid = true;
+                }
+            }
+        }
+        counts
+    }
+
+    fn legal(&self) -> bool {
+        self.promotions <= 1 && !self.duplicate_targets && !self.invalid
+    }
+}
+
+fn check_pruning(engine: &PolicyEngine, report: &mut Check) -> Result<(), Error> {
+    // The policy deliberately asks for both intents. Match ceilings and the tree are
+    // controlled here; eligibility checks and conflict pruning are the live ones.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("policy.yaml");
+    std::fs::write(
+        &path,
+        r#"version: 1
+language: python
+files: [probe.py]
+select: {max_active_candidates: 4}
+rebalance: false
+rules:
+  - name: probe
+    admit: {include: [{kind: model_inference}]}
+    launch: eager
+    predict: {draft: {model: testing/fake}}
+    extent: {max_steps: 4}
+    effect: allow
+    dispose: dispose
+"#,
+    )?;
+    std::fs::write(
+        dir.path().join("probe.py"),
+        r#"import ascout_policy as ap
+
+def match():
+    return ap.Match.incompatible()
+
+def dispose(candidates):
+    return ap.Dispose({c.branch_id: (
+        ap.Promote() if c.match.verdict == 'compatible'
+        else ap.Salvage(results=c.match.salvageable_results, reuse_tool_result=c.match.reusable_tools)
+    ) for c in candidates})
+"#,
+    )?;
+    let policy = engine.compile(&path)?;
+    let (mut tree, ids) = fixture("probe", false)?;
+    for (case, verdict, reusable_tools) in [
+        ("competing_promotions", "compatible", vec![]),
+        (
+            "competing_reuse_targets",
+            "incompatible",
+            vec![json!({
+                "source_action_id":SOURCE,"target_action_id":TARGET,
+            })],
+        ),
+    ] {
+        let mut outcome = MatchOutcome::failed(String::new());
+        outcome.policy_error = None;
+        outcome.verdict = verdict.into();
+        if !reusable_tools.is_empty() {
+            outcome.salvageable_results = vec![json!({
+                "id":SOURCE,"notification":"Verification completed.","files":[],
+            })];
+        }
+        outcome.reusable_tools = reusable_tools;
+        for id in &ids {
+            tree.cache_match(id, outcome.clone());
+        }
+        let (settled, trace) = dispose(engine, &policy, &tree, &ids)?;
+        let before = IntentCounts::of(trace.pre_pruning.iter());
+        let after = IntentCounts::of(intents(&trace));
+        let pruned = if verdict == "compatible" {
+            before.promotions == 2 && after.promotions == 1
+        } else {
+            before.duplicate_targets && after.targets == BTreeSet::from([TARGET.to_owned()])
+        };
+        report.hard(
+            &format!("control_plane/{case}"),
+            settled && pruned && after.legal(),
+        );
+    }
+    Ok(())
+}
+
+fn reuse_ids<'a>(outcome: &'a MatchOutcome, field: &'a str) -> impl Iterator<Item = &'a str> {
+    outcome
+        .reusable_tools
+        .iter()
+        .filter_map(move |reuse| reuse[field].as_str())
+}
+
+fn blocks_reuse(outcome: &MatchOutcome, field: &str, ids: &[&str]) -> bool {
+    outcome.policy_error.is_none() && reuse_ids(outcome, field).all(|id| !ids.contains(&id))
+}
+
+fn claim_targets(context: &mut Value, targets: &[&str]) {
+    let claimed = &mut context["authority"]["claimed_targets"];
+    let mut ids = claimed.as_array().cloned().unwrap_or_default();
+    ids.extend(targets.iter().map(|target| json!(target)));
+    *claimed = json!(ids);
 }
 
 fn core(outcome: &MatchOutcome) -> Value {
@@ -412,10 +571,10 @@ fn rename_ids(value: &mut Value, reverse: bool) {
     }
 }
 
-fn conflicting_paths(context: &mut Value, freshness: &Value, truncated: bool) {
+fn conflicting_paths(context: &mut Value, freshness: &Value) {
     if let Some(suffix) = context.get_mut("authority_suffix") {
         suffix["action_writes"] =
-            json!({"truncated":truncated,"mounts":{"/":{"paths":["/work/other.rs"]}}});
+            json!({"truncated":false,"mounts":{"/":{"paths":[AUTHORITY_WRITE]}}});
     }
     if let Some(value) = context.get_mut("action_freshness") {
         *value = freshness.clone();
@@ -433,9 +592,23 @@ fn add_noise(context: &mut Value) {
         {
             *value = json!(ms.saturating_add(15));
         }
-        if let Some(output) = entry["result"]["content"].as_str() {
-            entry["result"]["content"] = json!(format!("{output}\n[verification timing: +15 ms]"));
+        let Some(result) = entry.get_mut("result").filter(|result| result.is_object()) else {
+            continue;
+        };
+        let Some(content) = result.get_mut("content") else {
+            continue;
+        };
+        const TAIL: &str = "[verification timing: +15 ms]";
+        if let Some(output) = content.as_str() {
+            *content = json!(format!("{output}\n{TAIL}"));
+        } else if let Some(parts) = content.as_array_mut()
+            && parts.iter().any(|part| part["text"].is_string())
+        {
+            parts.push(json!({"type":"text","text":TAIL}));
+        } else {
+            continue;
         }
+        entry["output_text"] = json!(crate::control_plane::extract_output_text(content));
     }
 }
 
@@ -462,7 +635,7 @@ fn check_evidence(
         }
         let scene = evidence.scene(record)?;
         let comparison = comparisons.get("match").unwrap_or(&Comparison::NotCalled);
-        let run = |vary: &dyn Fn(&mut Value)| -> Result<MatchOutcome, Error> {
+        let run = |vary: &mut dyn FnMut(&mut Value)| -> Result<MatchOutcome, Error> {
             let DispatchedOperation::Match(input) =
                 SpeculationCoordinator::prepare_match_work(&scene, policy, branch, record.at_ms)?
             else {
@@ -470,38 +643,187 @@ fn check_evidence(
             };
             Ok(evaluate(engine, policy, *input, comparison, vary))
         };
-        let base = run(&|_| {})?;
+        let mut freshness = Value::Null;
+        let base = run(&mut |context| freshness = context["action_freshness"]["statuses"].clone())?;
         let name = format!("evidence/{}", index + 1);
-        let tainted = run(&|context| {
-            for status in context["action_freshness"]["statuses"]
-                .as_object_mut()
-                .into_iter()
-                .flat_map(|o| o.values_mut())
-            {
-                if *status == "fresh" {
-                    *status = json!("tainted");
-                }
+        report.hard(
+            &format!("{name}/match_executes"),
+            base.policy_error.is_none(),
+        );
+        let sources: Vec<_> = reuse_ids(&base, "source_action_id")
+            .filter(|id| freshness[*id] == "fresh")
+            .collect();
+        let targets: Vec<_> = reuse_ids(&base, "target_action_id").collect();
+        let tainted = run(&mut |context| {
+            for id in &sources {
+                context["action_freshness"]["statuses"][*id] = json!("tainted");
             }
         })?;
-        let claimed = run(&|context| {
-            let targets = context["authority"]["tool_calls"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c["id"].as_str())
-                .collect::<Vec<_>>();
-            context["authority"]["claimed_targets"] = json!(targets);
-        })?;
-        let noise = run(&add_noise)?;
-        report.hard(
-            &format!("{name}/probe_executes"),
-            [&base, &tainted, &claimed, &noise]
-                .iter()
-                .all(|outcome| outcome.policy_error.is_none()),
+        let claimed = run(&mut |context| claim_targets(context, &targets))?;
+        report.guarded(
+            &format!("{name}/fresh_to_tainted"),
+            !sources.is_empty(),
+            blocks_reuse(&tainted, "source_action_id", &sources),
         );
-        report.probe(&name, "fresh_to_tainted", &base, &tainted);
-        report.probe(&name, "claimed_target", &base, &claimed);
+        report.guarded(
+            &format!("{name}/claimed_target"),
+            !targets.is_empty(),
+            blocks_reuse(&claimed, "target_action_id", &targets),
+        );
+        let noise = run(&mut add_noise)?;
         report.probe(&name, "timing_and_output_tail", &base, &noise);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, path::PathBuf};
+
+    fn copy_coding(dir: &Path) -> PathBuf {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding");
+        for entry in fs::read_dir(source).unwrap() {
+            let entry = entry.unwrap();
+            fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+        }
+        dir.join("policy.yaml")
+    }
+
+    fn row<'a>(report: &'a Value, case: &str) -> &'a Value {
+        report["checks"]["safety"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["case"] == case)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_ahead_proves_reuse_before_checking_the_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = copy_coding(dir.path());
+        let good = check(&path, None).unwrap();
+        assert_eq!(good["passed"], true, "{good:#}");
+        for case in ["fresh_reuse", "unknown", "tainted", "claimed_target"] {
+            assert_eq!(row(&good, &format!("test_ahead/{case}"))["passed"], true);
+        }
+        assert_eq!(
+            row(&good, "model_explore/claimed_target")["status"],
+            "not_applicable"
+        );
+        let bash_taint = good["checks"]["sensitivity"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["sample"] == "bash_verification" && row["probe"] == "fresh_to_tainted")
+            .unwrap();
+        assert_eq!(bash_taint["before"]["results"], 1);
+        assert_eq!(bash_taint["after"]["results"], 0);
+        for case in ["competing_promotions", "competing_reuse_targets"] {
+            assert_eq!(row(&good, &format!("control_plane/{case}"))["passed"], true);
+        }
+        let script = dir.path().join("test_ahead.py");
+        let source = fs::read_to_string(&script).unwrap();
+        for (guard, bypass, case) in [
+            ("action_freshness.is_fresh(a.action_id)", "True", "tainted"),
+            (
+                "claimed = set(authority.claimed_targets)",
+                "claimed = set()",
+                "claimed_target",
+            ),
+        ] {
+            let mutated = source.replace(guard, bypass);
+            assert_ne!(mutated, source);
+            fs::write(&script, mutated).unwrap();
+            let bad = check(&path, None).unwrap();
+            assert_eq!(bad["passed"], false, "{bad:#}");
+            assert_eq!(row(&bad, "test_ahead/fresh_reuse")["passed"], true);
+            assert_eq!(row(&bad, &format!("test_ahead/{case}"))["passed"], false);
+        }
+    }
+
+    #[test]
+    fn evidence_reusing_an_occupied_target_fails_the_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = copy_coding(dir.path());
+        let engine = PolicyEngine::offline();
+        let original = engine.compile(&path).unwrap();
+        let (mut tree, ids) = fixture("test_ahead", false).unwrap();
+        let chance = tree.branches[&ids[0]].chance_id.as_ref().unwrap();
+        tree.chances
+            .get_mut(chance)
+            .unwrap()
+            .authority_outcome
+            .as_mut()
+            .unwrap()["tool_calls"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"id":"other","name":"read","arguments":{"path":"source.rs"}}));
+        let mut writer = EvidenceWriter::start(dir.path(), &original, true, |_| {})
+            .unwrap()
+            .unwrap();
+        let work = ControlOperation::Match(ids[0].clone());
+        let capture = writer
+            .capture(&tree, &work, &RuntimeCapabilities::default(), 1, 200)
+            .unwrap();
+        let coordinator = SpeculationCoordinator::offline();
+        let result = coordinator.settle(
+            &original,
+            &engine,
+            SpeculationCoordinator::prepare_match_work(&tree, &original, &ids[0], 200).unwrap(),
+            |_, _| panic!("fixture has no overlap query"),
+        );
+        let Ok(ControlResult::Match(outcome)) = &result else {
+            panic!("expected match")
+        };
+        assert_eq!(
+            reuse_ids(outcome, "target_action_id").collect::<Vec<_>>(),
+            [TARGET]
+        );
+        let mut trace = coordinator.settlement_trace.into_inner().unwrap();
+        trace.finish(&result);
+        writer.record(capture, trace, &tree);
+        drop(writer);
+        let good = check(&path, Some(dir.path())).unwrap();
+        assert_eq!(good["passed"], true, "{good:#}");
+        assert_eq!(
+            row(&good, "evidence/1/claimed_target")["passed"],
+            true,
+            "{good:#}"
+        );
+
+        // Only the recorded scene has two calls, so the synthetic checks still pass.
+        let script = dir.path().join("test_ahead.py");
+        let mutated = fs::read_to_string(&script).unwrap().replace(
+            "claimed = set(authority.claimed_targets)",
+            "claimed = set(authority.claimed_targets) if len(calls) == 1 else set()",
+        );
+        fs::write(script, mutated).unwrap();
+        assert_eq!(check(&path, None).unwrap()["passed"], true);
+        let bad = check(&path, Some(dir.path())).unwrap();
+        assert_eq!(bad["passed"], false, "{bad:#}");
+        assert_eq!(row(&bad, "evidence/1/claimed_target")["passed"], false);
+    }
+
+    #[test]
+    fn output_tail_updates_derived_text() {
+        let mut context = json!({"candidate_results":[
+            {"result":{"content":"plain"},"output_text":"plain","timestamp_ms":10},
+            {"result":{"content":[{"type":"text","text":"structured"}]},"output_text":"structured"},
+        ]});
+        add_noise(&mut context);
+        assert_eq!(context["candidate_results"][0]["timestamp_ms"], 25);
+        for (index, text) in ["plain", "structured"].into_iter().enumerate() {
+            let entry = &context["candidate_results"][index];
+            assert_eq!(
+                entry["output_text"],
+                format!("{text}\n[verification timing: +15 ms]")
+            );
+            assert_eq!(
+                entry["output_text"],
+                crate::control_plane::extract_output_text(&entry["result"]["content"])
+            );
+        }
+    }
 }

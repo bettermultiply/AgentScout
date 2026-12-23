@@ -183,7 +183,10 @@ pub fn compare_decisions(
             || [&left, &right]
                 .iter()
                 .any(|answers| answers.iter().any(|(stage, _)| stage == "error/evidence"));
-        let diagnostic_sample = calibration.is_some() || uncovered || incomplete;
+        let rule_missing = [&left, &right]
+            .iter()
+            .any(|answers| answers.iter().any(|(stage, _)| stage == "rule_missing"));
+        let diagnostic_sample = calibration.is_some() || uncovered || incomplete || rule_missing;
         counts.add(
             record.settlement.decision(),
             &rules,
@@ -191,7 +194,7 @@ pub fn compare_decisions(
                 diagnostic: diagnostic_sample,
                 uncovered,
                 incomplete,
-                comparison: (!uncovered && !incomplete).then_some((
+                comparison: (!uncovered && !incomplete && !rule_missing).then_some((
                     &left,
                     &right,
                     candidate_errors.saturating_sub(baseline_errors),
@@ -202,7 +205,8 @@ pub fn compare_decisions(
             let row = json!({"record_id":record.record_id, "decision":record.settlement.decision(),
                 "first_difference":first_difference(&left, &right), "calibration":calibration,
                 "baseline_errors":baseline_errors, "candidate_errors":candidate_errors,
-                "compare_paths_uncovered":uncovered, "baseline":left, "candidate":right});
+                "compare_paths_uncovered":uncovered, "rule_missing":rule_missing,
+                "baseline":left, "candidate":right});
             if diagnostic_sample {
                 diagnostic.push(row);
             } else {

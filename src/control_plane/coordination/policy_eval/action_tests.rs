@@ -323,6 +323,32 @@ fn effective_action_boundaries_reproject_raw_history_paths_and_policy_state() {
             .unwrap()["first_difference"]["actual"][1]["status"],
         "static_mismatch"
     );
+    fs::write(&path, text.replace("name: test", "name: renamed")).unwrap();
+    let removed =
+        compare_decisions(dir.path(), &path, None, None, DecisionFilter::All, false).unwrap();
+    for boundary in ["extent", "effect"] {
+        let row = removed["diagnostic"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["decision"] == boundary)
+            .unwrap();
+        assert_eq!(row["rule_missing"], true, "{row:#}");
+        assert_eq!(row["candidate"], json!([["rule_missing", "test"]]));
+        assert!(row["calibration"].is_null());
+        assert_eq!(
+            removed["summary"]["by_decision"][boundary]["calibrated"]["samples"],
+            0
+        );
+    }
+    assert!(
+        removed["calibrated"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["decision"] == "admit")
+    );
+    fs::write(&path, &text).unwrap();
     let holdout =
         compare_decisions(dir.path(), &path, None, None, DecisionFilter::All, true).unwrap();
     assert_eq!(holdout["summary"]["total"]["calibrated"]["samples"], 5);
@@ -347,6 +373,19 @@ fn check_accepts_coding_and_rejects_illegal_wait_and_crashes() {
     let path = policy(dir.path());
     let python = dir.path().join("actions.py");
     let source = fs::read_to_string(&python).unwrap();
+    let shell = check(&path, None).unwrap();
+    assert_eq!(shell["passed"], true, "{shell:#}");
+    for case in ["fresh_reuse", "unknown", "tainted", "claimed_target"] {
+        let case = format!("test/{case}");
+        let row = shell["checks"]["safety"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["case"] == case)
+            .unwrap();
+        assert_eq!(row["status"], "not_applicable", "{row:#}");
+        assert!(row.get("passed").is_none());
+    }
     for output in [
         "ap.Wait()",
         "ap.Promote()",
