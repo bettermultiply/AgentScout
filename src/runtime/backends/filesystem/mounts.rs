@@ -144,9 +144,11 @@ impl FilesystemBackend {
         fragment.mounts.push(MountEntry::Tmpfs {
             target: self.config.state_directory.clone(),
         });
-        fragment.mounts.push(MountEntry::MaskFile {
-            target: self.storage.image.clone(),
-        });
+        if let Some(image) = &self.storage.image {
+            fragment.mounts.push(MountEntry::MaskFile {
+                target: image.clone(),
+            });
+        }
         sort_mount_entries(&mut fragment.mounts);
         Ok(fragment)
     }

@@ -10,6 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::sync::atomic::AtomicBool;
 
 const PIN_DIR: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
 const WITHIN_MOUNT: ResolveFlags = ResolveFlags::NO_SYMLINKS.union(ResolveFlags::NO_XDEV);
@@ -133,15 +134,20 @@ impl FilesystemBackend {
             }
             let target = views.join(index.to_string());
             fs::create_dir(&target).map_err(error)?;
-            let lower_fds = std::iter::once(&mount.upper)
-                .chain(lowers.iter().rev())
+            // The OverlayFS view has its own superblock, even when its data is on Btrfs.
+            let mut backing_layers = std::iter::once(&mount.upper)
+                .chain(lowers[1..].iter().rev())
                 .filter(|path| path_exists(path))
                 .map(|path| sys_mount::open_dir_fd(path).map_err(error))
                 .collect::<Result<Vec<_>, _>>()?;
-            sys_mount::mount_overlay_fds(&lower_fds, None, &target).map_err(error)?;
+            backing_layers.push(sys_mount::open_dir_fd(&mount.target).map_err(error)?);
+            sys_mount::mount_overlay_fds(&backing_layers, None, &target).map_err(error)?;
+            backing_layers.pop(); // Never clone from the live host lower layer.
             let mut plan = Plan {
                 root: open_root(&mount.target)?,
                 authority: open_root(&target)?,
+                backing_layers,
+                reflink_enabled: AtomicBool::new(true),
                 target: mount.target.clone(),
                 entries: BTreeMap::new(),
                 redirects: Vec::new(),
@@ -376,6 +382,8 @@ struct Redirect {
 struct Plan {
     root: OwnedFd,
     authority: OwnedFd,
+    backing_layers: Vec<OwnedFd>,
+    reflink_enabled: AtomicBool,
     target: PathBuf,
     entries: BTreeMap<PathBuf, Entry>,
     redirects: Vec<Redirect>,
@@ -811,6 +819,64 @@ impl Plan {
         })
     }
 
+    fn clone_or_copy(
+        &self,
+        path: &Path,
+        pinned: bool,
+        before: &Stat,
+        input: &mut fs::File,
+        output: &mut fs::File,
+    ) -> Result<(), BackendError> {
+        let data_attributes = |info: &Stat| {
+            (
+                info.st_size,
+                info.st_mode,
+                info.st_uid,
+                info.st_gid,
+                info.st_mtime,
+                info.st_mtime_nsec,
+            )
+        };
+        if self.reflink_enabled.load(Ordering::Relaxed)
+            && before.st_size > 0
+            && !pinned
+            && !self
+                .redirects
+                .iter()
+                .any(|redirect| path.starts_with(&redirect.destination))
+        {
+            // Other workers may already be trying the same ioctl. A failed attempt
+            // only changes whether later files try it, not what bytes are published.
+            for layer in &self.backing_layers {
+                // Pin the first entry without opening devices or following links.
+                // A whiteout, inaccessible entry or mismatch must not select a lower layer.
+                let backing = match open_relative(layer, path, OFlags::PATH | OFlags::NOFOLLOW) {
+                    Ok(Some(fd)) => fd,
+                    Ok(None) => continue,
+                    Err(_) => break,
+                };
+                if let Ok(real) = at::fstat(&backing)
+                    && data_attributes(&real) == data_attributes(before)
+                    && let Ok(source) = at::open(
+                        proc_fd(&backing),
+                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOATIME,
+                        Mode::empty(),
+                    )
+                {
+                    match at::ioctl_ficlone(&*output, source) {
+                        Ok(()) => return Ok(()),
+                        Err(Errno::XDEV | Errno::OPNOTSUPP | Errno::NOSYS) => {
+                            self.reflink_enabled.store(false, Ordering::Relaxed);
+                        }
+                        Err(_) => (),
+                    }
+                }
+                break;
+            }
+        }
+        copy_data(input, output).map_err(error)
+    }
+
     fn write(
         &self,
         path: &Path,
@@ -856,8 +922,18 @@ impl Plan {
                             entry.observed.as_ref(),
                         )?;
                         output.set_len(0).map_err(error)?;
-                        copy_data(&mut input, &mut output).map_err(error)?;
-                        copy_attributes(&input, &output, info)
+                        self.clone_or_copy(
+                            path,
+                            pinned.is_some(),
+                            &before,
+                            &mut input,
+                            &mut output,
+                        )?;
+                        copy_attributes(&input, &output, info)?;
+                        if fingerprint(&at::fstat(&input).map_err(error)?) != fingerprint(&before) {
+                            return Err(self.raced(path));
+                        }
+                        Ok(())
                     });
                 }
                 let output = at::openat(
@@ -873,7 +949,7 @@ impl Plan {
                     ))
                 })?;
                 let mut output = fs::File::from(output);
-                copy_data(&mut input, &mut output).map_err(error)?;
+                self.clone_or_copy(path, pinned.is_some(), &before, &mut input, &mut output)?;
                 copy_attributes(&input, &output, info)?;
                 if fingerprint(&at::fstat(&input).map_err(error)?) != fingerprint(&before) {
                     return Err(self.raced(path));
