@@ -6,10 +6,12 @@ use crate::protocol::contract::{MaterializationConflict, MaterializationResoluti
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags, ResolveFlags, Stat};
 use rustix::io::Errno;
 use rustix::process::{Gid, Uid};
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, BufReader};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::sync::atomic::AtomicBool;
 
 const PIN_DIR: OFlags = OFlags::PATH.union(OFlags::DIRECTORY).union(OFlags::CLOEXEC);
@@ -122,27 +124,31 @@ impl FilesystemBackend {
         let mut conflicts = Vec::new();
         for (index, mount) in environment.mounts.values().enumerate() {
             let lowers = self.launch_lowers(mount);
-            let mut layers = lowers.iter().skip(1).chain(std::iter::once(&mount.upper));
-            let mut delta = BTreeMap::new();
-            layers.try_for_each(|layer| scan_layer(layer, Path::new("."), &mut delta))?;
-            let upper = fs::metadata(&mount.upper).map_err(error)?;
-            if (upper.mode(), upper.uid(), upper.gid()) != mount.root_permissions {
-                delta.insert(PathBuf::from("."), Selection::default());
+            let mut layer_paths = Vec::new();
+            let mut layers = Vec::new();
+            for path in lowers[1..].iter().chain(std::iter::once(&mount.upper)) {
+                if path.try_exists().map_err(error)? {
+                    layers.push(scan_layer(path, &overlay_attr)?);
+                    layer_paths.push(path);
+                }
             }
-            if delta.is_empty() {
+            let upper = fs::metadata(&mount.upper).map_err(error)?;
+            let root_changed = (upper.mode(), upper.uid(), upper.gid()) != mount.root_permissions;
+            if !root_changed && layers.iter().all(BTreeMap::is_empty) {
                 continue;
             }
             let target = views.join(index.to_string());
             fs::create_dir(&target).map_err(error)?;
             // The OverlayFS view has its own superblock, even when its data is on Btrfs.
-            let mut backing_layers = std::iter::once(&mount.upper)
-                .chain(lowers[1..].iter().rev())
-                .filter(|path| path_exists(path))
+            let mut backing_layers = layer_paths
+                .iter()
+                .rev()
                 .map(|path| sys_mount::open_dir_fd(path).map_err(error))
                 .collect::<Result<Vec<_>, _>>()?;
             backing_layers.push(sys_mount::open_dir_fd(&mount.target).map_err(error)?);
             sys_mount::mount_overlay_fds(&backing_layers, None, &target).map_err(error)?;
             backing_layers.pop(); // Never clone from the live host lower layer.
+            backing_layers.reverse(); // Match the scan order.
             let mut plan = Plan {
                 root: open_root(&mount.target)?,
                 authority: open_root(&target)?,
@@ -156,18 +162,10 @@ impl FilesystemBackend {
                 directories: Mutex::default(),
                 links: Mutex::default(),
             };
-            for (path, mut selection) in delta {
-                if let Some(source) = selection.redirect {
-                    // The origin identifies the redirect source's lower inode.
-                    selection.origin = None;
-                    plan.redirects.push(Redirect {
-                        source,
-                        destination: path.clone(),
-                        observed: Vec::new(),
-                    });
-                }
-                plan.select(&path, selection.subtree, selection.origin)?;
+            if root_changed {
+                plan.select(Path::new("."), false, None)?;
             }
+            plan.select_layers(&layers)?;
             plan.check()?;
             conflicts.extend(plan.conflicts.iter().map(|(path, (reason, overwritable))| {
                 MaterializationConflict {
@@ -289,12 +287,15 @@ fn is_dir(info: &Stat) -> bool {
     kind(info) == FileType::Directory
 }
 
-#[derive(Default)]
-struct Selection {
+struct LayerEntry {
+    kind: FileType,
     origin: Option<Vec<u8>>,
-    subtree: bool,
+    whiteout: bool,
+    opaque: bool,
     redirect: Option<PathBuf>,
 }
+
+type Layer = BTreeMap<PathBuf, LayerEntry>;
 
 fn overlay_attr(path: &Path, attr: &str) -> Result<Option<Vec<u8>>, BackendError> {
     let attr = format!("trusted.overlay.{attr}");
@@ -312,64 +313,176 @@ fn overlay_attr(path: &Path, attr: &str) -> Result<Option<Vec<u8>>, BackendError
 
 fn scan_layer(
     root: &Path,
-    path: &Path,
-    delta: &mut BTreeMap<PathBuf, Selection>,
-) -> Result<(), BackendError> {
-    let directory = root.join(path);
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => entries,
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound && path == Path::new(".") => {
-            return Ok(());
-        }
-        Err(failure) => return Err(error(failure)),
-    };
-    for entry in entries {
-        let entry = entry.map_err(error)?;
-        let absolute = entry.path();
-        let path = absolute
-            .strip_prefix(root)
-            .map_err(error)?
-            .components()
-            .filter(|part| *part != std::path::Component::CurDir)
-            .collect::<PathBuf>();
-        let selected = delta.entry(path.clone()).or_default();
-        selected.origin = overlay_attr(&absolute, "origin")?;
-        if entry.file_type().map_err(error)?.is_dir() {
-            selected.subtree |= overlay_attr(&absolute, "opaque")?.as_deref() == Some(b"y");
-            if let Some(redirect) = overlay_attr(&absolute, "redirect")? {
-                let redirect = PathBuf::from(OsString::from_vec(redirect));
-                let source = if redirect.is_absolute() {
-                    redirect.strip_prefix("/").map_err(error)?.to_owned()
-                } else {
-                    parent_path(&path).join(redirect)
-                };
-                let source: PathBuf = source
-                    .components()
-                    .filter(|part| *part != std::path::Component::CurDir)
-                    .collect();
-                if source.as_os_str().is_empty()
-                    || source
-                        .components()
-                        .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                {
-                    return Err(BackendError::new(format!(
-                        "invalid OverlayFS redirect at {}",
-                        absolute.display()
-                    )));
-                }
-                selected.redirect = Some(source);
-                selected.subtree = true;
+    attr: &impl Fn(&Path, &str) -> Result<Option<Vec<u8>>, BackendError>,
+) -> Result<Layer, BackendError> {
+    fn walk(
+        root: &Path,
+        path: &Path,
+        layer: &mut Layer,
+        attr: &impl Fn(&Path, &str) -> Result<Option<Vec<u8>>, BackendError>,
+    ) -> Result<(), BackendError> {
+        for entry in fs::read_dir(root.join(path)).map_err(error)? {
+            let entry = entry.map_err(error)?;
+            let path = path.join(entry.file_name());
+            let absolute = entry.path();
+            let ty = entry.file_type().map_err(error)?;
+            let kind = if ty.is_dir() {
+                FileType::Directory
+            } else if ty.is_file() {
+                FileType::RegularFile
+            } else if ty.is_symlink() {
+                FileType::Symlink
+            } else {
+                FileType::from_raw_mode(entry.metadata().map_err(error)?.mode())
+            };
+            let whiteout = (ty.is_char_device() && entry.metadata().map_err(error)?.rdev() == 0)
+                || (ty.is_file() && attr(&absolute, "whiteout")?.is_some());
+            let opaque = ty.is_dir() && attr(&absolute, "opaque")?.as_deref() == Some(b"y");
+            let redirect = if ty.is_dir() {
+                attr(&absolute, "redirect")?
+                    .map(|value| {
+                        let redirect = PathBuf::from(OsString::from_vec(value));
+                        let relative = redirect.strip_prefix("/").unwrap_or(&redirect);
+                        if relative.as_os_str().is_empty()
+                            || relative
+                                .components()
+                                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                            || relative.as_os_str().as_bytes().contains(&0)
+                            || (!redirect.is_absolute() && relative.components().count() != 1)
+                        {
+                            return Err(BackendError::new(format!(
+                                "invalid OverlayFS redirect at {}",
+                                absolute.display()
+                            )));
+                        }
+                        Ok(redirect)
+                    })
+                    .transpose()?
+            } else {
+                None
+            };
+            layer.insert(
+                path.clone(),
+                LayerEntry {
+                    kind,
+                    origin: if whiteout {
+                        None
+                    } else {
+                        attr(&absolute, "origin")?
+                    },
+                    whiteout,
+                    opaque,
+                    redirect,
+                },
+            );
+            if ty.is_dir() {
+                walk(root, &path, layer, attr)?;
             }
-            scan_layer(root, &path, delta)?;
+        }
+        Ok(())
+    }
+
+    let mut layer = Layer::new();
+    walk(root, Path::new(""), &mut layer, attr)?;
+    Ok(layer)
+}
+
+// Translate a pathname for the next older layer. Relative redirects replace
+// one component; an absolute redirect replaces the entire prefix.
+fn lower_path<'a>(layer: &Layer, path: &'a Path) -> Option<Cow<'a, Path>> {
+    let mut rewritten = None;
+    let mut absolute = false;
+    for prefix in path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+        let Some(entry) = layer.get(prefix) else {
+            continue;
+        };
+        if entry.whiteout || entry.opaque || (prefix != path && entry.kind != FileType::Directory) {
+            return None;
+        }
+        if !absolute && let Some(redirect) = &entry.redirect {
+            let suffix = rewritten
+                .as_deref()
+                .unwrap_or(path)
+                .strip_prefix(prefix)
+                .unwrap();
+            let mut target = if let Ok(target) = redirect.strip_prefix("/") {
+                absolute = true;
+                target.to_owned()
+            } else {
+                prefix.parent().unwrap_or(Path::new("")).join(redirect)
+            };
+            if !suffix.as_os_str().is_empty() {
+                target.push(suffix);
+            }
+            rewritten = Some(target);
         }
     }
-    Ok(())
+    Some(rewritten.map_or(Cow::Borrowed(path), Cow::Owned))
+}
+
+enum LayerLookup<'a> {
+    Sandbox(usize, PathBuf, &'a LayerEntry),
+    Host(PathBuf),
+    Hidden,
+}
+
+fn lookup_layers<'a>(layers: &'a [Layer], path: Cow<'_, Path>) -> LayerLookup<'a> {
+    let mut path = path;
+    for (index, layer) in layers.iter().enumerate().rev() {
+        if let Some(entry) = layer.get(path.as_ref()) {
+            return if entry.whiteout {
+                LayerLookup::Hidden
+            } else {
+                LayerLookup::Sandbox(index, path.into_owned(), entry)
+            };
+        }
+        let Some(lower) = lower_path(layer, &path) else {
+            return LayerLookup::Hidden;
+        };
+        if let Cow::Owned(lower) = lower {
+            path = Cow::Owned(lower);
+        }
+    }
+    LayerLookup::Host(path.into_owned())
+}
+
+// An origin describes a copy-up from the next visible lower entry, not
+// necessarily from the host. Never carry a handle through a replacement or
+// a whiteout. Directories can also inherit a lower directory's redirect.
+fn host_source<'a>(
+    layers: &'a [Layer],
+    index: usize,
+    path: &Path,
+    entry: &'a LayerEntry,
+) -> Option<(PathBuf, Option<&'a [u8]>)> {
+    let directory = entry.kind == FileType::Directory;
+    if !directory && entry.origin.is_none() {
+        return None;
+    }
+    let lower = lower_path(&layers[index], path)?;
+    match lookup_layers(&layers[..index], lower) {
+        LayerLookup::Sandbox(index, path, lower) if lower.kind == entry.kind => {
+            let (source, origin) = host_source(layers, index, &path, lower)?;
+            // A merged directory can inherit a different lower pathname even
+            // without its own origin. This does not imply inode identity.
+            if entry.origin.is_some() || entry.redirect.is_some() {
+                Some((source, origin))
+            } else {
+                (directory && source != path).then_some((source, None))
+            }
+        }
+        LayerLookup::Host(path) if entry.origin.is_some() || entry.redirect.is_some() => {
+            Some((path, entry.origin.as_deref()))
+        }
+        _ => None,
+    }
 }
 
 struct Entry {
     desired: Option<Stat>,
     observed: Option<Stat>,
     origin: Option<Vec<u8>>,
+    backing_layer: Option<usize>,
     identical: bool,
 }
 
@@ -394,6 +507,52 @@ struct Plan {
 }
 
 impl Plan {
+    fn select_layers(&mut self, layers: &[Layer]) -> Result<(), BackendError> {
+        // Include hidden paths in the delta: they may have to be removed from
+        // the host. Take existence and contents from the kernel's merged view.
+        let mut paths = BTreeMap::new();
+        for layer in layers {
+            for (path, entry) in layer {
+                // A lower barrier may still mask host children after a newer
+                // layer recreates the directory; select both sides of that subtree.
+                *paths.entry(path).or_insert(false) |=
+                    entry.kind != FileType::Directory || entry.opaque || entry.redirect.is_some();
+            }
+        }
+        for (path, mut subtree) in paths {
+            let mut origin = None;
+            let mut backing = None;
+            if let LayerLookup::Sandbox(index, lookup, entry) =
+                lookup_layers(layers, Cow::Borrowed(path))
+            {
+                backing = (lookup == *path).then_some(index);
+                if let Some((source, handle)) = host_source(layers, index, &lookup, entry) {
+                    if source == *path {
+                        origin = handle.map(<[u8]>::to_vec);
+                    } else if entry.kind == FileType::Directory {
+                        if !self.redirects.iter().any(|redirect| {
+                            path.strip_prefix(&redirect.destination)
+                                .ok()
+                                .is_some_and(|suffix| redirect.source.join(suffix) == source)
+                        }) {
+                            subtree = true;
+                            self.redirects.push(Redirect {
+                                source,
+                                destination: path.clone(),
+                                observed: Vec::new(),
+                            });
+                        }
+                    }
+                }
+            }
+            self.select(path, subtree, origin)?;
+            if let Some(entry) = self.entries.get_mut(path) {
+                entry.backing_layer = backing;
+            }
+        }
+        Ok(())
+    }
+
     fn select(
         &mut self,
         path: &Path,
@@ -416,6 +575,7 @@ impl Plan {
                 desired,
                 observed,
                 origin,
+                backing_layer: None,
                 identical: false,
             },
         );
@@ -486,7 +646,10 @@ impl Plan {
                 continue;
             };
             Self::observe_redirect(&self.root, source, info, &mut redirect.observed)?;
-            if redirect.observed.iter().any(|(_, info)| ctime(info) >= self.t0)
+            if redirect
+                .observed
+                .iter()
+                .any(|(_, info)| ctime(info) >= self.t0)
                 && self
                     .conflicts
                     .get(source)
@@ -822,7 +985,7 @@ impl Plan {
     fn clone_or_copy(
         &self,
         path: &Path,
-        pinned: bool,
+        backing_layer: Option<usize>,
         before: &Stat,
         input: &mut fs::File,
         output: &mut fs::File,
@@ -837,41 +1000,28 @@ impl Plan {
                 info.st_mtime_nsec,
             )
         };
-        if self.reflink_enabled.load(Ordering::Relaxed)
+        if let Some(index) = backing_layer
+            && self.reflink_enabled.load(Ordering::Relaxed)
             && before.st_size > 0
-            && !pinned
-            && !self
-                .redirects
-                .iter()
-                .any(|redirect| path.starts_with(&redirect.destination))
+            && let Ok(Some(backing)) = open_relative(
+                &self.backing_layers[index],
+                path,
+                OFlags::PATH | OFlags::NOFOLLOW,
+            )
+            && let Ok(real) = at::fstat(&backing)
+            && data_attributes(&real) == data_attributes(before)
+            && let Ok(source) = at::open(
+                proc_fd(&backing),
+                OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOATIME,
+                Mode::empty(),
+            )
         {
-            // Other workers may already be trying the same ioctl. A failed attempt
-            // only changes whether later files try it, not what bytes are published.
-            for layer in &self.backing_layers {
-                // Pin the first entry without opening devices or following links.
-                // A whiteout, inaccessible entry or mismatch must not select a lower layer.
-                let backing = match open_relative(layer, path, OFlags::PATH | OFlags::NOFOLLOW) {
-                    Ok(Some(fd)) => fd,
-                    Ok(None) => continue,
-                    Err(_) => break,
-                };
-                if let Ok(real) = at::fstat(&backing)
-                    && data_attributes(&real) == data_attributes(before)
-                    && let Ok(source) = at::open(
-                        proc_fd(&backing),
-                        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOATIME,
-                        Mode::empty(),
-                    )
-                {
-                    match at::ioctl_ficlone(&*output, source) {
-                        Ok(()) => return Ok(()),
-                        Err(Errno::XDEV | Errno::OPNOTSUPP | Errno::NOSYS) => {
-                            self.reflink_enabled.store(false, Ordering::Relaxed);
-                        }
-                        Err(_) => (),
-                    }
+            match at::ioctl_ficlone(&*output, source) {
+                Ok(()) => return Ok(()),
+                Err(Errno::XDEV | Errno::OPNOTSUPP | Errno::NOSYS) => {
+                    self.reflink_enabled.store(false, Ordering::Relaxed);
                 }
-                break;
+                Err(_) => (),
             }
         }
         copy_data(input, output).map_err(error)
@@ -895,6 +1045,14 @@ impl Plan {
                     return Err(self.raced(path));
                 }
                 let dir = self.target_parent(path)?;
+                let mut prepare = |output: &mut fs::File| {
+                    self.clone_or_copy(path, entry.backing_layer, &before, &mut input, output)?;
+                    copy_attributes(&input, output, info)?;
+                    if fingerprint(&at::fstat(&input).map_err(error)?) != fingerprint(&before) {
+                        return Err(self.raced(path));
+                    }
+                    Ok(())
+                };
                 // A native copy-up of an existing hardlink still represents the
                 // same host inode. Keep aliases that were outside the upper delta.
                 if entry
@@ -922,62 +1080,77 @@ impl Plan {
                             entry.observed.as_ref(),
                         )?;
                         output.set_len(0).map_err(error)?;
-                        self.clone_or_copy(
-                            path,
-                            pinned.is_some(),
-                            &before,
-                            &mut input,
-                            &mut output,
-                        )?;
-                        copy_attributes(&input, &output, info)?;
-                        if fingerprint(&at::fstat(&input).map_err(error)?) != fingerprint(&before) {
-                            return Err(self.raced(path));
-                        }
-                        Ok(())
+                        prepare(&mut output)
                     });
                 }
-                let output = at::openat(
+                match at::openat(
                     &dir,
                     ".",
                     OFlags::TMPFILE | OFlags::RDWR | OFlags::CLOEXEC,
                     Mode::from_raw_mode(0o600),
-                )
-                .map_err(|failure| {
-                    BackendError::new(format!(
-                        "open writeback file at {}: {failure}",
-                        self.target.join(path).display()
-                    ))
-                })?;
-                let mut output = fs::File::from(output);
-                self.clone_or_copy(path, pinned.is_some(), &before, &mut input, &mut output)?;
-                copy_attributes(&input, &output, info)?;
-                if fingerprint(&at::fstat(&input).map_err(error)?) != fingerprint(&before) {
-                    return Err(self.raced(path));
+                ) {
+                    Ok(fd) => {
+                        let mut output = fs::File::from(fd);
+                        prepare(&mut output)?;
+                        let staging_dir = at::fstat(&dir).map_err(error)?;
+                        self.commit(path, entry.observed.as_ref(), |dir| {
+                            let current = at::fstat(dir).map_err(error)?;
+                            if (current.st_dev, current.st_ino)
+                                != (staging_dir.st_dev, staging_dir.st_ino)
+                            {
+                                return Err(self.raced(path));
+                            }
+                            // Following our own proc fd also works without CAP_DAC_READ_SEARCH.
+                            let fd_path = proc_fd(&output);
+                            if entry.observed.is_none() {
+                                at::linkat(
+                                    at::CWD,
+                                    fd_path,
+                                    dir,
+                                    name(path),
+                                    AtFlags::SYMLINK_FOLLOW,
+                                )
+                                .map_err(error)
+                            } else {
+                                let temp = staging_directory(dir)?;
+                                let staged = temp.path().join("file");
+                                at::linkat(
+                                    at::CWD,
+                                    fd_path,
+                                    at::CWD,
+                                    &staged,
+                                    AtFlags::SYMLINK_FOLLOW,
+                                )
+                                .map_err(error)?;
+                                self.publish_staged(dir, path, entry, &staged)
+                            }
+                        })?;
+                    }
+                    Err(Errno::OPNOTSUPP | Errno::ISDIR | Errno::INVAL | Errno::NOENT) => {
+                        // Named staging changes the parent ctime. Keep creation,
+                        // publication and cleanup inside the parent-checked commit.
+                        self.commit(path, entry.observed.as_ref(), |dir| {
+                            let temp = staging_directory(dir)?;
+                            let staged = temp.path().join("file");
+                            let mut output = fs::File::from(
+                                at::open(
+                                    &staged,
+                                    OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::CLOEXEC,
+                                    Mode::from_raw_mode(0o600),
+                                )
+                                .map_err(error)?,
+                            );
+                            prepare(&mut output)?;
+                            self.publish_staged(dir, path, entry, &staged)
+                        })?;
+                    }
+                    Err(failure) => {
+                        return Err(BackendError::new(format!(
+                            "open writeback file at {}: {failure}",
+                            self.target.join(path).display()
+                        )));
+                    }
                 }
-                let staging_dir = at::fstat(&dir).map_err(error)?;
-                self.commit(path, entry.observed.as_ref(), |dir| {
-                    let current = at::fstat(dir).map_err(error)?;
-                    if (current.st_dev, current.st_ino) != (staging_dir.st_dev, staging_dir.st_ino)
-                    {
-                        return Err(self.raced(path));
-                    }
-                    if entry.observed.is_none() {
-                        at::linkat(&output, "", dir, name(path), AtFlags::EMPTY_PATH)
-                            .map_err(error)?;
-                    } else {
-                        let temp = tempfile::tempdir_in(proc_fd(dir)).map_err(error)?;
-                        let link = temp.path().join("file");
-                        at::linkat(&output, "", at::CWD, &link, AtFlags::EMPTY_PATH)
-                            .map_err(error)?;
-                        self.verify_stat(
-                            path,
-                            stat_at(dir, name(path))?.as_ref(),
-                            entry.observed.as_ref(),
-                        )?;
-                        at::renameat(at::CWD, &link, dir, name(path)).map_err(error)?;
-                    }
-                    Ok(())
-                })?;
             }
             FileType::Symlink => {
                 let source_parent =
@@ -985,7 +1158,7 @@ impl Plan {
                 let target =
                     at::readlinkat(source_parent, name(path), Vec::new()).map_err(error)?;
                 self.commit(path, entry.observed.as_ref(), |dir| {
-                    let temp = tempfile::tempdir_in(proc_fd(dir)).map_err(error)?;
+                    let temp = staging_directory(dir)?;
                     let link = temp.path().join("link");
                     at::symlinkat(target.as_c_str(), at::CWD, &link).map_err(error)?;
                     at::chownat(
@@ -1014,6 +1187,26 @@ impl Plan {
         Ok(())
     }
 
+    fn publish_staged(
+        &self,
+        dir: &OwnedFd,
+        path: &Path,
+        entry: &Entry,
+        staged: &Path,
+    ) -> Result<(), BackendError> {
+        if entry.observed.is_none() {
+            // Don't overwrite a destination that appeared after verification.
+            at::linkat(at::CWD, staged, dir, name(path), AtFlags::empty()).map_err(error)
+        } else {
+            self.verify_stat(
+                path,
+                stat_at(dir, name(path))?.as_ref(),
+                entry.observed.as_ref(),
+            )?;
+            at::renameat(at::CWD, staged, dir, name(path)).map_err(error)
+        }
+    }
+
     fn link(&self, source: &Path, path: &Path, entry: &Entry) -> Result<(), BackendError> {
         let source_dir = self.target_parent(source)?;
         let source_stat = stat_at(&source_dir, name(source))?.ok_or_else(|| self.raced(source))?;
@@ -1023,7 +1216,7 @@ impl Plan {
             return Ok(());
         }
         self.commit(path, entry.observed.as_ref(), |dir| {
-            let temp = tempfile::tempdir_in(proc_fd(dir)).map_err(error)?;
+            let temp = staging_directory(dir)?;
             let link = temp.path().join("link");
             at::linkat(&source_dir, name(source), at::CWD, &link, AtFlags::empty())
                 .map_err(error)?;
@@ -1090,8 +1283,15 @@ fn matches_origin(dir: &OwnedFd, name: &OsStr, origin: &[u8]) -> bool {
         && handle.bytes.get(..handle.length as usize) == Some(fid)
 }
 
-fn proc_fd(fd: &OwnedFd) -> PathBuf {
+fn proc_fd(fd: &impl AsRawFd) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+}
+
+fn staging_directory(dir: &OwnedFd) -> Result<tempfile::TempDir, BackendError> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(proc_fd(dir))
+        .map_err(error)
 }
 
 fn read_file(root: &OwnedFd, path: &Path) -> Result<fs::File, BackendError> {
