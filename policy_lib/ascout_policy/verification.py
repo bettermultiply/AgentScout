@@ -789,13 +789,20 @@ def verification_exit_code(result):
     return code if type(code) is int else None
 
 
+def _valid_verification_code(code):
+    return type(code) is int and 0 <= code < 126
+
+
 def verification_outcome(command, result, *, compound=False):
+    """Return a verification exit code (highest among observed checks), or None if invalid."""
     if compound:
         return _observed_verification_outcome(command, result)
+    overall = verification_exit_code(result)
+    if overall is not None and not _valid_verification_code(overall):
+        return None
     batch = _command(command)
     if not (batch and batch.checks and batch.masks_exit):
-        code = verification_exit_code(result)
-        return code if code in (0, 1) else None
+        return overall
 
     # Shell status cannot reveal the outcome of a check inside inline Python.
     if _HEREDOC.search(command) or re.search(rf'\b{_PYTHON}\s+(?:-B\s+)?-c\s', command):
@@ -824,10 +831,10 @@ def verification_outcome(command, result, *, compound=False):
             continue
         observed[signature] += 1
         pipeline = record.get('pipestatus')
-        code = pipeline[0] if isinstance(pipeline, list) and len(pipeline) > 1 else record.get('exit_code')
-        if type(code) is not int or code not in (0, 1):
+        codes = pipeline if isinstance(pipeline, list) and pipeline else [record.get('exit_code')]
+        if not all(map(_valid_verification_code, codes)):
             return None
-        verdict = max(verdict, code)
+        verdict = max(verdict, codes[0])
     return verdict if observed == expected else None
 
 
@@ -1116,6 +1123,8 @@ def _observed_verification_outcome(command, outcome):
 
     statements = top_level_statements(command)
     overall = verification_exit_code(outcome)
+    if not _valid_verification_code(overall):
+        return None
     details = outcome.get('details')
     details = details if isinstance(details, Mapping) else {}
     if outcome.get('subcommands_truncated') or details.get('subcommandsTruncated'):
@@ -1135,15 +1144,15 @@ def _observed_verification_outcome(command, outcome):
     if not expected:
         return None
     if len(statements) == len(expected) == len(expected[0][0]) == 1:
-        return overall if overall in (0, 1) else None
+        return overall
 
     records = outcome.get('subcommands', details.get('subcommands'))
-    if not isinstance(records, list) or overall is None:
+    if not isinstance(records, list):
         return None
     # DEBUG only reports executed commands, so skipped statements have no record.
     # Match the observed command and all of its pipeline stages in execution order.
     next_check = 0
-    failed = False
+    verdict = 0
     expected_commands = {stages for stages, _ in expected}
     for record in records:
         if not isinstance(record, Mapping) or not isinstance(source := record.get('command'), str):
@@ -1157,13 +1166,10 @@ def _observed_verification_outcome(command, outcome):
         if next_check == len(expected) or stages != expected[next_check][0]:
             return None
         codes = record.get('pipestatus')
-        if not isinstance(codes, list) or len(codes) != len(stages):
+        if not isinstance(codes, list) or len(codes) != len(stages) or not all(map(_valid_verification_code, codes)):
             return None
-        for i in expected[next_check][1]:
-            if type(codes[i]) is not int or codes[i] not in (0, 1):
-                return None
-            failed |= codes[i] == 1
+        verdict = max(verdict, *(codes[i] for i in expected[next_check][1]))
         next_check += 1
-    if next_check != len(expected) or (not failed and overall != 0):
+    if next_check != len(expected) or (verdict == 0 and overall != 0):
         return None
-    return int(failed)
+    return verdict

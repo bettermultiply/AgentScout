@@ -646,6 +646,17 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
                           mutation=None, exclude_candidate=None):
     def observation(entry):
         name, args = _field(entry, 'tool_name'), _field(entry, 'arguments') or {}
+        if name not in ('bash', 'read'):
+            return None
+        result = _field(entry, 'result')
+        res_map = result if isinstance(result, Mapping) else (entry if isinstance(entry, Mapping) else {})
+        details = res_map.get('details')
+        details = details if isinstance(details, Mapping) else {}
+        status = _field(entry, 'status')
+        status = status.value if hasattr(status, 'value') else status
+        if status not in (None, 'succeeded') or _field(entry, 'is_error') is True or res_map.get('is_error') is True:
+            return None
+        info = _readonly_info(name, args, workspace)
         output = _entry_output(entry)
         if name == 'bash':
             source = args.get('command')
@@ -653,24 +664,21 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
                 return None
             code = _field(entry, 'exit_code')
             if code is None:
-                result = _field(entry, 'result')
-                if isinstance(result, Mapping):
-                    details = result.get('details') or {}
-                    code = result.get('exit_code', details.get('exitCode') if isinstance(details, Mapping) else None)
-            readonly = _readonly_info(name, args, workspace).pure_readonly
-            if not readonly and not (include_shell_references and type(code) is int):
+                code = res_map.get('exit_code')
+            if code is None:
+                code = details.get('exitCode')
+            if code is not None and (type(code) is not int or code != 0):
+                # A nonempty diff with --exit-code is data, not a command error.
+                # Search misses with no output are already dropped below.
+                if not (type(code) is int and code == 1 and info.pure_readonly
+                        and any(item[0] == 'git_diff' and '--exit-code' in item[3]
+                                for item in info.observations)
+                        and len(_shell_commands(source.strip())) == 1):
+                    return None
+            if not info.pure_readonly and not (include_shell_references and code == 0):
                 return None
-            return ('bash', source, output), [], not readonly
-        if name != 'read':
-            return None
-        info = _readonly_info(name, args, workspace)
-        result = _field(entry, 'result')
-        res_map = result if isinstance(result, Mapping) else (entry if isinstance(entry, Mapping) else {})
-        details = res_map.get('details') or {}
-        status = _field(entry, 'status')
-        status_str = status.value if hasattr(status, 'value') else status
-        is_err = _field(entry, 'is_error') is True or res_map.get('is_error') is True
-        if not info.pure_readonly or status_str not in (None, 'succeeded') or is_err:
+            return ('bash', source, output), [], not info.pure_readonly
+        if not info.pure_readonly:
             return None
         facts = []
         content = res_map.get('content')
