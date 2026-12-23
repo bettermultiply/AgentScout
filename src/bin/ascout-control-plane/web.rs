@@ -462,11 +462,13 @@ impl RunHost for WebRunManager {
 pub fn run(
     address: LoopbackAddress,
     template: WebLaunchTemplate,
-    initial_run_id: String,
-    initial_lock: fs::File,
-    initial_prepared: session::Prepared,
+    initial: Option<(String, fs::File, session::Prepared)>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let manager = WebRunManager::new(initial_run_id.clone(), template);
+    let default_run_id = initial
+        .as_ref()
+        .map(|(run_id, ..)| run_id.clone())
+        .unwrap_or_default();
+    let manager = WebRunManager::new(default_run_id, template);
     let mut server = ascout::control_plane::gateway::ui::start(
         address,
         manager.clone(),
@@ -490,26 +492,28 @@ pub fn run(
             .spawn();
     }
 
-    let initial_driver = manager.template.default_driver.clone();
-    if let Err(error) = manager.spawn_run(
-        initial_run_id.clone(),
-        initial_lock,
-        initial_prepared,
-        initial_driver,
-    ) {
-        let detail = error.message();
-        let _ = manager.template.system_log.write(
-            "ERROR",
-            "web-run",
-            Some(&initial_run_id),
-            detail,
-        );
-        let _ = server.stop();
-        return Err(format!(
-            "Web run {initial_run_id} failed to start: {detail}. See {} for details.",
-            manager.template.log_path.display(),
-        )
-        .into());
+    if let Some((initial_run_id, initial_lock, initial_prepared)) = initial {
+        let initial_driver = manager.template.default_driver.clone();
+        if let Err(error) = manager.spawn_run(
+            initial_run_id.clone(),
+            initial_lock,
+            initial_prepared,
+            initial_driver,
+        ) {
+            let detail = error.message();
+            let _ = manager.template.system_log.write(
+                "ERROR",
+                "web-run",
+                Some(&initial_run_id),
+                detail,
+            );
+            let _ = server.stop();
+            return Err(format!(
+                "Web run {initial_run_id} failed to start: {detail}. See {} for details.",
+                manager.template.log_path.display(),
+            )
+            .into());
+        }
     }
 
     while !manager.should_exit() {

@@ -44,11 +44,16 @@ const binary = process.env.ASCOUT_BIN || path.resolve('target/debug/ascout-contr
 let activeRunId: string | null = null;
 async function resolveRunId() {
   if (activeRunId) return activeRunId;
-  const response = await fetch(`${endpoint}/api/runs`, {signal:AbortSignal.timeout(5000)});
-  if (!response.ok) throw Error(`Runs HTTP ${response.status}`);
-  const list: unknown = await response.json();
-  if (!isObject(list) || typeof list.default_run_id !== 'string' || !list.default_run_id) throw Error('Invalid AScout runs response');
-  activeRunId = list.default_run_id;
+  const response = await fetch(`${endpoint}/api/runs`, {
+    method: 'POST',
+    headers: {origin: endpoint, 'content-type': 'application/json'},
+    body: '{}',
+    signal: AbortSignal.timeout(5000),
+  });
+  if (response.status !== 201) throw Error(`Runs HTTP ${response.status}: ${await response.text()}`);
+  const created: unknown = await response.json();
+  if (!isObject(created) || typeof created.run_id !== 'string' || !created.run_id) throw Error('Invalid AScout created run response');
+  activeRunId = created.run_id;
   return activeRunId;
 }
 async function request(body: { action: string; prompt: string }) {
