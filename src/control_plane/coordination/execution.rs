@@ -919,8 +919,13 @@ impl<'a> Task<'a, '_> {
                     self.record(timing)?;
                 }
                 let actions = self.tree.complete_work(id, result)?;
-                if actions.settlement_applied && let (Some(writer), Some(evidence)) = (&mut self.execution.policy_evidence, evidence) {
-                    let CompletedEvidence(capture, trace) = *evidence;
+                if (actions.settlement_applied || actions.settlement_partial)
+                    && let (Some(writer), Some(evidence)) = (&mut self.execution.policy_evidence, evidence)
+                {
+                    let CompletedEvidence(capture, mut trace) = *evidence;
+                    if actions.settlement_partial {
+                        trace.stage("settlement_not_fully_applied", json!("candidate eligibility or available assets changed before application"));
+                    }
                     writer.record(capture, trace, self.tree);
                 }
                 actions

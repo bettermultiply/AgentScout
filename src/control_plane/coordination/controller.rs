@@ -136,6 +136,7 @@ struct CohortCandidateMeta {
     verdict: String,
     match_policy_error: Option<String>,
     yielded: bool,
+    yielded_action_ids: std::collections::BTreeSet<String>,
     full_acceptance_eligible: bool,
     action_writer_conflicts: BTreeMap<String, Vec<String>>,
     results: BTreeMap<String, ResultMetadata>,
@@ -379,6 +380,8 @@ impl SpeculationCoordinator {
                     if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
                         trace.comparisons.insert("match".into(), comparison);
                     }
+                } else if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                    trace.comparisons.insert("match".into(), Comparison::NotCalled);
                 }
                 self.perform_match(policy, engine, input.matching)
                     .map(ControlResult::Match).map_err(|error| error.to_string())
@@ -386,6 +389,7 @@ impl SpeculationCoordinator {
             DispatchedOperation::Dispose(mut input) => {
                 if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
                     trace.stage("candidate_order", json!(input.candidates.iter().map(|meta| &meta.branch_id).collect::<Vec<_>>()));
+                    trace.comparisons.extend(input.candidates.iter().map(|meta| (meta.branch_id.clone(), Comparison::NotCalled)));
                 }
                 for (idx, check) in std::mem::take(&mut input.overlap_checks) {
                     let key = &input.candidates[idx].branch_id;
@@ -1120,6 +1124,9 @@ impl SpeculationCoordinator {
             };
             let branch = branch
                 .ok_or_else(|| io::Error::other("Decision has no Branch for Policy state"))?;
+            if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+                trace.stage("policy_state_patch", json!({"branch_id":branch, "decision":input.decision.as_str(), "patch":patch}));
+            }
             self.state_updates
                 .borrow_mut()
                 .entry(branch.into())
@@ -1939,6 +1946,7 @@ impl SpeculationCoordinator {
                 verdict: cached.verdict.clone(),
                 match_policy_error: cached.policy_error.clone(),
                 yielded: branch.yielded,
+                yielded_action_ids: branch.yielded_action_ids.clone(),
                 full_acceptance_eligible,
                 action_writer_conflicts,
                 results,
@@ -2174,10 +2182,16 @@ impl SpeculationCoordinator {
                 (&meta.branch_id, intent)).collect::<Vec<_>>()));
         }
         let has_promote = promote_winner.is_some();
-        Ok(candidates
+        let outcomes: Vec<_> = candidates
             .into_iter()
             .zip(resolved)
-            .map(|(meta, intent)| {
+            .map(|(meta, mut intent)| {
+                if has_promote && let DispositionIntent::Salvage(part) = &mut intent {
+                    part.results.retain(|r| !meta.yielded_action_ids.contains(&r.id));
+                    if part.results.is_empty() {
+                        intent = DispositionIntent::Discard;
+                    }
+                }
                 let builtin_dispose = if policy.has_global_dispose() {
                     policy.builtin_dispose(None)
                 } else {
@@ -2207,7 +2221,15 @@ impl SpeculationCoordinator {
                     },
                 }
             })
-            .collect())
+            .collect();
+        if let Some(trace) = self.settlement_trace.borrow_mut().as_mut() {
+            trace.stage("final_disposition", json!(outcomes.iter().map(|entry| json!({
+                "branch_id": entry.branch_id, "compatible": entry.outcome.compatible,
+                "verdict": entry.outcome.verdict, "policy_error": entry.outcome.policy_error,
+                "intent": entry.outcome.intent,
+            })).collect::<Vec<_>>()));
+        }
+        Ok(outcomes)
     }
 }
 

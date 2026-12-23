@@ -13,7 +13,7 @@ struct BranchFacts {
     action_writes_state: PathEvidence,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum PathEvidence {
     Unknown,
@@ -89,21 +89,77 @@ impl SettlementSnapshot {
         }
     }
 
-    pub(crate) fn restore(self) -> SpeculativeTree {
+    pub(crate) fn restore(self) -> io::Result<SpeculativeTree> {
         let mut tree = self.tree;
+        if self.branches.len() != tree.branches.len() {
+            return Err(io::Error::other("snapshot branch facts are incomplete"));
+        }
         for (id, facts) in self.branches {
-            if let Some(branch) = tree.branches.get_mut(&id) {
-                branch.active_actions = facts.active_actions;
-                branch.action_facts = facts.action_facts;
-                branch.model_usage = facts.model_usage;
-                branch.policy_state = facts.policy_state;
-                branch.yielded_results = facts.yielded_results;
-                branch.yield_boundary_results = facts.yield_boundary_results;
+            let branch = tree
+                .branches
+                .get_mut(&id)
+                .ok_or_else(|| io::Error::other(format!("snapshot missing branch {id}")))?;
+            if facts.action_reads_state != path_evidence(&branch.progress, false)
+                || facts.action_writes_state != path_evidence(&branch.progress, true)
+            {
+                return Err(io::Error::other(format!(
+                    "snapshot action path state mismatch for {id}"
+                )));
             }
+            branch.active_actions = facts.active_actions;
+            branch.action_facts = facts.action_facts;
+            branch.model_usage = facts.model_usage;
+            branch.policy_state = facts.policy_state;
+            branch.yielded_results = facts.yielded_results;
+            branch.yield_boundary_results = facts.yield_boundary_results;
         }
         if self.finishing {
             tree.finish_task();
         }
-        tree
+        Ok(tree)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_preserves_native_unknown_and_empty_path_projections() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("root", "test").unwrap();
+        for known in [false, true] {
+            let progress = &mut tree.branches.get_mut("root").unwrap().progress;
+            progress.action_reads = known.then(Box::default);
+            progress.action_writes = known.then(Box::default);
+            let online = [
+                progress.action_io_json(false, None),
+                progress.action_io_json(true, None),
+            ];
+            let mut frozen =
+                serde_json::to_value(SettlementSnapshot::capture(tree.clone())).unwrap();
+            let restored = serde_json::from_value::<SettlementSnapshot>(frozen.clone())
+                .unwrap()
+                .restore()
+                .unwrap();
+            let progress = &restored.branches["root"].progress;
+            assert_eq!(
+                [
+                    progress.action_io_json(false, None),
+                    progress.action_io_json(true, None)
+                ],
+                online
+            );
+            assert_eq!(progress.action_reads.is_some(), known);
+            assert_eq!(progress.action_writes.is_some(), known);
+            frozen["branches"]["root"]["action_writes_state"] =
+                serde_json::json!(if known { "unknown" } else { "known_empty" });
+            assert!(
+                serde_json::from_value::<SettlementSnapshot>(frozen)
+                    .unwrap()
+                    .restore()
+                    .is_err()
+            );
+        }
     }
 }

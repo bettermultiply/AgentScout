@@ -102,7 +102,7 @@ fn print_report(report: Value, json: bool) -> io::Result<()> {
             let Some(rows) = report[classification].as_array() else {
                 continue;
             };
-            println!("{classification}: {}", rows.len());
+            println!("{classification}: {}", report[format!("{classification}_count")]);
             for row in rows {
                 if let Some(id) = row["record_id"].as_str() {
                     println!("  {id}");

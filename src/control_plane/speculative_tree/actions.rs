@@ -157,6 +157,7 @@ pub struct ControlActions {
     pub operations: Vec<(u64, ControlOperation)>,
     pub records: Vec<Value>,
     pub(crate) settlement_applied: bool,
+    pub(crate) settlement_partial: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1588,10 +1589,16 @@ impl SpeculativeTree {
             let (winner_id, winner_outcome) = outcomes.remove(winner_idx);
             let mut followups = Vec::new();
             for (sibling_id, sibling_outcome) in &outcomes {
+                if !self.candidate_due(sibling_id) {
+                    actions.settlement_partial = true;
+                    continue;
+                }
                 if let Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part), .. }) = sibling_outcome {
                     let mut part = part.clone();
                     if let Some(branch) = self.branches.get(sibling_id) {
+                        let before = part.results.len();
                         part.results.retain(|r| !branch.yielded_action_ids.contains(&r.id));
+                        actions.settlement_partial |= part.results.len() != before;
                     }
                     if !part.results.is_empty() {
                         followups.push(PostPromoteFollowup {
@@ -1666,9 +1673,9 @@ impl SpeculativeTree {
             || self.task_terminating()
             || !self.candidate_due(&candidate)
         {
+            actions.settlement_partial = true;
             return Ok(());
         }
-        actions.settlement_applied = true;
         let (outcome, error) = match result {
             Ok(mut outcome) => {
                 let err = outcome.policy_error.take();
@@ -1713,8 +1720,10 @@ impl SpeculativeTree {
             }
         }
         let Some(chance_id) = branch.chance_id.clone() else {
+            actions.settlement_partial = true;
             return Ok(());
         };
+        actions.settlement_applied = true;
         let proposal = self.branch_proposal(&candidate).cloned();
         let salvage = matches!(intent, DispositionIntent::Salvage(_));
         let cross_boundary = self.cross_boundary_tool_reuse_due(branch);

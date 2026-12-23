@@ -7,16 +7,25 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
-    thread::{self, JoinHandle},
+    thread,
+    time::Duration,
 };
 
 const FORMAT: u32 = 1;
 const MAX_OBJECT: usize = 16 * 1024 * 1024;
 const MAX_PENDING: usize = 8;
+const MAX_OMITTED: usize = 256;
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct Omitted {
+    records: Vec<(String, &'static str)>,
+    overflow: usize,
+}
 
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -51,9 +60,9 @@ impl Drop for Permit {
 
 pub(in crate::control_plane::coordination) struct EvidenceWriter {
     sender: Option<mpsc::SyncSender<(Capture, SettlementTrace)>>,
-    worker: Option<JoinHandle<()>>,
+    drained: mpsc::Receiver<()>,
     pending: Arc<AtomicUsize>,
-    omitted: Arc<AtomicUsize>,
+    omitted: Arc<Mutex<Omitted>>,
     matches: BTreeMap<String, String>,
 }
 
@@ -70,9 +79,10 @@ impl EvidenceWriter {
         let policy = policy.clone();
         let dir = run_dir.join("policy_evidence");
         let (sender, queue) = mpsc::sync_channel::<(Capture, SettlementTrace)>(MAX_PENDING * 2);
-        let omitted = Arc::new(AtomicUsize::new(0));
+        let omitted = Arc::new(Mutex::new(Omitted::default()));
         let dropped = Arc::clone(&omitted);
-        let worker = thread::Builder::new()
+        let (done, drained) = mpsc::channel();
+        thread::Builder::new()
             .name("policy-evidence".into())
             .spawn(move || {
                 let mut sink = Sink::open(dir, policy)
@@ -82,19 +92,22 @@ impl EvidenceWriter {
                     .ok();
                 while let Ok((capture, trace)) = queue.recv() {
                     if let Some(sink) = &mut sink {
-                        sink.omitted(dropped.swap(0, Ordering::Relaxed), &incomplete);
+                        let omitted = std::mem::take(&mut *dropped.lock().unwrap());
+                        sink.omitted(omitted, &incomplete);
                         if let Err(error) = sink.record(capture, trace) {
                             incomplete(&format!("cannot persist record: {error}"));
                         }
                     }
                 }
                 if let Some(sink) = &mut sink {
-                    sink.omitted(dropped.swap(0, Ordering::Relaxed), incomplete);
+                    let omitted = std::mem::take(&mut *dropped.lock().unwrap());
+                    sink.omitted(omitted, &incomplete);
                 }
+                let _ = done.send(());
             })?;
         Ok(Some(Self {
             sender: Some(sender),
-            worker: Some(worker),
+            drained,
             pending: Arc::default(),
             omitted,
             matches: BTreeMap::new(),
@@ -170,12 +183,19 @@ impl EvidenceWriter {
             self.matches
                 .insert(branch.clone(), capture.record_id.clone());
         }
-        if self
-            .sender
-            .as_ref()
-            .is_none_or(|sender| sender.try_send((capture, trace)).is_err())
-        {
-            self.omitted.fetch_add(1, Ordering::Relaxed);
+        if let Err(error) = self.sender.as_ref().unwrap().try_send((capture, trace)) {
+            let (mpsc::TrySendError::Full((capture, _))
+            | mpsc::TrySendError::Disconnected((capture, _))) = error;
+            let boundary = match capture.settlement {
+                Settlement::Match { .. } => "match",
+                Settlement::Dispose { .. } => "dispose",
+            };
+            let mut omitted = self.omitted.lock().unwrap();
+            if omitted.records.len() < MAX_OMITTED {
+                omitted.records.push((capture.record_id, boundary));
+            } else {
+                omitted.overflow += 1;
+            }
         }
     }
 }
@@ -183,8 +203,8 @@ impl EvidenceWriter {
 impl Drop for EvidenceWriter {
     fn drop(&mut self) {
         self.sender.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
+        if let Err(error) = self.drained.recv_timeout(DRAIN_TIMEOUT) {
+            eprintln!("Policy evidence incomplete: writer did not finish draining ({error})");
         }
     }
 }
@@ -198,6 +218,7 @@ struct BundleFile {
 struct Sink {
     dir: PathBuf,
     records: File,
+    rollback_to: Option<u64>,
     bundle: String,
 }
 
@@ -263,6 +284,7 @@ impl Sink {
         Ok(Self {
             dir,
             records,
+            rollback_to: None,
             bundle,
         })
     }
@@ -282,24 +304,34 @@ impl Sink {
 
     fn append(&mut self, mut bytes: Vec<u8>) -> io::Result<()> {
         bytes.push(b'\n');
-        self.records.write_all(&bytes)
+        append_record(
+            &mut self.records,
+            &mut self.rollback_to,
+            &bytes,
+            File::write_all,
+        )
     }
 
-    fn omitted(&mut self, count: usize, incomplete: impl FnOnce(&str)) {
-        if count > 0
-            && let Err(error) = self.append(
-                json!({"state":"incomplete","reason":"evidence queue full","count":count})
-                    .to_string()
-                    .into_bytes(),
-            )
+    fn omitted(&mut self, omitted: Omitted, incomplete: impl Fn(&str)) {
+        let mut failed = 0;
+        for (record_id, boundary) in omitted.records {
+            if self.append(json!({"state":"incomplete","reason":"evidence queue full","record_id":record_id,"boundary":boundary})
+                .to_string().into_bytes()).is_err()
+            {
+                failed += 1;
+            }
+        }
+        if omitted.overflow > 0 && self.append(json!({"state":"incomplete","reason":"evidence queue omissions exceeded metadata capacity","count":omitted.overflow})
+            .to_string().into_bytes()).is_err()
         {
-            incomplete(&format!(
-                "{count} records dropped and diagnostic could not be saved: {error}"
-            ));
+            failed += omitted.overflow;
+        }
+        if failed > 0 {
+            incomplete(&format!("{failed} queue omissions could not be saved"));
         }
     }
 
-    fn record(&mut self, capture: Capture, mut trace: SettlementTrace) -> Result<(), Error> {
+    fn record(&mut self, capture: Capture, trace: SettlementTrace) -> Result<(), Error> {
         let Capture {
             record_id,
             run_id,
@@ -310,33 +342,18 @@ impl Sink {
             tree,
             permit: _permit,
         } = capture;
-        match &mut settlement {
-            Settlement::Match { .. } => {
-                trace
-                    .comparisons
-                    .entry("match".into())
-                    .or_insert(Comparison::NotCalled);
-            }
-            Settlement::Dispose { candidates, .. } => {
-                if let Some((stage, order)) = trace.answers.first()
-                    && stage == "candidate_order"
-                    && let Some(order) = order.as_array()
-                {
-                    let rank: BTreeMap<_, _> = order
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .enumerate()
-                        .map(|(i, id)| (id, i))
-                        .collect();
-                    candidates.sort_by_key(|c| rank.get(c.branch.as_str()).copied());
-                }
-                for candidate in candidates {
-                    trace
-                        .comparisons
-                        .entry(candidate.branch.clone())
-                        .or_insert(Comparison::NotCalled);
-                }
-            }
+        if let Settlement::Dispose { candidates, .. } = &mut settlement
+            && let Some((stage, order)) = trace.answers.first()
+            && stage == "candidate_order"
+            && let Some(order) = order.as_array()
+        {
+            let rank: BTreeMap<_, _> = order
+                .iter()
+                .filter_map(Value::as_str)
+                .enumerate()
+                .map(|(i, id)| (id, i))
+                .collect();
+            candidates.sort_by_key(|c| rank.get(c.branch.as_str()).copied());
         }
         let status = (|| -> Result<RecordStatus, Error> {
             let tree = tree.ok_or("evidence capture capacity reached")?;
@@ -389,9 +406,115 @@ impl Sink {
     }
 }
 
+// Keep the failed append offset until rollback succeeds, including across retries.
+fn append_record(
+    file: &mut File,
+    rollback_to: &mut Option<u64>,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    if let Some(offset) = *rollback_to {
+        file.set_len(offset)?;
+    }
+    *rollback_to = Some(file.metadata()?.len());
+    write(file, bytes)?;
+    *rollback_to = None;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_queue_reports_each_omission_with_bounded_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = PolicyEngine::offline()
+            .compile(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml"),
+            )
+            .unwrap();
+        let mut sink = Sink::open(dir.path().join("policy_evidence"), policy).unwrap();
+        let (sender, _queue) = mpsc::sync_channel(0);
+        let (done, drained) = mpsc::channel();
+        let mut writer = EvidenceWriter {
+            sender: Some(sender),
+            drained,
+            pending: Arc::default(),
+            omitted: Arc::default(),
+            matches: BTreeMap::new(),
+        };
+        let tree = SpeculativeTree::new("agent".into());
+        let work = ControlOperation::Match("candidate".into());
+        for id in 0..MAX_OMITTED + 20 {
+            let capture = writer.capture(&tree, &work, id as u64, 0).unwrap();
+            writer.record(capture, SettlementTrace::default(), &tree);
+        }
+        let omitted = std::mem::take(&mut *writer.omitted.lock().unwrap());
+        assert_eq!(omitted.records.len(), MAX_OMITTED);
+        assert_eq!(omitted.overflow, 20);
+        sink.omitted(omitted, |error| panic!("{error}"));
+        done.send(()).unwrap();
+        let report = calibrate(dir.path()).unwrap();
+        assert_eq!(report["diagnostic_count"], MAX_OMITTED + 20);
+        assert_eq!(report["diagnostic"][0]["boundary"], "match");
+        assert!(report["diagnostic"][0]["record_id"].is_string());
+    }
+
+    #[test]
+    fn failed_append_rolls_back_partial_line_before_retry() {
+        let mut file = tempfile::NamedTempFile::new_in(std::env::temp_dir()).unwrap();
+        file.write_all(b"{}\n").unwrap();
+        let mut records = OpenOptions::new().append(true).open(file.path()).unwrap();
+        let mut rollback = None;
+        assert!(
+            append_record(&mut records, &mut rollback, b"", |file, _| {
+                file.write_all(b"{\"record_id\":")?;
+                Err(io::Error::other("injected partial write"))
+            })
+            .is_err()
+        );
+        append_record(
+            &mut records,
+            &mut rollback,
+            b"{\"state\":\"incomplete\"}\n",
+            File::write_all,
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(file.path()).unwrap(),
+            "{}\n{\"state\":\"incomplete\"}\n"
+        );
+    }
+
+    #[test]
+    fn drop_does_not_wait_for_stalled_writer() {
+        let (sender, queue) = mpsc::sync_channel(0);
+        let (done, drained) = mpsc::channel();
+        let (resume, blocked) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            assert!(queue.recv().is_err());
+            blocked.recv().unwrap();
+            let _ = done.send(());
+        });
+        let writer = EvidenceWriter {
+            sender: Some(sender),
+            drained,
+            pending: Arc::default(),
+            omitted: Arc::default(),
+            matches: BTreeMap::new(),
+        };
+        let (returned, wait) = mpsc::channel();
+        let dropper = thread::spawn(move || {
+            drop(writer);
+            returned.send(()).unwrap();
+        });
+        let result = wait.recv_timeout(DRAIN_TIMEOUT + Duration::from_secs(1));
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        dropper.join().unwrap();
+        assert!(result.is_ok(), "drop blocked on the worker");
+    }
 
     #[test]
     fn failed_blob_write_remains_an_incomplete_record() {
@@ -541,6 +664,6 @@ impl Evidence {
                 branch["entries"] = self.blob(id)?;
             }
         }
-        Ok(serde_json::from_value::<SettlementSnapshot>(snapshot)?.restore())
+        Ok(serde_json::from_value::<SettlementSnapshot>(snapshot)?.restore()?)
     }
 }

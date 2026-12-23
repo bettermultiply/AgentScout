@@ -155,7 +155,16 @@ fn settle(
     work: DispatchedOperation,
 ) -> (Result<ControlResult, String>, SettlementTrace) {
     let coordinator = SpeculationCoordinator::offline();
-    let result = coordinator.settle(policy, engine, work, |_, _| Comparison::NotCalled);
+    let result = coordinator.settle(policy, engine, work, |_, check| Comparison::Answered {
+        request: check.into(),
+        response: Box::new(
+            serde_json::from_value(json!({
+                "request_id":"compare", "status":"completed", "can_accept_operations":true,
+                "follow_up":[], "resources":[], "remaining":[], "filesystem":{"path_comparison":{}}
+            }))
+            .unwrap(),
+        ),
+    });
     let mut trace = coordinator.settlement_trace.into_inner().unwrap();
     trace.finish(&result);
     (result, trace)
@@ -170,13 +179,11 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
     let mut tree = tree();
     let a = add_candidate(&mut tree, "a");
     let b = add_candidate(&mut tree, "b");
-    assert!(
-        EvidenceWriter::start(dir.path(), &policy, false, |_| panic!(
-            "disabled capture wrote a diagnostic"
-        ))
-        .unwrap()
-        .is_none()
-    );
+    let disabled = EvidenceWriter::start(dir.path(), &policy, false, |_| {
+        panic!("disabled capture wrote a diagnostic")
+    })
+    .unwrap();
+    assert!(disabled.is_none());
     assert!(!dir.path().join("policy_evidence").exists());
     let mut writer = EvidenceWriter::start(dir.path(), &policy, true, |_| {})
         .unwrap()
@@ -219,6 +226,21 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
     }
     let entries = vec![a.clone(), b.clone()];
     let work = ControlOperation::Dispose("root".into(), entries.clone());
+    let measure = |writer: Option<&EvidenceWriter>| {
+        let start = std::time::Instant::now();
+        for id in 0..1000 {
+            std::hint::black_box(
+                std::hint::black_box(writer)
+                    .and_then(|writer| writer.capture(&tree, &work, id, 200)),
+            );
+        }
+        start.elapsed() / 1000
+    };
+    eprintln!(
+        "two-candidate capture (1000 iterations): disabled {:?}, enabled {:?} per call",
+        measure(disabled.as_ref()),
+        measure(Some(&writer))
+    );
     tree.schedule(work.clone(), &mut actions);
     let id = actions.operations.pop().unwrap().0;
     let scene = writer.capture(&tree, &work, id, 200).unwrap();
@@ -230,7 +252,21 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
         &engine,
         DispatchedOperation::Dispose(Box::new(work)),
     );
-    assert!(tree.complete_work(id, result).unwrap().settlement_applied);
+    let mut changed = tree.clone();
+    changed.branches.get_mut(&b).unwrap().status = BranchStatus::Discarded;
+    // Preserve the dispatch versions to exercise the application-time guard itself.
+    let work =
+        SpeculationCoordinator::prepare_dispose(&policy, &tree, "root", &entries, 200, false)
+            .unwrap();
+    let (other_result, _) = settle(
+        &policy,
+        &engine,
+        DispatchedOperation::Dispose(Box::new(work)),
+    );
+    let completion = changed.complete_work(id, other_result).unwrap();
+    assert!(completion.settlement_applied && completion.settlement_partial);
+    let completion = tree.complete_work(id, result).unwrap();
+    assert!(completion.settlement_applied && !completion.settlement_partial);
     writer.record(scene, trace, &tree);
     drop(writer);
 
@@ -277,6 +313,38 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
     let report = compare(dir.path(), &policy_path, None, Some("test")).unwrap();
     assert_eq!(report["calibrated_count"], 1, "{report:#}");
 
+    let decisions = dir.path().join("decisions.py");
+    let source = fs::read_to_string(&decisions).unwrap();
+    fs::write(&decisions, source.replace("return ap.Match.compatible({'history': len(history)})",
+        "return ap.WithState(ap.Match.compatible({'history': len(history)}), {'checked': True})")).unwrap();
+    let report = compare(dir.path(), &policy_path, None, None).unwrap();
+    assert_eq!(report["calibrated_count"], 1, "{report:#}");
+    let row = &report["calibrated"][0];
+    assert!(
+        row["first_difference"]["actual"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("policy_state_patch/"),
+        "{report:#}"
+    );
+    let without_patches = |side: &Value| {
+        side.as_array()
+            .unwrap()
+            .iter()
+            .filter(|stage| {
+                !stage[0]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("policy_state_patch/")
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        without_patches(&row["baseline"]),
+        without_patches(&row["candidate"])
+    );
+
     let path = root.join("records.jsonl");
     let mut rows: Vec<Value> = fs::read_to_string(&path)
         .unwrap()
@@ -318,6 +386,157 @@ fn round_trip_calibrates_assets_and_candidate_order_and_deduplicates_history() {
     assert_eq!(
         report["diagnostic"][0]["first_difference"]["stage"],
         "candidate_order"
+    );
+}
+
+#[test]
+fn compare_paths_reuses_only_covered_paths_from_the_same_environments() {
+    use super::super::controller::OverlapCheck;
+    let check = |source: &str, files: &[&str]| OverlapCheck {
+        target_environment_id: "parent".into(),
+        source_environment_id: source.into(),
+        files: files.iter().map(|p| (*p).to_owned()).collect(),
+        dirs: vec!["/dir".into()],
+    };
+    let request = CompareRequest::from(check("candidate", &["/covered", "/other"]));
+    let answer = Comparison::Answered {
+        request: request.clone(),
+        response: Box::new(serde_json::from_value(json!({
+            "request_id":"compare", "status":"completed", "can_accept_operations":true,
+            "follow_up":[], "resources":[], "remaining":[], "filesystem":{"path_comparison":{
+                "unchanged_files":["/covered", "/other", "/unrequested"], "unchanged_dirs":["/dir"]
+            }}
+        })).unwrap()),
+    };
+    let Comparison::Uncovered {
+        paths: Some(paths), ..
+    } = Comparison::replay(
+        Some(&answer),
+        check("candidate", &["/covered", "/unrequested"]),
+    )
+    else {
+        panic!("expected incomplete path coverage");
+    };
+    assert_eq!(paths.unchanged_files, ["/covered"]);
+    assert_eq!(paths.unchanged_dirs, ["/dir"]);
+    assert!(matches!(
+        Comparison::replay(Some(&answer), check("other-env", &["/covered"])),
+        Comparison::Uncovered { paths: None, .. }
+    ));
+    let failed = Comparison::Failed {
+        request,
+        error: "runtime unavailable".into(),
+    };
+    assert!(matches!(
+        Comparison::replay(Some(&failed), check("candidate", &["/covered"])),
+        Comparison::Failed { .. }
+    ));
+}
+
+#[test]
+fn compare_paths_gaps_and_missing_query_evidence_are_diagnostic() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = fixture_policy(dir.path(), 1, "'/work/extra'", "full", "discard");
+    let candidate = dir.path().join("wider.yaml");
+    fs::write(
+        &candidate,
+        fs::read_to_string(&original)
+            .unwrap()
+            .replace("'/work/extra'", "'/ignored/**'"),
+    )
+    .unwrap();
+    let engine = PolicyEngine::offline();
+    let policy = engine.compile(&original).unwrap();
+    let mut tree = tree();
+    let a = add_candidate(&mut tree, "a");
+    tree.branches.get_mut("root").unwrap().environment_id = Some("parent-env".into());
+    tree.branches.get_mut(&a).unwrap().environment_id = Some("candidate-env".into());
+    tool(
+        &mut tree,
+        "root",
+        "write",
+        json!({"action_writes":{"paths":["/work/covered", "/work/extra"],"truncated":false}}),
+    );
+    tool(
+        &mut tree,
+        &a,
+        "read",
+        json!({"action_reads":{"paths":["/work/covered", "/work/extra"],"truncated":false}}),
+    );
+    let mut writer = EvidenceWriter::start(dir.path(), &policy, true, |_| {})
+        .unwrap()
+        .unwrap();
+    let work = ControlOperation::Match(a.clone());
+    let snapshot = writer.capture(&tree, &work, 1, 200).unwrap();
+    let (result, mut trace) = settle(
+        &policy,
+        &engine,
+        SpeculationCoordinator::prepare_match_work(&tree, &policy, &a, 200).unwrap(),
+    );
+    let Comparison::Answered { request, response } = trace.comparisons.get_mut("match").unwrap()
+    else {
+        panic!("missing query");
+    };
+    assert_eq!(request.files, ["/work/covered"]);
+    // An empty unchanged set is an answer, not a failed or missing query.
+    assert_eq!(
+        response.filesystem.as_ref().unwrap().path_comparison,
+        Some(PathComparison::default())
+    );
+    let Ok(ControlResult::Match(outcome)) = result else {
+        panic!("missing match")
+    };
+    writer.record(snapshot, trace, &tree);
+    tree.cache_match(&a, outcome);
+    let entries = vec![a.clone()];
+    let snapshot = writer
+        .capture(
+            &tree,
+            &ControlOperation::Dispose("root".into(), entries.clone()),
+            2,
+            200,
+        )
+        .unwrap();
+    let input =
+        SpeculationCoordinator::prepare_dispose(&policy, &tree, "root", &entries, 200, false)
+            .unwrap();
+    let (_, trace) = settle(
+        &policy,
+        &engine,
+        DispatchedOperation::Dispose(Box::new(input)),
+    );
+    writer.record(snapshot, trace, &tree);
+    drop(writer);
+    let report = calibrate(dir.path()).unwrap();
+    assert_eq!(report["calibrated_count"], 2, "{report:#}");
+    let report = compare(dir.path(), &candidate, None, None).unwrap();
+    assert_eq!(report["calibrated_count"], 0, "{report:#}");
+    assert_eq!(
+        report["diagnostic"][0]["compare_paths_uncovered"], true,
+        "{report:#}"
+    );
+    let path = dir.path().join("policy_evidence/records.jsonl");
+    let mut rows: Vec<Value> = fs::read_to_string(&path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    rows[0]["status"]["comparisons"]
+        .as_object_mut()
+        .unwrap()
+        .remove("match");
+    fs::write(
+        path,
+        rows.iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let report = calibrate(dir.path()).unwrap();
+    assert_eq!(report["diagnostic_count"], 2, "{report:#}");
+    assert_eq!(
+        report["diagnostic"][0]["first_difference"]["stage"],
+        "compare_paths"
     );
 }
 
@@ -366,9 +585,21 @@ fn snapshot_reprojects_history_new_fields_and_unfiltered_path_freshness() {
     );
     let frozen = serde_json::to_value(SettlementSnapshot::capture(tree)).unwrap();
     assert_eq!(frozen["branches"][&a]["action_reads_state"], "truncated");
+    let mut corrupt = frozen.clone();
+    corrupt["branches"][&a]["action_reads_state"] = json!("unknown");
+    let corrupt = serde_json::from_value::<SettlementSnapshot>(corrupt).unwrap();
+    assert!(
+        corrupt
+            .restore()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("action path state mismatch")
+    );
     let scene = serde_json::from_value::<SettlementSnapshot>(frozen)
         .unwrap()
-        .restore();
+        .restore()
+        .unwrap();
     let run = |policy| {
         settle(
             policy,
@@ -455,9 +686,16 @@ fn only_one_promote_and_finished_wait_fails_contract() {
     let raw = &trace.answers[1].1;
     assert_eq!(raw[&a]["intent"], "Promote");
     assert_eq!(raw[&b]["intent"], "Promote");
-    let final_ = &trace.answers.last().unwrap().1;
-    assert!(final_[0][1].get("Promote").is_some(), "{final_}");
-    assert_eq!(final_[1][1], "Discard");
+    let final_ = &trace
+        .answers
+        .iter()
+        .find(|(stage, _)| stage == "final_disposition")
+        .unwrap()
+        .1;
+    assert!(final_[0]["intent"].get("Promote").is_some(), "{final_}");
+    assert_eq!(final_[1]["intent"], "Discard");
+    assert_eq!(final_[0]["compatible"], true);
+    assert_eq!(final_[1]["compatible"], false);
     let (result, trace) = run(&wait);
     assert!(result.err().unwrap().starts_with("rule.dispose"));
     assert_eq!(trace.answers[1].1[&a]["intent"], "Wait");
@@ -526,7 +764,12 @@ fn reuse_claims_across_candidates_are_unique_and_duplicates_within_a_proposal_ar
     };
     let (result, trace) = run(&reuse);
     assert!(result.is_ok(), "{:?}", result.err());
-    let final_ = &trace.answers.last().unwrap().1;
+    let final_ = &trace
+        .answers
+        .iter()
+        .find(|(stage, _)| stage == "physical_pruning")
+        .unwrap()
+        .1;
     assert_eq!(
         final_[0][1]["Salvage"]["reuse"][0]["target_action_id"], "target",
         "{final_}"

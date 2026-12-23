@@ -32,12 +32,13 @@ pub(super) enum Comparison {
         request: CompareRequest,
         response: Box<OperationResult>,
     },
-    Replayed {
-        paths: PathComparison,
+    Uncovered {
+        request: CompareRequest,
+        paths: Option<PathComparison>,
     },
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct CompareRequest {
     target_environment_id: String,
     source_environment_id: String,
@@ -45,14 +46,25 @@ pub(super) struct CompareRequest {
     dirs: Vec<String>,
 }
 
-impl Comparison {
-    pub(super) fn query(runtime: &dyn Runtime, check: OverlapCheck) -> Self {
-        let request = CompareRequest {
+impl From<OverlapCheck> for CompareRequest {
+    fn from(check: OverlapCheck) -> Self {
+        let mut request = Self {
             target_environment_id: check.target_environment_id,
             source_environment_id: check.source_environment_id,
             files: check.files,
             dirs: check.dirs,
         };
+        request.files.sort_unstable();
+        request.files.dedup();
+        request.dirs.sort_unstable();
+        request.dirs.dedup();
+        request
+    }
+}
+
+impl Comparison {
+    pub(super) fn query(runtime: &dyn Runtime, check: OverlapCheck) -> Self {
+        let request = CompareRequest::from(check);
         match runtime.call(
             &request.target_environment_id,
             Operation::ComparePaths {
@@ -80,28 +92,55 @@ impl Comparison {
                 paths.unchanged_dirs.retain(|p| request.dirs.contains(p));
                 Some(paths)
             }
-            Self::Replayed { paths } => Some(paths.clone()),
+            Self::Uncovered { paths, .. } => paths.clone(),
             _ => None,
         }
     }
 
-    fn replay(&self, check: OverlapCheck) -> Self {
-        let Self::Answered { request, .. } = self else {
-            return Self::NotCalled;
+    fn replay(saved: Option<&Self>, check: OverlapCheck) -> Self {
+        let request = CompareRequest::from(check);
+        let (Some(answer), Some(original)) = (
+            saved,
+            saved.and_then(|answer| match answer {
+                Self::Answered { request, .. } | Self::Failed { request, .. } => Some(request),
+                _ => None,
+            }),
+        ) else {
+            return Self::Uncovered {
+                request,
+                paths: None,
+            };
         };
-        if request.target_environment_id != check.target_environment_id
-            || request.source_environment_id != check.source_environment_id
+        if original.target_environment_id != request.target_environment_id
+            || original.source_environment_id != request.source_environment_id
         {
-            return Self::NotCalled;
+            return Self::Uncovered {
+                request,
+                paths: None,
+            };
         }
-        let Some(mut paths) = self.paths() else {
-            return Self::NotCalled;
-        };
-        // Missing coverage for newly requested paths is fail-closed: only positives
-        // for paths queried in both runs are reusable.
-        paths.unchanged_files.retain(|p| check.files.contains(p));
-        paths.unchanged_dirs.retain(|p| check.dirs.contains(p));
-        Self::Replayed { paths }
+        if request.files.iter().all(|p| original.files.contains(p))
+            && request.dirs.iter().all(|p| original.dirs.contains(p))
+        {
+            return match answer {
+                Self::Answered { response, .. } => Self::Answered {
+                    request,
+                    response: response.clone(),
+                },
+                Self::Failed { error, .. } => Self::Failed {
+                    request,
+                    error: error.clone(),
+                },
+                _ => unreachable!(),
+            };
+        }
+        // Reuse only positives from the intersection; they cannot establish full coverage.
+        let paths = answer.paths().map(|mut paths| {
+            paths.unchanged_files.retain(|p| request.files.contains(p));
+            paths.unchanged_dirs.retain(|p| request.dirs.contains(p));
+            paths
+        });
+        Self::Uncovered { request, paths }
     }
 }
 
@@ -116,7 +155,38 @@ impl SettlementTrace {
         self.answers.push((name.into(), answer));
     }
 
+    fn comparison_difference(&self, record: &Record) -> Option<Value> {
+        let RecordStatus::Complete { comparisons, .. } = &record.status else {
+            return None;
+        };
+        let expected = json!(comparisons);
+        let actual = json!(self.comparisons);
+        (expected != actual)
+            .then(|| json!({"stage":"compare_paths", "expected":expected, "actual":actual}))
+    }
+
     pub fn finish(&mut self, result: &Result<ControlResult, String>) {
+        let uncovered: BTreeMap<_, _> = self
+            .comparisons
+            .iter()
+            .filter(|(_, answer)| matches!(answer, Comparison::Uncovered { .. }))
+            .collect();
+        if !uncovered.is_empty() {
+            self.stage("compare_paths_uncovered", json!(uncovered));
+        }
+        let statuses: BTreeMap<_, _> = self.comparisons.iter().map(|(key, answer)| {
+            let status = match answer {
+                Comparison::NotCalled => json!("not_called"),
+                Comparison::Failed { .. } => json!("failed"),
+                Comparison::Answered { response, .. } => json!({"answered":response.status,
+                    "has_path_comparison": response.filesystem.as_ref().is_some_and(|fs| fs.path_comparison.is_some())}),
+                Comparison::Uncovered { .. } => json!("uncovered"),
+            };
+            (key, status)
+        }).collect();
+        if !statuses.is_empty() {
+            self.stage("compare_paths_status", json!(statuses));
+        }
         if let Err(error) = result {
             self.stage("error", json!(error));
         }
@@ -183,7 +253,7 @@ fn replay_one(
                 RecordStatus::Complete { comparisons, .. } => comparisons.get(key),
                 _ => None,
             };
-            comparison.map_or(Comparison::NotCalled, |answer| answer.replay(check))
+            Comparison::replay(comparison, check)
         })
     });
     let mut trace = coordinator.settlement_trace.into_inner().unwrap();
@@ -238,10 +308,20 @@ fn replay(
     calibration: bool,
 ) -> Result<(Vec<(String, Value)>, Option<Value>), Error> {
     let Settlement::Dispose { parent, candidates } = &record.settlement else {
-        return Ok((
-            replay_match(evidence, engine, policy, record)?.1.answers,
-            None,
-        ));
+        let (_, mut trace) = replay_match(evidence, engine, policy, record)?;
+        let difference = if calibration {
+            trace
+                .comparison_difference(record)
+                .or_else(|| first_difference(original(record).ok()?, &trace.answers))
+        } else {
+            None
+        };
+        if !calibration {
+            trace
+                .answers
+                .retain(|(stage, _)| stage != "compare_paths_status");
+        }
+        return Ok((trace.answers, difference));
     };
     let mut scene = evidence.scene(record)?;
     let mut answers = Vec::new();
@@ -265,7 +345,9 @@ fn replay(
         let (outcome, trace) = replay_match(evidence, engine, policy, reference)?;
         if calibration
             && first.is_none()
-            && let Some(mut diff) = first_difference(original(reference)?, &trace.answers)
+            && let Some(mut diff) = trace
+                .comparison_difference(reference)
+                .or(first_difference(original(reference)?, &trace.answers))
         {
             diff["branch_id"] = json!(entry.branch);
             first = Some(diff);
@@ -274,6 +356,7 @@ fn replay(
             trace
                 .answers
                 .into_iter()
+                .filter(|(stage, _)| calibration || stage != "compare_paths_status")
                 .map(|(stage, value)| (format!("{stage}/{}", entry.branch), value)),
         );
         scene.cache_match(&entry.branch, outcome);
@@ -291,19 +374,26 @@ fn replay(
     .map_err(|error| error.to_string());
     let (_, mut trace) = replay_one(engine, policy, record, work);
     if rule.is_some() {
-        trace
-            .answers
-            .retain(|(stage, _)| stage != "physical_pruning");
+        trace.answers.retain(|(stage, _)| {
+            !matches!(stage.as_str(), "physical_pruning" | "final_disposition")
+        });
     }
     let difference = first.or_else(|| {
         calibration
             .then(|| {
-                original(record)
-                    .ok()
-                    .and_then(|expected| first_difference(expected, &trace.answers))
+                trace.comparison_difference(record).or_else(|| {
+                    original(record)
+                        .ok()
+                        .and_then(|expected| first_difference(expected, &trace.answers))
+                })
             })
             .flatten()
     });
+    if !calibration {
+        trace
+            .answers
+            .retain(|(stage, _)| stage != "compare_paths_status");
+    }
     answers.append(&mut trace.answers);
     Ok((answers, difference))
 }
@@ -311,6 +401,12 @@ fn replay(
 fn classify(evidence: &store::Evidence, engine: &PolicyEngine, record: &Record) -> Option<Value> {
     let result = (|| -> Result<_, Error> {
         let expected = original(record)?;
+        if let Some((stage, reason)) = expected
+            .iter()
+            .find(|(stage, _)| stage == "settlement_not_fully_applied")
+        {
+            return Ok(Some(json!({"stage":stage, "reason":reason})));
+        }
         if let Settlement::Dispose { candidates, .. } = &record.settlement
             && let Some((stage, _)) = expected.first()
             && stage == "candidate_order"
@@ -324,11 +420,7 @@ fn classify(evidence: &store::Evidence, engine: &PolicyEngine, record: &Record) 
             }
         }
         let policy = evidence.bundle(&record.bundle)?;
-        let (actual, difference) = replay(evidence, engine, policy, record, None, true)?;
-        Ok(match record.settlement {
-            Settlement::Match { .. } => first_difference(expected, &actual),
-            Settlement::Dispose { .. } => difference,
-        })
+        Ok(replay(evidence, engine, policy, record, None, true)?.1)
     })();
     result.unwrap_or_else(|error| Some(json!({"stage": "evidence", "reason": error.to_string()})))
 }
@@ -395,10 +487,16 @@ pub fn compare(
                 .filter(|(name, _)| name.starts_with("error"))
                 .count()
         };
+        let uncovered = |answers: &[(String, Value)]| {
+            answers
+                .iter()
+                .any(|(name, _)| name.starts_with("compare_paths_uncovered"))
+        };
+        let compare_paths_uncovered = uncovered(&left) || uncovered(&right);
         let row = json!({"record_id":record.record_id, "first_difference":first_difference(&left, &right),
             "calibration":calibration, "baseline_errors":errors(&left), "candidate_errors":errors(&right),
-            "baseline":left, "candidate":right});
-        if calibration.is_some() {
+            "compare_paths_uncovered":compare_paths_uncovered, "baseline":left, "candidate":right});
+        if calibration.is_some() || compare_paths_uncovered {
             diagnostic.push(row);
         } else {
             calibrated.push(row);
@@ -408,6 +506,9 @@ pub fn compare(
 }
 
 fn report(mode: &str, calibrated: Vec<Value>, diagnostic: Vec<Value>) -> Value {
-    json!({"mode":mode,"calibrated_count":calibrated.len(),"diagnostic_count":diagnostic.len(),
+    let diagnostic_count = diagnostic.iter().fold(0u64, |count, row| {
+        count.saturating_add(row["count"].as_u64().unwrap_or(1))
+    });
+    json!({"mode":mode,"calibrated_count":calibrated.len(),"diagnostic_count":diagnostic_count,
            "calibrated":calibrated,"diagnostic":diagnostic})
 }
