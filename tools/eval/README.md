@@ -79,6 +79,8 @@ node tools/eval/paired-e2e.ts run suite.json --out results.json \
 
 还支持 `openai-responses` 和 `anthropic-messages`（Anthropic 的 `base_url` 不含 `/v1`）。真实上游必须用 HTTPS；`127.0.0.1` 可用于不带凭据的假服务。`command` 可从 `ASCOUT_EVAL_MODELS` 读取模型配置，或使用 `ASCOUT_EVAL_PROXY_URL`（在其后加 `/提供商ID`）与 `ASCOUT_EVAL_PROXY_TOKEN`。标准 SDK 的 `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` 默认指向各自第一个获授权的提供商，API key 是本次本地代理 token。`ascout` 会在 argv 末尾附加 `--models` 与代理配置文件路径；用 `--model 提供商ID/模型ID` 明确选择授权模型（否则用第一个）。若用启动脚本驱动 AScout，需转发附加的参数，并由脚本提交任务和保存账本。
 
+使用 `ascout` 驱动时，`live_providers` 的提供商 ID 不得与 Pi 内置提供商同名（如 `openai` 或 `anthropic`），可用 `eval-openai` 这样的 ID。可在模型配置中提供 Pi 的 `cost` 定价；若授权模型中有未配置定价的模型，使用该代理的运行日志账单会标为不完整，即使日志显示 `$0`。
+
 代理对整场 AB/BA 共用一份账本，只转发获授权模型的推理请求，不跟随重定向。每次转发前先预留一次调用和 `--reserve-cost-usd`；无法预留时返回 429、中止在途受测命令并停止后续配对。没报明确费用、响应未完成或分支取消，不退回预留额。**预留额必须是上游对该配置下每笔请求（包括工具或附加费用）的可保证上界**；拿不到这个上界时不要运行。代理无法撤回上游已经收取的费用；供应商报告超出预留额时会立刻停止并披露已知费用。`budget` 是代理侧账本，不以本地估算费用替代上游实报；和运行日志对账结果分别核验。
 
 子进程只收到本地代理配置及隔离的 `HOME`，不继承父进程的供应商凭据。**这不是文件系统或网络沙箱**：只运行受信任的 argv、工作区和运行时配置，确保命令及 Agent 可用工具没有宿主机凭据或其他模型出口。若要执行不可信命令，必须另行限制它能访问的文件和网络，只允许模型请求走此代理。

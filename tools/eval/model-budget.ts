@@ -52,13 +52,26 @@ export class ModelBudget {
     return record;
   }
 
+  observeExcess(record: ModelBudget['calls'][number], cost: number) {
+    // Keep the highest excess even if the response later fails or reports a lower amount.
+    if (cost <= (record.cost_usd ?? record.reserved_usd)) return false;
+    this.#committed += usdUnits(cost) - usdUnits(record.cost_usd ?? record.reserved_usd);
+    record.cost_usd = cost;
+    this.stopReason = 'provider_exceeded_reservation';
+    return true;
+  }
+
   settle(record: ModelBudget['calls'][number], cost?: number) {
-    if (cost !== undefined && cost >= 0) {
-      record.status = 'settled';
+    if (cost === undefined) {
+      record.status = 'unsettled'; // Do not release a reservation without confirmed cost.
+      return;
+    }
+    this.observeExcess(record, cost);
+    if (record.cost_usd === undefined) {
       record.cost_usd = cost;
       this.#committed += usdUnits(cost) - this.#reserveUnits;
-      if (cost > record.reserved_usd) this.stopReason = 'provider_exceeded_reservation';
-    } else record.status = 'unsettled'; // Do not release a reservation without confirmed cost.
+    }
+    record.status = 'settled';
   }
 
   async call(id: string, send: () => Promise<Row>) {
@@ -71,7 +84,7 @@ export class ModelBudget {
     } catch (err) {
       record.status = 'unsettled';
       record.error = String(err);
-      this.stopReason = 'request_failed';
+      this.stopReason ??= 'request_failed';
       return { error: record.error };
     }
   }
@@ -86,7 +99,7 @@ export class ModelBudget {
 }
 
 function responseCost(response: Row) {
-  for (const data of [response, obj(response.response), obj(response.message)]) {
+  for (const data of [response, obj(response.response), obj(response.message), obj(response.error)]) {
     const usage = obj(data.usage);
     const cost = num(usage.cost_usd ?? obj(usage.cost).total ?? usage.cost ?? data.cost_usd);
     if (cost !== undefined && cost >= 0) return cost;
@@ -104,6 +117,65 @@ const apiRoutes = {
 } as const;
 
 type ModelApi = keyof typeof apiRoutes;
+
+async function forwardEvents(body: ReadableStream<Uint8Array>, api: ModelApi, res: ServerResponse,
+    signal: AbortSignal, observe: (cost: number) => void) {
+  const decoder = new TextDecoder();
+  let partial = '', skipLF = false, event = '', pending = false;
+  let data: string[] = [];
+  let completed = false, failed = false;
+  let cost: number | undefined;
+  const parse = (text: string) => {
+    if (!text) return;
+    // A CR ends the line immediately; an LF in the next chunk may only finish CRLF.
+    const input = partial + (skipLF && text.startsWith('\n') ? text.slice(1) : text);
+    skipLF = text.endsWith('\r');
+    let offset = 0;
+    for (const match of input.matchAll(/\r\n?|\n/g)) {
+      const line = input.slice(offset, match.index);
+      offset = match.index + match[0].length;
+      if (!line) {
+        const payload = data.join('\n');
+        let row: Row = {};
+        if (payload && payload !== '[DONE]') {
+          try { row = obj(JSON.parse(payload)); } catch { /* not a JSON event */ }
+        }
+        const observed = responseCost(row);
+        if (observed !== undefined) { cost = observed; observe(observed); }
+        const is = (type: string) => event === type || row.type === type;
+        failed ||= is('error') || row.error != null || (api === 'openai-responses' &&
+          (is('response.failed') || is('response.incomplete')));
+        if (api === 'openai-completions') {
+          completed ||= payload === '[DONE]' || rows(row.choices).some(choice =>
+            typeof choice.finish_reason === 'string' && choice.finish_reason.length > 0);
+        } else {
+          completed ||= !!payload && is(api === 'openai-responses' ? 'response.completed' : 'message_stop');
+        }
+        data = [];
+        event = '';
+        pending = false;
+      } else if (!line.startsWith(':')) {
+        pending = true;
+        if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+        else if (line.startsWith('event:')) event = line.slice(6).replace(/^ /, '');
+      }
+    }
+    partial = input.slice(offset);
+  };
+  const reader = body.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parse(decoder.decode(value, { stream: true }));
+      if (!res.write(value)) await once(res, 'drain', { signal });
+    }
+    parse(decoder.decode());
+  } finally {
+    reader.releaseLock();
+  }
+  return { cost, complete: completed && !failed && !pending && !partial };
+}
 
 export class BudgetProxy {
   readonly #budget: ModelBudget;
@@ -139,6 +211,7 @@ export class BudgetProxy {
       const models = rows(config.models).map(model => ({ id: required(model.id, 'model.id'), name: model.name ?? model.id,
         reasoning: model.reasoning === true, input: ['text'], contextWindow: nonnegative(model.contextWindow, 'model.contextWindow', true),
         maxTokens: nonnegative(model.maxTokens, 'model.maxTokens', true),
+        ...(model.cost === undefined ? {} : { cost: model.cost }),
       }));
       if (!models.length || new Set(models.map(model => model.id)).size !== models.length || models.some(m => !m.contextWindow || !m.maxTokens)) {
         throw Error(`Expected unique models with positive contextWindow and maxTokens for ${id}`);
@@ -193,7 +266,7 @@ export class BudgetProxy {
     const provider = match && this.#providers.get(match[1]);
     if (req.method !== 'POST' || !provider || match[2] !== apiRoutes[provider.api]) return reject(404);
     const cancel = new AbortController();
-    res.once('close', () => cancel.abort());
+    res.once('close', () => { if (!res.writableEnded) cancel.abort(); });
     let payload: Row;
     try {
       const chunks: Buffer[] = [];
@@ -214,6 +287,9 @@ export class BudgetProxy {
       this.#stop.abort(this.stopReason);
       return;
     }
+    const observe = (cost: number) => {
+      if (this.#budget.observeExcess(record, cost)) this.#stop.abort(this.stopReason);
+    };
     try {
       const headers: Record<string, string> = { 'content-type': 'application/json' };
       if (provider.api === 'anthropic-messages') {
@@ -225,44 +301,26 @@ export class BudgetProxy {
       const upstream = await fetch(provider.endpoint, { method: 'POST', headers, body: JSON.stringify(payload),
         redirect: 'error', signal: cancel.signal });
       const type = upstream.headers.get('content-type') ?? 'application/octet-stream';
+      if (!upstream.ok) record.error = `upstream returned HTTP ${upstream.status}`;
       res.writeHead(upstream.status, { 'content-type': type });
-      let cost: number | undefined;
+      const settle = (cost?: number) => this.#budget.settle(record,
+        upstream.ok && !cancel.signal.aborted && !res.destroyed ? cost : undefined);
       if (type.toLowerCase().startsWith('text/event-stream') && upstream.body) {
-        const reader = upstream.body.getReader();
-        const decoder = new TextDecoder();
-        let buffer = '';
-        let data: string[] = [];
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          buffer += decoder.decode(value, { stream: true });
-          let newline: number;
-          while ((newline = buffer.indexOf('\n')) !== -1) {
-            const line = buffer.slice(0, newline).replace(/\r$/, '');
-            buffer = buffer.slice(newline + 1);
-            if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
-            else if (!line && data.length) {
-              try { cost = responseCost(obj(JSON.parse(data.join('\n')))) ?? cost; } catch { /* e.g. [DONE] */ }
-              data = [];
-            }
-          }
-          if (!res.write(value)) await once(res, 'drain', { signal: cancel.signal });
-        }
-        if (cancel.signal.aborted || res.destroyed) cost = undefined;
-        this.#budget.settle(record, cost);
+        const { cost, complete } = await forwardEvents(upstream.body, provider.api, res, cancel.signal, observe);
+        if (!complete) record.error ??= 'upstream event stream did not complete normally';
+        settle(complete ? cost : undefined);
         res.end();
       } else {
         const bytes = Buffer.from(await upstream.arrayBuffer());
-        if (!cancel.signal.aborted && !res.destroyed) {
-          try { cost = responseCost(obj(JSON.parse(bytes.toString()))); } catch { /* no explicit cost */ }
-        }
-        this.#budget.settle(record, cost);
+        let cost: number | undefined;
+        try { cost = responseCost(obj(JSON.parse(bytes.toString()))); } catch { /* no explicit cost */ }
+        if (cost !== undefined) observe(cost);
+        settle(cost);
         res.end(bytes);
       }
-      if (this.stopReason === 'provider_exceeded_reservation') this.#stop.abort(this.stopReason);
     } catch (error) {
       if (record.status === 'in_flight') this.#budget.settle(record);
-      if (!cancel.signal.aborted) record.error = 'upstream request or response failed';
+      if (!cancel.signal.aborted) record.error ??= 'upstream request or response failed';
       throw error;
     }
   }

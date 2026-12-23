@@ -12,7 +12,7 @@ import type { Row } from './common.ts';
 
 const statuses = ['passed', 'failed', 'timeout', 'cancelled', 'interrupted'] as const;
 type Status = typeof statuses[number];
-interface Run { status: Status; wall_s: number; run_dir?: string; detail?: string }
+interface Run { status: Status; wall_s: number; run_dir?: string; detail?: string; uses_unpriced_proxy_models?: true }
 interface Pair { task_id: string; family: string; weight: number; timeout_s: number; repeat: number; order: 'AB' | 'BA'; control: Run; treatment: Run }
 
 function argv(args: unknown): string[] {
@@ -98,6 +98,8 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
   try {
     await proxy?.start();
     const local = proxy?.configure();
+    const hasUnpricedModels = local && Object.values(local.models.providers).some(provider =>
+      provider.models.some(model => model.cost === undefined));
     const ascoutModels = new Map<Row, string[]>();
     if (local) {
       const models = Object.entries(local.models.providers).flatMap(([provider, entry]) => entry.models.map(model => `${provider}/${model.id}`));
@@ -138,8 +140,9 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
           await mkdir(path.join(dir, 'run'));
         }
         const run = async (arm: Row, dir: string): Promise<Run> => {
-          if (prepared !== 'passed') return { status: 'interrupted', wall_s: 0, detail: `prepare: ${prepared}` };
-          if (interrupted || proxy?.signal.aborted) return { status: 'interrupted', wall_s: 0, detail: proxy?.stopReason ?? 'pair interrupted' };
+          const pricing = hasUnpricedModels && live(arm) ? { uses_unpriced_proxy_models: true as const } : {};
+          if (prepared !== 'passed') return { ...pricing, status: 'interrupted', wall_s: 0, detail: `prepare: ${prepared}` };
+          if (interrupted || proxy?.signal.aborted) return { ...pricing, status: 'interrupted', wall_s: 0, detail: proxy?.stopReason ?? 'pair interrupted' };
           const cwd = path.join(dir, 'workspace'), run_dir = path.join(dir, 'run');
           const start = process.hrtime.bigint();
           let status: Status;
@@ -193,7 +196,7 @@ export async function runSuite(input: unknown, flags: Row, base = process.cwd())
           try { if ((await stat(path.join(run_dir, 'events.jsonl'))).isFile()) ledger = run_dir; } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
           }
-          return { status, wall_s, run_dir: ledger, detail: proxy?.stopReason ?? (verifier === undefined ? undefined : `verifier: ${verifier}`) };
+          return { ...pricing, status, wall_s, run_dir: ledger, detail: proxy?.stopReason ?? (verifier === undefined ? undefined : `verifier: ${verifier}`) };
         };
         order = repeat % 2 === 0 ? (rng() < 0.5 ? 'AB' : 'BA') : (order === 'AB' ? 'BA' : 'AB');
         const results = order === 'AB' ? { control: await run(control, armDirs.control), treatment: await run(treatment, armDirs.treatment) } :
@@ -213,7 +216,8 @@ function parseRun(raw: unknown): Run {
   const row = obj(raw);
   const status = row.status as Status;
   if (!statuses.includes(status)) throw Error('Invalid result status');
-  return { status, wall_s: nonnegative(row.wall_s, 'wall_s'), run_dir: str(row.run_dir), detail: str(row.detail) };
+  return { status, wall_s: nonnegative(row.wall_s, 'wall_s'), run_dir: str(row.run_dir), detail: str(row.detail),
+    ...(row.uses_unpriced_proxy_models === true ? { uses_unpriced_proxy_models: true } : {}) };
 }
 function penalized(groups: Pair[][], arm: 'control' | 'treatment') {
   let sum = 0, weight = 0;
@@ -241,23 +245,27 @@ export function reportResults(input: unknown, bootstrap = 10_000, seed = 1, base
   const stats = (arm: 'control' | 'treatment') => {
     const durations = pairs.filter(p => p[arm].status === 'passed').map(p => p[arm].wall_s);
     const bill = emptyBill(), unobserved: { task_id: string; repeat: number }[] = [], runs = [];
+    const usesUnpricedModels = all.some(pair => pair[arm].uses_unpriced_proxy_models);
     for (const pair of all) {
-      const dir = pair[arm].run_dir;
+      const { run_dir: dir, uses_unpriced_proxy_models } = pair[arm];
       const ledger = dir && path.resolve(base, dir);
       if (!ledger || !existsSync(path.join(ledger, 'events.jsonl'))) {
         unobserved.push({ task_id: pair.task_id, repeat: pair.repeat });
         continue;
       }
       const report = reconcile(ledger);
+      if (uses_unpriced_proxy_models) report.bill.cost_complete = false;
       addBill(bill, report.bill);
       if (!report.bill.calls) unobserved.push({ task_id: pair.task_id, repeat: pair.repeat });
-      runs.push({ task_id: pair.task_id, repeat: pair.repeat, excluded_from_timing: excludedSet.has(pair), bill: report.bill });
+      runs.push({ task_id: pair.task_id, repeat: pair.repeat, excluded_from_timing: excludedSet.has(pair),
+        bill: { ...report.bill, ...(uses_unpriced_proxy_models ? { uses_unpriced_proxy_models } : {}) } });
     }
     if (unobserved.length || !bill.calls) bill.cost_complete = false;
     return { pass_rate: pairs.length ? durations.length / pairs.length : null,
       successful_wall_s: { count: durations.length, mean: durations.length ? durations.reduce((a, b) => a + b, 0) / durations.length : null,
         min: durations.length ? Math.min(...durations) : null, max: durations.length ? Math.max(...durations) : null },
-      weighted_mean_penalized_s: penalized([pairs], arm), bill: { ...bill, unobserved_runs: unobserved, runs } };
+      weighted_mean_penalized_s: penalized([pairs], arm), bill: { ...bill, unobserved_runs: unobserved, runs,
+        ...(usesUnpricedModels ? { uses_unpriced_proxy_models: true as const } : {}) } };
   };
   const control = stats('control'), treatment = stats('treatment');
   const families = new Map<string, Pair[]>();

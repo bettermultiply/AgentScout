@@ -340,6 +340,150 @@ test('budget proxy keeps reservations for missing and cancelled costs and does n
   assert.ok(report.calls.every(call => call.status === 'unsettled' && call.cost_usd === undefined));
 });
 
+for (const [label, status, type, body] of [
+  ['SSE error after completion', 200, 'text/event-stream', 'data: {"usage":{"cost_usd":0}}\n\ndata: [DONE]\n\nevent: error\ndata: {}\n\n'],
+  ['SSE premature EOF', 200, 'text/event-stream', 'data: {"usage":{"cost_usd":0}}\n\n'],
+  ['HTTP failure', 500, 'application/json', '{"usage":{"cost_usd":0}}'],
+] as const) {
+  test(`budget proxy retains the reservation on ${label}`, async t => {
+    const url = await upstream(t, (_, res) => res.writeHead(status, { 'content-type': type }).end(body));
+    const { proxy, send } = await proxyFixture(t, url, { 'max-cost-usd': 0.125 });
+    const response = await send(true);
+    assert.equal(response.status, status);
+    assert.equal(await response.text(), body);
+    assert.equal((await send()).status, 429);
+    const report = proxy.report();
+    assert.equal(report.calls[0].status, 'unsettled');
+    assert.equal(report.calls[0].cost_usd, undefined);
+    assert.equal(report.cost_complete, false);
+    if (status !== 200) assert.match(report.calls[0].error!, /500/);
+  });
+}
+
+test('budget proxy passes through a failed HTTP body while stopping for explicit overspend', async t => {
+  const body = '{"error":{"usage":{"cost_usd":0.25}}}';
+  const url = await upstream(t, (_, res) => res.writeHead(500, { 'content-type': 'application/json' }).end(body));
+  const { proxy, send } = await proxyFixture(t, url);
+  const response = await send();
+  assert.equal(response.status, 500);
+  assert.equal(await response.text(), body);
+  assert.equal(proxy.signal.reason, 'provider_exceeded_reservation');
+  assert.equal((await send()).status, 429);
+  const report = proxy.report();
+  assert.equal(report.known_cost_usd, 0.25);
+  assert.equal(report.calls[0].status, 'unsettled');
+  assert.equal(report.cost_complete, false);
+});
+
+for (const [api, route, terminal] of [
+  ['openai-responses', '/responses', 'data: {"type":"response.completed"}\n\n'],
+  ['anthropic-messages', '/v1/messages', 'event: message_stop\ndata: {}\n\n'],
+]) {
+  test(`budget proxy requires the completion event for ${api}`, async t => {
+    let received = 0;
+    const url = await upstream(t, (_, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"usage":{"cost_usd":0}}\n\n' + (received++ ? terminal : 'data: [DONE]\n\n'));
+    });
+    const config = providers(url);
+    const proxy = new BudgetProxy(approved, { local: { ...config.local, api, base_url: url } });
+    await proxy.start();
+    t.after(() => proxy.close());
+    const { baseUrl, apiKey } = proxy.configure().models.providers.local;
+    for (const status of ['unsettled', 'settled']) {
+      const response = await fetch(baseUrl + route, { method: 'POST',
+        headers: { authorization: `Bearer ${apiKey}` }, body: '{"model":"fixture","stream":true}' });
+      assert.equal(response.status, 200);
+      await response.text();
+      assert.equal(proxy.report().calls.at(-1)?.status, status);
+    }
+  });
+}
+
+test('budget proxy preserves overspend evidence when an open stream disconnects', { timeout: 5000 }, async t => {
+  const { promise: disconnected, resolve } = Promise.withResolvers<void>();
+  const url = await upstream(t, (_, res) => {
+    res.once('close', resolve);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"usage":{"cost_usd":0.25}}\n\n');
+  });
+  const { proxy, send } = await proxyFixture(t, url);
+  const abort = new AbortController();
+  const reader = (await send(true, abort.signal)).body!.getReader();
+  await reader.read();
+  const stopped = proxy.signal.aborted;
+  const blocked = stopped ? (await send()).status : undefined;
+  abort.abort();
+  await disconnected;
+  await proxy.close();
+  assert.ok(stopped);
+  assert.equal(blocked, 429);
+  const report = proxy.report();
+  assert.equal(report.forwarded_calls, 1);
+  assert.equal(report.stop_reason, 'provider_exceeded_reservation');
+  assert.equal(report.calls[0].status, 'unsettled');
+  assert.equal(report.known_cost_usd, 0.25);
+});
+
+for (const incomplete of [false, true]) {
+  test(`budget proxy parses UTF-8 SSE with mixed line endings (incomplete=${incomplete})`, async t => {
+    const body = 'data: {"text":"中文",\r\ndata: "usage":{"cost_usd":0}}\r\n\r\n' +
+      'data: {"choices":[{"finish_reason":"stop"}]}\r\r' + (incomplete ? 'event: message\r' : '');
+    const url = await upstream(t, async (_, res) => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const byte of Buffer.from(body)) {
+        res.write(Buffer.from([byte]));
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
+      res.end();
+    });
+    const { proxy, send } = await proxyFixture(t, url);
+    assert.equal(await (await send(true)).text(), body);
+    assert.equal(proxy.report().calls[0].status, incomplete ? 'unsettled' : 'settled');
+    assert.equal(proxy.report().cost_complete, !incomplete);
+  });
+}
+
+for (const pricing of [undefined, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }]) {
+  test(`live E2E distinguishes missing pricing from a known $0 price (priced=${!!pricing})`, async t => {
+    const { dir } = fixture(t);
+    const url = await upstream(t, (_, res) => res.end('{"usage":{"cost_usd":0}}'));
+    const config = providers(url);
+    const events = [authority, request('r1', 'm1', 'fixture'), { message: 'usage', branch_id: 'main',
+      request_id: 'r1', action_id: 'm1', usage: { input: 1, cost: { total: 0 } } }];
+    const child = `
+      const assert = require('node:assert/strict'), fs = require('node:fs');
+      const { ASCOUT_EVAL_MODELS, ASCOUT_EVAL_RUN_DIR } = process.env;
+      const provider = JSON.parse(fs.readFileSync(ASCOUT_EVAL_MODELS)).providers.local;
+      assert.deepEqual(provider.models[0].cost, ${JSON.stringify(pricing)});
+      (async () => {
+        const response = await fetch(provider.baseUrl + '/chat/completions', { method: 'POST',
+          headers: { authorization: 'Bearer ' + provider.apiKey }, body: '{"model":"fixture"}' });
+        assert.equal(response.status, 200);
+        await response.json();
+        fs.writeFileSync(ASCOUT_EVAL_RUN_DIR + '/events.jsonl', ${JSON.stringify(events.map(event => JSON.stringify(event)).join('\n'))});
+      })().catch(error => { console.error(error); process.exit(1); });`;
+    const data = await runSuite({ comparison: 'ablation',
+      live_providers: { local: { ...config.local, models: [{ ...config.local.models[0], cost: pricing }] } },
+      control: { name: 'control', driver: 'ascout', argv: [process.execPath, '-e', child, '--'] },
+      treatment: { name: 'treatment', driver: 'mock', mock: { events } },
+      tasks: [{ task_id: 'pricing', family: 'fixture', weight: 1, timeout_s: 4, prompt: 'fixture',
+        workspace: { template: dir }, verifier: [process.execPath, '-e', '0'] }],
+    }, approved);
+    const pair = data.pairs[0];
+    t.after(() => rmSync(path.resolve(pair.treatment.run_dir!, '../../..'), { recursive: true, force: true }));
+    assert.equal(pair.control.status, 'passed');
+    assert.equal(pair.control.uses_unpriced_proxy_models, pricing ? undefined : true);
+    const report = reportResults(JSON.parse(JSON.stringify(data)));
+    assert.equal(report.control.bill.uses_unpriced_proxy_models, pricing ? undefined : true);
+    assert.equal(report.control.bill.known_cost_usd, 0);
+    assert.equal(report.control.bill.cost_complete, !!pricing);
+    assert.equal(report.control.bill.runs[0].bill.cost_complete, !!pricing);
+    assert.equal(report.treatment.bill.cost_complete, true);
+    assert.equal(data.budget?.cost_complete, true); // The upstream explicitly confirmed $0.
+  });
+}
+
 test('live E2E isolates credentials, preserves AB/BA and stops whole suite at the shared cap', async t => {
   const { dir } = fixture(t);
   const keyEnv = 'EVAL_TEST_UPSTREAM_KEY';
