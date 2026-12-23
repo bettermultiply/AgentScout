@@ -50,6 +50,37 @@ node tools/eval/paired-e2e.ts report results.json --seed 17 --bootstrap 10000
 }
 ```
 
-也可选 `serial_vs_candidate` 或 `ablation`。准备命令 `workspace.prepare` 一次性生成起点，再复制给两臂；验收命令应在套件或工作区之外维护，不要让受测命令修改验收脚本。验收用独立退出码，不读取模型自报结论。`command` 或 `ascout` 接受受信任的离线 argv（显式设 `offline: true`）；从 `ASCOUT_EVAL_PROMPT` 取任务，把运行日志写到 `ASCOUT_EVAL_RUN_DIR`。临时工作区不共享，但这不是隔离不可信命令的安全沙箱。**目前命令驱动没有一个覆盖全部模型请求的硬预算边界，不能启动真实模型实验；加授权参数也不会放行。**
+也可选 `serial_vs_candidate` 或 `ablation`。准备命令 `workspace.prepare` 一次性生成起点，再复制给两臂；验收命令应在套件或工作区之外维护，不要让受测命令修改验收脚本。验收用独立退出码，不读取模型自报结论。`command` 或 `ascout` 从 `ASCOUT_EVAL_PROMPT` 取任务，把 `events.jsonl` 写到 `ASCOUT_EVAL_RUN_DIR`。离线命令设 `offline: true`；它们和 `mock` 都不需要真实模型审批。
+
+### 受控真实模型运行
+
+省略 `offline: true` 的命令臂必须显式审批，并在套件里授权上游。在父进程中设置 `api_key_env` 指定的凭据变量，不把真实 key 写入套件。示例中的金额仅用于展示命令语法，不能当作实际供应商报价：
+
+```sh
+node tools/eval/paired-e2e.ts run suite.json --out results.json \
+  --allow-live-model --max-calls 8 --max-cost-usd 1 \
+  --reserve-cost-usd 0.10 --approval-note '批准本次两臂对比'
+```
+
+在 `suite.json` 顶层加入类似配置，替换上游地址、模型及其能力参数：
+
+```json
+{
+  "live_providers": {
+    "eval-openai": {
+      "api": "openai-completions",
+      "base_url": "https://api.openai.com/v1",
+      "api_key_env": "EVAL_MODEL_API_KEY",
+      "models": [{"id":"YOUR_MODEL","contextWindow":8192,"maxTokens":1024}]
+    }
+  }
+}
+```
+
+还支持 `openai-responses` 和 `anthropic-messages`（Anthropic 的 `base_url` 不含 `/v1`）。真实上游必须用 HTTPS；`127.0.0.1` 可用于不带凭据的假服务。`command` 可从 `ASCOUT_EVAL_MODELS` 读取模型配置，或使用 `ASCOUT_EVAL_PROXY_URL`（在其后加 `/提供商ID`）与 `ASCOUT_EVAL_PROXY_TOKEN`。标准 SDK 的 `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` 默认指向各自第一个获授权的提供商，API key 是本次本地代理 token。`ascout` 会在 argv 末尾附加 `--models` 与代理配置文件路径；用 `--model 提供商ID/模型ID` 明确选择授权模型（否则用第一个）。若用启动脚本驱动 AScout，需转发附加的参数，并由脚本提交任务和保存账本。
+
+代理对整场 AB/BA 共用一份账本，只转发获授权模型的推理请求，不跟随重定向。每次转发前先预留一次调用和 `--reserve-cost-usd`；无法预留时返回 429、中止在途受测命令并停止后续配对。没报明确费用、响应未完成或分支取消，不退回预留额。**预留额必须是上游对该配置下每笔请求（包括工具或附加费用）的可保证上界**；拿不到这个上界时不要运行。代理无法撤回上游已经收取的费用；供应商报告超出预留额时会立刻停止并披露已知费用。`budget` 是代理侧账本，不以本地估算费用替代上游实报；和运行日志对账结果分别核验。
+
+子进程只收到本地代理配置及隔离的 `HOME`，不继承父进程的供应商凭据。**这不是文件系统或网络沙箱**：只运行受信任的 argv、工作区和运行时配置，确保命令及 Agent 可用工具没有宿主机凭据或其他模型出口。若要执行不可信命令，必须另行限制它能访问的文件和网络，只允许模型请求走此代理。
 
 运行结果保留临时目录中的账单证据。保留这些目录才能复算报告；没有账单的运行单列，不视作零。报告并列展示通过率、成功用时、超时惩罚用时与账单，并披露整对排除；`--bootstrap 0` 关闭重抽样。实验没有内置通过门槛。

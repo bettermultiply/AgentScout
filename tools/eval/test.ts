@@ -1,9 +1,14 @@
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { RequestListener } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { reconcile } from './reconcile.ts';
+import { BudgetProxy } from './model-budget.ts';
 import { pairedStep } from './paired-step.ts';
 import { reportResults, runSuite } from './paired-e2e.ts';
 import type { Row } from './common.ts';
@@ -231,4 +236,190 @@ test('E2E builds identical independent workspaces, respects verifier and reconci
   assert.equal(report.control.bill.cache_read_tokens, 20);
   assert.equal(report.treatment.bill.known_cost_usd, 0.08);
   assert.equal(report.control.bill.cost_complete, true);
+});
+
+const approved = { 'allow-live-model': true, 'max-calls': 8, 'max-cost-usd': 1,
+  'reserve-cost-usd': 0.125, 'approval-note': 'local fixture only' };
+const providers = (url: string, api_key_env?: string) => ({ local: { api: 'openai-completions', base_url: `${url}/v1`, api_key_env,
+  models: [{ id: 'fixture', contextWindow: 4096, maxTokens: 256 }] } });
+
+async function upstream(t: { after: (fn: () => void) => void }, handler: RequestListener) {
+  const server = createServer(handler);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); server.closeAllConnections(); });
+  return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+}
+
+async function proxyFixture(t: { after: (fn: () => Promise<void>) => void }, url: string, flags: Row = {}) {
+  const proxy = new BudgetProxy({ ...approved, ...flags }, providers(url));
+  await proxy.start();
+  t.after(() => proxy.close());
+  const { env } = proxy.configure();
+  const send = (stream = false, signal?: AbortSignal) => fetch(`${env.OPENAI_BASE_URL}/chat/completions`, {
+    method: 'POST', headers: { authorization: `Bearer ${env.OPENAI_API_KEY}` }, body: JSON.stringify({ model: 'fixture', stream }), signal,
+  });
+  return { proxy, send, env };
+}
+
+test('budget proxy forwards JSON and streams complete SSE before settling', async t => {
+  let tail: (() => void) | undefined;
+  let received = 0;
+  const url = await upstream(t, async (req, res) => {
+    assert.equal(req.url, '/v1/chat/completions');
+    assert.equal(req.headers.authorization, undefined);
+    received++;
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const payload = JSON.parse(Buffer.concat(chunks).toString());
+    if (!payload.stream) return res.writeHead(200, { 'content-type': 'application/json' }).end('{"usage":{"cost_usd":0.0625}}');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"delta":"hi"}\r\n\r\n');
+    tail = () => { res.write('data: {"usage":{"cost":'); res.end('{"total":0.125}}}\n\ndata: [DONE]\n\n'); };
+  });
+  const { proxy, send, env } = await proxyFixture(t, url);
+  assert.equal((await fetch(`${env.OPENAI_BASE_URL}/chat/completions`, { method: 'POST' })).status, 401);
+  assert.equal((await fetch(`${env.OPENAI_BASE_URL}/chat/completions`, { method: 'POST',
+    headers: { authorization: `Bearer ${env.OPENAI_API_KEY}` }, body: '{"model":"other"}' })).status, 403);
+  assert.deepEqual(await (await send()).json(), { usage: { cost_usd: 0.0625 } });
+  const reader = (await send(true)).body!.getReader();
+  assert.match(Buffer.from((await reader.read()).value!).toString(), /delta/);
+  assert.equal(proxy.report().calls[1].status, 'in_flight');
+  tail!();
+  let rest = '';
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    rest += Buffer.from(value).toString();
+  }
+  assert.equal(rest, 'data: {"usage":{"cost":{"total":0.125}}}\n\ndata: [DONE]\n\n');
+  assert.equal(received, 2);
+  assert.equal(proxy.report().settled_calls, 2);
+  assert.equal(proxy.report().known_cost_usd, 0.1875);
+});
+
+for (const [cap, flags] of [['max_calls', { 'max-calls': 2 }], ['max_cost_usd', { 'max-cost-usd': 0.25 }]] as const) {
+  test(`budget proxy rejects five concurrent requests above ${cap} before forwarding`, async t => {
+    let received = 0;
+    const url = await upstream(t, (_, res) => { received++; res.end('{}'); });
+    const { proxy, send } = await proxyFixture(t, url, flags);
+    const statuses = await Promise.all(Array.from({ length: 5 }, async () => (await send()).status));
+    assert.equal(received, 2);
+    assert.equal(statuses.filter(status => status === 429).length, 3);
+    assert.equal(proxy.report().stop_reason, cap);
+    assert.ok(proxy.signal.aborted);
+  });
+}
+
+test('budget proxy keeps reservations for missing and cancelled costs and does not follow redirects', async t => {
+  const { promise: disconnected, resolve } = Promise.withResolvers<void>();
+  let received = 0;
+  const url = await upstream(t, (_, res) => {
+    switch (++received) {
+      case 1: res.end('{}'); break;
+      case 2: res.writeHead(307, { location: '/should-not-be-called' }).end(); break;
+      case 3: res.once('close', resolve); res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"usage":{"cost_usd":0}}\n\n'); break;
+      default: res.end();
+    }
+  });
+  const { proxy, send } = await proxyFixture(t, url, { 'max-cost-usd': 0.375 });
+  await (await send()).text();
+  assert.equal((await send()).status, 502);
+  const abort = new AbortController();
+  const reader = (await send(true, abort.signal)).body!.getReader();
+  await reader.read();
+  abort.abort();
+  await disconnected;
+  assert.equal((await send()).status, 429);
+  await proxy.close();
+  const report = proxy.report();
+  assert.equal(received, 3);
+  assert.equal(report.missing_cost_calls, 3);
+  assert.equal(report.cost_complete, false);
+  assert.ok(report.calls.every(call => call.status === 'unsettled' && call.cost_usd === undefined));
+});
+
+test('live E2E isolates credentials, preserves AB/BA and stops whole suite at the shared cap', async t => {
+  const { dir } = fixture(t);
+  const keyEnv = 'EVAL_TEST_UPSTREAM_KEY';
+  const secret = 'parent-only-test-key';
+  process.env[keyEnv] = secret;
+  t.after(() => delete process.env[keyEnv]);
+  let received = 0;
+  let responseCost = 0.0625;
+  const url = await upstream(t, (req, res) => {
+    assert.equal(req.headers.authorization, `Bearer ${secret}`);
+    received++;
+    res.end(JSON.stringify({ usage: { cost_usd: responseCost } }));
+  });
+  const child = `
+    const assert = require('node:assert/strict'), fs = require('node:fs'), path = require('node:path');
+    const env = process.env;
+    assert.equal(env.${keyEnv}, undefined);
+    assert.equal(fs.existsSync(path.join(env.HOME, '.pi/agent/auth.json')), false);
+    const model = JSON.parse(fs.readFileSync(env.ASCOUT_EVAL_MODELS)).providers.local;
+    assert.equal(model.baseUrl, env.ASCOUT_EVAL_PROXY_URL + '/local');
+    assert.equal(model.apiKey, env.ASCOUT_EVAL_PROXY_TOKEN);
+    const args = process.argv.slice(1);
+    if (args.length) {
+      assert.deepEqual(args, ['--model', 'local/fixture', '--models', env.ASCOUT_EVAL_MODELS]);
+      assert.equal(env.OPENAI_API_KEY, undefined);
+      assert.equal(env.OPENAI_BASE_URL, undefined);
+    } else {
+      assert.equal(model.apiKey, env.OPENAI_API_KEY);
+      assert.equal(model.baseUrl, env.OPENAI_BASE_URL);
+    }
+    assert.ok(model.apiKey.length >= 32);
+    fs.writeFileSync(path.join(env.ASCOUT_EVAL_RUN_DIR, 'events.jsonl'), '');
+    (async () => {
+      const response = await fetch(model.baseUrl + '/chat/completions', { method: 'POST',
+        headers: { authorization: 'Bearer ' + model.apiKey }, body: JSON.stringify({ model: 'fixture' }) });
+      assert.equal(response.status, 200);
+      await response.json();
+      fs.writeFileSync('answer', 'ok');
+    })().catch(() => process.exit(1));`;
+  const arm = { driver: 'command', argv: [process.execPath, '-e', child] };
+  const suite = { comparison: 'ablation', live_providers: providers(url, keyEnv), repeats: 2,
+    control: { ...arm, name: 'control' }, treatment: { driver: 'ascout', name: 'treatment', argv: [...arm.argv, '--'] },
+    tasks: [{ task_id: 'live', family: 'fixture', weight: 1, timeout_s: 4, prompt: 'Write the answer', workspace: { template: dir },
+      verifier: ['grep', '-qx', 'ok', 'answer'] }] };
+  for (const flag of Object.keys(approved)) {
+    const flags: Row = { ...approved };
+    delete flags[flag];
+    await assert.rejects(runSuite(suite, flags), /require --allow-live-model/);
+  }
+  await assert.rejects(runSuite(suite, { ...approved, 'reserve-cost-usd': '0' }), /positive --reserve-cost-usd/);
+  await assert.rejects(runSuite({ ...suite, live_providers: undefined }, approved), /live_providers/);
+  assert.equal(received, 0);
+  const successful = await runSuite(suite, approved);
+  assert.equal(received, 4);
+  assert.notEqual(successful.pairs[0].order, successful.pairs[1].order);
+  assert.ok(successful.pairs.every(pair => pair.control.status === 'passed' && pair.treatment.status === 'passed'));
+  const forget = (result: typeof successful) => {
+    const run = result.pairs.flatMap(pair => [pair.control.run_dir, pair.treatment.run_dir]).find(Boolean);
+    if (run) t.after(() => rmSync(path.resolve(run, '../../..'), { recursive: true, force: true }));
+  };
+  forget(successful);
+  assert.equal(successful.budget?.approval_note, approved['approval-note']);
+  assert.equal(successful.budget?.known_cost_usd, 0.25);
+  assert.equal(successful.budget?.settled_calls, 4);
+  assert.deepEqual(reportResults(successful).budget, successful.budget);
+  const capped = await runSuite({ ...suite, repeats: 4 }, { ...approved, 'max-calls': 1 });
+  forget(capped);
+  assert.equal(received, 5);
+  assert.equal(capped.pairs.length, 1);
+  assert.ok(capped.interrupted);
+  assert.deepEqual([capped.pairs[0].control.status, capped.pairs[0].treatment.status].sort(), ['interrupted', 'passed']);
+  assert.equal(capped.budget?.stop_reason, 'max_calls');
+  assert.equal(capped.budget?.blocked_calls, 1);
+  responseCost = 0.25;
+  const overspent = await runSuite(suite, approved);
+  forget(overspent);
+  assert.equal(received, 6);
+  assert.equal(overspent.pairs.length, 1);
+  assert.equal(overspent.pairs[0].control.status, 'interrupted');
+  assert.equal(overspent.pairs[0].treatment.status, 'interrupted');
+  assert.equal(overspent.budget?.stop_reason, 'provider_exceeded_reservation');
+  assert.equal(overspent.budget?.known_cost_usd, 0.25);
 });
