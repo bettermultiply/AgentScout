@@ -187,7 +187,7 @@ impl Decision {
         Self::Dispose,
     ];
 
-    pub(super) fn route(self, rule_name: Option<&str>) -> String {
+    pub(crate) fn route(self, rule_name: Option<&str>) -> String {
         match rule_name {
             Some(name) => format!("{name}/{}", self.as_str()),
             None => self.as_str().into(),

@@ -68,12 +68,17 @@ log_path = "~/.local/share/ascout/ascout.log"
   ```
   如果使用一键安装，把命令中的路径换成 `/usr/local/bin/ascout-runtime-adapter`。
 - **连接远程或自定义 Runtime**：通过 `--runtime-endpoint <addr>`、`ASCOUT_RUNTIME_ENDPOINT` 或 `config.toml` 中的 `runtime_endpoint` 指定；其他 Backend 可通过 `--runtime-config` 托管运行。
-- **仓库内调试策略与系统外回放**：
+- **离线检查策略**（需要支持用户命名空间的 Bubblewrap、系统 Python 3 和 `libseccomp.so.2`）：
   ```sh
-  cargo run --example policy -- compile assets/policy/coding/policy.yaml /tmp/policy.json
+  ascout policy compile assets/policy/coding/policy.yaml /tmp/policy.json
   printf '%s\n' '{"progress":{"steps_completed":12,"phase":"model_inference"},"context":{"result_facts":{},"semantic_facts":{}}}' \
-    | cargo run --example policy -- evaluate /tmp/policy.json model_explore/extent -
-
+    | ascout policy evaluate /tmp/policy.json model_explore/extent -
+  ascout policy calibrate /path/to/run
+  ascout policy compare /path/to/run --candidate /path/to/policy.yaml --json
+  ```
+  `calibrate` 检查原策略能否复现历史的 Match 和 Dispose 结算；`compare` 默认比较完整批次，也可通过 `--rule <name>` 单独比较一条规则。复现不一致或证据不完整的样本单列为诊断。留证默认开启，保存在运行目录下的 `policy_evidence/`；其中可能含会话内容与工具结果。不需要留证时使用 `--no-policy-evidence`，或在配置中指定 `policy_evidence = false`。
+- **会话回放**：
+  ```sh
   node tools/replay/run.ts /path/to/source-run ../pi --policy coding --runtime-config /path/to/runtime.toml --web 127.0.0.1:8080
   ```
   详见 [回放工具](tools/replay/README.md)、[OpenTelemetry 追踪](docs/usage/tracing.md) 与 [NLE 试用指南](docs/usage/try-speculation.md)。

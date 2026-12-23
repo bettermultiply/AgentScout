@@ -156,6 +156,7 @@ pub struct ControlActions {
     pub commands: Vec<AgentCommand>,
     pub operations: Vec<(u64, ControlOperation)>,
     pub records: Vec<Value>,
+    pub(crate) settlement_applied: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1514,27 +1515,23 @@ impl SpeculativeTree {
                     "branch_id": candidate,
                     "reason": error,
                 }));
-                MatchOutcome {
-                    verdict: "incompatible".into(),
-                    reusable_tools: Vec::new(),
-                    salvageable_results: Vec::new(),
-                    details: Value::Null,
-                    audit: None,
-                    policy_error: Some(error),
-                    validated_at_ms: None,
-                    validation_duration_ms: None,
-                }
+                MatchOutcome::failed(error)
             }
             _ => return Err(io::Error::other("unexpected match result")),
         };
         if let Some(speculation) = self.branches.get_mut(&candidate).and_then(|branch| branch.speculation.as_mut()) {
             speculation.record_validation_duration(outcome.validation_duration_ms);
         }
-        let versions = self.validation_versions(&candidate);
-        if let Some(branch) = self.branches.get_mut(&candidate) {
+        self.cache_match(&candidate, outcome);
+        actions.settlement_applied = true;
+        Ok(())
+    }
+
+    pub(crate) fn cache_match(&mut self, candidate: &str, outcome: MatchOutcome) {
+        let versions = self.validation_versions(candidate);
+        if let Some(branch) = self.branches.get_mut(candidate) {
             branch.cached_match = Some(CachedMatch { versions, outcome });
         }
-        Ok(())
     }
 
     fn complete_dispose(
@@ -1671,6 +1668,7 @@ impl SpeculativeTree {
         {
             return Ok(());
         }
+        actions.settlement_applied = true;
         let (outcome, error) = match result {
             Ok(mut outcome) => {
                 let err = outcome.policy_error.take();

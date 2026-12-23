@@ -23,6 +23,7 @@ pub struct Prepared {
     pub(super) engine: PolicyEngine,
     session: Option<Value>,
     pub(super) policy_record: PolicyRecord,
+    pub(super) policy_evidence: bool,
     runtime_config: Option<PathBuf>,
     runtime_endpoint: Option<String>,
     settings: AgentSettings,
@@ -41,6 +42,7 @@ impl Prepared {
         runtime_endpoint: Option<String>,
         mut settings: AgentSettings,
         workspace: PathBuf,
+        policy_evidence: bool,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut tree = SpeculativeTree::with_workspace_path("agent", &run_dir, workspace)?;
         if let Some(ended) = &ended {
@@ -74,6 +76,7 @@ impl Prepared {
             engine,
             session: ended.map(|ended| ended.session),
             policy_record,
+            policy_evidence,
             runtime_config,
             runtime_endpoint,
             settings,

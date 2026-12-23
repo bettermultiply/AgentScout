@@ -4,6 +4,8 @@ policy_dir = "~/.local/share/ascout/policies"
 runs_dir = "~/.local/share/ascout/runs"
 # 未指定 --policy 时使用的 Policy。
 default_policy = "coding"
+# 保留策略结算的离线重算证据（可能含会话和工具数据）。
+policy_evidence = true
 # control plane 系统日志。
 log_path = "~/.local/share/ascout/ascout.log"
 # 可选。Pi 源码或安装根目录。make install 会在开发目录存在时填入。

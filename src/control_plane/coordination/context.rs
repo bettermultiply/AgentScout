@@ -33,6 +33,10 @@ pub(super) struct ContextBuilder;
 
 impl ContextBuilder {
     pub(super) fn build(scope: &ContextScope<'_>) -> Map<String, Value> {
+        Self::build_at(scope, super::execution::now_ms())
+    }
+
+    pub(super) fn build_at(scope: &ContextScope<'_>, now_ms: u64) -> Map<String, Value> {
         let fields = scope
             .policy
             .active_context_fields(scope.decision, scope.rule_name);
@@ -234,11 +238,7 @@ impl ContextBuilder {
                     ctx.insert(field.as_str().into(), scope.tree.tool_latency_json());
                 }
                 ContextField::InferenceLoad => {
-                    let now_ms = scope.request.map(|r| r.timestamp_ms).unwrap_or_else(|| {
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as u64)
-                    });
+                    let now_ms = scope.request.map_or(now_ms, |r| r.timestamp_ms);
                     ctx.insert(
                         field.as_str().into(),
                         scope.tree.inference_load_json(now_ms),
@@ -250,9 +250,6 @@ impl ContextBuilder {
                         .and_then(|id| scope.tree.branches.get(id))
                         .and_then(|branch| scope.operation_id.and_then(|op| branch.active_actions.get(op)))
                         .map(|action| {
-                            let now_ms = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map_or(0, |d| d.as_millis() as u64);
                             let elapsed_ms = action
                                 .started_at_ms
                                 .map_or(0, |start| now_ms.saturating_sub(start));

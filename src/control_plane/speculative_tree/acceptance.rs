@@ -76,6 +76,16 @@ pub struct MatchOutcome {
     pub validation_duration_ms: Option<u64>,
 }
 
+impl MatchOutcome {
+    pub(crate) fn failed(error: String) -> Self {
+        Self {
+            verdict: "incompatible".into(),
+            reusable_tools: Vec::new(), salvageable_results: Vec::new(), details: Value::Null,
+            audit: None, policy_error: Some(error), validated_at_ms: None, validation_duration_ms: None,
+        }
+    }
+}
+
 #[derive(Serialize)]
 pub struct BranchDispositionOutcome {
     pub branch_id: String,

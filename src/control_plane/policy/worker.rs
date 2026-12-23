@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    os::unix::net::UnixStream,
+    os::{fd::AsRawFd, unix::{net::UnixStream, process::CommandExt}},
     path::Path,
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex, mpsc},
@@ -18,7 +18,7 @@ pub(super) struct Worker {
     child: Child,
     pipe: Mutex<UnixStream>,
     pending: Arc<Pending>,
-    _directory: tempfile::TempDir,
+    _directory: Option<tempfile::TempDir>,
 }
 
 impl Drop for Worker {
@@ -34,21 +34,50 @@ fn runner_script(manifest: &Value) -> io::Result<String> {
 }
 
 impl Worker {
-    pub fn start(manifest: &Value, python: &Path) -> io::Result<Self> {
-        let directory = tempfile::tempdir()?;
-        let path = directory.path().join("runner.py");
-        std::fs::write(&path, runner_script(manifest)?)?;
+    pub fn start(manifest: &Value, python: &Path, offline: bool) -> io::Result<Self> {
+        let script = runner_script(manifest)?;
+        let mut directory = None;
+        let mut source = None;
+        let mut command;
+        if offline {
+            use std::os::fd::FromRawFd;
+            let fd = unsafe { libc::memfd_create(c"ascout-policy".as_ptr(), libc::MFD_CLOEXEC) };
+            if fd < 0 { return Err(io::Error::last_os_error()); }
+            let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+            file.write_all(include_bytes!("offline.py"))?;
+            file.write_all(script.as_bytes())?;
+            io::Seek::rewind(&mut file)?;
+            command = Command::new("/usr/bin/bwrap");
+            command.args(["--unshare-all", "--die-with-parent", "--cap-drop", "ALL", "--new-session",
+                "--ro-bind", "/usr", "/usr", "--ro-bind-try", "/lib", "/lib",
+                "--ro-bind-try", "/lib64", "/lib64", "--ro-bind-data"])
+                .arg(file.as_raw_fd().to_string()).args(["/runner.py", "--remount-ro", "/", "--"])
+                .arg(python).args(["-I", "-S", "-B", "/runner.py"]).stderr(Stdio::null());
+            unsafe {
+                command.pre_exec(move || {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 { return Err(io::Error::last_os_error()); }
+                    Ok(())
+                });
+            }
+            source = Some(file);
+        } else {
+            let temp = tempfile::tempdir()?;
+            let path = temp.path().join("runner.py");
+            std::fs::write(&path, script)?;
+            command = Command::new(python);
+            command.args(["-I", "-S", "-B"]).arg(path);
+            directory = Some(temp);
+        }
         let (pipe, remote) = UnixStream::pair()?;
         let input = remote.try_clone()?;
         let reader = pipe.try_clone()?;
         pipe.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let child = Command::new(python)
-            .args(["-I", "-S", "-B"])
-            .arg(path)
+        let child = command
             .env_clear()
             .stdin(Stdio::from(std::os::fd::OwnedFd::from(input)))
             .stdout(Stdio::from(std::os::fd::OwnedFd::from(remote)))
             .spawn()?;
+        drop(source);
         let pending = Arc::new(Mutex::new(Some(HashMap::new())));
         let worker = Self {
             child,
