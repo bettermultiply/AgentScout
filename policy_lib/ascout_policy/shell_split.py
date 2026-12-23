@@ -1,5 +1,5 @@
 """Inspect Bash source for policy decisions. Never rewrite or execute fragments."""
-from .shell_parse import SHELL_TOKEN_RE, split_shell_commands
+from .shell_parse import shell_token, split_shell_commands
 from .schema import ForkTrigger
 
 
@@ -15,13 +15,16 @@ def split_pipeline_stages(statement):
     stages = []
     start = position = 0
     while position < len(statement):
-        token = SHELL_TOKEN_RE.match(statement, position)
+        token = shell_token(statement, position)
         if not token:
             return []
-        position = token.end()
-        if token[0] == '|':
-            stages.append(statement[start:token.start()].strip())
-            start = position
+        raw, end = token
+        if raw.startswith('(') and statement[start:position].strip():
+            return []
+        if raw == '|':
+            stages.append(statement[start:position].strip())
+            start = end
+        position = end
     stages.append(statement[start:].strip())
     return stages if all(stages) else []
 

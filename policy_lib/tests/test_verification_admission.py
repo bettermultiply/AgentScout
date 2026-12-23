@@ -51,6 +51,21 @@ class VerificationAdmissionTest(unittest.TestCase):
                         'cache_dir="$(mktemp -d)" && pytest -q', '(cd repo && pytest -q)'):
             self.assert_admission(command, False)
 
+    def test_subshell_prefix_is_opaque_to_verification(self):
+        from ascout_policy.shell_split import split_pipeline_stages, top_level_statements
+
+        for prefix in ('(cd webui && npm run build) && ', '(echo "中文)"; (true | true)) && ',
+                       '(true;# ) && pytest\n true) && '):
+            command = prefix + 'cargo test'
+            self.assertEqual(top_level_statements(command), [(None, prefix[:-4]), ('&&', 'cargo test')])
+            self.assert_admission(command, Admit.deferred(ForkTrigger(len(prefix.encode('utf-8')))))
+        self.assertEqual(split_pipeline_stages('(true | pytest) | tail -1'), ['(true | pytest)', 'tail -1'])
+        self.assert_admission('(true | pytest)', False)
+        for command in ('(cd /tmp && pytest', 'true) && pytest', '$(true) && pytest',
+                        '(echo "$(true)") && pytest', '(echo $(true)) && pytest'):
+            self.assertIsNone(top_level_statements(command))
+            self.assert_admission(command, False)
+
     def test_cargo_fmt_without_check_is_not_verification(self):
         self.assert_admission('cargo fmt', False)
         self.assert_admission('cd /repo && cargo fmt 2>&1 | tail -20', False)

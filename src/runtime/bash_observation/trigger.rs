@@ -46,7 +46,20 @@ pub(super) fn trap(source: &str, offset: usize) -> Option<(usize, String)> {
             rest = &rest[op.len()..];
         } else {
             let start = source.len() - rest.len();
-            let (mut rendered, tail, heredoc) = simple_command(rest)?;
+            let (rendered, tail, heredoc) = simple_command(rest, line == target_line)?;
+            let end_line = line
+                + rest[..rest.len() - tail.len()]
+                    .bytes()
+                    .filter(|&b| b == b'\n')
+                    .count();
+            // Bash can report the ending line for a continued command. Do not
+            // skip a command whose lexical span overlaps the selected line.
+            if (line < target_line && end_line >= target_line)
+                || (target_pipeline && end_line != line)
+            {
+                return None;
+            }
+            line = end_line;
             if let Some(delimiter) = heredoc {
                 if start == offset || target_pipeline {
                     return None;
@@ -67,14 +80,14 @@ pub(super) fn trap(source: &str, offset: usize) -> Option<(usize, String)> {
                 after_pipe = false;
                 continue;
             }
-            if tail.starts_with("|&") {
-                rendered.push_str(" 2>&1");
-            }
-            if start == offset && depth == 0 && !after_pipe {
-                target = Some(rendered.clone());
-                target_pipeline = tail.starts_with('|') && !tail.starts_with("||");
-            }
-            if line == target_line {
+            if let Some(mut rendered) = rendered {
+                if tail.starts_with("|&") {
+                    rendered.push_str(" 2>&1");
+                }
+                if start == offset && depth == 0 && !after_pipe {
+                    target = Some(rendered.clone());
+                    target_pipeline = tail.starts_with('|') && !tail.starts_with("||");
+                }
                 renderings.push(rendered);
             }
             after_pipe = false;
@@ -105,7 +118,9 @@ fn horizontal_space(text: &str) -> &str {
     text.trim_start_matches([' ', '\t'])
 }
 
-fn simple_command(mut rest: &str) -> Option<(String, &str, Option<&str>)> {
+// The same lexical boundaries are needed everywhere, but only commands on
+// the selected line need lossless rendering for the duplicate check.
+fn simple_command(mut rest: &str, render: bool) -> Option<(Option<String>, &str, Option<&str>)> {
     let mut words = Vec::new();
     let mut redirects = Vec::new();
     let mut heredoc = None;
@@ -117,7 +132,7 @@ fn simple_command(mut rest: &str) -> Option<(String, &str, Option<&str>)> {
         {
             // A quoted identifier is an opaque heredoc delimiter. Do not
             // interpret its body as Bash source or select this command.
-            let (word, tail) = literal(horizontal_space(delimiter))?;
+            let (word, tail) = word(horizontal_space(delimiter), true)?;
             let quote = word.chars().next()?;
             let name = word.strip_prefix(quote)?.strip_suffix(quote)?;
             if heredoc.is_some() || !matches!(quote, '\'' | '"') || !identifier(name) {
@@ -125,17 +140,22 @@ fn simple_command(mut rest: &str) -> Option<(String, &str, Option<&str>)> {
             }
             heredoc = Some(name);
             rest = tail;
-        } else if let Some((redirect, tail)) = redirect(rest, digits) {
-            redirects.push(redirect);
+        } else if let Some(operator) = ["<<<", "&>>", "&>", ">>", ">&", "<&", ">|", "<>", ">", "<"]
+            .into_iter()
+            .find(|op| rest[digits..].starts_with(op))
+        {
+            let (operand, tail) = word(horizontal_space(&rest[digits + operator.len()..]), render)?;
+            redirects.push((&rest[..digits], operator, operand));
             rest = tail;
         } else if rest.starts_with('&') && !rest.starts_with("&>") {
             break;
         } else {
-            let (word, tail) = literal(rest)?;
+            let (word, tail) = word(rest, render)?;
             if words.is_empty()
                 && matches!(
                     word,
-                    "if" | "then"
+                    "!" | "if"
+                        | "then"
                         | "elif"
                         | "else"
                         | "fi"
@@ -184,36 +204,34 @@ fn simple_command(mut rest: &str) -> Option<(String, &str, Option<&str>)> {
         .map(|word| word.replace(['\'', '"'], ""))
         .find(|word| !matches!(word.as_str(), "builtin" | "command" | "--" | "-p"));
     if program.as_deref().is_some_and(|name| {
-        name.contains(['$', '*', '?', '[', '{'])
+        name.contains(['$', '*', '?', '[', '{', '\\'])
             || matches!(name, "eval" | "source" | "." | "alias")
     }) {
         return None;
     }
+    if !render {
+        return Some((None, rest, heredoc));
+    }
     // Bash prints all words (including assignments) before its redirection list.
     let mut rendered = words.join(" ");
-    for redirect in redirects {
+    for (digits, operator, operand) in redirects {
         if !rendered.is_empty() {
             rendered.push(' ');
         }
-        rendered.push_str(&redirect);
+        rendered.push_str(&render_redirect(digits, operator, operand)?);
     }
-    Some((rendered, rest, heredoc))
+    Some((Some(rendered), rest, heredoc))
 }
 
-fn redirect(rest: &str, digits: usize) -> Option<(String, &str)> {
-    let operator = ["<<<", "&>>", "&>", ">>", ">&", "<&", ">|", "<>", ">", "<"]
-        .into_iter()
-        .find(|op| rest[digits..].starts_with(op))?;
-    let operand = horizontal_space(&rest[digits + operator.len()..]);
-    let (word, tail) = literal(operand)?;
+fn render_redirect(digits: &str, operator: &str, word: &str) -> Option<String> {
     let default = if operator.starts_with('<') { 0 } else { 1 };
-    let fd: i32 = if digits == 0 {
+    let fd: i32 = if digits.is_empty() {
         default
     } else {
-        rest[..digits].parse().ok()?
+        digits.parse().ok()?
     };
     let rendered = match operator {
-        "&>>" | "&>" if digits == 0 => format!("{operator} {word}"),
+        "&>>" | "&>" if digits.is_empty() => format!("{operator} {word}"),
         "&>>" | "&>" => return None,
         ">&" | "<&" if word == "-" => format!("{fd}>&-"),
         ">&" | "<&" => {
@@ -226,7 +244,7 @@ fn redirect(rest: &str, digits: usize) -> Option<(String, &str)> {
         _ if fd == default => format!("{operator} {word}"),
         _ => format!("{fd}{operator} {word}"),
     };
-    Some((rendered, tail))
+    Some(rendered)
 }
 
 fn identifier(word: &str) -> bool {
@@ -237,7 +255,7 @@ fn identifier(word: &str) -> bool {
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
-fn literal(word: &str) -> Option<(&str, &str)> {
+fn word(word: &str, render: bool) -> Option<(&str, &str)> {
     let mut rest = word;
     while let Some(c) = rest.chars().next() {
         if c.is_alphanumeric() || "_./:=,+@%-*?[]{}".contains(c) {
@@ -262,23 +280,61 @@ fn literal(word: &str) -> Option<(&str, &str)> {
             };
             rest = &tail[end..];
         } else if matches!(c, '\'' | '"') {
-            let end = rest[1..].find(c)? + 1;
-            if rest[1..end].contains(['\n', '\r', '\0'])
-                || (c == '"'
-                    && (rest[1..end].contains(['`', '\\', '!'])
-                        || rest[1..end].contains("$(")
-                        || rest[1..end]
-                            .split_once("${")
-                            .is_some_and(|(_, tail)| !tail.contains('}'))))
-            {
+            rest = quoted(&rest[1..], c, render)?;
+        } else if !render && c == '\\' {
+            let escaped = rest[1..].chars().next()?;
+            if matches!(escaped, '\r' | '\0') {
                 return None;
             }
-            rest = &rest[end + 1..];
+            rest = &rest[1 + escaped.len_utf8()..];
+        } else if !render
+            && !matches!(
+                c,
+                ' ' | '\t' | '\n' | '\r' | '\0' | '`' | ';' | '|' | '&' | '<' | '>' | '(' | ')'
+            )
+        {
+            rest = &rest[c.len_utf8()..];
         } else {
             break;
         }
     }
     (rest.len() < word.len()).then(|| word.split_at(word.len() - rest.len()))
+}
+
+fn quoted(mut rest: &str, quote: char, render: bool) -> Option<&str> {
+    let mut parameters = 0_usize;
+    while let Some(c) = rest.chars().next() {
+        rest = &rest[c.len_utf8()..];
+        if matches!(c, '\r' | '\0') || (render && c == '\n') {
+            return None;
+        }
+        if c == quote {
+            return (parameters == 0).then_some(rest);
+        }
+        if quote == '\'' {
+            continue;
+        }
+        match c {
+            '\\' => {
+                let next = rest.chars().next()?;
+                if matches!(next, '\r' | '\0') || (render && next == '\n') {
+                    return None;
+                }
+                // In double quotes only these escapes suppress the next
+                // character's syntax. The source spelling is kept either way.
+                if matches!(next, '"' | '\\' | '`' | '$' | '\n' | '!') {
+                    rest = &rest[next.len_utf8()..];
+                }
+            }
+            '`' => return None,
+            '!' if render => return None,
+            '$' if rest.starts_with('(') => return None,
+            '$' if rest.starts_with('{') => parameters += 1,
+            '}' if parameters > 0 => parameters -= 1,
+            _ => (),
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -347,6 +403,53 @@ mod tests {
     }
 
     #[test]
+    fn preserves_double_quoted_escapes_as_bash_prints_them() {
+        for source in [
+            r#"echo "x\n""#,
+            r#"echo "a\"b""#,
+            r#"echo "a\|b""#,
+            r#"echo "\` \$(name) \!""#,
+        ] {
+            let output = std::process::Command::new("/bin/bash")
+                .env_clear()
+                .args([
+                    "--noprofile",
+                    "--norc",
+                    "-c",
+                    &format!(r#"trap 'printf "%s" "$BASH_COMMAND" >&2' DEBUG; {source}"#),
+                ])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let rendered = String::from_utf8(output.stderr).unwrap();
+            assert_eq!(trap(source, 0), Some((1, rendered)));
+        }
+    }
+
+    #[test]
+    fn only_target_line_needs_exact_rendering() {
+        for prefix in [
+            "echo escaped\\ value &>~/log\n",
+            "echo \"a!b\"\n",
+            "echo \"archive\npytest\"\n",
+        ] {
+            assert_eq!(
+                trap(&format!("{prefix}pytest"), prefix.len()),
+                Some((1 + prefix.matches('\n').count(), "pytest".into()))
+            );
+        }
+        for prefix in [
+            "echo escaped\\ value; ",
+            r#"echo "a!b"; "#,
+            "echo \"a\n\"; ",
+        ] {
+            assert_eq!(trap(&format!("{prefix}pytest"), prefix.len()), None);
+        }
+        let prefix = "echo escaped\\ value\npytest   -q || ";
+        assert_eq!(trap(&format!("{prefix}pytest -q"), prefix.len()), None);
+    }
+
+    #[test]
     fn declines_ambiguous_and_unrecognized_targets() {
         for (source, offset) in [
             ("pytest && pytest", 10),
@@ -368,6 +471,9 @@ mod tests {
             ),
             ("pytest \\\n -q", 0),
             ("pytest |\n tail", 0),
+            ("echo \"a\\\n b\"", 0),
+            (r#"echo "a`b""#, 0),
+            (r#"echo "${missing""#, 0),
             ("pytest | ( cat;\n cat )", 0),
             ("eval 'pytest'; pytest", "eval 'pytest'; ".len()),
             ("pytest 2>\"$(name)\"", 0),

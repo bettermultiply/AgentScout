@@ -317,7 +317,7 @@ mod tests {
         holder_control,
         process::{fork_trigger::Listener, handshake},
     };
-    use std::os::unix::net::UnixStream;
+    use std::os::unix::{fs::PermissionsExt, net::UnixStream};
     use std::process::{Child, ExitStatus, Stdio};
     use std::time::{Duration, Instant};
 
@@ -347,12 +347,21 @@ mod tests {
     fn run(prefix: &str, target: &str, expected: bool) {
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path();
+        let pytest = work.join("pytest");
+        std::fs::write(&pytest, "#!/bin/sh\ncat ready >after\n").unwrap();
+        std::fs::set_permissions(pytest, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = std::env::join_paths([
+            work,
+            std::path::Path::new("/usr/bin"),
+            std::path::Path::new("/bin"),
+        ])
+        .unwrap();
         let source = format!("{prefix}{target}");
         let mut command = Command::new("/bin/bash");
         command
             .env_clear()
             .env_remove("BASH_ENV")
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", path)
             .args(["--noprofile", "--norc", "-c", &source])
             .current_dir(work)
             .process_group(0)
@@ -417,6 +426,17 @@ mod tests {
             "TMPDIR=/dev/shm FOO='a b' cat 'ready' >after 2>&1 | tail -30",
             true,
         );
+    }
+
+    #[test]
+    fn bash_fires_after_escaped_quotes_and_subshell_prefixes() {
+        for prefix in [
+            r#"touch before; echo "x\n" && "#,
+            r#"touch before; echo "a\"b" && "#,
+            "touch before; (cd /tmp && true) && ",
+        ] {
+            run(prefix, "pytest", true);
+        }
     }
 
     #[test]
