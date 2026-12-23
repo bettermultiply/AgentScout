@@ -1,4 +1,8 @@
 //! Frozen settlement facts are replayed through the live coordinator, without a Runtime.
+#[cfg(test)]
+mod action_tests;
+mod check;
+mod report;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -10,15 +14,45 @@ use serde_json::{Value, json};
 
 use super::controller::{DispatchedOperation, OverlapCheck};
 use super::{CompiledPolicy, ControlOperation, ControlResult, Runtime, SpeculationCoordinator};
+use crate::control_plane::gateway::agent::protocol::{BeforeActionRequest, BranchRole};
 use crate::control_plane::{
     policy::PolicyEngine,
     speculative_tree::{MatchOutcome, SpeculativeTree},
 };
-use crate::protocol::contract::{Operation, OperationResult, PathComparison, ResultStatus};
+use crate::protocol::contract::{
+    Operation, OperationResult, PathComparison, ResultStatus, RuntimeCapabilities,
+};
 
 pub(super) use store::{Capture, EvidenceWriter};
 
 type Error = Box<dyn std::error::Error>;
+type Answers = Vec<(String, Value)>;
+type StateUpdates = BTreeMap<String, serde_json::Map<String, Value>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionDecision {
+    Admit,
+    Extent,
+    Effect,
+}
+
+impl ActionDecision {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Admit => "admit",
+            Self::Extent => "extent",
+            Self::Effect => "effect",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ActionTrace {
+    pub decision: ActionDecision,
+    pub prior_state: StateUpdates,
+    pub answers: Answers,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -147,7 +181,9 @@ impl Comparison {
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct SettlementTrace {
     pub comparisons: BTreeMap<String, Comparison>,
-    pub answers: Vec<(String, Value)>,
+    pub answers: Answers,
+    #[serde(skip)]
+    pub actions: Vec<ActionTrace>,
 }
 
 impl SettlementTrace {
@@ -205,6 +241,28 @@ enum Settlement {
         parent: String,
         candidates: Vec<Candidate>,
     },
+    Action {
+        boundary: ActionDecision,
+        request: Box<BeforeActionRequest>,
+        capabilities: Box<RuntimeCapabilities>,
+        role: BranchRole,
+        depth: usize,
+        rule: Option<String>,
+        is_recheck: bool,
+        prior_state: StateUpdates,
+    },
+}
+
+impl Settlement {
+    fn decision(&self) -> &'static str {
+        match self {
+            Self::Match { .. } => "match",
+            Self::Dispose { .. } => "dispose",
+            Self::Action {
+                boundary: decision, ..
+            } => decision.name(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -307,6 +365,44 @@ fn replay(
     rule: Option<&str>,
     calibration: bool,
 ) -> Result<(Vec<(String, Value)>, Option<Value>), Error> {
+    if let Settlement::Action {
+        boundary: decision,
+        request,
+        capabilities,
+        is_recheck,
+        prior_state,
+        ..
+    } = &record.settlement
+    {
+        let scene = evidence.scene(record)?;
+        let input = SpeculationCoordinator::prepare_action(
+            &scene,
+            policy,
+            capabilities,
+            request,
+            *is_recheck,
+            record.at_ms,
+            Some(*decision),
+        )?;
+        let coordinator = SpeculationCoordinator::offline();
+        coordinator.replay_action(policy, engine, input, *is_recheck, prior_state.clone());
+        let answers = coordinator
+            .settlement_trace
+            .into_inner()
+            .unwrap()
+            .actions
+            .pop()
+            .map_or_else(
+                || vec![("not_evaluated".to_owned(), Value::Null)],
+                |action| action.answers,
+            );
+        let difference = if calibration {
+            first_difference(original(record)?, &answers)
+        } else {
+            None
+        };
+        return Ok((answers, difference));
+    }
     let Settlement::Dispose { parent, candidates } = &record.settlement else {
         let (_, mut trace) = replay_match(evidence, engine, policy, record)?;
         let difference = if calibration {
@@ -425,85 +521,10 @@ fn classify(evidence: &store::Evidence, engine: &PolicyEngine, record: &Record) 
     result.unwrap_or_else(|error| Some(json!({"stage": "evidence", "reason": error.to_string()})))
 }
 
-pub fn calibrate(path: &Path) -> Result<Value, Error> {
-    let evidence = store::Evidence::open(path)?;
-    let engine = PolicyEngine::offline();
-    let mut calibrated = Vec::new();
-    let mut diagnostic = evidence.incomplete.clone();
-    for record in evidence.records.values() {
-        let row = json!({"record_id":record.record_id,"settlement":record.settlement});
-        match classify(&evidence, &engine, record) {
-            Some(diff) => diagnostic.push(json!({"record":row,"first_difference":diff})),
-            None => calibrated.push(row),
-        }
-    }
-    Ok(report("calibrate", calibrated, diagnostic))
-}
-
-pub fn compare(
-    path: &Path,
-    candidate: &Path,
-    baseline: Option<&Path>,
-    rule: Option<&str>,
-) -> Result<Value, Error> {
-    let evidence = store::Evidence::open(path)?;
-    let engine = PolicyEngine::offline();
-    let candidate = engine.compile(candidate)?;
-    let baseline = baseline.map(|path| engine.compile(path)).transpose()?;
-    // Keep hot workers apart across the baseline and candidate of successive cohorts.
-    let baseline_engine = PolicyEngine::offline();
-    let calibration_engine = PolicyEngine::offline();
-    let mut calibrated = Vec::new();
-    let mut diagnostic = evidence.incomplete.clone();
-    for record in evidence.records.values() {
-        let Settlement::Dispose { candidates, .. } = &record.settlement else {
-            continue;
-        };
-        if rule.is_some_and(|rule| {
-            !candidates
-                .iter()
-                .any(|entry| entry.rule.as_deref() == Some(rule))
-        }) {
-            continue;
-        }
-        let calibration = classify(&evidence, &calibration_engine, record);
-        let compute = |engine: &PolicyEngine, policy: Result<&CompiledPolicy, Error>| match policy
-            .and_then(|policy| replay(&evidence, engine, policy, record, rule, false).map(|r| r.0))
-        {
-            Ok(value) => value,
-            Err(error) => vec![("error/evidence".to_owned(), json!(error.to_string()))],
-        };
-        let left = compute(
-            &baseline_engine,
-            baseline
-                .as_ref()
-                .map(Ok)
-                .unwrap_or_else(|| evidence.bundle(&record.bundle)),
-        );
-        let right = compute(&engine, Ok(&candidate));
-        let errors = |answers: &[(String, Value)]| {
-            answers
-                .iter()
-                .filter(|(name, _)| name.starts_with("error"))
-                .count()
-        };
-        let uncovered = |answers: &[(String, Value)]| {
-            answers
-                .iter()
-                .any(|(name, _)| name.starts_with("compare_paths_uncovered"))
-        };
-        let compare_paths_uncovered = uncovered(&left) || uncovered(&right);
-        let row = json!({"record_id":record.record_id, "first_difference":first_difference(&left, &right),
-            "calibration":calibration, "baseline_errors":errors(&left), "candidate_errors":errors(&right),
-            "compare_paths_uncovered":compare_paths_uncovered, "baseline":left, "candidate":right});
-        if calibration.is_some() || compare_paths_uncovered {
-            diagnostic.push(row);
-        } else {
-            calibrated.push(row);
-        }
-    }
-    Ok(report(rule.unwrap_or("cohort"), calibrated, diagnostic))
-}
+pub use check::check;
+#[cfg(test)]
+use report::compare;
+pub use report::{DecisionFilter, calibrate, calibrate_decisions, compare_decisions};
 
 fn report(mode: &str, calibrated: Vec<Value>, diagnostic: Vec<Value>) -> Value {
     let diagnostic_count = diagnostic.iter().fold(0u64, |count, row| {

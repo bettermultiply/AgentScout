@@ -46,8 +46,8 @@ pub(in crate::control_plane::coordination) struct Capture {
 }
 
 impl Capture {
-    pub(in crate::control_plane::coordination) fn has_scene(&self) -> bool {
-        self.tree.is_some()
+    pub(in crate::control_plane::coordination) fn trace_enabled(&self) -> bool {
+        self.tree.is_some() || matches!(self.settlement, Settlement::Action { .. })
     }
 }
 
@@ -118,6 +118,7 @@ impl EvidenceWriter {
         &self,
         tree: &SpeculativeTree,
         work: &ControlOperation,
+        capabilities: &RuntimeCapabilities,
         work_id: u64,
         at_ms: u64,
     ) -> Option<Capture> {
@@ -153,6 +154,20 @@ impl EvidenceWriter {
                     })
                     .collect(),
             },
+            ControlOperation::EvaluateBeforeAction(request)
+            | ControlOperation::EvaluateMidInferenceAdmit(request) => {
+                let branch = tree.branches.get(&request.branch_id)?;
+                Settlement::Action {
+                    boundary: ActionDecision::Admit,
+                    request: Box::new(request.clone()),
+                    capabilities: Box::new(capabilities.clone()),
+                    role: branch.role,
+                    depth: branch.assumption_set.len(),
+                    rule: links(&request.branch_id).1,
+                    is_recheck: matches!(work, ControlOperation::EvaluateMidInferenceAdmit(_)),
+                    prior_state: BTreeMap::new(),
+                }
+            }
             _ => return None,
         };
         let pending = self.pending.fetch_add(1, Ordering::Relaxed);
@@ -171,6 +186,33 @@ impl EvidenceWriter {
         })
     }
 
+    pub(in crate::control_plane::coordination) fn record_applied(
+        &mut self,
+        capture: Capture,
+        mut trace: SettlementTrace,
+        tree: &SpeculativeTree,
+        actions: &crate::control_plane::speculative_tree::ControlActions,
+    ) {
+        if !(actions.settlement_applied
+            || actions.settlement_partial
+            || actions.action_policy_applied)
+        {
+            return;
+        }
+        if !actions.admit_policy_applied {
+            trace
+                .actions
+                .retain(|action| action.decision != ActionDecision::Admit);
+        }
+        if actions.settlement_partial {
+            trace.stage(
+                "settlement_not_fully_applied",
+                json!("candidate eligibility or available assets changed before application"),
+            );
+        }
+        self.record(capture, trace, tree);
+    }
+
     pub(in crate::control_plane::coordination) fn record(
         &mut self,
         capture: Capture,
@@ -184,17 +226,23 @@ impl EvidenceWriter {
                 .insert(branch.clone(), capture.record_id.clone());
         }
         if let Err(error) = self.sender.as_ref().unwrap().try_send((capture, trace)) {
-            let (mpsc::TrySendError::Full((capture, _))
-            | mpsc::TrySendError::Disconnected((capture, _))) = error;
-            let boundary = match capture.settlement {
-                Settlement::Match { .. } => "match",
-                Settlement::Dispose { .. } => "dispose",
-            };
+            let (mpsc::TrySendError::Full((capture, trace))
+            | mpsc::TrySendError::Disconnected((capture, trace))) = error;
             let mut omitted = self.omitted.lock().unwrap();
-            if omitted.records.len() < MAX_OMITTED {
-                omitted.records.push((capture.record_id, boundary));
+            let mut omit = |id, boundary| {
+                if omitted.records.len() < MAX_OMITTED {
+                    omitted.records.push((id, boundary));
+                } else {
+                    omitted.overflow += 1;
+                }
+            };
+            if matches!(capture.settlement, Settlement::Action { .. }) {
+                for action in trace.actions {
+                    let boundary = action.decision.name();
+                    omit(format!("{}/{boundary}", capture.record_id), boundary);
+                }
             } else {
-                omitted.overflow += 1;
+                omit(capture.record_id, capture.settlement.decision());
             }
         }
     }
@@ -355,7 +403,11 @@ impl Sink {
                 .collect();
             candidates.sort_by_key(|c| rank.get(c.branch.as_str()).copied());
         }
-        let status = (|| -> Result<RecordStatus, Error> {
+        let is_action = matches!(settlement, Settlement::Action { .. });
+        if is_action && trace.actions.is_empty() {
+            return Ok(());
+        }
+        let scene = (|| -> Result<String, Error> {
             let tree = tree.ok_or("evidence capture capacity reached")?;
             let mut scene = serde_json::to_value(SettlementSnapshot::capture(tree))?;
             if let Some(transcripts) = scene["tree"]["transcripts"].as_object_mut() {
@@ -364,26 +416,61 @@ impl Sink {
                     branch["entries"] = json!(id);
                 }
             }
-            let scene = self.blob(&scene)?;
-            Ok(RecordStatus::Complete {
-                scene,
-                comparisons: trace.comparisons,
-                answers: trace.answers,
-            })
+            self.blob(&scene)
         })()
-        .unwrap_or_else(|error| RecordStatus::Incomplete {
-            reason: error.to_string(),
-        });
-        let mut record = Record {
+        .map_err(|error| error.to_string());
+        let record = |record_id, settlement, comparisons, answers| Record {
             record_id,
-            run_id,
-            task_id,
+            run_id: run_id.clone(),
+            task_id: task_id.clone(),
             work_id,
             at_ms,
             settlement,
             bundle: self.bundle.clone(),
-            status,
+            status: match &scene {
+                Ok(scene) => RecordStatus::Complete {
+                    scene: scene.clone(),
+                    comparisons,
+                    answers,
+                },
+                Err(reason) => RecordStatus::Incomplete {
+                    reason: reason.clone(),
+                },
+            },
         };
+        if !is_action {
+            let record = record(record_id, settlement, trace.comparisons, trace.answers);
+            return self.append_evidence(record);
+        }
+        let records = trace
+            .actions
+            .into_iter()
+            .map(|action| {
+                let mut metadata = settlement.clone();
+                if let Settlement::Action {
+                    boundary: decision,
+                    prior_state,
+                    ..
+                } = &mut metadata
+                {
+                    *decision = action.decision;
+                    *prior_state = action.prior_state;
+                }
+                record(
+                    format!("{record_id}/{}", action.decision.name()),
+                    metadata,
+                    BTreeMap::new(),
+                    action.answers,
+                )
+            })
+            .collect::<Vec<_>>();
+        for record in records {
+            self.append_evidence(record)?;
+        }
+        Ok(())
+    }
+
+    fn append_evidence(&mut self, mut record: Record) -> Result<(), Error> {
         let mut bytes = serde_json::to_vec(&record)?;
         if bytes.len() > MAX_OBJECT {
             record.status = RecordStatus::Incomplete {
@@ -447,7 +534,9 @@ mod tests {
         let tree = SpeculativeTree::new("agent".into());
         let work = ControlOperation::Match("candidate".into());
         for id in 0..MAX_OMITTED + 20 {
-            let capture = writer.capture(&tree, &work, id as u64, 0).unwrap();
+            let capture = writer
+                .capture(&tree, &work, &RuntimeCapabilities::default(), id as u64, 0)
+                .unwrap();
             writer.record(capture, SettlementTrace::default(), &tree);
         }
         let omitted = std::mem::take(&mut *writer.omitted.lock().unwrap());

@@ -316,20 +316,42 @@ fn action_io_json(
     branch: &crate::control_plane::speculative_tree::BranchRecord,
     writes: bool,
 ) -> Value {
-    if scope.policy.action_io_scope(scope.decision, scope.rule_name) != Some(ActionIoScope::SinceChance)
+    let mut view = if scope.policy.action_io_scope(scope.decision, scope.rule_name) != Some(ActionIoScope::SinceChance)
         || scope.candidate_id.is_some()
         || branch.role == BranchRole::Candidate
     {
-        return branch.progress.action_io_json(writes, None);
+        branch.progress.action_io_json(writes, None)
+    } else {
+        let cutoff = scope.chance_id
+            .and_then(|id| scope.tree.chances.get(id))
+            .and_then(|c| branch.action_facts.get(&c.operation_id).map(|f| f.timestamp_ms).or(c.speculation_started_at_ms));
+        let action_ids: HashSet<&str> = cutoff
+            .map(|t| branch.action_facts.values().filter(|f| f.timestamp_ms >= t).map(|f| f.action_id.as_str()).collect())
+            .unwrap_or_default();
+        branch.progress.action_io_json(writes, Some(&action_ids))
+    };
+    let globs = &scope.policy.ignore_globs;
+    if !globs.is_empty() && matches!(scope.decision, Decision::AdmitCheck | Decision::Extent | Decision::Effect) {
+        fn filter_mounts(mounts: &mut Value, globs: &[String]) {
+            if let Some(mounts) = mounts.as_object_mut() {
+                mounts.retain(|_, mount| {
+                    let mut has_paths = false;
+                    for field in ["paths", "dir_listings"] {
+                        if let Some(paths) = mount.get_mut(field).and_then(Value::as_array_mut) {
+                            paths.retain(|p| p.as_str().is_none_or(|p| !crate::control_plane::policy::path_matches_any_glob(p, globs)));
+                            has_paths |= !paths.is_empty();
+                        }
+                    }
+                    has_paths
+                });
+            }
+        }
+        if let Some(mounts) = view.get_mut("mounts") { filter_mounts(mounts, globs); }
+        for action in view.get_mut("by_action").and_then(Value::as_array_mut).into_iter().flatten() {
+            if let Some(mounts) = action.get_mut("mounts") { filter_mounts(mounts, globs); }
+        }
     }
-    let cutoff = scope
-        .chance_id
-        .and_then(|id| scope.tree.chances.get(id))
-        .and_then(|c| branch.action_facts.get(&c.operation_id).map(|f| f.timestamp_ms).or(c.speculation_started_at_ms));
-    let action_ids: HashSet<&str> = cutoff
-        .map(|t| branch.action_facts.values().filter(|f| f.timestamp_ms >= t).map(|f| f.action_id.as_str()).collect())
-        .unwrap_or_default();
-    branch.progress.action_io_json(writes, Some(&action_ids))
+    view
 }
 
 pub(super) fn task_end(tree: &SpeculativeTree, policy: &CompiledPolicy, started: u64, prompt: String, outcome: &str, reason: Option<&str>) -> Value {

@@ -1048,19 +1048,23 @@ impl CompiledPolicy {
         }
     }
 
-    pub(crate) fn matching_admit_rules(&self, kind: ActionKind, name: &str, depth: usize) -> impl Iterator<Item = (&str, bool)> {
-        self.rules.iter().filter(move |rule| {
-            rule.include.iter().any(|filter| filter.matches(kind, name, depth))
-                && !rule.exclude.iter().any(|filter| filter.matches(kind, name, depth))
-        }).map(|rule| (rule.name.as_str(), rule.decisions.contains_key(&Decision::AdmitCheck)))
+    pub(crate) fn rule_names(&self) -> impl Iterator<Item = &str> {
+        self.rules.iter().map(|rule| rule.name.as_str())
     }
 
-    pub(crate) fn before_action_extent(&self, rule_name: &str, steps: usize, kind: ActionKind) -> Option<(bool, bool)> {
+    pub(crate) fn admit_rules(&self, kind: ActionKind, name: &str, depth: usize) -> impl Iterator<Item = (&str, Option<bool>)> {
+        self.rules.iter().map(move |rule| {
+            let matches = rule.include.iter().any(|filter| filter.matches(kind, name, depth))
+                && !rule.exclude.iter().any(|filter| filter.matches(kind, name, depth));
+            (rule.name.as_str(), matches.then(|| rule.decisions.contains_key(&Decision::AdmitCheck)))
+        })
+    }
+
+    pub(crate) fn before_action_extent(&self, rule_name: &str, steps: usize, kind: ActionKind) -> Option<([bool; 2], bool)> {
         let Binding::Extent(extent) = self.binding(Decision::Extent, Some(rule_name))? else { unreachable!() };
         let limits = extent.limits();
-        let stop = limits.max_steps.is_some_and(|max| steps as u64 >= max as u64)
-            || limits.stop_at == Some(kind);
-        Some((stop, matches!(extent, ExtentBinding::Python(_))))
+        Some(([limits.max_steps.is_some_and(|max| steps as u64 >= max as u64), limits.stop_at == Some(kind)],
+            matches!(extent, ExtentBinding::Python(_))))
     }
 
     pub(crate) fn domain_effect_rules(&self, rule: Option<&str>) -> DomainEffectRules {
