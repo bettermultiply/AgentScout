@@ -90,7 +90,7 @@ impl Runtime for ControlSession {
     ) -> io::Result<OperationResult> {
         self.accept_then_resume(target, Operation::AcceptEnvironment {
             source_environment_id, full, part, target_suspended: true,
-        }, RESULT_TIMEOUT)
+        })
     }
     fn drain_delivery_errors(&self) -> Vec<String> {
         self.results
@@ -171,6 +171,7 @@ pub struct HelloInfo {
 pub struct ControlSession {
     writer: Mutex<Stream>,
     next_request: AtomicU64,
+    result_timeout: Duration,
     #[allow(clippy::type_complexity)]
     hello: Arc<(Mutex<Option<HelloInfo>>, Condvar)>,
     results: Arc<(Mutex<ResultStore>, Condvar)>,
@@ -216,6 +217,7 @@ impl ControlSession {
         let session = Self {
             writer: Mutex::new(stream),
             next_request: AtomicU64::new(1),
+            result_timeout: RESULT_TIMEOUT,
             hello: Arc::new((Mutex::new(None), Condvar::new())),
             results: Arc::new((Mutex::new(ResultStore::default()), Condvar::new())),
             receipts: Arc::new((Mutex::new(HashMap::new()), Condvar::new())),
@@ -239,7 +241,6 @@ impl ControlSession {
                         Ok(message) => message,
                         Err(error) => {
                             eprintln!("control plane: failed to read Adapter message: {error}");
-                            disconnected.store(true, Ordering::SeqCst);
                             break;
                         }
                     };
@@ -312,14 +313,17 @@ impl ControlSession {
                                 wake();
                             }
                         }
-                        None => {
-                            disconnected.store(true, Ordering::SeqCst);
-                            break;
-                        }
+                        None => break,
                     }
                 }
-                hello.1.notify_all();
+                // Hold the mutex used by wait_result so the disconnect cannot
+                // be missed between checking the flag and going to sleep.
+                {
+                    let _results = results.0.lock().unwrap();
+                    disconnected.store(true, Ordering::SeqCst);
+                }
                 results.1.notify_all();
+                hello.1.notify_all();
                 events.1.notify_all();
             })?;
         *session.reader.lock().unwrap() = Some(reader);
@@ -408,9 +412,22 @@ impl ControlSession {
         environment_id: &str,
         operation: Operation,
     ) -> io::Result<OperationResult> {
+        let timeout = match operation {
+            // Once accepted, writeback can change the real workspace.
+            Operation::MaterializeAuthority { .. } => None,
+            _ => Some(self.result_timeout),
+        };
         self.send(request_id, environment_id, operation)?;
-        self.wait_result(request_id, RESULT_TIMEOUT)
-            .ok_or_else(|| no_result(request_id))
+        self.wait_result(request_id, timeout).ok_or_else(|| {
+            if timeout.is_none() {
+                io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    format!("Runtime disconnected while waiting for request {request_id}"),
+                )
+            } else {
+                no_result(request_id)
+            }
+        })
     }
 
     fn next_request_id(&self) -> String {
@@ -421,15 +438,21 @@ impl ControlSession {
         &self,
         target: &str,
         operation: Operation,
-        timeout: Duration,
     ) -> io::Result<OperationResult> {
         let id = self.next_request_id();
         let sent = self.send(&id, target, operation);
-        let accepted = self.wait_result(&id, if sent.is_ok() { timeout } else { Duration::ZERO });
+        let accepted = self.wait_result(
+            &id,
+            Some(if sent.is_ok() {
+                self.result_timeout
+            } else {
+                Duration::ZERO
+            }),
+        );
         resume_acceptance_target(self, target)?;
         // Resume is queued on the same target. Its receipt follows the original
         // terminal result even if Accept outlasted the first wait.
-        accepted.or_else(|| self.wait_result(&id, Duration::ZERO))
+        accepted.or_else(|| self.wait_result(&id, Some(Duration::ZERO)))
             .ok_or_else(|| sent.err().unwrap_or_else(|| no_result(&id)))
     }
 
@@ -437,8 +460,8 @@ impl ControlSession {
         self.call_with_id(&self.next_request_id(), environment_id, operation)
     }
 
-    fn wait_result(&self, request_id: &str, timeout: Duration) -> Option<OperationResult> {
-        let deadline = Instant::now() + timeout;
+    fn wait_result(&self, request_id: &str, timeout: Option<Duration>) -> Option<OperationResult> {
+        let deadline = timeout.map(|limit| Instant::now() + limit);
         let mut results = self.results.0.lock().unwrap();
         loop {
             if let Some(result) = results.get(request_id) {
@@ -447,16 +470,19 @@ impl ControlSession {
             if self.disconnected.load(Ordering::SeqCst) {
                 return None;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return None;
-            }
-            let (guard, _) = self
-                .results
-                .1
-                .wait_timeout(results, deadline - now)
-                .unwrap();
-            results = guard;
+            results = if let Some(deadline) = deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                self.results
+                    .1
+                    .wait_timeout(results, deadline - now)
+                    .unwrap()
+                    .0
+            } else {
+                self.results.1.wait(results).unwrap()
+            };
         }
     }
 
@@ -482,5 +508,126 @@ impl ControlSession {
             let (guard, _) = self.events.1.wait_timeout(events, deadline - now).unwrap();
             events = guard;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::contract::ResultStatus;
+    use std::os::unix::net::UnixStream;
+    use std::sync::mpsc;
+
+    const REQUEST_ID: &str = "req-1";
+    const ENVIRONMENT_ID: &str = "env-1";
+    const TEST_TIMEOUT: Duration = Duration::from_millis(50);
+    const WATCHDOG: Duration = Duration::from_millis(500);
+
+    fn with_received_call<T>(
+        operation: Operation,
+        finish: impl FnOnce(UnixStream) -> T,
+    ) -> io::Result<OperationResult> {
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(WATCHDOG)).unwrap();
+        let mut session = ControlSession::start(Stream::Unix(stream)).unwrap();
+        session.result_timeout = TEST_TIMEOUT;
+        let session = Arc::new(session);
+        let caller = Arc::clone(&session);
+        let (completed, result) = mpsc::channel();
+        let call = thread::spawn(move || {
+            let _ = completed.send(caller.call_with_id(REQUEST_ID, ENVIRONMENT_ID, operation));
+        });
+        let ControlMessage::Request(request) = transport::read_message(&mut peer).unwrap().unwrap();
+        assert_eq!(request.request_id, REQUEST_ID);
+        transport::write_message(
+            &mut peer,
+            &AdapterMessage::Received {
+                request_id: request.request_id,
+            },
+        )
+        .unwrap();
+
+        // Start the peer delay after the caller has consumed the receipt.
+        let deadline = Instant::now() + WATCHDOG;
+        while session.receipts.0.lock().unwrap().contains_key(REQUEST_ID) {
+            assert!(Instant::now() < deadline, "caller did not consume receipt");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let _peer = finish(peer);
+        let result = result
+            .recv_timeout(WATCHDOG)
+            .expect("caller did not wake after the peer responded");
+        call.join().unwrap();
+        result
+    }
+
+    fn materialize() -> Operation {
+        Operation::MaterializeAuthority {
+            resolution: Default::default(),
+        }
+    }
+
+    fn completed_result() -> OperationResult {
+        OperationResult {
+            request_id: REQUEST_ID.into(),
+            environment_id: ENVIRONMENT_ID.into(),
+            execution_access: None,
+            status: ResultStatus::Completed,
+            environment_state: None,
+            can_accept_operations: true,
+            follow_up: Vec::new(),
+            resources: Vec::new(),
+            remaining: Vec::new(),
+            backend_states: Vec::new(),
+            outputs: Vec::new(),
+            reason: None,
+            output: None,
+            filesystem: None,
+        }
+    }
+
+    fn send_late_result(mut peer: UnixStream) -> UnixStream {
+        thread::sleep(TEST_TIMEOUT * 3);
+        transport::write_message(
+            &mut peer,
+            &AdapterMessage::Result(Box::new(completed_result())),
+        )
+        .unwrap();
+        peer
+    }
+
+    #[test]
+    fn resume_times_out_waiting_for_a_late_result() {
+        let error = with_received_call(Operation::ResumeEnvironment, send_late_result).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), no_result(REQUEST_ID).to_string());
+    }
+
+    #[test]
+    fn materialize_waits_for_a_late_result() {
+        let result = with_received_call(materialize(), send_late_result).unwrap();
+        assert_eq!(result, completed_result());
+    }
+
+    #[test]
+    fn materialize_wakes_on_eof() {
+        let error = with_received_call(materialize(), |peer| {
+            thread::sleep(Duration::from_millis(10));
+            drop(peer);
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
+    }
+
+    #[test]
+    fn materialize_wakes_on_invalid_message() {
+        let error = with_received_call(materialize(), |mut peer| {
+            thread::sleep(Duration::from_millis(10));
+            transport::write_message(&mut peer, &"not an AdapterMessage").unwrap();
+            // Leave the connection open: the invalid message, not EOF, must wake the caller.
+            peer
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotConnected);
     }
 }
