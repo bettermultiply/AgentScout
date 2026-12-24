@@ -2,7 +2,7 @@ use super::{BranchProgress, Value};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const RING_CAP: usize = 32;
 const MAX_TOOL_BUCKETS: usize = 32;
@@ -1005,6 +1005,36 @@ impl BranchProgress {
             }
         }
         conflicted.into_iter().collect()
+    }
+
+    pub(super) fn io_disjoint_from(&self, w_post: &BTreeSet<String>, ignore_globs: &[String]) -> bool {
+        use super::conflict::{dir_listings_overlap, filter_ignored_paths, paths_overlap};
+
+        if self.tool_executions == 0 {
+            return true;
+        }
+        let (Some(reads), Some(writes)) = (self.action_reads.as_deref(), self.action_writes.as_deref()) else {
+            return false;
+        };
+        if reads.0.truncated || writes.0.truncated || self.completed_tools.len() != self.tool_executions {
+            return false;
+        }
+        let complete_actions = |records: &ActionPaths| {
+            let ids: HashSet<_> = records.by_action.iter().filter(|r| !r.truncated)
+                .map(|r| r.action_id.as_str()).collect();
+            self.completed_tools.iter().all(|tool| tool["action_id"].as_str().is_some_and(|id| ids.contains(id)))
+        };
+        if !complete_actions(&reads.0) || !complete_actions(&writes.0) {
+            return false;
+        }
+        let (mut read_paths, mut read_dirs) = reads.all_paths_and_dirs();
+        let mut write_paths = writes.0.all_paths();
+        for paths in [&mut read_paths, &mut read_dirs, &mut write_paths] {
+            filter_ignored_paths(paths, ignore_globs);
+        }
+        !paths_overlap(&read_paths, w_post)
+            && !dir_listings_overlap(&read_dirs, w_post)
+            && !paths_overlap(&write_paths, w_post)
     }
 
     pub(crate) fn deferred_reuse(

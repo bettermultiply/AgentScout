@@ -114,6 +114,12 @@ pub(crate) fn matching_overlaps(
     (files.into_iter().collect(), dirs.into_iter().collect())
 }
 
+pub(crate) fn filter_ignored_paths(paths: &mut BTreeSet<String>, ignore_globs: &[String]) {
+    if !ignore_globs.is_empty() {
+        paths.retain(|path| !crate::control_plane::policy::path_matches_any_glob(path, ignore_globs));
+    }
+}
+
 pub(crate) fn compute_action_freshness(
     inputs: &FreshnessInputs,
     unchanged_files: &[String],

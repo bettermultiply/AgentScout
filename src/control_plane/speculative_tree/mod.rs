@@ -669,6 +669,8 @@ pub struct SpeculativeTree {
     agent_id: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) metrics: Vec<crate::control_plane::policy::PolicyMetric>,
+    #[serde(skip)]
+    pub(crate) ignore_globs: Vec<String>,
     #[serde(default)]
     execution_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -768,6 +770,7 @@ impl SpeculativeTree {
             agent_id,
             task_end_trace: None,
             metrics: Vec::new(),
+            ignore_globs: Vec::new(),
             execution_id: String::new(),
             run_id: None,
             history_root_branch_id: None,

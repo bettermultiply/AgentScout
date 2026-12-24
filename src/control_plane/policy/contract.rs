@@ -518,7 +518,9 @@ fn validate_entry_against_match_and_lifecycle(
                 || match_out.verdict != MatchVerdict::Compatible
                 || yielded
                 || !full_eligible
-                || pw_flags.is_some_and(|(complete, empty)| !(complete && empty))
+                || post_writes.zip(pw_flags).is_some_and(|(pw, (complete, empty))| {
+                    !complete || !pw.get("promote_eligible").map_or(empty, |v| v.as_bool() == Some(true))
+                })
             {
                 return Err(());
             }

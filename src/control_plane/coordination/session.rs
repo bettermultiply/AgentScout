@@ -58,6 +58,7 @@ impl Prepared {
         let runtime_config = runtime_config.or_else(|| policy.runtime_config_path().map(Path::to_owned));
         let policy_record = policy.record(&selected_policy)?;
         tree.metrics.clone_from(&policy.metrics);
+        tree.ignore_globs.clone_from(&policy.ignore_globs);
         let models = run_dir.join("models.json");
         if let Some(source) = &settings.models {
             use std::io::Write;
