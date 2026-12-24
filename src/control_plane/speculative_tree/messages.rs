@@ -1503,7 +1503,7 @@ mod delivery_tests {
 
     fn candidate(tree: &mut SpeculativeTree, operation: &str) -> String {
         let chance = tree.admit_chance("authority", operation, "model", None, json!({}), None, Some(100)).unwrap();
-        let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(&chance, &json!({"kind": "model_output"})).unwrap() else {
+        let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(&chance, None, &json!({"kind": "model_output"})).unwrap() else {
             unreachable!()
         };
         branch_id

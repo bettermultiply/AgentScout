@@ -401,6 +401,7 @@ impl SpeculativeTree {
         role: BranchRole,
         status: BranchStatus,
         chance_id: Option<String>,
+        rule_name: Option<String>,
         (speculation_kind, speculation_started_at_ms): (Option<ActionKind>, Option<u64>),
     ) -> io::Result<()> {
         if self.branches.contains_key(branch_id) {
@@ -451,6 +452,7 @@ impl SpeculativeTree {
                 generation,
                 execution_position: Default::default(),
                 chance_id: chance_id.clone(),
+                rule_name,
                 proposal_id: None,
                 assumption_set: Vec::new(),
                 env_fork_started_at_ms: None,
@@ -673,7 +675,7 @@ mod fork_anchor_tests {
             .admit_chance(parent, op, "model", None, json!({}), None, Some(ts))
             .unwrap();
         let AgentCommand::StartCandidate { branch_id, .. } = tree
-            .create_candidate(&chance_id, &json!({"kind": "model_output"}))
+            .create_candidate(&chance_id, None, &json!({"kind": "model_output"}))
             .unwrap()
         else {
             unreachable!()

@@ -111,7 +111,7 @@ fn add_candidate(tree: &mut SpeculativeTree, op: &str) -> String {
     tree.record_authority_outcome(&chance, json!({"model_action_id":op,"tool_calls":[]}), None)
         .unwrap();
     let AgentCommand::StartCandidate { branch_id, .. } = tree
-        .create_candidate(&chance, &json!({"payload":{"kind":"model_output"}}))
+        .create_candidate(&chance, Some("test".into()), &json!({"payload":{"kind":"model_output"}}))
         .unwrap()
     else {
         unreachable!()
@@ -626,6 +626,47 @@ fn snapshot_reprojects_history_new_fields_and_unfiltered_path_freshness() {
         new.details["freshness"],
         json!({"partial":"unknown","read":"tainted"})
     );
+}
+
+#[test]
+fn dispose_routes_candidates_under_one_chance_by_their_own_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = fixture_policy(dir.path(), 1, "'/ignored/**'", "small", "discard");
+    let yaml = fs::read_to_string(&path).unwrap();
+    let (_, rule) = yaml.split_once("\nrules:\n").unwrap();
+    fs::write(&path, format!("{yaml}{}", rule.replacen("name: test", "name: other", 1))).unwrap();
+    let engine = PolicyEngine::offline();
+    let policy = engine.compile(&path).unwrap();
+    let mut tree = tree();
+    let a = add_candidate(&mut tree, "model");
+    let chance = tree.branches[&a].chance_id.clone().unwrap();
+    let AgentCommand::StartCandidate { branch_id: b, rule_name, .. } = tree
+        .create_candidate(&chance, Some("other".into()), &json!({"payload":{"kind":"model_output"}}))
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(rule_name.as_deref(), Some("other"));
+    let entries = [a.clone(), b.clone()];
+    for (candidate, rule) in entries.iter().zip(["test", "other"]) {
+        assert_eq!(tree.branch_rule_name(candidate), Some(rule));
+        assert_eq!(tree.branch_proposal(candidate).unwrap().rule_name.as_deref(), Some(rule));
+        let work = SpeculationCoordinator::prepare_match_work(&tree, &policy, candidate, 200).unwrap();
+        let (result, _) = settle(&policy, &engine, work);
+        let ControlResult::Match(outcome) = result.unwrap() else { unreachable!() };
+        tree.cache_match(candidate, outcome);
+    }
+    let input = SpeculationCoordinator::prepare_dispose(&policy, &tree, "root", &entries, 200, false).unwrap();
+    let (result, trace) = settle(&policy, &engine, DispatchedOperation::Dispose(Box::new(input)));
+    assert!(result.is_ok(), "{:?}", result.err());
+    for (route, candidate) in [("rule.dispose/test", &a), ("rule.dispose/other", &b)] {
+        let (_, answer) = trace.answers.iter().find(|(stage, _)| stage == route).unwrap();
+        let answer = answer.as_object().unwrap();
+        assert_eq!(answer.len(), 1);
+        assert_eq!(answer[candidate]["intent"], "Discard");
+    }
+    let (_, answer) = trace.answers.iter().find(|(stage, _)| stage == "global_dispose").unwrap();
+    assert_eq!(answer.as_object().unwrap().len(), 2);
 }
 
 #[test]

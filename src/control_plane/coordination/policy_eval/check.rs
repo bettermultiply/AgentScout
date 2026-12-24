@@ -298,7 +298,7 @@ fn fixture(rule: &str, tool_chance: bool) -> Result<(SpeculativeTree, Vec<String
     let mut ids = Vec::new();
     for _ in 0..2 {
         let AgentCommand::StartCandidate { branch_id, .. } =
-            tree.create_candidate(&chance, &proposal)?
+            tree.create_candidate(&chance, Some(rule.into()), &proposal)?
         else {
             return Err("expected candidate".into());
         };

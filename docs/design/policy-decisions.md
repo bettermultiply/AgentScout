@@ -5,7 +5,7 @@
 Policy Decision 是策略针对投机执行作出的九类可替换选择，定义在抽象投机边上，运行时作用于通过 `admit` 登记的 **Chance** 并由 **Branch** 承载执行：
 
 - **顶层全局调度**：`select`（待选 Chance 选择）与 `rebalance`（运行/暂停候选重调度），以及可选顶层 `effect`（权威分支效果纪律）与可选顶层 `dispose`（跨规则全局协调）。
-- **顺序命名规则组（`rules`）**：每个待决边界按声明顺序匹配首个通过 `admit` 的规则组（至多创建一个 Chance），后续局部决策（`extent`、`predict`、`launch`、`effect`、`match`、`dispose`）绑定该 `rule_name`。
+- **顺序命名规则组（`rules`）**：每个待决边界按声明顺序匹配首个通过 `admit` 的规则组（至多创建一个 Chance）。`predict` / `launch` 使用 Chance 的准入规则；候选的 `extent`、`effect`、`match`、`dispose` 使用 Proposal / Branch 自身的规则，过继不会改变这一归属。
 
 九类 Decision 统一在 control plane 求值（声明式条件与内建模式走控制面内存快路径，自定义函数走受控 Python 求值器）。Instrumentation 仅使用控制面编译下发的无状态静态过滤表跳过无需裁决或结算的执行前往返，真实动作生命周期照常上报。
 

@@ -412,8 +412,7 @@ impl SpeculationCoordinator {
         tree: &SpeculativeTree, policy: &CompiledPolicy, branch_id: &str, descriptor: Value,
     ) -> Option<PolicyInput> {
         let branch = tree.branches.get(branch_id)?;
-        let rule = branch.chance_id.as_deref().and_then(|id| tree.chance(id).ok())
-            .and_then(|chance| chance.rule_name.as_deref());
+        let rule = tree.branch_rule_name(branch_id);
         if !policy.effect_rules(rule, Default::default()).0.custom {
             return None;
         }
@@ -661,11 +660,9 @@ impl SpeculationCoordinator {
                 .then(|| candidate.into()),
             effect: matches!(kind, AcceptanceKind::Full).then(|| {
                 let parent_rule = tree.branches.get(parent).filter(|branch| branch.role == BranchRole::Candidate)
-                    .and_then(|branch| branch.chance_id.as_ref()).and_then(|id| tree.chances.get(id))
-                    .and_then(|chance| chance.rule_name.as_deref());
+                    .and_then(|_| tree.branch_rule_name(parent));
                 let next = policy.domain_effect_rules(parent_rule);
-                let previous = branch.chance_id.as_ref().and_then(|id| tree.chances.get(id))
-                    .and_then(|chance| chance.rule_name.as_deref());
+                let previous = tree.branch_rule_name(candidate);
                 (!next.is_empty() || !policy.domain_effect_rules(previous).is_empty())
                     .then(|| (candidate.into(), next))
             }).flatten(),
@@ -1247,11 +1244,7 @@ impl SpeculationCoordinator {
     ) -> Result<MatchWorkInput, Box<dyn std::error::Error>> {
         let branch = tree.branch(candidate_id)?;
         let parent = tree.chance_parent(branch);
-        let rule_name = branch
-            .chance_id
-            .as_ref()
-            .and_then(|id| tree.chances.get(id))
-            .and_then(|chance| chance.rule_name.as_deref());
+        let rule_name = tree.branch_rule_name(candidate_id);
         let chance_id = branch.chance_id.as_deref();
         let reuse_boundary = tree.tool_reuse_boundary(branch);
         let (proposal_view, candidate_fact, candidate_facts, ..) =
@@ -1464,10 +1457,7 @@ impl SpeculationCoordinator {
         let mut ordered_ids: Vec<String> = entries.to_vec();
         ordered_ids.sort_by_key(|bid| {
             let branch = tree.branches.get(bid);
-            let rule_name = branch
-                .and_then(|b| b.chance_id.as_ref())
-                .and_then(|cid| tree.chances.get(cid))
-                .and_then(|c| c.rule_name.as_deref());
+            let rule_name = tree.branch_rule_name(bid);
             (policy.rule_order(rule_name), branch.map_or(u64::MAX, |b| b.generation))
         });
 
@@ -1497,7 +1487,7 @@ impl SpeculationCoordinator {
             if chance.parent_branch_id != parent_branch_id {
                 return Err("all candidates in a Dispose cohort must share parent_branch_id".into());
             }
-            union_fields.extend(policy.active_context_fields(Decision::Dispose, chance.rule_name.as_deref()));
+            union_fields.extend(policy.active_context_fields(Decision::Dispose, tree.branch_rule_name(cid_branch)));
             let meta = result_metadata(branch, &workspace);
             let write_summary = branch.progress.write_summary().or_else(|| {
                 let paths: std::collections::BTreeSet<String> = meta
@@ -1529,7 +1519,7 @@ impl SpeculationCoordinator {
             let branch = tree.branch(candidate_id)?;
             let chance_id = branch.chance_id.as_deref().ok_or("candidate Chance ID is missing")?;
             let chance = tree.chances.get(chance_id).ok_or("candidate Chance is missing")?;
-            let rule_name = chance.rule_name.as_deref();
+            let rule_name = tree.branch_rule_name(candidate_id);
             let proposal = tree.branch_proposal(candidate_id).ok_or("candidate Proposal is missing")?;
             let cached = tree.cached_match(candidate_id).ok_or("candidate Match outcome is missing before Dispose")?;
 
@@ -1583,7 +1573,7 @@ impl SpeculationCoordinator {
             let mut entry = json!({
                 "branch_id": candidate_id,
                 "chance_id": chance_id,
-                "rule_name": chance.rule_name,
+                "rule_name": rule_name,
                 "operation_id": chance.operation_id,
                 "proposal": proposal_view,
                 "match": match_json,
@@ -1637,10 +1627,10 @@ impl SpeculationCoordinator {
             }
             candidates_json.push(entry);
 
-            if let Some((_, indices, _)) = rule_group_indices.iter_mut().find(|(r, _, _)| *r == chance.rule_name) {
+            if let Some((_, indices, _)) = rule_group_indices.iter_mut().find(|(r, _, _)| r.as_deref() == rule_name) {
                 indices.push(idx);
             } else {
-                rule_group_indices.push((chance.rule_name.clone(), vec![idx], chance_id.to_owned()));
+                rule_group_indices.push((rule_name.map(str::to_owned), vec![idx], chance_id.to_owned()));
             }
 
             results.retain(|id, _| !branch.reused_source_actions.contains(id));
@@ -1663,7 +1653,7 @@ impl SpeculationCoordinator {
             candidates_meta.push(CohortCandidateMeta {
                 branch_id: candidate_id.clone(),
                 chance_id: chance_id.to_owned(),
-                rule_name: chance.rule_name.clone(),
+                rule_name: rule_name.map(str::to_owned),
                 verdict: cached.verdict.clone(),
                 match_policy_error: cached.policy_error.clone(),
                 yielded: branch.yielded,

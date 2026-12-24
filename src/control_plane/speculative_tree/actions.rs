@@ -1156,8 +1156,9 @@ impl SpeculativeTree {
                 self.authorize_authority(chance_id, actions)?;
             }
             Ok(ControlResult::Predictions(predictions)) => {
+                let rule_name = self.chance(chance_id)?.rule_name.clone();
                 for prediction in predictions {
-                    let command = self.create_candidate(chance_id, &prediction)?;
+                    let command = self.create_candidate(chance_id, rule_name.clone(), &prediction)?;
                     let child = match &command {
                         AgentCommand::StartCandidate { branch_id, .. } => branch_id.clone(),
                         _ => unreachable!(),
@@ -2427,12 +2428,13 @@ impl SpeculativeTree {
             let Some(chance) = self.chances.get(&chance_id) else {
                 continue;
             };
-            let gather = chance
-                .rule_name
-                .as_deref()
-                .and_then(|rule| self.dispose_gather.get(rule).copied())
-                .unwrap_or_default();
-            if gather == crate::control_plane::policy::DisposeGather::All {
+            let gathers_all = |id: &str| {
+                self.branch_rule_name(id)
+                    .and_then(|rule| self.dispose_gather.get(rule).copied())
+                    .unwrap_or_default() == crate::control_plane::policy::DisposeGather::All
+            };
+            let mut ready = ready;
+            if ready.iter().any(|id| gathers_all(id)) {
                 let waiting_for_sibling = chance.branch_ids.iter().any(|sibling| {
                     if ready.contains(sibling) {
                         return false;
@@ -2463,8 +2465,11 @@ impl SpeculativeTree {
                     }
                 });
                 if waiting_for_sibling {
-                    continue;
+                    ready.retain(|id| !gathers_all(id));
                 }
+            }
+            if ready.is_empty() {
+                continue;
             }
             let entry = by_parent
                 .entry(chance.parent_branch_id.clone())
@@ -2501,11 +2506,7 @@ impl SpeculativeTree {
             }
             ready.sort_by_key(|bid| {
                 let branch = &self.branches[bid];
-                let rule_idx = branch
-                    .chance_id
-                    .as_ref()
-                    .and_then(|cid| self.chances.get(cid))
-                    .and_then(|c| c.rule_name.as_ref())
+                let rule_idx = self.branch_rule_name(bid)
                     .and_then(|r| self.rule_order.get(r).copied())
                     .unwrap_or(usize::MAX);
                 (rule_idx, branch.generation)

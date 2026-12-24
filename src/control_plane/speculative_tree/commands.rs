@@ -371,6 +371,7 @@ impl SpeculativeTree {
             BranchRole::Authority,
             BranchStatus::Running,
             None,
+            None,
             (None, None),
         )?;
         self.change_authority(&branch_id)?;

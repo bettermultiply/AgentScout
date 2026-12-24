@@ -29,12 +29,7 @@ impl SpeculationCoordinator {
         let id = request.branch_id.as_str();
         let branch = tree.branch(id).map_err(|error| error.to_string())?;
         let candidate = branch.role == BranchRole::Candidate;
-        let rule = branch
-            .chance_id
-            .as_ref()
-            .and_then(|id| tree.chances.get(id))
-            .filter(|_| candidate)
-            .and_then(|chance| chance.rule_name.as_deref());
+        let rule = if candidate { tree.branch_rule_name(id) } else { None };
         let tool = request.action_kind == ActionKind::ToolExecution;
         let includes = |decision| only.is_none_or(|only| only == decision);
         let input = |decision, rule, mut payload: Value| {
