@@ -17,7 +17,9 @@ policy_model_grant:
   timeout_ms: 10000
 
 select:
+  function: select
   max_active_candidates: 4
+  policy_config: {max_active_model_explore: 2}
 rebalance: false
 
 dispose:
@@ -64,6 +66,7 @@ rules:
       draft:
         model: deepseek/deepseek-flash
         thinking: "low"
+        provenance: {label: model_explore}
         candidate_guidance: >-
           Focus on targeted read-only inspection of the most relevant unread source and test files.
           Do not edit files; gather concise, high-signal context for the main agent.

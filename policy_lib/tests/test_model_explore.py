@@ -23,6 +23,71 @@ def candidate(branch, offset, text, *, finished=True, rule='model_explore'):
 
 
 class ModelExploreTest(unittest.TestCase):
+    def test_select_reserves_remaining_slots_for_other_rules(self):
+        rules = ['model_explore'] * 3 + ['baseline_verification', 'bash_verification', 'test_ahead']
+        pending = [ap.PendingChance._from_raw({'chance_id': str(i), 'rule_name': rule})
+                   for i, rule in enumerate(rules)]
+
+        def select(active_rules, config):
+            scheduling = ap.SchedulingView._from_raw({
+                'active_candidate_count': len(active_rules),
+                'active_branches': [{'proposal_provenance': {'label': rule}} for rule in active_rules],
+            })
+            # The runtime applies the YAML global cap after the Python function returns.
+            return decisions.select(pending, scheduling, config)[:4 - len(active_rules)]
+
+        self.assertEqual(select([], {}), ['0', '1', '3', '4'])
+        self.assertEqual(select(['model_explore'], {}), ['0', '3', '4'])
+        self.assertEqual(select(['model_explore', 'model_explore'], {}), ['3', '4'])
+        self.assertEqual(select([], {'max_active_model_explore': 1}), ['0', '3', '4', '5'])
+
+    def test_admit_sleeps_until_authority_explores_new_code(self):
+        history = []
+        writes = ap.ActionWrites._from_raw(None)
+        reads = ap.ActionReads._from_raw(None)
+
+        def admit():
+            return model_explore.admit(history, writes, reads, '/repo', {})
+
+        def turn(*calls):
+            history.append(ap.ToolRecord._from_raw({'role': 'assistant'}))
+            for name, args in calls:
+                history.append(ap.ToolRecord._from_raw({
+                    'action_id': str(len(history)), 'name': name, 'status': 'succeeded',
+                    'arguments': args,
+                }))
+
+        turn()
+        self.assertTrue(admit())
+        turn(('read', {'path': 'src/main.py', 'offset': 1, 'limit': 10}),
+             ('read', {'path': 'src/main.py', 'offset': 11, 'limit': 10}))
+        self.assertTrue(admit())
+        turn(('read', {'path': '/repo/src/main.py', 'offset': 5, 'limit': 12}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': "python -c 'import main'"}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': "python - <<'PY'\nimport main\nPY"}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': 'git status --short && git log -1'}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': 'pytest'}), ('read', {'path': 'src/other.py'}))
+        self.assertTrue(admit())
+        turn()
+        self.assertFalse(admit())
+        turn(('bash', {'command': 'rg new_symbol src | head -30'}))
+        self.assertTrue(admit())
+        turn(('bash', {'command': 'rg new_symbol src | head -30'}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': 'rg newer_symbol src | head -30'}))
+        self.assertTrue(admit())
+        history.append(ap.ToolRecord._from_raw({
+            'name': 'read', 'status': 'succeeded', 'source_branch_id': 'scout',
+            'arguments': {'path': 'src/not_read_by_authority.py'},
+        }))
+        turn()
+        self.assertFalse(admit())
+        turn(('read', {'path': 'src/not_read_by_authority.py'}))
+        self.assertTrue(admit())
     def test_writes_outside_history_tail(self):
         history = [ap.ToolRecord._from_raw({'action_id': str(i), 'name': 'read', 'status': 'succeeded',
                                             'arguments': {'path': 'src/main.rs'}}) for i in range(64)]
