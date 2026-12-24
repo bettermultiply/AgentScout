@@ -278,7 +278,7 @@ impl SpeculationCoordinator {
         self.state_updates.borrow_mut().clear();
         let result = self.perform_operation(policy, engine, runtime, work)?;
         let updates = std::mem::take(&mut *self.state_updates.borrow_mut());
-        Ok(if updates.is_empty() { result } else {
+        Ok(if updates.is_empty() || matches!(result, ControlResult::AdmitFailed(_)) { result } else {
             ControlResult::WithPolicyState { result: Box::new(result), updates }
         })
     }
@@ -293,7 +293,7 @@ impl SpeculationCoordinator {
         use DispatchedOperation::*;
         match work {
             BeforeAction(input) => self.perform_before_action(policy, engine, *input)
-                .map(ControlResult::BeforeAction).map_err(|error| error.to_string()),
+                .map_err(|error| error.to_string()),
             MidInferenceAdmit(input) => self.perform_mid_inference_admit(policy, engine, *input)
                 .map(ControlResult::MidInferenceAdmit).map_err(|error| error.to_string()),
             Ready(result) => Ok(result),

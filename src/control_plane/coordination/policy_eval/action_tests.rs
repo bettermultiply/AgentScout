@@ -90,6 +90,84 @@ fn request(tree: &SpeculativeTree, branch: &str, id: &str, name: &str) -> Before
 }
 
 #[test]
+fn before_action_admit_failure_releases_authority_but_gate_failures_deny() {
+    use crate::control_plane::gateway::agent::protocol::AgentCommand;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = policy(dir.path());
+    fs::write(dir.path().join("actions.py"), r#"import time
+import ascout_policy as ap
+
+def admit(op):
+    if op.name == 'timeout':
+        time.sleep(30)
+    raise RuntimeError('admit failed')
+
+def extent(progress):
+    if progress.phase == 'model_inference':
+        raise RuntimeError('extent failed')
+    return ap.Extent.CONTINUE
+
+def effect():
+    raise RuntimeError('effect failed')
+
+def matched():
+    return ap.Match.incompatible()
+
+def discard(candidates):
+    return ap.Dispose({c.branch_id: ap.Discard() for c in candidates})
+"#).unwrap();
+    let engine = PolicyEngine::new("/usr/bin/python3".into(), Duration::from_secs(2)).unwrap();
+    let policy = engine.compile(&path).unwrap();
+    let mut tree = SpeculativeTree::new("agent".into());
+    tree.create_authority("root", "prompt").unwrap();
+    tree.bind_local_policy(policy.digest(), policy.launch_modes());
+    let chance = tree.admit_chance("root", "earlier", "model", Some("test".into()), json!({}), None, Some(10)).unwrap();
+    let AgentCommand::StartCandidate { branch_id, .. } = tree
+        .create_candidate(&chance, Some("test".into()), &json!({"payload":{"kind":"model_output"}}))
+        .unwrap()
+    else {
+        panic!()
+    };
+    for branch in ["root", &branch_id] {
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: branch.into() }).unwrap();
+    }
+    let mut capabilities = RuntimeCapabilities::default();
+    capabilities.effect_protection.fs_cow = true;
+    for (branch, name, boundary, reason, phase) in [
+        ("root", "model", ActionDecision::Admit, "admit failed", "execute"),
+        (branch_id.as_str(), "model", ActionDecision::Extent, "extent failed", "deny"),
+        (branch_id.as_str(), "bash", ActionDecision::Effect, "effect failed", "deny"),
+        ("root", "timeout", ActionDecision::Admit, "Policy deadline exceeded", "execute"),
+    ] {
+        let req = request(&tree, branch, name, name);
+        let (id, work) = tree.before_action(req).unwrap().operations.pop().unwrap();
+        let mut coordinator = SpeculationCoordinator::default();
+        *coordinator.settlement_trace.get_mut() = Some(SettlementTrace::default());
+        let input = SpeculationCoordinator::prepare(&tree, &policy, &capabilities, &work, 200).unwrap();
+        let result = coordinator.perform(&policy, &engine, &NoRuntime, input);
+        let actions = tree.complete_work(id, result).unwrap();
+        let trace = coordinator.settlement_trace.take().unwrap();
+        let recorded = trace.actions.last().unwrap();
+        assert_eq!(recorded.decision.name(), boundary.name());
+        let (stage, value) = recorded.answers.last().unwrap();
+        assert_eq!(stage, "error");
+        let error = value.as_str().unwrap();
+        assert!(error.contains(reason), "{error}");
+        assert!(actions.records.iter().any(|r| r["message"] == "policy_error" && r["reason"] == error));
+        let [AgentCommand::ResolvePending { outcome: Some(outcome), .. }] = actions.commands.as_slice() else {
+            panic!("expected action reply for {name}")
+        };
+        assert_eq!(outcome["phase"], phase, "{error}");
+        if phase == "execute" {
+            assert_eq!(outcome["speculation_skipped"], true);
+            assert!(actions.operations.is_empty());
+        }
+    }
+}
+
+#[test]
 fn effective_action_boundaries_reproject_raw_history_paths_and_policy_state() {
     use crate::control_plane::gateway::agent::protocol::{ActionStatus, AgentCommand};
     let dir = tempfile::tempdir().unwrap();

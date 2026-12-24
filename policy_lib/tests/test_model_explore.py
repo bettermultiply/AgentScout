@@ -1,3 +1,4 @@
+from inspect import signature
 from pathlib import Path
 import sys
 import unittest
@@ -47,7 +48,7 @@ class ModelExploreTest(unittest.TestCase):
         reads = ap.ActionReads._from_raw(None)
 
         def admit():
-            return model_explore.admit(history, writes, reads, '/repo', {})
+            return model_explore.admit(history, writes, '/repo', {}, action_reads=reads)
 
         def turn(*calls):
             history.append(ap.ToolRecord._from_raw({'role': 'assistant'}))
@@ -88,21 +89,40 @@ class ModelExploreTest(unittest.TestCase):
         self.assertFalse(admit())
         turn(('read', {'path': 'src/not_read_by_authority.py'}))
         self.assertTrue(admit())
+
+    def test_coding_admit_does_not_request_action_reads(self):
+        self.assertNotIn('action_reads', signature(decisions.model_explore_admit).parameters)
+
+    def test_read_shift_evidence_is_optional(self):
+        history = [ap.ToolRecord._from_raw({'action_id': 'read', 'name': 'read', 'status': 'succeeded',
+                                            'arguments': {'path': 'written.py'}})]
+        writes = ap.ActionWrites._from_raw({'by_action': [{'action_id': 'earlier', 'mounts': {
+            'workspace': {'paths': ['written.py'], 'publish': True},
+        }}]})
+        reads = ap.ActionReads._from_raw({'by_action': [{'action_id': 'read', 'mounts': {
+            'workspace': {'paths': ['other.py'], 'publish': True},
+        }}]})
+        for reenter in (False, True):
+            config = {'reenter_on_read_shift': reenter}
+            with self.subTest(reenter=reenter):
+                self.assertFalse(model_explore.admit(history, writes, workspace='/repo', policy_config=config))
+                self.assertEqual(model_explore.admit(history, writes, action_reads=reads, workspace='/repo',
+                                                     policy_config=config), reenter)
+
     def test_writes_outside_history_tail(self):
         history = [ap.ToolRecord._from_raw({'action_id': str(i), 'name': 'read', 'status': 'succeeded',
                                             'arguments': {'path': 'src/main.rs'}}) for i in range(64)]
         writes = ap.ActionWrites._from_raw({'by_action': [{'action_id': 'earlier', 'mounts': {
             'workspace': {'paths': ['src/main.rs'], 'publish': True},
         }}]})
-        reads = ap.ActionReads._from_raw(None)
-        self.assertFalse(model_explore.admit(history, writes, reads, '/repo', {}))
+        self.assertFalse(model_explore.admit(history, writes, '/repo', {}))
         config = {'reenter_on_read_shift': True}
-        self.assertFalse(model_explore.admit(history, writes, reads, '/repo', config))
+        self.assertFalse(model_explore.admit(history, writes, '/repo', config))
         history[0] = ap.ToolRecord._from_raw({'action_id': '0', 'name': 'read', 'status': 'succeeded',
                                              'arguments': {'path': 'README.md'}})
-        self.assertTrue(model_explore.admit(history, writes, reads, '/repo', config))
+        self.assertTrue(model_explore.admit(history, writes, '/repo', config))
         unknown = ap.ActionWrites._from_raw({'by_action': [{'action_id': 'earlier', 'truncated': True}]})
-        self.assertFalse(model_explore.admit(history, unknown, reads, '/repo', {}))
+        self.assertFalse(model_explore.admit(history, unknown, '/repo', {}))
 
     def test_shared_dispose_filters_overlap_and_budget_without_rewriting(self):
         candidates = [candidate('first', 1, '123456'), candidate('overlap', 6, 'overlap'),

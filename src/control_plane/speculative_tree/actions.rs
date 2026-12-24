@@ -139,6 +139,7 @@ impl ControlOperation {
 #[derive(Serialize)]
 pub enum ControlResult {
     BeforeAction(BeforeActionOutcome),
+    AdmitFailed(String),
     MidInferenceAdmit(MidInferenceAdmitOutcome),
     WithPolicyState {
         result: Box<ControlResult>,
@@ -481,6 +482,14 @@ impl SpeculativeTree {
         let BeforeActionRequest { branch_id, action_id, action_kind, name, arguments, checkpoint, timestamp_ms, .. } = request;
         let outcome = match result {
             Ok(ControlResult::BeforeAction(outcome)) => outcome,
+            Ok(ControlResult::AdmitFailed(error)) => {
+                actions.records.push(json!({"message":"policy_error", "decision":"admit.check", "reason":error}));
+                if branch.role == BranchRole::Authority {
+                    BeforeActionOutcome::Allow
+                } else {
+                    BeforeActionOutcome::Deny { reason: error }
+                }
+            }
             Err(error) => {
                 actions.records.push(json!({"message":"policy_error", "decision":"before_action", "reason":error}));
                 BeforeActionOutcome::Deny { reason: error }
