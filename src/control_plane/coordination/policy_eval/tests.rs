@@ -10,7 +10,7 @@ fn coding() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml")
 }
 
-fn fixture_policy(
+pub(super) fn fixture_policy(
     dir: &Path,
     history: usize,
     ignore: &str,
@@ -72,7 +72,7 @@ rules:
     path
 }
 
-fn tree() -> SpeculativeTree {
+pub(super) fn tree() -> SpeculativeTree {
     let mut tree = SpeculativeTree::new("agent".into());
     tree.set_execution_id("test-run".into()).unwrap();
     tree.create_authority("root", "prompt").unwrap();
@@ -96,7 +96,7 @@ fn tree() -> SpeculativeTree {
     tree
 }
 
-fn add_candidate(tree: &mut SpeculativeTree, op: &str) -> String {
+pub(super) fn add_candidate(tree: &mut SpeculativeTree, op: &str) -> String {
     let chance = tree
         .admit_chance(
             "root",
@@ -149,7 +149,7 @@ fn tool(tree: &mut SpeculativeTree, branch: &str, id: &str, evidence: Value) {
     .unwrap();
 }
 
-fn settle(
+pub(super) fn settle(
     policy: &CompiledPolicy,
     engine: &PolicyEngine,
     work: DispatchedOperation,
