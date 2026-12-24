@@ -76,10 +76,7 @@ impl SpeculativeTree {
                 base_mark_id: None,
                 deferred_fork_env_id: None,
                 deferred_forked: false,
-                wait: Some(ChanceWait {
-                    requested_at,
-                    deadline_at: requested_at + COMMAND_TIMEOUT_MS,
-                }),
+                wait: Some(ChanceWait { requested_at }),
                 timing: ChanceTiming::admitted(std::time::Instant::now()),
             },
         );
@@ -611,6 +608,55 @@ impl SpeculativeTree {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn active_chance_wait_does_not_set_a_command_deadline() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted {
+            branch_id: "authority".into(),
+        })
+        .unwrap();
+        let chance_id = tree
+            .admit_chance("authority", "bash-1", "bash", None, json!({}), None, None)
+            .unwrap();
+        let requested_at = now_ms() - COMMAND_TIMEOUT_MS - 1;
+        let wait: ChanceWait = serde_json::from_value(json!({
+            "requested_at": requested_at,
+            "deadline_at": requested_at + COMMAND_TIMEOUT_MS,
+        }))
+        .unwrap();
+        assert_eq!(wait.requested_at, requested_at);
+        tree.chance_mut(&chance_id).unwrap().wait = Some(wait);
+
+        let deadline = tree.next_deadline();
+        let error = tree.check_command_deadlines().err().map(|err| err.kind());
+        assert_eq!((deadline, error), (None, None));
+    }
+
+    #[test]
+    fn startup_and_command_confirmation_still_time_out() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.branch_mut("authority").unwrap().startup_deadline = Some(0);
+        assert_eq!(tree.next_deadline(), Some(0));
+        let err = tree.check_command_deadlines().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("Agent startup timed out"));
+
+        tree.handle_message(AgentMessage::BranchStarted {
+            branch_id: "authority".into(),
+        })
+        .unwrap();
+        let command_id = tree
+            .register("authority", CommandOperation::Promote, None, 0)
+            .unwrap();
+        tree.pending_commands.get_mut(&command_id).unwrap().deadline_at = 0;
+        assert_eq!(tree.next_deadline(), Some(0));
+        let err = tree.check_command_deadlines().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("confirmation timed out"));
+    }
 
     #[test]
     fn yielded_candidate_reattaches_across_rules_without_changing_ownership() {
