@@ -102,19 +102,20 @@ impl SpeculativeTree {
     }
 
     fn reattach_yielded_candidates(&mut self, parent: &str, next: &str) -> io::Result<()> {
-        let next_kind = self.chances.get(next).and_then(|chance| chance.speculation_kind);
+        let next_chance = self.chances.get(next);
+        let next_kind = next_chance.and_then(|chance| chance.speculation_kind);
+        let next_rule = next_chance.and_then(|chance| chance.rule_name.as_deref());
         let candidates: Vec<_> = self.pending_candidates().into_iter().filter(|id| {
             let branch = &self.branches[id];
-            let old_kind = branch.chance_id.as_deref()
-                .and_then(|cid| self.chances.get(cid))
-                .and_then(|chance| chance.speculation_kind);
+            let old_chance = branch.chance_id.as_deref().and_then(|cid| self.chances.get(cid));
+            let old_kind = old_chance.and_then(|chance| chance.speculation_kind);
+            let old_rule = old_chance.and_then(|chance| chance.rule_name.as_deref());
             branch.yielded
                 && self.chance_parent(branch) == Some(parent)
                 && !self.yield_candidate_stopped(branch)
+                && old_rule == next_rule
                 && (old_kind.is_none() || next_kind.is_none() || old_kind == next_kind)
-                && branch.chance_id.as_deref()
-                    .and_then(|cid| self.chances.get(cid))
-                    .is_none_or(|chance| chance.authority != AuthorityState::Fetching)
+                && old_chance.is_none_or(|chance| chance.authority != AuthorityState::Fetching)
         }).collect();
         for id in candidates {
             let old = self.branches[&id].chance_id.clone().unwrap();
@@ -173,10 +174,14 @@ impl SpeculativeTree {
                 .filter(|id| self.chance_parent(&self.branches[id]) == Some(b1_id.as_str()))
                 .collect();
             let mut reparented_any = false;
+            let next_rule = self.chances.get(next).and_then(|chance| chance.rule_name.clone());
             for b2_id in children {
                 let Some(c2_id) = self.branches[&b2_id].chance_id.clone() else {
                     continue;
                 };
+                if self.chances.get(&c2_id).and_then(|c| c.rule_name.as_deref()) != next_rule.as_deref() {
+                    continue;
+                }
                 let Some(b2_proposal) = self.branch_proposal(&b2_id).cloned() else {
                     continue;
                 };
@@ -584,5 +589,73 @@ impl SpeculativeTree {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn yielded_candidate_only_reattaches_to_same_rule() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted {
+            branch_id: "authority".into(),
+        })
+        .unwrap();
+
+        let c1 = tree
+            .admit_chance(
+                "authority",
+                "model-1",
+                "model",
+                Some("model_explore".into()),
+                json!({}),
+                None,
+                Some(100),
+            )
+            .unwrap();
+        let AgentCommand::StartCandidate { branch_id: b1, .. } = tree
+            .create_candidate(&c1, &json!({"kind": "model_output"}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.branch_mut(&b1).unwrap().yielded = true;
+
+        // Different rule on the same ModelInference boundary must NOT hijack b1.
+        let c2 = tree
+            .admit_chance(
+                "authority",
+                "model-2",
+                "model",
+                Some("test_ahead".into()),
+                json!({}),
+                None,
+                Some(200),
+            )
+            .unwrap();
+        assert_eq!(tree.branches[&b1].chance_id.as_deref(), Some(c1.as_str()));
+        assert!(tree.branches[&b1].yielded);
+        assert!(!tree.branches[&b1].reattached);
+        assert!(tree.chances[&c2].branch_ids.is_empty());
+
+        // Same rule may reattach b1.
+        let c3 = tree
+            .admit_chance(
+                "authority",
+                "model-3",
+                "model",
+                Some("model_explore".into()),
+                json!({}),
+                None,
+                Some(300),
+            )
+            .unwrap();
+        assert_eq!(tree.branches[&b1].chance_id.as_deref(), Some(c3.as_str()));
+        assert!(!tree.branches[&b1].yielded);
+        assert!(tree.branches[&b1].reattached);
     }
 }
