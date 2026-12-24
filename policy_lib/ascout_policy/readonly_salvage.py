@@ -6,11 +6,54 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.info_match import filter_novel_readonly
+from ascout_policy.info_match import InfoSet, _has_facts, _match_info, _merge, extract_info_set, filter_novel_readonly
 from ascout_policy.shell_parse import entry_output
 from ascout_policy.verification import contains_verification, is_verification_command
 
 _REFERENCE_HEADER = 'Additional message for reference:'
+
+
+class ReadonlySalvageBatch:
+    """Select a subset of the original notifications in batch order."""
+
+    def __init__(self, workspace: str, max_batch_chars: int = 16000):
+        self.workspace = workspace
+        self.max_batch_chars = max_batch_chars
+        self.seen_notifications: set[str] = set()
+        self.covered_info = InfoSet()
+        self.batch_chars = 0
+
+    def select(
+        self, candidate: ap.DisposeCandidate, results: Sequence[ap.DeliveredResult],
+    ) -> list[ap.DeliveredResult]:
+        actions = {action.action_id: action for action in candidate.candidate_results} if results else {}
+        selected = []
+        for result in results:
+            text = result.notification
+            if text in self.seen_notifications or (
+                self.batch_chars and self.batch_chars + len(text) > self.max_batch_chars
+            ):
+                continue
+            action = actions.get(result.id)
+            info = extract_info_set(
+                [{'name': action.tool_name, 'arguments': action.arguments}], workspace=self.workspace,
+            ) if action is not None else InfoSet()
+            if info.pure_readonly and _has_facts(info):
+                coverage = _match_info(self.covered_info, info)
+                if coverage['matched'] or coverage['coverage'] >= 0.5:
+                    continue
+                for covered, incoming in ((self.covered_info.file_ranges, info.file_ranges),
+                                          (self.covered_info.tail_ranges, info.tail_ranges)):
+                    for path, ranges in incoming.items():
+                        covered[path] = _merge([*covered.get(path, ()), *ranges])
+                self.covered_info.searches.update(info.searches)
+                self.covered_info.observations.update(info.observations)
+                self.covered_info.limited.update(info.limited)
+                self.covered_info.absolute_cd.update(info.absolute_cd)
+            selected.append(result)
+            self.seen_notifications.add(text)
+            self.batch_chars += len(text)
+        return selected
 
 
 def truncate_text(text: str, max_chars: int | None) -> str:

@@ -15,7 +15,7 @@ import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import is_scratch_write, path_overlaps, workspace_shell_boundary
 from ascout_policy.info_match import extract_info_set, is_readonly_action
-from ascout_policy.readonly_salvage import collect_readonly_salvage
+from ascout_policy.readonly_salvage import ReadonlySalvageBatch, collect_readonly_salvage
 
 
 def _normalize_path(path: str, workspace: str) -> str:
@@ -47,6 +47,13 @@ def _readonly_action(tool: str | None, arguments: Mapping[str, Any]) -> bool:
     return False
 
 
+def _write_paths(record: ap.ActionWriteRecord, workspace: str) -> set[str]:
+    return {
+        _normalize_path(path, workspace)
+        for path in record.published_paths if not is_scratch_write(path, workspace)
+    }
+
+
 def _entry_write_paths(
     entry: ap.ToolRecord,
     writes_by_action: Mapping[str, ap.ActionWriteRecord],
@@ -54,20 +61,8 @@ def _entry_write_paths(
 ) -> tuple[bool, set[str]]:
     record = writes_by_action.get(entry.action_id)
     if record is not None:
-        paths = {
-            _normalize_path(p, workspace)
-            for p in record.published_paths
-            if not is_scratch_write(p, workspace)
-        }
-        if paths:
-            return True, paths
-        if (
-            record.truncated
-            and entry.tool_name in ('edit', 'write', 'bash')
-            and not _readonly_action(entry.tool_name, entry.arguments)
-        ):
-            return True, set()
-        return False, set()
+        paths = _write_paths(record, workspace)
+        return bool(paths) or record.truncated, paths
 
     if entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED:
         path = entry.arguments.get('path')
@@ -130,8 +125,15 @@ def admit(
     policy_config: Mapping[str, Any],
 ) -> bool:
     writes_by_action = {w.action_id: w for w in action_writes.by_action}
+    visible_actions = {entry.action_id for entry in history}
     last_write_idx: int | None = None
     written_paths: set[str] = set()
+    for action_id, record in writes_by_action.items():
+        if action_id not in visible_actions:
+            paths = _write_paths(record, workspace)
+            if paths or record.truncated:
+                last_write_idx = -1
+                written_paths.update(paths)
     for idx, entry in enumerate(history):
         wrote, paths = _entry_write_paths(entry, writes_by_action, workspace)
         if wrote:
@@ -187,14 +189,13 @@ def match(
     return ap.Match.incompatible({'salvage_count': len(safe)}, salvageable_results=safe)
 
 
-def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
-    seen: set[str] = set()
+def dispose(
+    candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
+) -> ap.Dispose:
+    batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
     dispositions: dict[str, ap.Disposition] = {}
     for cand in candidates:
-        safe = [
-            res for res in cand.match.salvageable_results
-            if not (res.notification in seen or seen.add(res.notification))
-        ]
+        safe = batch.select(cand, cand.match.salvageable_results)
         if not cand.is_finished:
             dispositions[cand.branch_id] = ap.Yield(results=safe)
         else:

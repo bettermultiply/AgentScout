@@ -5,6 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
+from ascout_policy.readonly_salvage import ReadonlySalvageBatch
 
 import baseline_verification
 import model_explore
@@ -83,8 +84,10 @@ def model_explore_match(
     )
 
 
-def model_explore_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
-    return model_explore.dispose(candidates)
+def model_explore_dispose(
+    candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
+) -> ap.Dispose:
+    return model_explore.dispose(candidates, workspace, policy_config)
 
 
 def test_ahead_admit(history: ap.History, action_writes: ap.ActionWrites) -> bool:
@@ -176,9 +179,11 @@ def verification_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     return verification.dispose(candidates)
 
 
-def global_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+def global_dispose(
+    candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
+) -> ap.Dispose:
     promoted_chances: set[str] = set()
-    seen_notifications: set[str] = set()
+    batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
     dispositions: dict[str, ap.Disposition] = {}
     for candidate in candidates:
         disposition = candidate.local_disposition or ap.Discard()
@@ -194,11 +199,7 @@ def global_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
             and (not isinstance(disposition, ap.Salvage) or disposition.model_output is None)
             and all(not result.files for result in disposition.results)
         ):
-            kept = []
-            for result in disposition.results:
-                if result.notification not in seen_notifications:
-                    kept.append(result)
-                    seen_notifications.add(result.notification)
+            kept = batch.select(candidate, disposition.results)
             if isinstance(disposition, ap.Yield):
                 disposition = ap.Yield(results=kept)
             else:

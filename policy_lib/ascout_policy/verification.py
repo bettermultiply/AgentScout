@@ -279,6 +279,24 @@ def _exit_preserving_log_display(command):
     return '>' in first and _log_display(command[command.index('>') + 1:], '.')
 
 
+_SED_PRINT_ADDRESS = r'(?:[0-9]+|\$|/(?:\\[^\n]|[^/\\\[\n])*/)'
+_SED_PRINT = re.compile(rf'[ \t]*(?:{_SED_PRINT_ADDRESS}(?:[ \t]*,[ \t]*{_SED_PRINT_ADDRESS})?[ \t]*)?p[ \t]*')
+
+
+def _is_sed_stream_filter(args):
+    quiet = ('-n', '--quiet', '--silent')
+    options, operands = shell._options(args, quiet, ('-e', '--expression'), intermixed=True)
+    scripts = [value for flag, value in options if flag not in quiet]
+    if scripts and operands:
+        return False
+    if not scripts:
+        if len(operands) != 1:
+            return False
+        scripts = operands
+    return (any(flag in quiet for flag, _ in options)
+            and all(_SED_PRINT.fullmatch(script) for script in scripts))
+
+
 def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
     if not isinstance(command, str):
         return []
@@ -287,6 +305,7 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
         return []
     parts, start, redirect = [], 0, None
     log_suffix = None
+    filter_start = len(command)
     for match in shell._shell_tokens(command):
         operator = match['operator']
         if not operator or operator == '$' or match.start() < start:
@@ -309,19 +328,23 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
                 for index, ((name, *args), separator) in enumerate(filters):
                     if separator != ('|' if index < len(filters) - 1 else None):
                         return []
-                    if name in ('head', 'tail') and separator is None:
+                    if any(type(arg) is not str for arg in args):
+                        return []
+                    if name in ('head', 'tail'):
                         shell._line_ranges(name, args, '.', stream=True)
-                    elif name in ('grep', 'egrep', 'fgrep'):
+                    elif name in ('grep', 'egrep', 'fgrep', 'rg'):
                         options, operands = shell._search_options(name, args)
-                        if (len(operands) != int(not any(flag in ('-e', '--regexp') for flag, _ in options))
+                        pattern_count = int(not any(flag in ('-e', '--regexp') for flag, _ in options))
+                        if (len(operands) < pattern_count or operands[pattern_count:] not in ([], ['-'])
                                 or any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options)):
                             return []
-                    else:
+                    elif name != 'sed' or not _is_sed_stream_filter(args):
                         return []
                 if not filters:
                     return []
             except (ValueError, IndexError):
                 return []
+            filter_start = match.end()
             redirect = match.start() if redirect is None else redirect
             break
         if operator == '&' and command.startswith('&&', match.start()) and match.start() >= start:
@@ -339,6 +362,11 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
     parts.append(command[start:redirect])
     local_dirs = []
     unchecked = re.sub(r'\$\{PWD\}|\$PWD(?!\w)', lambda match: ' ' * len(match[0]), command)
+    # A dollar in a single-quoted stream pattern is not an expansion.
+    unchecked = unchecked[:filter_start] + shell._UNQUOTED.sub(
+        lambda match: match[0].replace('$', ' ') if match[0].startswith("'") else match[0],
+        unchecked[filter_start:],
+    )
     if log_suffix is not None and redirect is not None and _log_display(log_suffix, _directory((*cwd, *local_dirs), None)):
         unchecked = unchecked[:redirect + 1] + ' ' * (len(unchecked) - redirect - 1)
     if '$' in unchecked:
@@ -552,6 +580,7 @@ def _normalize(words, environment=()):
         return name, tuple(args), None, frozenset(environment)
 
     options, targets = [], []
+    maxfail = 0
     values = list(reversed(args))
     while values:
         arg = values.pop()
@@ -560,6 +589,9 @@ def _normalize(words, environment=()):
             targets.extend(_pytest_target(word) if pytest else word for word in reversed(values))
             break
         if pytest:
+            if not equal and (flag == '--exitfirst' or re.fullmatch(r'-[qvx]+', flag) and 'x' in flag):
+                maxfail = 1
+                continue
             if re.fullmatch(r'-[qv]+', flag) or flag in VERIFICATION_SPEC.pytest_ignored_flags:
                 continue
             if flag in VERIFICATION_SPEC.pytest_value_flags:
@@ -573,6 +605,12 @@ def _normalize(words, environment=()):
                 if value is None:
                     return None
                 if (flag, value) == ('-p', 'no:cacheprovider') or flag in {'-o', '--override-ini'} and value.startswith('cache_dir='):
+                    continue
+                if flag == '--maxfail':
+                    try:
+                        maxfail = max(0, int(value))
+                    except ValueError:
+                        return None
                     continue
                 options.append((flag, value))
                 continue
@@ -592,6 +630,8 @@ def _normalize(words, environment=()):
         targets.append(_pytest_target(arg) if pytest else arg)
     if django:
         return name, tuple(targets), None, frozenset(environment)
+    if maxfail:
+        options.append(('--maxfail', str(maxfail)))
     return name, tuple(item for pair in sorted(options) for item in pair), frozenset(targets), frozenset(environment)
 
 
@@ -964,6 +1004,15 @@ def _covers(candidate, required, workspace):
     elif cwd != required_cwd:
         if workspace or dirs and required_dirs or not (cwd.startswith('/') or required_cwd.startswith('/')):
             return False
+    if targets is not None and required_targets is not None:
+        candidate_options = list(zip(args[::2], args[1::2]))
+        required_options = list(zip(required_args[::2], required_args[1::2]))
+        candidate_limit = next((int(value) for flag, value in candidate_options if flag == '--maxfail'), 0)
+        required_limit = next((int(value) for flag, value in required_options if flag == '--maxfail'), 0)
+        if candidate_limit and (not required_limit or candidate_limit < required_limit):
+            return False
+        args = [pair for pair in candidate_options if pair[0] != '--maxfail']
+        required_args = [pair for pair in required_options if pair[0] != '--maxfail']
     if args != required_args:
         return False
     if targets is None or required_targets is None:
@@ -1102,6 +1151,35 @@ def workspace_verification(command: str | None, workspace: str | None = None) ->
                 elif component and component != '.':
                     cwd.append(component)
     return bool(checks)
+
+
+def verification_output_covers(candidate: str, required: str) -> bool:
+    """Do not replace output with a differently filtered candidate stream."""
+    if candidate == required:
+        return True
+
+    def filters(command):
+        return [token for token in shell._shell_tokens(command) if token['operator'] in ('|', '>')]
+
+    candidate_filters = filters(candidate)
+    if not candidate_filters:
+        return True
+    # With multiple checks or observations, matching filter text alone doesn't
+    # establish which output it applies to.
+    required_filters = filters(required)
+    if not required_filters or any(token['operator'] == '>' for token in (*candidate_filters, *required_filters)):
+        return False
+    for command in (candidate, required):
+        batch = _command(command)
+        if not batch or len(batch.checks) != 1 or batch.observations or batch.has_scratch_setup:
+            return False
+
+    def pipeline_key(command, pipe):
+        merge_stderr = any(token['operator'] == '2>&1' and token.start() < pipe
+                           for token in shell._shell_tokens(command))
+        return merge_stderr, _debug_stage_key(command[pipe:])
+
+    return pipeline_key(candidate, candidate_filters[0].start()) == pipeline_key(required, required_filters[0].start())
 
 
 def covers_verification(previous: str, command: str, workspace: str | None = None) -> bool:
