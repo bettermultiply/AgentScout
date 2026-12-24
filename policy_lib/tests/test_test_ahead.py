@@ -3,7 +3,10 @@ from pathlib import Path
 import unittest
 
 import ascout_policy as ap
-from ascout_policy.verification import covers_verification, is_verification_command, verification_output_covers
+from ascout_policy.verification import (
+    covers_verification, covers_verification_statement, is_verification_command,
+    match_verification_calls, verification_output_covers,
+)
 
 
 COMMAND = 'cargo test --lib runtime::backends::filesystem'
@@ -69,6 +72,29 @@ class VerificationPrefixTest(unittest.TestCase):
             self.assertTrue(covers_verification(f'{broad} --maxfail=3', narrow))
             self.assertFalse(covers_verification(narrow, f'{narrow} --maxfail=3'))
         self.assertTrue(covers_verification(f'{broad} --maxfail=0', f'{broad} -x'))
+
+    def test_directory_superset_with_trailing_diagnostics(self):
+        broad = 'cd /workspace && python -m pytest astropy/ccddata astropy/nddata -q -p no:cacheprovider'
+        narrow = ('cd /workspace && python -m pytest astropy/ccddata astropy/nddata/mixins '
+                  '-q -p no:cacheprovider 2>&1 | tail -1')
+        compound = narrow + '; echo ===; grep -n "^Bug Fixes" CHANGES.rst | head -2'
+        self.assertTrue(match_verification_calls([bash(broad)], [bash(narrow)], workspace='/workspace')['matched'])
+        self.assertFalse(match_verification_calls([bash(broad)], [bash(compound)], workspace='/workspace')['matched'])
+        self.assertTrue(covers_verification_statement(broad, compound, '/workspace'))
+        self.assertFalse(covers_verification_statement(narrow, broad + '; echo ===', '/workspace'))
+
+    def test_statement_scope_safety(self):
+        candidate = 'pytest tests/test_merge.py'
+        for command in (
+            'cd inner && git diff && pytest tests/test_merge.py -k attrs',
+            'git stash && pytest tests/test_merge.py -k attrs',
+            'git diff && pytest tests/test_other.py -k attrs',
+        ):
+            self.assertFalse(covers_verification_statement(candidate, command, '/workspace'), command)
+        required = 'git diff && pytest tests/test_merge.py -k attrs'
+        for suffix in ('-k other', '-m smoke', '-x', '--ignore=tests/test_merge.py'):
+            self.assertFalse(covers_verification_statement(f'{candidate} {suffix}', required, '/workspace'), suffix)
+        self.assertFalse(covers_verification(candidate, 'pytest tests/test_merge.py -k attrs'))
 
     def test_semantic_environment_changes_do_not_match(self):
         for prefix in ('env -u RUSTFLAGS', 'env --unset=PATH', 'env -i',
@@ -217,6 +243,25 @@ class TestAheadSalvageTest(unittest.TestCase):
                 self.assertIn('10 passed', note)
                 self.assertLessEqual(note.count('old warning'), 19)
                 self.assertLessEqual(len(note), 1500)
+
+    def test_pytest_summary_for_recorded_compound_shapes(self):
+        check = 'pytest tests/test_merge.py'
+        action = result(command=check, output='10 passed')
+        for command in (
+            f'{check} 2>&1 | tail -3; echo "---"; pytest tests/ -q -x 2>&1 | tail -3',
+            f'cd /workspace && git diff; echo; {check} -q 2>&1 | tail -1',
+            f'cd /workspace && git diff && {check} -q -k "attrs" 2>&1 | tail -2',
+            f'{check} > /tmp/pt_full.log 2>&1; echo "exit=$?"; grep -E "passed|failed" /tmp/pt_full.log | head -20',
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(covers_verification_statement(check, command, '/workspace'))
+                disp = self.disposition([bash(command)], action=action, eligible=True)
+                self.assertIsInstance(disp, ap.Salvage)
+                self.assertFalse(disp.reuse_tool_result)
+                self.assertIn(check, disp.results[0].notification)
+        for command in (f'{check}; echo "$(touch report)"', f'{check}; touch report',
+                        f'{check} > /tmp/../workspace/report.log 2>&1; echo "exit=$?"'):
+            self.assertEqual(self.disposition([bash(command)], action=action), ap.Yield())
 
     def test_failure_summary_ends_candidate_and_preserves_exit_code(self):
         disp = self.disposition([bash(COMMAND)], reuse_eligible=False, finished=False, action=result(

@@ -385,15 +385,18 @@ def match(
         # An absent outcome is not a text-only turn.
         return ap.Match.incompatible({**details, 'await_next': True})
 
-    corresponding = matching_calls or any(
-        call.get('id') not in claimed
-        and (command := _verification_command(call)) is not None
-        and covers_verification_statement(cand_cmd, command, workspace)
-        for call in calls
-    )
+    references = {
+        command for call in calls
+        if call.get('id') not in claimed
+        and (call.get('name') or call.get('tool_name')) == 'bash'
+        and isinstance(command := (call.get('arguments') or {}).get('command'), str)
+        and covers_verification_statement(cand_cmd, command, workspace, require_non_mutating=True)
+    }
     # Unknown calls may still write. Wait for observed writes before handing off text.
-    if action is None or not corresponding or not all(
-        _no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
+    if action is None or not (matching_calls or references) or not all(
+        _no_write_intent(tool := call.get('name') or call.get('tool_name'), args := call.get('arguments'))
+        or (tool == 'bash' and isinstance(args, Mapping) and isinstance(command := args.get('command'), str)
+            and command in references)
         for call in authority_tools
     ):
         return ap.Match.incompatible({**details, 'await_next': premise == 'unmodified'})
