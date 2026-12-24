@@ -283,7 +283,7 @@ fn atomic(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> {
     Ok(())
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
+fn read_bytes(path: &Path) -> Result<Vec<u8>, Error> {
     let mut data = Vec::new();
     File::open(path)?
         .take((MAX_OBJECT + 1) as u64)
@@ -291,7 +291,11 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
     if data.len() > MAX_OBJECT {
         return Err("policy evidence object exceeds size limit".into());
     }
-    Ok(serde_json::from_slice(&data)?)
+    Ok(data)
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Error> {
+    Ok(serde_json::from_slice(&read_bytes(path)?)?)
 }
 
 impl Sink {
@@ -643,6 +647,23 @@ mod tests {
             "evidence"
         );
     }
+
+    #[test]
+    fn blob_verification_accepts_non_roundtrip_float_costs() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = PolicyEngine::offline()
+            .compile(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml"),
+            )
+            .unwrap();
+        let root = dir.path().join("policy_evidence");
+        let sink = Sink::open(root, policy).unwrap();
+        let id = sink
+            .blob(&json!({ "cost_usd": 0.0011849599999999999_f64 }))
+            .unwrap();
+        let evidence = Evidence::open(dir.path()).unwrap();
+        evidence.blob(&id).unwrap();
+    }
 }
 
 pub(super) struct Evidence {
@@ -733,11 +754,11 @@ impl Evidence {
         if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("invalid policy evidence blob ID".into());
         }
-        let value = read_json(&self.dir.join("blobs").join(format!("{id}.json")))?;
-        if hash(&value)? != id {
+        let bytes = read_bytes(&self.dir.join("blobs").join(format!("{id}.json")))?;
+        if digest(&bytes) != id {
             return Err(format!("blob digest mismatch: {id}").into());
         }
-        Ok(value)
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub(super) fn scene(&self, record: &Record) -> Result<SpeculativeTree, Error> {

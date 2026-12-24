@@ -269,6 +269,33 @@ impl ActionPaths {
         });
     }
 
+    fn prepend(&mut self, ancestor: &Self) {
+        let mut combined = ancestor.by_action.clone();
+        let existing: std::collections::HashSet<&str> =
+            combined.iter().map(|r| r.action_id.as_str()).collect();
+        let suffix: Vec<_> = self
+            .by_action
+            .iter()
+            .filter(|r| !existing.contains(r.action_id.as_str()))
+            .cloned()
+            .collect();
+        combined.extend(suffix);
+        self.by_action = combined;
+        for (target, bucket) in &ancestor.mounts {
+            let entry = self
+                .mounts
+                .entry(target.clone())
+                .or_insert_with(|| MountSummaryBucket {
+                    publish: bucket.publish,
+                    paths: BTreeSet::new(),
+                    dir_listings: BTreeSet::new(),
+                });
+            entry.paths.extend(bucket.paths.iter().cloned());
+            entry.dir_listings.extend(bucket.dir_listings.iter().cloned());
+        }
+        self.truncated |= ancestor.truncated;
+    }
+
     fn all_paths(&self) -> BTreeSet<String> {
         self.mounts
             .values()
@@ -793,6 +820,21 @@ impl RuntimeMetrics {
 
 
 impl BranchProgress {
+    pub(crate) fn inherit_authority_io(&mut self, previous: &BranchProgress) {
+        if let Some(prev) = &previous.action_writes {
+            let target = self
+                .action_writes
+                .get_or_insert_with(|| Box::new(ActionWrites::default()));
+            target.0.prepend(&prev.0);
+        }
+        if let Some(prev) = &previous.action_reads {
+            let target = self
+                .action_reads
+                .get_or_insert_with(|| Box::new(ActionReads::default()));
+            target.0.prepend(&prev.0);
+        }
+    }
+
     pub(crate) fn action_io_json(
         &self,
         writes: bool,
