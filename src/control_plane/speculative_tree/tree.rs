@@ -264,6 +264,10 @@ impl SpeculativeTree {
         self.transcripts.materialize(id);
         advance_version(&mut self.authority_version);
         let previous = self.authority_branch_id.replace(id.into());
+        let inherited_progress = previous
+            .as_deref()
+            .and_then(|old| self.branches.get(old))
+            .map(|old| old.progress.clone());
         if let Some(old) = &previous {
             self.prediction_mut(old)?.role = BranchRole::Candidate;
             self.record_session_interruption(Some(old), "Branch is no longer the authority");
@@ -273,6 +277,9 @@ impl SpeculativeTree {
             promoted.role = BranchRole::Authority;
             promoted.env_fork_started_at_ms = None;
             promoted.unclosed_ancestor_writes = UnclosedAncestorWrites::default();
+            if let Some(old_progress) = inherited_progress {
+                promoted.progress.inherit_authority_io(&old_progress);
+            }
         }
         self.observe(
             crate::control_plane::observation::ObservationContent::AuthorityChanged {
@@ -734,5 +741,55 @@ mod fork_anchor_tests {
         tree.change_authority(&b1).unwrap();
         assert_eq!(tree.branches[&b1].env_fork_started_at_ms, None);
         assert_eq!(tree.branches[&b2].env_fork_started_at_ms, Some(200));
+    }
+
+    #[test]
+    fn promoted_authority_inherits_previous_authority_action_io() {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.execution_id = "task-1".into();
+        tree.metrics.push(PolicyMetric::ActionWrites);
+        tree.metrics.push(PolicyMetric::ActionReads);
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted {
+            branch_id: "authority".into(),
+        })
+        .unwrap();
+
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: "task-1".into(),
+            branch_id: "authority".into(),
+            action_id: "edit-1".into(),
+            action_kind: ActionKind::ToolExecution,
+            name: "edit".into(),
+            arguments: json!({}),
+            parent_action_id: None,
+            checkpoint: None,
+            timestamp_ms: 50,
+        })
+        .unwrap();
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: "task-1".into(),
+            branch_id: "authority".into(),
+            action_id: "edit-1".into(),
+            action_kind: ActionKind::ToolExecution,
+            status: ActionStatus::Succeeded,
+            result: json!({"tool_name": "edit", "payload": "ok"}),
+            evidence: Some(json!({
+                "action_writes": {"paths": ["/work/app.py"], "truncated": false},
+                "action_reads": {"paths": ["/work/app.py"], "truncated": false}
+            })),
+            timestamp_ms: 60,
+        })
+        .unwrap();
+
+        let (_c1_id, c1) = spawn_candidate(&mut tree, "authority", "bash-1", 100);
+        tree.change_authority(&c1).unwrap();
+
+        let writes = tree.branches[&c1].progress.action_io_json(true, None);
+        let reads = tree.branches[&c1].progress.action_io_json(false, None);
+        assert_eq!(writes["by_action"].as_array().unwrap().len(), 1);
+        assert_eq!(writes["by_action"][0]["action_id"], "edit-1");
+        assert_eq!(reads["by_action"].as_array().unwrap().len(), 1);
+        assert_eq!(reads["by_action"][0]["action_id"], "edit-1");
     }
 }
