@@ -3,7 +3,7 @@ from pathlib import Path
 import unittest
 
 import ascout_policy as ap
-from ascout_policy.verification import covers_verification, is_verification_command
+from ascout_policy.verification import covers_verification, is_verification_command, verification_output_covers
 
 
 COMMAND = 'cargo test --lib runtime::backends::filesystem'
@@ -17,10 +17,12 @@ def bash(command):
     return {'id': 'target', 'name': 'bash', 'arguments': {'command': command}}
 
 
-def result(*, code=0, output='', action_id='source', timestamp_ms=10):
+def result(*, code=0, output='', action_id='source', timestamp_ms=10, command=COMMAND):
     return ap.ToolRecord._from_raw(dict(
-        bash(COMMAND), action_id=action_id, status='failed' if code else 'succeeded',
-        result={'exit_code': code, 'content': output}, timestamp_ms=timestamp_ms,
+        bash(command), action_id=action_id, status='failed' if code else 'succeeded',
+        result={'exit_code': code, 'content': output, 'subcommands': [
+            {'command': COMMAND, 'pipestatus': [code, 0]},
+        ]} if ' | ' in command else {'exit_code': code, 'content': output}, timestamp_ms=timestamp_ms,
     ))
 
 
@@ -33,6 +35,27 @@ class VerificationPrefixTest(unittest.TestCase):
                 self.assertTrue(is_verification_command(wrapped))
                 self.assertTrue(covers_verification(COMMAND, wrapped))
                 self.assertTrue(covers_verification(wrapped, COMMAND))
+
+    def test_readonly_stream_filters(self):
+        for suffix in (r"sed -n '/AssertionError\|E  /p' | head -40",
+                       "head -40 | rg 'error' | sed --quiet -e '1,5p' -e '/error$/p'",
+                       "sed -n '1,$p'"):
+            self.assertTrue(is_verification_command(f'{COMMAND} 2>&1 | {suffix}'), suffix)
+        for suffix in ("sed -n '1w /tmp/out'", "sed -n '1e id'", "sed -ni 'p'",
+                       "sed -n 'p;w /tmp/out'", "sed -n 'p' input", "sed -n -f script",
+                       "sed 'p'", "rg -r replacement pattern", "rg pattern path"):
+            self.assertFalse(is_verification_command(f'{COMMAND} | {suffix}'), suffix)
+
+    def test_pytest_maxfail_coverage_is_directional(self):
+        broad = 'pytest file.py'
+        for flag in ('-x', '--exitfirst', '-qx', '-xq', '-vx', '-xv'):
+            narrow = f'pytest file.py::test_fn {flag}'
+            self.assertTrue(covers_verification(broad, narrow))
+            self.assertFalse(covers_verification(narrow, broad))
+            self.assertFalse(covers_verification(f'{broad} {flag}', broad))
+            self.assertTrue(covers_verification(f'{broad} --maxfail=3', narrow))
+            self.assertFalse(covers_verification(narrow, f'{narrow} --maxfail=3'))
+        self.assertTrue(covers_verification(f'{broad} --maxfail=0', f'{broad} -x'))
 
     def test_semantic_environment_changes_do_not_match(self):
         for prefix in ('env -u RUSTFLAGS', 'env --unset=PATH', 'env -i',
@@ -133,6 +156,19 @@ class TestAheadSalvageTest(unittest.TestCase):
         self.assertIsInstance(disp, ap.Salvage)
         self.assertEqual(disp.reuse_tool_result[0].target_action_id, 'target')
         self.assertNotIn('Fresh speculative verification', disp.results[0].notification)
+
+    def test_filtered_candidate_cannot_replace_differently_filtered_output(self):
+        filtered = COMMAND + ' | tail -5'
+        for required in (COMMAND, COMMAND + ' | tail -40'):
+            disp = self.disposition([bash(required)], action=result(command=filtered), eligible=True)
+            self.assertIsInstance(disp, ap.Salvage)
+            self.assertFalse(disp.reuse_tool_result)
+            self.assertIn(filtered, disp.results[0].notification)
+            self.assertTrue(self.disposition([bash(required)]).reuse_tool_result)
+        self.assertTrue(self.disposition([bash(filtered)], action=result(command=filtered)).reuse_tool_result)
+        self.assertTrue(verification_output_covers('cd tests && pytest file.py | tail -5',
+                                                   'cd tests && pytest file.py::test_fn | tail -5'))
+        self.assertFalse(verification_output_covers(filtered, COMMAND + ' 2>&1 | tail -5'))
 
     def test_losing_same_reuse_target_does_not_deliver_text(self):
         candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})

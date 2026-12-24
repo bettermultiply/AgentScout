@@ -22,6 +22,8 @@ rebalance: false
 
 dispose:
   function: global_dispose
+  policy_config:
+    max_batch_chars: 16000
 rules:
   - name: baseline_verification
     admit:
@@ -73,8 +75,12 @@ rules:
       function: model_explore_match
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        max_batch_chars: 24000
-    dispose: model_explore_dispose
+        max_batch_chars: 16000
+        max_notification_chars: 8000
+    dispose:
+      function: model_explore_dispose
+      policy_config:
+        max_batch_chars: 16000
   - name: test_ahead
     admit:
       include: [{kind: model_inference, max_depth: 1}]
@@ -88,7 +94,9 @@ rules:
         thinking: "low"
         candidate_guidance: >-
           If the next step is to run a test, build, or type check, emit only that single clean bash
-          tool call now with no extra text. Prefer covering the relevant test files or modules rather
+          tool call now with no extra text. Run the verification command directly; do not truncate
+          or filter its output with pipes to tail, head, grep, or sed. Prefer covering the relevant
+          test files or modules rather
           than a single narrow test case, without running the entire repository suite. Do not edit
           files or run non-verification commands. If verification is not the next step (for example,
           more edits or inspection are needed first), stop immediately without calling any tool.

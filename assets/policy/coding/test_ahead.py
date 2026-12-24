@@ -28,6 +28,7 @@ from ascout_policy.verification import (
     match_verification_calls,
     tool_succeeded,
     verification_outcome,
+    verification_output_covers,
     verification_ran_all_commands,
 )
 
@@ -327,17 +328,16 @@ def match(
 
     claimed = set(authority.claimed_targets)
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
-    target_id = next(
-        (
-            call['id']
-            for call in calls
-            if isinstance(call.get('id'), str) and call['id'] not in claimed
-            and is_non_mutating_verification(auth_cmd := _verification_command(call))
-            and match_verification_calls([source], [call], workspace=workspace)['matched']
-            and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))
-        ),
-        None,
-    )
+    matching_calls = [
+        (call['id'], auth_cmd)
+        for call in calls
+        if isinstance(call.get('id'), str) and call['id'] not in claimed
+        and is_non_mutating_verification(auth_cmd := _verification_command(call))
+        and match_verification_calls([source], [call], workspace=workspace)['matched']
+    ]
+    target_id = next((action_id for action_id, auth_cmd in matching_calls
+                      if verification_output_covers(cand_cmd, auth_cmd)
+                      and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
     details = {'premise': premise, 'command_matched': target_id is not None}
     if target_id is not None:
         if (
@@ -369,7 +369,7 @@ def match(
                for call in (*calls, *authority.active_tools)):
         return ap.Match.incompatible(details)
 
-    corresponding = target_id is not None or any(
+    corresponding = matching_calls or any(
         call.get('id') not in claimed
         and (command := _verification_command(call)) is not None
         and covers_verification_statement(cand_cmd, command, workspace)
