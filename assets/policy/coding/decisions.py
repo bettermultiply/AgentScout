@@ -13,6 +13,27 @@ import test_ahead
 import verification
 
 
+def select(
+    pending_chances: Sequence[ap.PendingChance],
+    scheduling: ap.SchedulingView,
+    policy_config: Mapping[str, Any],
+) -> list[str]:
+    # Select receives the rule on pending chances, but only proposal provenance on active branches.
+    remaining = policy_config.get('max_active_model_explore', 2) - sum(
+        (branch.proposal_provenance or {}).get('label') == 'model_explore'
+        for branch in scheduling.active_branches
+    )
+    selected = []
+    # Preserve the built-in shallowest-first order; the runtime applies the global cap.
+    for chance in sorted(pending_chances, key=lambda chance: chance.assumption_depth):
+        if chance.rule_name == 'model_explore':
+            if remaining <= 0:
+                continue
+            remaining -= 1
+        selected.append(chance.chance_id)
+    return selected
+
+
 def baseline_admit(
     user_task: ap.UserTask,
     policy_state: ap.PolicyState,

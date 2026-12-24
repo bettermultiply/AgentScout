@@ -1,9 +1,7 @@
-"""Standalone read-only model exploration policy.
+"""Read-only model exploration when the authority enters new code before editing.
 
-Admits authority model_inference boundaries prior to file edits (and optionally
-re-enters when the authority shifts back to reading untouched files), runs a
-bounded read-only fast-model scout draft, and salvages novel untainted read-only
-context back to the authority branch.
+Optionally re-enters after edits when the authority reads untouched files. Runs
+a bounded fast-model draft and salvages novel untainted context.
 """
 from __future__ import annotations
 
@@ -14,7 +12,7 @@ from typing import Any
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import is_scratch_write, path_overlaps, workspace_shell_boundary
-from ascout_policy.info_match import extract_info_set, is_readonly_action
+from ascout_policy.info_match import _coverage, extract_info_set, is_readonly_action
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch, collect_readonly_salvage
 
 
@@ -117,6 +115,47 @@ def _is_read_shift(
     return False
 
 
+def _admit_before_write(history: ap.History, workspace: str) -> bool:
+    turn_start = 0
+    authority_tools = []
+    for entry in history:
+        if entry.source_branch_id is not None:
+            continue
+        if entry.tool_name and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
+            authority_tools.append(entry)
+        elif entry.kind == 'model_inference' or entry.role == 'assistant':
+            turn_start = len(authority_tools)
+
+    if not authority_tools:
+        return True
+
+    earlier, latest = [], []
+    earlier_native, latest_native = [], []
+    for idx, entry in enumerate(authority_tools):
+        if (entry.status is not ap.ActionStatus.SUCCEEDED or entry.is_error
+                or not _readonly_action(entry.tool_name, entry.arguments)):
+            continue
+        args = dict(entry.arguments)
+        if entry.tool_name in ('grep', 'glob'):
+            # Native search arguments have no shell equivalent in the info parser.
+            args['path'] = _normalize_path(args.get('path', '.'), workspace)
+            (earlier_native if idx < turn_start else latest_native).append((entry.tool_name, args))
+        else:
+            (earlier if idx < turn_start else latest).append({'name': entry.tool_name, 'arguments': args})
+
+    if any(call not in earlier_native for call in latest_native):
+        return True
+    if not latest:
+        return False
+    current = extract_info_set(latest, workspace=workspace)
+    # Only code reads, searches, and file discovery count, not repo status or metadata.
+    discovery = {'ls', 'find', 'rg_files'}
+    current.observations = {item for item in current.observations if item[0] in discovery}
+    current.limited = {fact for fact in current.limited if fact[0] == 'search' or fact[1][0] in discovery}
+    covered = _coverage(extract_info_set(earlier, workspace=workspace), current)
+    return any(ratio < 1 for ratio in covered)
+
+
 def admit(
     history: ap.History,
     action_writes: ap.ActionWrites,
@@ -141,7 +180,7 @@ def admit(
             written_paths.update(paths)
 
     if last_write_idx is None:
-        return True
+        return _admit_before_write(history, workspace)
     if not policy_config.get('reenter_on_read_shift', False):
         return False
 
