@@ -986,7 +986,7 @@ def _target_covers(candidate_target, required_target):
     return required_target.startswith(candidate_target.rstrip('/') + '/')
 
 
-def _covers(candidate, required, workspace):
+def _covers(candidate, required, workspace, *, reference_only=False):
     (name, args, targets, env), dirs = candidate
     (required_name, required_args, required_targets, required_env), required_dirs = required
     if name != required_name or env != required_env:
@@ -1013,6 +1013,10 @@ def _covers(candidate, required, workspace):
             return False
         args = [pair for pair in candidate_options if pair[0] != '--maxfail']
         required_args = [pair for pair in required_options if pair[0] != '--maxfail']
+        # An unfiltered run can inform a keyword-selected run, but its output
+        # and exit code cannot substitute for the selected invocation.
+        if reference_only and not candidate_limit and not any(flag == '-k' for flag, _ in args):
+            required_args = [pair for pair in required_args if pair[0] != '-k']
     if args != required_args:
         return False
     if targets is None or required_targets is None:
@@ -1192,16 +1196,51 @@ def covers_verification(previous: str, command: str, workspace: str | None = Non
     return not remaining
 
 
-def covers_verification_statement(previous: str, command: str, workspace: str | None = None) -> bool:
-    """Does the candidate cover a full check within a compound command?"""
-    if len(top_level_statements(command) or ()) < 2:
+def covers_verification_statement(
+    previous: str, command: str, workspace: str | None = None, *, require_non_mutating=False,
+) -> bool:
+    """Find a covered check for a reference note, never for whole-tool reuse."""
+    statements = top_level_statements(command) or ()
+    if len(statements) < 2 or any(before == '||' for before, _ in statements):
         return False
-    candidate, required = _command(previous), _command(command)
-    if not (candidate and required):
+    candidate = _command(previous)
+    if not candidate:
         return False
-    # Use the parsed checks so a preceding `cd` still applies to each statement.
-    return any(not _cover_checks(candidate.checks, [check], workspace)[1]
-               for check in required.checks)
+
+    def covered(check):
+        return (not _cover_checks(candidate.checks, [check], workspace)[1]
+                or any(_covers(got, check, workspace, reference_only=True) for got in candidate.checks))
+
+    if required := _command(command):
+        if not require_non_mutating or is_non_mutating_verification(command):
+            return any(map(covered, required.checks))
+
+    cwd = []
+    matched = False
+    for index, (_, statement) in enumerate(statements):
+        if cd := re.fullmatch(r'cd[ \t]+([\w./-]+)', statement):
+            if (index != len(cwd) or cd[1].startswith('-') or index + 1 == len(statements)
+                    or statements[index + 1][0] != '&&'):
+                return matched and not require_non_mutating
+            cwd.append(cd[1])
+            continue
+        check = _signature(statement, cwd=cwd)
+        if check is None and (redirect := next((token.start() for token in shell._shell_tokens(statement)
+                                                if token['operator'] == '>'), 0)):
+            if statement[redirect - 1].isspace() and re.fullmatch(
+                r'>[ \t]*/tmp/[\w-][\w.-]*\.log(?:[ \t]+2>&1)?', statement[redirect:],
+            ):
+                check = _signature(statement[:redirect], cwd=cwd)
+        if check:
+            matched |= covered((check, tuple(cwd)))
+        elif not (
+            re.fullmatch(r'''echo(?:[ \t]+(?:[\w=.-]+|"[\w=.-]+"|'[\w=.-]+'|"exit=\$\?"))*''', statement)
+            or shell.is_readonly_action('bash', {'command': statement})
+        ):
+            # An unknown statement can change cwd or workspace state. Only
+            # report coverage already found before it, and don't hand it off.
+            return matched and not require_non_mutating
+    return matched
 
 
 def contains_verification(source: str) -> bool:
