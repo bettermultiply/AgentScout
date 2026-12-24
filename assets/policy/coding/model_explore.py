@@ -1,7 +1,7 @@
-"""Read-only model exploration when the authority enters new code before editing.
+"""Read-only model exploration when the authority discovers new code.
 
-Optionally re-enters after edits when the authority reads untouched files. Runs
-a bounded fast-model draft and salvages novel untainted context.
+Optionally re-enters after edits when the latest turn explores untouched code.
+Runs a bounded fast-model draft and salvages novel untainted context.
 """
 from __future__ import annotations
 
@@ -69,91 +69,85 @@ def _entry_write_paths(
     return False, set()
 
 
-def _is_read_shift(
-    entry: ap.ToolRecord,
+def _latest_read_shift(
+    history: ap.History,
+    last_write_idx: int | None,
     reads_by_action: Mapping[str, ap.ActionReadRecord],
     written_paths: set[str],
     workspace: str,
 ) -> bool:
-    if entry.status is not ap.ActionStatus.SUCCEEDED:
-        return False
-    if not _readonly_action(entry.tool_name, entry.arguments):
-        return False
-
-    record = reads_by_action.get(entry.action_id)
-    if record is not None:
-        for path in record.published_paths:
-            if is_scratch_write(path, workspace):
-                continue
-            norm = _normalize_path(path, workspace)
-            if not any(path_overlaps(norm, w) for w in written_paths):
-                return True
-
-    tool, args = entry.tool_name, entry.arguments
-    if tool == 'read':
-        path = args.get('path')
-        return (
-            isinstance(path, str)
-            and bool(path)
-            and not is_scratch_write(path, workspace)
-            and not any(path_overlaps(_normalize_path(path, workspace), w) for w in written_paths)
-        )
-    if tool in ('grep', 'glob'):
-        path = args.get('path')
-        if not isinstance(path, str) or not path or path in ('.', './'):
-            return True
-        norm = _normalize_path(path, workspace)
-        return not is_scratch_write(norm, workspace) and not any(path_overlaps(norm, w) for w in written_paths)
-    if tool == 'bash':
-        info = extract_info_set([{'name': 'bash', 'arguments': dict(args)}])
-        if info.searches:
-            return True
-        for path in (*info.file_ranges.keys(), *info.tail_ranges.keys()):
-            norm = _normalize_path(path, workspace)
-            if not is_scratch_write(norm, workspace) and not any(path_overlaps(norm, w) for w in written_paths):
-                return True
-    return False
-
-
-def _admit_before_write(history: ap.History, workspace: str) -> bool:
     turn_start = 0
-    authority_tools = []
-    for entry in history:
+    has_authority_tools = False
+    for idx, entry in enumerate(history):
         if entry.source_branch_id is not None:
             continue
         if entry.tool_name and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-            authority_tools.append(entry)
+            has_authority_tools = True
         elif entry.kind == 'model_inference' or entry.role == 'assistant':
-            turn_start = len(authority_tools)
+            turn_start = idx + 1
 
-    if not authority_tools:
-        return True
+    if not has_authority_tools:
+        return last_write_idx is None
+
+    # Keep reads from before the last write as coverage, not as a reason to wake.
+    latest_start = turn_start if last_write_idx is None else max(turn_start, last_write_idx + 1)
+
+    def untouched(path: str, *, scope: bool = False) -> bool:
+        if last_write_idx is None:
+            return True
+        normalized = _normalize_path(path, workspace)
+        if scope and normalized.rstrip('/') == (workspace or '.').rstrip('/'):
+            return True
+        return not is_scratch_write(normalized, workspace) and not any(
+            path_overlaps(normalized, written) or scope and written.startswith(normalized.rstrip('/') + '/')
+            for written in written_paths
+        )
 
     earlier, latest = [], []
     earlier_native, latest_native = [], []
-    for idx, entry in enumerate(authority_tools):
-        if (entry.status is not ap.ActionStatus.SUCCEEDED or entry.is_error
-                or not _readonly_action(entry.tool_name, entry.arguments)):
+    for idx, entry in enumerate(history):
+        if (entry.source_branch_id is not None or entry.status is not ap.ActionStatus.SUCCEEDED
+                or entry.is_error or not _readonly_action(entry.tool_name, entry.arguments)):
             continue
         args = dict(entry.arguments)
         if entry.tool_name in ('grep', 'glob'):
             # Native search arguments have no shell equivalent in the info parser.
             args['path'] = _normalize_path(args.get('path', '.'), workspace)
-            (earlier_native if idx < turn_start else latest_native).append((entry.tool_name, args))
+            if idx < latest_start:
+                earlier_native.append((entry.tool_name, args))
+            elif untouched(args['path'], scope=True):
+                latest_native.append((entry.tool_name, args))
         else:
-            (earlier if idx < turn_start else latest).append({'name': entry.tool_name, 'arguments': args})
+            call = {'name': entry.tool_name, 'arguments': args}
+            if idx < latest_start:
+                earlier.append(call)
+            else:
+                latest.append((entry.action_id, call))
 
     if any(call not in earlier_native for call in latest_native):
         return True
     if not latest:
         return False
-    current = extract_info_set(latest, workspace=workspace)
-    # Only code reads, searches, and file discovery count, not repo status or metadata.
+    previous = extract_info_set(earlier, workspace=workspace)
     discovery = {'ls', 'find', 'rg_files'}
-    current.observations = {item for item in current.observations if item[0] in discovery}
-    current.limited = {fact for fact in current.limited if fact[0] == 'search' or fact[1][0] in discovery}
-    covered = _coverage(extract_info_set(earlier, workspace=workspace), current)
-    return any(ratio < 1 for ratio in covered)
+    for action_id, call in latest:
+        current = extract_info_set([call], workspace=workspace)
+        record = reads_by_action.get(action_id)
+        # Standalone callers may provide published read paths in addition to arguments.
+        read_untouched = record is not None and any(untouched(path) for path in record.published_paths)
+        if not read_untouched:
+            current.file_ranges = {path: ranges for path, ranges in current.file_ranges.items() if untouched(path)}
+            current.tail_ranges = {path: ranges for path, ranges in current.tail_ranges.items() if untouched(path)}
+        current.searches = {item for item in current.searches if all(untouched(p, scope=True) for p in item.scopes)}
+        current.observations = {item for item in current.observations
+                                if item[0] in discovery and untouched(item[1], scope=True)}
+        current.limited = {fact for fact in current.limited if (
+            all(untouched(p, scope=True) for p in fact[1].scopes) if fact[0] == 'search'
+            else fact[1][0] in discovery and untouched(fact[1][1], scope=True)
+        )}
+        if any(ratio < 1 for ratio in _coverage(previous, current)):
+            return True
+    return False
 
 
 def admit(
@@ -180,16 +174,11 @@ def admit(
             last_write_idx = idx
             written_paths.update(paths)
 
-    if last_write_idx is None:
-        return _admit_before_write(history, workspace)
-    if not policy_config.get('reenter_on_read_shift', False):
+    if last_write_idx is not None and not policy_config.get('reenter_on_read_shift', False):
         return False
 
     reads_by_action = {r.action_id: r for r in action_reads.by_action} if action_reads is not None else {}
-    return any(
-        _is_read_shift(entry, reads_by_action, written_paths, workspace)
-        for entry in history[last_write_idx + 1:]
-    )
+    return _latest_read_shift(history, last_write_idx, reads_by_action, written_paths, workspace)
 
 
 def extent(

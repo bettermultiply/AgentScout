@@ -90,6 +90,54 @@ class ModelExploreTest(unittest.TestCase):
         turn(('read', {'path': 'src/not_read_by_authority.py'}))
         self.assertTrue(admit())
 
+    def test_post_edit_admit_requires_new_read_of_untouched_code_in_latest_turn(self):
+        history = []
+
+        def turn(*calls):
+            history.append(ap.ToolRecord._from_raw({'kind': 'model_inference'}))
+            for name, args in calls:
+                history.append(ap.ToolRecord._from_raw({
+                    'action_id': str(len(history)), 'name': name, 'status': 'succeeded',
+                    'arguments': args,
+                }))
+
+        def admit():
+            return model_explore.admit(history, ap.ActionWrites._from_raw(None), '/repo',
+                                       {'reenter_on_read_shift': True})
+
+        turn(('read', {'path': 'src/known.py'}), ('edit', {'path': 'src/a.py'}))
+        self.assertFalse(admit())
+        read_b = ('read', {'path': 'src/b.py', 'offset': 1, 'limit': 10})
+        turn(read_b)
+        self.assertTrue(admit())
+        turn(read_b)
+        self.assertFalse(admit())
+        for command in ('pytest', "python -c 'import main'"):
+            turn(('bash', {'command': command}))
+            self.assertFalse(admit())
+        turn(('read', {'path': 'src/a.py'}))
+        self.assertFalse(admit())
+        turn(('read', {'path': 'src/known.py'}))
+        self.assertFalse(admit())
+        turn(('read', {'path': 'tests/test_b.py'}))
+        self.assertTrue(admit())
+        turn(('read', {'path': 'src/c.py'}), ('edit', {'path': 'src/a.py'}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': 'cat tests/test_b.py src/a.py'}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': 'rg test_help src/a.py | head -30'}))
+        self.assertFalse(admit())
+        turn(('bash', {'command': 'rg test_help | head -30'}))
+        self.assertTrue(admit())
+        turn(('bash', {'command': 'rg test_help | head -30'}))
+        self.assertFalse(admit())
+        turn(('grep', {'path': 'src/a.py', 'pattern': 'new'}))
+        self.assertFalse(admit())
+        turn(('glob', {'path': 'tests', 'pattern': '*.py'}))
+        self.assertTrue(admit())
+        turn(('glob', {'path': '/repo/tests', 'pattern': '*.py'}))
+        self.assertFalse(admit())
+
     def test_coding_admit_does_not_request_action_reads(self):
         self.assertNotIn('action_reads', signature(decisions.model_explore_admit).parameters)
 
