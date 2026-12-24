@@ -8,27 +8,15 @@ baseline test output back to the authority branch.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any
+from collections.abc import Sequence
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import is_scratch_write
 from ascout_policy.readonly_salvage import truncate_text
-from ascout_policy.verification import is_verification_entry, verification_outcome
+from ascout_policy.verification import verification_entry_outcome
 
 _BASELINE_MAX_CHARS = 12000
-
-
-def _verification_exit(item: ap.ToolRecord) -> int | None:
-    if not is_verification_entry(item) or item.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return None
-    res_obj: Mapping[str, Any] = (
-        item.result
-        if isinstance(item.result, Mapping) and item.result
-        else {'exit_code': item.exit_code, 'content': item.output_text}
-    )
-    return verification_outcome(item.arguments.get('command'), res_obj)
 
 
 def _has_non_scratch_edit(history: ap.History, action_writes: ap.ActionWrites, workspace: str) -> bool:
@@ -51,7 +39,7 @@ def admit(
 ) -> bool:
     if policy_state.get('baseline_prompt_count') == len(user_task.prompts):
         return False
-    if any(_verification_exit(entry) is not None for entry in history):
+    if any(verification_entry_outcome(entry) is not None for entry in history):
         return False
     return _has_non_scratch_edit(history, action_writes, workspace)
 
@@ -73,7 +61,7 @@ def extent(
 ) -> ap.Extent:
     completed = list(result_facts.completed_tools)
     if progress.phase is ap.Phase.MODEL_INFERENCE and any(
-        _verification_exit(item) is not None for item in completed
+        verification_entry_outcome(item) is not None for item in completed
     ):
         return ap.Extent.STOP
     if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
@@ -84,7 +72,7 @@ def extent(
 def _baseline_salvage(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.DeliveredResult]:
     selected = [
         (item, code) for item in candidate_results
-        if (code := _verification_exit(item)) is not None
+        if (code := verification_entry_outcome(item)) is not None
     ]
     if not selected:
         return []

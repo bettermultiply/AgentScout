@@ -1,19 +1,10 @@
-"""Standalone test-ahead policy (with optional early_modify + failure-experiment feedback variant).
-
-Statically admits model_inference boundaries when any tool call from the
-immediately preceding turn either modified non-scratch files or ran a
-verification command, and launches a declarative fast-model draft branch to
-pre-run the next verification command (or, in early_modify.yaml, attempt a
-small follow-up edit + verification and salvage failed experiment records).
-"""
+"""Pre-run a verification after the preceding turn edits files or runs a check."""
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import is_scratch_write
 from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import truncate_text
@@ -23,27 +14,22 @@ from ascout_policy.verification import (
     covers_verification_statement,
     is_non_mutating_verification,
     is_verification_call,
-    is_verification_command,
     is_verification_entry,
     match_verification_calls,
-    tool_succeeded,
-    verification_outcome,
+    verification_entry_outcome,
     verification_output_covers,
     verification_ran_all_commands,
 )
 
-_DEFAULT_MAX_NOTIFICATION_CHARS = 12000
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
 
 
-def _last_turn_tools(history: ap.History) -> list[ap.ToolRecord]:
-    tools: list[ap.ToolRecord] = []
+def _last_turn_tools(history: ap.History) -> Iterator[ap.ToolRecord]:
     for entry in reversed(history):
         if entry.tool_name:
-            tools.append(entry)
+            yield entry
         elif entry.kind == 'model_inference' or entry.role == 'assistant':
             break
-    return tools
 
 
 def _modified_files(entry: ap.ToolRecord, action_writes: ap.ActionWrites) -> bool:
@@ -65,43 +51,6 @@ def _verification_command(entry: ap.ToolRecord | Mapping[str, Any] | None) -> st
     return str(args.get('command') or '') if is_verification_call(name, args) else None
 
 
-def _verification_exit(action: ap.ToolRecord) -> int | None:
-    cmd = _verification_command(action)
-    if cmd is None or action.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return None
-    res_obj: Mapping[str, Any] = (
-        action.result
-        if isinstance(action.result, Mapping) and action.result
-        else {'exit_code': action.exit_code, 'content': action.output_text}
-    )
-    return verification_outcome(cmd, res_obj)
-
-
-def _is_mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
-    tool, args = entry.tool_name, entry.arguments
-    if tool == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return not is_readonly_action(tool, args) and not is_verification_command(args.get('command'))
-    path = args.get('path')
-    return (
-        tool in ('edit', 'write')
-        and tool_succeeded(entry)
-        and isinstance(path, str)
-        and not is_scratch_write(path, workspace or '')
-    )
-
-
-def _has_verified_latest_state(actions: Sequence[ap.ToolRecord], workspace: str | None) -> bool:
-    last_mut = next(
-        (idx for idx in range(len(actions) - 1, -1, -1) if _is_mutation(actions[idx], workspace)),
-        -1,
-    )
-    return any(_verification_exit(entry) is not None for entry in actions[last_mut + 1:])
-
-
-def _started_after(started: int | None, edited: int | None) -> bool:
-    return started is None or edited is None or started >= edited
-
-
 def _candidate_verification(
     actions: Sequence[ap.ToolRecord],
     active_tools: Sequence[ap.ToolRecord],
@@ -109,7 +58,7 @@ def _candidate_verification(
     if len(actions) == 1:
         action = actions[0]
         cmd = _verification_command(action)
-        code = _verification_exit(action)
+        code = verification_entry_outcome(action)
         if cmd is None or code is None or not verification_ran_all_commands(cmd, code == 0):
             return None
         return action, cmd
@@ -147,12 +96,13 @@ def _check_premise(
     return 'conflict'
 
 
-def _no_write_intent(tool: str | None, args: Mapping[str, Any] | None) -> bool:
-    return (
-        tool in ('read', 'grep', 'glob')
-        or is_readonly_action(tool, args)
-        or tool == 'bash' and isinstance(args, Mapping) and is_non_mutating_verification(args.get('command'))
-    )
+def _no_write_intent(
+    tool: str | None, args: Mapping[str, Any] | None, references: set[str] | frozenset[str] = frozenset(),
+) -> bool:
+    if tool in ('read', 'grep', 'glob') or is_readonly_action(tool, args):
+        return True
+    command = args.get('command') if tool == 'bash' and isinstance(args, Mapping) else None
+    return isinstance(command, str) and (command in references or is_non_mutating_verification(command))
 
 
 def _fresh_verification_summary(
@@ -162,7 +112,7 @@ def _fresh_verification_summary(
     observations: Sequence[ap.ToolRecord],
     workspace: str,
 ) -> ap.DeliveredResult | None:
-    code = _verification_exit(action)
+    code = verification_entry_outcome(action)
     if (
         code is None
         or action.action_id in candidate.yielded_action_ids
@@ -181,7 +131,7 @@ def _fresh_verification_summary(
         if (entry.source_branch_id and (entry.notification or '').startswith(_FRESH_VERIFICATION)
                 and (entry.started_at_ms or entry.timestamp_ms) >= last_write
                 and (previous := _verification_command(entry)) is not None
-                and _verification_exit(entry) == code
+                and verification_entry_outcome(entry) == code
                 and covers_verification(previous, command, workspace)
                 and covers_verification(command, previous, workspace)):
             return None
@@ -195,73 +145,6 @@ def _fresh_verification_summary(
     else:
         output = truncate_text(output, budget)
     return ap.DeliveredResult(id=action.action_id, notification=header + output, files=())
-
-
-def _fixture_experiment(
-    actions: Sequence[ap.ToolRecord],
-    candidate: ap.CandidateFacts,
-    observations: Sequence[ap.ToolRecord],
-    workspace: str,
-    max_chars: int | None = _DEFAULT_MAX_NOTIFICATION_CHARS,
-) -> ap.DeliveredResult | None:
-    """Package an attempted edit + failing verification as a reference note."""
-    source = candidate.branch.branch_id if candidate.branch else None
-    delivered = [
-        entry for entry in observations
-        if entry.source_branch_id and (entry.notification or '').startswith('Reference\n')
-    ]
-    known = {entry.notification for entry in delivered}
-    anchors = {entry.action_id for entry in delivered if entry.source_branch_id == source}
-    yielded = set(candidate.yielded_action_ids)
-    material: list[tuple[str, str]] = []
-    changed = False
-    edited: int | None = None
-    latest: tuple[str, int] | None = None
-
-    for entry in sorted(actions, key=lambda e: e.started_at_ms or e.timestamp_ms or 0):
-        tool, args, action_id = entry.tool_name, entry.arguments, entry.action_id
-        output = entry_output(entry)
-        mutation = _is_mutation(entry, workspace)
-        path = args.get('path')
-        edit_attempt = tool in ('edit', 'write') and isinstance(path, str) and not is_scratch_write(path, workspace)
-        check = False
-        if tool == 'bash':
-            command = str(args.get('command') or '')
-            if may_expose_environment(command):
-                continue
-            check = is_verification_command(command)
-        elif edit_attempt:
-            command = f'{tool}\n' + json.dumps(dict(args), ensure_ascii=False, indent=2)
-        else:
-            continue
-        if mutation:
-            changed = True
-            edited = entry.timestamp_ms
-        if not (mutation or edit_attempt or (changed and check)):
-            continue
-        material.append((action_id, f'Command:\n{command}\nOutput:\n{output}'))
-        if action_id in anchors:
-            material.clear()
-            latest = None
-        elif (
-            action_id not in yielded
-            and check
-            and changed
-            and _started_after(entry.started_at_ms, edited)
-            and _verification_exit(entry) not in (None, 0)
-        ):
-            latest = (action_id, len(material))
-
-    if latest is None:
-        return None
-    action_id, count = latest
-    notification = truncate_text(
-        'Reference\n' + '\n\n'.join(block for _, block in material[:count]),
-        max_chars,
-    )
-    if notification in known:
-        return None
-    return ap.DeliveredResult(id=action_id, notification=notification, files=())
 
 
 def admit(history: ap.History, action_writes: ap.ActionWrites) -> bool:
@@ -281,18 +164,6 @@ def extent(
     if progress.phase is ap.Phase.TOOL_EXECUTION:
         if not is_verification_call(semantic_facts.next_action_name, semantic_facts.arguments):
             return ap.Extent.STOP
-    return ap.Extent.CONTINUE
-
-
-def extent_early_modify(
-    result_facts: ap.ResultFacts,
-    semantic_facts: ap.SemanticFacts,
-) -> ap.Extent:
-    completed = list(result_facts.completed_tools)
-    if _has_verified_latest_state(completed, semantic_facts.workspace):
-        return ap.Extent.STOP
-    if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
-        return ap.Extent.STOP
     return ap.Extent.CONTINUE
 
 
@@ -394,9 +265,7 @@ def match(
     }
     # Unknown calls may still write. Wait for observed writes before handing off text.
     if action is None or not (matching_calls or references) or not all(
-        _no_write_intent(tool := call.get('name') or call.get('tool_name'), args := call.get('arguments'))
-        or (tool == 'bash' and isinstance(args, Mapping) and isinstance(command := args.get('command'), str)
-            and command in references)
+        _no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'), references)
         for call in authority_tools
     ):
         return ap.Match.incompatible({**details, 'await_next': premise == 'unmodified'})
@@ -404,44 +273,6 @@ def match(
     if summary is not None:
         return ap.Match.incompatible({**details, 'fresh_verification': True}, salvageable_results=[summary])
     return ap.Match.incompatible(details)
-
-
-def match_early_modify(
-    authority: ap.CandidateFacts,
-    authority_suffix: ap.AuthoritySuffix,
-    candidate: ap.CandidateFacts,
-    candidate_results: Sequence[ap.ToolRecord],
-    action_freshness: ap.ActionFreshness,
-    workspace: str,
-    history: ap.History,
-    authority_observations: Sequence[ap.ToolRecord],
-    policy_config: Mapping[str, Any],
-) -> ap.Match:
-    actions = _completed_tool_actions(candidate_results)
-    if not any(_is_mutation(entry, workspace) for entry in actions):
-        return match(
-            authority, authority_suffix, candidate, candidate_results, action_freshness, workspace,
-            history, authority_observations,
-        )
-
-    premise = _check_premise(actions, authority_suffix, action_freshness)
-    if premise == 'conflict':
-        return ap.Match.incompatible({'premise': 'conflict'})
-    experiment = _fixture_experiment(
-        actions,
-        candidate,
-        authority_observations,
-        workspace,
-        max_chars=policy_config.get('max_notification_chars', _DEFAULT_MAX_NOTIFICATION_CHARS),
-    )
-    if experiment is not None:
-        return ap.Match.incompatible(
-            {'premise': premise, 'fixture_experiment': True},
-            salvageable_results=[experiment],
-        )
-    if not _has_verified_latest_state(actions, workspace):
-        return ap.Match.incompatible({'premise': premise, 'await_next': True})
-    return ap.Match.incompatible({'premise': premise, 'fixture_experiment': False})
 
 
 def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:

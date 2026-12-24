@@ -13,16 +13,13 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import is_scratch_write
-from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import collect_readonly_salvage
 from ascout_policy.shell_split import top_level_statements
 from ascout_policy.verification import (
     admit_verification,
-    is_verification_call,
     is_verification_command,
-    is_verification_entry,
-    tool_succeeded,
+    is_workspace_mutation,
+    verification_entry_outcome,
     verification_outcome,
     verification_stage_index,
 )
@@ -34,30 +31,6 @@ def _has_verification_stage(command: Any) -> bool:
         return True
     stmts = top_level_statements(command)
     return any(verification_stage_index(stmt) is not None for _, stmt in stmts or ())
-
-
-def _is_mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
-    tool, args = entry.tool_name, entry.arguments
-    if tool == 'bash' and entry.status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return not is_readonly_action(tool, args) and not is_verification_command(args.get('command'))
-    path = args.get('path')
-    return (
-        tool in ('edit', 'write')
-        and tool_succeeded(entry)
-        and isinstance(path, str)
-        and not is_scratch_write(path, workspace or '')
-    )
-
-
-def _passing_verification(entry: ap.ToolRecord) -> bool:
-    if not is_verification_entry(entry) or entry.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-        return False
-    res_obj: Mapping[str, Any] = (
-        entry.result
-        if isinstance(entry.result, Mapping) and entry.result
-        else {'exit_code': entry.exit_code, 'content': entry.output_text}
-    )
-    return verification_outcome(entry.arguments.get('command'), res_obj) == 0
 
 
 def admit(op: ap.AdmitOp) -> bool | dict[str, Any]:
@@ -108,20 +81,17 @@ def extent(
     next_args = semantic_facts.arguments
 
     if progress.phase is ap.Phase.TOOL_EXECUTION:
+        checks = next_tool == 'bash' and _has_verification_stage(next_args.get('command'))
         if label == 'expected_test_failure':
-            if next_tool in ('edit', 'write') or (
-                next_tool == 'bash' and _has_verification_stage(next_args.get('command'))
-            ):
+            if next_tool in ('edit', 'write') or checks:
                 return ap.Extent.STOP
-        elif is_verification_call(next_tool, next_args) or (
-            next_tool == 'bash' and _has_verification_stage(next_args.get('command'))
-        ):
+        elif checks:
             workspace = semantic_facts.workspace
             last_mut_idx = next(
-                (i for i in range(len(completed) - 1, -1, -1) if _is_mutation(completed[i], workspace)),
+                (i for i in range(len(completed) - 1, -1, -1) if is_workspace_mutation(completed[i], workspace)),
                 None,
             )
-            if last_mut_idx is None or any(_passing_verification(e) for e in completed[last_mut_idx + 1:]):
+            if last_mut_idx is None or any(verification_entry_outcome(e) == 0 for e in completed[last_mut_idx + 1:]):
                 return ap.Extent.STOP
 
     if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
