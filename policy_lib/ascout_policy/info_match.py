@@ -82,11 +82,11 @@ def _call(call):
 
 # Recognize words without discarding the quote boundaries that distinguish
 # shell syntax from literals. shlex decodes each word after the syntax check.
-_TOKEN = re.compile(r'''[ \t]+|&&|[;|\n]|(?:(?:\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()`'"\\])+ )''', re.X)
+_TOKEN = re.compile(r'''[ \t]+|&&|\|\||[;|\n]|(?:(?:\\[^\n]|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|<>()`'"\\])+ )''', re.X)
 _UNQUOTED = re.compile(r'''\\.|'[^']*'|"(?:\\.|[^"\\])*"''')
 _ENV = re.compile(r'(?:(?:PYTHONDONTWRITEBYTECODE=1|LC_ALL=[A-Za-z0-9_.@-]+)[ \t]+)+')
 _LINE_TOOLS = {'cat', 'nl', 'head', 'tail', 'sed'}
-_NOOP = {'echo', 'printf', 'pwd', 'true'}
+_NOOP = {'echo', 'printf', 'pwd', 'true', ':'}
 _SIMPLE_GLOB = re.compile(r'[a-zA-Z0-9_./*+-]+')
 # One comma-delimited group of literal path fragments, with an optional prefix and suffix.
 _PATH_ALTERNATIVES = re.compile(
@@ -136,7 +136,7 @@ def _parse_shell_commands(command):
             raise ValueError('unsupported shell syntax')
         position = token.end()
         raw = token.group()
-        if raw in ('&&', ';', '|', '\n'):
+        if raw in ('&&', '||', ';', '|', '\n'):
             if not words:
                 if raw == '\n' and parts:
                     continue
@@ -174,7 +174,7 @@ def _parse_shell_commands(command):
             words.append(_Glob(word) if glob else word)
     if words:
         parts.append((words, None))
-    elif not parts or parts[-1][1] in ('&&', '|'):
+    elif not parts or parts[-1][1] in ('&&', '||', '|'):
         raise ValueError('incomplete shell command')
     return parts
 
@@ -248,7 +248,7 @@ def _path_operands(operands):
 
 def _line_ranges(name, args, cwd, *, stream=False, workspace=None):
     if name in ('head', 'tail'):
-        options, paths = _options(args, values=('-n', '--lines'), numeric=name == 'head' or stream, intermixed=True)
+        options, paths = _options(args, values=('-n', '--lines'), numeric=True, intermixed=True)
         count = options[-1][1] if options else '10'
         if not re.fullmatch(r'[+]?[0-9]+', count) or not 0 < int(count) <= 2**63 - 1:
             raise ValueError('unsupported line count')
@@ -276,6 +276,9 @@ def _line_ranges(name, args, cwd, *, stream=False, workspace=None):
         ranges = []
         for script in scripts:
             for part in script.split(';'):
+                if part.strip() == 'p':
+                    ranges.append((1, None))
+                    continue
                 match = re.fullmatch(r'\s*([1-9][0-9]*)(?:\s*,\s*([1-9][0-9]*|\$))?\s*p\s*', part)
                 if not match:
                     raise ValueError('unsupported sed script')
@@ -397,8 +400,9 @@ _GIT_FLAGS = {
     'status': ('-s', '--short', '--porcelain', '--porcelain=v1', '--porcelain=v2', '-b', '--branch',
                '--untracked-files=no', '--untracked-files=normal', '--untracked-files=all'),
     'diff': ('--stat', '--name-only', '--name-status', '--check', '--cached', '--staged',
-             '--no-ext-diff', '--no-textconv', '--no-color', '--quiet', '--exit-code', '--numstat'),
+             '--no-ext-diff', '--no-textconv', '--no-color', '--quiet', '--exit-code', '--numstat', '--no-index'),
     'log': ('--oneline', '--stat', '--no-color', '--all', '--decorate'),
+    'show': ('--oneline', '--stat', '--no-color', '--no-ext-diff', '--no-textconv', '--name-only', '--name-status'),
 }
 
 
@@ -481,7 +485,9 @@ def _partition(args, delimiter):
 def _shell_info(command, workspace):
     cwd = '.'
     facts, pipeline = [], None
-    for words, separator in _shell_commands(command):
+    parts = _shell_commands(command)
+    conditional = any(separator == '||' for _, separator in parts)
+    for words, separator in parts:
         name, *args = words
         assignments = []
         while re.fullmatch(r'PYTHONDONTWRITEBYTECODE=1|LC_ALL=[A-Za-z0-9_.@-]+', name) and args:
@@ -489,10 +495,22 @@ def _shell_info(command, workspace):
             name, *args = args
         locale = tuple(word for word in assignments if word.startswith('LC_ALL='))[-1:]
         if pipeline is not None:
-            if name not in ('head', 'tail', 'sed'):
-                raise ValueError('unsupported pipeline stage: ' + name)
             raw_pipeline, upstream, limits = pipeline
-            limits += (_line_ranges(name, args, cwd, stream=True),)
+            if name in ('head', 'tail', 'sed'):
+                limits += (_line_ranges(name, args, cwd, stream=True),)
+            else:
+                if name == 'wc':
+                    _, paths = _options(args, ('-l', '-w', '-c', '-m', '-L', '--lines', '--words',
+                                                '--bytes', '--chars', '--max-line-length'), intermixed=True)
+                    if paths or any(isinstance(word, _Glob) for word in words):
+                        raise ValueError('unsupported wc pipeline operands')
+                elif name in ('rg', 'grep', 'egrep', 'fgrep') and not isinstance(name, _Glob):
+                    _search(name, args, cwd, locale, workspace)
+                else:
+                    raise ValueError('unsupported pipeline stage: ' + name)
+                # These transforms cannot be represented as limits on upstream facts.
+                upstream = ()
+                limits += (('filter', locale, tuple(words)),)
             if separator != '|':
                 if upstream:
                     facts.extend(('limited', (kind, item, limits)) for kind, item in upstream)
@@ -506,7 +524,7 @@ def _shell_info(command, workspace):
                                                                or isinstance(name, _Glob)):
             raise ValueError('unsupported glob command')
         if name == 'cd':
-            if len(args) != 1 or args[0].startswith('-') or separator != '&&':
+            if conditional or len(args) != 1 or args[0].startswith('-') or separator != '&&':
                 raise ValueError('unsupported directory change')
             cwd = _scope(args[0], cwd, workspace)
             if cwd.startswith('/'):
@@ -531,6 +549,9 @@ def _shell_info(command, workspace):
             pipeline = (((cwd, tuple(words)),), current if supported else (), ())
         else:
             facts.extend(current)
+    # A fallback can skip observations; only the exact conditional command is known.
+    if facts and conditional:
+        return [('observation', ('conditional', command))]
     return facts
 
 

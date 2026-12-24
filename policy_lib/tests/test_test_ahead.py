@@ -7,6 +7,19 @@ from ascout_policy.verification import covers_verification, is_verification_comm
 
 
 COMMAND = 'cargo test --lib runtime::backends::filesystem'
+READONLY_COMMANDS = (
+    'grep -n 8394 testing/test_unittest.py; git status --short; git diff -- src/_pytest/unittest.py',
+    'git diff -- src/_pytest/python.py && git diff --no-index /dev/null changelog/8394.bugfix.rst || true',
+    r'grep -n "\[testenv\|commands\|black\|flake8" tox.ini | head -30',
+    'git show HEAD | rg FIXME | grep test | tail -10 | wc -l || :',
+)
+WRITING_COMMANDS = (
+    'tmp=$(mktemp -d); cat > "$tmp/test_issue.py"', 'git status; mktemp -d',
+    'git status >> report', 'git status > report', 'cat "$(touch report)"',
+    'cat "`touch report`"', 'X=value; git status', 'git status | tee report',
+    "sed -i -n '1p' tox.ini", "sed -n '1w report' tox.ini", 'find . -delete',
+    'find . -exec touch report \\;', 'git diff --output=report',
+)
 POLICIES = Path(__file__).resolve().parents[2] / 'assets/policy'
 spec = importlib.util.spec_from_file_location('test_ahead_policy', POLICIES / 'coding/test_ahead.py')
 policy = importlib.util.module_from_spec(spec)
@@ -67,10 +80,13 @@ class VerificationPrefixTest(unittest.TestCase):
 class TestAheadSalvageTest(unittest.TestCase):
     def disposition(self, calls=(), *, action=result(), observations=(), eligible=False,
                     yielded_ids=(), finished=True, writes=(), freshness=None, authority_status='succeeded',
-                    completed_actions=(), yielded=False, reuse_eligible=True):
+                    completed_actions=(), yielded=False, reuse_eligible=True, active_tools=None,
+                    candidate_status=None, candidate_calls=()):
         candidate = ap.CandidateFacts._from_raw({
+            'status': candidate_status, 'tool_calls': candidate_calls,
             'full_acceptance_eligible': eligible, 'tool_reuse_eligible': reuse_eligible,
-            'yielded_action_ids': yielded_ids, 'yielded': yielded, 'active_tools': [bash(COMMAND)] if action is None else [],
+            'yielded_action_ids': yielded_ids, 'yielded': yielded,
+            'active_tools': ([bash(COMMAND)] if action is None else []) if active_tools is None else active_tools,
         })
         match = policy.match(
             ap.CandidateFacts._from_raw({'tool_calls': calls, 'status': authority_status}),
@@ -85,6 +101,38 @@ class TestAheadSalvageTest(unittest.TestCase):
             'branch_id': 'candidate', 'is_finished': finished,
             'candidate': candidate, 'match': match.to_dict(),
         })]).by_branch['candidate']
+
+    def test_readonly_combinations_keep_running_candidate(self):
+        for command in READONLY_COMMANDS:
+            with self.subTest(command=command):
+                calls = [bash(command)]
+                self.assertTrue(policy.is_readonly_action('bash', calls[0]['arguments']))
+                self.assertEqual(self.disposition(calls, action=None, finished=False), ap.Yield())
+                self.assertEqual(self.disposition(calls), ap.Yield())
+
+    def test_write_combinations_discard_candidate(self):
+        for command in WRITING_COMMANDS:
+            with self.subTest(command=command):
+                calls = [bash(command)]
+                self.assertFalse(policy.is_readonly_action('bash', calls[0]['arguments']))
+                self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False), ap.Discard())
+                self.assertEqual(self.disposition(calls, action=None, finished=False), ap.Discard())
+
+    def test_only_unfinished_model_without_tools_survives_readonly_turn(self):
+        calls = [bash(READONLY_COMMANDS[0])]
+        self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False,
+                                          candidate_calls=calls), ap.Yield())
+        self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False,
+                                          candidate_status='succeeded', candidate_calls=calls), ap.Discard())
+        self.assertEqual(self.disposition(calls, action=None, active_tools=[]), ap.Discard())
+        self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False,
+                                          writes=['src/lib.rs']), ap.Discard())
+        self.assertEqual(self.disposition(calls, action=None, active_tools=[bash('touch report')],
+                                          finished=False), ap.Discard())
+        self.assertEqual(self.disposition(calls, action=result(command='git status'),
+                                          finished=False), ap.Discard())
+        self.assertEqual(self.disposition(action=None, active_tools=[], finished=False,
+                                          authority_status=None), ap.Yield())
 
     def test_write_intent_blocks_text_delivery(self):
         for call in ({'name': 'edit', 'arguments': {'path': 'src/lib.rs'}},
