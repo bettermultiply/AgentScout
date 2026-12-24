@@ -34,14 +34,45 @@ fn hash(value: &Value) -> Result<String, Error> {
     Ok(digest(&serde_json::to_vec(value)?))
 }
 
+enum BlobOrder {
+    ChildrenFirst,
+    ParentFirst,
+}
+
+fn visit_branch_blobs(
+    branch: &mut Value,
+    visit: &mut impl FnMut(&mut Value) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for path in ["/progress/action_reads", "/progress/action_writes"] {
+        if let Some(paths) = branch.pointer_mut(path).and_then(Value::as_object_mut) {
+            if let Some(mounts) = paths.get_mut("mounts") {
+                visit(mounts)?;
+            }
+            if let Some(actions) = paths.get_mut("by_action").and_then(Value::as_array_mut) {
+                for action in actions {
+                    visit(action)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn visit_scene_blobs(
     scene: &mut Value,
+    order: BlobOrder,
     mut visit: impl FnMut(&mut Value) -> Result<(), Error>,
 ) -> Result<(), Error> {
     for path in ["/branches", "/tree/branches", "/tree/chances"] {
         if let Some(entries) = scene.pointer_mut(path).and_then(Value::as_object_mut) {
             for entry in entries.values_mut() {
+                if path == "/tree/branches" && matches!(order, BlobOrder::ChildrenFirst) {
+                    visit_branch_blobs(entry, &mut visit)?;
+                }
                 visit(entry)?;
+                if path == "/tree/branches" && matches!(order, BlobOrder::ParentFirst) {
+                    visit_branch_blobs(entry, &mut visit)?;
+                }
             }
         }
     }
@@ -376,6 +407,14 @@ impl Sink {
         Ok(id)
     }
 
+    fn scene(&self, mut scene: Value) -> Result<String, Error> {
+        visit_scene_blobs(&mut scene, BlobOrder::ChildrenFirst, |entry| {
+            *entry = Value::String(self.blob(entry)?);
+            Ok(())
+        })?;
+        self.blob(&scene)
+    }
+
     fn append(&mut self, mut bytes: Vec<u8>) -> io::Result<()> {
         bytes.push(b'\n');
         append_record(
@@ -435,12 +474,7 @@ impl Sink {
         }
         let scene = (|| -> Result<String, Error> {
             let tree = tree.ok_or("evidence capture capacity reached")?;
-            let mut scene = serde_json::to_value(SettlementSnapshot::capture(tree))?;
-            visit_scene_blobs(&mut scene, |entry| {
-                *entry = Value::String(self.blob(entry)?);
-                Ok(())
-            })?;
-            self.blob(&scene)
+            self.scene(serde_json::to_value(SettlementSnapshot::capture(tree))?)
         })()
         .map_err(|error| error.to_string());
         let record = |record_id, settlement, comparisons, answers| Record {
@@ -769,6 +803,75 @@ mod tests {
     }
 
     #[test]
+    fn growing_action_history_shares_blobs_and_loads_older_scenes() {
+        let dir = tempfile::tempdir().unwrap();
+        let policy = PolicyEngine::offline()
+            .compile(
+                &Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml"),
+            )
+            .unwrap();
+        let root = dir.path().join("policy_evidence");
+        let sink = Sink::open(root.clone(), policy).unwrap();
+        let evidence = Evidence::open(dir.path()).unwrap();
+        let mut snapshot = json!({"tree": {"branches": {"authority": {"progress": {
+            "action_reads": {"mounts": {}, "by_action": []},
+            "action_writes": {"mounts": {}, "by_action": []},
+        }}}}});
+        let paths = ["action_reads", "action_writes"];
+        let branch = "/tree/branches/authority";
+        let mut scenes = Vec::new();
+        let mut history = [Vec::new(), Vec::new()];
+        for action in 0..3 {
+            for (field, history) in paths.into_iter().zip(&mut history) {
+                let row = json!({"action_id": format!("action-{action}"), "mounts": {
+                    "workspace": {"paths": [format!("/{field}/{}", "x".repeat(256 * 1024))]},
+                }});
+                history.push(hash(&row).unwrap());
+                snapshot.pointer_mut(branch).unwrap()["progress"][field]["by_action"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(row);
+            }
+            let scene = sink.scene(snapshot.clone()).unwrap();
+            let stored = evidence.blob(&scene).unwrap();
+            let stored_branch = evidence
+                .blob(stored.pointer(branch).unwrap().as_str().unwrap())
+                .unwrap();
+            for (field, history) in paths.into_iter().zip(&history) {
+                assert!(stored_branch["progress"][field]["mounts"].is_string());
+                assert!(
+                    stored_branch["progress"][field]["by_action"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(Value::as_str)
+                        .eq(history.iter().map(|id| Some(id.as_str())))
+                );
+            }
+            assert_eq!(evidence.snapshot(&scene).unwrap(), snapshot);
+            scenes.push(scene);
+        }
+
+        let inline = sink.blob(&snapshot).unwrap();
+        let mut parent_only = snapshot.clone();
+        *parent_only.pointer_mut(branch).unwrap() =
+            json!(sink.blob(snapshot.pointer(branch).unwrap()).unwrap());
+        let parent_only = sink.blob(&parent_only).unwrap();
+
+        let id = &history[0][0];
+        fs::write(root.join("blobs").join(format!("{id}.json")), b"{}").unwrap();
+        for scene in scenes {
+            assert_eq!(
+                evidence.snapshot(&scene).unwrap_err().to_string(),
+                format!("blob digest mismatch: {id}")
+            );
+        }
+        for scene in [inline, parent_only] {
+            assert_eq!(evidence.snapshot(&scene).unwrap(), snapshot);
+        }
+    }
+
+    #[test]
     fn blob_verification_accepts_non_roundtrip_float_costs() {
         let dir = tempfile::tempdir().unwrap();
         let policy = PolicyEngine::offline()
@@ -881,18 +984,22 @@ impl Evidence {
         Ok(serde_json::from_slice(&bytes)?)
     }
 
-    pub(super) fn scene(&self, record: &Record) -> Result<SpeculativeTree, Error> {
-        let RecordStatus::Complete { scene, .. } = &record.status else {
-            return Err("incomplete settlement evidence".into());
-        };
+    fn snapshot(&self, scene: &str) -> Result<Value, Error> {
         let mut snapshot = self.blob(scene)?;
-        visit_scene_blobs(&mut snapshot, |entry| {
-            // Older scenes keep branch facts, branches and chances inline.
+        visit_scene_blobs(&mut snapshot, BlobOrder::ParentFirst, |entry| {
+            // Older scenes can keep any of these objects inline.
             if let Value::String(id) = entry {
                 *entry = self.blob(id)?;
             }
             Ok(())
         })?;
-        Ok(serde_json::from_value::<SettlementSnapshot>(snapshot)?.restore()?)
+        Ok(snapshot)
+    }
+
+    pub(super) fn scene(&self, record: &Record) -> Result<SpeculativeTree, Error> {
+        let RecordStatus::Complete { scene, .. } = &record.status else {
+            return Err("incomplete settlement evidence".into());
+        };
+        Ok(serde_json::from_value::<SettlementSnapshot>(self.snapshot(scene)?)?.restore()?)
     }
 }
