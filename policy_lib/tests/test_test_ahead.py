@@ -96,6 +96,26 @@ class VerificationPrefixTest(unittest.TestCase):
             self.assertFalse(covers_verification_statement(f'{candidate} {suffix}', required, '/workspace'), suffix)
         self.assertFalse(covers_verification(candidate, 'pytest tests/test_merge.py -k attrs'))
 
+    def test_statement_scratch_redirects(self):
+        check = 'pytest tests/test_merge.py'
+        for previous, command in (
+            (check, f'{check}>/tmp/check.out; echo "exit=$?"'),
+            (check, f'{check} >> "/tmp/a nested/check output" 2>&1; echo done'),
+            ('cd tests && pytest test_merge.py',
+             'cd tests && pytest test_merge.py > .pytest_cache/check.out; echo done'),
+            (check, f'{check} > /workspace/.cache/check.out; echo done'),
+        ):
+            with self.subTest(command=command):
+                self.assertTrue(covers_verification_statement(
+                    previous, command, '/workspace', require_non_mutating=True))
+        for suffix in ('> report.out', '> /tmp/*.out', '> "$DEST"', '> /tmp/$(pwd)',
+                       '> /tmp/../workspace/report.out', '> .git/config',
+                       '2>/tmp/check.out', '> /tmp/check.out > report.out',
+                       '> /tmp/check.out tests/test_other.py'):
+            with self.subTest(suffix=suffix):
+                self.assertFalse(covers_verification_statement(
+                    check, f'{check} {suffix}; echo done', '/workspace', require_non_mutating=True))
+
     def test_semantic_environment_changes_do_not_match(self):
         for prefix in ('env -u RUSTFLAGS', 'env --unset=PATH', 'env -i',
                        'env -- -u TMPDIR', 'env -u HOME', 'env -u TMPDIR RUSTFLAGS=-Dwarnings'):

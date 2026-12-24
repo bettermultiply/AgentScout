@@ -8,7 +8,8 @@ from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 
 from . import info_match as shell
-from .schema import Admit, ForkTrigger
+from .guards import is_scratch_write
+from .schema import ActionStatus, Admit, ForkTrigger
 from .shell_parse import SHELL_TOKEN_RE
 from .shell_split import match_or_fork_trigger, split_pipeline_stages, top_level_statements
 
@@ -1021,11 +1022,8 @@ def _covers(candidate, required, workspace, *, reference_only=False):
         return False
     if targets is None or required_targets is None:
         return targets == required_targets
-    if not targets:
-        return True
-    if not required_targets:
-        return False
-    return all(any(_target_covers(got, wanted) for got in targets) for wanted in required_targets)
+    return not targets or (bool(required_targets) and all(
+        any(_target_covers(got, wanted) for got in targets) for wanted in required_targets))
 
 
 def _public_check(check):
@@ -1116,8 +1114,6 @@ def admit_verification(command) -> bool | dict:
 
 
 def tool_succeeded(entry) -> bool:
-    from .schema import ActionStatus
-
     res = entry.result if isinstance(entry.result, Mapping) else {}
     return entry.status is ActionStatus.SUCCEEDED and entry.is_error is not True and res.get('is_error') is not True
 
@@ -1128,6 +1124,23 @@ def is_verification_call(tool_name, arguments) -> bool:
 
 def is_verification_entry(entry) -> bool:
     return is_verification_call(entry.tool_name, entry.arguments)
+
+
+def verification_entry_outcome(entry) -> int | None:
+    if entry.status not in (ActionStatus.SUCCEEDED, ActionStatus.FAILED) or not is_verification_entry(entry):
+        return None
+    result = entry.result if isinstance(entry.result, Mapping) and entry.result else {'exit_code': entry.exit_code}
+    return verification_outcome(entry.arguments.get('command'), result)
+
+
+def is_workspace_mutation(entry, workspace: str | None = None) -> bool:
+    """Conservatively classify completed tools when no write record is used."""
+    tool, args = entry.tool_name, entry.arguments
+    if tool == 'bash' and entry.status in (ActionStatus.SUCCEEDED, ActionStatus.FAILED):
+        return not shell.is_readonly_action(tool, args) and not is_verification_command(args.get('command'))
+    path = args.get('path')
+    return tool in ('edit', 'write') and tool_succeeded(entry) and isinstance(path, str) and not is_scratch_write(
+        path, workspace or '')
 
 
 def workspace_verification(command: str | None, workspace: str | None = None) -> bool:
@@ -1196,6 +1209,47 @@ def covers_verification(previous: str, command: str, workspace: str | None = Non
     return not remaining
 
 
+def _without_scratch_redirect(statement, cwd, workspace):
+    previous = None
+    for token in SHELL_TOKEN_RE.finditer(statement):
+        if token[0] not in ('>', '>>'):
+            previous = token
+            continue
+        if previous and previous.end() == token.start() and previous[0].isdigit():
+            break  # An attached file descriptor is not default stdout.
+        suffix = re.sub(r'[ \t]+2>&1$', '', statement[token.end():]).strip()
+        try:
+            [([target], separator)] = shell._shell_commands(suffix)
+        except ValueError:
+            break
+        if (separator or isinstance(target, shell._Glob) or target.startswith('~')
+                or any(ord(char) < 32 for char in target)
+                or any(part in ('..', '.git', '.github', '.hg', '.svn') for part in target.split('/'))):
+            break
+        path = posixpath.join(_directory(cwd, workspace), target)
+        if target and is_scratch_write(path, workspace or ''):
+            return statement[:token.start()]
+        break
+    return statement
+
+
+def _readonly_statement(statement):
+    # The shell parser rejects expansions. For this status display only, the
+    # previous exit code is an integer and cannot alter the command or write.
+    if re.match(r'echo[ \t]', statement):
+        def literal(token):
+            raw = token[0]
+            if raw == '"exit=$?"':
+                return 'exit=0'
+            # The info parser rejects quoted assignments, even in echo operands.
+            if raw[0] in "'\"" and raw[-1] == raw[0] and re.fullmatch(r'[\w=.-]+', raw[1:-1]):
+                return raw[1:-1]
+            return raw
+
+        statement = SHELL_TOKEN_RE.sub(literal, statement)
+    return shell.extract_info_set([{'name': 'bash', 'arguments': {'command': statement}}]).pure_readonly
+
+
 def covers_verification_statement(
     previous: str, command: str, workspace: str | None = None, *, require_non_mutating=False,
 ) -> bool:
@@ -1211,9 +1265,8 @@ def covers_verification_statement(
         return (not _cover_checks(candidate.checks, [check], workspace)[1]
                 or any(_covers(got, check, workspace, reference_only=True) for got in candidate.checks))
 
-    if required := _command(command):
-        if not require_non_mutating or is_non_mutating_verification(command):
-            return any(map(covered, required.checks))
+    if (not require_non_mutating or is_non_mutating_verification(command)) and (required := _command(command)):
+        return any(map(covered, required.checks))
 
     cwd = []
     matched = False
@@ -1225,18 +1278,11 @@ def covers_verification_statement(
             cwd.append(cd[1])
             continue
         check = _signature(statement, cwd=cwd)
-        if check is None and (redirect := next((token.start() for token in shell._shell_tokens(statement)
-                                                if token['operator'] == '>'), 0)):
-            if statement[redirect - 1].isspace() and re.fullmatch(
-                r'>[ \t]*/tmp/[\w-][\w.-]*\.log(?:[ \t]+2>&1)?', statement[redirect:],
-            ):
-                check = _signature(statement[:redirect], cwd=cwd)
+        if check is None and (stripped := _without_scratch_redirect(statement, cwd, workspace)) != statement:
+            check = _signature(stripped, cwd=cwd)
         if check:
             matched |= covered((check, tuple(cwd)))
-        elif not (
-            re.fullmatch(r'''echo(?:[ \t]+(?:[\w=.-]+|"[\w=.-]+"|'[\w=.-]+'|"exit=\$\?"))*''', statement)
-            or shell.is_readonly_action('bash', {'command': statement})
-        ):
+        elif not _readonly_statement(statement):
             # An unknown statement can change cwd or workspace state. Only
             # report coverage already found before it, and don't hand it off.
             return matched and not require_non_mutating

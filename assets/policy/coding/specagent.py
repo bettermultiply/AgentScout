@@ -6,7 +6,7 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import is_scratch_write, workspace_shell_boundary
+from ascout_policy.guards import workspace_shell_boundary
 from ascout_policy.info_match import (
     extract_info_set,
     filter_novel_readonly,
@@ -18,9 +18,10 @@ from ascout_policy.verification import (
     contains_verification,
     history_verification_commands,
     is_verification_call,
-    is_verification_command,
     is_verification_entry,
+    is_workspace_mutation,
     tool_succeeded,
+    verification_entry_outcome,
     verification_exit_code,
     verification_outcome,
     workspace_verification,
@@ -30,28 +31,8 @@ _REFERENCE_HEADER = 'Additional message for reference:'
 _BASELINE_MAX_CHARS = 12000
 
 
-def _mutation_call(
-    tool: str | None,
-    args: Mapping[str, Any],
-    status: ap.ActionStatus | str | None,
-    succeeded: bool,
-    workspace: str | None,
-) -> bool:
-    if tool == 'bash' and status in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED, 'succeeded', 'failed'):
-        return not is_readonly_action(tool, args) and not is_verification_command(args.get('command'))
-    path = args.get('path')
-    return (
-        tool in ('edit', 'write')
-        and succeeded
-        and isinstance(path, str)
-        and not is_scratch_write(path, workspace or '')
-    )
-
-
 def _mutation(entry: ap.ToolRecord, workspace: str | None) -> bool:
-    if entry.custom_type == 'delivered_verification':
-        return False
-    return _mutation_call(entry.tool_name, entry.arguments, entry.status, tool_succeeded(entry), workspace)
+    return entry.custom_type != 'delivered_verification' and is_workspace_mutation(entry, workspace)
 
 
 def _started_after(started: int | None, edited: int | None) -> bool:
@@ -159,24 +140,17 @@ def _truncate_baseline_notification(text: str) -> str:
 
 
 def _baseline_salvageable(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.DeliveredResult]:
-    outputs = []
-    for item in candidate_results:
-        if not is_verification_entry(item) or item.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
-            continue
-        result = item.result if isinstance(item.result, Mapping) and item.result else {'exit_code': item.exit_code}
-        code = verification_outcome(item.arguments.get('command'), result)
-        if code is not None:
-            outputs.append((item, code, item.output_text))
+    outputs = [(item, code) for item in candidate_results if (code := verification_entry_outcome(item)) is not None]
     if not outputs:
         return []
     notice = (
         'Initial baseline verification:\nRan in an isolated unmodified initial-repository snapshot, '
         'so it does not reflect your edits and does not touch your workspace.\n'
     )
-    for item, code, text in outputs:
+    for item, code in outputs:
         notice += (
             f"\nCommand: {item.arguments.get('command', '')}\n"
-            f"Exit code: {code}\nOutput:\n{text}\n"
+            f"Exit code: {code}\nOutput:\n{item.output_text}\n"
         )
     return [ap.DeliveredResult(id=outputs[0][0].action_id, notification=_truncate_baseline_notification(notice), files=())]
 
@@ -241,12 +215,7 @@ def match_readonly_handoff(
     for entry in candidate_results:
         tool = entry.tool_name
         args = entry.arguments
-        ok = (
-            entry.status is ap.ActionStatus.SUCCEEDED
-            and entry.is_error is not True
-            and (not isinstance(entry.result, Mapping) or entry.result.get('is_error') is not True)
-        )
-        if ok and _readonly_action(tool, args) and (tool != 'bash' or is_readonly_action(tool, dict(args))):
+        if tool_succeeded(entry) and _readonly_action(tool, args) and (tool != 'bash' or is_readonly_action(tool, dict(args))):
             return ap.Match(ap.MatchVerdict.COMPATIBLE)
     return ap.Match(ap.MatchVerdict.INCOMPATIBLE)
 
