@@ -309,14 +309,7 @@ def match(
     _ = history  # Requests authority_observations from context.rs.
     actions = _completed_tool_actions(candidate_results)
     cand = _candidate_verification(actions, candidate.active_tools)
-    if cand is None:
-        return ap.Match.incompatible({'has_candidate_verification': False})
-    action, cand_cmd = cand
-
     premise = _check_premise(actions, authority_suffix, action_freshness)
-    if premise == 'conflict':
-        return ap.Match.incompatible({'premise': 'conflict'})
-
     calls = authority.tool_calls
     latest = None
     if candidate.yielded and not candidate.tool_reuse_eligible:
@@ -325,6 +318,29 @@ def match(
                        if entry.kind == 'model_inference' and isinstance(entry.result, Mapping)), None)
         if latest is not None:
             calls = tuple(latest.result.get('tool_calls') or ())
+
+    authority_tools = (*calls, *authority.active_tools)
+    pending_authority = latest is None and authority.status is None and authority.result is None
+    if cand is None:
+        details = {'has_candidate_verification': False}
+        if (
+            premise == 'unmodified'
+            and candidate.branch.status != ap.BranchStatusKind.FINISHED
+            and not actions and not candidate.active_tools
+            # Before the candidate's own model result, tool_calls can come from the authority's evidence.
+            and (candidate.status is None or (
+                candidate.status is ap.ActionStatus.SUCCEEDED and candidate.tool_calls
+                and all(_verification_command(call) is not None for call in candidate.tool_calls)
+            ))
+            and (authority_tools or pending_authority)
+            and all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
+                    for call in authority_tools)
+        ):
+            details.update(premise=premise, await_next=True)
+        return ap.Match.incompatible(details)
+    action, cand_cmd = cand
+    if premise == 'conflict':
+        return ap.Match.incompatible({'premise': 'conflict'})
 
     claimed = set(authority.claimed_targets)
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
@@ -360,14 +376,12 @@ def match(
                 ],
             )
 
+    if not all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
+               for call in authority_tools):
+        return ap.Match.incompatible(details)
     if not calls:
         # An absent outcome is not a text-only turn.
-        if latest is None and authority.status is None and authority.result is None:
-            return ap.Match.incompatible({**details, 'await_next': True})
-        return ap.Match.incompatible(details)
-    if not all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
-               for call in (*calls, *authority.active_tools)):
-        return ap.Match.incompatible(details)
+        return ap.Match.incompatible({**details, 'await_next': True} if pending_authority else details)
 
     corresponding = matching_calls or any(
         call.get('id') not in claimed
@@ -481,7 +495,7 @@ def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
                 ap.Salvage(results=safe) if cand.is_finished or details.get('fresh_verification')
                 else ap.Yield(results=safe)
             )
-        elif details.get('await_next'):
+        elif details.get('await_next') and (not cand.is_finished or details.get('has_candidate_verification') is not False):
             dispositions[cand.branch_id] = ap.Yield()
         else:
             dispositions[cand.branch_id] = ap.Discard()
