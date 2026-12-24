@@ -8,12 +8,14 @@ impl SpeculativeTree {
         chance_id: &str,
         prediction: Value,
     ) -> io::Result<AgentCommand> {
-        self.create_candidate(chance_id, &json!({"payload": prediction}))
+        let rule_name = self.chance(chance_id)?.rule_name.clone();
+        self.create_candidate(chance_id, rule_name, &json!({"payload": prediction}))
     }
 
     pub(crate) fn create_candidate(
         &mut self,
         chance_id: &str,
+        rule_name: Option<String>,
         proposal: &Value,
     ) -> io::Result<AgentCommand> {
         let chance = self.chance(chance_id)?.clone();
@@ -47,6 +49,7 @@ impl SpeculativeTree {
             BranchRole::Candidate,
             BranchStatus::Running,
             Some(chance_id.to_string()),
+            rule_name.clone(),
             (chance.speculation_kind, chance.speculation_started_at_ms),
         )?;
         self.transcripts.fork(&branch_id, parent);
@@ -56,6 +59,7 @@ impl SpeculativeTree {
             .collect::<serde_json::Map<_, _>>();
         let proposal = ProposalRecord {
             proposal_id: proposal_id.clone(),
+            rule_name,
             payload: proposal.get("payload").cloned(),
             provenance: proposal.get("provenance").cloned(),
             model_options: if model_options.is_empty() { Value::Null } else { Value::Object(model_options) },
@@ -105,7 +109,7 @@ impl SpeculativeTree {
             environment_id: branch.environment_id.clone(),
             execution_access: None,
             branch_id: branch_id.into(),
-            rule_name: chance.rule_name.clone(),
+            rule_name: self.branch_rule_name(branch_id).map(str::to_owned),
             parent_branch_id: parent.clone(),
             operation_id: chance.operation_id.clone(),
             tool_name: chance.tool_name.clone(),

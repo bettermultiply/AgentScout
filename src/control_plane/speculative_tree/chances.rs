@@ -101,25 +101,37 @@ impl SpeculativeTree {
         Ok(chance_id)
     }
 
+    fn proposal_for_reattach(&self, branch_id: &str, next: &str) -> Option<ProposalRecord> {
+        let branch = self.branches.get(branch_id)?;
+        let old = self.chances.get(branch.chance_id.as_deref()?)?;
+        let next = self.chances.get(next)?;
+        if matches!((old.speculation_kind, next.speculation_kind), (Some(old), Some(next)) if old != next) {
+            return None;
+        }
+        let rule_name = self.branch_rule_name(branch_id);
+        // Unnamed candidates must not acquire a rule through the legacy Chance fallback.
+        if rule_name.is_none() && next.rule_name.is_some() {
+            return None;
+        }
+        let mut proposal = self.branch_proposal(branch_id)?.clone();
+        proposal.rule_name = rule_name.map(str::to_owned);
+        Some(proposal)
+    }
+
     fn reattach_yielded_candidates(&mut self, parent: &str, next: &str) -> io::Result<()> {
-        let next_chance = self.chances.get(next);
-        let next_kind = next_chance.and_then(|chance| chance.speculation_kind);
-        let next_rule = next_chance.and_then(|chance| chance.rule_name.as_deref());
         let candidates: Vec<_> = self.pending_candidates().into_iter().filter(|id| {
             let branch = &self.branches[id];
             let old_chance = branch.chance_id.as_deref().and_then(|cid| self.chances.get(cid));
-            let old_kind = old_chance.and_then(|chance| chance.speculation_kind);
-            let old_rule = old_chance.and_then(|chance| chance.rule_name.as_deref());
             branch.yielded
                 && self.chance_parent(branch) == Some(parent)
                 && !self.yield_candidate_stopped(branch)
-                && old_rule == next_rule
-                && (old_kind.is_none() || next_kind.is_none() || old_kind == next_kind)
                 && old_chance.is_none_or(|chance| chance.authority != AuthorityState::Fetching)
         }).collect();
         for id in candidates {
+            let Some(proposal) = self.proposal_for_reattach(&id, next) else {
+                continue;
+            };
             let old = self.branches[&id].chance_id.clone().unwrap();
-            let proposal = self.branch_proposal(&id).unwrap().clone();
             self.chance_mut(&old)?.branch_ids.retain(|branch| branch != &id);
             let chance = self.chance_mut(next)?;
             chance.branch_ids.push(id.clone());
@@ -132,6 +144,7 @@ impl SpeculativeTree {
                 }
             }
             let branch = self.branch_mut(&id)?;
+            branch.rule_name = proposal.rule_name.clone();
             branch.chance_id = Some(next.to_owned());
             branch.yielded = false;
             branch.reattached = true;
@@ -174,17 +187,11 @@ impl SpeculativeTree {
                 .filter(|id| self.chance_parent(&self.branches[id]) == Some(b1_id.as_str()))
                 .collect();
             let mut reparented_any = false;
-            let next_rule = self.chances.get(next).and_then(|chance| chance.rule_name.clone());
             for b2_id in children {
-                let Some(c2_id) = self.branches[&b2_id].chance_id.clone() else {
+                let Some(b2_proposal) = self.proposal_for_reattach(&b2_id, next) else {
                     continue;
                 };
-                if self.chances.get(&c2_id).and_then(|c| c.rule_name.as_deref()) != next_rule.as_deref() {
-                    continue;
-                }
-                let Some(b2_proposal) = self.branch_proposal(&b2_id).cloned() else {
-                    continue;
-                };
+                let c2_id = self.branches[&b2_id].chance_id.clone().unwrap();
                 let c2_start = self.chances.get(&c2_id).and_then(|c| c.speculation_started_at_ms);
                 let b1 = &self.branches[&b1_id];
                 let mut inherited_unclosed = b1.progress.unclosed_writes_at(
@@ -214,6 +221,7 @@ impl SpeculativeTree {
                 }
                 let branch = self.branch_mut(&b2_id)?;
                 branch.parent_branch_id = Some(authority.to_owned());
+                branch.rule_name = b2_proposal.rule_name.clone();
                 branch.chance_id = Some(next.to_owned());
                 branch.yielded = false;
                 branch.reattached = true;
@@ -414,6 +422,13 @@ impl SpeculativeTree {
             .find(|assumption| Some(&assumption.chance_id) == branch.chance_id.as_ref())
     }
 
+    pub(crate) fn branch_rule_name(&self, branch_id: &str) -> Option<&str> {
+        let branch = self.branches.get(branch_id)?;
+        branch.rule_name.as_deref()
+            .or_else(|| self.branch_proposal(branch_id)?.rule_name.as_deref())
+            .or_else(|| self.chances.get(branch.chance_id.as_deref()?)?.rule_name.as_deref())
+    }
+
     pub fn branch_proposal(&self, branch_id: &str) -> Option<&ProposalRecord> {
         let branch = self.branches.get(branch_id)?;
         let chance_id = branch.chance_id.as_deref()?;
@@ -598,7 +613,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn yielded_candidate_only_reattaches_to_same_rule() {
+    fn yielded_candidate_reattaches_across_rules_without_changing_ownership() {
         let mut tree = SpeculativeTree::new("agent-1".into());
         tree.create_authority("authority", "").unwrap();
         tree.handle_message(AgentMessage::BranchStarted {
@@ -618,14 +633,22 @@ mod tests {
             )
             .unwrap();
         let AgentCommand::StartCandidate { branch_id: b1, .. } = tree
-            .create_candidate(&c1, &json!({"kind": "model_output"}))
+            .create_candidate(&c1, Some("model_explore".into()), &json!({"kind": "model_output"}))
             .unwrap()
         else {
             unreachable!()
         };
+        // Simulate a legacy snapshot missing both rule fields before the candidate moves.
+        let mut branch = serde_json::to_value(&tree.branches[&b1]).unwrap();
+        branch.as_object_mut().unwrap().remove("rule_name");
+        tree.branches.insert(b1.clone(), serde_json::from_value(branch).unwrap());
+        assert_eq!(tree.branch_rule_name(&b1), Some("model_explore"));
+        let mut proposal = serde_json::to_value(tree.branch_proposal(&b1).unwrap()).unwrap();
+        proposal.as_object_mut().unwrap().remove("rule_name");
+        tree.chances.get_mut(&c1).unwrap().proposals[0] = serde_json::from_value(proposal).unwrap();
+        assert_eq!(tree.branch_rule_name(&b1), Some("model_explore"));
         tree.branch_mut(&b1).unwrap().yielded = true;
 
-        // Different rule on the same ModelInference boundary must NOT hijack b1.
         let c2 = tree
             .admit_chance(
                 "authority",
@@ -637,25 +660,12 @@ mod tests {
                 Some(200),
             )
             .unwrap();
-        assert_eq!(tree.branches[&b1].chance_id.as_deref(), Some(c1.as_str()));
-        assert!(tree.branches[&b1].yielded);
-        assert!(!tree.branches[&b1].reattached);
-        assert!(tree.chances[&c2].branch_ids.is_empty());
-
-        // Same rule may reattach b1.
-        let c3 = tree
-            .admit_chance(
-                "authority",
-                "model-3",
-                "model",
-                Some("model_explore".into()),
-                json!({}),
-                None,
-                Some(300),
-            )
-            .unwrap();
-        assert_eq!(tree.branches[&b1].chance_id.as_deref(), Some(c3.as_str()));
+        assert_eq!(tree.branches[&b1].chance_id.as_deref(), Some(c2.as_str()));
         assert!(!tree.branches[&b1].yielded);
         assert!(tree.branches[&b1].reattached);
+        assert_eq!(tree.branch_rule_name(&b1), Some("model_explore"));
+        assert_eq!(tree.branches[&b1].rule_name.as_deref(), Some("model_explore"));
+        assert_eq!(tree.branch_proposal(&b1).unwrap().rule_name.as_deref(), Some("model_explore"));
+        assert_eq!(tree.chances[&c2].rule_name.as_deref(), Some("test_ahead"));
     }
 }

@@ -318,6 +318,8 @@ pub struct BranchRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) chance_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) proposal_id: Option<String>,
     /// 这个 Branch 当前携带的未确认前提（含祖先路径上尚未确认的前提）；前提被验证确认后立即移除。
     #[serde(default)]
@@ -404,6 +406,8 @@ pub struct Assumption {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProposalRecord {
     pub proposal_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

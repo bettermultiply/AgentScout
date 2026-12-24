@@ -118,7 +118,7 @@ fn effective_action_boundaries_reproject_raw_history_paths_and_policy_state() {
         )
         .unwrap();
     let AgentCommand::StartCandidate { branch_id, .. } = tree
-        .create_candidate(&chance, &json!({"payload":{"kind":"model_output"}}))
+        .create_candidate(&chance, Some("test".into()), &json!({"payload":{"kind":"model_output"}}))
         .unwrap()
     else {
         panic!()

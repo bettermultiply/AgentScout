@@ -124,10 +124,7 @@ impl EvidenceWriter {
     ) -> Option<Capture> {
         let links = |branch: &str| {
             let chance = tree.branches.get(branch).and_then(|b| b.chance_id.clone());
-            let rule = chance
-                .as_ref()
-                .and_then(|id| tree.chances.get(id))
-                .and_then(|c| c.rule_name.clone());
+            let rule = tree.branch_rule_name(branch).map(str::to_owned);
             (chance, rule)
         };
         let settlement = match work {
