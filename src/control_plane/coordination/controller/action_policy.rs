@@ -148,7 +148,7 @@ impl SpeculationCoordinator {
         policy: &CompiledPolicy,
         engine: &PolicyEngine,
         input: ActionInput,
-    ) -> io::Result<BeforeActionOutcome> {
+    ) -> io::Result<ControlResult> {
         use BeforeActionOutcome::*;
         let ActionInput {
             request,
@@ -181,7 +181,7 @@ impl SpeculationCoordinator {
                 })
             })?;
             if outcome != Allow {
-                return Ok(outcome);
+                return Ok(ControlResult::BeforeAction(outcome));
             }
         }
         if let Some((rules, input)) = effect {
@@ -189,12 +189,17 @@ impl SpeculationCoordinator {
                 self.evaluate_tool_effect(policy, engine, &request.name, rules, input)
             })?;
             if outcome != Allow {
-                return Ok(outcome);
+                return Ok(ControlResult::BeforeAction(outcome));
             }
         }
-        let Some(admit) = admit else { return Ok(Allow) };
-        self.action_boundary(ActionDecision::Admit, || {
+        let Some(admit) = admit else { return Ok(ControlResult::BeforeAction(Allow)) };
+        // Record the evaluation error before the tree decides whether to let the action run.
+        let result = self.action_boundary(ActionDecision::Admit, || {
             self.evaluate_admit(policy, engine, &request, admit, false)
+        });
+        Ok(match result {
+            Ok(outcome) => ControlResult::BeforeAction(outcome),
+            Err(error) => ControlResult::AdmitFailed(error.to_string()),
         })
     }
 

@@ -67,11 +67,10 @@ def baseline_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
 def model_explore_admit(
     history: ap.History,
     action_writes: ap.ActionWrites,
-    action_reads: ap.ActionReads,
     workspace: str,
     policy_config: Mapping[str, Any],
 ) -> bool:
-    return model_explore.admit(history, action_writes, action_reads, workspace, policy_config)
+    return model_explore.admit(history, action_writes, workspace, policy_config)
 
 
 def model_explore_extent(

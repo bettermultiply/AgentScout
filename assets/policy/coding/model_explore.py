@@ -159,9 +159,10 @@ def _admit_before_write(history: ap.History, workspace: str) -> bool:
 def admit(
     history: ap.History,
     action_writes: ap.ActionWrites,
-    action_reads: ap.ActionReads,
     workspace: str,
     policy_config: Mapping[str, Any],
+    *,
+    action_reads: ap.ActionReads | None = None,
 ) -> bool:
     writes_by_action = {w.action_id: w for w in action_writes.by_action}
     visible_actions = {entry.action_id for entry in history}
@@ -184,7 +185,7 @@ def admit(
     if not policy_config.get('reenter_on_read_shift', False):
         return False
 
-    reads_by_action = {r.action_id: r for r in action_reads.by_action}
+    reads_by_action = {r.action_id: r for r in action_reads.by_action} if action_reads is not None else {}
     return any(
         _is_read_shift(entry, reads_by_action, written_paths, workspace)
         for entry in history[last_write_idx + 1:]
