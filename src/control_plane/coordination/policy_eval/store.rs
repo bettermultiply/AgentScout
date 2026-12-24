@@ -34,6 +34,31 @@ fn hash(value: &Value) -> Result<String, Error> {
     Ok(digest(&serde_json::to_vec(value)?))
 }
 
+fn visit_scene_blobs(
+    scene: &mut Value,
+    mut visit: impl FnMut(&mut Value) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for path in ["/branches", "/tree/branches", "/tree/chances"] {
+        if let Some(entries) = scene.pointer_mut(path).and_then(Value::as_object_mut) {
+            for entry in entries.values_mut() {
+                visit(entry)?;
+            }
+        }
+    }
+    if let Some(transcripts) = scene
+        .pointer_mut("/tree/transcripts")
+        .and_then(Value::as_object_mut)
+    {
+        for transcript in transcripts.values_mut() {
+            let entries = transcript
+                .get_mut("entries")
+                .ok_or("missing transcript entries")?;
+            visit(entries)?;
+        }
+    }
+    Ok(())
+}
+
 pub(in crate::control_plane::coordination) struct Capture {
     record_id: String,
     run_id: String,
@@ -411,12 +436,10 @@ impl Sink {
         let scene = (|| -> Result<String, Error> {
             let tree = tree.ok_or("evidence capture capacity reached")?;
             let mut scene = serde_json::to_value(SettlementSnapshot::capture(tree))?;
-            if let Some(transcripts) = scene["tree"]["transcripts"].as_object_mut() {
-                for branch in transcripts.values_mut() {
-                    let id = self.blob(&branch["entries"])?;
-                    branch["entries"] = json!(id);
-                }
-            }
+            visit_scene_blobs(&mut scene, |entry| {
+                *entry = Value::String(self.blob(entry)?);
+                Ok(())
+            })?;
             self.blob(&scene)
         })()
         .map_err(|error| error.to_string());
@@ -646,6 +669,106 @@ mod tests {
     }
 
     #[test]
+    fn large_scenes_share_unchanged_blobs_and_verify_child_digests() {
+        use super::super::tests::{add_candidate, fixture_policy, settle, tree};
+
+        let dir = tempfile::tempdir().unwrap();
+        let engine = PolicyEngine::offline();
+        let policy_path = fixture_policy(dir.path(), 1, "'/ignored/**'", "small", "discard");
+        let policy = engine.compile(&policy_path).unwrap();
+        let mut tree = tree();
+        let branch = add_candidate(&mut tree, "a");
+        add_candidate(&mut tree, "b");
+        add_candidate(&mut tree, "c");
+        add_candidate(&mut tree, "d");
+        let chance_id = tree.branches[&branch].chance_id.clone().unwrap();
+        // The three unrelated Chances exceed the scene limit together, but not individually.
+        let payload_size = 6 * 1024 * 1024;
+        for (id, chance) in &mut tree.chances {
+            if *id != chance_id {
+                chance.authority_evidence = Some(json!({"payload": "x".repeat(payload_size)}));
+            }
+        }
+        let (result, trace) = settle(
+            &policy,
+            &engine,
+            SpeculationCoordinator::prepare_match_work(&tree, &policy, &branch, 200).unwrap(),
+        );
+        result.unwrap();
+        let root = dir.path().join("policy_evidence");
+        let mut sink = Sink::open(root.clone(), policy).unwrap();
+        let settlement = Settlement::Match {
+            chance: Some(chance_id),
+            rule: Some("test".into()),
+            branch,
+        };
+        for id in 1..=2 {
+            sink.record(
+                Capture {
+                    record_id: format!("test/{id}"),
+                    run_id: "test".into(),
+                    task_id: "test".into(),
+                    at_ms: 200,
+                    work_id: id,
+                    settlement: settlement.clone(),
+                    tree: Some(tree.clone()),
+                    permit: None,
+                },
+                trace.clone(),
+            )
+            .unwrap();
+            tree.metrics.clear();
+        }
+
+        let report = calibrate(dir.path()).unwrap();
+        assert_eq!(report["calibrated_count"], 2, "{report:#}");
+        assert_eq!(report["diagnostic_count"], 0);
+
+        let evidence = Evidence::open(dir.path()).unwrap();
+        let scenes: Vec<_> = evidence
+            .records
+            .values()
+            .map(|record| match &record.status {
+                RecordStatus::Complete { scene, .. } => evidence.blob(scene).unwrap(),
+                RecordStatus::Incomplete { reason } => panic!("{reason}"),
+            })
+            .collect();
+        assert_ne!(scenes[0], scenes[1]);
+        for path in ["/branches", "/tree/branches", "/tree/chances"] {
+            let entries = scenes[0].pointer(path).unwrap().as_object().unwrap();
+            assert!(entries.values().all(Value::is_string), "{path}");
+            assert_eq!(scenes[0].pointer(path), scenes[1].pointer(path), "{path}");
+        }
+        let blobs = root.join("blobs");
+        let large_blobs = fs::read_dir(&blobs)
+            .unwrap()
+            .map(|file| file.unwrap())
+            .filter(|file| file.metadata().unwrap().len() > payload_size as u64)
+            .count();
+        assert_eq!(large_blobs, 3, "both records share three large Chance blobs");
+
+        let id = scenes[0]["tree"]["chances"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_str()
+            .unwrap();
+        fs::write(blobs.join(format!("{id}.json")), b"{}").unwrap();
+        let report = calibrate(dir.path()).unwrap();
+        assert_eq!(report["calibrated_count"], 0);
+        assert_eq!(report["diagnostic_count"], 2);
+        for row in report["diagnostic"].as_array().unwrap() {
+            assert_eq!(row["first_difference"]["stage"], "evidence");
+            assert_eq!(
+                row["first_difference"]["reason"],
+                format!("blob digest mismatch: {id}")
+            );
+        }
+    }
+
+    #[test]
     fn blob_verification_accepts_non_roundtrip_float_costs() {
         let dir = tempfile::tempdir().unwrap();
         let policy = PolicyEngine::offline()
@@ -763,14 +886,13 @@ impl Evidence {
             return Err("incomplete settlement evidence".into());
         };
         let mut snapshot = self.blob(scene)?;
-        if let Some(transcripts) = snapshot["tree"]["transcripts"].as_object_mut() {
-            for branch in transcripts.values_mut() {
-                let id = branch["entries"]
-                    .as_str()
-                    .ok_or("missing transcript blob ID")?;
-                branch["entries"] = self.blob(id)?;
+        visit_scene_blobs(&mut snapshot, |entry| {
+            // Older scenes keep branch facts, branches and chances inline.
+            if let Value::String(id) = entry {
+                *entry = self.blob(id)?;
             }
-        }
+            Ok(())
+        })?;
         Ok(serde_json::from_value::<SettlementSnapshot>(snapshot)?.restore()?)
     }
 }
