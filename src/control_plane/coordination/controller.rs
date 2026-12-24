@@ -1255,7 +1255,7 @@ impl SpeculationCoordinator {
         let chance_id = branch.chance_id.as_deref();
         let reuse_boundary = tree.tool_reuse_boundary(branch);
         let (proposal_view, candidate_fact, candidate_facts, ..) =
-            build_candidate_facts_view(tree, branch, chance_id, operation_id, proposal);
+            build_candidate_facts_view(tree, branch, chance_id, operation_id, proposal, &policy.ignore_globs);
         let cross_boundary = reuse_boundary.filter(|_| branch.yielded);
         let authority_action = cross_boundary.map_or(operation_id, |(id, _)| id);
         let reuse_outcome = cross_boundary.map(|(id, calls)| {
@@ -1542,7 +1542,7 @@ impl SpeculationCoordinator {
                 deferred_post,
                 deferred_unsalvageable,
                 deferred_model_safe,
-            ) = build_candidate_facts_view(tree, branch, Some(chance_id), &chance.operation_id, proposal);
+            ) = build_candidate_facts_view(tree, branch, Some(chance_id), &chance.operation_id, proposal, &policy.ignore_globs);
 
             let mut match_json = json!({"verdict": cached.verdict});
             if !cached.reusable_tools.is_empty() {
@@ -1629,6 +1629,7 @@ impl SpeculationCoordinator {
                     "paths": w_post,
                     "complete": complete_post,
                     "empty": w_post.is_empty(),
+                    "promote_eligible": tree.can_promote_after_fork(branch),
                 });
                 if let Some(unsalvageable) = deferred_unsalvageable {
                     entry["deferred_unsalvageable_actions"] = json!(unsalvageable);
@@ -2468,6 +2469,7 @@ fn build_candidate_facts_view<'a>(
     chance_id: Option<&str>,
     operation_id: &str,
     proposal: &ProposalRecord,
+    ignore_globs: &[String],
 ) -> (
     Value,
     Option<&'a crate::control_plane::speculative_tree::ActionFinishedFact>,
@@ -2497,7 +2499,7 @@ fn build_candidate_facts_view<'a>(
         proposal.payload.as_ref(),
         candidate_fact,
     );
-    let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid));
+    let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid, ignore_globs));
     let (mut deferred_model_safe, mut deferred_unsalvageable) = (true, None);
     if let Some((ref w_post, complete_post)) = deferred_post {
         let (unsalvageable, model_safe) = branch.progress.deferred_reuse(w_post, complete_post);

@@ -633,7 +633,8 @@ fn check_evidence(
         {
             continue;
         }
-        let scene = evidence.scene(record)?;
+        let mut scene = evidence.scene(record)?;
+        scene.ignore_globs.clone_from(&policy.ignore_globs);
         let comparison = comparisons.get("match").unwrap_or(&Comparison::NotCalled);
         let run = |vary: &mut dyn FnMut(&mut Value)| -> Result<MatchOutcome, Error> {
             let DispatchedOperation::Match(input) =

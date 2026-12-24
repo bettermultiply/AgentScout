@@ -1161,7 +1161,9 @@ class DisposeCandidate:
     @property
     def deferred_promote_eligible(self) -> bool:
         pw = self.deferred_fork_post_writes
-        return pw is None or (bool(pw.get('complete')) and bool(pw.get('empty')))
+        if pw is None:
+            return True
+        return pw.get('complete') is True and pw.get('promote_eligible', pw.get('empty')) is True
 
     def filter_deferred_salvage(self, results: Sequence[DeliveredResult]) -> list[DeliveredResult]:
         pw = self.deferred_fork_post_writes

@@ -370,9 +370,15 @@ impl SpeculativeTree {
         self.can_accept(candidate, compatible, true)
     }
 
-    fn can_promote_after_fork(&self, candidate: &BranchRecord) -> bool {
-        candidate.chance_id.as_deref().and_then(|id| self.deferred_fork_post_writes(id))
-            .is_none_or(|(paths, complete)| complete && paths.is_empty())
+    pub(crate) fn can_promote_after_fork(&self, candidate: &BranchRecord) -> bool {
+        candidate.chance_id.as_deref()
+            .and_then(|id| self.deferred_fork_post_writes(id, &self.ignore_globs))
+            .is_none_or(|(paths, complete)| {
+                complete && (paths.is_empty() || (
+                    !candidate.active_actions.values().any(|action| action.action_kind == ActionKind::ToolExecution)
+                        && candidate.progress.io_disjoint_from(&paths, &self.ignore_globs)
+                ))
+            })
     }
 
     pub(crate) fn transfer_target(&self, candidate: &BranchRecord, partial: bool) -> Option<&str> {

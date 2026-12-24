@@ -484,7 +484,7 @@ pub(crate) fn extract_authority_write_summary(
             })
             .map(|fact| fact.action_id.as_str())
             .collect();
-        let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid));
+        let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid, &[]));
         let replacement = deferred_post.as_ref().and_then(|(paths, complete)| {
             fork_operation_id.map(|id| (id, paths, !*complete))
         });
@@ -616,7 +616,7 @@ pub(crate) fn extract_authority_suffix(
                 "output": output,
             }));
         }
-        let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid));
+        let deferred_post = chance_id.and_then(|cid| tree.deferred_fork_post_writes(cid, &[]));
         authority_action_writes = branch.progress.action_writes_for_actions(
             &suffix_action_ids,
             deferred_post.as_ref().and_then(|(paths, complete)| {

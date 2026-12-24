@@ -729,6 +729,49 @@ mod fork_anchor_tests {
     }
 
     #[test]
+    fn deferred_promote_requires_complete_disjoint_post_fork_io() {
+        for (read, write, dir, truncated, expected) in [
+            ("/work/read", "/work/write", "/work", "", true),
+            ("/tmp/change", "/work/write", "/work", "", false),
+            ("/work/read", "/tmp/change", "/work", "", false),
+            ("/work/read", "/work/write", "/tmp", "", false),
+            ("/work/read", "/work/write", "/work", "reads", false),
+            ("/work/read", "/work/write", "/work", "writes", false),
+            ("/work/read", "/work/write", "/work", "post", false),
+        ] {
+            let mut tree = SpeculativeTree::new("agent-1".into());
+            tree.execution_id = "task-1".into();
+            tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
+            tree.create_authority("authority", "").unwrap();
+            let (chance_id, branch_id) = spawn_candidate(&mut tree, "authority", "model", 100);
+            let chance = tree.chance_mut(&chance_id).unwrap();
+            chance.deferred_forked = true;
+            chance.authority_evidence = Some(json!({"action_writes_post_fork": {
+                "paths": ["/tmp/change"], "truncated": truncated == "post"
+            }}));
+            tree.handle_message(AgentMessage::ActionStarted {
+                task_id: "task-1".into(), branch_id: branch_id.clone(), action_id: "tool".into(),
+                action_kind: ActionKind::ToolExecution, name: "bash".into(), arguments: json!({}),
+                parent_action_id: None, checkpoint: None, timestamp_ms: 110,
+            }).unwrap();
+            assert!(!tree.can_promote_after_fork(&tree.branches[&branch_id]));
+            tree.handle_message(AgentMessage::ActionFinished {
+                task_id: "task-1".into(), branch_id: branch_id.clone(), action_id: "tool".into(),
+                action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                result: json!({}), timestamp_ms: 120,
+                evidence: Some(json!({
+                    "action_reads": {"paths": [read], "dir_listings": [dir], "truncated": truncated == "reads"},
+                    "action_writes": {"paths": [write], "truncated": truncated == "writes"},
+                })),
+            }).unwrap();
+            assert_eq!(tree.can_promote_after_fork(&tree.branches[&branch_id]), expected,
+                "read={read}, write={write}, dir={dir}, truncated={truncated}");
+            tree.ignore_globs.push("/tmp/change".into());
+            assert_eq!(tree.can_promote_after_fork(&tree.branches[&branch_id]), truncated != "post");
+        }
+    }
+
+    #[test]
     fn nested_candidate_uses_own_fork_timestamp_relative_to_parent() {
         let mut tree = SpeculativeTree::new("agent-1".into());
         tree.create_authority("authority", "").unwrap();

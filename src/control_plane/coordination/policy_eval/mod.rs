@@ -330,7 +330,8 @@ fn replay_match(
     let Settlement::Match { branch, .. } = &record.settlement else {
         return Err("not a match record".into());
     };
-    let scene = evidence.scene(record)?;
+    let mut scene = evidence.scene(record)?;
+    scene.ignore_globs.clone_from(&policy.ignore_globs);
     let work = SpeculationCoordinator::prepare_match_work(&scene, policy, branch, record.at_ms);
     let (outcome, trace) = replay_one(engine, policy, record, work);
     let outcome = match outcome {
@@ -430,6 +431,7 @@ fn replay(
         return Ok((trace.answers, difference));
     };
     let mut scene = evidence.scene(record)?;
+    scene.ignore_globs.clone_from(&policy.ignore_globs);
     let mut answers = Vec::new();
     let mut entries = Vec::new();
     let mut first = None;

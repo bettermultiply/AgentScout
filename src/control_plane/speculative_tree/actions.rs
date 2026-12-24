@@ -669,7 +669,9 @@ impl SpeculativeTree {
     /// Returns `Some((w_post, complete_post))` if `chance_id` was created via a
     /// mid-action deferred fork. Fail-closed: missing or malformed `action_writes_post_fork`
     /// yields `complete_post = false`.
-    pub(crate) fn deferred_fork_post_writes(&self, chance_id: &str) -> Option<(BTreeSet<String>, bool)> {
+    pub(crate) fn deferred_fork_post_writes(
+        &self, chance_id: &str, ignore_globs: &[String],
+    ) -> Option<(BTreeSet<String>, bool)> {
         let chance = self.chances.get(chance_id)?;
         if !chance.deferred_forked {
             return None;
@@ -697,6 +699,7 @@ impl SpeculativeTree {
         } else {
             complete = false;
         }
+        super::conflict::filter_ignored_paths(&mut paths, ignore_globs);
         Some((paths, complete))
     }
 
