@@ -60,7 +60,7 @@ rules:
       action_io_scope: full
       function: model_explore_admit
       policy_config:
-        reenter_on_read_shift: false
+        reenter_on_read_shift: true
     launch: eager
     predict:
       draft:
