@@ -321,6 +321,16 @@ def match(
 
     authority_tools = (*calls, *authority.active_tools)
     pending_authority = latest is None and authority.status is None and authority.result is None
+    if premise == 'conflict' or any(
+        (call.get('name') or call.get('tool_name')) in ('edit', 'write')
+        and isinstance(path := (call.get('arguments') or {}).get('path'), str)
+        and not is_scratch_write(path, workspace)
+        for call in authority_tools
+    ):
+        return ap.Match.incompatible({'premise': premise})
+    if not calls and not pending_authority:
+        return ap.Match.incompatible({'premise': premise})
+
     if cand is None:
         details = {'has_candidate_verification': False}
         if (
@@ -332,15 +342,10 @@ def match(
                 candidate.status is ap.ActionStatus.SUCCEEDED and candidate.tool_calls
                 and all(_verification_command(call) is not None for call in candidate.tool_calls)
             ))
-            and (authority_tools or pending_authority)
-            and all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
-                    for call in authority_tools)
         ):
             details.update(premise=premise, await_next=True)
         return ap.Match.incompatible(details)
     action, cand_cmd = cand
-    if premise == 'conflict':
-        return ap.Match.incompatible({'premise': 'conflict'})
 
     claimed = set(authority.claimed_targets)
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
@@ -376,12 +381,9 @@ def match(
                 ],
             )
 
-    if not all(_no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
-               for call in authority_tools):
-        return ap.Match.incompatible(details)
     if not calls:
         # An absent outcome is not a text-only turn.
-        return ap.Match.incompatible({**details, 'await_next': True} if pending_authority else details)
+        return ap.Match.incompatible({**details, 'await_next': True})
 
     corresponding = matching_calls or any(
         call.get('id') not in claimed
@@ -389,7 +391,11 @@ def match(
         and covers_verification_statement(cand_cmd, command, workspace)
         for call in calls
     )
-    if action is None or not corresponding:
+    # Unknown calls may still write. Wait for observed writes before handing off text.
+    if action is None or not corresponding or not all(
+        _no_write_intent(call.get('name') or call.get('tool_name'), call.get('arguments'))
+        for call in authority_tools
+    ):
         return ap.Match.incompatible({**details, 'await_next': premise == 'unmodified'})
     summary = _fresh_verification_summary(action, cand_cmd, candidate, authority_observations, workspace)
     if summary is not None:

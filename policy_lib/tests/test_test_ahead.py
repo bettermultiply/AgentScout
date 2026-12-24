@@ -81,7 +81,7 @@ class TestAheadSalvageTest(unittest.TestCase):
     def disposition(self, calls=(), *, action=result(), observations=(), eligible=False,
                     yielded_ids=(), finished=True, writes=(), freshness=None, authority_status='succeeded',
                     completed_actions=(), yielded=False, reuse_eligible=True, active_tools=None,
-                    candidate_status=None, candidate_calls=()):
+                    candidate_status=None, candidate_calls=(), authority_result=None):
         candidate = ap.CandidateFacts._from_raw({
             'status': candidate_status, 'tool_calls': candidate_calls,
             'full_acceptance_eligible': eligible, 'tool_reuse_eligible': reuse_eligible,
@@ -89,7 +89,9 @@ class TestAheadSalvageTest(unittest.TestCase):
             'active_tools': ([bash(COMMAND)] if action is None else []) if active_tools is None else active_tools,
         })
         match = policy.match(
-            ap.CandidateFacts._from_raw({'tool_calls': calls, 'status': authority_status}),
+            ap.CandidateFacts._from_raw({
+                'tool_calls': calls, 'status': authority_status, 'result': authority_result,
+            }),
             ap.AuthoritySuffix._from_raw({
                 'action_writes': {'mounts': {'workspace': {'paths': writes}}},
                 'completed_actions': completed_actions,
@@ -110,13 +112,38 @@ class TestAheadSalvageTest(unittest.TestCase):
                 self.assertEqual(self.disposition(calls, action=None, finished=False), ap.Yield())
                 self.assertEqual(self.disposition(calls), ap.Yield())
 
-    def test_write_combinations_discard_candidate(self):
+    def test_unknown_shell_commands_keep_candidate_until_write_evidence(self):
+        pytest = 'pytest tests/test_app.py'
+        for command in (
+            "python - <<'EOF'\nprint('check')\nEOF", 'git diff && pyflakes app.py',
+            'ls doc 2>/dev/null', 'cat > /tmp/repro.py', 'git diff && pytest tests/test_other.py',
+        ):
+            with self.subTest(command=command):
+                calls = [bash(command)]
+                self.assertEqual(self.disposition(calls, action=None, finished=False,
+                                                  active_tools=[bash(pytest)]), ap.Yield())
+                self.assertEqual(self.disposition(calls, action=result(command=pytest)), ap.Yield())
+        self.assertEqual(self.disposition([bash('git diff')], action=result(command=pytest),
+                                          yielded=True, writes=['app.py']), ap.Discard())
+
+    def test_edit_and_write_only_discard_for_workspace_paths(self):
+        for tool in ('edit', 'write'):
+            for path, expected in (('app.py', ap.Discard()), ('/tmp/repro.py', ap.Yield())):
+                with self.subTest(tool=tool, path=path):
+                    calls = [{'name': tool, 'arguments': {'path': path}}]
+                    self.assertEqual(self.disposition(calls), expected)
+                    self.assertEqual(self.disposition(calls, action=None, finished=False), expected)
+                    self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False),
+                                     expected)
+
+    def test_write_combinations_wait_for_write_evidence(self):
         for command in WRITING_COMMANDS:
             with self.subTest(command=command):
                 calls = [bash(command)]
                 self.assertFalse(policy.is_readonly_action('bash', calls[0]['arguments']))
-                self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False), ap.Discard())
-                self.assertEqual(self.disposition(calls, action=None, finished=False), ap.Discard())
+                self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False), ap.Yield())
+                self.assertEqual(self.disposition(calls, action=None, finished=False), ap.Yield())
+                self.assertEqual(self.disposition(calls, writes=['report']), ap.Discard())
 
     def test_only_unfinished_model_without_tools_survives_readonly_turn(self):
         calls = [bash(READONLY_COMMANDS[0])]
@@ -134,20 +161,23 @@ class TestAheadSalvageTest(unittest.TestCase):
         self.assertEqual(self.disposition(action=None, active_tools=[], finished=False,
                                           authority_status=None), ap.Yield())
 
-    def test_write_intent_blocks_text_delivery(self):
-        for call in ({'name': 'edit', 'arguments': {'path': 'src/lib.rs'}},
-                     {'name': 'write', 'arguments': {'path': 'src/lib.rs'}},
-                     bash('touch src/lib.rs'), bash(COMMAND + '; git add src/lib.rs'),
-                     bash(COMMAND + ' >check.log; tail -15 check.log'),
-                     bash('mkdir -p .cache && ' + COMMAND)):
+    def test_unsettled_write_intent_blocks_text_delivery(self):
+        for call, expected in (
+            ({'name': 'edit', 'arguments': {'path': 'src/lib.rs'}}, ap.Discard()),
+            ({'name': 'write', 'arguments': {'path': 'src/lib.rs'}}, ap.Discard()),
+            (bash('touch src/lib.rs'), ap.Yield()),
+            (bash(COMMAND + '; git add src/lib.rs'), ap.Yield()),
+            (bash(COMMAND + ' >check.log; tail -15 check.log'), ap.Yield()),
+            (bash('mkdir -p .cache && ' + COMMAND), ap.Yield()),
+        ):
             with self.subTest(call=call):
-                self.assertIsInstance(self.disposition([bash(COMMAND + '; git diff --check'), call]), ap.Discard)
+                self.assertEqual(self.disposition([bash(COMMAND + '; git diff --check'), call]), expected)
 
     def test_yielded_candidate_uses_latest_turn_not_fork_calls(self):
         for calls, expected in (
             ([], ap.Discard),
             ([bash('git status')], ap.Yield),
-            ([bash('touch src/lib.rs')], ap.Discard),
+            ([bash('touch src/lib.rs')], ap.Yield),
             ([bash(COMMAND)], ap.Salvage),
         ):
             with self.subTest(calls=calls):
@@ -157,8 +187,10 @@ class TestAheadSalvageTest(unittest.TestCase):
                 ), expected)
 
     def test_text_only_turn_discards_even_while_candidate_is_running(self):
-        self.assertEqual(self.disposition(), ap.Discard())
-        self.assertEqual(self.disposition(action=None, finished=False), ap.Discard())
+        text = {'content': 'Done'}
+        self.assertEqual(self.disposition(authority_status=None, authority_result=text), ap.Discard())
+        self.assertEqual(self.disposition(action=None, finished=False, authority_status=None,
+                                          authority_result=text), ap.Discard())
 
     def test_unrelated_readonly_turn_yields_without_text(self):
         for calls in ([bash('git status')], [bash('git diff')],
