@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from posixpath import normpath
+from posixpath import isabs, normpath, relpath
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import check_workspace_effect, is_scratch_write
 from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import split_shell_commands
-from ascout_policy.verification import verification_entry_outcome
+from ascout_policy.verification import verification_entry_outcome, verification_outcome, verification_tail
 
 _TRIAL_MAX_CHARS = 3000
 
@@ -53,8 +53,16 @@ def _git_diff(entry: ap.ToolRecord) -> bool:
     return all(command.source.split()[:1] == ['cd'] for command in commands[:-1])
 
 
+def _workspace_write(path: str, workspace: str) -> bool:
+    if isabs(path) and isabs(workspace):
+        relative = relpath(path, workspace)
+        if relative == '..' or relative.startswith('../'):
+            return False
+    return not is_scratch_write(path, workspace)
+
+
 def _wrote_workspace(paths: Sequence[str], truncated: bool, workspace: str) -> bool:
-    return truncated or any(not is_scratch_write(path, workspace) for path in paths)
+    return truncated or any(_workspace_write(path, workspace) for path in paths)
 
 
 def _entry_mutated(
@@ -62,13 +70,23 @@ def _entry_mutated(
 ) -> tuple[bool, tuple[str, ...]]:
     record = writes_by_action.get(entry.action_id)
     if record is not None:
-        paths = tuple(path for path in record.published_paths if not is_scratch_write(path, workspace))
+        paths = tuple(path for path in record.published_paths if _workspace_write(path, workspace))
         return record.truncated or bool(paths), paths
     if entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED:
         path = entry.arguments.get('path')
-        if isinstance(path, str) and path and not is_scratch_write(path, workspace):
+        if isinstance(path, str) and path and _workspace_write(path, workspace):
             return True, (path,)
     return False, ()
+
+
+def _verification_outcome(entry: ap.ToolRecord) -> int | None:
+    if entry.tool_name != 'bash' or entry.status not in (ap.ActionStatus.SUCCEEDED, ap.ActionStatus.FAILED):
+        return None
+    code = verification_entry_outcome(entry)
+    if code is not None:
+        return code
+    result = entry.result if isinstance(entry.result, Mapping) and entry.result else {'exit_code': entry.exit_code}
+    return verification_outcome(entry.arguments.get('command'), result, compound=True)
 
 
 def sandbox_trial_extent(
@@ -76,21 +94,22 @@ def sandbox_trial_extent(
     action_writes: ap.ActionWrites,
 ) -> ap.Extent:
     completed = result_facts.completed_tools
-    if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
-        return ap.Extent.STOP
-
     writes_by_action = {write.action_id: write for write in action_writes.by_action}
     last_edit = next(
         (i for i in reversed(range(len(completed)))
          if _entry_mutated(completed[i], writes_by_action, semantic_facts.workspace)[0]),
         -1,
     )
+    since_edit = completed[last_edit + 1:]
+    if since_edit and should_stop_degraded(since_edit, semantic_facts.next_action, max_consecutive_errors=4)[0]:
+        return ap.Extent.STOP
+
     if last_edit >= 0:
-        for i in range(last_edit + 1, len(completed)):
-            if verification_entry_outcome(completed[i]) != 0:
+        for i, entry in enumerate(since_edit):
+            if _verification_outcome(entry) != 0:
                 continue
             # After the first pass, allow at most one follow-up action to capture the diff.
-            if len(completed) > i + 2 or any(_git_diff(entry) for entry in completed[i + 1:]):
+            if len(since_edit) > i + 2 or any(_git_diff(step) for step in since_edit[i + 1:]):
                 return ap.Extent.STOP
             break
     return ap.Extent.CONTINUE
@@ -131,7 +150,7 @@ def sandbox_trial_match(
         return ap.Match.incompatible({'verified_pass': False})
     after_edit = candidate_results[edits[-1][0] + 1:]
     for entry in reversed(after_edit):
-        code = verification_entry_outcome(entry)
+        code = _verification_outcome(entry)
         if code is not None:
             break
     else:
@@ -166,10 +185,11 @@ def sandbox_trial_match(
             paths[line[6:]] = None
 
     changes = diff or '\n'.join(summaries) or 'not captured'
+    verification = verification_tail(command) or command
     notice = (
         'Reference\nBackground sandbox trial (separate copy; authority workspace unchanged).\n'
         f"Status: VERIFIED_PASS\nFiles: {truncate_text(', '.join(paths) or 'not captured', 180)}\n"
-        f"Diff:\n{truncate_text(changes, 1800)}\nVerification: {truncate_text(command, 180)} -> exit 0\n"
+        f"Diff:\n{truncate_text(changes, 1800)}\nVerification: {truncate_text(verification, 180)} -> exit 0\n"
         + '\n'.join(output[-15:])[-700:]
     )
     result = ap.DeliveredResult(
