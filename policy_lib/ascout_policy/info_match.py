@@ -714,14 +714,14 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
                 facts = [(path, start + index, line) for index, line in enumerate(lines)]
         return ('read', tuple(sorted(args.items())), output), facts, False
 
-    # Delivery state contains commands, not output. Keep its coverage separate
+    # Delivery state contains arguments, not output. Keep its coverage separate
     # from the exact outputs and line text supplied by authority observations.
     delivered = InfoSet()
     for entry in authority_deliveries:
         item = observation(entry)
-        if item is None or item[0][0] != 'bash' or item[2]:
+        if item is None or item[2]:
             continue
-        info = _readonly_info('bash', _field(entry, 'arguments'), workspace)
+        info = _readonly_info(item[0][0], _field(entry, 'arguments'), workspace)
         for covered, incoming in ((delivered.file_ranges, info.file_ranges),
                                   (delivered.tail_ranges, info.tail_ranges)):
             for path, ranges in incoming.items():
@@ -770,11 +770,11 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
         if key in known_outputs or not key[-1].strip() or (key[0] == 'read' and any(
                 path in blocked for path in _readonly_info('read', args, workspace).file_ranges)):
             continue
-        if key[0] == 'bash' and not reference and _has_facts(delivered):
-            info = _readonly_info('bash', args, workspace)
+        if not reference and _has_facts(delivered):
+            info = _readonly_info(key[0], args, workspace)
             coverage = _coverage(*_aligned_info(delivered, info))
-            # A wholly new fact in a compound command still deserves delivery.
-            if coverage and min(coverage) >= 0.5:
+            # Keep partially new reads and compound shell reads with a wholly new fact.
+            if coverage and min(coverage) >= (1 if key[0] == 'read' else 0.5):
                 continue
         kept = [fact for fact in facts if fact not in known_lines]
         if facts and not kept:

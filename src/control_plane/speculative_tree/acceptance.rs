@@ -18,6 +18,7 @@ pub struct ToolReuse {
 pub enum OutputPosition {
     Before,
     After,
+    Pipe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

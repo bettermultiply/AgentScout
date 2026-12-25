@@ -19,6 +19,7 @@ from ascout_policy.verification import (
     tool_succeeded,
     verification_entry_outcome,
     verification_output_covers,
+    verification_pipe_filter,
     verification_ran_all_commands,
     verification_remainder,
 )
@@ -55,20 +56,25 @@ def _verification_command(entry: ap.ToolRecord | Mapping[str, Any] | None) -> st
 
 def _candidate_verification(
     actions: Sequence[ap.ToolRecord],
-    active_tools: Sequence[ap.ToolRecord],
-) -> tuple[ap.ToolRecord | None, str] | None:
+    active_tools: Sequence[Mapping[str, Any]],
+) -> tuple[ap.ToolRecord | None, str, Mapping[str, Any]] | None:
     if len(actions) == 1:
         action = actions[0]
         cmd = _verification_command(action)
         code = verification_entry_outcome(action)
         if cmd is None or code is None or not verification_ran_all_commands(cmd, code == 0):
             return None
-        return action, cmd
+        return action, cmd, action.arguments
     if not actions:
         for tool in active_tools:
             if (cmd := _verification_command(tool)) is not None:
-                return None, cmd
+                return None, cmd, tool.get('arguments') or {}
     return None
+
+
+def _same_shell_context(source: Mapping[str, Any], target: Mapping[str, Any]) -> bool:
+    return (not (source.get('run_in_background') or target.get('run_in_background'))
+            and all(source.get(key) == target.get(key) for key in ('workdir', 'cwd', 'sandbox_permissions')))
 
 
 def _authority_modified(authority_suffix: ap.AuthoritySuffix) -> bool:
@@ -218,7 +224,7 @@ def match(
         ):
             details.update(premise=premise, await_next=True)
         return ap.Match.incompatible(details)
-    action, cand_cmd = cand
+    action, cand_cmd, source_args = cand
 
     claimed = set(authority.claimed_targets)
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
@@ -233,18 +239,34 @@ def match(
                       if verification_output_covers(cand_cmd, auth_cmd)
                       and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
     remainder = {}
-    if target_id is None and action is not None and action.action_id.strip() and candidate.tool_reuse_eligible:
-        succeeded = tool_succeeded(action) and verification_entry_outcome(action) == 0
-        for call in calls:
-            if (not isinstance(call.get('id'), str) or not call['id'].strip() or call['id'] in claimed
-                    or (call.get('name') or call.get('tool_name')) != 'bash'):
+    if target_id is None and candidate.tool_reuse_eligible and (action is None or action.action_id.strip()):
+        succeeded = action is not None and tool_succeeded(action) and verification_entry_outcome(action) == 0
+        bash_calls = [call for call in calls if isinstance(call.get('id'), str) and call['id'].strip()
+                      and call['id'] not in claimed and (call.get('name') or call.get('tool_name')) == 'bash']
+        for call in bash_calls:
+            args = call.get('arguments') or {}
+            if action is None and not _same_shell_context(source_args, args):
                 continue
-            command = (call.get('arguments') or {}).get('command')
-            if split := verification_remainder(cand_cmd, command, workspace, succeeded=succeeded):
+            if split := verification_remainder(cand_cmd, args.get('command'), workspace, succeeded=succeeded):
                 target_id = call['id']
                 rest, position = split
                 remainder = {'arguments': {'command': rest}, 'output_position': position}
                 break
+        if target_id is None:
+            result = action.result if action is not None and isinstance(action.result, Mapping) else {}
+            truncated = any(isinstance(fields, Mapping) and fields.get('truncated')
+                            for fields in (result, result.get('details'), result.get('payload')))
+            # Before completion only match the command shape; recheck the actual output before reuse.
+            output = entry_output(action) if action is not None else ''
+            for call in bash_calls:
+                args = call.get('arguments') or {}
+                if not _same_shell_context(source_args, args):
+                    continue
+                if filter_cmd := verification_pipe_filter(cand_cmd, args.get('command'), workspace,
+                                                          output_text=output, truncated=truncated):
+                    target_id = call['id']
+                    remainder = {'arguments': {'command': filter_cmd}, 'output_position': 'pipe'}
+                    break
     details = {'premise': premise, 'command_matched': target_id is not None}
     if target_id is not None:
         if (

@@ -1,7 +1,7 @@
 import {StringDecoder} from 'node:string_decoder';
 import type {AscProxy} from '../core/asc-proxy.ts';
 
-export type BashArguments = {command: string; timeout?: number};
+export type BashArguments = {command: string; timeout?: number; input?: Uint8Array};
 
 type BashDetails = {exitCode: number; subcommands?: unknown[]; subcommandsTruncated?: boolean};
 
@@ -14,7 +14,7 @@ export async function executeBash(proxy: Pick<AscProxy, 'operation'>, branch: st
     args: BashArguments, taskId: string, signal?: AbortSignal, onOutput?: (output: string) => void) {
     let output = '';
     const decoders = {stdout: new StringDecoder('utf8'), stderr: new StringDecoder('utf8')};
-    const result = await proxy.operation(branch, id, 'exec', {command: args.command, timeout: args.timeout}, {task_id: taskId}, signal, event => {
+    const result = await proxy.operation(branch, id, 'exec', {command: args.command, timeout: args.timeout, input: args.input}, {task_id: taskId}, signal, event => {
         if (!event.bytes) return;
         const stream = event.stream === 'stderr' ? 'stderr' : 'stdout';
         const chunk = decoders[stream].write(Buffer.from(event.bytes));

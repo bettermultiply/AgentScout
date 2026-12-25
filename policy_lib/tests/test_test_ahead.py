@@ -5,7 +5,7 @@ import unittest
 import ascout_policy as ap
 from ascout_policy.verification import (
     covers_verification, covers_verification_statement, is_verification_command,
-    match_verification_calls, verification_output_covers,
+    match_verification_calls, verification_output_covers, verification_pipe_filter,
 )
 
 
@@ -347,6 +347,110 @@ class TestAheadSalvageTest(unittest.TestCase):
         self.assertEqual(disp.reuse_tool_result[0].target_action_id, 'target')
         self.assertNotIn('Fresh speculative verification', disp.results[0].notification)
 
+    def test_readonly_pipe_reuses_complete_success_or_failure_output(self):
+        command = 'pytest tests/test_self.py tests/config -q -p no:warnings'
+        for code, pipeline in ((0, 'tail -3'), (1, "grep -E '^FAILED' | sed 's/ - .*//'"),
+                               (1, 'tail -3')):
+            with self.subTest(code=code, pipeline=pipeline):
+                disp = self.disposition([bash(f'{command} 2>&1 | {pipeline}')], eligible=True,
+                                        action=result(command=command, code=code, output='FAILED test - reason\n'))
+                reuse, = disp.reuse_tool_result
+                self.assertEqual(reuse.output_position, 'pipe')
+                self.assertEqual(reuse.arguments, {'command': pipeline})
+
+    def test_pipe_matches_trailing_stderr_merge_and_pytest_path_cache_noise(self):
+        command = 'cd /workspace && python -m pytest astropy/nddata -q -p no:cacheprovider'
+        bare = 'pytest astropy/nddata -q -p no:cacheprovider'
+        for candidate, check in ((command + ' 2>&1', command),
+                                 ('pytest astropy/nddata/ -q', bare),
+                                 ('pytest astropy/nddata/ -q -pno:cacheprovider', bare)):
+            with self.subTest(candidate=candidate):
+                required = check + ' 2>&1 | tail -1'
+                self.assertEqual(verification_pipe_filter(candidate, required, '/workspace',
+                                                          output_text='summary'), 'tail -1')
+                disp = self.disposition([bash(required)], action=result(command=candidate, output='summary'))
+                self.assertEqual(disp.reuse_tool_result[0].output_position, 'pipe')
+                running = [bash(candidate)]
+                self.assertEqual(self.disposition([bash(required)], action=None, finished=False, eligible=True,
+                                                  active_tools=running, candidate_calls=running), ap.Wait())
+
+    def test_pipe_keeps_pytest_options_and_rejects_other_candidate_operators(self):
+        command = 'pytest astropy/nddata -q -k test_one'
+        for candidate in (command.replace('-q', '-v'), command.replace('test_one', 'test_two'),
+                          command + ' 2>&1 2>&1', command + ' > report 2>&1',
+                          command + ' 2>&1 | tail -1', command + ' 2>&1; true'):
+            with self.subTest(candidate=candidate):
+                self.assertIsNone(verification_pipe_filter(candidate, command + ' 2>&1 | tail -1',
+                                                           '/workspace', output_text='summary'))
+        self.assertIsNone(verification_pipe_filter(command + ' -k name/', command + ' -k name 2>&1 | tail -1',
+                                                   '/workspace', output_text='summary'))
+
+    def test_unsafe_or_incomplete_pipe_does_not_reuse(self):
+        command = 'pytest tests/test_self.py tests/config -q -p no:warnings'
+        for suffix, output in (
+            (' | tail -3', 'output'), (' 2>&1 | tee /tmp/x', 'output'),
+            (' 2>&1 | tail -3 > /tmp/out', 'output'),
+            (" 2>&1 | sed -i 's/a/b/'", 'output'),
+            (" 2>&1 | sed 's/a/b/e'", 'output'),
+            (' 2>&1 | tail $(id)', 'output'), (' 2>&1 | tail -3', '[truncated]'),
+            (' 2>&1 | tail -3', 'Output truncated'), (' 2>&1 | tail -3', '22 lines omitted'),
+            (' 2>&1 | grep -r pattern', 'output'), (' 2>&1 | sort -o /tmp/out', 'output'),
+            (' 2>&1 | uniq - /tmp/out', 'output'), (' 2>&1 | X=1 head', 'output'),
+            (' 2>&1 | head || true', 'output'), (' 2>&1 | tail -3; pwd', 'output'),
+            (' -v 2>&1 | tail -3', 'output'), ('2>&1 | tail -3', 'output'),
+        ):
+            with self.subTest(suffix=suffix, output=output):
+                disp = self.disposition([bash(command + suffix)], action=result(command=command, output=output))
+                self.assertFalse(getattr(disp, 'reuse_tool_result', None))
+
+    def test_pipe_rejects_output_flags_and_explicit_truncation(self):
+        command = 'pytest tests/test_self.py'
+        self.assertIsNone(verification_pipe_filter(command, command + ' 2>&1 | tail -3', '/workspace',
+                                                   output_text='output', truncated=True))
+        command += ' --junitxml=report.xml'
+        self.assertIsNone(verification_pipe_filter(command, command + ' 2>&1 | tail -3', '/workspace',
+                                                   output_text='output'))
+
+    def test_running_verification_waits_for_pipe_and_remainder_reuse(self):
+        command = 'python -m pytest tests/test_self.py tests/config -q -p no:warnings'
+        pipe_call = bash(command + ' 2>&1 | tail -3')
+        running = [bash(command)]
+        match = policy.match(
+            ap.CandidateFacts._from_raw({
+                'tool_calls': [pipe_call], 'status': 'succeeded',
+            }),
+            ap.AuthoritySuffix._from_raw({}),
+            ap.CandidateFacts._from_raw({
+                'tool_calls': running, 'active_tools': running,
+                'tool_reuse_eligible': True,
+            }),
+            [], ap.ActionFreshness._from_raw(None), '/workspace', (), (),
+        )
+        self.assertIs(match.details.get('verification_running'), True)
+        self.assertEqual(match.details.get('target_action_id'), 'target')
+        for call in (pipe_call, bash('ls tests && ' + command)):
+            with self.subTest(call=call):
+                self.assertEqual(self.disposition([call], action=None, finished=False, eligible=True,
+                                                  active_tools=running, candidate_calls=running), ap.Wait())
+
+        for call in (bash(command + ' && ls tests'),
+                     bash('python -m pytest tests/test_other.py -q 2>&1 | tail -3')):
+            with self.subTest(call=call):
+                self.assertEqual(self.disposition([call], action=None, finished=False,
+                                                  active_tools=running, candidate_calls=running), ap.Yield())
+
+        for key, value in (('run_in_background', True), ('workdir', '/other'), ('cwd', '/other'),
+                           ('sandbox_permissions', 'require_escalated')):
+            with self.subTest(key=key):
+                call = bash(command + ' 2>&1 | tail -3')
+                call['arguments'][key] = value
+                self.assertEqual(self.disposition([call], action=None, finished=False,
+                                                  active_tools=running, candidate_calls=running), ap.Yield())
+
+        completed = self.disposition([pipe_call], action=result(command=command, output='1 passed\n'))
+        reuse, = completed.reuse_tool_result
+        self.assertEqual((reuse.output_position, reuse.arguments), ('pipe', {'command': 'tail -3'}))
+
     def test_filtered_candidate_cannot_replace_differently_filtered_output(self):
         filtered = COMMAND + ' | tail -5'
         for required in (COMMAND, COMMAND + ' | tail -40'):
@@ -354,7 +458,8 @@ class TestAheadSalvageTest(unittest.TestCase):
             self.assertIsInstance(disp, ap.Salvage)
             self.assertFalse(disp.reuse_tool_result)
             self.assertIn(filtered, disp.results[0].notification)
-            self.assertTrue(self.disposition([bash(required)]).reuse_tool_result)
+        self.assertFalse(self.disposition([bash(COMMAND + ' | tail -40')]).reuse_tool_result)
+        self.assertTrue(self.disposition([bash(COMMAND)]).reuse_tool_result)
         self.assertTrue(self.disposition([bash(filtered)], action=result(command=filtered)).reuse_tool_result)
         self.assertTrue(verification_output_covers('cd tests && pytest file.py | tail -5',
                                                    'cd tests && pytest file.py::test_fn | tail -5'))

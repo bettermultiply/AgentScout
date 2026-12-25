@@ -25,7 +25,7 @@ rebalance: false
 dispose:
   function: global_dispose
   policy_config:
-    max_batch_chars: 16000
+    max_batch_chars: 8000
 rules:
   - name: baseline_verification
     admit:

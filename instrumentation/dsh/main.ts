@@ -118,7 +118,8 @@ function reusedToolResult(sourceBranch: LiveBranch, parentBranch: LiveBranch, ma
         (event): event is AssistantEvent => event.type === 'assistant/message');
     const target = lastAssistant && toolCalls(lastAssistant.data.message.content).find(call => call.id === target_action_id);
     if (!access.gate.has(parentBranch.id, 'result_arbitration', model_action_id)
-        || !source || !target || (mapping.output_position === 'before' && source.data.message.isError)) {
+        || !source || !target || (mapping.output_position === 'before' && source.data.message.isError)
+        || (mapping.output_position === 'pipe' && target.name !== 'bash')) {
         throw Error('Accepted tool result pairing unavailable');
     }
     return { content: structuredClone(source.data.message.content), isError: source.data.message.isError, value: undefined };
@@ -597,6 +598,7 @@ const driver: ProductDriver = {
                     const reused = mappings.map(mapping => [
                         `${parent.id}:${mapping.target_action_id}`,
                         { source: reusedToolResult(branch, parent, mapping), remainder: mapping.arguments ? mapping : undefined,
+                            pipeInput: mapping.output_position === 'pipe' ? branch.checkpoints.get(mapping.source_action_id)?.pipeInput : undefined,
                             origin: { command_id: command.command_id, source_branch_id: id, source_action_id: mapping.source_action_id } },
                     ] as const);
                     for (const [key, entry] of reused) boundaries.reusedToolResults.set(key, entry);

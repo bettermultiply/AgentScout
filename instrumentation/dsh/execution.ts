@@ -19,13 +19,28 @@ let gate: Pick<BranchGate, 'has' | 'waitUntilClear'> | undefined;
 const NON_ACCEPTANCE_GATES: readonly GateReason[] = [
     'rebalanced', 'extent_reached', 'effect_gate', 'effect_write_held', 'result_arbitration',
 ];
-const actionScope = new AsyncLocalStorage<{ branch: string; action: string; forkTrigger?: unknown }>();
+const actionScope = new AsyncLocalStorage<{
+    branch: string; action: string; forkTrigger?: unknown;
+    pipeInput?: { command: string; bytes: Buffer };
+}>();
 
 export const executionEvidence = createToolEvidenceTracker();
 
 export function withAction<T>(branch: string, action: string, operation: () => Promise<T>, forkTrigger?: unknown): Promise<T> {
     return actionScope.run({ branch, action, forkTrigger }, operation);
 }
+export async function withReusedToolInput<T>(command: string, bytes: Buffer, execute: () => Promise<T>): Promise<T | undefined> {
+    const scope = actionScope.getStore();
+    if (!scope) throw Error('Missing AScout tool action for pipe reuse');
+    scope.pipeInput = { command, bytes };
+    try {
+        const result = await execute();
+        return scope.pipeInput ? undefined : result;
+    } finally {
+        scope.pipeInput = undefined;
+    }
+}
+
 let taskId: string;
 export let modules: ReturnType<typeof dshModules>;
 
@@ -57,10 +72,19 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
         await gate.waitUntilClear(branch.id, signal, undefined, NON_ACCEPTANCE_GATES);
     }
     let execArgs = args;
+    const pipeInput = name === 'exec' && scope?.branch === branch.id && scope.pipeInput
+        && (args as { command?: string } | undefined)?.command === scope.pipeInput.command
+        ? scope.pipeInput : undefined;
+    if (pipeInput) {
+        // The Runtime spools the request body into a private file and opens it as stdin.
+        // A host pathname may not exist inside the Runtime's mount namespace or VM.
+        execArgs = { ...(args as object), input: pipeInput.bytes };
+        scope!.pipeInput = undefined;
+    }
     if (name === 'exec' && recordSubcommands && scope?.branch === branch.id && scope.forkTrigger !== undefined) {
         const trigger = scope.forkTrigger;
         scope.forkTrigger = undefined;
-        execArgs = { ...((args ?? {}) as Record<string, unknown>), fork_trigger: trigger };
+        execArgs = { ...((execArgs ?? {}) as Record<string, unknown>), fork_trigger: trigger };
     }
     const run = () => proxy.operation(branch.id, scope?.branch === branch.id ? scope.action : randomUUID(), name, execArgs, {
         task_id: taskId,
@@ -81,12 +105,13 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
             action_net_accesses?: ActionNetAccesses;
             subcommands?: unknown[];
             subcommands_truncated?: boolean;
+            exit_code?: number;
         } | undefined;
         writes = result?.action_writes;
         writesPostFork = result?.action_writes_post_fork;
         reads = result?.action_reads;
         accesses = result?.action_net_accesses;
-        if (recordSubcommands && (result?.subcommands !== undefined || result?.subcommands_truncated)) {
+        if (pipeInput || (recordSubcommands && (result?.subcommands !== undefined || result?.subcommands_truncated))) {
             const previous = executionEvidence.get(branch.id, scope.action);
             const priorResult = previous?.result && typeof previous.result === 'object' && !Array.isArray(previous.result)
                 ? previous.result as Record<string, unknown>
@@ -95,8 +120,9 @@ export async function operation(branch: Branch, name: string, args: unknown, sig
                 ...previous,
                 result: {
                     ...priorResult,
-                    ...(result.subcommands !== undefined ? { subcommands: result.subcommands } : {}),
-                    ...(result.subcommands_truncated ? { subcommands_truncated: true } : {}),
+                    ...(pipeInput && result?.exit_code !== undefined ? { exit_code: result.exit_code } : {}),
+                    ...(result?.subcommands !== undefined ? { subcommands: result.subcommands } : {}),
+                    ...(result?.subcommands_truncated ? { subcommands_truncated: true } : {}),
                 },
             });
         }

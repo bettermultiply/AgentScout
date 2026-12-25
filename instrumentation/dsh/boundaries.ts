@@ -7,10 +7,11 @@ import type { ToolExecution, ToolExecutionResult } from '@deepseek-ai/dsh-tools'
 import {
     formatToolActionResult,
     mergeReusedContent,
+    reusedToolText,
     type createHost,
     type ToolReuseMapping,
 } from '../core/index.ts';
-import { executionEvidence, withAction } from './execution.ts';
+import { executionEvidence, withAction, withReusedToolInput } from './execution.ts';
 
 export type Checkpoint = {
     token: { kind: 'checkpoint'; adapter: 'dsh'; opaqueId: string };
@@ -18,10 +19,12 @@ export type Checkpoint = {
     toolCallId?: string;
     admitted?: boolean;
     speculationSkipped?: boolean;
+    pipeInput?: string;
 };
 export type ReusedToolEntry = {
     source: ToolExecutionResult;
     remainder?: ToolReuseMapping;
+    pipeInput?: string;
     origin: { command_id?: string; source_branch_id: string; source_action_id: string };
 };
 export type Branch = {
@@ -150,6 +153,15 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
                         executionEvidence.set(branch.id, exec.callId, { evidence });
                         return structuredClone(source);
                     }
+                    if (remainder.output_position === 'pipe') {
+                        const filter = remainder.arguments as { command: string };
+                        if (reuse.pipeInput === undefined) return next();
+                        const filtered = await withReusedToolInput(filter.command, Buffer.from(reuse.pipeInput),
+                            () => runBypassed(exec, exec.name, { ...arguments_, ...filter }));
+                        if (!filtered) return next();
+                        executionEvidence.mergeEvidence(branch.id, exec.callId, evidence);
+                        return filtered;
+                    }
                     const rest = await runBypassed(exec, exec.name, remainder.arguments);
                     if (remainder.output_position === 'after' && rest.isError) return rest;
                     executionEvidence.mergeEvidence(branch.id, exec.callId, evidence);
@@ -170,6 +182,21 @@ export function installBoundaries(ctx: Context, host: ReturnType<typeof createHo
             }, forkTrigger);
             return result;
         } finally {
+            if (entry && result && exec.name === 'bash' && !isAuthority(branch)) {
+                const output = result.value as { kind?: string; timedOut?: boolean; signal?: string | null;
+                    stdout?: { text: string; truncated: boolean }; stderr?: { text: string; truncated: boolean } } | undefined;
+                // DSH renders stderr and status separately. Only recover stdout when
+                // there was no stderr, so we never invent a merged stream order.
+                if (output?.kind === 'foreground' && !output.timedOut && !output.signal
+                    && output.stdout?.truncated === false && output.stderr?.truncated === false && output.stderr.text === '') {
+                    entry.pipeInput = output.stdout.text;
+                } else if (!output && !result.isError) {
+                    const rendered = reusedToolText(result.content as { type: string; text?: string }[]);
+                    if (rendered && !/\[(?:stderr\]|exit code:|timed out|stopped:|killed by signal:|output truncated)/i.test(rendered)) {
+                        entry.pipeInput = rendered === '(no output)' ? '' : rendered;
+                    }
+                }
+            }
             simulatedTools.delete(key);
             reusedToolResults.delete(key);
             const execution = executionEvidence.take(branch.id, exec.callId);
