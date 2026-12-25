@@ -105,17 +105,21 @@ impl SpeculativeTree {
     }
 
     pub fn task_writers_drained(&self) -> bool {
-        self.branches
-            .values()
-            .all(|branch| branch.active_actions.is_empty())
-            && !self.pending_work()
+        !self.pending_work()
             && !self.pending_commands()
             && self.branches.values().all(|branch| {
-                !branch.status.is_discarded() && branch.role == BranchRole::Authority
-                    || branch.cleanup_state == CleanupState::Done
-                    || (branch.cleanup_state == CleanupState::Pending
-                        && branch.execution_state.agent == AgentExecutionState::Released
-                        && self.has_live_environment_dependents(&branch.branch_id))
+                let exhausted_candidate = branch.role == BranchRole::Candidate
+                    && branch.status.is_discarded()
+                    && branch.cleanup_state == CleanupState::Failed
+                    && branch.cleanup_attempts >= 2
+                    && !self.has_live_environment_dependents(&branch.branch_id);
+                (exhausted_candidate || branch.active_actions.is_empty())
+                    && (exhausted_candidate
+                        || (!branch.status.is_discarded() && branch.role == BranchRole::Authority)
+                        || branch.cleanup_state == CleanupState::Done
+                        || (branch.cleanup_state == CleanupState::Pending
+                            && branch.execution_state.agent == AgentExecutionState::Released
+                            && self.has_live_environment_dependents(&branch.branch_id)))
             })
     }
     pub fn branch_id_for_environment(&self, env_id: &str) -> Option<&str> {
@@ -464,6 +468,7 @@ impl SpeculativeTree {
                 preempted: false,
                 startup_deadline: None,
                 cleanup_state: CleanupState::NotNeeded,
+                cleanup_attempts: 0,
                 execution_state: Default::default(),
             },
         );

@@ -135,7 +135,7 @@ impl Connection {
                 ));
             }
             self.channel.send(&message)?;
-            let deadline = Instant::now() + Duration::from_millis(200);
+            let deadline = Instant::now() + Duration::from_millis(1000);
             let mut receipt = self.receipts.0.lock().unwrap();
             while *receipt != Some(id)
                 && Instant::now() < deadline
