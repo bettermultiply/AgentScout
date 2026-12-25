@@ -107,7 +107,9 @@ def events(run):
                 ):
                     edit = at
         if msg == 'task_started':
-            started = at
+            started = 0 if at is None else at
+        elif started is None and at is not None:
+            started = 0  # Event timestamps are already relative to task start.
         if msg == 'task_completed' or (msg in ('task_failed', 'turn_failed') and branch in (None, authority)):
             status, ended = e.get('status') or msg, at
         if msg == 'model_request' and (e.get('authority') or branch == authority) and not e.get('synthetic'):
@@ -249,7 +251,7 @@ def ingest(bench, experiment, history, state):
                     ('@' + '+'.join(b[:8] for b in bundle_ids) if bundle_ids else ''),
                 repo=instance.split('__')[0] if instance else None, instance=instance,
                 environment=m.get('environment'), driver=ev['driver'], thinking=m.get('thinking'),
-                status=m.get('status') or ev['status'], acceptance_exit=acceptance,
+                status=m.get('status') or ev['status'], acceptance_exit=acceptance, startup_failure=ev['startup_failure'],
                 wall_seconds=m.get('wall_seconds', ev['wall_seconds']), cost=m.get('cost', ev['cost']),
                 metadata_source=str(source) if source else None, snippets=snippets(records, ev), usable=not reasons,
                 unusable_reasons=reasons, timing=ev['timing'], max_context_chars=ev['max_context_chars'],

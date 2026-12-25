@@ -97,13 +97,16 @@ def advance(state, action, **data):
     if action == 'init' and c['cycle_round'] >= high:
         raise ValueError('cycle limit reached; resume with --new-cycle')
     if action == 'init':
+        debt = data['debt']
+        guidance = dict(mode='consolidation_required' if debt['verdict'] == 'CONSOLIDATION_REQUIRED' else 'normal',
+                        triggers=debt['triggers'])
         c.update(round=c['round']+1, cycle_round=c['cycle_round']+1)
         path = round_dir(state, c)/'proposal.yaml'
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('x') as f:
             yaml.safe_dump(dict(direction=data['direction'], objective=None, kind=None, agent=data.get('agent'),
-                predictions=dict(wall_seconds=dict(at_most=None), positive_hits=dict(at_least=None),
-                                 notification_chars=dict(at_most=None))), f, sort_keys=False)
+                **guidance, predictions=dict(wall_seconds=dict(at_most=None), positive_hits=dict(at_least=None),
+                                             notification_chars=dict(at_most=None))), f, sort_keys=False)
     if action in ('pass','fail','incomplete'):
         direction = proposal(round_dir(state,c))['direction']
         if direction != c['direction']:
@@ -116,8 +119,8 @@ def advance(state, action, **data):
             stage = 'outer_review'
     if action == 'finish':
         c['consecutive_live_without_gain'] = (0 if data['expected_gain'] else c['consecutive_live_without_gain']+1)
-        if data.get('cost') is not None and c['budget_remaining'] is not None:
-            c['budget_remaining'] -= data['cost']
+    if action == 'ingested' and data.get('cost') is not None and c['budget_remaining'] is not None:
+        c['budget_remaining'] -= data['cost']
     if action == 'resume':
         if data.get('new_cycle'):
             if c['cycle_round'] < low:
@@ -127,7 +130,7 @@ def advance(state, action, **data):
             raise ValueError('cycle limit reached; resume with --new-cycle')
     c['stage'] = stage
     dump(state/'cursor.json', c)
-    return c
+    return dict(c, **guidance) if action == 'init' else c
 
 
 def deviation(predictions, actual):
@@ -164,10 +167,14 @@ def time_ledger(rows, standards, debt, main_version=None):
     matrix = standards['matrix']
     baseline = standards['live']['baseline_policy']
     pools = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    excluded = []
     for r in rows:
         if r.get('instance') in matrix and r.get('model') and r.get('policy_version') and (
             r.get('status') in ('succeeded','failed','task_failed','turn_failed') or r.get('acceptance_exit') is not None
         ):
+            if r['timing'].get('authority_model_count') == 0 or r.get('startup_failure'):
+                excluded.append(r['run_id'])
+                continue
             # Older runs without explicit environment metadata are still shown but cannot qualify for Tier B.
             key = (r['model'], r.get('environment'), r.get('driver'), r.get('thinking'))
             version = baseline if r.get('policy') == baseline else r['policy_version']
@@ -225,7 +232,8 @@ def time_ledger(rows, standards, debt, main_version=None):
                 tier_b='FAIL' if failed else 'INCOMPLETE' if incomplete else 'PASS')
         cohorts.append(dict(model=model, environment=env, driver=driver, thinking=thinking,
                             baseline=refs, comparisons=comparisons))
-    return dict(matrix=matrix, cohorts=cohorts, baseline_policy=baseline, main_policy_version=main_version)
+    return dict(matrix=matrix, cohorts=cohorts, baseline_policy=baseline, main_policy_version=main_version,
+                excluded_startup_failures=dict(count=len(excluded), run_ids=sorted(excluded)))
 
 
 def render(state, standards, debt, main_version=None):
@@ -317,7 +325,10 @@ def time_markdown(time):
             *[fmt(value['mean_timing'].get(k)) for k in ('authority_model_count', 'authority_model_seconds',
                'authority_tool_count', 'authority_tool_seconds', 'before_edit_wall_seconds', 'after_edit_wall_seconds')]])+' |'
 
-    lines = [f"Serial reference pool: `{time['baseline_policy']}`. — means not recorded."]
+    excluded = time['excluded_startup_failures']
+    ids = ', '.join(f'`{rid}`' for rid in excluded['run_ids'])
+    lines = [f"Serial reference pool: `{time['baseline_policy']}`. — means not recorded.", '',
+             f"Excluded startup failures: {excluded['count']}" + (f' ({ids}).' if ids else '.')]
     for c in time['cohorts']:
         lines += ['', f"## {c['model']} / {c['environment'] or 'unknown environment'} / {c['driver']} / {c['thinking']}",
             '| Workload / policy | N | Median s | Mean s | Pass rate | Mean cost | Speedup | Max context chars (mean) | Model calls | Model s | Tool calls | Tool s | Before edit s | After edit s |',

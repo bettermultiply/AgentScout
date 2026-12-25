@@ -65,7 +65,8 @@ def main():
         if cmd == 'status':
             result = board.advance(state,'resume',new_cycle=a.new_cycle,outer=outer) if a.resume or a.new_cycle else c
         elif cmd == 'init-round':
-            result = board.advance(state,'init',direction=a.direction,agent=a.agent,outer=outer)
+            result = board.advance(state,'init',direction=a.direction,agent=a.agent,outer=outer,
+                                   debt=board.patch_debt(standards))
         elif cmd == 'ingest':
             result = corpus.ingest(a.bench_runs, a.experiments, a.history_runs, state)
             if c['stage'] == 'ingest':
@@ -86,7 +87,7 @@ def main():
                 actual['metrics'] = metrics
                 corpus.dump(folder/'actual.json', actual)
                 result['reviews'] = str(board.render(state, standards, board.patch_debt(standards)))
-                result['cursor'] = board.advance(state,'ingested',outer=outer)
+                result['cursor'] = board.advance(state,'ingested',cost=metrics.get('cost'),outer=outer)
         elif cmd == 'ledger':
             result = board.patch_debt(standards, a.for_pr)
             code = int(result['verdict'] != 'PASS')
@@ -95,6 +96,10 @@ def main():
                 if c['stage'] != 'verify' or any((a.instance, a.model, a.spec_model, a.tag, a.run_id)):
                     raise ValueError('--round requires the verify stage and an unfiltered scan')
                 draft = board.proposal(folder)
+                debt = board.patch_debt(standards)
+                if debt['verdict'] == 'CONSOLIDATION_REQUIRED' and draft['kind'] != 'general_logic':
+                    raise ValueError('CONSOLIDATION_REQUIRED: verify --round requires kind general_logic; '
+                                     + '; '.join(debt['triggers']))
                 predictions = [v for b in draft['predictions'].values() if b for v in b.values()]
                 if not draft['objective'] or draft['kind'] not in board.KINDS or not any(type(v) in (float,int) for v in predictions):
                     raise ValueError('complete the proposal objective, kind and a numeric prediction first')
