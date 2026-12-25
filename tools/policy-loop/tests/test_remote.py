@@ -84,6 +84,56 @@ class RemoteRunnerTest(unittest.TestCase):
                     self.assertEqual(proc.returncode == 0, allowed)
                     self.assertEqual(proc.stdout, b'received\n' if allowed else b'')
 
+    def test_pi_files_exclude_host_settings(self):
+        self.assertEqual(remote.PI_FILES, ('auth.json', 'models.json'))
+
+    def test_live_mounts_private_writable_tmpfs_before_writing_pi_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            credentials = folder/'credentials'
+            credentials.mkdir()
+            supplied = {'auth.json': '{}', 'models.json': '{"providers":{}}'}
+            remote.corpus.dump(folder/'live.json', dict(instance='a__b-1', smoke=False,
+                               model='fake', spec_model='fake', timeout=60, remote='193'))
+            mount = ['mount', '-t', 'tmpfs', '-o', 'mode=0700,uid=123,gid=456,size=4M',
+                     'tmpfs', str(credentials)]
+            mounts = []
+
+            def execute(argv, **kwargs):
+                if argv[0] == 'mount':
+                    self.assertEqual(list(credentials.iterdir()), [])
+                    self.assertTrue(kwargs['check'])
+                    mounts.append(argv)
+                return Mock(returncode=0)
+
+            with (patch.multiple(remote, CREDENTIAL_DIR=str(credentials), PI_STATE_DIR=str(folder/'pi-state')),
+                  patch.object(remote, 'assert_isolated'), patch.object(os, 'chown') as chown,
+                  patch.dict(os.environ, ASCOUT_CALLER='123:456'),
+                  patch.object(sys, 'stdin', StringIO(json.dumps(supplied))),
+                  patch.object(remote.subprocess, 'run', side_effect=execute)):
+                self.assertEqual(remote.guest_live(folder), 0)
+            self.assertEqual(mounts, [mount])
+            for name, text in supplied.items():
+                path = credentials/name
+                self.assertEqual(path.read_text(), text)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                chown.assert_any_call(path, 123, 456)
+
+    def test_guest_live_rejects_host_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            credentials = folder/'credentials'
+            credentials.mkdir()
+            remote.corpus.dump(folder/'live.json', {'instance': 'a__b-1'})
+            with (patch.object(remote, 'CREDENTIAL_DIR', str(credentials)), patch.object(remote, 'assert_isolated'),
+                  patch.dict(os.environ, ASCOUT_CALLER='123:456'), patch.object(os, 'chown'),
+                  patch.object(sys, 'stdin', StringIO('{"auth.json":"{}","settings.json":"{}"}')),
+                  patch.object(remote.subprocess, 'run') as execute):
+                with self.assertRaisesRegex(ValueError, 'invalid Pi credential payload'):
+                    remote.guest_live(folder)
+            execute.assert_not_called()
+            self.assertEqual(list(credentials.iterdir()), [])
+
     def test_cache_fingerprint_changes_only_with_build_inputs(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -31,7 +31,7 @@ LIFECYCLE_MARKERS = ('tmpfs-verified', 'credentials-erased', 'adapter-stopped', 
 BINARIES = ('ascout-control-plane', 'ascout-runtime-adapter', 'ascout-fs-holder')
 FILTERS = ('instance', 'model', 'spec_model', 'tag', 'run_id')
 MODEL = '__ASCOUT_RECORDED_MODEL__'
-PI_FILES = ('auth.json', 'models.json', 'settings.json')
+PI_FILES = ('auth.json', 'models.json')
 
 
 def command(argv, *, data=None, stdin=None, output=False, check=True):
@@ -393,19 +393,17 @@ def guest_live(folder):
     os.chown(work, uid, gid)
     out = work/'output'
     credentials = Path(CREDENTIAL_DIR)
-    settings = credentials/'settings.json'
     supplied = json.load(sys.stdin)
     if not isinstance(supplied, dict) or supplied.keys() - set(PI_FILES):
         raise ValueError('invalid Pi credential payload')
-    os.chown(credentials, 0, gid)
-    credentials.chmod(0o710)
+    # Keep credentials in RAM while allowing Pi to create auth.json.lock.
+    subprocess.run(['mount', '-t', 'tmpfs', '-o', f'mode=0700,uid={uid},gid={gid},size=4M',
+                    'tmpfs', CREDENTIAL_DIR], check=True)
     for name, text in supplied.items():
         path = credentials/name
         path.write_text(text)
+        path.chmod(0o600)
         os.chown(path, uid, gid)
-    # Keep credential files out of the runtime's writable OverlayFS upper layer.
-    subprocess.run(['mount', '--bind', CREDENTIAL_DIR, CREDENTIAL_DIR], check=True)
-    subprocess.run(['mount', '-o', 'remount,bind,ro', CREDENTIAL_DIR], check=True)
     folder.chmod(0o755)
     if spec['smoke']:
         from run_live import prepare_workspace
@@ -442,8 +440,6 @@ def guest_live(folder):
     runtime_state = Path(PI_STATE_DIR)
     runtime_state.mkdir()
     os.chown(runtime_state, uid, gid)
-    if settings.is_file():
-        (runtime_state/'settings.json').symlink_to(settings)
     (share/'pi-agent').symlink_to(runtime_state)
     for name in ('pi', 'core'):
         deps = SUIT/'instrumentation-deps'/name/'node_modules'
