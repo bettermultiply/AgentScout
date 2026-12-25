@@ -1,3 +1,13 @@
 version: 1
 # Entries link recurring observations to the GitHub issue for the underlying mechanism.
-gaps: []
+gaps:
+  - id: curated-notification-id
+    status: experimental_in_branch
+    summary: >-
+      controller.rs required DeliveredResult.id to match an existing action_id,
+      but Pi appendPartialResults prefers native tool and text-bearing model messages
+      over item.notification when the ID matches. Policies need notification-only
+      delivery, prototyped in controller.rs and check.rs with
+      `namespace:<source_action_id>` and `files: []`.
+    files: [src/control_plane/coordination/controller.rs, src/control_plane/coordination/policy_eval/check.rs, instrumentation/pi/main.ts]
+    issue: null  # File and separate into a mechanism PR before merging to main.

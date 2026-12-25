@@ -2106,6 +2106,18 @@ fn resolve_partial_acceptance(
     }
     let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
         let notification_only = files.as_ref().is_some_and(Vec::is_empty);
+        // A policy may name a curated notification separately from its source action.
+        // Require an explicit empty file selection and a completed action in this candidate.
+        if notification_only && !facts.contains_key(&id)
+            && id.split_once(':').is_some_and(|(namespace, source)| {
+                !namespace.is_empty() && facts.get(source).is_some_and(|fact| {
+                    matches!(fact.kind, ActionKind::ModelInference | ActionKind::ToolExecution)
+                        && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                })
+            })
+        {
+            return Ok(NotifiedResult { id, files: Vec::new(), notification });
+        }
         let fact = facts.get(&id).filter(|fact| match fact.kind {
             ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
             ActionKind::ToolExecution => fact.status == ActionStatus::Succeeded

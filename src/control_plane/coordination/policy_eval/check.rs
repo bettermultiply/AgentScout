@@ -168,12 +168,14 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
 
         let rename = |context: &mut Value| rename_ids(context, false);
         let mut renamed = probe(&rename)?;
-        for asset in renamed
-            .reusable_tools
-            .iter_mut()
-            .chain(&mut renamed.salvageable_results)
-        {
+        for asset in renamed.reusable_tools.iter_mut().chain(&mut renamed.salvageable_results) {
             rename_ids(asset, true);
+            // Curated notifications retain the source action ID after a namespace.
+            if let Some((namespace, source)) = asset["id"].as_str().and_then(|id| id.split_once(':')) {
+                let mut source = json!(source);
+                rename_ids(&mut source, true);
+                asset["id"] = json!(format!("{namespace}:{}", source.as_str().unwrap()));
+            }
         }
         let equivalent = base.policy_error.is_none()
             && renamed.policy_error.is_none()
