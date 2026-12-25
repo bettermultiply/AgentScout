@@ -79,7 +79,8 @@ def task_status(path):
 
 def prepare(args, out):
     instance = BENCH / args.instance
-    meta = json.loads((instance / 'meta.json').read_text())
+    config = instance / ('public.json' if args.skip_acceptance else 'meta.json')
+    meta = json.loads(config.read_text())
     base = meta['base_commit']
     workspace = out / 'workspace'
     subprocess.run(['git', 'init', '--quiet', '--template=', str(workspace)], check=True)
@@ -135,6 +136,17 @@ def prepare(args, out):
         if not (ROOT / rel).exists() and (MAIN_REPO / rel).is_dir():
             shutil.copytree(MAIN_REPO / rel, ROOT / rel, symlinks=True)
     return workspace, base, policy_dir, prompt, env
+
+
+def record_acceptance(out, metrics, argv):
+    with (out / 'acceptance.log').open('wb') as output:
+        score = subprocess.run(argv, stdout=output, stderr=subprocess.STDOUT).returncode if argv else None
+        if argv is None:
+            output.write(b'Acceptance verification skipped.\n')
+    (out / 'acceptance_exit').write_text(json.dumps(score) + '\n')
+    metrics['acceptance_exit'] = score
+    dump(out / 'metrics.json', metrics)
+    return score
 
 
 def run(args, out):
@@ -199,22 +211,19 @@ def run(args, out):
         subprocess.run(['git', 'diff', '--binary', '--no-ext-diff', base, '--'], cwd=workspace,
                        stdout=output, check=True)
 
-    acceptance_exit = None
-    with (out / 'acceptance.log').open('wb') as output:
-        if status == 'succeeded' and not args.no_verify:
-            acceptance_exit = subprocess.run([sys.executable, str(BENCH / 'run-tests.py'), args.instance,
-                                              '--repo', str(workspace)], stdout=output,
-                                             stderr=subprocess.STDOUT).returncode
-        else:
-            output.write(b'Acceptance verification skipped.\n')
-    (out / 'acceptance_exit').write_text(json.dumps(acceptance_exit) + '\n')
     observed = events(out)
     metrics = dict(instance=args.instance, policy=args.policy, policy_dir=str(policy_dir), model=args.model,
                    thinking=args.thinking, spec_model=args.spec_model, environment=args.environment,
                    run_id=run_id, run_dir=str(run_dir) if run_dir else None, wall_seconds=round(wall_seconds, 3),
                    status=status, cost=observed['cost'], candidate_branches=observed['candidate_starts'],
-                   acceptance_exit=acceptance_exit, error=error)
-    dump(out / 'metrics.json', metrics)
+                   acceptance_exit=None, error=error)
+    acceptance_exit = None
+    if args.skip_acceptance:
+        dump(out / 'metrics.json', metrics)
+    else:
+        argv = ([sys.executable, str(BENCH / 'run-tests.py'), args.instance, '--repo', str(workspace)]
+                if status == 'succeeded' and not args.no_verify else None)
+        acceptance_exit = record_acceptance(out, metrics, argv)
     if error:
         print(error, file=sys.stderr)
     print(json.dumps(metrics, indent=2))
@@ -223,7 +232,8 @@ def run(args, out):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('instance', choices=sorted(path.parent.name for path in BENCH.glob('*/meta.json')))
+    instances = {path.parent.name for name in ('public.json', 'meta.json') for path in BENCH.glob(f'*/{name}')}
+    parser.add_argument('instance', choices=sorted(instances))
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--policy', default='coding')
     parser.add_argument('--policy-dir', type=Path)
@@ -237,6 +247,8 @@ def main():
     parser.add_argument('--environment', default='local-btrfs-loop', help='environment label recorded in metrics')
     parser.add_argument('--runtime-socket', default='unix:///run/ascout/runtime.sock')
     parser.add_argument('--no-verify', action='store_true')
+    parser.add_argument('--skip-acceptance', action='store_true',
+                        help='prepare using public.json only; leave acceptance to the caller')
     args = parser.parse_args()
     sock_path = Path(args.runtime_socket.removeprefix('unix://'))
     if not sock_path.is_absolute() or not sock_path.is_socket():

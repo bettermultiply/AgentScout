@@ -1,4 +1,5 @@
 import argparse
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -75,7 +76,68 @@ class RemoteRunnerTest(unittest.TestCase):
                                                 name='ascout-builder-193')
                 self.assertIn('mv -T', host.run.call_args.args[0])
 
-    def test_live_collect_must_precede_destroy_and_failed_transfer_keeps_guest(self):
+    def test_isolation_rejects_leftovers_and_removes_staged_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bench = root/'ascout-swebench'
+            instance = bench/'a__b-1'
+            other = bench/'x__y-2'
+            instance.mkdir(parents=True)
+            other.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'selected instance directory'):
+                remote.assert_isolated(bench, instance, root)
+            elsewhere = root/'meta.json'
+            elsewhere.write_text('answer elsewhere in the VM')
+            (instance/'meta.json').write_text('{"base_commit":"base","test_patch":"hidden"}')
+            remote.isolate_benchmark(bench, instance, root)
+            self.assertFalse(other.exists())
+            self.assertFalse(elsewhere.exists())
+            self.assertFalse((instance/'meta.json').exists())
+            self.assertEqual(remote.corpus.load(instance/'public.json'), {'base_commit': 'base'})
+            elsewhere.symlink_to('/missing')
+            with self.assertRaisesRegex(RuntimeError, 'residual metadata'):
+                remote.assert_isolated(bench, instance, root)
+
+    def test_postrun_metadata_install_and_official_score(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bench = root/'bench'
+            instance = bench/'a__b-1'
+            instance.mkdir(parents=True)
+            remote.corpus.dump(instance/'public.json', {'base_commit': 'base'})
+            out = root/'work/output'
+            (out/'workspace').mkdir(parents=True)
+            remote.corpus.dump(root/'live.json', dict(instance=instance.name, smoke=False))
+            remote.corpus.dump(out/'metrics.json', dict(status='succeeded', acceptance_exit=None))
+            (bench/'run-tests.py').write_text(
+                'import json, pathlib, sys\n'
+                'assert sys.argv[2] == "--repo" and pathlib.Path(sys.argv[3]).is_dir()\n'
+                'assert json.loads((pathlib.Path(__file__).parent / sys.argv[1] / "meta.json").read_text())'
+                '["test_patch"] == "private"\n'
+                'print("fixture scored")\nsys.exit(1)\n')
+            guard = remote.assert_isolated
+            with (patch.multiple(remote, BENCH=bench, LIVE_CGROUP=str(root/'cgroup'),
+                                 CREDENTIAL_DIR=str(root/'credentials'), PI_STATE_DIR=str(root/'pi-state')),
+                  patch.object(remote, 'assert_isolated', side_effect=lambda b, i, r: guard(b, i, root)),
+                  patch.object(sys, 'stdin', StringIO('{"base_commit":"base","test_patch":"private"}'))):
+                with self.assertRaisesRegex(RuntimeError, 'not confirmed gone'):
+                    remote.guest_accept(root)
+                self.assertFalse((instance/'meta.json').exists())
+                for name in remote.LIFECYCLE_MARKERS:
+                    (root/name).touch()
+                (root/'credentials').mkdir()
+                with self.assertRaisesRegex(RuntimeError, 'not confirmed gone'):
+                    remote.guest_accept(root)
+                (root/'credentials').rmdir()
+                with patch.object(remote.subprocess, 'run') as launch:
+                    remote.guest_accept(root)
+                self.assertIn('score', launch.call_args.args[0])
+                remote.guest_score(root)
+            self.assertEqual(remote.corpus.load(out/'metrics.json')['acceptance_exit'], 1)
+            self.assertEqual(remote.corpus.load(out/'acceptance_exit'), 1)
+            self.assertIn('fixture scored', (out/'acceptance.log').read_text())
+
+    def test_live_scores_after_lifecycle_check_then_collects_and_destroys(self):
         args = argparse.Namespace(parallel=1, instances=['a__b-1'], timeout=60, smoke_no_model=True,
                                   policy_dir=remote.corpus.ROOT/'assets/policy/coding', model='fake', spec_model='fake')
         for transfer_ok in (True, False):
@@ -86,23 +148,27 @@ class RemoteRunnerTest(unittest.TestCase):
                 host.client_guest.return_value = ['ssh', 'overstand']
                 calls = []
                 host.down.side_effect = lambda _: calls.append('destroy')
+                host.run.return_value.returncode = 0
 
                 def collect(_host, _session, _target, _label, local):
                     calls.append('collect')
                     if not transfer_ok:
                         raise OSError('transfer failed')
-                    for name in ('tmpfs-verified', 'credentials-erased', 'adapter-stopped'):
+                    for name in remote.LIFECYCLE_MARKERS:
                         (local/name).touch()
+                    remote.corpus.dump(local/'metrics.json', {'acceptance_exit': 0})
                     return dict(run_id='smoke', run_dir='/tmp/fake-run', experiment='/tmp/fake-experiment')
 
                 with (patch.object(remote, 'collect_live', side_effect=collect), patch.object(remote, 'upload'),
+                      patch.object(remote, 'accept_live', side_effect=lambda *args: calls.append('score')),
                       patch.object(remote, 'build', return_value={'path': '/tmp/bin'}),
                       patch.object(remote, 'command', return_value=Mock(returncode=0)) as execute):
                     code, info = remote.run_live(host, args)
                 self.assertEqual(json.loads(execute.call_args.kwargs['data']), {'auth.json': '{}'})
-                self.assertEqual(calls, ['collect', 'destroy'] if transfer_ok else ['collect'])
+                self.assertEqual(calls, ['score', 'collect', 'destroy'])
+                self.assertIn('model-stopped', host.run.call_args_list[1].args[0])
                 self.assertEqual(code, 0 if transfer_ok else 2)
-                self.assertEqual(bool(info['runs'][0].get('destroyed')), transfer_ok)
+                self.assertTrue(info['runs'][0].get('destroyed'))
 
 
 if __name__ == '__main__':

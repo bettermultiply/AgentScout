@@ -43,8 +43,9 @@ class PolicyLoopTest(unittest.TestCase):
             policy = root/'assets/policy/coding/policy.yaml'
             policy.parent.mkdir(parents=True)
             policy.write_text('{}')
-            args = SimpleNamespace(instance=instance.name, home=root/'home', spec_model='mock')
-            meta = instance/'meta.json'
+            args = SimpleNamespace(instance=instance.name, home=root/'home', spec_model='mock',
+                                   policy_dir=None, pi_agent_dir=None, skip_acceptance=True)
+            meta = instance/'public.json'
             with patch.multiple(run_live, BENCH=instance.parent, ROOT=root, MAIN_REPO=root/'main'), \
                     patch.object(run_live.subprocess, 'run'):
                 corpus.dump(meta, dict(base_commit='mock', test_generated_files=['nested/generated.so', 'tracked.so']))
@@ -57,6 +58,24 @@ class PolicyLoopTest(unittest.TestCase):
                         corpus.dump(meta, dict(base_commit='mock', test_generated_files=[path]))
                         with self.assertRaisesRegex(ValueError, 'escapes workspace checkout'):
                             run_live.prepare(args, out)
+
+    def test_skip_acceptance_writes_unscored_metrics_without_invoking_tests(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            args = SimpleNamespace(instance='example', policy='coding', home=root, model='fake', thinking='high',
+                                   spec_model='fake', environment='test', ascout_bin='fake', runtime_socket='fake',
+                                   timeout=1, skip_acceptance=True, no_verify=False)
+            with (patch.object(run_live, 'prepare', return_value=(root, 'base', root, 'task', {})),
+                  patch.object(run_live, 'wait_for', side_effect=[True, True, 'succeeded']),
+                  patch.object(run_live, 'request', return_value=b'{"run_id":"run-fake"}'),
+                  patch.object(run_live, 'shutdown', return_value=True),
+                  patch.object(run_live.subprocess, 'Popen'), patch.object(run_live.subprocess, 'run') as command,
+                  redirect_stdout(StringIO())):
+                self.assertEqual(run_live.run(args, root), 0)
+            self.assertEqual([call.args[0][0] for call in command.call_args_list], ['git', 'git'])
+            self.assertIsNone(corpus.load(root/'metrics.json')['acceptance_exit'])
+            self.assertFalse((root/'acceptance_exit').exists())
+            self.assertFalse((root/'acceptance.log').exists())
 
     def test_task_wall_timing_uses_relative_origin(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -150,6 +169,16 @@ class PolicyLoopTest(unittest.TestCase):
                 run = bench/'recorded-run'
                 (run/'policy_evidence').mkdir(parents=True)
                 (run/'events.jsonl').write_text(json.dumps(dict(message='usage', usage={'cost': {'total': 2.5}}))+'\n')
+                aborted = self.cli(state, 'record-aborted-spend', 'discarded-run', '0.75')
+                self.assertEqual(aborted[0], 0)
+                self.assertEqual(aborted, self.cli(state, 'record-aborted-spend', 'discarded-run', '0.75'))
+                self.assertEqual(self.cli(state, 'record-aborted-spend', 'discarded-run', '1')[0], 2)
+                self.assertEqual(self.cli(state, 'record-aborted-spend', 'invalid-run', 'nan')[0], 2)
+                self.assertEqual(aborted[1]['aborted_spend'], 0.75)
+                budget = None if budget is None else budget - 0.75
+                code, result = self.cli(state, 'record-stop', 'early_stop', '--reason', 'mock',
+                                        '--run-id', 'discarded-run', '--expected-gain', 'no')
+                self.assertEqual(code, 2)
                 code, result = self.cli(state, 'record-stop', 'early_stop', '--reason', 'mock',
                                         '--run-id', run.name, '--expected-gain', 'no')
                 self.assertEqual(code, 0)
@@ -164,6 +193,13 @@ class PolicyLoopTest(unittest.TestCase):
                 self.assertEqual(corpus.load(board.round_dir(state, cursor)/'actual.json')['metrics']['cost'], 2.5)
                 self.assertEqual(self.cli(state, *args)[0], 0)
                 self.assertEqual(board.cursor(state)['budget_remaining'], remaining)
+                self.assertEqual(self.cli(state, 'record-aborted-spend', run.name, '2.5')[0], 2)
+                efficiency = corpus.load(state/'reviews/03-efficiency.json')
+                self.assertEqual((efficiency['live_total_cost'], efficiency['aborted_spend'],
+                                  efficiency['total_spend'], efficiency['budget_remaining']),
+                                 (2.5, 0.75, 3.25, remaining))
+                self.assertIn('2.5000 + aborted spend 0.7500 = total actual spend 3.2500',
+                              (state/'reviews/03-efficiency.md').read_text())
 
     def test_patch_debt_boundaries(self):
         def patch(i, module, kind='task_patch', status='open'):

@@ -1,6 +1,7 @@
 """State transitions, patch debt, and the five review boards."""
 from collections import defaultdict
 from datetime import datetime, timezone
+import math
 from statistics import mean, median
 import subprocess
 
@@ -46,9 +47,31 @@ def patch_debt(standards, for_pr=False):
 
 
 def cursor(state):
-    return load(state/'cursor.json', dict(stage='propose', round=0, cycle_round=0, cycle=1,
+    c = load(state/'cursor.json', dict(stage='propose', round=0, cycle_round=0, cycle=1,
         consecutive_offline_failures=0, consecutive_live_without_gain=0, consecutive_incomplete=0,
         direction=None, budget_remaining=None))
+    c.setdefault('aborted_spend', 0)
+    return c
+
+
+def record_aborted_spend(state, run_id, cost):
+    if not math.isfinite(cost) or cost < 0:
+        raise ValueError('aborted spend must be a finite nonnegative amount')
+    c = cursor(state)
+    entries = c.setdefault('aborted_runs', {})
+    if run_id in entries:
+        if entries[run_id] != cost:
+            raise ValueError('aborted spend for this run was already recorded with a different cost')
+        return c
+    for pattern in ('*/actual.json', '*/first-pass.json'):
+        if any(run_id in load(path)['run_ids'] for path in (state/'rounds').glob(pattern)):
+            raise ValueError('aborted run is already linked to a round')
+    entries[run_id] = cost
+    c['aborted_spend'] += cost
+    if c['budget_remaining'] is not None:
+        c['budget_remaining'] -= cost
+    dump(state/'cursor.json', c)
+    return c
 
 
 def round_dir(state, c):
@@ -318,11 +341,16 @@ def render(state, standards, debt, main_version=None):
         signals.append('cycle handoff due' if c['cycle_round'] >= limits['cycle_rounds'][1] else 'cycle handoff eligible')
     live_ids = {rid for outcome in outcomes for rid in outcome.get('run_ids', [])}
     live = [run_ids[rid] for rid in sorted(live_ids) if rid in run_ids]
+    charged = [load(path) for path in (state/'rounds').glob('*/actual.json')
+               if c['stage'] != 'ingest' or path.parent != round_dir(state, c)]
+    recorded_spend = math.fsum((outcome.get('metrics') or {}).get('cost', 0) for outcome in charged)
+    aborted_spend = c['aborted_spend']
     durations = [h['duration_seconds'] for h in history if h['duration_seconds'] is not None]
     health = dict(recorded_rounds=len(offsets), live_trials=len(live_ids), unindexed_run_ids=sorted(live_ids-run_ids.keys()),
                   corpus_counts={k: index['overview'].get(k, 0) for k in POOLS}, round_timings=timings,
                   verify_total_seconds=sum(durations), verify_timed_checks=len(durations),
-                  live_total_cost=sum(r.get('cost') or 0 for r in live), live_total_seconds=sum(r.get('wall_seconds') or 0 for r in live),
+                  live_total_cost=recorded_spend, aborted_spend=aborted_spend, total_spend=recorded_spend+aborted_spend,
+                  budget_remaining=c['budget_remaining'], live_total_seconds=sum(r.get('wall_seconds') or 0 for r in live),
                   missing_cost=sum(r.get('cost') is None for r in live), missing_time=sum(r.get('wall_seconds') is None for r in live),
                   verify_history=history, incomplete_checks=sum(x['exit_code']==2 for x in history), index_errors=index['overview']['errors'],
                   feedback=feedback, signals=signals, live_rounds=len(outcomes),
@@ -343,10 +371,14 @@ def render(state, standards, debt, main_version=None):
                 + f"{d['metric']} {d['bound']} {d['target']}, actual {d['actual']}, Δ {d['delta']}"
                 + (' — 🔴 **MISSED**' if d['missed'] else '') for d in r['metrics']]]],
         '03-efficiency': [f"{health['recorded_rounds']} rounds, {health['live_trials']} linked live trials; "
-                          f"recorded spend {health['live_total_cost']:.4f}, time {health['live_total_seconds']:.1f}s; "
+                          f"live time {health['live_total_seconds']:.1f}s; "
                           f"{health['missing_cost']} missing cost, {health['missing_time']} missing time; "
                           f"{health['incomplete_checks']} checks exited 2. "
                           f"Expected gains recorded in {health['live_rounds_with_expected_gain']}/{health['live_rounds']} live rounds.",
+                          f"Recorded run spend {recorded_spend:.4f} + aborted spend {aborted_spend:.4f}"
+                          f" = total actual spend {health['total_spend']:.4f}.",
+                          ('Budget remaining: not set.' if c['budget_remaining'] is None
+                           else f"Budget remaining: {c['budget_remaining']:.4f}."),
                           'Corpus pools (benchmark membership can overlap replay/diagnostic): '
                           + ', '.join(f'{k}: {v}' for k, v in health['corpus_counts'].items()) + '.',
                           f"Offline checks: {seconds(health['verify_total_seconds'])} across {len(durations)}/{len(history)} timed reports.",

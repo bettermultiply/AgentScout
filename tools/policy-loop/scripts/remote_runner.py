@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shlex
 import shutil
@@ -22,14 +23,19 @@ import corpus
 import verify
 
 BASE = Path('/mnt/xfs/bm-ascout')
+SUIT = Path('/opt/ascout-suit')
+BENCH = SUIT/'ascout-swebench'
+LOCAL_BENCH = Path('/home/betmul/BETMUL/AgentScout-suit/ascout-swebench')
+LIVE_CGROUP = '/sys/fs/cgroup/ascout-policy-live'
+LIFECYCLE_MARKERS = ('tmpfs-verified', 'credentials-erased', 'adapter-stopped', 'model-stopped')
 BINARIES = ('ascout-control-plane', 'ascout-runtime-adapter', 'ascout-fs-holder')
 FILTERS = ('instance', 'model', 'spec_model', 'tag', 'run_id')
 MODEL = '__ASCOUT_RECORDED_MODEL__'
 PI_FILES = ('auth.json', 'models.json', 'settings.json')
 
 
-def command(argv, *, data=None, output=False, check=True):
-    proc = subprocess.run(argv, input=data, capture_output=output, check=False, cwd=corpus.ROOT)
+def command(argv, *, data=None, stdin=None, output=False, check=True):
+    proc = subprocess.run(argv, input=data, stdin=stdin, capture_output=output, check=False, cwd=corpus.ROOT)
     if check and proc.returncode:
         if output and proc.stderr:
             raise RuntimeError(proc.stderr.decode(errors='replace').strip())
@@ -293,7 +299,66 @@ swap=$(swapon --noheadings --show)
 '''
 
 
+def metadata_paths(root):
+    def fail(error):
+        raise error
+
+    for parent, dirs, files in os.walk(root, onerror=fail):
+        if parent == '/':
+            dirs[:] = [name for name in dirs if name not in ('proc', 'sys')]
+        if 'meta.json' in dirs or 'meta.json' in files:
+            yield Path(parent)/'meta.json'
+        if 'meta.json' in dirs:
+            dirs.remove('meta.json')
+
+
+def instance_dirs(bench):
+    return {path for path in bench.iterdir() if path.is_dir() or path.is_symlink()}
+
+
+def assert_isolated(bench, instance, root):
+    if bench.is_symlink() or instance.is_symlink() or instance_dirs(bench) != {instance}:
+        raise RuntimeError('benchmark isolation failed: expected only the selected instance directory')
+    if leftover := next(metadata_paths(root), None):
+        raise RuntimeError(f'benchmark isolation failed: residual metadata at {leftover}')
+
+
+def remove_path(path):
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def isolate_benchmark(bench, instance, root):
+    if bench.is_symlink() or instance.is_symlink() or not instance.is_dir():
+        raise ValueError('unexpected benchmark instance directory')
+    public = instance/'public.json'
+    private = instance/'meta.json'
+    if public.is_symlink() or private.is_symlink():
+        raise ValueError('unexpected benchmark metadata symlink')
+    config = corpus.load(public) if public.exists() else corpus.load(private)
+    # Even in transition, do not forward test commands, patches, or expected results.
+    safe = {key: config[key] for key in ('test_generated_files', 'test_pythonpath') if key in config}
+    safe['base_commit'] = config['base_commit']
+    private.unlink(missing_ok=True)
+    corpus.dump(public, safe)
+    public.chmod(0o644)
+    for path in instance_dirs(bench) - {instance}:
+        remove_path(path)
+    for path in list(metadata_paths(root)):
+        remove_path(path)
+    assert_isolated(bench, instance, root)
+
+
+def guest_isolate(folder):
+    spec = corpus.load(folder/'live.json')
+    isolate_benchmark(BENCH, BENCH/spec['instance'], Path('/'))
+
+
 def guest_live(folder):
+    spec = corpus.load(folder/'live.json')
+    assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
     uid, gid = map(int, os.environ['ASCOUT_CALLER'].split(':'))
     work = folder/'work'
     work.mkdir()
@@ -313,18 +378,20 @@ def guest_live(folder):
     # Keep credential files out of the runtime's writable OverlayFS upper layer.
     subprocess.run(['mount', '--bind', CREDENTIAL_DIR, CREDENTIAL_DIR], check=True)
     subprocess.run(['mount', '-o', 'remount,bind,ro', CREDENTIAL_DIR], check=True)
-    spec = corpus.load(folder/'live.json')
+    folder.chmod(0o755)
     if spec['smoke']:
         if (credentials/'auth.json').read_text() != '{}':
             raise ValueError('smoke expected synthetic credentials')
         out.mkdir()
+        os.chown(out, uid, gid)
         run = folder/spec['label']
         (run/'policy_evidence').mkdir(parents=True)
         (run/'events.jsonl').write_text('{"message":"remote_smoke_no_model"}\n')
         (run/'policy_evidence/records.jsonl').write_text('{}\n')
-        corpus.dump(out/'metrics.json', dict(instance=spec['instance'], run_id=run.name,
-                    run_dir=str(run), smoke_no_model=True, acceptance_exit=0))
-        (out/'acceptance_exit').write_text('0\n')
+        metric_path = out/'metrics.json'
+        corpus.dump(metric_path, dict(instance=spec['instance'], run_id=run.name,
+                    run_dir=str(run), smoke_no_model=True, acceptance_exit=None))
+        os.chown(metric_path, uid, gid)
         return 0
     home = work/'home'
     share = home/'.local/share/ascout'
@@ -340,18 +407,17 @@ def guest_live(folder):
         (folder/'instrumentation'/name/'node_modules').symlink_to(
             Path('/opt/ascout-suit/instrumentation-deps')/name/'node_modules')
     # The adapter is privileged, but the control plane and its agent use the socket's caller identity.
-    folder.chmod(0o755)
     subprocess.run(['chown', '-R', f'{uid}:{gid}', str(home)], check=True)
     command_line = ['setpriv', '--reuid', str(uid), '--regid', str(gid), '--clear-groups',
                     sys.executable, str(Path(__file__).with_name('run_live.py')), spec['instance'],
                     '--out-dir', str(out), '--home', str(home), '--pi-agent-dir', str(credentials),
                     '--ascout-bin', str(folder/BINARIES[0]), '--model', spec['model'],
                     '--spec-model', spec['spec_model'], '--timeout', str(spec['timeout']),
-                    '--environment', 'overstand-'+spec['remote']]
-    bench = Path('/opt/ascout-suit/ascout-swebench')
-    return subprocess.run(command_line, env=dict(os.environ, HOME=str(home), ASCOUT_BENCH_ROOT=str(bench),
+                    '--environment', 'overstand-'+spec['remote'], '--skip-acceptance']
+    assert_isolated(BENCH, BENCH/spec['instance'], Path('/'))
+    return subprocess.run(command_line, env=dict(os.environ, HOME=str(home), ASCOUT_BENCH_ROOT=str(BENCH),
                           GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='safe.directory',
-                          GIT_CONFIG_VALUE_0=str(bench/spec['instance']/'repo'))).returncode
+                          GIT_CONFIG_VALUE_0=str(BENCH/spec['instance']/'repo'))).returncode
 
 
 def live_script(folder, label):
@@ -359,32 +425,39 @@ def live_script(folder, label):
 [[ $(cat .instance) == {label} ]]
 umask 077
 {TMPFS_GUARD}
-mkdir -m 700 {CREDENTIAL_DIR}
-adapter=
+python3 tools/policy-loop/scripts/remote_runner.py isolate {folder}
+cgroup={LIVE_CGROUP}
+mkdir "$cgroup"
 cleanup() {{
     rc=$?
     trap - EXIT HUP INT TERM
+    if (echo 1 > "$cgroup/cgroup.kill"); then
+        for ((j=0; j<120; j++)); do
+            if grep -qx 'populated 0' "$cgroup/cgroup.events" &&
+                find "$cgroup" -depth -type d -exec rmdir {{}} + 2>/dev/null; then
+                touch model-stopped adapter-stopped
+                break
+            fi
+            sleep 0.25
+        done
+    fi
+    [[ ! -e $cgroup ]] || rc=2
     if findmnt -n --mountpoint {CREDENTIAL_DIR} >/dev/null; then
         umount {CREDENTIAL_DIR} || rc=2
     fi
     rm -rf {CREDENTIAL_DIR} {PI_STATE_DIR} || rc=2
     [[ ! -e {CREDENTIAL_DIR} && ! -e {PI_STATE_DIR} ]] && touch credentials-erased || rc=2
-    if [[ -n $adapter ]]; then
-        kill -TERM "$adapter" 2>/dev/null || true
-        for ((j=0; j<120; j++)); do
-            if ! kill -0 "$adapter" 2>/dev/null; then break; fi
-            sleep 0.25
-        done
-        if kill -0 "$adapter" 2>/dev/null; then kill -KILL "$adapter"; fi
-        if wait "$adapter"; then touch adapter-stopped; else rc=2; fi
-    fi
     exit "$rc"
 }}
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
+[[ -w $cgroup/cgroup.kill ]]
+mkdir -m 700 {CREDENTIAL_DIR}
 touch tmpfs-verified
 export ASCOUT_CALLER="$(id -u nobody):$(id -g nobody)"
 install -d -m 0755 /run/ascout
+(
+echo "$BASHPID" > "$cgroup/cgroup.procs"
 ./{BINARIES[1]} --caller "$ASCOUT_CALLER" --listen unix:///run/ascout/runtime.sock \
     --state-dir /var/lib/ascout/fs-state >adapter.log 2>&1 &
 adapter=$!
@@ -396,7 +469,55 @@ done
 grep -q '^LISTENING ' adapter.log
 [[ -S /run/ascout/runtime.sock ]]
 python3 tools/policy-loop/scripts/remote_runner.py live {folder}
+)
 '''
+
+
+def guest_accept(folder):
+    if any(os.path.lexists(path) for path in (LIVE_CGROUP, CREDENTIAL_DIR, PI_STATE_DIR)) or not all(
+            (folder/name).is_file() for name in LIFECYCLE_MARKERS):
+        raise RuntimeError('refusing private metadata: live processes or credentials not confirmed gone')
+    spec = corpus.load(folder/'live.json')
+    instance = BENCH/spec['instance']
+    assert_isolated(BENCH, instance, Path('/'))
+    meta = json.load(sys.stdin)
+    if (meta['base_commit'] != corpus.load(instance/'public.json')['base_commit']
+            or meta.get('instance_id', spec['instance']) != spec['instance']):
+        raise ValueError('acceptance metadata does not match the prepared instance')
+    with (instance/'meta.json').open('x') as output:
+        json.dump(meta, output)
+    (instance/'meta.json').chmod(0o644)
+    account = pwd.getpwnam('nobody')
+    subprocess.run(['unshare', '--net', 'setpriv', '--reuid', str(account.pw_uid), '--regid', str(account.pw_gid),
+                    '--clear-groups',
+                    sys.executable, str(__file__), 'score', str(folder)], check=True,
+                   env=dict(os.environ, HOME='/nonexistent'))
+
+
+def guest_score(folder):
+    from run_live import record_acceptance
+
+    out = folder/'work/output'
+    spec = corpus.load(folder/'live.json')
+    metrics = corpus.load(out/'metrics.json')
+    if metrics is None:
+        return
+    mode = ['--base-check'] if spec['smoke'] else ['--repo', str(out/'workspace')]
+    argv = [sys.executable, str(BENCH/'run-tests.py'), spec['instance'], *mode]
+    record_acceptance(out, metrics, argv if spec['smoke'] or (out/'workspace').is_dir() else None)
+
+
+def accept_live(host, session, target, label, instance):
+    receiver = script(host.guest(session, name=label),
+                      f'cd {target}; python3 tools/policy-loop/scripts/remote_runner.py accept {target}')
+    source = shlex.quote(str(BASE/'swebench-meta'/instance/'meta.json'))
+    source_state = host.run(f'test -e {source}', check=False).returncode
+    if source_state == 1:
+        with (LOCAL_BENCH/instance/'meta.json').open('rb') as meta:
+            return host.run(receiver, stdin=meta)
+    if source_state:
+        raise RuntimeError(f'metadata source check failed on {host.alias}: exit {source_state}')
+    return host.run(f'{receiver} < {source}')
 
 
 def guest_export(folder):
@@ -406,7 +527,7 @@ def guest_export(folder):
     metrics = corpus.load(out/'metrics.json')
     export = folder/'export'
     export.mkdir()
-    for name in ('adapter.log', 'adapter-stopped', 'tmpfs-verified', 'credentials-erased'):
+    for name in ('adapter.log', *LIFECYCLE_MARKERS):
         if (folder/name).is_file():
             shutil.copyfile(folder/name, export/name)
     for name in ('control.log', 'acceptance.log', 'metrics.json', 'acceptance_exit'):
@@ -444,8 +565,7 @@ if [[ -f {tmp}/run.tar ]]; then
     tar -C {tmp}/run -xf {tmp}/run.tar
     rm {tmp}/run.tar
 fi''')
-    names = ('metrics.json', 'acceptance_exit', 'adapter.log', 'tmpfs-verified', 'credentials-erased',
-             'adapter-stopped', 'control.log', 'acceptance.log')
+    names = ('metrics.json', 'acceptance_exit', 'adapter.log', *LIFECYCLE_MARKERS, 'control.log', 'acceptance.log')
     archive = host.run(f'''cd {tmp}
 files=()
 for name in {" ".join(names)}; do
@@ -509,13 +629,13 @@ def run_live(host, args):
         target = '/var/tmp/ascout-live'
         local = (args.out_dir/label).resolve()
         local.mkdir(parents=True, mode=0o700)
-        active = launched = collected = False
+        active = False
         result = dict(instance=instance, output=str(local), session=session, exit_code=2)
         try:
             with tempfile.TemporaryDirectory(prefix='ascout-live-') as temp:
                 staging = Path(temp)
                 ignored = shutil.ignore_patterns('.git', '.pi', '.env', 'auth.json', 'node_modules',
-                                                 '.state', '__pycache__')
+                                                 '.state', '__pycache__', 'meta.json')
                 for rel in ('tools/policy-loop/scripts', 'assets/policy', 'instrumentation'):
                     shutil.copytree(corpus.ROOT/rel, staging/rel, ignore=ignored, symlinks=True)
                 if args.policy_dir.resolve() != (corpus.ROOT/'assets/policy/coding').resolve():
@@ -524,6 +644,7 @@ def run_live(host, args):
                 corpus.dump(staging/'live.json', dict(instance=instance, label=label, remote=host.alias,
                             smoke=args.smoke_no_model, model=args.model, spec_model=args.spec_model,
                             timeout=args.timeout))
+                (staging/'live.json').chmod(0o644)
                 active = True
                 host.up(session, 8, 16384, 'off', work='none', offline=args.smoke_no_model,
                         sync=True, name=label)
@@ -534,42 +655,34 @@ def run_live(host, args):
                 # End-to-end SSH from this client, not a shell or temporary file on the host.
                 body = script([], live_script(target, label))
                 cmd = [*host.client_guest(label), f'timeout --kill-after=60s {args.timeout + 600:g}s {body}']
-                launched = True
                 task = command(cmd, data=json.dumps(credentials).encode(), output=True, check=False)
                 (local/'ssh-exit').write_text(str(task.returncode)+'\n')
-                if args.smoke_no_model and task.returncode:
-                    (local/'smoke-stderr.log').write_bytes(task.stderr)
+                if task.returncode:
+                    (local/'live-stderr.log').write_bytes(task.stderr)
+                lifecycle_check = '\n'.join([f'cd {target}',
+                    f'[[ ! -e {LIVE_CGROUP} && ! -e {CREDENTIAL_DIR} && ! -e {PI_STATE_DIR} ]]',
+                    *(f'test -f {name}' for name in LIFECYCLE_MARKERS)])
+                host.run(script(host.guest(session, name=label), lifecycle_check))
+                accept_live(host, session, target, label, instance)
                 result.update(collect_live(host, session, target, label, local))
-                collected = True
-                markers = ('tmpfs-verified', 'credentials-erased', 'adapter-stopped')
-                result.update({name.replace('-', '_'): (local/name).is_file() for name in markers})
-                complete = all((local/name).is_file() for name in markers) and 'run_id' in result
-                result['exit_code'] = (0 if task.returncode == 0 else 1) if complete else 2
+                result.update({name.replace('-', '_'): (local/name).is_file() for name in LIFECYCLE_MARKERS})
+                complete = all((local/name).is_file() for name in LIFECYCLE_MARKERS) and 'run_id' in result
+                if complete:
+                    score = corpus.load(local/'metrics.json')['acceptance_exit']
+                    result['exit_code'] = int(task.returncode != 0 or score != 0)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             result['error'] = str(exc)
         finally:
             if active:
-                if not launched:
-                    # Nothing can have received credentials or started the adapter yet.
-                    try:
-                        logs = command(['overstand', 'remote', 'logs', '-H', host.alias, label],
-                                       output=True, check=False)
-                        (local/'boot.log').write_bytes(logs.stdout + logs.stderr)
-                        collected = True
-                    except OSError as exc:
-                        result['cleanup_error'] = str(exc)
-                if collected:
-                    try:
-                        host.down(session)
-                        result['destroyed'] = True
-                        if args.smoke_no_model and 'run_id' in result:
-                            run, experiment = result['run_dir'], result['experiment']
-                            host.run(f'rm -rf {run} {experiment}; test ! -e {run}; test ! -e {experiment}')
-                            result['smoke_artifacts_removed'] = True
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        result.update(exit_code=2, cleanup_error=str(exc))
-                else:
-                    result['retained'] = 'guest not destroyed: artifact collection was not confirmed'
+                try:
+                    host.down(session)
+                    result['destroyed'] = True
+                    if args.smoke_no_model and 'run_id' in result:
+                        run, experiment = result['run_dir'], result['experiment']
+                        host.run(f'rm -rf {run} {experiment}; test ! -e {run}; test ! -e {experiment}')
+                        result['smoke_artifacts_removed'] = True
+                except (OSError, subprocess.SubprocessError) as exc:
+                    result.update(exit_code=2, cleanup_error=str(exc))
         return dict(result, duration_seconds=monotonic()-started)
 
     with ThreadPoolExecutor(max_workers=args.parallel) as workers:
@@ -580,5 +693,6 @@ def run_live(host, args):
 
 if __name__ == '__main__':
     action, target = sys.argv[1:]
-    handler = {'verify': guest_verify, 'live': guest_live, 'export': guest_export}
+    handler = {'verify': guest_verify, 'isolate': guest_isolate, 'live': guest_live,
+               'accept': guest_accept, 'score': guest_score, 'export': guest_export}
     sys.exit(handler[action](Path(target)))

@@ -59,6 +59,9 @@ def parser():
     init = commands.add_parser('init-round', help='create the next proposal template')
     init.add_argument('--direction', required=True)
     init.add_argument('--agent')
+    aborted = commands.add_parser('record-aborted-spend', help='charge a discarded run without adding it to a round')
+    aborted.add_argument('run_id')
+    aborted.add_argument('cost', type=float)
     stop = commands.add_parser('record-stop', help='record the first-pass decision or finish a live round')
     stop.add_argument('decision', choices=('continue','early_stop'))
     stop.add_argument('--reason', required=True)
@@ -122,13 +125,15 @@ def main():
             if c['stage'] == 'ingest':
                 actual = corpus.load(folder/'actual.json')
                 ids = set(actual['run_ids'])
+                if ids & c.get('aborted_runs', {}).keys():
+                    raise ValueError('cannot ingest a run already charged as aborted spend')
                 runs = [r for r in corpus.load(state/'corpus.json')['runs'] if r['run_id'] in ids]
                 if {r['run_id'] for r in runs} != ids:
                     raise ValueError('some round recordings are not indexed; ingest again with the correct paths')
                 metrics = {}
                 for key in ('wall_seconds','cost','notification_chars','candidate_starts'):
-                    values = [r.get(key) for r in runs]
-                    if all(x is not None for x in values):
+                    values = [r[key] for r in runs if r.get(key) is not None]
+                    if len(values) == len(runs) or (key == 'cost' and values):
                         metrics[key] = sum(values)
                 if all(r.get('outcomes') is not None for r in runs):
                     metrics['positive_hits'] = sum(sum(r['outcomes'][k] for k in ('Promote','Salvage','Reuse')) for r in runs)
@@ -168,6 +173,8 @@ def main():
                               verify_seconds=result.get('duration_seconds'))
         elif cmd == 'board':
             result = {'reviews': str(board.render(state,standards,board.patch_debt(standards),a.main_policy_version))}
+        elif cmd == 'record-aborted-spend':
+            result = board.record_aborted_spend(state, a.run_id, a.cost)
         elif cmd == 'record-stop':
             if c['stage'] != 'run':
                 raise ValueError('record-stop requires the run stage')
@@ -178,6 +185,11 @@ def main():
             ids = sorted(set(a.run_id) | set((first or {}).get('run_ids', [])))
             if not ids or (finish and a.expected_gain is None):
                 raise ValueError('provide run IDs and, when finishing, --expected-gain yes|no')
+            if set(ids) & c.get('aborted_runs', {}).keys():
+                raise ValueError('cannot link a run already charged as aborted spend')
+            if any(set(ids) & set(corpus.load(path)['run_ids']) for path in (state/'rounds').glob('*/actual.json')
+                   if path.parent != folder):
+                raise ValueError('cannot charge a run already linked to another round')
             result = dict(decision=a.decision, reason=a.reason, run_ids=ids)
             if not first:
                 corpus.dump(folder/'first-pass.json', result)
