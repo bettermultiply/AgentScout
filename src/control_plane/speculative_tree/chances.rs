@@ -607,6 +607,7 @@ impl SpeculativeTree {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::contract::RuntimeCapabilities;
     use serde_json::json;
 
     #[test]
@@ -656,6 +657,153 @@ mod tests {
         let err = tree.check_command_deadlines().unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("confirmation timed out"));
+    }
+
+    fn admit_model(tree: &mut SpeculativeTree, action_id: &str) -> String {
+        tree.handle_message(AgentMessage::ActionStarted {
+            task_id: tree.execution_id.clone(),
+            branch_id: "authority".into(),
+            action_id: action_id.into(),
+            action_kind: ActionKind::ModelInference,
+            parent_action_id: None,
+            name: "model".into(),
+            arguments: json!({}),
+            checkpoint: None,
+            timestamp_ms: now_ms(),
+        })
+        .unwrap();
+        tree.admit_chance("authority", action_id, "model", None, json!({}), None, None)
+            .unwrap()
+    }
+
+    fn start_candidate(tree: &mut SpeculativeTree, chance: &str) -> String {
+        let AgentCommand::StartCandidate { branch_id, .. } = tree
+            .create_candidate(chance, None, &json!({"kind": "model_output"}))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: branch_id.clone() })
+            .unwrap();
+        branch_id
+    }
+
+    fn finish_action(
+        tree: &mut SpeculativeTree,
+        branch: &str,
+        action: &str,
+        kind: ActionKind,
+        status: ActionStatus,
+    ) -> Vec<AgentCommand> {
+        tree.handle_message(AgentMessage::ActionFinished {
+            task_id: tree.execution_id.clone(),
+            branch_id: branch.into(),
+            action_id: action.into(),
+            action_kind: kind,
+            status,
+            result: json!({}),
+            evidence: (action == "model-2").then(|| json!({"arbitration_waiting": true})),
+            timestamp_ms: now_ms(),
+        })
+        .unwrap()
+    }
+
+    fn reattached_candidate() -> (SpeculativeTree, String, String) {
+        let mut tree = SpeculativeTree::new("agent-1".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() })
+            .unwrap();
+        tree.branch_mut("authority").unwrap().execution_state.turn_active = true;
+        let c1 = admit_model(&mut tree, "model-1");
+        let candidate = start_candidate(&mut tree, &c1);
+        tree.branch_mut(&candidate).unwrap().yielded = true;
+        finish_action(&mut tree, "authority", "model-1", ActionKind::ModelInference, ActionStatus::Succeeded);
+        let c2 = admit_model(&mut tree, "model-2");
+        let branch = tree.branch(&candidate).unwrap();
+        assert_eq!(branch.chance_id.as_deref(), Some(c2.as_str()));
+        assert!(branch.reattached && !branch.yielded);
+        (tree, candidate, c2)
+    }
+
+    #[test]
+    fn transient_model_failure_preserves_yielded_candidate_for_retry() {
+        for finishes_during_retry in [false, true] {
+            let (mut tree, candidate, c2) = reattached_candidate();
+            let commands = finish_action(&mut tree, "authority", "model-2", ActionKind::ModelInference, ActionStatus::Failed);
+            assert!(commands.iter().any(|cmd| matches!(cmd,
+                AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
+                    if operation_id == "model-2" && outcome == &json!({"phase": "continue"})
+            )));
+            assert_eq!(tree.chance(&c2).unwrap().stage, ChanceStage::Discarded(DiscardedReason::Failed));
+            assert!(tree.branch(&candidate).unwrap().status.is_live_candidate(), "transient failure discarded the reattached candidate");
+            if finishes_during_retry {
+                tree.change_status(&candidate, BranchStatus::Finished, "Finished while authority retries").unwrap();
+            }
+            tree.progress(&RuntimeCapabilities::default()).unwrap();
+            let branch = tree.branch(&candidate).unwrap();
+            assert!(branch.status.is_live_candidate());
+            assert!(branch.reattached && branch.yielded);
+            assert!(branch.deferred_validation.is_none());
+            let c3 = admit_model(&mut tree, "model-3");
+            let branch = tree.branch(&candidate).unwrap();
+            assert_eq!(branch.chance_id.as_deref(), Some(c3.as_str()));
+            assert!(branch.reattached && !branch.yielded);
+            if finishes_during_retry {
+                assert_eq!(branch.status, BranchStatus::Finished);
+                assert!(branch.is_decidable());
+            }
+            tree.progress(&RuntimeCapabilities::default()).unwrap();
+            assert!(tree.chance(&c2).is_err());
+        }
+    }
+
+    #[test]
+    fn model_cancellation_discards_reattached_candidate() {
+        let (mut tree, candidate, _) = reattached_candidate();
+        finish_action(&mut tree, "authority", "model-2", ActionKind::ModelInference, ActionStatus::Cancelled);
+        assert_eq!(tree.branch(&candidate).unwrap().status, BranchStatus::Discarded);
+    }
+
+    #[test]
+    fn failed_authority_turn_discards_preserved_candidate_and_sweeps_chance() {
+        let (mut tree, candidate, c2) = reattached_candidate();
+        finish_action(&mut tree, "authority", "model-2", ActionKind::ModelInference, ActionStatus::Failed);
+        assert!(tree.branch(&candidate).unwrap().status.is_live_candidate());
+        tree.handle_message(AgentMessage::TurnFailed { branch_id: "authority".into(), reason: "retry exhausted".into() }).unwrap();
+        tree.handle_message(AgentMessage::TurnCompleted { branch_id: "authority".into() }).unwrap();
+        assert!(tree.task_finishing());
+        let actions = tree.progress(&RuntimeCapabilities::default()).unwrap();
+        assert_eq!(tree.branch(&candidate).unwrap().status, BranchStatus::Discarded);
+        let AgentCommand::Discard { command_id, generation, .. } = actions.commands.into_iter()
+            .find(|cmd| matches!(cmd, AgentCommand::Discard { branch_id, .. } if branch_id == &candidate))
+            .unwrap()
+        else {
+            unreachable!()
+        };
+        let cleanup = tree.handle_message(AgentMessage::CommandResult {
+            command_id, branch_id: candidate.clone(), operation_id: None,
+            operation: CommandOperation::Discard, status: CommandStatus::Applied,
+            generation, reason: None,
+        }).unwrap();
+        let [AgentCommand::Cleanup { command_id, generation, .. }] = cleanup.as_slice() else {
+            panic!("expected candidate cleanup");
+        };
+        tree.handle_message(AgentMessage::CommandResult {
+            command_id: command_id.clone(), branch_id: candidate.clone(), operation_id: None,
+            operation: CommandOperation::Cleanup, status: CommandStatus::Applied,
+            generation: *generation, reason: None,
+        }).unwrap();
+        tree.take_archivable_branch(&candidate).unwrap();
+        tree.progress(&RuntimeCapabilities::default()).unwrap();
+        assert!(tree.chance(&c2).is_err());
+    }
+
+    #[test]
+    fn failed_model_discards_fresh_candidate() {
+        let (mut tree, _, c2) = reattached_candidate();
+        let fresh = start_candidate(&mut tree, &c2);
+        finish_action(&mut tree, "authority", "model-2", ActionKind::ModelInference, ActionStatus::Failed);
+        assert_eq!(tree.branch(&fresh).unwrap().status, BranchStatus::Discarded);
     }
 
     #[test]
