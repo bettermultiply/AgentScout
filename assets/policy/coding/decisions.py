@@ -223,6 +223,7 @@ def global_dispose(
             and (not isinstance(disposition, ap.Salvage) or disposition.model_output is None)
             and all(not result.files for result in disposition.results)
         ):
+            # Includes notification-only results whose synthetic IDs have no candidate action.
             kept = batch.select(candidate, disposition.results)
             if isinstance(disposition, ap.Yield):
                 disposition = ap.Yield(results=kept)

@@ -1,6 +1,6 @@
 version: 1
 language: python
-files: [decisions.py, baseline_verification.py, model_explore.py, test_ahead.py, verification.py]
+files: [decisions.py, baseline_verification.py, sandbox_trial.py, model_explore.py, test_ahead.py, verification.py]
 ignore_globs:
   - "**/__pycache__/**"
   - "**/.pytest_cache/**"
@@ -53,6 +53,26 @@ rules:
       default: allow
     match: baseline_match
     dispose: baseline_dispose
+  - name: sandbox_trial
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: full
+      function: sandbox_trial_admit
+    launch: eager
+    predict:
+      function: sandbox_trial_predict
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          Find the root cause and apply a minimal fix in this isolated sandbox. Run the relevant
+          existing tests and a minimal repro, not the full suite; do not polish new tests.
+          Then run git diff alone and stop without a prose summary.
+    extent: {function: sandbox_trial_extent, max_steps: 14}
+    effect: allow
+    match: {function: sandbox_trial_match, history: {mode: transcript_tail, max_entries: 32}}
+    dispose: sandbox_trial_dispose
   - name: model_explore
     admit:
       include: [{kind: model_inference, max_depth: 1}]
@@ -134,5 +154,5 @@ rules:
       outcome: tool_output
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        max_batch_chars: 24000
+        max_batch_chars: 16000
     dispose: verification_dispose
