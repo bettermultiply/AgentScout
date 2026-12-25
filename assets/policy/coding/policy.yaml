@@ -19,7 +19,7 @@ policy_model_grant:
 select:
   function: select
   max_active_candidates: 4
-  policy_config: {max_active_model_explore: 2}
+  policy_config: {max_active_model_explore: 1}
 rebalance: false
 
 dispose:
@@ -70,7 +70,7 @@ rules:
           existing tests and a minimal repro, not the full suite; do not polish new tests.
           Then run git diff alone and stop without a prose summary.
     extent: {function: sandbox_trial_extent, max_steps: 14}
-    effect: allow
+    effect: sandbox_trial_effect
     match: {function: sandbox_trial_match, history: {mode: transcript_tail, max_entries: 32}}
     dispose: sandbox_trial_dispose
   - name: model_explore
@@ -80,7 +80,7 @@ rules:
       action_io_scope: full
       function: model_explore_admit
       policy_config:
-        reenter_on_read_shift: true
+        reenter_on_read_shift: false
     launch: eager
     predict:
       draft:
@@ -98,8 +98,8 @@ rules:
       function: model_explore_match
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        max_batch_chars: 16000
-        max_notification_chars: 8000
+        max_batch_chars: 10000
+        max_notification_chars: 5000
     dispose:
       function: model_explore_dispose
       policy_config:

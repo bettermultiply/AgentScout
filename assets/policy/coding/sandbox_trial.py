@@ -6,7 +6,7 @@ from posixpath import normpath
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import is_scratch_write
+from ascout_policy.guards import check_workspace_effect, is_scratch_write
 from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import split_shell_commands
 from ascout_policy.verification import is_workspace_mutation, verification_entry_outcome
@@ -73,6 +73,10 @@ def sandbox_trial_extent(
                 return ap.Extent.STOP
             break
     return ap.Extent.CONTINUE
+
+
+def sandbox_trial_effect(effect: ap.EffectAction) -> ap.Effect:
+    return check_workspace_effect(effect)
 
 
 def sandbox_trial_match(
