@@ -127,7 +127,7 @@ class TestAheadSalvageTest(unittest.TestCase):
     def disposition(self, calls=(), *, action=result(), observations=(), eligible=False,
                     yielded_ids=(), finished=True, writes=(), freshness=None, authority_status='succeeded',
                     completed_actions=(), yielded=False, reuse_eligible=True, active_tools=None,
-                    candidate_status=None, candidate_calls=(), authority_result=None):
+                    candidate_status=None, candidate_calls=(), authority_result=None, workspace='/workspace'):
         candidate = ap.CandidateFacts._from_raw({
             'status': candidate_status, 'tool_calls': candidate_calls,
             'full_acceptance_eligible': eligible, 'tool_reuse_eligible': reuse_eligible,
@@ -143,7 +143,7 @@ class TestAheadSalvageTest(unittest.TestCase):
                 'completed_actions': completed_actions,
             }),
             candidate, [action] if action is not None else [],
-            ap.ActionFreshness._from_raw(freshness), '/workspace', (), observations,
+            ap.ActionFreshness._from_raw(freshness), workspace, (), observations,
         )
         return policy.dispose([ap.DisposeCandidate._from_raw({
             'branch_id': 'candidate', 'is_finished': finished,
@@ -253,7 +253,7 @@ class TestAheadSalvageTest(unittest.TestCase):
                       [bash('cargo test --doc; ' + COMMAND + '; git status')]):
             with self.subTest(calls=calls):
                 action = result(output='old warning\n' * 200 + 'test result: ok. 10 passed\n')
-                disp = self.disposition(calls, action=action, eligible=True)
+                disp = self.disposition(calls, action=action, eligible=True, reuse_eligible=False)
                 self.assertIsInstance(disp, ap.Salvage)
                 self.assertFalse(disp.reuse_tool_result)
                 note = disp.results[0].notification
@@ -294,6 +294,51 @@ class TestAheadSalvageTest(unittest.TestCase):
         self.assertIn('error[E1234]', note)
         self.assertIn('test failed', note)
         self.assertLessEqual(len(note), 3500)
+
+    def test_temporary_cache_prefix_reuses_plain_pytest(self):
+        check = 'python -m pytest tests/config -q'
+        action = result(command=check)
+        for assignment, expected in (
+            ('XDG_CACHE_HOME=/tmp/pylint-cache-new', True),
+            ('XDG_CACHE_HOME=/workspace/project-cache', False),
+            ('XDG_CACHE_HOME=/tmp/../workspace/project-cache', False),
+            ('PYTHONPATH=/tmp/project', False),
+            ('DJANGO_SETTINGS_MODULE=project.settings', False),
+        ):
+            with self.subTest(assignment=assignment):
+                disp = self.disposition([bash(f'{assignment} {check}')], action=action)
+                self.assertEqual(bool(getattr(disp, 'reuse_tool_result', None)), expected)
+                if not expected:
+                    self.assertFalse(covers_verification(f'{assignment} {check}', check))
+
+    def test_readonly_remainder_runs_on_the_correct_side(self):
+        check = 'python -m pytest tests/test_self.py -q'
+        for command, remainder, position in (
+            (f'ls tests/*.py | head -30 && {check}', 'ls tests/*.py | head -30', 'after'),
+            (f'{check} && git diff --stat', 'git diff --stat', 'before'),
+        ):
+            with self.subTest(command=command):
+                # Partial tool reuse must not promote the candidate in place of the compound call.
+                calls = [bash(f'cd /repo && {command}')]
+                disp = self.disposition(calls, action=result(command=check), eligible=True, workspace='/repo')
+                self.assertIsInstance(disp, ap.Salvage)
+                reuse, = disp.reuse_tool_result
+                self.assertEqual(reuse.arguments, {'command': f'cd /repo && {remainder}'})
+                self.assertEqual(reuse.output_position, position)
+
+    def test_remainder_rejects_failed_check_suffix_and_unsafe_commands(self):
+        check = 'python -m pytest tests/test_self.py -q'
+        for action in (result(command=check, code=1), ap.ToolRecord._from_raw(dict(
+                bash(check), action_id='source', status='succeeded',
+                result={'exit_code': 0, 'is_error': True}))):
+            disp = self.disposition([bash(f'{check} && git diff --stat')], action=action)
+            self.assertFalse(getattr(disp, 'reuse_tool_result', None))
+        for command in (f'git status && {check} && git diff --stat', f'{check} && touch report',
+                        f'git stash && {check}', f'cd other && ls && {check}',
+                        f'{check} && echo "exit=$?"', f'ls && {check} | head -1'):
+            with self.subTest(command=command):
+                disp = self.disposition([bash(command)], action=result(command=check))
+                self.assertFalse(getattr(disp, 'reuse_tool_result', None))
 
     def test_match_still_prefers_promote_and_reuse(self):
         self.assertIsInstance(self.disposition([bash(COMMAND)], eligible=True), ap.Promote)

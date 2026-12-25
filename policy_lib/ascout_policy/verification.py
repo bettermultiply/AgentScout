@@ -109,6 +109,7 @@ _HEREDOC = re.compile(
 )
 _ENVIRONMENT_NOISE = {'TMPDIR', 'PYTHONDONTWRITEBYTECODE', 'PYXIMPORT_BUILD_DIR',
                       'SPHINX_TEST_TEMPDIR', 'LC_ALL', 'PYTHONPYCACHEPREFIX', 'HOME'}
+_TEMP_CACHE_VARIABLES = {'XDG_CACHE_HOME', 'PYTHONPYCACHEPREFIX'}
 _COMMAND_CACHE = {}
 
 
@@ -138,6 +139,7 @@ class Batch:
 
 def _verification_prefix(words):
     environment = []
+    cache_variables = set()
     i = 0
     while i < len(words):
         word = words[i]
@@ -159,7 +161,15 @@ def _verification_prefix(words):
         elif word in ('command', '--'):
             continue
         elif re.match(r'^[A-Za-z_][A-Za-z0-9_]*=', word):
-            if word.partition('=')[0] not in VERIFICATION_SPEC.environment_noise:
+            key, _, value = word.partition('=')
+            if key in _TEMP_CACHE_VARIABLES:
+                if key in cache_variables:
+                    return [], ()  # The signature does not encode assignment order.
+                cache_variables.add(key)
+                if not (re.fullmatch(r'/tmp/[\w./-]+', value) and '..' not in value.split('/')
+                        and posixpath.normpath(value).startswith('/tmp/')):
+                    environment.append(word)
+            elif key not in VERIFICATION_SPEC.environment_noise:
                 environment.append(word)
         else:
             return words[i - 1:], environment
@@ -1207,6 +1217,35 @@ def covers_verification(previous: str, command: str, workspace: str | None = Non
         return False
     _, remaining = _cover_checks(candidate.checks, required.checks, workspace)
     return not remaining
+
+
+def verification_remainder(candidate, required, workspace, *, succeeded):
+    """Split an && chain around one check without changing output order."""
+    statements = top_level_statements(required) or ()
+    if len(statements) < 2 or any(before != '&&' for before, _ in statements[1:]):
+        return None
+    parts = [statement for _, statement in statements]
+    if not re.fullmatch(r'[ \t]*&&[ \t]*'.join(map(re.escape, parts)), required.strip(' \t')):
+        return None  # Do not drop shell syntax omitted by the statement parser.
+    cd = []
+    while parts and re.fullmatch(r'cd[ \t]+[\w./][\w./-]*', parts[0]):
+        cd.append(parts.pop(0))
+    source = _command(candidate)
+    if (len(parts) < 2 or not source or len(source.checks) != 1 or source.observations
+            or source.has_scratch_setup or any(t['operator'] in ('>', '<') for t in shell._shell_tokens(candidate))):
+        return None
+
+    for index in (0, len(parts) - 1):
+        if index == 0 and not succeeded:
+            continue  # A failed cached check must not execute an && suffix.
+        check = ' && '.join([*cd, parts[index]])
+        if (is_non_mutating_verification(check) and covers_verification(candidate, check, workspace)
+                and covers_verification(check, candidate, workspace)
+                and verification_output_covers(candidate, check) and verification_output_covers(check, candidate)):
+            rest = parts[1:] if index == 0 else parts[:-1]
+            if all(shell.is_readonly_action('bash', {'command': statement}) for statement in rest):
+                return ' && '.join([*cd, *rest]), 'before' if index == 0 else 'after'
+    return None
 
 
 def _without_scratch_redirect(statement, cwd, workspace):
