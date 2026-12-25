@@ -3,22 +3,48 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from posixpath import basename
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.info_match import InfoSet, _has_facts, _match_info, _merge, extract_info_set, filter_novel_readonly
+from ascout_policy.info_match import (InfoSet, _has_facts, _match_info, _merge, _readonly_info,
+                                      extract_info_set, filter_novel_readonly)
 from ascout_policy.shell_parse import entry_output
 from ascout_policy.verification import contains_verification, is_verification_command
 
 _REFERENCE_HEADER = 'Additional message for reference:'
+_METADATA = {'ls', 'pwd', 'find', 'rg_files', 'git_log', 'git_status', 'git_diff'}
+_DOC_PREFIXES = ('CHANGES', 'CHANGELOG', 'NEWS', 'README')
+
+
+def _only_metadata_or_docs(info: InfoSet, workspace: str | None) -> bool:
+    def is_doc(path: str) -> bool:
+        if workspace:
+            path = path.removeprefix(workspace.rstrip('/') + '/')
+        return (basename(path.rstrip('/')).upper().startswith(_DOC_PREFIXES)
+                or any(part in ('doc', 'docs') for part in path.rstrip('/').split('/')[:-1]))
+
+    def is_doc_search(search) -> bool:
+        return bool(search.scopes) and all(
+            is_doc(path) or basename(path.rstrip('/')) in ('doc', 'docs') for path in search.scopes
+        )
+
+    # Unknown observations may contain code; drop only fully classified actions.
+    return (info.pure_readonly and _has_facts(info)
+            and all(is_doc(path) for path in (*info.file_ranges, *info.tail_ranges))
+            and all(is_doc_search(search) for search in info.searches)
+            and all(item[0] in _METADATA for item in info.observations)
+            and all(is_doc_search(item) if kind == 'search' else kind == 'observation' and item[0] in _METADATA
+                    for kind, item, _ in info.limited))
 
 
 class ReadonlySalvageBatch:
-    """Select a subset of the original notifications in batch order."""
+    """Select and cap read-only reference notifications in batch order."""
 
-    def __init__(self, workspace: str, max_batch_chars: int = 16000):
+    def __init__(self, workspace: str, max_batch_chars: int = 16000, *, max_notification_chars: int | None = None):
         self.workspace = workspace
         self.max_batch_chars = max_batch_chars
+        self.max_notification_chars = max_notification_chars
         self.seen_notifications: set[str] = set()
         self.covered_info = InfoSet()
         self.batch_chars = 0
@@ -29,7 +55,7 @@ class ReadonlySalvageBatch:
         actions = {action.action_id: action for action in candidate.candidate_results} if results else {}
         selected = []
         for result in results:
-            text = result.notification
+            text = truncate_text(result.notification, self.max_notification_chars)
             if text in self.seen_notifications or (
                 self.batch_chars and self.batch_chars + len(text) > self.max_batch_chars
             ):
@@ -50,7 +76,9 @@ class ReadonlySalvageBatch:
                 self.covered_info.observations.update(info.observations)
                 self.covered_info.limited.update(info.limited)
                 self.covered_info.absolute_cd.update(info.absolute_cd)
-            selected.append(result)
+            selected.append(result if text == result.notification else ap.DeliveredResult(
+                id=result.id, notification=text, files=result.files,
+            ))
             self.seen_notifications.add(text)
             self.batch_chars += len(text)
         return selected
@@ -125,6 +153,7 @@ def collect_readonly_salvage(
     workspace: str | None,
     config: Mapping[str, Any] | None = None,
     policy_state: ap.PolicyState | None = None,
+    exclude_metadata_and_docs: bool = False,
 ) -> list[ap.DeliveredResult]:
     actions = [entry for entry in candidate_results if entry.tool_name]
     if not actions:
@@ -132,10 +161,13 @@ def collect_readonly_salvage(
     authority_entries = authority_observations if authority_observations is not None else history
 
     def exclude(entry: ap.ToolRecord) -> bool:
-        if entry.tool_name != 'bash':
-            return False
-        cmd = entry.arguments.get('command')
-        return is_verification_command(cmd) or contains_verification(str(cmd or ''))
+        if entry.tool_name == 'bash':
+            cmd = entry.arguments.get('command')
+            if is_verification_command(cmd) or contains_verification(str(cmd or '')):
+                return True
+        return exclude_metadata_and_docs and _only_metadata_or_docs(
+            _readonly_info(entry.tool_name, entry.arguments, workspace), workspace,
+        )
 
     readonly = filter_novel_readonly(
         actions,

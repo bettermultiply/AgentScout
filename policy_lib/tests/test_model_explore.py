@@ -41,6 +41,56 @@ class ModelExploreTest(unittest.TestCase):
         self.assertEqual(select(['model_explore'], {}), ['0', '3', '4'])
         self.assertEqual(select(['model_explore', 'model_explore'], {}), ['3', '4'])
         self.assertEqual(select([], {'max_active_model_explore': 1}), ['0', '3', '4', '5'])
+        self.assertEqual(select(['model_explore'], {'max_active_model_explore': 1}), ['3', '4', '5'])
+
+    def test_match_filters_metadata_and_docs_without_losing_source(self):
+        cases = (
+            ('pwd; ls -a; git log --oneline -5', False),
+            ('git log --oneline | head -5', False),
+            ('git status --short; git diff', False),
+            ('head -40 CHANGES.rst', False),
+            ('tail -20 docs/guide.rst; head -5 README.md', False),
+            ('rg -n verbose docs/guide.rst | head -10', False),
+            ('sed -n 480,530p astropy/nddata/mixins/ndarithmetic.py', True),
+            ('rg -n "verbose" pylint/config/utils.py', True),
+            ('git log --oneline -5; rg -n verbose pylint/config/utils.py | head -20', True),
+            ('head -40 CHANGES.rst; sed -n 480,530p astropy/nddata/mixins/ndarithmetic.py', True),
+            ('rg -n verbose docs/guide.rst pylint/config/utils.py', True),
+        )
+        config = {'max_notification_chars': 2400, 'max_batch_chars': 4000}
+        source_actions = []
+        for index, (command, expected) in enumerate(cases):
+            action = ap.ToolRecord._from_raw({
+                'action_id': str(index), 'tool_name': 'bash', 'status': 'succeeded', 'exit_code': 0,
+                'arguments': {'command': command}, 'output_text': 'source lines\n' * 400,
+            })
+            with self.subTest(command=command):
+                result = model_explore.match(
+                    ap.CandidateFacts._from_raw({}), [action], [], [],
+                    ap.ActionFreshness._from_raw(None), '/repo', config, ap.PolicyState({}),
+                ).salvageable_results
+                self.assertEqual(bool(result), expected)
+                if expected:
+                    self.assertIn(command, result[0].notification)
+                    self.assertLessEqual(len(result[0].notification), 2400)
+                    source_actions.append(action)
+        result = model_explore.match(
+            ap.CandidateFacts._from_raw({}), source_actions[:2], [], [],
+            ap.ActionFreshness._from_raw(None), '/repo', config, ap.PolicyState({}),
+        ).salvageable_results
+        self.assertEqual(len(result), 1)
+        self.assertLessEqual(sum(len(item.notification) for item in result), 4000)
+
+    def test_dispose_caps_notification_and_batch(self):
+        candidates = [candidate('first', 1, 'a' * 5000), candidate('overflow', 21, 'b' * 2000),
+                      candidate('fits', 41, 'c' * 1600)]
+        config = {'max_notification_chars': 2400, 'max_batch_chars': 4000}
+        for dispose in (model_explore.dispose, decisions.global_dispose):
+            with self.subTest(dispose=dispose.__module__):
+                result = dispose(candidates, '/repo', config).by_branch
+                self.assertLessEqual(len(result['first'].results[0].notification), 2400)
+                self.assertEqual(result['overflow'], ap.Discard())
+                self.assertEqual(result['fits'].results[0].notification, 'c' * 1600)
 
     def test_admit_sleeps_until_authority_explores_new_code(self):
         history = []

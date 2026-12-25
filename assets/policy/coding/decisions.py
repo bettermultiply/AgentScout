@@ -207,7 +207,8 @@ def global_dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
     promoted_chances: set[str] = set()
-    batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
+    batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000),
+                                 max_notification_chars=policy_config.get('max_notification_chars'))
     dispositions: dict[str, ap.Disposition] = {}
     for candidate in candidates:
         disposition = candidate.local_disposition or ap.Discard()
