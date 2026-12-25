@@ -4,6 +4,8 @@ pub(crate) mod evidence;
 mod actions;
 mod candidates;
 mod chances;
+#[cfg(test)]
+mod cleanup_tests;
 mod commands;
 pub(crate) mod conflict;
 mod messages;
@@ -346,6 +348,8 @@ pub struct BranchRecord {
     pub(crate) cleanup_state: CleanupState,
     #[serde(default)]
     pub(crate) execution_state: BranchExecutionState,
+    #[serde(skip)]
+    pub(crate) cleanup_attempts: u8,
     #[serde(skip)]
     pub(crate) active_actions: BTreeMap<String, ActionRecord>,
     #[serde(skip)]

@@ -1611,6 +1611,9 @@ impl BaseRuntime {
             return Err(BackendError::new("unknown Environment"));
         }
         let (admission, _operation) = self.control([id], Control::Cancel)?;
+        if self.participants_for(id).is_none() && !self.is_lazy(id) {
+            return Ok(admission.complete_cancellation(id));
+        }
         if !self.is_lazy(id) {
             self.cancel_tool_writers(context)?;
         }

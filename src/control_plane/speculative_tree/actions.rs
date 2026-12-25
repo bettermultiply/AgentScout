@@ -2549,7 +2549,43 @@ impl SpeculativeTree {
         } else {
             self.progress_acceptance(&mut actions)?;
         }
+        if self.task_finishing() && !self.authority_running() && !self.acceptance_busy() {
+            let candidates = self.pending_candidates();
+            for candidate in candidates {
+                if self.branches.get(&candidate).is_some_and(|branch| branch.is_pending_candidate()) {
+                    self.discard_candidate_and_release(
+                        &candidate,
+                        DiscardedReason::Failed,
+                        "Task completed before candidate was accepted",
+                        &mut actions,
+                    )?;
+                }
+            }
+        }
         self.sweep_chances(&mut actions)?;
+        let cleanup_ids: Vec<_> = self.branches.values()
+            .filter(|branch| branch.status.is_discarded())
+            .filter_map(|branch| {
+                let command_pending = self.pending_commands.values().any(|command| {
+                    command.branch_id == branch.branch_id
+                        && matches!(command.operation, CommandOperation::Discard | CommandOperation::Cleanup)
+                });
+                if command_pending { return None; }
+                match branch.cleanup_state {
+                    CleanupState::Pending if branch.execution_state.agent != AgentExecutionState::Released => Some((branch.branch_id.clone(), false)),
+                    CleanupState::Failed if branch.cleanup_attempts < 2 => Some((branch.branch_id.clone(), true)),
+                    _ => None,
+                }
+            }).collect();
+        for (id, retry) in cleanup_ids {
+            if retry { self.branch_mut(&id)?.cleanup_attempts += 1; }
+            if self.branch(&id)?.execution_state.agent == AgentExecutionState::Released {
+                self.change_cleanup_state(&id, CleanupState::Pending, "Retrying Agent cleanup")?;
+            } else {
+                actions.commands.push(self.begin_cleanup(&id)?);
+            }
+        }
+
         if !self.is_stopping() {
             self.progress_deferred_admits(&mut actions)?;
             self.progress_chances(&mut actions)?;

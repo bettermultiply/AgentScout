@@ -231,7 +231,9 @@ impl SpeculativeTree {
     }
 
     pub fn cleanup_pending(&self) -> io::Result<bool> {
-        if self.branches.values().any(|branch| branch.cleanup_state == CleanupState::Failed) {
+        if self.branches.values().any(|branch| {
+            branch.role == BranchRole::Authority && branch.cleanup_state == CleanupState::Failed
+        }) {
             return Err(io::Error::other("Agent cleanup failed"));
         }
         Ok(self

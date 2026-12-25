@@ -96,20 +96,53 @@ impl Coordination {
         if state.closed {
             return Err("Runtime is shutting down");
         }
-        if environments.iter().any(|id| {
+        let wait_for_gate = |state: &State| {
+            environments.iter().any(|id| {
+                state.environments.get(*id).is_some_and(|env| {
+                    env.cancelling || env.control.is_some_and(|held| {
+                        control == Control::Cleanup || held != Control::Materialize
+                    })
+                })
+            })
+        };
+        if matches!(control, Control::Cleanup | Control::Cancel) {
+            for id in &environments {
+                if let Some(env) = state.environments.get(*id) {
+                    for cancel in env.actions.values() {
+                        cancel.cancel();
+                    }
+                }
+            }
+            while !state.closed && wait_for_gate(&state) {
+                state = self.drained.wait(state).unwrap();
+                if state.closed {
+                    return Err("Runtime is shutting down");
+                }
+                for id in &environments {
+                    if let Some(env) = state.environments.get(*id) {
+                        for cancel in env.actions.values() {
+                            cancel.cancel();
+                        }
+                    }
+                }
+            }
+        } else if environments.iter().any(|id| {
             state.environments.get(*id).is_some_and(|env| {
                 env.cancelling
-                    || env.control.is_some_and(|held| !(held == Control::Materialize && control == Control::Cancel))
+                    || env.control.is_some_and(|held| {
+                        !(held == Control::Materialize && control == Control::Cancel)
+                    })
                     || (env.cancellation_pending && control == Control::Drain)
             })
         }) {
             return Err("environment execution is already gated");
         }
+        if state.closed {
+            return Err("Runtime is shutting down");
+        }
         for id in &environments {
             let env = state.environments.entry((*id).to_owned()).or_default();
             if control == Control::Cancel {
-                // A resident writer can hold materialization in its drain step.
-                // Keep that gate intact while cancellation stops the writer.
                 env.cancelling = true;
                 if !env.cancellation_pending {
                     env.generation += 1;
@@ -125,21 +158,11 @@ impl Coordination {
             }
         }
         if control != Control::Exclusive {
-            drop(
-                self.drained
-                    .wait_while(state, |state| {
-                        environments
-                            .iter()
-                            .any(|id| !state.environments[*id].actions.is_empty())
-                    })
-                    .unwrap(),
-            );
+            drop(self.drained.wait_while(state, |state| {
+                environments.iter().any(|id| !state.environments[*id].actions.is_empty())
+            }).unwrap());
         }
-        Ok(ControlAdmission {
-            coordination: self,
-            environments,
-            control,
-        })
+        Ok(ControlAdmission { coordination: self, environments, control })
     }
 
     pub(super) fn close(&self) {
@@ -150,6 +173,7 @@ impl Coordination {
                 cancel.cancel();
             }
         }
+        self.drained.notify_all();
     }
 }
 
@@ -198,5 +222,69 @@ impl Drop for ControlAdmission<'_> {
             }
             state.release_idle(id);
         }
+        self.coordination.drained.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    fn waits_for_cancelling_action(control: Control) {
+        let coordination = Arc::new(Coordination::default());
+        let cancel = CancelHandle::default();
+        let action = coordination.enter("env", None, &cancel).unwrap();
+        std::thread::scope(|scope| {
+            let coordination = &coordination;
+            let first = scope.spawn(move || {
+                let admission = coordination.control(["env"], Control::Cancel).unwrap();
+                admission.complete_cancellation("env");
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !cancel.is_cancelled() && Instant::now() < deadline {
+                std::thread::yield_now();
+            }
+            let first_cancelled = cancel.is_cancelled();
+            // Simulate an action resetting its handle without having drained yet.
+            cancel.reset();
+            let (done, result) = mpsc::channel();
+            scope.spawn(move || {
+                let outcome = coordination.control(["env"], control).map(|admission| {
+                    if control == Control::Cancel {
+                        admission.complete_cancellation("env");
+                    }
+                });
+                done.send(outcome).unwrap();
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let early = loop {
+                if let Ok(outcome) = result.try_recv() {
+                    break Some(outcome);
+                }
+                if cancel.is_cancelled() || Instant::now() >= deadline {
+                    break None;
+                }
+                std::thread::yield_now();
+            };
+            let second_cancelled = cancel.is_cancelled();
+            drop(action);
+            first.join().unwrap();
+            assert!(first_cancelled);
+            assert_eq!(early, None, "second control returned before the action drained");
+            assert!(second_cancelled, "second control did not cancel the active action");
+            assert_eq!(result.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+        });
+    }
+
+    #[test]
+    fn cleanup_waits_for_cancel_gate() {
+        waits_for_cancelling_action(Control::Cleanup);
+    }
+
+    #[test]
+    fn cancel_waits_for_cancel_gate() {
+        waits_for_cancelling_action(Control::Cancel);
     }
 }
