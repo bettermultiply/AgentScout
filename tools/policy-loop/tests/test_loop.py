@@ -3,6 +3,7 @@ from io import StringIO
 import json
 from pathlib import Path
 from types import SimpleNamespace
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -33,12 +34,18 @@ class PolicyLoopTest(unittest.TestCase):
             instance = root/'bench/example'
             out = root/'out'
             workspace = out/'workspace'
-            workspace.mkdir(parents=True)
-            (workspace/'tracked.so').write_text('checked out')
-            for path in ('nested/generated.so', 'tracked.so'):
-                source = instance/'repo'/path
-                source.parent.mkdir(parents=True, exist_ok=True)
-                source.write_bytes(b'generated')
+            source = instance/'repo'
+            source.mkdir(parents=True)
+            git = ['git', '-C', str(source)]
+            subprocess.run([*git, 'init', '--quiet', '--template='], check=True)
+            (source/'tracked.so').write_text('checked out')
+            subprocess.run([*git, 'add', '--force', 'tracked.so'], check=True)
+            subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                            'commit', '--quiet', '-m', 'base'], check=True)
+            base = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+            (source/'tracked.so').write_bytes(b'dirty')
+            (source/'nested').mkdir()
+            (source/'nested/generated.so').write_bytes(b'generated')
             (instance/'problem_statement.txt').write_text('Mock issue.')
             policy = root/'assets/policy/coding/policy.yaml'
             policy.parent.mkdir(parents=True)
@@ -46,18 +53,22 @@ class PolicyLoopTest(unittest.TestCase):
             args = SimpleNamespace(instance=instance.name, home=root/'home', spec_model='mock',
                                    policy_dir=None, pi_agent_dir=None, skip_acceptance=True)
             meta = instance/'public.json'
-            with patch.multiple(run_live, BENCH=instance.parent, ROOT=root, MAIN_REPO=root/'main'), \
-                    patch.object(run_live.subprocess, 'run'):
-                corpus.dump(meta, dict(base_commit='mock', test_generated_files=['nested/generated.so', 'tracked.so']))
+            with patch.multiple(run_live, BENCH=instance.parent, ROOT=root, MAIN_REPO=root/'main'):
+                corpus.dump(meta, dict(base_commit=base, test_generated_files=['nested/generated.so', 'tracked.so']))
                 run_live.prepare(args, out)
                 self.assertEqual((workspace/'nested/generated.so').read_bytes(), b'generated')
                 self.assertEqual((workspace/'tracked.so').read_text(), 'checked out')
-                (workspace/'outside').symlink_to(root, target_is_directory=True)
-                for path in ('../escape.so', 'outside/escape.so'):
+                (source/'outside').symlink_to(root, target_is_directory=True)
+                # Track the symlink so that cleaning the checkout does not remove it.
+                subprocess.run([*git, 'add', 'outside'], check=True)
+                subprocess.run([*git, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                                'commit', '--quiet', '-m', 'symlink'], check=True)
+                base = subprocess.check_output([*git, 'rev-parse', 'HEAD'], text=True).strip()
+                for i, path in enumerate(('../escape.so', 'outside/escape.so')):
                     with self.subTest(path=path):
-                        corpus.dump(meta, dict(base_commit='mock', test_generated_files=[path]))
+                        corpus.dump(meta, dict(base_commit=base, test_generated_files=[path]))
                         with self.assertRaisesRegex(ValueError, 'escapes workspace checkout'):
-                            run_live.prepare(args, out)
+                            run_live.prepare(args, root/f'escape-{i}')
 
     def test_skip_acceptance_writes_unscored_metrics_without_invoking_tests(self):
         with tempfile.TemporaryDirectory() as temp:

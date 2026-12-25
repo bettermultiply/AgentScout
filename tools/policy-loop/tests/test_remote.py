@@ -11,9 +11,44 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import remote_runner as remote
+from run_live import prepare_workspace
 
 
 class RemoteRunnerTest(unittest.TestCase):
+    def test_live_workspace_preserves_ancestor_history_and_tags_without_remotes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root/'source'
+            workspace = root/'workspace'
+            source.mkdir()
+
+            def git(repo, *args):
+                return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+
+            git(source, 'init', '--quiet', '--template=')
+            git(source, 'config', 'user.name', 'Test')
+            git(source, 'config', 'user.email', 'test@example.invalid')
+            (source/'.gitignore').write_text('generated\n')
+            git(source, 'add', '.gitignore')
+            git(source, 'commit', '--quiet', '-m', 'ancestor')
+            git(source, 'tag', '-a', 'historical', '-m', 'historical')
+            git(source, 'commit', '--quiet', '--allow-empty', '-m', 'base')
+            base = git(source, 'rev-parse', 'HEAD')
+            git(source, 'remote', 'add', 'origin', source.as_uri())
+            (source/'generated').write_text('fixture')
+            (source/'untracked').touch()
+            (source/'.gitignore').write_text('dirty checkout')
+
+            prepare_workspace(source, workspace, dict(base_commit=base, test_generated_files=['generated']))
+
+            self.assertEqual(git(workspace, 'rev-parse', 'HEAD'), base)
+            self.assertEqual(git(workspace, 'rev-list', '--count', 'HEAD'), '2')
+            git(workspace, 'merge-base', '--is-ancestor', 'historical', 'HEAD')
+            self.assertEqual(git(workspace, 'remote'), '')
+            self.assertEqual(git(workspace, 'status', '--porcelain'), '')
+            self.assertEqual((workspace/'generated').read_text(), 'fixture')
+            self.assertEqual(git(source, 'remote'), 'origin')
+
     def test_snapshot_excludes_worktree_git_file_and_generated_dirs(self):
         patterns = (remote.corpus.ROOT/'.overstandignore').read_text().splitlines()
         self.assertIn('.git', patterns)  # In a linked worktree .git is a file, not a directory.

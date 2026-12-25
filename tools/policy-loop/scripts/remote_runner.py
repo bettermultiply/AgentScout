@@ -380,17 +380,31 @@ def guest_live(folder):
     subprocess.run(['mount', '-o', 'remount,bind,ro', CREDENTIAL_DIR], check=True)
     folder.chmod(0o755)
     if spec['smoke']:
+        from run_live import prepare_workspace
+
         if (credentials/'auth.json').read_text() != '{}':
             raise ValueError('smoke expected synthetic credentials')
         out.mkdir()
         os.chown(out, uid, gid)
+        instance = BENCH/spec['instance']
+        meta = corpus.load(instance/'public.json')
+        workspace = out/'workspace'
+        prepare_workspace(instance/'repo', workspace, meta)
+        git = ['git', '-C', str(workspace)]
+        commits = int(subprocess.check_output([*git, 'rev-list', '--count', 'HEAD']))
+        if commits <= 100 or subprocess.check_output([*git, 'remote']).strip():
+            raise RuntimeError('smoke workspace must retain its history and have no remotes')
+        if spec['instance'] == 'astropy__astropy-14995':
+            subprocess.run([*git, 'merge-base', '--is-ancestor', 'v5.2.dev', 'HEAD'], check=True)
+            subprocess.run([*git, 'show', 'v5.2.dev:astropy/nddata/mixins/ndarithmetic.py'],
+                           check=True, stdout=subprocess.DEVNULL)
         run = folder/spec['label']
         (run/'policy_evidence').mkdir(parents=True)
         (run/'events.jsonl').write_text('{"message":"remote_smoke_no_model"}\n')
         (run/'policy_evidence/records.jsonl').write_text('{}\n')
         metric_path = out/'metrics.json'
         corpus.dump(metric_path, dict(instance=spec['instance'], run_id=run.name,
-                    run_dir=str(run), smoke_no_model=True, acceptance_exit=None))
+                    run_dir=str(run), smoke_no_model=True, workspace_commits=commits, acceptance_exit=None))
         os.chown(metric_path, uid, gid)
         return 0
     home = work/'home'

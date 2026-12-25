@@ -77,23 +77,30 @@ def task_status(path):
     return None
 
 
-def prepare(args, out):
-    instance = BENCH / args.instance
-    config = instance / ('public.json' if args.skip_acceptance else 'meta.json')
-    meta = json.loads(config.read_text())
+def prepare_workspace(source, workspace, meta):
     base = meta['base_commit']
-    workspace = out / 'workspace'
-    subprocess.run(['git', 'init', '--quiet', '--template=', str(workspace)], check=True)
-    subprocess.run(['git', 'fetch', '--quiet', '--depth=1', '--no-tags', '--no-write-fetch-head',
-                    (instance / 'repo').as_uri(), base], cwd=workspace, check=True)
-    subprocess.run(['git', 'checkout', '--quiet', '--detach', base], cwd=workspace, check=True)
+    shutil.copytree(source, workspace, symlinks=True)
+    remotes = subprocess.check_output(['git', 'remote'], cwd=workspace, text=True).splitlines()
+    for remote in remotes:
+        subprocess.run(['git', 'remote', 'remove', remote], cwd=workspace, check=True)
+    subprocess.run(['git', 'checkout', '--quiet', '--force', '--detach', base], cwd=workspace, check=True)
+    subprocess.run(['git', 'clean', '-fdx'], cwd=workspace, check=True, stdout=subprocess.DEVNULL)
     for path in meta.get('test_generated_files', []):
         dest = workspace / path
         if not dest.resolve().is_relative_to(workspace):
             raise ValueError(f'Generated path escapes workspace checkout: {path}')
         if not dest.exists():
             dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(instance / 'repo' / path, dest)
+            shutil.copy2(source / path, dest)
+
+
+def prepare(args, out):
+    instance = BENCH / args.instance
+    config = instance / ('public.json' if args.skip_acceptance else 'meta.json')
+    meta = json.loads(config.read_text())
+    base = meta['base_commit']
+    workspace = out / 'workspace'
+    prepare_workspace(instance / 'repo', workspace, meta)
 
     policy_dir = out / 'policy-staged'
     shutil.copytree(ROOT / 'assets/policy', policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
