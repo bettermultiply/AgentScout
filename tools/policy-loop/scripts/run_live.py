@@ -74,6 +74,13 @@ def task_status(path):
             if (message in ('materialization_failed', 'turn_failed', 'task_failed')
                     and event.get('branch_id') in (None, 'authority')):
                 return 'failed'
+            if message == 'observation':
+                observation = event.get('observation') or {}
+                if (observation.get('event') == 'run_status' and observation.get('error')
+                        and observation.get('running') is False
+                        and (observation.get('connected') is False
+                             or observation.get('notice') in ('Stopped', 'Task ended'))):
+                    return 'failed'
     return None
 
 

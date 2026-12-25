@@ -28,6 +28,24 @@ class PolicyLoopTest(unittest.TestCase):
             code = loop.main()
         return code, json.loads(stdout.getvalue())
 
+    def test_task_status_detects_terminal_run_status_errors(self):
+        stopped = dict(event='run_status', running=False, connected=False, notice='Stopped',
+                       error='Agent execution/shutdown: Agent cleanup failed')
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp)/'events.jsonl'
+            for observation, expected in (
+                (stopped, 'failed'),
+                (dict(stopped, connected=True, notice='Task ended'), 'failed'),
+                (dict(stopped, notice=None), 'failed'),
+                (dict(stopped, running=True), None),
+                (dict(stopped, running=None), None),
+                (dict(stopped, connected=True, notice='Ready'), None),
+                (dict(stopped, error=None), None),
+            ):
+                with self.subTest(observation=observation):
+                    path.write_text(json.dumps(dict(message='observation', observation=observation))+'\n')
+                    self.assertEqual(run_live.task_status(path), expected)
+
     def test_live_prepare_restores_generated_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp).resolve()
