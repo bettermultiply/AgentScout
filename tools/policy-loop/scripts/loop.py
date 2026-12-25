@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Operate the offline policy iteration loop; never launch a live run."""
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import yaml
+import board
+import corpus
+import verify
+
+
+def parser():
+    p = argparse.ArgumentParser(description=__doc__)
+    commands = p.add_subparsers(dest='command', required=True)
+    status = commands.add_parser('status', help='show the cursor or resume after outer review')
+    status.add_argument('--resume', action='store_true')
+    status.add_argument('--new-cycle', action='store_true', help='resume after handoff')
+    ingest = commands.add_parser('ingest', help='index existing recordings without changing them')
+    ingest.add_argument('--bench-runs', type=Path, default=corpus.BENCH)
+    ingest.add_argument('--experiments', type=Path, default=corpus.EXPERIMENT)
+    ingest.add_argument('--history-runs', type=Path, default=corpus.HISTORY)
+    debt = commands.add_parser('ledger', help='check patch debt')
+    debt.add_argument('--for-pr', action='store_true')
+    check = commands.add_parser('verify', help='replay a pair of revisions on local recordings')
+    check.add_argument('--base-rev', default='HEAD')
+    check.add_argument('--candidate-rev', default='WORKTREE')
+    check.add_argument('--ascout-bin', type=Path, default=corpus.ROOT/'target/release/ascout-control-plane')
+    check.add_argument('--jobs', type=int, default=4)
+    check.add_argument('--round', action='store_true', help='apply an unfiltered verification result to the current round')
+    for name in ('instance','model','spec-model','tag','run-id'):
+        check.add_argument(f'--{name}', action='append', default=[], help='repeat to accept alternate values')
+    review = commands.add_parser('board', help='generate all five review boards')
+    review.add_argument('--main-policy-version', help='recorded coding policy version for the previous main comparison')
+    init = commands.add_parser('init-round', help='create the next proposal template')
+    init.add_argument('--direction', required=True)
+    init.add_argument('--agent')
+    stop = commands.add_parser('record-stop', help='record the first-pass decision or finish a live round')
+    stop.add_argument('decision', choices=('continue','early_stop'))
+    stop.add_argument('--reason', required=True)
+    stop.add_argument('--run-id', action='append', default=[], help='repeat for all recorded live runs')
+    stop.add_argument('--finish', action='store_true', help='close the live stage after a continue decision')
+    stop.add_argument('--expected-gain', choices=('yes','no'), help='required when closing the live stage')
+    return p
+
+
+def timestamp():
+    return datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
+
+
+def main():
+    p = parser()
+    a = p.parse_args()
+    state = corpus.STATE
+    cmd = a.command
+    try:
+        standards = yaml.safe_load((corpus.HERE/'standards/v1.yaml').read_text())
+        outer = standards['outer_review']
+        c = board.cursor(state)
+        folder = board.round_dir(state, c)
+        code = 0
+        if cmd == 'status':
+            result = board.advance(state,'resume',new_cycle=a.new_cycle,outer=outer) if a.resume or a.new_cycle else c
+        elif cmd == 'init-round':
+            result = board.advance(state,'init',direction=a.direction,agent=a.agent,outer=outer)
+        elif cmd == 'ingest':
+            result = corpus.ingest(a.bench_runs, a.experiments, a.history_runs, state)
+            if c['stage'] == 'ingest':
+                actual = corpus.load(folder/'actual.json')
+                ids = set(actual['run_ids'])
+                runs = [r for r in corpus.load(state/'corpus.json')['runs'] if r['run_id'] in ids]
+                if {r['run_id'] for r in runs} != ids:
+                    raise ValueError('some round recordings are not indexed; ingest again with the correct paths')
+                metrics = {}
+                for key in ('wall_seconds','cost','notification_chars','candidate_starts'):
+                    values = [r.get(key) for r in runs]
+                    if all(x is not None for x in values):
+                        metrics[key] = sum(values)
+                if all(r.get('outcomes') is not None for r in runs):
+                    metrics['positive_hits'] = sum(sum(r['outcomes'][k] for k in ('Promote','Salvage','Reuse')) for r in runs)
+                if any('timing' not in r for r in runs):
+                    raise ValueError('some round recordings could not be indexed successfully')
+                actual['metrics'] = metrics
+                corpus.dump(folder/'actual.json', actual)
+                result['reviews'] = str(board.render(state, standards, board.patch_debt(standards)))
+                result['cursor'] = board.advance(state,'ingested',outer=outer)
+        elif cmd == 'ledger':
+            result = board.patch_debt(standards, a.for_pr)
+            code = int(result['verdict'] != 'PASS')
+        elif cmd == 'verify':
+            if a.round:
+                if c['stage'] != 'verify' or any((a.instance, a.model, a.spec_model, a.tag, a.run_id)):
+                    raise ValueError('--round requires the verify stage and an unfiltered scan')
+                draft = board.proposal(folder)
+                predictions = [v for b in draft['predictions'].values() if b for v in b.values()]
+                if not draft['objective'] or draft['kind'] not in board.KINDS or not any(type(v) in (float,int) for v in predictions):
+                    raise ValueError('complete the proposal objective, kind and a numeric prediction first')
+            code, result = verify.verify(a, state, standards)
+            target = folder/f'verify-{timestamp()}.json' if a.round else state/'verification'/f'{timestamp()}.json'
+            result['report_path'] = str(target)
+            corpus.dump(target, result)
+            if a.round:
+                board.advance(state, ('pass','fail','incomplete')[code], outer=outer)
+        elif cmd == 'board':
+            result = {'reviews': str(board.render(state,standards,board.patch_debt(standards),a.main_policy_version))}
+        elif cmd == 'record-stop':
+            if c['stage'] != 'run':
+                raise ValueError('record-stop requires the run stage')
+            first = corpus.load(folder/'first-pass.json')
+            if first and (a.decision != first['decision'] or not a.finish):
+                raise ValueError('first-pass decision already recorded; use --finish with the same decision')
+            finish = a.finish or a.decision == 'early_stop'
+            ids = sorted(set(a.run_id) | set((first or {}).get('run_ids', [])))
+            if not ids or (finish and a.expected_gain is None):
+                raise ValueError('provide run IDs and, when finishing, --expected-gain yes|no')
+            result = dict(decision=a.decision, reason=a.reason, run_ids=ids)
+            if not first:
+                corpus.dump(folder/'first-pass.json', result)
+            if finish:
+                corpus.dump(folder/'actual.json', dict(result, expected_gain=a.expected_gain == 'yes'))
+                result['cursor'] = board.advance(state,'finish',expected_gain=a.expected_gain == 'yes',outer=outer)
+    except (OSError, ValueError, RuntimeError, TypeError, KeyError, subprocess.SubprocessError, yaml.YAMLError) as exc:
+        result, code = dict(error=str(exc), exit_code=2), 2
+    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,7 @@
+version: 1
+shared_antipatterns:
+  - lesson: Do not repeatedly inject an unchanged read-only result into later authority rounds.
+    precondition: The authority already received the result and no new evidence changes it.
+    unblock_when: The new result adds relevant information or the earlier delivery is known to be absent from context.
+task_conditional: []
+model_conditional: []

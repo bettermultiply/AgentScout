@@ -1,0 +1,270 @@
+"""Index recordings in place; neither copying nor updating the original files."""
+from collections import Counter, defaultdict
+from pathlib import Path
+import json
+import re
+import tempfile
+
+HERE = Path(__file__).resolve().parents[1]
+ROOT = HERE.parents[1]
+STATE = HERE / '.state'
+BENCH = Path('/var/tmp/ascout-bench-home/.local/share/ascout/runs')
+EXPERIMENT = Path('/var/tmp/ascout-iter-20261223')
+HISTORY = Path.home() / '.local/share/ascout/runs'
+OUTCOMES = ('Promote', 'Salvage', 'Yield', 'Discard', 'Reuse')
+
+
+def load(path, default=None):
+    return json.loads(path.read_text()) if path.is_file() else default
+
+
+def jsonl(path):
+    if path.is_file():
+        with path.open() as f:
+            for line in f:
+                if line.strip():
+                    yield json.loads(line)
+
+
+def intent(value):
+    return next(iter(value), None) if isinstance(value, dict) else value
+
+
+def dump(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+        try:
+            json.dump(value, f, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False)
+            f.write('\n')
+            f.close()
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+
+
+def settled_metrics(answers):
+    """Count final deliveries, not intermediate offers or repeated match probes."""
+    counts = Counter(dict.fromkeys(OUTCOMES, 0))
+    batches = []
+    for kind, rows in answers:
+        if kind != 'final_disposition':
+            continue
+        batch = 0
+        for row in rows:
+            value = row['intent']
+            op = intent(value)
+            if op in OUTCOMES:
+                counts[op] += 1
+            data = (value.get(op) or {}) if isinstance(value, dict) else {}
+            counts['Reuse'] += len(data.get('reuse') or [])
+            batch += len(data.get('notification') or '')
+            batch += sum(len(r.get('notification') or '') for r in data.get('results') or [])
+        batches.append(batch)
+    return counts, batches
+
+
+def events(run):
+    models, tags, forks = Counter(), {}, {}
+    status = startup_failure = workspace = driver = None
+    authority = 'authority'
+    started = ended = edit = context = None
+    usage_count = cost = 0
+    context_notification_batches = []
+    starts, actions, candidates = {}, defaultdict(list), set()
+    success = False
+    for e in jsonl(run / 'events.jsonl'):
+        o = e.get('observation', {})
+        msg = e.get('message')
+        branch = e.get('branch_id') or o.get('branch_id')
+        if o.get('event') == 'authority_changed' and branch:
+            authority = branch
+        if o.get('event') == 'branch_created':
+            forks[branch] = (o.get('parent_branch_id'), o.get('speculation_started_at_ms'))
+        if msg == 'branch_started' and branch != 'authority':
+            candidates.add(branch)
+        if msg == 'run_metadata':
+            workspace, driver = e.get('workspace_path'), e.get('driver')
+        at = e.get('t_ms')
+        key = branch, e.get('action_id')
+        kind = e.get('action_kind')
+        if msg == 'action_started' and branch == authority and kind in ('model_inference', 'tool_execution'):
+            if kind == 'model_inference' and (model := (e.get('arguments') or {}).get('model')):
+                models[model] += 1
+            starts[key] = (at, e)
+        if msg == 'action_finished' and key in starts:
+            begin, start = starts.pop(key)
+            actions[kind].append((begin, at))
+            if kind == 'model_inference':
+                success |= e.get('status') == 'succeeded'
+            if kind == 'tool_execution' and edit is None and at is not None:
+                writes = ((e.get('evidence') or {}).get('action_writes') or {}).get('paths') or []
+                path = (start.get('arguments') or {}).get('path')
+                if start.get('name') in ('edit', 'write') and e.get('status') == 'succeeded' and path:
+                    writes = [*writes, path]
+                if workspace and any(
+                    not Path(p).is_absolute() or Path(p).is_relative_to(workspace) for p in writes
+                ):
+                    edit = at
+        if msg == 'task_started':
+            started = at
+        if msg == 'task_completed' or (msg in ('task_failed', 'turn_failed') and branch in (None, authority)):
+            status, ended = e.get('status') or msg, at
+        if msg == 'model_request' and (e.get('authority') or branch == authority) and not e.get('synthetic'):
+            if isinstance(e.get('messages'), list):
+                context = max(context or 0, len(json.dumps(e['messages'], ensure_ascii=False, separators=(',', ':'))))
+            if isinstance(e.get('assets'), list):
+                context_notification_batches.append(sum((a.get('context_chars') or 0) for a in e['assets']
+                    if a.get('channel') in ('notification', 'native_message')))
+        if msg in ('usage', 'policy_model_usage') and not e.get('synthetic'):
+            n = ((e.get('usage') or {}).get('cost') or {}).get('total')
+            if n is not None:
+                cost += n
+                usage_count += 1
+        if o.get('event') == 'run_status' or msg in ('action_finished', 'task_failed', 'turn_failed', 'error', 'policy_error'):
+            data = {k: raw[k] for raw in (e, o) for k in ('error', 'reason', 'status', 'code', 'detail') if k in raw}
+            if e.get('status') != 'succeeded' and isinstance(e.get('result'), dict):
+                data.update({k: e['result'][k] for k in ('error', 'errorMessage', 'stopReason') if k in e['result']})
+            text = json.dumps(data).lower()
+            timed_out = 'timeout' in text or 'timed out' in text
+            ref = {'branch_id': branch, 'event_id': e.get('action_id') or o.get('sequence')}
+            if (kind == 'model_inference' and branch == authority) or o.get('event') == 'run_status':
+                if not success and (match := re.search(r'\b(402|503)\b', text)):
+                    startup_failure = match[1]
+                if timed_out and (branch == authority or 'authority' in text):
+                    tags.setdefault('authority_model_timeout', ref)
+            if 'admit' in text and timed_out:
+                tags.setdefault('admit_timeout', ref)
+
+    timing = {}
+    for label, kind in [('model', 'model_inference'), ('tool', 'tool_execution')]:
+        ranges = [(a, b) for a, b in actions[kind] if a is not None and b is not None and b >= a]
+        timing[f'authority_{label}_count'] = len(actions[kind]) + sum(e['action_kind'] == kind for _, e in starts.values())
+        timing[f'authority_{label}_seconds'] = sum(b-a for a,b in ranges)/1000
+        timing[f'before_edit_{label}_seconds'] = sum(max(0, min(b, edit)-a) for a,b in ranges)/1000 if edit is not None else None
+        timing[f'after_edit_{label}_seconds'] = sum(max(0, b-max(a, edit)) for a,b in ranges)/1000 if edit is not None else None
+    timing['before_edit_wall_seconds'] = (edit-started)/1000 if started is not None and edit is not None else None
+    timing['after_edit_wall_seconds'] = (ended-edit)/1000 if ended is not None and edit is not None else None
+    return dict(model=models.most_common(1)[0][0] if models else None, status=status or 'no_terminal_event',
+                workspace=workspace, driver=driver, startup_failure=startup_failure, cost=cost if usage_count else None,
+                wall_seconds=(ended-started)/1000 if None not in (started, ended) else None, tags=tags, forks=forks,
+                candidate_starts=len(candidates), max_context_chars=context, timing=timing,
+                context_notification_chars=sum(context_notification_batches) if context_notification_batches else None,
+                context_notification_peak_chars=max(context_notification_batches, default=None))
+
+
+def snippets(records, ev):
+    tags = dict(ev['tags'])
+    deferred = {}
+    for r in records:
+        s, status = r.get('settlement', {}), r.get('status', r)
+        req = s.get('request', {})
+        answer = dict(status.get('answers', []))
+        ref = {'record_id': r.get('record_id'), 'branch_id': req.get('branch_id') or s.get('branch')}
+        cmd = req.get('arguments', {}).get('command')
+        if isinstance(cmd, str) and re.search(r'\bpytest\b', cmd) and re.search(r'&&|\|\||[;\n]', cmd):
+            tags.setdefault('compound_pytest', ref)
+        outcome = answer.get('outcome')
+        if intent(outcome) == 'AdmitDeferred':
+            deferred[(req.get('branch_id'), r.get('at_ms'))] = outcome['AdmitDeferred']['rule_name']
+            tags.setdefault('deferred_fork_admit', ref)
+        for row in answer.get('final_disposition', []):
+            branch = row['branch_id']
+            rule = next((c.get('rule') for c in s.get('candidates', []) if c['branch'] == branch), None)
+            op = intent(row['intent'])
+            rep = {**ref, 'branch_id': branch}
+            if op == 'Discard' and rule == 'test_ahead':
+                tags.setdefault('test_ahead_discard', rep)
+            if op == 'Yield' and rule in ('model_explore', 'readonly_handoff'):
+                tags.setdefault('readonly_yield', rep)
+            # Confirm a recorded deferred fork rather than infer from generic admission.
+            if op == 'Promote' and rule and deferred.get(ev['forks'].get(branch)) == rule:
+                tags.setdefault('deferred_fork_promote', rep)
+        reason = str(status.get('reason', '')).lower()
+        if re.search(r'limit|overflow|queue full|capacity reached|too (large|many)|exceed|budget', reason):
+            tags.setdefault('evidence_overflow', ref)
+        for name, value in answer.items():
+            text = str(value).lower()
+            if name.startswith('error') and s.get('boundary') == 'admit' and re.search(r'timeout|timed out|deadline exceeded', text):
+                tags.setdefault('admit_timeout', ref)
+            if s.get('rule') == 'model_explore' and re.search(r'diminishing_returns|stagnant_steps|repeated_actions', text):
+                tags.setdefault('explore_diminishing_returns', ref)
+    return tags
+
+
+def ingest(bench, experiment, history, state):
+    metadata, errors = {}, []
+    paths = set()
+    for f in sorted({*experiment.glob('*/metrics.json'), *experiment.glob('*/*/metrics.json')}):
+        try:
+            m = load(f)
+            if (exit_file := f.parent / 'acceptance_exit').is_file():
+                m['acceptance_exit'] = int(exit_file.read_text().strip())
+            if m.get('run_id'):
+                metadata[m['run_id']] = (f, m)
+                if m.get('run_dir') and Path(m['run_dir']).is_dir():
+                    paths.add(Path(m['run_dir']).resolve())
+        except (OSError, ValueError, TypeError) as exc:
+            errors.append(f'{f}: {exc}')
+    paths.update(r.resolve() for r in bench.glob('*') if (r/'run.lock').is_file() or (r/'policy_evidence').is_dir())
+    history_paths = {r.resolve() for r in history.glob('*') if (r/'run.lock').is_file() or (r/'policy_evidence').is_dir()}
+    paths.update(r for r in history_paths if r.name in metadata or (r/'policy_evidence').is_dir())
+    rows = []
+    for run in sorted(paths):
+        source, m = metadata.get(run.name, (None, {}))
+        evidence = run/'policy_evidence'
+        try:
+            records = list(jsonl(evidence/'records.jsonl'))
+            ev = events(run)
+            bundles = (load(evidence/'policy_bundle.json', {}) or {}).get('bundles', {})
+            policy = load(run/'policy.json', {}) or {}
+            policy_name = policy.get('name') or m.get('policy')
+            spec_models = sorted({model for b in bundles.values() for model in
+                                  (b.get('policy_model_grant') or b.get('requires') or {}).get('models', [])})
+            if not spec_models:
+                draft = policy.get('parameters', {}).get('test_ahead/predict', {}).get('draft') or {}
+                spec_models = [draft['model']] if draft.get('model') else []
+            instance = m.get('instance')
+            acceptance = m.get('acceptance_exit')
+            # The named legacy Sphinx experiment predates metrics.json.
+            if not instance and ev['workspace'] and Path(ev['workspace']).parent.name == 'run1-sphinx-8593-coding-baseline':
+                instance = 'sphinx-doc__sphinx-8593'
+                log = Path(ev['workspace']).parent/'acceptance.log'
+                if log.is_file() and (match := re.search(r'^Official test process exit: (\d+)\s*$', log.read_text(), re.M)):
+                    acceptance = int(match[1])
+            bundle_ids = sorted(set(bundles) | {r['bundle'] for r in records if 'bundle' in r})
+            reasons = []
+            if len(records) < 10:
+                reasons.append('record_count < 10')
+            if ev['startup_failure']:
+                reasons.append('startup HTTP ' + ev['startup_failure'])
+            if not bundles or not any(r.get('status', {}).get('state') == 'complete' for r in records):
+                reasons.append('no replayable bundle/scene')
+            counts, batches = settled_metrics(a for r in records for a in r.get('status', {}).get('answers', []))
+            candidates = m.get('candidate_branches', ev['candidate_starts'])
+            rows.append(dict(run_id=run.name, run_dir=str(run), evidence_dir=str(evidence), record_count=len(records),
+                model=m.get('model') or ev['model'], spec_model=spec_models[0] if len(spec_models) == 1 else None,
+                spec_models=spec_models, policy=policy_name,
+                policy_version=m.get('policy_version') or (policy_name or 'unknown') +
+                    ('@' + '+'.join(b[:8] for b in bundle_ids) if bundle_ids else ''),
+                repo=instance.split('__')[0] if instance else None, instance=instance,
+                environment=m.get('environment'), driver=ev['driver'], thinking=m.get('thinking'),
+                status=m.get('status') or ev['status'], acceptance_exit=acceptance,
+                wall_seconds=m.get('wall_seconds', ev['wall_seconds']), cost=m.get('cost', ev['cost']),
+                metadata_source=str(source) if source else None, snippets=snippets(records, ev), usable=not reasons,
+                unusable_reasons=reasons, timing=ev['timing'], max_context_chars=ev['max_context_chars'],
+                candidate_starts=candidates, outcomes=counts,
+                outcome_rates={k: v / candidates if candidates else None for k, v in counts.items()},
+                notification_chars=sum(batches), notification_peak_chars=max(batches, default=0),
+                context_notification_chars=ev['context_notification_chars'],
+                context_notification_peak_chars=ev['context_notification_peak_chars']))
+        except (OSError, ValueError, TypeError, KeyError) as exc:
+            errors.append(f'{run}: {exc}')
+            rows.append(dict(run_id=run.name, run_dir=str(run), usable=False, unusable_reasons=[str(exc)]))
+    missing = sorted(set(metadata) - {row['run_id'] for row in rows})
+    errors.extend(f'{run_id}: recorded metrics but no local run directory' for run_id in missing)
+    overview = dict(indexed=len(rows), usable=sum(r['usable'] for r in rows),
+                    with_evidence=sum((Path(r['run_dir'])/'policy_evidence/records.jsonl').is_file() for r in rows),
+                    history_overview_only=len(history_paths - paths), errors=errors)
+    dump(state/'corpus.json', dict(version=1, runs=rows, overview=overview))
+    return overview
