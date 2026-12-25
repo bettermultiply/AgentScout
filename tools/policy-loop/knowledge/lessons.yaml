@@ -30,5 +30,8 @@ shared_antipatterns:
   - lesson: Do not instruct sandbox_trial to build a custom scratch repro before running existing repository tests.
     precondition: On frameworks with complex test harnesses (e.g. Sphinx), asking the fast trial scout to build a minimal repro alongside tests causes it to burn multiple turns crafting a broken /tmp project before running pytest, missing the pre-edit delivery window.
     unblock_when: Only when no targeted existing test file covers the affected module, and even then prefer a quick one-line inline check over creating external project directories.
+  - lesson: Do not cap sandbox_trial max_steps too tightly (e.g. 14) on multi-module repositories, and do not rely on is_scratch_write() alone across sub-policies to detect workspace edits.
+    precondition: On larger repos like pylint (run-T3MdFK), sandbox_trial needed ~11 steps to locate and edit the fix and hit max_steps=14 one step before pytest; meanwhile out-of-workspace TMPDIR (/var/tmp/...) writes fooled baseline_verification and test_ahead into firing prematurely before any workspace edit, amplifying upstream 429 rate-limit contention.
+    unblock_when: sandbox_trial has sufficient step headroom (e.g. max_steps=22) while still stopping immediately after a passing check + diff, and all sub-policies use a shared workspace-scoped write check.
 task_conditional: []
 model_conditional: []
