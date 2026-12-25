@@ -19,13 +19,14 @@ policy_model_grant:
 select:
   function: select
   max_active_candidates: 4
-  policy_config: {max_active_model_explore: 2}
+  policy_config: {max_active_model_explore: 1}
 rebalance: false
 
 dispose:
   function: global_dispose
   policy_config:
-    max_batch_chars: 8000
+    max_batch_chars: 4000
+    max_notification_chars: 2400
 rules:
   - name: baseline_verification
     admit:
@@ -78,12 +79,13 @@ rules:
       function: model_explore_match
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        max_batch_chars: 8000
-        max_notification_chars: 4000
+        max_batch_chars: 4000
+        max_notification_chars: 2400
     dispose:
       function: model_explore_dispose
       policy_config:
-        max_batch_chars: 8000
+        max_batch_chars: 4000
+        max_notification_chars: 2400
   - name: test_ahead
     admit:
       include: [{kind: model_inference, max_depth: 1}]

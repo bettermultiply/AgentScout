@@ -216,6 +216,7 @@ def match(
         workspace=workspace,
         config=policy_config,
         policy_state=policy_state,
+        exclude_metadata_and_docs=True,
     )
     return ap.Match.incompatible({'salvage_count': len(safe)}, salvageable_results=safe)
 
@@ -223,7 +224,8 @@ def match(
 def dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
-    batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
+    batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000),
+                                 max_notification_chars=policy_config.get('max_notification_chars'))
     dispositions: dict[str, ap.Disposition] = {}
     for cand in candidates:
         safe = batch.select(cand, cand.match.salvageable_results)
