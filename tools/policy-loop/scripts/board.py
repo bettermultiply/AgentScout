@@ -153,7 +153,12 @@ def workload_measurements(actual, run_ids, rows, baseline):
     for instance, runs in samples.items():
         wall = median(seconds for seconds, _ in runs)
         cohorts = {key for _, key in runs}
-        refs_for_cohort = refs.get((instance, next(iter(cohorts)))) if len(cohorts) == 1 else None
+        refs_for_cohort = None
+        if len(cohorts) == 1:
+            model, environment, driver, thinking = next(iter(cohorts))
+            # Round deviations can use historical runs without environment metadata; Tier B cannot.
+            refs_for_cohort = (refs.get((instance, (model, environment, driver, thinking)))
+                               or refs.get((instance, (model, None, driver, thinking))))
         measured[instance] = dict(wall_seconds=wall, speedup=median(refs_for_cohort)/wall if refs_for_cohort else None)
     return measured
 

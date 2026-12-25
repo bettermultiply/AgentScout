@@ -14,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
 import board
 import corpus
 import loop
+import run_live
 import verify
 
 STANDARDS = yaml.safe_load((corpus.HERE/'standards/v1.yaml').read_text())
@@ -25,6 +26,37 @@ class PolicyLoopTest(unittest.TestCase):
         with patch.object(corpus, 'STATE', state), patch.object(sys, 'argv', ['loop.py', *args]), redirect_stdout(stdout):
             code = loop.main()
         return code, json.loads(stdout.getvalue())
+
+    def test_live_prepare_restores_generated_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            instance = root/'bench/example'
+            out = root/'out'
+            workspace = out/'workspace'
+            workspace.mkdir(parents=True)
+            (workspace/'tracked.so').write_text('checked out')
+            for path in ('nested/generated.so', 'tracked.so'):
+                source = instance/'repo'/path
+                source.parent.mkdir(parents=True, exist_ok=True)
+                source.write_bytes(b'generated')
+            (instance/'problem_statement.txt').write_text('Mock issue.')
+            policy = root/'assets/policy/coding/policy.yaml'
+            policy.parent.mkdir(parents=True)
+            policy.write_text('{}')
+            args = SimpleNamespace(instance=instance.name, home=root/'home', spec_model='mock')
+            meta = instance/'meta.json'
+            with patch.multiple(run_live, BENCH=instance.parent, ROOT=root, MAIN_REPO=root/'main'), \
+                    patch.object(run_live.subprocess, 'run'):
+                corpus.dump(meta, dict(base_commit='mock', test_generated_files=['nested/generated.so', 'tracked.so']))
+                run_live.prepare(args, out)
+                self.assertEqual((workspace/'nested/generated.so').read_bytes(), b'generated')
+                self.assertEqual((workspace/'tracked.so').read_text(), 'checked out')
+                (workspace/'outside').symlink_to(root, target_is_directory=True)
+                for path in ('../escape.so', 'outside/escape.so'):
+                    with self.subTest(path=path):
+                        corpus.dump(meta, dict(base_commit='mock', test_generated_files=[path]))
+                        with self.assertRaisesRegex(ValueError, 'escapes workspace checkout'):
+                            run_live.prepare(args, out)
 
     def test_task_wall_timing_uses_relative_origin(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -247,7 +279,8 @@ class PolicyLoopTest(unittest.TestCase):
             rows = [dict(common, run_id=name, policy=policy, policy_version=policy, wall_seconds=wall,
                          environment=env) for name, policy, wall, env in (
                          ('one', 'coding', 34, 'mock'), ('ref-a', 'serial-baseline', 38, 'mock'),
-                         ('ref-b', 'serial-baseline', 42, 'mock'), ('wrong-cohort', 'serial-baseline', 100, 'other'))]
+                         ('ref-b', 'serial-baseline', 42, 'mock'), ('wrong-cohort', 'serial-baseline', 100, 'other'),
+                         ('historical', 'serial-baseline', 12, None))]
             corpus.dump(state/'corpus.json', dict(version=2, runs=rows, overview=dict(errors=[])))
             debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
             reviews = board.render(state, STANDARDS, debt)
@@ -269,6 +302,35 @@ class PolicyLoopTest(unittest.TestCase):
             corpus.dump(state/'corpus.json', dict(version=2, runs=rows, overview=dict(errors=[])))
             board.render(state, STANDARDS, debt)
             self.assertEqual(corpus.load(reviews/'03-efficiency.json')['feedback'][0]['regressed'], [instance])
+
+    def test_deviation_falls_back_to_historical_environment_without_relaxing_tier_b(self):
+        instance = STANDARDS['matrix'][0]
+        baseline = STANDARDS['live']['baseline_policy']
+        common = dict(instance=instance, model='mock', driver='mock', thinking='mock', live_benchmark=True,
+                      status='succeeded', acceptance_exit=0, timing={}, cost=1)
+        rows = [dict(common, run_id=name, policy=policy, policy_version=policy, wall_seconds=wall, environment=env)
+                for name, policy, wall, env in (
+                    ('trial', 'coding', 100, 'local'), ('ref-a', baseline, 20, None), ('ref-b', baseline, 40, None),
+                    ('legacy-trial', 'coding', 30, None), ('other-env', baseline, 80, 'other'))]
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            folder = state/'rounds/0002'
+            folder.mkdir(parents=True)
+            predictions = dict(per_workload={instance: dict(speedup_at_least=1)})
+            (folder/'proposal.yaml').write_text(yaml.safe_dump(dict(direction='fast', predictions=predictions)))
+            corpus.dump(folder/'actual.json', dict(run_ids=['trial']))
+            corpus.dump(state/'corpus.json', dict(version=2, runs=rows, overview=dict(errors=[])))
+            debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
+            reviews = board.render(state, STANDARDS, debt)
+            self.assertIn(f'{instance}: speedup at_least 1, actual 0.3, Δ -0.7 — 🔴 **MISSED**',
+                          (reviews/'02-deviation.md').read_text())
+            cohorts = {c['environment']: c for c in corpus.load(reviews/'01-time.json')['cohorts']}
+            local = cohorts['local']['comparisons']['coding']
+            self.assertIsNone(local['workloads'][instance]['speedup'])
+            self.assertEqual(local['tier_b'], 'INCOMPLETE')
+            legacy = cohorts[None]['comparisons']['coding']
+            self.assertEqual(legacy['workloads'][instance]['speedup'], 1)
+            self.assertIn('explicit environment metadata unavailable', legacy['incomplete'])
 
     def test_offline_verdict(self):
         b = dict(candidate_starts=100, notification_chars=20000, Promote=10)

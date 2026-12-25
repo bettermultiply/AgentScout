@@ -86,6 +86,13 @@ def prepare(args, out):
     subprocess.run(['git', 'fetch', '--quiet', '--depth=1', '--no-tags', '--no-write-fetch-head',
                     (instance / 'repo').as_uri(), base], cwd=workspace, check=True)
     subprocess.run(['git', 'checkout', '--quiet', '--detach', base], cwd=workspace, check=True)
+    for path in meta.get('test_generated_files', []):
+        dest = workspace / path
+        if not dest.resolve().is_relative_to(workspace):
+            raise ValueError(f'Generated path escapes workspace checkout: {path}')
+        if not dest.exists():
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(instance / 'repo' / path, dest)
 
     policy_dir = out / 'policy-staged'
     shutil.copytree(ROOT / 'assets/policy', policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
@@ -117,10 +124,10 @@ def prepare(args, out):
                PYTHONPATH=os.pathsep.join(str(workspace / path) for path in ['', *meta.get('test_pythonpath', [])]),
                TMPDIR=str(temp), PYTHONDONTWRITEBYTECODE='1', ASCOUT_POLICY_DIR=str(policy_dir))
     env.pop('PI_CODING_AGENT_DIR', None)
-    fallback = [str(MAIN_REPO / path) for path in ('instrumentation/pi/node_modules', 'instrumentation/node_modules')
-                if not (ROOT / path).exists() and (MAIN_REPO / path).is_dir()]
-    if fallback:
-        env['NODE_PATH'] = os.pathsep.join([*fallback, *filter(None, [env.get('NODE_PATH')])])
+    # Node's ESM resolver does not use NODE_PATH.
+    for rel in ('instrumentation/core/node_modules', 'instrumentation/pi/node_modules'):
+        if not (ROOT / rel).exists() and (MAIN_REPO / rel).is_dir():
+            shutil.copytree(MAIN_REPO / rel, ROOT / rel, symlinks=True)
     return workspace, base, policy_dir, prompt, env
 
 

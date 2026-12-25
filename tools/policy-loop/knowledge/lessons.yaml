@@ -9,5 +9,11 @@ shared_antipatterns:
   - lesson: Do not deliver a pre-edit speculative trial-solve summary after the authority has already edited workspace files.
     precondition: The authority already began editing before the initial sandbox trial completed.
     unblock_when: An explicit post-failure fallback rule is triggered only after an authority verification failure.
+  - lesson: Do not let model_explore re-enter after the authority begins editing and inject unsolicited adjacent files as native messages.
+    precondition: The authority has already mutated workspace files and a read-shift triggers broad exploration of neighboring modules/tests.
+    unblock_when: Post-edit exploration is gated on an explicit authority test failure and scoped strictly to fault diagnosis without native-message impersonation.
+  - lesson: Always enforce workspace_shell_boundary on speculative scout branches allowed to run bash.
+    precondition: A speculative branch can execute arbitrary bash commands, where a typo may trigger slow out-of-workspace searches like find /.
+    unblock_when: The runtime sandbox itself confines filesystem traversal to the workspace, venv, and /tmp.
 task_conditional: []
 model_conditional: []
