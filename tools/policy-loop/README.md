@@ -17,4 +17,22 @@ python3 -m unittest discover -s tools/policy-loop/tests -v
 - `board` 写 `.state/reviews/`。时间账本按模型、环境、驱动与思考档位分组，旧录制缺环境标签时不算档位 B 通过；可用 `--main-policy-version` 指定上一版 `main` 的录制版本。效率看板同时展示阶段时间、离线工具耗时和真机费用。阶段时间包括等待，正式核验前的开发及快速核验计入提出阶段；旧轮没有计时时显示 `—`。
 - 补丁债只按未清偿临时补丁笔数、同模块连续轮次及提 PR 前清偿判断。用 `ledger --for-pr` 检查清偿情况。`status` 和成功的 `status --resume` 同时列出待提交的机制、框架、策略文件，并提示 `knowledge/` 是否有改动。
 
+## 在服务器 193 上运行
+
+先确认 `overstand remote show` 中有 `193`，且 `overstand remote doctor -H 193 --template ascout` 通过。从当前 worktree 的仓库根目录运行：
+
+```sh
+loop=tools/policy-loop/scripts/loop.py
+python3 "$loop" remote-build --remote 193
+python3 "$loop" verify --remote 193 --base-rev HEAD --candidate-rev WORKTREE --jobs 32
+python3 "$loop" ingest --remote 193
+python3 "$loop" board
+python3 "$loop" run-live --remote 193 --smoke-no-model \
+  pydata__xarray-4629 astropy__astropy-14995 --parallel 2
+```
+
+构建按源码内容复用服务器上的二进制。远端核验离线运行，直接读取只读挂载的服务器语料，仅上传两版策略及核验文件；报告仍写回本地 `.state/`，支持 `--quick` 和 `--round`。远端 `ingest` 只取回索引，不复制录制。
+
+`run-live` 不带 `--smoke-no-model` 会调用模型并产生费用。每题使用独立微虚机；Pi 凭据经 SSH 直接进入微虚机的 `/run`，不写入镜像或服务器磁盘。正式录制写入远端语料；轻量结果写入本地 `.state/live/`，可用 `--out-dir` 覆盖。若无法确认产物已取回，脚本保留微虚机并报告会话供排查。零模型冒烟测试使用假凭据，确认传输后删除模拟语料。
+
 推进一轮：`init-round --direction ...` 后填逐题预测，运行 `verify --round`；通过后才在外部执行真机。`run_live.py --help` 说明单题真机脚本用法，它需要已运行的 adapter，且会调用模型；只做离线核验时不要执行它。查首遍录制后用 `record-stop continue --reason ... --run-id ...` 记录续跑，最后用相同决定加 `--finish --expected-gain yes|no`；早停用 `record-stop early_stop --expected-gain no` 并提供原因与运行 ID。`ingest` 入库并刷新看板，逐题偏差只对比已测题目；离线通过但实际早停无收益或显著反减速时会提示 `false_negative`。巡检后用 `status --resume`，换周期用 `status --new-cycle`。

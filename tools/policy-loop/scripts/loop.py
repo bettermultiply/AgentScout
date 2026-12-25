@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Operate the offline policy iteration loop; never launch a live run."""
+"""Operate the policy iteration loop locally or on an Overstand server."""
 import argparse
 from datetime import datetime, timezone
 import json
@@ -11,6 +11,7 @@ import sys
 import yaml
 import board
 import corpus
+import remote_runner
 import verify
 
 
@@ -23,14 +24,30 @@ def parser():
     ingest = commands.add_parser('ingest', help='index existing recordings without changing them')
     ingest.add_argument('--bench-runs', type=Path, default=corpus.BENCH)
     ingest.add_argument('--experiments', type=Path, default=corpus.EXPERIMENT)
+    ingest.add_argument('--remote')
+    build = commands.add_parser('remote-build', help='build shared binaries on an Overstand server')
+    build.add_argument('--remote', default='193')
+    build.add_argument('--cpus', type=int, default=32)
+    build.add_argument('--memory', type=int, default=32768)
+    live = commands.add_parser('run-live', help='run SWE-bench instances in disposable remote guests')
+    live.add_argument('--remote', required=True)
+    live.add_argument('instances', nargs='+')
+    live.add_argument('--parallel', type=int, default=1)
+    live.add_argument('--policy-dir', type=Path, default=corpus.ROOT/'assets/policy/coding')
+    live.add_argument('--model', default='zai/glm-5.4')
+    live.add_argument('--spec-model', default='zai/glm-5.3-flash')
+    live.add_argument('--timeout', type=float, default=900)
+    live.add_argument('--out-dir', type=Path, default=corpus.STATE/'live')
+    live.add_argument('--smoke-no-model', action='store_true')
     ingest.add_argument('--history-runs', type=Path, default=corpus.HISTORY)
     debt = commands.add_parser('ledger', help='check patch debt')
     debt.add_argument('--for-pr', action='store_true')
-    check = commands.add_parser('verify', help='replay a pair of revisions on local recordings')
+    check = commands.add_parser('verify', help='replay a pair of revisions on existing recordings')
+    check.add_argument('--remote')
     check.add_argument('--base-rev', default='HEAD')
     check.add_argument('--candidate-rev', default='WORKTREE')
     check.add_argument('--ascout-bin', type=Path, default=corpus.ROOT/'target/release/ascout-control-plane')
-    check.add_argument('--jobs', type=int, default=min(12, os.cpu_count() or 4))
+    check.add_argument('--jobs', type=int)
     mode = check.add_mutually_exclusive_group()
     mode.add_argument('--round', action='store_true', help='apply an unfiltered verification result to the current round')
     mode.add_argument('--quick', action='store_true', help='replay the latest complete recording per matrix workload')
@@ -95,8 +112,13 @@ def main():
         elif cmd == 'init-round':
             result = board.advance(state,'init',direction=a.direction,agent=a.agent,outer=outer,
                                    matrix=standards['matrix'], debt=board.patch_debt(standards))
+        elif cmd == 'remote-build':
+            result = remote_runner.build(remote_runner.Host(a.remote), a.cpus, a.memory)
+        elif cmd == 'run-live':
+            code, result = remote_runner.run_live(remote_runner.Host(a.remote), a)
         elif cmd == 'ingest':
-            result = corpus.ingest(a.bench_runs, a.experiments, a.history_runs, state)
+            result = (remote_runner.ingest(remote_runner.Host(a.remote), state) if a.remote else
+                      corpus.ingest(a.bench_runs, a.experiments, a.history_runs, state))
             if c['stage'] == 'ingest':
                 actual = corpus.load(folder/'actual.json')
                 ids = set(actual['run_ids'])
@@ -134,7 +156,10 @@ def main():
                 predictions = [v for b in bounds.values() if b for v in b.values()]
                 if not draft['objective'] or draft['kind'] not in board.KINDS or not any(type(v) in (float,int) for v in predictions):
                     raise ValueError('complete the proposal objective, kind and a numeric prediction first')
-            code, result = verify.verify(a, state, standards)
+            if a.jobs is None:
+                a.jobs = 32 if a.remote else min(12, os.cpu_count() or 4)
+            code, result = (remote_runner.remote_verify(remote_runner.Host(a.remote), a) if a.remote else
+                            verify.verify(a, state, standards))
             target = folder/f'verify-{timestamp()}.json' if a.round else state/'verification'/f'{timestamp()}.json'
             result['report_path'] = str(target)
             corpus.dump(target, result)

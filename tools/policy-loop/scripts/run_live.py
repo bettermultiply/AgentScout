@@ -16,7 +16,7 @@ import yaml
 
 from corpus import ROOT, dump, events
 
-BENCH = Path('/home/betmul/BETMUL/AgentScout-suit/ascout-swebench')
+BENCH = Path(os.environ.get('ASCOUT_BENCH_ROOT', '/home/betmul/BETMUL/AgentScout-suit/ascout-swebench'))
 PI = BENCH.with_name('pi')
 MAIN_REPO = BENCH.with_name('AgentScout')
 
@@ -96,6 +96,9 @@ def prepare(args, out):
 
     policy_dir = out / 'policy-staged'
     shutil.copytree(ROOT / 'assets/policy', policy_dir, ignore=shutil.ignore_patterns('__pycache__'))
+    if args.policy_dir is not None:
+        shutil.rmtree(policy_dir / 'coding')
+        shutil.copytree(args.policy_dir, policy_dir / 'coding', ignore=shutil.ignore_patterns('__pycache__'))
     coding = policy_dir / 'coding/policy.yaml'
 
     def replace_model(value):
@@ -123,7 +126,10 @@ def prepare(args, out):
     env = dict(os.environ, HOME=str(args.home), PATH=f'{instance / "venv/bin"}:{os.environ["PATH"]}',
                PYTHONPATH=os.pathsep.join(str(workspace / path) for path in ['', *meta.get('test_pythonpath', [])]),
                TMPDIR=str(temp), PYTHONDONTWRITEBYTECODE='1', ASCOUT_POLICY_DIR=str(policy_dir))
-    env.pop('PI_CODING_AGENT_DIR', None)
+    if args.pi_agent_dir is not None:
+        env['PI_CODING_AGENT_DIR'] = str(args.pi_agent_dir)
+    else:
+        env.pop('PI_CODING_AGENT_DIR', None)
     # Node's ESM resolver does not use NODE_PATH.
     for rel in ('instrumentation/core/node_modules', 'instrumentation/pi/node_modules'):
         if not (ROOT / rel).exists() and (MAIN_REPO / rel).is_dir():
@@ -220,6 +226,8 @@ def main():
     parser.add_argument('instance', choices=sorted(path.parent.name for path in BENCH.glob('*/meta.json')))
     parser.add_argument('--out-dir', type=Path, required=True)
     parser.add_argument('--policy', default='coding')
+    parser.add_argument('--policy-dir', type=Path)
+    parser.add_argument('--pi-agent-dir', type=Path)
     parser.add_argument('--model', default='zai/glm-5.4')
     parser.add_argument('--thinking', default='high')
     parser.add_argument('--spec-model', default='zai/glm-5.3-flash')

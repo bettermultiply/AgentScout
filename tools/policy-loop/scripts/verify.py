@@ -422,7 +422,14 @@ def select_rows(rows, filters, matrix, *, quick=False, include_diagnostic=False)
     return sorted(eligible, key=lambda r: -r['record_count'])
 
 
-def verify(args, state, standards):
+def resolve_revisions(args):
+    return {side: (rev if rev == 'WORKTREE' else subprocess.check_output(
+        ['git', '-C', str(ROOT), 'rev-parse', '--verify', '--end-of-options', rev+'^{commit}'],
+        text=True, env=ENV).strip()) for side, rev in (
+            ('baseline', args.base_rev), ('candidate', args.candidate_rev))}
+
+
+def verify(args, state, standards, *, revisions=None, stage_policy=stage, cache_dir=None):
     started = perf_counter()
     report = dict(runs=[], metrics={k: Counter() for k in ('baseline','candidate')}, added_errors=0, incomplete=0,
                   candidate_starts_measure='immediate admissions at recorded decision points')
@@ -430,10 +437,7 @@ def verify(args, state, standards):
         if args.jobs < 1:
             raise ValueError('--jobs must be positive')
         binary = args.ascout_bin.resolve(strict=True)
-        requested = {'baseline': args.base_rev, 'candidate': args.candidate_rev}
-        revs = {k: (v if v == 'WORKTREE' else subprocess.check_output(
-            ['git', '-C', str(ROOT), 'rev-parse', '--verify', '--end-of-options', v+'^{commit}'],
-            text=True, env=ENV).strip()) for k,v in requested.items()}
+        revs = revisions if revisions is not None else resolve_revisions(args)
         report.update(revisions=revs, binary=str(binary))
         corpus = load(state/'corpus.json')
         if corpus is None or corpus.get('version') != 2:
@@ -458,11 +462,13 @@ def verify(args, state, standards):
             cache = None
             if revs['baseline'] != 'WORKTREE':
                 key = (*cache_seed, row['spec_model'], row['run_id'], row['record_count'], row['evidence_dir'])
-                cache = state/'cache/verify'/(sha256(json.dumps(key).encode()).hexdigest()+'.json')
+                cache = (cache_dir or state/'cache/verify')/(sha256(json.dumps(key).encode()).hexdigest()+'.json')
             return run_one(row, families[row['spec_model']], binary, cache)
 
         with tempfile.TemporaryDirectory(prefix='policy-replay-') as temp:
-            families = {model: {side: stage(rev, Path(temp)/f'{i}-{side}', model) for side, rev in revs.items()}
+            families = {model: {side: stage_policy(rev, Path(temp)/f'{i}-{side}', model, side)
+                                if revisions is not None else stage(rev, Path(temp)/f'{i}-{side}', model)
+                                for side, rev in revs.items()}
                         for i, model in enumerate(sorted({r['spec_model'] for r in rows if r['spec_model']}))}
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
                 report['runs'] = list(pool.map(replay, rows))
