@@ -174,6 +174,12 @@ pub fn check(path: &Path, evidence: Option<&Path>) -> Result<Value, Error> {
             .chain(&mut renamed.salvageable_results)
         {
             rename_ids(asset, true);
+            // Curated notifications keep the original action ID after the namespace.
+            if let Some((namespace, source)) = asset["id"].as_str().and_then(|id| id.split_once(':')) {
+                let mut source = json!(source);
+                rename_ids(&mut source, true);
+                asset["id"] = json!(format!("{namespace}:{}", source.as_str().unwrap()));
+            }
         }
         let equivalent = base.policy_error.is_none()
             && renamed.policy_error.is_none()
@@ -742,6 +748,38 @@ mod tests {
             assert_eq!(row(&bad, "test_ahead/fresh_reuse")["passed"], true);
             assert_eq!(row(&bad, &format!("test_ahead/{case}"))["passed"], false);
         }
+    }
+
+    #[test]
+    fn curated_notification_preserves_internal_action_id_equivalence() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = copy_coding(dir.path());
+        let script = dir.path().join("decisions.py");
+        let source = fs::read_to_string(&script).unwrap();
+        let start = source.find("def test_ahead_match(").unwrap();
+        let end = start + source[start..].find("\ndef test_ahead_dispose(").unwrap();
+        let mut source = source;
+        source.replace_range(
+            start..end,
+            r#"def test_ahead_match(candidate_results: Sequence[ap.ToolRecord]) -> ap.Match:
+    action_id = candidate_results[0].action_id
+    return ap.Match.incompatible(salvageable_results=[
+        ap.DeliveredResult(id=f"trial:{action_id}", files=(), notification="summary"),
+    ])
+
+"#,
+        );
+        fs::write(&script, source).unwrap();
+
+        let report = check(&path, None).unwrap();
+        assert_eq!(row(&report, "test_ahead/match_executes")["passed"], true);
+        let equivalence = report["checks"]["equivalence"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["sample"] == "test_ahead" && row["variant"] == "internal_action_ids")
+            .unwrap();
+        assert_eq!(equivalence["passed"], true, "{equivalence}");
     }
 
     #[test]

@@ -140,6 +140,8 @@ function partialPair(source: LiveBranch, actionId: string): PartialDelivery['pai
             };
         }
     }
+    // Namespaced notifications must not fall back to an unrelated assistant message.
+    if (actionId.includes(':')) return undefined;
     const assistant = events.findLast((event): event is AssistantEvent => event.type === 'assistant/message');
     const textParts = assistant?.data.message.content.filter(part => part.type === 'text' && part.text.trim());
     if (assistant && textParts?.length) {
