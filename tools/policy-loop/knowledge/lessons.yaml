@@ -33,5 +33,8 @@ shared_antipatterns:
   - lesson: Do not cap sandbox_trial max_steps too tightly (e.g. 14) on multi-module repositories, and do not rely on is_scratch_write() alone across sub-policies to detect workspace edits.
     precondition: On larger repos like pylint (run-T3MdFK), sandbox_trial needed ~11 steps to locate and edit the fix and hit max_steps=14 one step before pytest; meanwhile out-of-workspace TMPDIR (/var/tmp/...) writes fooled baseline_verification and test_ahead into firing prematurely before any workspace edit, amplifying upstream 429 rate-limit contention.
     unblock_when: sandbox_trial has sufficient step headroom (e.g. max_steps=22) while still stopping immediately after a passing check + diff, and all sub-policies use a shared workspace-scoped write check.
+  - lesson: Keep live zai API concurrency low (--parallel 1) when running full coding policy with sandbox_trial until transient authority 429 handling is hardened.
+    precondition: Under --parallel 2, two simultaneous microVMs launching authority + speculative scouts in t=0..25s triggered zai 429 code 1302 rate-limit errors in 3/4 runs, and a single authority 429 caused the control plane to discard sandbox_trial right after editing; switching to --parallel 1 eliminated all 429s across 7 consecutive runs.
+    unblock_when: Upstream rate-limit quota is raised or controller.rs preserves yielded background branches across transient retried authority inference failures.
 task_conditional: []
 model_conditional: []

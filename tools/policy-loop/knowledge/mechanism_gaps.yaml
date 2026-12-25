@@ -32,3 +32,15 @@ gaps:
       gated should be idempotent and never abort the authority run.
     files: [src/control_plane/coordination/controller.rs, src/control_plane/gateway/agent.rs]
     issue: null
+  - id: failed-branch-cleanup-pending-blocks-materialization
+    status: observed
+    summary: >-
+      In run-YQdXUc (psf__requests-1142), candidate-2 failed branch startup at t=4.17s
+      ("Agent Branch failed: Agent did not acknowledge reception after 3 attempts")
+      and remained stuck in cleanup_state="pending". When authority cleanly completed
+      turn_completed at t=291.1s (with a passing patch: acceptance_exit=0), the control
+      plane hung 609s waiting on candidate-2's pending cleanup instead of materializing
+      authority, timing out at 900s. Failed candidate branches must finalize cleanup
+      without blocking authority materialization.
+    files: [src/control_plane/coordination/controller.rs, src/control_plane/gateway/agent.rs]
+    issue: null
