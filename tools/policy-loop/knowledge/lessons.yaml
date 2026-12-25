@@ -3,5 +3,11 @@ shared_antipatterns:
   - lesson: Do not repeatedly inject an unchanged read-only result into later authority rounds.
     precondition: The authority already received the result and no new evidence changes it.
     unblock_when: The new result adds relevant information or the earlier delivery is known to be absent from context.
+  - lesson: Do not include imperative instructions or open-ended caveats/prose notes in salvage notifications.
+    precondition: Salvage notifications are injected into the authority conversation where the model may treat directives or caveats as new user tasks.
+    unblock_when: Only when the agent protocol provides a separate non-instructional system/metadata channel proven not to trigger scope creep.
+  - lesson: Do not deliver a pre-edit speculative trial-solve summary after the authority has already edited workspace files.
+    precondition: The authority already began editing before the initial sandbox trial completed.
+    unblock_when: An explicit post-failure fallback rule is triggered only after an authority verification failure.
 task_conditional: []
 model_conditional: []

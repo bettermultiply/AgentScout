@@ -1,5 +1,4 @@
 version: 1
-last_consolidation_rev: 000db2966e58c01ea60698c82cc69ee8e9089e01
 # Entries: {id, round, module, kind, status, reason}
 # kind: general_logic | task_patch | model_patch
 # status: open | consolidated

@@ -1,19 +1,18 @@
 """State transitions, patch debt, and the five review boards."""
-from collections import Counter, defaultdict
-import json
-from pathlib import Path
+from collections import defaultdict
+from datetime import datetime, timezone
 from statistics import mean, median
 import subprocess
 
 import yaml
-from corpus import HERE, ROOT, dump, load
+from corpus import HERE, POOLS, dump, load
 from verify import growth
 
 
 KINDS = ('general_logic', 'task_patch', 'model_patch')
 
 
-def ledger(config, limits, net_lines, for_pr=False):
+def ledger(config, limits, for_pr=False):
     patches = config['patches']
     by_module = defaultdict(set)
     open_patches = []
@@ -35,40 +34,15 @@ def ledger(config, limits, net_lines, for_pr=False):
     for module,n in streaks.items():
         if n >= limits['max_consecutive_same_module']:
             triggers.append(f'{module}: {n} consecutive rounds with open patches')
-    if net_lines > limits['max_net_lines_added']:
-        triggers.append(f"{net_lines} net new lines (limit: {limits['max_net_lines_added']})")
     if for_pr and limits['require_clean_for_pr'] and open_patches:
         triggers.append('open temporary patches must be consolidated before a PR')
     return dict(verdict='CONSOLIDATION_REQUIRED' if triggers else 'PASS', triggers=triggers,
-                open_patches=open_patches, consecutive_rounds=streaks, net_lines_added=net_lines)
+                open_patches=open_patches, consecutive_rounds=streaks)
 
 
 def patch_debt(standards, for_pr=False):
     cfg = yaml.safe_load((HERE/'knowledge/patch_ledger.yaml').read_text())
-    paths = ('assets/policy/', 'policy_lib/')
-
-    def git(*args):
-        return subprocess.check_output(['git', '-C', str(ROOT), *args])
-
-    rev = git('rev-parse', '--verify', '--end-of-options', cfg['last_consolidation_rev']+'^{commit}').decode().strip()
-    net = 0
-    for row in git('diff', '--numstat', '-z', '--no-renames', rev, '--', *paths).split(b'\0'):
-        if row:
-            added, removed, _ = row.split(b'\t', 2)
-            if added == b'-':
-                raise ValueError('binary changes under policy paths cannot be counted as lines')
-            net += int(added)-int(removed)
-    for path in git('ls-files', '-z', '--others', '--exclude-standard', '--', *paths).decode().split('\0'):
-        if path:
-            file = ROOT/path
-            if file.is_symlink():
-                net += 1  # Git stores the symlink target as one line.
-            else:
-                data = file.read_bytes()
-                if b'\0' in data:
-                    raise ValueError(f'{path}: binary changes cannot be counted as lines')
-                net += data.count(b'\n') + int(bool(data) and not data.endswith(b'\n'))
-    return ledger(cfg, standards['patch_debt'], net, for_pr)
+    return ledger(cfg, standards['patch_debt'], for_pr)
 
 
 def cursor(state):
@@ -93,6 +67,10 @@ def advance(state, action, **data):
     stage = transitions.get((c['stage'], action))
     if stage is None:
         raise ValueError(f"cannot {action} during {c['stage']}")
+    started = c.get('stage_started_at')
+    now = datetime.now(timezone.utc)
+    elapsed = max(0, (now-datetime.fromisoformat(started)).total_seconds()) if started else None
+    previous = c['stage']
     low, high = data['outer']['cycle_rounds']
     if action == 'init' and c['cycle_round'] >= high:
         raise ValueError('cycle limit reached; resume with --new-cycle')
@@ -105,8 +83,8 @@ def advance(state, action, **data):
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open('x') as f:
             yaml.safe_dump(dict(direction=data['direction'], objective=None, kind=None, agent=data.get('agent'),
-                **guidance, predictions=dict(wall_seconds=dict(at_most=None), positive_hits=dict(at_least=None),
-                                             notification_chars=dict(at_most=None))), f, sort_keys=False)
+                **guidance, predictions=dict(per_workload={instance: dict(wall_seconds_at_most=None, speedup_at_least=None)
+                    for instance in data['matrix']})), f, sort_keys=False)
     if action in ('pass','fail','incomplete'):
         direction = proposal(round_dir(state,c))['direction']
         if direction != c['direction']:
@@ -128,7 +106,20 @@ def advance(state, action, **data):
             c.update(cycle=c['cycle']+1, cycle_round=0)
         elif c['cycle_round'] >= high:
             raise ValueError('cycle limit reached; resume with --new-cycle')
-    c['stage'] = stage
+    timing_keys = dict(propose='propose_seconds', verify='verify_seconds', run='live_seconds', ingest='ingest_seconds')
+    if previous in timing_keys:
+        path = round_dir(state, c)/'timings.json'
+        timings = load(path, dict.fromkeys(timing_keys.values()))
+        key = timing_keys[previous]
+        if previous == 'verify' and (seconds := data.get('verify_seconds')) is not None:
+            # The template is opened before coding begins; only the formal replay belongs to verify.
+            if elapsed is not None:
+                timings['propose_seconds'] = (timings['propose_seconds'] or 0)+max(0, elapsed-seconds)
+            elapsed = seconds
+        if elapsed is not None:
+            timings[key] = (timings[key] or 0)+elapsed
+        dump(path, timings)
+    c.update(stage=stage, stage_started_at=now.isoformat())
     dump(state/'cursor.json', c)
     return dict(c, **guidance) if action == 'init' else c
 
@@ -143,6 +134,42 @@ def deviation(predictions, actual):
             delta = value-target if value is not None and target is not None else None
             missed = None if delta is None else (delta < 0 if bound == 'at_least' else delta > 0)
             table.append(dict(metric=metric, bound=bound, target=target, actual=value, delta=delta, missed=missed))
+    return table
+
+
+def cohort_key(row):
+    return tuple(row.get(k) for k in ('model', 'environment', 'driver', 'thinking'))
+
+
+def workload_measurements(actual, run_ids, rows, baseline):
+    refs, samples = defaultdict(list), defaultdict(list)
+    for r in rows:
+        if r['live_benchmark'] and r['policy'] == baseline and r['wall_seconds'] > 0:
+            refs[(r['instance'], cohort_key(r))].append(r['wall_seconds'])
+    for rid in (actual or {}).get('run_ids', []):
+        if (r := run_ids.get(rid)) and r['live_benchmark'] and r['wall_seconds'] > 0:
+            samples[r['instance']].append((r['wall_seconds'], cohort_key(r)))
+    measured = {}
+    for instance, runs in samples.items():
+        wall = median(seconds for seconds, _ in runs)
+        cohorts = {key for _, key in runs}
+        refs_for_cohort = refs.get((instance, next(iter(cohorts)))) if len(cohorts) == 1 else None
+        measured[instance] = dict(wall_seconds=wall, speedup=median(refs_for_cohort)/wall if refs_for_cohort else None)
+    return measured
+
+
+def workload_deviation(predictions, measured):
+    table = []
+    for instance, values in measured.items():
+        if instance not in predictions:
+            continue
+        bounds = defaultdict(dict)
+        for key, target in predictions[instance].items():
+            metric, separator, bound = key.partition('_at_')
+            if not separator or metric not in ('wall_seconds', 'speedup'):
+                raise ValueError(f'unsupported workload prediction: {key}')
+            bounds[metric][f'at_{bound}'] = target
+        table.extend(dict(row, instance=instance) for row in deviation(bounds, values))
     return table
 
 
@@ -169,16 +196,14 @@ def time_ledger(rows, standards, debt, main_version=None):
     pools = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
     excluded = []
     for r in rows:
-        if r.get('instance') in matrix and r.get('model') and r.get('policy_version') and (
-            r.get('status') in ('succeeded','failed','task_failed','turn_failed') or r.get('acceptance_exit') is not None
-        ):
-            if r['timing'].get('authority_model_count') == 0 or r.get('startup_failure'):
-                excluded.append(r['run_id'])
-                continue
+        if r.get('instance') not in matrix:
+            continue
+        if r.get('startup_failure') or r.get('timing', {}).get('authority_model_count') == 0:
+            excluded.append(r['run_id'])
+        if r['live_benchmark']:
             # Older runs without explicit environment metadata are still shown but cannot qualify for Tier B.
-            key = (r['model'], r.get('environment'), r.get('driver'), r.get('thinking'))
-            version = baseline if r.get('policy') == baseline else r['policy_version']
-            pools[key][version][r['instance']].append(r)
+            version = baseline if r['policy'] == baseline else r['policy_version']
+            pools[cohort_key(r)][version][r['instance']].append(r)
     limits = standards['live']['tier_b']
     cohorts = []
     for (model, env, driver, thinking), versions in sorted(pools.items(), key=lambda pair: str(pair[0])):
@@ -238,33 +263,48 @@ def time_ledger(rows, standards, debt, main_version=None):
 
 def render(state, standards, debt, main_version=None):
     index = load(state/'corpus.json')
-    if index is None:
-        raise ValueError('run ingest before board')
+    if index is None or index.get('version') != 2:
+        raise ValueError('run ingest before board to refresh the v1.1 corpus index')
     rows = index['runs']
     time = time_ledger(rows, standards, debt, main_version)
     run_ids = {r['run_id']: r for r in rows}
     offsets, history, agents, outcomes = [], [], [], []
-    feedback = []
+    feedback, timings = [], []
     for f in sorted((state/'rounds').glob('*/proposal.yaml')):
         p = proposal(f.parent)
         number = f.parent.name
         actual = load(f.parent/'actual.json')
         if actual:
             outcomes.append(actual)
-        actual_metrics = (actual or {}).get('metrics', {})
-        offsets.append(dict(round=number, status='measured' if actual else 'awaiting measurement',
-                            metrics=deviation(p.get('predictions', {}), actual_metrics)))
-        checks = sorted(f.parent.glob('verify*.json'))
-        history.extend(dict(round=number, report=c.name, exit_code=load(c)['exit_code']) for c in checks)
+        predictions = p.get('predictions', {})
+        measured = workload_measurements(actual, run_ids, rows, time['baseline_policy'])
+        deviations = (workload_deviation(predictions['per_workload'], measured) if 'per_workload' in predictions
+                      else deviation(predictions, (actual or {}).get('metrics', {})))
+        offsets.append(dict(round=number, status='measured' if actual else 'awaiting measurement', metrics=deviations))
+        checks = [dict(load(path), report=path.name) for path in sorted(f.parent.glob('verify-*.json'))]
+        history.extend(dict(round=number, **{k: check.get(k) for k in ('report', 'exit_code', 'duration_seconds')})
+                       for check in checks)
+        stages = load(f.parent/'timings.json', {})
+        durations = [stages.get(key) for key in ('propose_seconds', 'verify_seconds', 'live_seconds', 'ingest_seconds')]
+        timings.append(dict(round=number, **stages, total_seconds=sum(durations) if None not in durations else None))
+        min_speedup = standards['live']['tier_b']['min_workload_speedup']
+        regressed = sorted(k for k, m in measured.items() if m['speedup'] is not None and m['speedup'] < min_speedup)
+        early_stop = actual and actual.get('decision') == 'early_stop' and actual.get('expected_gain') is False
+        if checks and checks[-1]['exit_code'] == 0 and (early_stop or regressed):
+            feedback.append(dict(round=number, signal='false_negative', early_stop=bool(early_stop), regressed=regressed))
         agents.append(dict(round=number, agent=p.get('agent'), direction=p['direction'],
                            expected_gain=(actual or {}).get('expected_gain')))
-        if p.get('feedback') in ('false_negative','false_positive'):
+        if p.get('feedback') in ('false_negative','false_positive') and not any(
+            x['round'] == number and x['signal'] == p['feedback'] for x in feedback
+        ):
             feedback.append(dict(round=number, signal=p['feedback']))
-    history.extend(dict(round=None, report=f.name, exit_code=load(f)['exit_code'])
-                   for f in sorted((state/'verification').glob('*.json')))
+    for f in sorted((state/'verification').glob('*.json')):
+        report = load(f)
+        history.append(dict(round=None, report=f.name, exit_code=report['exit_code'],
+                            duration_seconds=report.get('duration_seconds')))
     c = cursor(state)
     limits = standards['outer_review']
-    signals = [x['signal'] for x in feedback]
+    signals = [f"Round {x['round']}: {x['signal']}" for x in feedback]
     if c['consecutive_incomplete'] >= limits['consecutive_incomplete_checks']:
         signals.append('repeated_incomplete: review standards or return this step to the agent')
     if c['consecutive_offline_failures'] >= limits['same_direction_offline_failures'] or c['consecutive_live_without_gain'] >= limits['live_rounds_without_gain']:
@@ -273,7 +313,10 @@ def render(state, standards, debt, main_version=None):
         signals.append('cycle handoff due' if c['cycle_round'] >= limits['cycle_rounds'][1] else 'cycle handoff eligible')
     live_ids = {rid for outcome in outcomes for rid in outcome.get('run_ids', [])}
     live = [run_ids[rid] for rid in sorted(live_ids) if rid in run_ids]
+    durations = [h['duration_seconds'] for h in history if h['duration_seconds'] is not None]
     health = dict(recorded_rounds=len(offsets), live_trials=len(live_ids), unindexed_run_ids=sorted(live_ids-run_ids.keys()),
+                  corpus_counts={k: index['overview'].get(k, 0) for k in POOLS}, round_timings=timings,
+                  verify_total_seconds=sum(durations), verify_timed_checks=len(durations),
                   live_total_cost=sum(r.get('cost') or 0 for r in live), live_total_seconds=sum(r.get('wall_seconds') or 0 for r in live),
                   missing_cost=sum(r.get('cost') is None for r in live), missing_time=sum(r.get('wall_seconds') is None for r in live),
                   verify_history=history, incomplete_checks=sum(x['exit_code']==2 for x in history), index_errors=index['overview']['errors'],
@@ -284,21 +327,33 @@ def render(state, standards, debt, main_version=None):
     boards = {'01-time': time, '02-deviation': dict(status='rounds recorded' if offsets else 'baseline only', rounds=offsets),
         '03-efficiency': health, '04-debt': dict(debt=debt, mechanism_gaps=gaps),
         '05-agents': dict(history=agents, lessons=lessons)}
+    def seconds(value):
+        return '—' if value is None else f'{value:.1f}s'
+
     summaries = {
         '01-time': time_markdown(time),
         '02-deviation': ['Baseline only: no proposals recorded.'] if not offsets else [
             line for r in offsets for line in [f"\n## Round {r['round']} — {r['status']}", *[
-                f"- {d['metric']} {d['bound']} {d['target']}, actual {d['actual']}, Δ {d['delta']}"
+                (f"- {d['instance']}: " if 'instance' in d else '- ')
+                + f"{d['metric']} {d['bound']} {d['target']}, actual {d['actual']}, Δ {d['delta']}"
                 + (' — 🔴 **MISSED**' if d['missed'] else '') for d in r['metrics']]]],
         '03-efficiency': [f"{health['recorded_rounds']} rounds, {health['live_trials']} linked live trials; "
                           f"recorded spend {health['live_total_cost']:.4f}, time {health['live_total_seconds']:.1f}s; "
                           f"{health['missing_cost']} missing cost, {health['missing_time']} missing time; "
                           f"{health['incomplete_checks']} checks exited 2. "
                           f"Expected gains recorded in {health['live_rounds_with_expected_gain']}/{health['live_rounds']} live rounds.",
+                          'Corpus pools (benchmark membership can overlap replay/diagnostic): '
+                          + ', '.join(f'{k}: {v}' for k, v in health['corpus_counts'].items()) + '.',
+                          f"Offline checks: {seconds(health['verify_total_seconds'])} across {len(durations)}/{len(history)} timed reports.",
+                          'Include development and verification time when judging overall efficiency.', '',
+                          '| Round | End to end | Propose | Verify | Live | Ingest |', '|---|---|---|---|---|---|',
+                          *['| '+t['round']+' | '+' | '.join(seconds(t.get(k)) for k in (
+                              'total_seconds','propose_seconds','verify_seconds','live_seconds','ingest_seconds'))+' |'
+                            for t in timings], '',
                           *[f'- {s}' for s in signals],
                           *[f"- {('Round '+h['round']) if h['round'] else 'Standalone'} {h['report']}: exit {h['exit_code']}" for h in history],
                           *[f'- Index error: {e}' for e in health['index_errors']]],
-        '04-debt': [f"**{debt['verdict']}** · net lines {debt['net_lines_added']} · open patches {len(debt['open_patches'])}",
+        '04-debt': [f"**{debt['verdict']}** · open patches {len(debt['open_patches'])}",
                     *[f'- {s}' for s in debt['triggers']], f'Mechanism gaps: {len(gaps)}.',
                     *[f'- {g}' for g in gaps]],
         '05-agents': [f'{len(agents)} rounds with proposals.', *[f"- {x['round']}: {x['agent'] or 'unassigned'} / {x['direction']}" for x in agents],

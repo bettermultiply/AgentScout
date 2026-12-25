@@ -2,6 +2,7 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from hashlib import sha256
 import inspect
 import json
 from pathlib import Path
@@ -10,12 +11,13 @@ import runpy
 import subprocess
 import sys
 import tempfile
+from time import perf_counter
 
 import yaml
 
 if __name__ == '__main__':
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-from corpus import HERE, ROOT, intent, jsonl, load, settled_metrics
+from corpus import HERE, ROOT, dump, intent, jsonl, load, settled_metrics
 
 ENV = {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
 OFFLINE = ROOT/'src/control_plane/policy/offline.py'
@@ -206,14 +208,26 @@ def stage(rev, dest, model):
             cfg['files'].append(name)
     if 'replay_policy/__init__.py' not in files:
         raise ValueError(f'{rev}: no policy_lib package')
+    # Replay helpers from each revision, but share the binary's wire types with
+    # the runner so isinstance checks on its typed arguments work unchanged.
+    schema = 'replay_policy/schema.py'
+    files['replay_policy/standalone_schema.py'] = files[schema]
+    cfg['files'].append('replay_policy/standalone_schema.py')
+    files[schema] = '''import sys
+try:
+    from ascout_policy import schema
+except ModuleNotFoundError as exc:
+    if exc.name != 'ascout_policy':
+        raise
+    from . import standalone_schema as schema
+sys.modules[__name__] = schema
+'''
     for name, text in files.items():
         target = dest/name
         if not target.resolve().is_relative_to(dest):
             raise ValueError(f'unsafe policy source: {name}')
         target.parent.mkdir(parents=True, exist_ok=True)
-        # The binary reserves its embedded package name. Isolate candidate and baseline
-        # implementation under another name, keeping the embedded runner/schema intact.
-        (target).write_text(re.sub(r'\bascout_policy\b', 'replay_policy', text))
+        (target).write_text(text if name == schema else re.sub(r'\bascout_policy\b', 'replay_policy', text))
     (dest/'policy.yaml').write_text(yaml.safe_dump(cfg, sort_keys=False))
     return dest/'policy.yaml'
 
@@ -242,6 +256,19 @@ def measured(answers):
     return totals
 
 
+def missing_policy_decision(answer):
+    stage, value = answer
+    return (stage.startswith('error/') and isinstance(value, str)
+            and value.startswith('missing Policy Decision '))
+
+
+def wrapped_missing_dispose(answer):
+    stage, value = answer
+    # A dispose replay also reports the missing route as a top-level error.
+    return (stage == 'error' and isinstance(value, str)
+            and re.fullmatch(r'rule\.dispose \(([^)]+)\): missing Policy Decision \1/dispose', value))
+
+
 def paired(report):
     metrics = {side: Counter() for side in ('baseline', 'candidate')}
     changes, transitions, warnings = Counter(), Counter(), Counter()
@@ -254,17 +281,42 @@ def paired(report):
             continue
         left, right = row['baseline'], row['candidate']
         flags = [k for k in ('compare_paths_uncovered', 'rule_missing') if row[k]]
-        if any(stage == 'error/evidence' for stage, _ in left + right) or (row.get('calibration') or {}).get('stage') == 'evidence':
+        calibration = row.get('calibration')
+        evidence_stage = (calibration or {}).get('stage') == 'evidence'
+        errors = [value for name, value in left + right if name == 'error/evidence']
+        example = dict(record_id=row.get('record_id'), calibration=calibration, errors=errors)
+        if not flags and evidence_stage and left == right and errors and all(
+            error == 'incomplete settlement evidence' for error in errors
+        ):
+            warnings['truncated_evidence'] += 1
+            examples.setdefault('truncated_evidence', example)
+            continue
+        if errors or evidence_stage:
             flags.append('evidence_error')
+        baseline_errors = [answer for answer in left if answer[0].startswith('error')]
+        baseline_missing = (
+            any(stage == 'rule_missing' or missing_policy_decision((stage, value)) for stage, value in left)
+            and all(missing_policy_decision(answer) or wrapped_missing_dispose(answer) for answer in baseline_errors)
+        )
+        candidate_missing = any(answer[0] == 'rule_missing' or missing_policy_decision(answer) for answer in right)
+        if candidate_missing and 'rule_missing' not in flags:
+            flags.append('rule_missing')
+        if (baseline_missing and not candidate_missing and row['candidate_errors'] == 0
+                and not row['compare_paths_uncovered'] and 'evidence_error' not in flags):
+            warnings['baseline_missing_new_rule'] += 1
+            examples.setdefault('baseline_missing_new_rule', example)
+            candidate = metrics['candidate']
+            candidate['notification_peak_chars'] = max(candidate['notification_peak_chars'],
+                                                       measured(right)['notification_peak_chars'])
+            continue
+        added += max(0, row['candidate_errors'] - (0 if baseline_missing else row['baseline_errors']))
         if flags:
             warnings.update(flags)
             for flag in flags:
-                examples.setdefault(flag, dict(record_id=row.get('record_id'), calibration=row.get('calibration'),
-                    errors=[value for name, value in left + right if name == 'error/evidence']))
+                examples.setdefault(flag, example)
             incomplete += 1
             continue
         samples += 1
-        added += max(0, row['candidate_errors'] - row['baseline_errors'])
         if left != right:
             changes[row['decision']] += 1
         old = {d['branch_id']: intent(d['intent']) for d in dict(left).get('final_disposition', [])}
@@ -277,7 +329,9 @@ def paired(report):
             peak = max(metrics[side]['notification_peak_chars'], data.pop('notification_peak_chars'))
             metrics[side].update(data)
             metrics[side]['notification_peak_chars'] = peak
-    return dict(metrics=metrics, added_errors=added, incomplete=max(incomplete, int(not samples)),
+    return dict(metrics=metrics, added_errors=added,
+                incomplete=max(incomplete, int(not (samples or warnings['truncated_evidence']
+                                                    or warnings['baseline_missing_new_rule']))),
                 samples=samples, changes=changes, transitions=transitions, warnings=warnings, examples=examples)
 
 
@@ -301,7 +355,7 @@ def verdict(report, limits):
     return (2 if report['incomplete'] > limits['max_incomplete'] else 1 if violations else 0), changes, violations
 
 
-def run_one(row, policies, binary):
+def run_one(row, policies, binary, baseline_cache=None):
     evidence = row['evidence_dir']
     result = dict(run_id=row['run_id'], instance=row['instance'], model=row['model'], spec_model=row['spec_model'],
                   checks={}, counterfactual={}, errors=[])
@@ -314,6 +368,16 @@ def run_one(row, policies, binary):
     except (RuntimeError, OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
         result['errors'].append(f'compare: {exc}')
     for side, policy in policies.items():
+        if side == 'baseline' and baseline_cache is not None:
+            try:
+                cached = load(baseline_cache)
+            except (OSError, ValueError):
+                cached = None
+            result['baseline_cache_hit'] = cached is not None
+            if cached is not None:
+                result['checks'][side] = cached['checks']
+                result['counterfactual'][side] = cached['counterfactual']
+                continue
         try:
             rc, rep = invoke([str(binary), 'policy', 'check', str(policy), '--evidence', evidence, '--json'], 600)
             if rep.get('mode') != 'check' or type(rep.get('passed')) is not bool or rc != int(not rep['passed']):
@@ -340,10 +404,26 @@ def run_one(row, policies, binary):
             result['counterfactual'][side] = rep
         except (RuntimeError, OSError, ValueError, subprocess.TimeoutExpired) as exc:
             result['errors'].append(f'{side} counterfactual: {exc}')
+    if (baseline_cache is not None and not result['baseline_cache_hit']
+            and 'baseline' in result['checks'] and 'baseline' in result['counterfactual']):
+        dump(baseline_cache, dict(checks=result['checks']['baseline'], counterfactual=result['counterfactual']['baseline']))
     return result
 
 
+def select_rows(rows, filters, matrix, *, quick=False, include_diagnostic=False):
+    eligible = [r for r in rows if (r['replay_full'] or (include_diagnostic and r['diagnostic_only'])) and all(
+        any(v in r['snippets'] for v in values) if k == 'tag' else r[k] in values for k, values in filters.items())]
+    if quick:
+        latest = {}
+        for row in sorted(eligible, key=lambda r: (r['recorded_at_ms'], r['run_id'])):
+            if row['instance'] in matrix:
+                latest[row['instance']] = row
+        eligible = list(latest.values())
+    return sorted(eligible, key=lambda r: -r['record_count'])
+
+
 def verify(args, state, standards):
+    started = perf_counter()
     report = dict(runs=[], metrics={k: Counter() for k in ('baseline','candidate')}, added_errors=0, incomplete=0,
                   candidate_starts_measure='immediate admissions at recorded decision points')
     try:
@@ -356,29 +436,43 @@ def verify(args, state, standards):
             text=True, env=ENV).strip()) for k,v in requested.items()}
         report.update(revisions=revs, binary=str(binary))
         corpus = load(state/'corpus.json')
-        if corpus is None:
-            raise ValueError('run ingest before verify')
+        if corpus is None or corpus.get('version') != 2:
+            raise ValueError('run ingest before verify to refresh the v1.1 corpus index')
         filters = {k: getattr(args,k) for k in ('instance','model','spec_model','tag','run_id') if getattr(args,k)}
-        report['filters'] = filters
-        rows = [r for r in corpus['runs'] if r['usable'] and all(
-            any(v in r['snippets'] for v in values) if k == 'tag' else r[k] in values for k, values in filters.items())]
+        report.update(filters=filters, quick=args.quick, include_diagnostic=args.include_diagnostic)
+        rows = select_rows(corpus['runs'], filters, standards['matrix'], quick=args.quick,
+                           include_diagnostic=args.include_diagnostic)
         if not rows:
-            raise ValueError('no usable recordings matched')
-        if not filters and corpus['overview']['errors']:
-            report['incomplete'] += len(corpus['overview']['errors'])
+            raise ValueError('no eligible recordings matched')
+        if args.include_diagnostic:
             report['index_errors'] = corpus['overview']['errors']
+
+        fingerprint = binary.stat()
+        cache_seed = (str(binary), fingerprint.st_mtime_ns, fingerprint.st_size, revs['baseline'],
+                      *(sha256(path.read_bytes()).hexdigest() for path in (
+                          Path(__file__), Path(__file__).with_name('corpus.py'), OFFLINE)))
+
+        def replay(row):
+            if row['spec_model'] not in families:
+                return dict(run_id=row['run_id'], errors=['no unambiguous recorded speculation model'])
+            cache = None
+            if revs['baseline'] != 'WORKTREE':
+                key = (*cache_seed, row['spec_model'], row['run_id'], row['record_count'], row['evidence_dir'])
+                cache = state/'cache/verify'/(sha256(json.dumps(key).encode()).hexdigest()+'.json')
+            return run_one(row, families[row['spec_model']], binary, cache)
+
         with tempfile.TemporaryDirectory(prefix='policy-replay-') as temp:
             families = {model: {side: stage(rev, Path(temp)/f'{i}-{side}', model) for side, rev in revs.items()}
                         for i, model in enumerate(sorted({r['spec_model'] for r in rows if r['spec_model']}))}
             with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-                report['runs'] = list(pool.map(
-                    lambda r: run_one(r, families[r['spec_model']], binary) if r['spec_model'] in families else
-                    {'run_id': r['run_id'], 'errors': ['no unambiguous recorded speculation model']}, rows))
+                report['runs'] = list(pool.map(replay, rows))
     except (RuntimeError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError, yaml.YAMLError) as exc:
         report['error'] = str(exc)
         report['incomplete'] += 1
     count = len(report['runs'])
-    report.update(run_count=count, samples=0, counterfactual={k: Counter() for k in report['metrics']},
+    cache = Counter(r.get('baseline_cache_hit') for r in report['runs'])
+    report.update(run_count=count, samples=0, baseline_cache_hits=cache[True], baseline_cache_misses=cache[False],
+                  counterfactual={k: Counter() for k in report['metrics']},
                   counterfactual_lost=Counter(), transitions=Counter(), changes=Counter(), warnings=Counter())
     for result in report['runs']:
         report['incomplete'] += len(result['errors'])
@@ -394,7 +488,9 @@ def verify(args, state, standards):
                 total['notification_peak_chars'] = peak
         checks = result.get('checks', {})
         if 'baseline' in checks and 'candidate' in checks:
-            report['added_errors'] += sum((Counter(checks['candidate']) - Counter(checks['baseline'])).values())
+            cases = {side: Counter(tuple(case) if isinstance(case, list) else case for case in failed)
+                     for side, failed in checks.items()}
+            report['added_errors'] += sum((cases['candidate'] - cases['baseline']).values())
         cf = result.get('counterfactual', {})
         for side, probe_report in cf.items():
             report['counterfactual'][side].update(probe_report['counts'])
@@ -404,9 +500,13 @@ def verify(args, state, standards):
                 report['counterfactual_lost'][key] += len(hits[0] - hits[1])
     for total in report['metrics'].values():
         n = total['candidate_starts']
-        total.update({f'{k}_rate': total[k] / n if n else None for k in ('Promote','Salvage','Reuse','Yield','Discard')})
+        for k in ('Promote', 'Salvage', 'Reuse', 'Yield', 'Discard'):
+            total[f'{k}_rate'] = total[k] / n if n else None
+    if not report['samples'] and not report['incomplete']:
+        report['incomplete'] = 1
+        report['error'] = 'no comparable policy samples'
     code, report['growth'], report['violations'] = verdict(report, standards['offline'])
-    return code, dict(report, exit_code=code)
+    return code, dict(report, exit_code=code, duration_seconds=perf_counter()-started)
 
 
 if __name__ == '__main__':

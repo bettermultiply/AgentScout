@@ -2,6 +2,7 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+from types import SimpleNamespace
 import sys
 import tempfile
 import unittest
@@ -50,18 +51,18 @@ class PolicyLoopTest(unittest.TestCase):
         baseline = STANDARDS['live']['baseline_policy']
         common = dict(instance=instance, model='mock', acceptance_exit=None, timing={'authority_model_count': 1})
         rows = [
-            dict(common, run_id='baseline', policy=baseline, policy_version=baseline, wall_seconds=30, status='succeeded'),
+            dict(common, run_id='baseline', policy=baseline, policy_version=baseline, wall_seconds=30, status='succeeded', live_benchmark=True),
             dict(common, run_id='timeout', policy='coding', policy_version='coding', wall_seconds=60, status='failed',
-                 snippets={'authority_model_timeout': {}}),
+                 snippets={'authority_model_timeout': {}}, live_benchmark=True),
             dict(common, run_id='zero-turn', policy='coding', policy_version='coding', wall_seconds=1, status='failed',
-                 timing={'authority_model_count': 0}),
+                 timing={'authority_model_count': 0}, live_benchmark=False),
             dict(common, run_id='http-503', policy=baseline, policy_version=baseline, wall_seconds=1, status='failed',
-                 startup_failure='503'),
+                 startup_failure='503', live_benchmark=False),
         ]
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
-            corpus.dump(state/'corpus.json', dict(runs=rows, overview=dict(errors=[])))
-            debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'], 0)
+            corpus.dump(state/'corpus.json', dict(version=2, runs=rows, overview=dict(errors=[])))
+            debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
             reviews = board.render(state, STANDARDS, debt)
             result = corpus.load(reviews/'01-time.json')
             cohort, = result['cohorts']
@@ -74,8 +75,9 @@ class PolicyLoopTest(unittest.TestCase):
             self.assertIn('`http-503`, `zero-turn`', md)
 
     def test_round_verification_enforces_current_patch_debt(self):
-        clean = board.ledger(dict(patches=[]), STANDARDS['patch_debt'], 0)
-        debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'], 151)
+        clean = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
+        patches = [dict(id=str(i), kind='task_patch', status='open', module='test', round=i) for i in range(3)]
+        debt = board.ledger(dict(patches=patches), STANDARDS['patch_debt'])
         for initial in (clean, debt):
             with self.subTest(initial=initial['verdict']), tempfile.TemporaryDirectory() as temp:
                 state = Path(temp)
@@ -88,7 +90,7 @@ class PolicyLoopTest(unittest.TestCase):
                 draft = board.proposal(folder)
                 self.assertEqual((draft['mode'], draft['triggers']), (expected_mode, initial['triggers']))
                 draft['objective'] = 'speed up'
-                draft['predictions']['wall_seconds']['at_most'] = 30
+                draft['predictions']['per_workload'][STANDARDS['matrix'][0]]['wall_seconds_at_most'] = 30
                 with patch.object(board, 'patch_debt', return_value=debt), patch.object(verify, 'verify', return_value=(0, {})) as replay:
                     for kind in ('task_patch', 'model_patch', 'general_logic'):
                         draft['kind'] = kind
@@ -121,7 +123,7 @@ class PolicyLoopTest(unittest.TestCase):
                 self.assertEqual(code, 0)
                 self.assertEqual(result['cursor']['budget_remaining'], budget)
                 args = ('ingest', '--bench-runs', str(bench), '--experiments', str(experiments), '--history-runs', str(history))
-                debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'], 0)
+                debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
                 with patch.object(board, 'patch_debt', return_value=debt):
                     code, result = self.cli(state, *args)
                 remaining = None if budget is None else budget-2.5
@@ -135,18 +137,138 @@ class PolicyLoopTest(unittest.TestCase):
         def patch(i, module, kind='task_patch', status='open'):
             return dict(id=str(i), module=module, round=i, kind=kind, status=status)
 
-        def gate(patches, net=0, for_pr=False):
-            return board.ledger(dict(patches=patches), STANDARDS['patch_debt'], net, for_pr)['verdict']
+        def gate(patches, for_pr=False):
+            return board.ledger(dict(patches=patches), STANDARDS['patch_debt'], for_pr)['verdict']
 
         p = [patch(i, f'module{i}') for i in range(5)]
         self.assertEqual(gate(p[:4]), 'PASS')
         self.assertEqual(gate(p), 'CONSOLIDATION_REQUIRED')
         self.assertEqual(gate([patch(1,'a'), patch(2,'a'), patch(4,'a')]), 'PASS')
         self.assertEqual(gate([patch(1,'a'), patch(2,'a'), patch(3,'a')]), 'CONSOLIDATION_REQUIRED')
-        self.assertEqual(gate([], 150), 'PASS')
-        self.assertEqual(gate([], 151), 'CONSOLIDATION_REQUIRED')
+        self.assertEqual(gate([]), 'PASS')
+        self.assertEqual(set(STANDARDS['patch_debt']),
+                         {'max_open_patches', 'max_consecutive_same_module', 'require_clean_for_pr'})
         self.assertEqual(gate([patch(1,'a','general_logic'), patch(2,'a',status='consolidated')], for_pr=True), 'PASS')
         self.assertEqual(gate([patch(1,'a','model_patch')], for_pr=True), 'CONSOLIDATION_REQUIRED')
+
+    def test_corpus_classifies_by_use(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            scene_id = '1' * 64
+            for name in ('full', 'truncated', 'legacy', 'serial', 'startup', 'zero', 'broken'):
+                run = root/'bench'/name
+                evidence = run/'policy_evidence'
+                (evidence/'blobs').mkdir(parents=True)
+                policy = 'serial-baseline' if name == 'serial' else 'coding'
+                corpus.dump(run/'policy.json', {'name': policy})
+                action = dict(branch_id='authority', action_id='model-1', action_kind='model_inference')
+                error = 'HTTP 503' if name == 'startup' else ''
+                terminal = 'failed' if error else 'succeeded'
+                events = [dict(message='task_started', t_ms=0)]
+                if name != 'zero':
+                    events.extend([dict(message='action_started', t_ms=10, arguments={'model': 'mock'}, **action),
+                                   dict(message='action_finished', t_ms=20, status=terminal, error=error, **action)])
+                events.append(dict(message='task_completed', t_ms=50, status=terminal))
+                (run/'events.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in events))
+                if name != 'serial':
+                    corpus.dump(evidence/'policy_bundle.json', {'bundles': {'b': {'requires': {'models': ['draft']}}}})
+                    if name != 'broken':
+                        pending = {'cmd': {}} if name == 'legacy' else {'cmd': {'deadline_at': 100}}
+                        corpus.dump(evidence/'blobs'/f'{scene_id}.json', dict(tree=dict(pending_commands=pending)))
+                    statuses = [dict(state='complete', scene=scene_id)] * 10
+                    if name == 'truncated':
+                        statuses.append(dict(state='incomplete', reason='incomplete settlement evidence'))
+                    (evidence/'records.jsonl').write_text(''.join(json.dumps(dict(record_id=str(i), bundle='b',
+                        at_ms=i, status=status))+'\n' for i, status in enumerate(statuses)))
+                corpus.dump(root/'experiments'/name/'metrics.json', dict(run_id=name,
+                    instance=STANDARDS['matrix'][0], acceptance_exit=0 if terminal == 'succeeded' else None))
+            overview = corpus.ingest(root/'bench', root/'experiments', root/'history', root/'state')
+            self.assertEqual({k: overview[k] for k in corpus.POOLS},
+                             dict(replay_full=1, diagnostic_only=2, live_benchmark=4, invalid=3))
+            rows = corpus.load(root/'state/corpus.json')['runs']
+            self.assertEqual([r['run_id'] for r in verify.select_rows(rows, {}, STANDARDS['matrix'])], ['full'])
+            self.assertEqual({r['run_id'] for r in verify.select_rows(rows, {}, STANDARDS['matrix'],
+                include_diagnostic=True)}, {'full', 'legacy', 'truncated'})
+
+    def test_quick_samples_only_latest_complete_recording_per_workload(self):
+        rows = [dict(run_id=f'{instance}-{i}', instance=instance, record_count=20-i, recorded_at_ms=i,
+                     replay_full=i != 2, diagnostic_only=i == 2)
+                for instance in (*STANDARDS['matrix'], 'out-of-matrix') for i in range(3)]
+        chosen = verify.select_rows(rows, {}, STANDARDS['matrix'], quick=True)
+        self.assertCountEqual([r['run_id'] for r in chosen], [f'{k}-1' for k in STANDARDS['matrix']])
+
+    def test_verify_caches_only_baseline_check_and_probe(self):
+        def invoke(command, timeout):
+            if command[1:3] == ['policy', 'compare']:
+                row = dict(baseline=[], candidate=[], decision='dispose', compare_paths_uncovered=False,
+                           baseline_errors=0, candidate_errors=0, rule_missing=False)
+                return 0, dict(calibrated=[row], diagnostic=[])
+            if command[1:3] == ['policy', 'check']:
+                return 1, dict(mode='check', passed=False, checks=dict(equivalence=[],
+                    safety=[dict(sample='sample', variant='variant', passed=False)]))
+            return 0, dict(counts={}, hits={key: [] for key in verify.METRICS})
+
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            binary = state/'ascout'
+            binary.touch()
+            row = dict(run_id='run', run_dir=temp, evidence_dir=temp, replay_full=True, diagnostic_only=False,
+                       instance=STANDARDS['matrix'][0], record_count=20, model='mock', spec_model='draft')
+            corpus.dump(state/'corpus.json', dict(version=2, runs=[row]))
+            args = SimpleNamespace(base_rev='BASE', candidate_rev='WORKTREE', ascout_bin=binary, jobs=1,
+                instance=[], model=[], spec_model=[], tag=[], run_id=[], quick=False, include_diagnostic=False)
+            with patch.object(verify.subprocess, 'check_output', return_value='baseline-hash'), \
+                    patch.object(verify, 'stage', side_effect=lambda rev, dest, model: dest/'policy.yaml'), \
+                    patch.object(verify, 'invoke', side_effect=invoke) as execute:
+                code, first = verify.verify(args, state, STANDARDS)
+                self.assertEqual((code, first['baseline_cache_hits'], first['baseline_cache_misses'], execute.call_count),
+                                 (0, 0, 1, 5))
+                execute.reset_mock()
+                code, second = verify.verify(args, state, STANDARDS)
+                self.assertEqual((code, second['baseline_cache_hits'], second['baseline_cache_misses'], execute.call_count),
+                                 (0, 1, 0, 3))
+                self.assertGreaterEqual(second['duration_seconds'], 0)
+                binary.write_text('different size')
+                self.assertEqual(verify.verify(args, state, STANDARDS)[1]['baseline_cache_misses'], 1)
+
+    def test_early_stop_compares_one_workload_and_flags_false_negative(self):
+        with tempfile.TemporaryDirectory() as temp:
+            state = Path(temp)
+            folder = state/'rounds/0001'
+            folder.mkdir(parents=True)
+            instance, unrun = STANDARDS['matrix'][:2]
+            predictions = {k: dict(wall_seconds_at_most=35, speedup_at_least=1) for k in (instance, unrun)}
+            (folder/'proposal.yaml').write_text(yaml.safe_dump(dict(direction='fast', predictions=dict(per_workload=predictions))))
+            actual = dict(decision='early_stop', expected_gain=False, run_ids=['one'], metrics=dict(wall_seconds=34))
+            corpus.dump(folder/'actual.json', actual)
+            corpus.dump(folder/'verify-1.json', dict(exit_code=0, duration_seconds=2))
+            common = dict(instance=instance, environment='mock', model='mock', driver='mock', thinking='mock',
+                          status='succeeded', acceptance_exit=0, timing={}, live_benchmark=True)
+            rows = [dict(common, run_id=name, policy=policy, policy_version=policy, wall_seconds=wall,
+                         environment=env) for name, policy, wall, env in (
+                         ('one', 'coding', 34, 'mock'), ('ref-a', 'serial-baseline', 38, 'mock'),
+                         ('ref-b', 'serial-baseline', 42, 'mock'), ('wrong-cohort', 'serial-baseline', 100, 'other'))]
+            corpus.dump(state/'corpus.json', dict(version=2, runs=rows, overview=dict(errors=[])))
+            debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
+            reviews = board.render(state, STANDARDS, debt)
+            measured = corpus.load(reviews/'02-deviation.json')['rounds'][0]['metrics']
+            self.assertEqual({(m['instance'], m['metric']): m['actual'] for m in measured},
+                             {(instance, 'wall_seconds'): 34, (instance, 'speedup'): 40/34})
+            health = corpus.load(reviews/'03-efficiency.json')
+            self.assertEqual(health['verify_total_seconds'], 2)
+            self.assertEqual(health['feedback'], [dict(round='0001', signal='false_negative', early_stop=True, regressed=[])])
+            # A standalone green check cannot override the latest formal failure.
+            corpus.dump(folder/'verify-2.json', dict(exit_code=1))
+            corpus.dump(state/'verification/quick.json', dict(exit_code=0))
+            board.render(state, STANDARDS, debt)
+            self.assertEqual(corpus.load(reviews/'03-efficiency.json')['feedback'], [])
+            # Even without early stop, a measured regression is a false negative.
+            corpus.dump(folder/'verify-3.json', dict(exit_code=0))
+            corpus.dump(folder/'actual.json', dict(actual, decision='continue', expected_gain=True))
+            rows[0]['wall_seconds'] = 60
+            corpus.dump(state/'corpus.json', dict(version=2, runs=rows, overview=dict(errors=[])))
+            board.render(state, STANDARDS, debt)
+            self.assertEqual(corpus.load(reviews/'03-efficiency.json')['feedback'][0]['regressed'], [instance])
 
     def test_offline_verdict(self):
         b = dict(candidate_starts=100, notification_chars=20000, Promote=10)
@@ -178,15 +300,83 @@ class PolicyLoopTest(unittest.TestCase):
         self.assertEqual(result['metrics']['candidate']['notification_peak_chars'], 2)
         self.assertEqual(result['metrics']['candidate']['Reuse'], 1)
 
+    def test_baseline_missing_new_rule_excludes_growth_but_checks_candidate(self):
+        limits = STANDARDS['offline']
+        cap = limits['max_notification_batch_chars']
+        common = dict(record_id='new', decision='dispose', compare_paths_uncovered=False,
+                      baseline_errors=0, candidate_errors=0, rule_missing=False)
+        good = dict(common, baseline=[], candidate=[])
+        for left, missing, baseline_errors in (
+            ([['rule_missing', 'sandbox_trial']], True, 0),
+            ([['error/candidate-2', 'missing Policy Decision sandbox_trial/match'],
+              ['error', 'rule.dispose (sandbox_trial): missing Policy Decision sandbox_trial/dispose']], False, 2),
+        ):
+            for size in (cap, cap + 1):
+                with self.subTest(left=left, size=size):
+                    answers = [['outcome', 'Admit'], ['final_disposition', [{'branch_id': 'trial',
+                        'intent': {'Salvage': {'results': [{'notification': 'x' * size}]}}}]]]
+                    row = dict(common, baseline=left, candidate=answers,
+                               baseline_errors=baseline_errors, rule_missing=missing)
+                    result = verify.paired(dict(calibrated=[] if size == cap else [good], diagnostic=[row]))
+                    self.assertEqual(result['incomplete'], 0)
+                    self.assertEqual(result['warnings']['baseline_missing_new_rule'], 1)
+                    self.assertEqual(result['examples']['baseline_missing_new_rule']['record_id'], 'new')
+                    self.assertEqual(result['metrics']['candidate']['notification_peak_chars'], size)
+                    code, growth, violations = verify.verdict(result, limits)
+                    self.assertEqual(growth, dict(notification_chars=0, candidate_starts=0))
+                    self.assertEqual(code, int(size > cap))
+                    self.assertEqual(violations, ['notification_peak_chars'] if size > cap else [])
+
+            for right, candidate_missing, candidate_errors in (
+                ([['rule_missing', 'sandbox_trial']], True, 0),
+                ([['error/candidate-2', 'candidate failed']], False, 1),
+            ):
+                with self.subTest(left=left, right=right):
+                    row = dict(common, baseline=left, candidate=right, baseline_errors=baseline_errors,
+                               candidate_errors=candidate_errors, rule_missing=missing or candidate_missing)
+                    result = verify.paired(dict(calibrated=[good], diagnostic=[row]))
+                    self.assertEqual(result['warnings']['baseline_missing_new_rule'], 0)
+                    self.assertGreater(verify.verdict(result, limits)[0], 0)
+                    if candidate_missing:
+                        self.assertEqual(result['incomplete'], 1)
+                    else:
+                        self.assertEqual(result['added_errors'], 1)
+
+    def test_recording_truncation_warns_but_other_evidence_errors_block(self):
+        common = dict(record_id='record', decision='dispose', compare_paths_uncovered=False, rule_missing=False)
+        good = dict(common, baseline=[], candidate=[], baseline_errors=0, candidate_errors=0)
+        truncated = [['error/evidence', 'incomplete settlement evidence']]
+        other = [['error/evidence', 'other evidence failure']]
+        for left, right, overrides, warning, added in (
+            (truncated, truncated, {}, 'truncated_evidence', 0),
+            (truncated, other, {}, 'evidence_error', 0),
+            (other, other, {}, 'evidence_error', 0),
+            ([], truncated, {}, 'evidence_error', 1),
+            (truncated, truncated, {'rule_missing': True}, 'evidence_error', 0),
+            (truncated, truncated, {'compare_paths_uncovered': True}, 'evidence_error', 0),
+            (truncated, truncated, {'calibration': None}, 'evidence_error', 0),
+        ):
+            with self.subTest(left=left, right=right, overrides=overrides):
+                row = dict(common, baseline=left, candidate=right, baseline_errors=len(left),
+                           candidate_errors=len(right), calibration={'stage': 'evidence'})
+                row.update(overrides)
+                calibrated = [] if warning == 'truncated_evidence' else [good]
+                result = verify.paired(dict(calibrated=calibrated, diagnostic=[row]))
+                self.assertEqual(result['warnings'][warning], 1)
+                self.assertEqual(result['examples'][warning]['record_id'], 'record')
+                self.assertEqual(result['incomplete'], int(warning == 'evidence_error'))
+                self.assertEqual(result['added_errors'], added)
+                self.assertEqual(result['samples'], len(calibrated))
+
     def test_cursor_and_red_deviation_board(self):
         with tempfile.TemporaryDirectory() as temp:
             state = Path(temp)
             self.assertEqual(board.cursor(state)['stage'], 'propose')
             outer = STANDARDS['outer_review']
-            debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'], 0)
+            debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
 
             def advance(action, **data):
-                return board.advance(state, action, outer=outer, debt=debt, **data)
+                return board.advance(state, action, outer=outer, debt=debt, matrix=STANDARDS['matrix'], **data)
 
             self.assertEqual(advance('init', direction='faster', agent='mock')['stage'], 'verify')
             with self.assertRaises(ValueError):
@@ -205,7 +395,7 @@ class PolicyLoopTest(unittest.TestCase):
             proposal['predictions'] = {'wall_seconds': {'at_most': 20}, 'positive_hits':{'at_least': 1}}
             (folder/'proposal.yaml').write_text(yaml.safe_dump(proposal))
             corpus.dump(folder/'actual.json', dict(metrics=dict(wall_seconds=23, positive_hits=1)))
-            corpus.dump(state/'corpus.json', dict(runs=[], overview=dict(errors=[])))
+            corpus.dump(state/'corpus.json', dict(version=2, runs=[], overview=dict(errors=[])))
             reviews = board.render(state, STANDARDS, debt)
             self.assertEqual(len(list(reviews.iterdir())), 10)
             self.assertIn('🔴 **MISSED**', (reviews/'02-deviation.md').read_text())
@@ -219,8 +409,8 @@ class PolicyLoopTest(unittest.TestCase):
             for policy, version, duration in [('serial-baseline','serial',120), ('coding','old',105), ('coding','new',100)]:
                 rows.append(dict(instance=k, policy=policy, policy_version=version, environment='mock-env',
                                  model='mock', driver='mock', cost=1, status='succeeded', acceptance_exit=0,
-                                 timing={}, wall_seconds=duration))
-        debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'], 0)
+                                 timing={}, wall_seconds=duration, live_benchmark=True))
+        debt = board.ledger(dict(patches=[]), STANDARDS['patch_debt'])
         result = board.time_ledger(rows, STANDARDS, debt,'old')['cohorts'][0]
         self.assertEqual(result['comparisons']['new']['tier_b'], 'PASS')
         self.assertEqual(result['comparisons']['new']['metrics']['matrix_speedup'], 1.2)

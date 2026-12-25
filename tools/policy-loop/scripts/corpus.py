@@ -12,6 +12,58 @@ BENCH = Path('/var/tmp/ascout-bench-home/.local/share/ascout/runs')
 EXPERIMENT = Path('/var/tmp/ascout-iter-20261223')
 HISTORY = Path.home() / '.local/share/ascout/runs'
 OUTCOMES = ('Promote', 'Salvage', 'Yield', 'Discard', 'Reuse')
+POOLS = ('replay_full', 'diagnostic_only', 'live_benchmark', 'invalid')
+
+
+def startup_failed(row):
+    return bool(row.get('startup_failure')) or not row['timing']['authority_model_count']
+
+
+def classify(row, evidence, records, bundles):
+    pools = dict.fromkeys(POOLS, False)
+    if startup_failed(row):
+        pools['invalid'] = True
+        return pools, ['startup HTTP ' + row['startup_failure'] if row['startup_failure'] else 'no authority inference']
+
+    status = row['status'].split(':', 1)[0]
+    terminal = status in ('succeeded', 'failed', 'task_failed', 'turn_failed') or row['acceptance_exit'] is not None
+    pools['live_benchmark'] = bool(terminal and row['instance'] and row['policy'] and row['model']
+                                   and row['wall_seconds'] is not None)
+    seen = set()
+    truncated = 'evidence_overflow' in row['snippets']
+    legacy = False
+    for record in records:
+        status = record['status']
+        if status['state'] == 'incomplete':
+            truncated = True
+            continue
+        if status['state'] != 'complete' or record.get('bundle') not in bundles:
+            raise ValueError(f"{record['record_id']}: missing or invalid replay bundle")
+        scene = status['scene']
+        if scene in seen:
+            continue
+        if not re.fullmatch(r'[a-fA-F0-9]{64}', scene):
+            raise ValueError(f'invalid scene ID: {scene}')
+        snapshot = (evidence/'blobs'/f'{scene}.json').read_bytes()
+        # Empty command maps need no inspection. Parse nonempty ones to check the old wire shape.
+        if b'"pending_commands":{}' not in snapshot:
+            commands = json.loads(snapshot)['tree']['pending_commands']
+            legacy |= any('deadline_at' not in command for command in commands.values())
+        seen.add(scene)
+
+    reasons = []
+    if len(records) < 10:
+        reasons.append('record_count < 10')
+    if not seen or not row['spec_model']:
+        reasons.append('no replayable bundle/scene or unambiguous speculation model')
+    if truncated:
+        reasons.append('incomplete settlement evidence')
+    if legacy:
+        reasons.append('legacy scene: pending command missing deadline_at')
+    pools['replay_full'] = not reasons
+    pools['diagnostic_only'] = bool(records and bundles and (truncated or legacy))
+    pools['invalid'] = not any(pools.values())
+    return pools, reasons
 
 
 def load(path, default=None):
@@ -201,7 +253,8 @@ def ingest(bench, experiment, history, state):
         try:
             m = load(f)
             if (exit_file := f.parent / 'acceptance_exit').is_file():
-                m['acceptance_exit'] = int(exit_file.read_text().strip())
+                exit_value = exit_file.read_text().strip()
+                m['acceptance_exit'] = None if exit_value == 'null' else int(exit_value)
             if m.get('run_id'):
                 metadata[m['run_id']] = (f, m)
                 if m.get('run_dir') and Path(m['run_dir']).is_dir():
@@ -235,16 +288,10 @@ def ingest(bench, experiment, history, state):
                 if log.is_file() and (match := re.search(r'^Official test process exit: (\d+)\s*$', log.read_text(), re.M)):
                     acceptance = int(match[1])
             bundle_ids = sorted(set(bundles) | {r['bundle'] for r in records if 'bundle' in r})
-            reasons = []
-            if len(records) < 10:
-                reasons.append('record_count < 10')
-            if ev['startup_failure']:
-                reasons.append('startup HTTP ' + ev['startup_failure'])
-            if not bundles or not any(r.get('status', {}).get('state') == 'complete' for r in records):
-                reasons.append('no replayable bundle/scene')
             counts, batches = settled_metrics(a for r in records for a in r.get('status', {}).get('answers', []))
             candidates = m.get('candidate_branches', ev['candidate_starts'])
-            rows.append(dict(run_id=run.name, run_dir=str(run), evidence_dir=str(evidence), record_count=len(records),
+            row = dict(run_id=run.name, run_dir=str(run), evidence_dir=str(evidence), record_count=len(records),
+                recorded_at_ms=max((r.get('at_ms') or 0 for r in records), default=0),
                 model=m.get('model') or ev['model'], spec_model=spec_models[0] if len(spec_models) == 1 else None,
                 spec_models=spec_models, policy=policy_name,
                 policy_version=m.get('policy_version') or (policy_name or 'unknown') +
@@ -253,20 +300,23 @@ def ingest(bench, experiment, history, state):
                 environment=m.get('environment'), driver=ev['driver'], thinking=m.get('thinking'),
                 status=m.get('status') or ev['status'], acceptance_exit=acceptance, startup_failure=ev['startup_failure'],
                 wall_seconds=m.get('wall_seconds', ev['wall_seconds']), cost=m.get('cost', ev['cost']),
-                metadata_source=str(source) if source else None, snippets=snippets(records, ev), usable=not reasons,
-                unusable_reasons=reasons, timing=ev['timing'], max_context_chars=ev['max_context_chars'],
+                metadata_source=str(source) if source else None, snippets=snippets(records, ev),
+                timing=ev['timing'], max_context_chars=ev['max_context_chars'],
                 candidate_starts=candidates, outcomes=counts,
                 outcome_rates={k: v / candidates if candidates else None for k, v in counts.items()},
                 notification_chars=sum(batches), notification_peak_chars=max(batches, default=0),
                 context_notification_chars=ev['context_notification_chars'],
-                context_notification_peak_chars=ev['context_notification_peak_chars']))
-        except (OSError, ValueError, TypeError, KeyError) as exc:
+                context_notification_peak_chars=ev['context_notification_peak_chars'])
+            pools, reasons = classify(row, evidence, records, bundles)
+            rows.append(dict(row, **pools, replay_exclusions=reasons))
+        except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
             errors.append(f'{run}: {exc}')
-            rows.append(dict(run_id=run.name, run_dir=str(run), usable=False, unusable_reasons=[str(exc)]))
+            rows.append(dict(run_id=run.name, run_dir=str(run), **{k: k == 'invalid' for k in POOLS},
+                             replay_exclusions=[str(exc)]))
     missing = sorted(set(metadata) - {row['run_id'] for row in rows})
     errors.extend(f'{run_id}: recorded metrics but no local run directory' for run_id in missing)
-    overview = dict(indexed=len(rows), usable=sum(r['usable'] for r in rows),
+    overview = dict(indexed=len(rows), **{k: sum(r[k] for r in rows) for k in POOLS},
                     with_evidence=sum((Path(r['run_dir'])/'policy_evidence/records.jsonl').is_file() for r in rows),
                     history_overview_only=len(history_paths - paths), errors=errors)
-    dump(state/'corpus.json', dict(version=1, runs=rows, overview=overview))
+    dump(state/'corpus.json', dict(version=2, runs=rows, overview=overview))
     return overview

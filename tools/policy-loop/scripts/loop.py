@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -29,8 +30,11 @@ def parser():
     check.add_argument('--base-rev', default='HEAD')
     check.add_argument('--candidate-rev', default='WORKTREE')
     check.add_argument('--ascout-bin', type=Path, default=corpus.ROOT/'target/release/ascout-control-plane')
-    check.add_argument('--jobs', type=int, default=4)
-    check.add_argument('--round', action='store_true', help='apply an unfiltered verification result to the current round')
+    check.add_argument('--jobs', type=int, default=min(12, os.cpu_count() or 4))
+    mode = check.add_mutually_exclusive_group()
+    mode.add_argument('--round', action='store_true', help='apply an unfiltered verification result to the current round')
+    mode.add_argument('--quick', action='store_true', help='replay the latest complete recording per matrix workload')
+    mode.add_argument('--include-diagnostic', action='store_true', help='also inspect truncated or legacy recordings')
     for name in ('instance','model','spec-model','tag','run-id'):
         check.add_argument(f'--{name}', action='append', default=[], help='repeat to accept alternate values')
     review = commands.add_parser('board', help='generate all five review boards')
@@ -51,6 +55,23 @@ def timestamp():
     return datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S.%fZ')
 
 
+def worktree_changes():
+    status = subprocess.check_output(['git', '-C', str(corpus.ROOT), 'status', '--porcelain=v1',
+                                      '-z', '--no-renames', '--untracked-files=all'])
+    paths = sorted(os.fsdecode(entry[3:]) for entry in status.split(b'\0') if entry)
+    categories = dict(mechanism=[], policy_loop=[], policy=[])
+    knowledge = False
+    for path in paths:
+        knowledge |= path.startswith('tools/policy-loop/knowledge/')
+        if path == 'tools/policy-loop/knowledge/mechanism_gaps.yaml' or path.startswith(('src/', 'instrumentation/')):
+            categories['mechanism'].append(path)
+        elif path.startswith('tools/policy-loop/'):
+            categories['policy_loop'].append(path)
+        elif path.startswith(('assets/policy/', 'policy_lib/')):
+            categories['policy'].append(path)
+    return dict(knowledge_modified=knowledge, uncommitted_categories=categories)
+
+
 def main():
     p = parser()
     a = p.parse_args()
@@ -63,10 +84,17 @@ def main():
         folder = board.round_dir(state, c)
         code = 0
         if cmd == 'status':
-            result = board.advance(state,'resume',new_cycle=a.new_cycle,outer=outer) if a.resume or a.new_cycle else c
+            if a.resume or a.new_cycle:
+                result = board.advance(state,'resume',new_cycle=a.new_cycle,outer=outer)
+            else:
+                result = c
+                if not (state/'cursor.json').exists():
+                    c['stage_started_at'] = datetime.now(timezone.utc).isoformat()
+                    corpus.dump(state/'cursor.json', c)
+            result.update(worktree_changes())
         elif cmd == 'init-round':
             result = board.advance(state,'init',direction=a.direction,agent=a.agent,outer=outer,
-                                   debt=board.patch_debt(standards))
+                                   matrix=standards['matrix'], debt=board.patch_debt(standards))
         elif cmd == 'ingest':
             result = corpus.ingest(a.bench_runs, a.experiments, a.history_runs, state)
             if c['stage'] == 'ingest':
@@ -86,8 +114,8 @@ def main():
                     raise ValueError('some round recordings could not be indexed successfully')
                 actual['metrics'] = metrics
                 corpus.dump(folder/'actual.json', actual)
-                result['reviews'] = str(board.render(state, standards, board.patch_debt(standards)))
                 result['cursor'] = board.advance(state,'ingested',cost=metrics.get('cost'),outer=outer)
+                result['reviews'] = str(board.render(state, standards, board.patch_debt(standards)))
         elif cmd == 'ledger':
             result = board.patch_debt(standards, a.for_pr)
             code = int(result['verdict'] != 'PASS')
@@ -100,7 +128,10 @@ def main():
                 if debt['verdict'] == 'CONSOLIDATION_REQUIRED' and draft['kind'] != 'general_logic':
                     raise ValueError('CONSOLIDATION_REQUIRED: verify --round requires kind general_logic; '
                                      + '; '.join(debt['triggers']))
-                predictions = [v for b in draft['predictions'].values() if b for v in b.values()]
+                bounds = draft['predictions']
+                if 'per_workload' in bounds:
+                    bounds = bounds['per_workload']
+                predictions = [v for b in bounds.values() if b for v in b.values()]
                 if not draft['objective'] or draft['kind'] not in board.KINDS or not any(type(v) in (float,int) for v in predictions):
                     raise ValueError('complete the proposal objective, kind and a numeric prediction first')
             code, result = verify.verify(a, state, standards)
@@ -108,7 +139,8 @@ def main():
             result['report_path'] = str(target)
             corpus.dump(target, result)
             if a.round:
-                board.advance(state, ('pass','fail','incomplete')[code], outer=outer)
+                board.advance(state, ('pass','fail','incomplete')[code], outer=outer,
+                              verify_seconds=result.get('duration_seconds'))
         elif cmd == 'board':
             result = {'reviews': str(board.render(state,standards,board.patch_debt(standards),a.main_policy_version))}
         elif cmd == 'record-stop':

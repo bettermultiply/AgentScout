@@ -1,4 +1,4 @@
-version: 1
+version: 1.1
 matrix:
   - pylint-dev__pylint-6386
   - django__django-13195
@@ -31,7 +31,6 @@ live:
 patch_debt:
   max_open_patches: 5
   max_consecutive_same_module: 3
-  max_net_lines_added: 150
   require_clean_for_pr: true
 outer_review:
   cycle_rounds: [3, 5]
