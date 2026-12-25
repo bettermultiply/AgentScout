@@ -1,7 +1,7 @@
 """Run an isolated repair trial and return a reference, never a promotion."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from posixpath import normpath
 
 import ascout_policy as ap
@@ -9,7 +9,7 @@ from ascout_policy.degradation import should_stop_degraded
 from ascout_policy.guards import check_workspace_effect, is_scratch_write
 from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import split_shell_commands
-from ascout_policy.verification import is_workspace_mutation, verification_entry_outcome
+from ascout_policy.verification import verification_entry_outcome
 
 _TRIAL_MAX_CHARS = 3000
 
@@ -31,10 +31,10 @@ def sandbox_trial_admit(
         return False
     if any(entry.source_branch_id is None and entry.tool_name for entry in history):
         return False
-    for write in action_writes.by_action:
-        if write.truncated or any(not is_scratch_write(path, workspace) for path in write.published_paths):
-            return False
-    return True
+    return not any(
+        _wrote_workspace(write.published_paths, write.truncated, workspace)
+        for write in action_writes.by_action
+    )
 
 
 def sandbox_trial_predict(user_task: ap.UserTask) -> ap.WithState[ap.PredictBatch]:
@@ -53,16 +53,37 @@ def _git_diff(entry: ap.ToolRecord) -> bool:
     return all(command.source.split()[:1] == ['cd'] for command in commands[:-1])
 
 
+def _wrote_workspace(paths: Sequence[str], truncated: bool, workspace: str) -> bool:
+    return truncated or any(not is_scratch_write(path, workspace) for path in paths)
+
+
+def _entry_mutated(
+    entry: ap.ToolRecord, writes_by_action: Mapping[str, ap.ActionWriteRecord], workspace: str,
+) -> tuple[bool, tuple[str, ...]]:
+    record = writes_by_action.get(entry.action_id)
+    if record is not None:
+        paths = tuple(path for path in record.published_paths if not is_scratch_write(path, workspace))
+        return record.truncated or bool(paths), paths
+    if entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED:
+        path = entry.arguments.get('path')
+        if isinstance(path, str) and path and not is_scratch_write(path, workspace):
+            return True, (path,)
+    return False, ()
+
+
 def sandbox_trial_extent(
     progress: ap.Progress, result_facts: ap.ResultFacts, semantic_facts: ap.SemanticFacts,
+    action_writes: ap.ActionWrites,
 ) -> ap.Extent:
     completed = result_facts.completed_tools
     if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
         return ap.Extent.STOP
 
-    last_edit = max(
-        (i for i, entry in enumerate(completed) if is_workspace_mutation(entry, semantic_facts.workspace)),
-        default=-1,
+    writes_by_action = {write.action_id: write for write in action_writes.by_action}
+    last_edit = next(
+        (i for i in reversed(range(len(completed)))
+         if _entry_mutated(completed[i], writes_by_action, semantic_facts.workspace)[0]),
+        -1,
     )
     if last_edit >= 0:
         for i in range(last_edit + 1, len(completed)):
@@ -83,15 +104,29 @@ def sandbox_trial_match(
     candidate_results: Sequence[ap.ToolRecord],
     history: ap.History,
     authority_suffix: ap.AuthoritySuffix,
+    action_writes: ap.ActionWrites,
     workspace: str,
 ) -> ap.Match:
-    suffix_ids = {entry.action_id for entry in authority_suffix.completed_actions}
-    prefix = [entry for entry in history if entry.action_id not in suffix_ids]
-    for entry in (*prefix, *authority_suffix.completed_actions):
-        if entry.source_branch_id is None and is_workspace_mutation(entry, workspace):
-            return ap.Match.incompatible({'authority_already_edited': True})
+    writes = authority_suffix.action_writes
+    if writes is not None:
+        authority_edited = _wrote_workspace(writes.published_paths, writes.truncated, workspace)
+    else:
+        suffix_ids = {entry.action_id for entry in authority_suffix.completed_actions}
+        prefix = [entry for entry in history if entry.action_id not in suffix_ids]
+        authority_edited = any(
+            entry.source_branch_id is None and _entry_mutated(entry, {}, workspace)[0]
+            for entry in (*prefix, *authority_suffix.completed_actions)
+        )
+    if authority_edited:
+        return ap.Match.incompatible({'authority_already_edited': True})
 
-    edits = [(i, entry) for i, entry in enumerate(candidate_results) if is_workspace_mutation(entry, workspace)]
+    writes_by_action = {write.action_id: write for write in action_writes.by_action}
+    edits = []
+    for i, entry in enumerate(candidate_results):
+        if entry.tool_name is not None:
+            mutated, paths = _entry_mutated(entry, writes_by_action, workspace)
+            if mutated:
+                edits.append((i, entry, paths))
     if not edits:
         return ap.Match.incompatible({'verified_pass': False})
     after_edit = candidate_results[edits[-1][0] + 1:]
@@ -122,8 +157,8 @@ def sandbox_trial_match(
 
     paths, summaries = {}, []
     workspace_prefix = normpath(workspace).rstrip('/') + '/' if workspace else ''
-    for _, edit in edits:
-        if path := edit.arguments.get('path'):
+    for _, edit, edited_paths in edits:
+        for path in edited_paths:
             paths[normpath(path).removeprefix(workspace_prefix)] = None
         summaries.append(f'{edit.tool_name}: {truncate_text(str(dict(edit.arguments)), 300)}')
     for line in diff.splitlines():

@@ -69,9 +69,12 @@ rules:
           Find the root cause and apply a minimal fix in this isolated sandbox. Run the relevant
           existing tests and a minimal repro, not the full suite; do not polish new tests.
           Then run git diff alone and stop without a prose summary.
-    extent: {function: sandbox_trial_extent, max_steps: 14}
+    extent: {function: sandbox_trial_extent, max_steps: 14, action_io_scope: since_chance}
     effect: sandbox_trial_effect
-    match: {function: sandbox_trial_match, history: {mode: transcript_tail, max_entries: 32}}
+    match:
+      function: sandbox_trial_match
+      history: {mode: transcript_tail, max_entries: 32}
+      action_io_scope: since_chance
     dispose: sandbox_trial_dispose
   - name: model_explore
     admit:
