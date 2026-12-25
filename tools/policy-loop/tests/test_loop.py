@@ -294,6 +294,19 @@ class PolicyLoopTest(unittest.TestCase):
         chosen = verify.select_rows(rows, {}, STANDARDS['matrix'], quick=True)
         self.assertCountEqual([r['run_id'] for r in chosen], [f'{k}-1' for k in STANDARDS['matrix']])
 
+    def test_verify_probe_accepts_verification_with_shell_arguments(self):
+        tool = SimpleNamespace(action_id='tool', timestamp_ms=1)
+        recording = ({'branch': 'test_ahead'}, {'branch': [(2, 'dispose')]}, {'branch': []},
+                     {'branch': ('parent', 0)}, {'branch': [tool]}, {'parent': []},
+                     {'branch': [], 'parent': []}, {'parent': []}, {}, '/workspace')
+        command = 'cargo test'
+        policy = SimpleNamespace(ap=None, covers_verification_statement=lambda: None)
+        for extra in ((), ({'command': command},)):
+            policy._candidate_verification = lambda *_: (tool, command, *extra)
+            with patch.object(verify, 'collect', return_value=recording):
+                result = verify.probe(None, policy)
+            self.assertEqual(result['counts']['completed_verifications'], 1)
+
     def test_verify_caches_only_baseline_check_and_probe(self):
         def invoke(command, timeout):
             if command[1:3] == ['policy', 'compare']:

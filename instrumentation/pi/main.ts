@@ -9,6 +9,7 @@ import {
     createToolEvidenceTracker,
     formatToolActionResult,
     mergeReusedContent,
+    reusedToolText,
     pendingSiblingCalls,
     runTurnContinuation,
     READ_OPERATIONS,
@@ -227,7 +228,7 @@ type ToolReuse = {
     source_action_id: string;
     target_action_id: string;
     model_action_id: string;
-} & ({arguments: Record<string, unknown>; output_position: 'before' | 'after'} | {arguments?: never; output_position?: never});
+} & ({arguments: Record<string, unknown>; output_position: 'before' | 'after' | 'pipe'} | {arguments?: never; output_position?: never});
 const reusedToolResults = new Map<string, {source: ToolResultMessage; remainder?: ToolReuse; origin: object}>();
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
@@ -765,6 +766,15 @@ function ensureToolWrapped(tool) {
             executionResults.set(branch, operation, {evidence});
             return structuredClone(source);
         }
+        if (remainder.output_position === 'pipe') {
+            const output = reusedToolText(source.content);
+            const footer = `\n\nCommand exited with code ${(source.details as {exitCode?: number} | undefined)?.exitCode}`;
+            const input = Buffer.from(source.isError && output.endsWith(footer) ? output.slice(0, -footer.length) : output);
+            if (input.byteLength > 32 * 1024 * 1024) return rawExecute(operation, args, signal, onUpdate, ...rest);
+            const result = await rawExecute(operation, {...args, ...remainder.arguments, input}, signal, onUpdate, ...rest);
+            executionResults.mergeEvidence(branch, operation, evidence);
+            return result;
+        }
         const result = await rawExecute(operation, remainder.arguments, signal, onUpdate, ...rest);
         if (remainder.output_position === 'after' && result.isError) return result;
         executionResults.mergeEvidence(branch, operation, evidence);
@@ -1033,8 +1043,11 @@ function reusedToolResult(branch, parent, mapping: ToolReuse): ToolResultMessage
             message => message.role === 'toolResult' && message.toolCallId === source_action_id);
     const target = checkpoints.get(key(parent, model_action_id))?.assistant?.content.find(
         part => part.type === 'toolCall' && part.id === target_action_id);
-    if (!gate.has(parent, 'result_arbitration', model_action_id) || !source
-        || !target || (mapping.output_position === 'before' && source.isError)) throw Error('Accepted tool result pairing unavailable');
+    if (!gate.has(parent, 'result_arbitration', model_action_id) || !source || !target
+        || (mapping.output_position === 'before' && source.isError)
+        || (mapping.output_position === 'pipe' && (target.type !== 'toolCall' || target.name !== 'bash'))) {
+        throw Error('Accepted tool result pairing unavailable');
+    }
     return source;
 }
 

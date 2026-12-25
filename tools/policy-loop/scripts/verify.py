@@ -114,7 +114,7 @@ def probe(run, p):
         validity = p._candidate_verification(tools[branch], ())
         if not validity or not validity[0] or not workspace or writes[branch]:
             continue
-        tool, cmd = validity
+        tool, cmd = validity[:2]  # Newer policies also return shell arguments.
         end = next(((at, ref) for at, ref in sorted(disposed[branch]) if at >= tool.timestamp_ms), None)
         if end is None:
             continue

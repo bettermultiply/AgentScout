@@ -25,7 +25,7 @@ rebalance: false
 dispose:
   function: global_dispose
   policy_config:
-    max_batch_chars: 16000
+    max_batch_chars: 8000
 rules:
   - name: baseline_verification
     admit:
@@ -103,12 +103,12 @@ rules:
       function: model_explore_match
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        max_batch_chars: 10000
-        max_notification_chars: 5000
+        max_batch_chars: 8000
+        max_notification_chars: 4000
     dispose:
       function: model_explore_dispose
       policy_config:
-        max_batch_chars: 16000
+        max_batch_chars: 8000
   - name: test_ahead
     admit:
       include: [{kind: model_inference, max_depth: 1}]

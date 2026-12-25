@@ -232,6 +232,30 @@ class ModelExploreTest(unittest.TestCase):
                 )
                 self.assertEqual(bool(result.salvageable_results), novel)
 
+    def test_match_omits_read_and_sed_ranges_previously_delivered_by_read(self):
+        def read(offset, limit):
+            return {'tool_name': 'read', 'status': 'succeeded',
+                    'arguments': {'path': '/repo/file', 'offset': offset, 'limit': limit}}
+
+        state = ap.PolicyState({'delivered_results': [read(310, 36)]})
+        cases = (
+            ({'tool_name': 'bash', 'arguments': {'command': 'sed -n 320,345p file'}}, False),
+            (read(320, 26), False),
+            (read(345, 2), True),
+            (read(600, 10), True),
+        )
+        for call, novel in cases:
+            with self.subTest(call=call):
+                result = decisions.model_explore_match(
+                    candidate=ap.CandidateFacts._from_raw({}),
+                    candidate_results=[ap.ToolRecord._from_raw(dict(
+                        call, status='succeeded', action_id='new', output_text='source lines'))],
+                    history=[], authority_observations=[],
+                    action_freshness=ap.ActionFreshness._from_raw(None),
+                    workspace='/repo', policy_config={}, policy_state=state,
+                )
+                self.assertEqual(bool(result.salvageable_results), novel)
+
     def test_shared_dispose_filters_overlap_and_budget_without_rewriting(self):
         candidates = [candidate('first', 1, '123456'), candidate('overlap', 6, 'overlap'),
                       candidate('overflow', 31, 'abcdef', finished=False),

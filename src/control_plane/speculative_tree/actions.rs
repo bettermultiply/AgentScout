@@ -2117,9 +2117,17 @@ impl SpeculativeTree {
         let deliveries: Vec<_> = results.into_iter()
             .filter_map(|result| {
                 let tool_name = result["tool_name"].as_str()?;
-                let command = result["arguments"]["command"].as_str()?;
-                if command.len() > 4096 { return None; }
-                Some(json!({"tool_name":tool_name, "arguments":{"command":command},
+                let args = result["arguments"].as_object()?;
+                let (key, fields): (&str, &[&str]) = match tool_name {
+                    "bash" => ("command", &["command"]),
+                    "read" => ("path", &["path", "offset", "limit"]),
+                    _ => return None,
+                };
+                if args.get(key)?.as_str()?.len() > 4096 { return None; }
+                let arguments: serde_json::Map<_, _> = fields.iter()
+                    .filter_map(|&field| Some((field.to_owned(), args.get(field)?.clone())))
+                    .collect();
+                Some(json!({"tool_name":tool_name, "arguments":arguments,
                     "action_id":result["action_id"], "status":result["status"],
                     "timestamp_ms":result["timestamp_ms"], "started_at_ms":result["started_at_ms"],
                     "exit_code": crate::control_plane::action_exit_code(&result["result"])}))

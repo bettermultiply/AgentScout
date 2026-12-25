@@ -1510,6 +1510,28 @@ mod delivery_tests {
     }
 
     #[test]
+    fn records_read_and_bash_policy_deliveries() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        let results = [
+            json!({"tool_name":"read", "arguments":{"path":"file", "offset":10, "limit":20},
+                   "action_id":"read-1", "status":"succeeded"}),
+            json!({"tool_name":"bash", "arguments":{"command":"sed -n 10,29p file"},
+                   "action_id":"bash-1", "status":"succeeded"}),
+            json!({"tool_name":"read", "arguments":{"path":"x".repeat(4097)}}),
+        ];
+        tree.record_policy_deliveries("source", "authority", &results);
+        let deliveries = tree.prediction_mut("authority").unwrap().policy_state["delivered_results"]
+            .as_array().unwrap();
+        assert_eq!(deliveries.len(), 2);
+        for (delivery, result) in deliveries.iter().zip(results.iter()) {
+            for field in ["tool_name", "arguments", "action_id", "status"] {
+                assert_eq!(delivery[field], result[field]);
+            }
+        }
+    }
+
+    #[test]
     fn post_promote_followup_records_actual_delivery() {
         let mut tree = SpeculativeTree::new("agent".into());
         tree.create_authority("authority", "").unwrap();
