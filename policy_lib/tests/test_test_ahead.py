@@ -358,6 +358,33 @@ class TestAheadSalvageTest(unittest.TestCase):
                 self.assertEqual(reuse.output_position, 'pipe')
                 self.assertEqual(reuse.arguments, {'command': pipeline})
 
+    def test_pipe_matches_trailing_stderr_merge_and_pytest_path_cache_noise(self):
+        command = 'cd /workspace && python -m pytest astropy/nddata -q -p no:cacheprovider'
+        bare = 'pytest astropy/nddata -q -p no:cacheprovider'
+        for candidate, check in ((command + ' 2>&1', command),
+                                 ('pytest astropy/nddata/ -q', bare),
+                                 ('pytest astropy/nddata/ -q -pno:cacheprovider', bare)):
+            with self.subTest(candidate=candidate):
+                required = check + ' 2>&1 | tail -1'
+                self.assertEqual(verification_pipe_filter(candidate, required, '/workspace',
+                                                          output_text='summary'), 'tail -1')
+                disp = self.disposition([bash(required)], action=result(command=candidate, output='summary'))
+                self.assertEqual(disp.reuse_tool_result[0].output_position, 'pipe')
+                running = [bash(candidate)]
+                self.assertEqual(self.disposition([bash(required)], action=None, finished=False, eligible=True,
+                                                  active_tools=running, candidate_calls=running), ap.Wait())
+
+    def test_pipe_keeps_pytest_options_and_rejects_other_candidate_operators(self):
+        command = 'pytest astropy/nddata -q -k test_one'
+        for candidate in (command.replace('-q', '-v'), command.replace('test_one', 'test_two'),
+                          command + ' 2>&1 2>&1', command + ' > report 2>&1',
+                          command + ' 2>&1 | tail -1', command + ' 2>&1; true'):
+            with self.subTest(candidate=candidate):
+                self.assertIsNone(verification_pipe_filter(candidate, command + ' 2>&1 | tail -1',
+                                                           '/workspace', output_text='summary'))
+        self.assertIsNone(verification_pipe_filter(command + ' -k name/', command + ' -k name 2>&1 | tail -1',
+                                                   '/workspace', output_text='summary'))
+
     def test_unsafe_or_incomplete_pipe_does_not_reuse(self):
         command = 'pytest tests/test_self.py tests/config -q -p no:warnings'
         for suffix, output in (

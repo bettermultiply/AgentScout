@@ -1259,6 +1259,50 @@ def _readonly_pipe_stage(name, args):
     return not operands
 
 
+def _pytest_output_argv(words):
+    name, *args = words
+    if re.fullmatch(_PYTHON, posixpath.basename(name)) and args[:2] == ['-m', 'pytest']:
+        prefix, args = words[:3], args[2:]
+    elif posixpath.basename(name) in ('pytest', 'py.test'):
+        prefix = words[:1]
+    else:
+        return words
+
+    # Keep option spelling, values and order. Stop on unknown options because
+    # their operands may look like paths or even like the cache-provider flag.
+    value_flags = VERIFICATION_SPEC.pytest_value_flags | VERIFICATION_SPEC.pytest_semantic_flags
+    argv = list(prefix)
+    positional = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        i += 1
+        flag, equal, value = arg.partition('=')
+        if positional or not arg.startswith('-'):
+            path, node_sep, node = arg.partition('::')
+            argv.append((path.rstrip('/') or path) + node_sep + node)
+        elif arg == '--':
+            positional = True
+            argv.append(arg)
+        elif flag in value_flags:
+            if not equal and i == len(args):
+                return words
+            value = value if equal else args[i]
+            if flag == '-p' and value == 'cacheprovider':
+                return words
+            if arg != '-p' or value != 'no:cacheprovider':
+                argv.extend([arg] if equal else [arg, value])
+            i += not equal
+        elif arg == '-pno:cacheprovider':
+            continue
+        elif (re.fullmatch(r'-[qvxs]+', arg) or flag in VERIFICATION_SPEC.pytest_ignored_flags
+              or arg == '--exitfirst' or arg.startswith(('-k', '-m', '-W'))):
+            argv.append(arg)
+        else:
+            return words
+    return argv
+
+
 def _unfiltered_check(command, workspace):
     statements = top_level_statements(command) or ()
     if not statements or any(before != '&&' for before, _ in statements[1:]):
@@ -1271,7 +1315,10 @@ def _unfiltered_check(command, workspace):
         if not (cd := re.fullmatch(r'cd[ \t]+([\w./][\w./-]*)', preamble)):
             return None
         directories.append(cd[1])
-    if (any(token['operator'] or token[0].startswith('#') for token in shell._shell_tokens(check))
+    tokens = list(shell._shell_tokens(check))
+    if tokens and tokens[-1]['operator'] == '2>&1' and tokens[-1].end() == len(check):
+        check = check[:tokens.pop().start()].rstrip(' \t')
+    if (any(token['operator'] or token[0].startswith('#') for token in tokens)
             or not is_non_mutating_verification(check)):
         return None
     # Exact argv retains output-affecting flags that coverage intentionally ignores.
@@ -1283,7 +1330,7 @@ def _unfiltered_check(command, workspace):
                '--json-report-file', '--cov-report', '--output-file'}
     if (separator is None and all(type(word) is str and not word.startswith(('~', '$')) for word in words)
             and not any(word.partition('=')[0] in outputs for word in words)):
-        return _directory(directories, workspace), words
+        return _directory(directories, workspace), _pytest_output_argv(words)
 
 
 def verification_pipe_filter(candidate, required, workspace, *, output_text=None, truncated=False):
