@@ -15,5 +15,8 @@ shared_antipatterns:
   - lesson: Always enforce workspace_shell_boundary on speculative scout branches allowed to run bash.
     precondition: A speculative branch can execute arbitrary bash commands, where a typo may trigger slow out-of-workspace searches like find /.
     unblock_when: The runtime sandbox itself confines filesystem traversal to the workspace, venv, and /tmp.
+  - lesson: Do not use static bash heuristics (is_workspace_mutation) to detect workspace edits when runtime-observed action_writes or authority_suffix.action_writes is available.
+    precondition: Checking whether the authority or a candidate branch modified workspace files in extent or match.
+    unblock_when: Write tracking is absent, in which case fall back strictly to explicit succeeded edit/write tools rather than assuming unknown bash commands mutate files.
 task_conditional: []
 model_conditional: []
