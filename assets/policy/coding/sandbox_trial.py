@@ -132,7 +132,9 @@ def sandbox_trial_extent(
         -1,
     )
     since_edit = completed[last_edit + 1:]
-    if since_edit and should_stop_degraded(since_edit, semantic_facts.next_action, max_consecutive_errors=4)[0]:
+    if since_edit and should_stop_degraded(
+        since_edit, semantic_facts.next_action, max_consecutive_errors=4, max_stagnant_steps=0,
+    )[0]:
         return ap.Extent.STOP
 
     if last_edit >= 0:

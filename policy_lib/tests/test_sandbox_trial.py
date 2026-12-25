@@ -102,6 +102,17 @@ class SandboxTrialTest(unittest.TestCase):
                     line for line in output.splitlines() if '23 passed' in line
                 )])
 
+    def test_distinct_piped_searches_do_not_stop_trial(self):
+        commands = (
+            '''rg -n "meta public|:meta" sphinx --glob '*.py' | head -30''',
+            'ls tests | grep -i autodoc',
+            'grep -rn "meta" sphinx/ext/autodoc/*.py | grep -i public',
+        )
+        entries = [bash(f'search-{i}', command) for i, command in enumerate(commands)]
+        self.assertIs(extent(*entries), ap.Extent.CONTINUE)
+        self.assertIs(extent(*entries, next_command=commands[-1]), ap.Extent.STOP)
+        self.assertIs(extent(*entries, bash('repeat', commands[-1])), ap.Extent.STOP)
+
     def test_four_consecutive_failures_stop_with_or_without_an_edit(self):
         failures = [bash(f'repro-{i}', f'python repro_{i}.py', exit_code=1) for i in range(4)]
         for prefix in ((), (EDIT,)):
