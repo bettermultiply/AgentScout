@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 from assets.policy.coding import specagent, verification
 from assets.policy.verification import decisions
-from ascout_policy import Admit, ForkTrigger, MatchVerdict
+from ascout_policy import Admit, ForkTrigger, MatchVerdict, PolicyState
 from ascout_policy.verification import is_verification_command, verification_outcome
 
 
@@ -93,5 +93,7 @@ class VerificationAdmissionTest(unittest.TestCase):
         expected = MatchVerdict.COMPATIBLE if compatible else MatchVerdict.INCOMPATIBLE
         for match in (verification.match, decisions.match, specagent.specagent_match):
             with self.subTest(policy=match.__module__):
-                result = match(evidence=None, **args) if match is specagent.specagent_match else match(**args)
+                context = ({'evidence': None} if match is specagent.specagent_match else
+                           {'policy_state': PolicyState()} if match is verification.match else {})
+                result = match(**args, **context)
                 self.assertIs(result.verdict, expected)

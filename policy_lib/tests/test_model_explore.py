@@ -172,6 +172,35 @@ class ModelExploreTest(unittest.TestCase):
         unknown = ap.ActionWrites._from_raw({'by_action': [{'action_id': 'earlier', 'truncated': True}]})
         self.assertFalse(model_explore.admit(history, unknown, '/repo', {}))
 
+    def test_match_omits_previously_delivered_shell_reads(self):
+        def record(command, output=None):
+            raw = {'tool_name': 'bash', 'arguments': {'command': command},
+                   'status': 'succeeded', 'exit_code': 0}
+            if output is not None:
+                raw.update(action_id='new', output_text=output)
+            return raw
+
+        state = ap.PolicyState({'delivered_results': [record(
+            'sed -n 310,345p file; sed -n 480,530p file',
+        )]})
+        match = decisions.model_explore_match
+        cases = (
+            ('sed -n 320,345p file', False),
+            ('sed -n 485,530p file && sed -n 320,352p file', False),
+            ('sed -n 600,650p file', True),
+            ('sed -n 320,345p file && sed -n 600,650p file', True),
+        )
+        for command, novel in cases:
+            with self.subTest(command=command):
+                result = match(
+                    candidate=ap.CandidateFacts._from_raw({}),
+                    candidate_results=[ap.ToolRecord._from_raw(record(command, 'source lines'))],
+                    history=[], authority_observations=[],
+                    action_freshness=ap.ActionFreshness._from_raw(None),
+                    workspace='/repo', policy_config={}, policy_state=state,
+                )
+                self.assertEqual(bool(result.salvageable_results), novel)
+
     def test_shared_dispose_filters_overlap_and_budget_without_rewriting(self):
         candidates = [candidate('first', 1, '123456'), candidate('overlap', 6, 'overlap'),
                       candidate('overflow', 31, 'abcdef', finished=False),

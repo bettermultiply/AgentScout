@@ -124,6 +124,7 @@ def collect_readonly_salvage(
     action_freshness: ap.ActionFreshness | None,
     workspace: str | None,
     config: Mapping[str, Any] | None = None,
+    policy_state: ap.PolicyState | None = None,
 ) -> list[ap.DeliveredResult]:
     actions = [entry for entry in candidate_results if entry.tool_name]
     if not actions:
@@ -141,6 +142,8 @@ def collect_readonly_salvage(
         authority_entries,
         workspace=workspace,
         authority_summaries=authority_observations is None,
+        authority_deliveries=[ap.ToolRecord._from_raw(raw) for raw in
+                              ((policy_state or {}).get('delivered_results') or ())],
         include_shell_references=True,
         exclude_candidate=exclude,
     )

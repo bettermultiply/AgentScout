@@ -110,6 +110,7 @@ def match(
     action_freshness: ap.ActionFreshness,
     workspace: str,
     policy_config: Mapping[str, Any],
+    policy_state: ap.PolicyState,
 ) -> ap.Match:
     if not isinstance(authority_outcome, Mapping):
         return ap.Match.incompatible({'has_authority_outcome': False})
@@ -127,6 +128,7 @@ def match(
             action_freshness=action_freshness,
             workspace=workspace,
             config=policy_config,
+            policy_state=policy_state,
         )
         return ap.Match.incompatible({'exit_code': code}, salvageable_results=salvageable)
 
