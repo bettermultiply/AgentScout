@@ -92,6 +92,7 @@ def model_explore_match(
     action_freshness: ap.ActionFreshness,
     workspace: str,
     policy_config: Mapping[str, Any],
+    policy_state: ap.PolicyState,
 ) -> ap.Match:
     return model_explore.match(
         candidate,
@@ -101,6 +102,7 @@ def model_explore_match(
         action_freshness,
         workspace,
         policy_config,
+        policy_state,
     )
 
 
@@ -180,6 +182,7 @@ def verification_match(
     action_freshness: ap.ActionFreshness,
     workspace: str,
     policy_config: Mapping[str, Any],
+    policy_state: ap.PolicyState,
 ) -> ap.Match:
     return verification.match(
         proposal,
@@ -192,6 +195,7 @@ def verification_match(
         action_freshness,
         workspace,
         policy_config,
+        policy_state,
     )
 
 

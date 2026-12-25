@@ -205,6 +205,7 @@ def match(
     action_freshness: ap.ActionFreshness,
     workspace: str,
     policy_config: Mapping[str, Any],
+    policy_state: ap.PolicyState,
 ) -> ap.Match:
     safe = collect_readonly_salvage(
         candidate_results=candidate_results,
@@ -214,6 +215,7 @@ def match(
         action_freshness=action_freshness,
         workspace=workspace,
         config=policy_config,
+        policy_state=policy_state,
     )
     return ap.Match.incompatible({'salvage_count': len(safe)}, salvageable_results=safe)
 

@@ -663,8 +663,8 @@ def _to_entry_dict(entry) -> dict:
 
 
 def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace: str | None = None,
-                          authority_after=None, authority_summaries=False, include_shell_references=False,
-                          mutation=None, exclude_candidate=None):
+                          authority_after=None, authority_summaries=False, authority_deliveries=(),
+                          include_shell_references=False, mutation=None, exclude_candidate=None):
     def observation(entry):
         name, args = _field(entry, 'tool_name'), _field(entry, 'arguments') or {}
         if name not in ('bash', 'read'):
@@ -714,6 +714,24 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
                 facts = [(path, start + index, line) for index, line in enumerate(lines)]
         return ('read', tuple(sorted(args.items())), output), facts, False
 
+    # Delivery state contains commands, not output. Keep its coverage separate
+    # from the exact outputs and line text supplied by authority observations.
+    delivered = InfoSet()
+    for entry in authority_deliveries:
+        item = observation(entry)
+        if item is None or item[0][0] != 'bash' or item[2]:
+            continue
+        info = _readonly_info('bash', _field(entry, 'arguments'), workspace)
+        for covered, incoming in ((delivered.file_ranges, info.file_ranges),
+                                  (delivered.tail_ranges, info.tail_ranges)):
+            for path, ranges in incoming.items():
+                covered[path] = _merge([*covered.get(path, ()), *ranges])
+        delivered.searches.update(info.searches)
+        delivered.observations.update(obs for obs in info.observations if obs[0] not in ('git_diff', 'git_status'))
+        delivered.limited.update(fact for fact in info.limited
+                                 if fact[0] == 'search' or fact[1][0] not in ('git_diff', 'git_status'))
+        delivered.absolute_cd.update(info.absolute_cd)
+
     known_outputs, known_lines, authority_lines = set(), set(), {}
     for entry in authority_entries:
         item = observation(entry)
@@ -752,6 +770,12 @@ def filter_novel_readonly(candidate_entries, authority_entries=(), *, workspace:
         if key in known_outputs or not key[-1].strip() or (key[0] == 'read' and any(
                 path in blocked for path in _readonly_info('read', args, workspace).file_ranges)):
             continue
+        if key[0] == 'bash' and not reference and _has_facts(delivered):
+            info = _readonly_info('bash', args, workspace)
+            coverage = _coverage(*_aligned_info(delivered, info))
+            # A wholly new fact in a compound command still deserves delivery.
+            if coverage and min(coverage) >= 0.5:
+                continue
         kept = [fact for fact in facts if fact not in known_lines]
         if facts and not kept:
             continue
