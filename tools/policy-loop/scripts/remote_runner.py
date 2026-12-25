@@ -299,6 +299,32 @@ swap=$(swapon --noheadings --show)
 '''
 
 
+def _is_pi_provider_catalog(path, root):
+    if path.relative_to(root).as_posix() not in (
+            'opt/ascout-suit/pi/packages/ai/src/providers/data/meta.json',
+            'opt/ascout-suit/pi/packages/ai/dist/providers/data/meta.json',
+    ) or path.is_symlink() or not path.is_file():
+        return False
+
+    benchmark_keys = {'test_patch', 'FAIL_TO_PASS', 'PASS_TO_PASS', 'base_commit', 'instance_id'}
+
+    def check_keys(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs) or benchmark_keys.intersection(obj):
+            raise ValueError('unexpected provider catalog keys')
+        return obj
+
+    try:
+        data = json.loads(path.read_text(), object_pairs_hook=check_keys)
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(data, dict) and bool(data) and all(
+        isinstance(models, dict) and models and all(
+            isinstance(model, dict) and model.get('provider') == 'meta' for model in models.values()
+        ) for models in data.values()
+    )
+
+
 def metadata_paths(root):
     def fail(error):
         raise error
@@ -307,7 +333,9 @@ def metadata_paths(root):
         if parent == '/':
             dirs[:] = [name for name in dirs if name not in ('proc', 'sys')]
         if 'meta.json' in dirs or 'meta.json' in files:
-            yield Path(parent)/'meta.json'
+            candidate = Path(parent)/'meta.json'
+            if not _is_pi_provider_catalog(candidate, root):
+                yield candidate
         if 'meta.json' in dirs:
             dirs.remove('meta.json')
 
@@ -418,8 +446,9 @@ def guest_live(folder):
         (runtime_state/'settings.json').symlink_to(settings)
     (share/'pi-agent').symlink_to(runtime_state)
     for name in ('pi', 'core'):
-        (folder/'instrumentation'/name/'node_modules').symlink_to(
-            Path('/opt/ascout-suit/instrumentation-deps')/name/'node_modules')
+        deps = SUIT/'instrumentation-deps'/name/'node_modules'
+        if deps.is_dir():
+            (folder/'instrumentation'/name/'node_modules').symlink_to(deps)
     # The adapter is privileged, but the control plane and its agent use the socket's caller identity.
     subprocess.run(['chown', '-R', f'{uid}:{gid}', str(home)], check=True)
     command_line = ['setpriv', '--reuid', str(uid), '--regid', str(gid), '--clear-groups',
@@ -548,11 +577,18 @@ def guest_export(folder):
         path = out/name
         if path.is_file() and not path.is_symlink():
             shutil.copyfile(path, export/name)
+    ascout_log = folder/'work/home/.local/share/ascout/ascout.log'
+    if (ascout_log.is_file() and not ascout_log.is_symlink()
+            and ascout_log.resolve().is_relative_to(folder.resolve())):
+        shutil.copyfile(ascout_log, export/'ascout.log')
     if metrics and metrics.get('run_id'):
         run_id = metrics['run_id']
         run = Path(metrics['run_dir']).resolve()
         if not re.fullmatch(r'[A-Za-z0-9_.-]+', run_id) or run.name != run_id or not run.is_relative_to(folder):
             raise ValueError('unexpected recording directory')
+        agent_log = run/'agent.log'
+        if agent_log.is_file() and not agent_log.is_symlink():
+            shutil.copyfile(agent_log, export/'agent.log')
         if ((run/'events.jsonl').is_file() and not (run/'events.jsonl').is_symlink()
                 and (run/'policy_evidence').is_dir() and not (run/'policy_evidence').is_symlink()):
             (export/'run').symlink_to(run)
@@ -579,7 +615,8 @@ if [[ -f {tmp}/run.tar ]]; then
     tar -C {tmp}/run -xf {tmp}/run.tar
     rm {tmp}/run.tar
 fi''')
-    names = ('metrics.json', 'acceptance_exit', 'adapter.log', *LIFECYCLE_MARKERS, 'control.log', 'acceptance.log')
+    names = ('metrics.json', 'acceptance_exit', 'adapter.log', *LIFECYCLE_MARKERS,
+             'control.log', 'acceptance.log', 'agent.log', 'ascout.log')
     archive = host.run(f'''cd {tmp}
 files=()
 for name in {" ".join(names)}; do

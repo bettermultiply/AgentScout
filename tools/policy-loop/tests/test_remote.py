@@ -133,6 +133,79 @@ class RemoteRunnerTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'residual metadata'):
                 remote.assert_isolated(bench, instance, root)
 
+    def test_isolation_preserves_only_valid_pi_provider_catalogs(self):
+        catalog = '{"openai-responses":{"chat:muse-spark-1.1":{"provider":"meta"}}}'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bench = root/'bench'
+            instance = bench/'a__b-1'
+            remote.corpus.dump(instance/'public.json', {'base_commit': 'base'})
+            paths = [root/f'opt/ascout-suit/pi/packages/ai/{build}/providers/data/meta.json'
+                     for build in ('src', 'dist')]
+            for path in paths:
+                path.parent.mkdir(parents=True)
+                path.write_text(catalog)
+            elsewhere = root/'meta.json'
+            elsewhere.write_text(catalog)
+            with self.assertRaisesRegex(RuntimeError, 'residual metadata'):
+                remote.assert_isolated(bench, instance, root)
+            remote.isolate_benchmark(bench, instance, root)
+            self.assertFalse(elsewhere.exists())
+            remote.assert_isolated(bench, instance, root)
+
+            for path in paths:
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.read_text(), catalog)
+                path.unlink()
+                for kind, content in [('symlink', catalog), ('directory', None),
+                                      ('invalid JSON', '{'), ('wrong provider', catalog.replace('"meta"', '"other"')),
+                                      ('benchmark metadata', '{"base_commit":"base","test_patch":"hidden"}'),
+                                      ('nested benchmark metadata', catalog.replace('"provider"',
+                                       '"nested":{"FAIL_TO_PASS":[]},"provider"'))]:
+                    with self.subTest(path=path, kind=kind):
+                        if kind == 'symlink':
+                            target = root/'catalog.json'
+                            target.write_text(content)
+                            path.symlink_to(target)
+                        elif kind == 'directory':
+                            path.mkdir()
+                        else:
+                            path.write_text(content)
+                        with self.assertRaisesRegex(RuntimeError, 'residual metadata'):
+                            remote.assert_isolated(bench, instance, root)
+                        remote.isolate_benchmark(bench, instance, root)
+                        self.assertFalse(os.path.lexists(path))
+                        if kind == 'symlink':
+                            self.assertEqual(target.read_text(), catalog)
+                path.write_text(catalog)
+
+    def test_guest_export_optional_startup_logs(self):
+        for state in ('present', 'absent', 'symlink', 'before run creation'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                run = folder/'run-1'
+                run.mkdir()
+                if state != 'before run creation':
+                    remote.corpus.dump(folder/'work/output/metrics.json', dict(run_id=run.name, run_dir=str(run)))
+                paths = (run/'agent.log', folder/'work/home/.local/share/ascout/ascout.log')
+                for path in paths:
+                    if state == 'before run creation' and path.name == 'agent.log':
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if state in ('present', 'before run creation'):
+                        path.write_text(path.name)
+                    elif state == 'symlink':
+                        target = folder/'not-exported.log'
+                        target.touch()
+                        path.symlink_to(target)
+                remote.guest_export(folder)
+                for path in paths:
+                    exported = folder/'export'/path.name
+                    if state in ('present', 'before run creation') and path.is_file():
+                        self.assertEqual(exported.read_text(), path.name)
+                    else:
+                        self.assertFalse(os.path.lexists(exported))
+
     def test_postrun_metadata_install_and_official_score(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
