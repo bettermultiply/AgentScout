@@ -382,7 +382,6 @@ impl SpeculativeTree {
         }
         self.startup_deadlines()
             .map(|(_, deadline)| deadline)
-            .chain(self.chances.values().filter_map(|chance| chance.wait.map(|wait| wait.deadline_at)))
             .chain(self.pending_commands.values().map(|command| command.deadline_at))
             .chain(self.deferred_admits.values().map(|deferred| deferred.recheck_at_ms))
             .chain((!self.pending_deferred_forks.is_empty()).then(|| now_ms().saturating_add(10)))

@@ -468,7 +468,6 @@ pub struct ChanceRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ChanceWait {
     requested_at: u64,
-    deadline_at: u64,
 }
 
 #[derive(Debug, Clone, Default)]

@@ -109,14 +109,6 @@ impl SpeculativeTree {
             return Ok(Vec::new());
         }
         let now = now_ms();
-        if let Some(chance) = self.chances.values().find(|chance| {
-            chance.wait.is_some_and(|wait| wait.deadline_at <= now)
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("Tool {} timed out for {}", chance.operation_id, chance.parent_branch_id),
-            ));
-        }
         if let Some(branch) = &self.authority_branch_id
             && self.startup_deadlines().any(|(id, deadline)| id == branch && deadline <= now)
         {
