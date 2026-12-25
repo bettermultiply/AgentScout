@@ -22,3 +22,13 @@ gaps:
       survive transient retried authority inference errors or be allowed to finish.
     files: [src/control_plane/coordination/controller.rs]
     issue: null
+  - id: discard-already-gated-candidate-aborts-run
+    status: observed
+    summary: >-
+      In run-aNLFMo (sphinx-doc__sphinx-8593, t=420s), discarding candidate-22 while
+      its long-running tool was interrupted returned "environment execution is already
+      gated", triggering "Agent cleanup failed" and aborting the entire web run without
+      emitting task_completed. Discarding a candidate branch whose environment is already
+      gated should be idempotent and never abort the authority run.
+    files: [src/control_plane/coordination/controller.rs, src/control_plane/gateway/agent.rs]
+    issue: null
