@@ -18,6 +18,7 @@ RUNNER = f'{PYTEST} 2>&1'
 TAIL = 'tail -3'
 COMMAND = f'{REPRO} && {RUNNER} | {TAIL}'
 DIFF = 'diff --git a/module.py b/module.py\n--- a/module.py\n+++ b/module.py\n@@ -1 +1 @@\n-old\n+new'
+SECOND_DIFF = DIFF.replace('module.py', 'other.py').replace('+new', '+other')
 WRITES = ap.ActionWrites._from_raw({'by_action': [
     {'action_id': 'edit', 'mounts': {'workspace': {'paths': [f'{WORKSPACE}/module.py']}}},
     {'action_id': 'compound', 'mounts': {'workspace': {'paths': [
@@ -77,9 +78,29 @@ class SandboxTrialTest(unittest.TestCase):
         entries = (EDIT, compound([0, 0]))
         extra = bash('extra', 'python report.py')
         self.assertIs(extent(*entries), ap.Extent.CONTINUE)
-        self.assertIs(extent(*entries, extra), ap.Extent.CONTINUE)
+        self.assertIs(extent(*entries, extra), ap.Extent.STOP)
         self.assertIs(extent(*entries, bash('diff', 'git diff')), ap.Extent.STOP)
-        self.assertIs(extent(*entries, extra, bash('more', 'python report_more.py')), ap.Extent.STOP)
+
+    def test_passing_verification_with_diff_stops_and_delivers_both(self):
+        for command, tail, output, diff in (
+            (f'{RUNNER} | {TAIL}; git diff', TAIL, f'23 passed\n{DIFF}', DIFF),
+            (f'git diff && {RUNNER} | tail -1', 'tail -1',
+             f'{DIFF}\n{SECOND_DIFF}\n===== 23 passed =====', f'{DIFF}\n{SECOND_DIFF}'),
+        ):
+            with self.subTest(command=command):
+                check = bash('compound', command, output=output, details={'subcommands': [
+                    dict(command=RUNNER, pipeline_commands=[RUNNER, tail], pipestatus=[0, 0]),
+                    dict(command='git diff', pipestatus=[0]),
+                ]})
+                self.assertIs(extent(EDIT, check), ap.Extent.STOP)
+                matched = match(EDIT, check)
+                self.assertEqual(matched.details, {'verified_pass': True})
+                result, = matched.salvageable_results
+                changes, verification = result.notification.split('Diff:\n', 1)[1].split('\nVerification: ')
+                self.assertEqual(changes, diff)
+                self.assertEqual(verification.splitlines()[1:], [next(
+                    line for line in output.splitlines() if '23 passed' in line
+                )])
 
     def test_four_consecutive_failures_stop_with_or_without_an_edit(self):
         failures = [bash(f'repro-{i}', f'python repro_{i}.py', exit_code=1) for i in range(4)]

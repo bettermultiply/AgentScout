@@ -67,8 +67,10 @@ rules:
         thinking: "low"
         candidate_guidance: >-
           Find the root cause and apply a minimal fix in this isolated sandbox. Run the relevant
-          existing tests and a minimal repro, not the full suite; do not polish new tests.
-          Then run git diff alone and stop without a prose summary.
+          existing test file directly with the project's test runner first, never the full suite or
+          an external scratch project. Only run a tiny inline repro if no existing test covers the
+          bug; do not polish new tests. If the diff was not already printed, run git diff alone.
+          Stop without a prose summary.
     extent: {function: sandbox_trial_extent, max_steps: 14, action_io_scope: since_chance}
     effect: sandbox_trial_effect
     match:

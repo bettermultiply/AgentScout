@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from posixpath import isabs, normpath, relpath
+import re
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
@@ -42,15 +43,53 @@ def sandbox_trial_predict(user_task: ap.UserTask) -> ap.WithState[ap.PredictBatc
     return ap.WithState(ap.PredictBatch([proposal]), {'sandbox_trial_prompt_count': len(user_task.prompts)})
 
 
-def _git_diff(entry: ap.ToolRecord) -> bool:
-    if entry.tool_name != 'bash':
-        return False
-    commands = split_shell_commands(str(entry.arguments.get('command') or ''))
-    if not commands or commands[-1].source.split()[:2] != ['git', 'diff']:
-        return False
-    if any(len(command.lines) != 1 or '\n' in command.source for command in commands):
-        return False
-    return all(command.source.split()[:1] == ['cd'] for command in commands[:-1])
+def _git_diff_spans(entry: ap.ToolRecord, lines: Sequence[str]):
+    if entry.tool_name != 'bash' or entry.status is not ap.ActionStatus.SUCCEEDED:
+        return
+    statements = split_shell_commands(str(entry.arguments.get('command') or '')) or []
+    for i, statement in enumerate(statements):
+        if (statement.source.split()[:2] == ['git', 'diff'] and len(statement.lines) == 1
+                and '\n' not in statement.source and not any(
+                    prior.source.split()[:1] == ['cd'] and prior.lines != statement.lines
+                    for prior in statements[:i]
+                )):
+            break
+    else:
+        return
+
+    i = 0
+    while i < len(lines):
+        if not lines[i].startswith('diff --git '):
+            i += 1
+            continue
+        start = i
+        i += 1
+        while i < len(lines) and lines[i].startswith((
+            'index ', '--- ', '+++ ', 'old mode ', 'new mode ', 'new file mode ', 'deleted file mode ',
+            'similarity index ', 'dissimilarity index ', 'rename from ', 'rename to ', 'copy from ', 'copy to ',
+        )):
+            i += 1
+        while i < len(lines) and (hunk := re.match(r'@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@', lines[i])):
+            old, new = (int(count) if count is not None else 1 for count in hunk.groups())
+            i += 1
+            # Hunk counts keep trailing tool output out even if it starts with a diff marker.
+            while i < len(lines):
+                marker = lines[i][:1]
+                if lines[i] == r'\ No newline at end of file':
+                    i += 1
+                    continue
+                if not ((marker == ' ' and old and new) or (marker == '-' and old) or (marker == '+' and new)):
+                    break
+                old -= marker != '+'
+                new -= marker != '-'
+                i += 1
+        if i > start + 1:
+            yield start, i
+
+
+def _extract_git_diff(entry: ap.ToolRecord) -> str:
+    lines = entry.output_text.splitlines()
+    return '\n'.join(line for start, end in _git_diff_spans(entry, lines) for line in lines[start:end])
 
 
 def _workspace_write(path: str, workspace: str) -> bool:
@@ -109,7 +148,7 @@ def sandbox_trial_extent(
             if _verification_outcome(entry) != 0:
                 continue
             # After the first pass, allow at most one follow-up action to capture the diff.
-            if len(since_edit) > i + 2 or any(_git_diff(step) for step in since_edit[i + 1:]):
+            if len(since_edit) > i + 1 or _extract_git_diff(entry):
                 return ap.Extent.STOP
             break
     return ap.Extent.CONTINUE
@@ -160,19 +199,10 @@ def sandbox_trial_match(
 
     command = str(entry.arguments.get('command') or '')
     output = entry.output_text.splitlines()
-    if 'git diff' in command:
-        start = max((i for i, line in enumerate(output) if line.startswith('diff --git ')), default=-1)
-        if start >= 0:
-            diff_prefixes = (' ', '+', '-', '@@', '\\ ', 'index ', 'diff --git ', 'new file ', 'deleted file ')
-            end = max(i for i in range(start, len(output)) if output[i].startswith(diff_prefixes))
-            output = output[end + 1:]
+    for start, end in reversed(list(_git_diff_spans(entry, output))):
+        del output[start:end]
 
-    diff = ''
-    for entry in reversed(after_edit):
-        if _git_diff(entry) and entry.status is ap.ActionStatus.SUCCEEDED:
-            diff = entry.output_text.strip()
-            if diff:
-                break
+    diff = next((diff for step in reversed(after_edit) if (diff := _extract_git_diff(step))), '')
 
     paths, summaries = {}, []
     workspace_prefix = normpath(workspace).rstrip('/') + '/' if workspace else ''
