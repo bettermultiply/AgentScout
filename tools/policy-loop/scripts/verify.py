@@ -27,6 +27,8 @@ METRICS = ('matched', 'covers_stmt', 'safe_handoff')
 
 
 def collect(run, p, ap):
+    from replay_policy.guards import is_scratch_write
+
     rules = {}
     disposed = defaultdict(list)
     removed = defaultdict(list)
@@ -81,12 +83,12 @@ def collect(run, p, ap):
                 name = start.get('name')
                 recorded_writes = evidence.get('action_writes')
                 known = isinstance(recorded_writes, dict)
-                unsafe = (name in ('edit','write') and not p.is_scratch_write(args.get('path') or '', workspace or ''))
+                unsafe = name in ('edit', 'write') and not is_scratch_write(args.get('path') or '', workspace or '')
                 if known:
                     paths = recorded_writes.get('paths') or []
                     unsafe |= recorded_writes.get('truncated', False) or any(
                         (not workspace or x.startswith(workspace.rstrip('/') + '/') or not x.startswith('/'))
-                        and not p.is_scratch_write(x, workspace or '') for x in paths)
+                        and not is_scratch_write(x, workspace or '') for x in paths)
                 else:
                     unsafe |= not p._no_write_intent(name, args)
                 if unsafe:
