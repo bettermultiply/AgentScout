@@ -6,6 +6,7 @@ export {
     createToolEvidenceTracker,
     formatToolActionResult,
     mergeReusedContent,
+    reusedToolText,
     pendingSiblingCalls,
     runTurnContinuation,
     type ActionReads,

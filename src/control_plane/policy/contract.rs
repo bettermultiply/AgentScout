@@ -183,6 +183,7 @@ pub(super) struct ToolReuseOutput {
 pub(super) enum OutputPosition {
     Before,
     After,
+    Pipe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -358,6 +359,20 @@ pub(crate) fn validate_decision_result(
         }
     }
     Ok(())
+}
+
+#[test]
+fn pipe_tool_reuse_requires_arguments_and_round_trips() {
+    let mut value = serde_json::json!({
+        "source_action_id": "source", "target_action_id": "target", "output_position": "pipe"
+    });
+    let mapping: ToolReuseOutput = serde_json::from_value(value.clone()).unwrap();
+    assert!(!validate_tool_reuses(&[mapping]));
+    value["arguments"] = serde_json::json!({"command": "tail -3"});
+    let mapping: ToolReuseOutput = serde_json::from_value(value.clone()).unwrap();
+    assert!(validate_tool_reuses(&[mapping]));
+    let wire: crate::control_plane::speculative_tree::ToolReuse = serde_json::from_value(value.clone()).unwrap();
+    assert_eq!(serde_json::to_value(wire).unwrap(), value);
 }
 
 fn validate_tool_reuses(mappings: &[ToolReuseOutput]) -> bool {

@@ -1189,11 +1189,9 @@ def verification_output_covers(candidate: str, required: str) -> bool:
         return [token for token in shell._shell_tokens(command) if token['operator'] in ('|', '>')]
 
     candidate_filters = filters(candidate)
-    if not candidate_filters:
-        return True
-    # With multiple checks or observations, matching filter text alone doesn't
-    # establish which output it applies to.
     required_filters = filters(required)
+    if not candidate_filters:
+        return not required_filters
     if not required_filters or any(token['operator'] == '>' for token in (*candidate_filters, *required_filters)):
         return False
     for command in (candidate, required):
@@ -1217,6 +1215,98 @@ def covers_verification(previous: str, command: str, workspace: str | None = Non
         return False
     _, remaining = _cover_checks(candidate.checks, required.checks, workspace)
     return not remaining
+
+
+_OUTPUT_TRUNCATION = re.compile(
+    r'\[truncated|output (?:was )?truncated|(?:lines?|bytes?) (?:omitted|truncated)|'
+    r'(?m:^\[stderr\]$)|\[(?:timed out|still running|stopped:|killed by signal:)', re.I,
+)
+_SED_SUBSTITUTION = re.compile(r's/((?:\\[^\r\n]|[^/\\\r\n])*)/((?:\\[^\r\n]|[^/\\\r\n])*)/[gp0-9]*')
+
+
+def _readonly_pipe_stage(name, args):
+    if any(type(arg) is not str or arg.startswith(('$PWD/', '${PWD}/', '~')) for arg in args):
+        return False
+    if name in ('head', 'tail'):
+        shell._line_ranges(name, args, '.', stream=True)
+        return True
+    if name in ('grep', 'rg'):
+        if name == 'rg':
+            # A ripgrep config can specify an external preprocessor.
+            if args[:1] != ['--no-config']:
+                return False
+            args = args[1:]
+        options, operands = shell._search_options(name, args)
+        if any(flag in ('-r', '-R', '--recursive', '--dereference-recursive') for flag, _ in options):
+            return False
+        patterns = int(not any(flag in ('-e', '--regexp') for flag, _ in options))
+        return len(operands) >= patterns and operands[patterns:] in ([], ['-'])
+    if name == 'sed':
+        return _is_sed_stream_filter(args) or (len(args) == 1 and _SED_SUBSTITUTION.fullmatch(args[0]))
+    if name == 'tr':
+        _, operands = shell._options(args, ('-c', '-C', '-d', '-s', '-t'), intermixed=True)
+        return 1 <= len(operands) <= 2
+    # Allow only options that operate on stdin; no path operands or output flags.
+    flags, values = {
+        'wc': (('-c', '-l', '-m', '-w', '-L'), ()),
+        'cut': (('-s',), ('-b', '-c', '-f', '-d')),
+        'sort': (('-b', '-d', '-f', '-h', '-i', '-n', '-r', '-s', '-u', '-V'), ('-k', '-t')),
+        'uniq': (('-c', '-d', '-i', '-u'), ('-f', '-s', '-w')),
+    }.get(name, (None, ()))
+    if flags is None:
+        return False
+    _, operands = shell._options(args, flags, values, intermixed=True)
+    return not operands
+
+
+def _unfiltered_check(command, workspace):
+    statements = top_level_statements(command) or ()
+    if not statements or any(before != '&&' for before, _ in statements[1:]):
+        return None
+    *preambles, check = [source for _, source in statements]
+    if not re.fullmatch(r'[ \t]*&&[ \t]*'.join(map(re.escape, [*preambles, check])), command.strip(' \t')):
+        return None
+    directories = []
+    for preamble in preambles:
+        if not (cd := re.fullmatch(r'cd[ \t]+([\w./][\w./-]*)', preamble)):
+            return None
+        directories.append(cd[1])
+    if (any(token['operator'] or token[0].startswith('#') for token in shell._shell_tokens(check))
+            or not is_non_mutating_verification(check)):
+        return None
+    # Exact argv retains output-affecting flags that coverage intentionally ignores.
+    try:
+        [(words, separator)] = shell._shell_commands(check)
+    except ValueError:
+        return None
+    outputs = {'--junitxml', '--junit-xml', '--result-log', '--log-file', '--html', '--json-report',
+               '--json-report-file', '--cov-report', '--output-file'}
+    if (separator is None and all(type(word) is str and not word.startswith(('~', '$')) for word in words)
+            and not any(word.partition('=')[0] in outputs for word in words)):
+        return _directory(directories, workspace), words
+
+
+def verification_pipe_filter(candidate, required, workspace, *, output_text=None, truncated=False):
+    """Return an stdin-only filter for one complete, unfiltered check result."""
+    if (truncated or not isinstance(output_text, str) or _OUTPUT_TRUNCATION.search(output_text)
+            or not isinstance(candidate, str) or not isinstance(required, str)
+            or any(char in candidate or char in required for char in '\0\r\n')):
+        return None
+    merge = next((t for t in shell._shell_tokens(required) if t['operator'] == '2>&1'), None)
+    if merge is None or not (pipe := re.fullmatch(r'[ \t]*\|[ \t]*(.+)', required[merge.end():])):
+        return None
+    source = _unfiltered_check(candidate, workspace)
+    if source is None or source != _unfiltered_check(required[:merge.start()], workspace):
+        return None
+    filter_cmd = pipe[1].strip(' \t')
+    try:
+        stages = shell._shell_commands(filter_cmd)
+        if all(separator == ('|' if i < len(stages) - 1 else None) and _readonly_pipe_stage(name, args)
+               for i, ((name, *args), separator) in enumerate(stages)):
+            return filter_cmd
+    except (IndexError, ValueError):
+        pass
+    return None
 
 
 def verification_remainder(candidate, required, workspace, *, succeeded):

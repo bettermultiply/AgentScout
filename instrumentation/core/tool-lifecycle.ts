@@ -24,8 +24,12 @@ export type ToolReuseMapping = {
     target_action_id: string;
     model_action_id?: string;
     arguments?: unknown;
-    output_position?: 'before' | 'after';
+    output_position?: 'before' | 'after' | 'pipe';
 };
+
+export function reusedToolText(content: readonly { type: string; text?: string }[]): string {
+    return content.map(part => part.type === 'text' ? part.text ?? '' : '').join('');
+}
 
 export const WRITE_OPERATIONS = new Set(['exec', 'write_file', 'replace_text', 'delete_file', 'move_file']);
 export const READ_OPERATIONS = new Set(['exec', 'read_file', 'list_directory', 'stat_path', 'resolve_path']);
