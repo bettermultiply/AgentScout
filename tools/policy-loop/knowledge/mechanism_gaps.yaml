@@ -11,3 +11,14 @@ gaps:
       `namespace:<source_action_id>` and `files: []`.
     files: [src/control_plane/coordination/controller.rs, src/control_plane/coordination/policy_eval/check.rs, instrumentation/pi/main.ts]
     issue: null  # File and separate into a mechanism PR before merging to main.
+  - id: transient-authority-inference-failure-discards-yielded-candidates
+    status: observed
+    summary: >-
+      In run-SPV49R (sphinx-doc__sphinx-8593, t=25.85s), a 0.25s transient authority
+      model_inference API failure (auto-retried by Pi 2s later) caused the control
+      plane to discard an already-Yielding sandbox_trial branch forked from model-1
+      with reason "Authority model inference Failed", losing its completed edit right
+      before verification. Independent yielded background branches should survive
+      transient retried authority inference errors or be allowed to finish.
+    files: [src/control_plane/coordination/controller.rs]
+    issue: null

@@ -24,5 +24,11 @@ shared_antipatterns:
   - lesson: Do not apply read-only exploration degradation stopping (should_stop_degraded) verbatim to write-edit-test trial solvers.
     precondition: In a sandbox_trial branch, 1-2 consecutive non-zero reproduction or test commands during iterative debugging are normal and should not trigger premature Extent.STOP before pytest runs.
     unblock_when: A solver-specific degradation guard stops only on repeated identical commands or excessive consecutive failures (e.g. >= 4) without progress.
+  - lesson: Do not treat out-of-workspace writes (e.g. /var/tmp or home caches) as workspace mutations when tracking edits in sandbox_trial.
+    precondition: A verification command writes cache or temporary files outside the repository workspace, which otherwise shifts last_edit past the passing check and hides VERIFIED_PASS.
+    unblock_when: Only workspace-relative non-scratch writes count as workspace edits.
+  - lesson: Do not instruct sandbox_trial to build a custom scratch repro before running existing repository tests.
+    precondition: On frameworks with complex test harnesses (e.g. Sphinx), asking the fast trial scout to build a minimal repro alongside tests causes it to burn multiple turns crafting a broken /tmp project before running pytest, missing the pre-edit delivery window.
+    unblock_when: Only when no targeted existing test file covers the affected module, and even then prefer a quick one-line inline check over creating external project directories.
 task_conditional: []
 model_conditional: []
