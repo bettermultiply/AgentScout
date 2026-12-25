@@ -2106,6 +2106,16 @@ fn resolve_partial_acceptance(
     }
     let mut results = results.into_iter().map(|PolicyPartResult { id, files, notification }| {
         let notification_only = files.as_ref().is_some_and(Vec::is_empty);
+        if notification_only && !notification.trim().is_empty() && !facts.contains_key(&id)
+            && id.split_once(':').is_some_and(|(namespace, source)| {
+                !namespace.trim().is_empty() && facts.get(source).is_some_and(|fact| {
+                    matches!(fact.kind, ActionKind::ModelInference | ActionKind::ToolExecution)
+                        && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+                })
+            })
+        {
+            return Ok(NotifiedResult { id, files: Vec::new(), notification });
+        }
         let fact = facts.get(&id).filter(|fact| match fact.kind {
             ActionKind::ModelInference => notification_only && fact.status == ActionStatus::Succeeded,
             ActionKind::ToolExecution => fact.status == ActionStatus::Succeeded
@@ -2641,6 +2651,75 @@ fn record_policy_outcome(
     }
     if let Some(reason) = value["reason"].as_str().filter(|reason| !reason.is_empty()) {
         timing["reason"] = json!(reason);
+    }
+}
+
+#[cfg(test)]
+mod partial_acceptance_tests {
+    use super::*;
+
+    fn resolve(
+        id: &str,
+        files: Option<Vec<&str>>,
+        notification: &str,
+        kind: ActionKind,
+        status: ActionStatus,
+    ) -> Result<PartialDisposition, Box<dyn std::error::Error>> {
+        let facts = BTreeMap::from([(
+            "completed".into(),
+            ResultMetadata {
+                kind,
+                status,
+                has_result: true,
+                default_files: Ok(vec!["a.py".into()]),
+                allowed_files: Ok(["a.py".into()].into()),
+            },
+        )]);
+        let mut result = json!({"id": id, "notification": notification});
+        if let Some(files) = files {
+            result["files"] = json!(files);
+        }
+        resolve_partial_acceptance(&facts, &json!({"results": [result]}), true, None, false)
+    }
+
+    #[test]
+    fn curated_notification_accepts_completed_model_and_tool_actions() {
+        let id = "sandbox_trial:completed";
+        for kind in [ActionKind::ModelInference, ActionKind::ToolExecution] {
+            for status in [ActionStatus::Succeeded, ActionStatus::Failed] {
+                let partial = resolve(id, Some(vec![]), "summary", kind, status).unwrap();
+                assert_eq!(partial.results.len(), 1);
+                assert_eq!(partial.results[0].id, id);
+                assert!(partial.results[0].files.is_empty());
+                assert_eq!(partial.results[0].notification, "summary");
+            }
+        }
+    }
+
+    #[test]
+    fn curated_notification_rejects_invalid_selections() {
+        for (id, files, notification) in [
+            ("sandbox_trial:completed", None, "summary"),
+            ("sandbox_trial:completed", Some(vec!["a.py"]), "summary"),
+            (":completed", Some(vec![]), "summary"),
+            ("  :completed", Some(vec![]), "summary"),
+            ("sandbox_trial:missing", Some(vec![]), "summary"),
+            ("forged", Some(vec![]), "summary"),
+            ("sandbox_trial:completed", Some(vec![]), ""),
+            ("sandbox_trial:completed", Some(vec![]), " \t"),
+        ] {
+            assert!(
+                resolve(id, files, notification, ActionKind::ToolExecution, ActionStatus::Succeeded).is_err(),
+                "{id:?}: {notification:?}"
+            );
+        }
+        for (kind, status) in [
+            (ActionKind::ToolExecution, ActionStatus::Cancelled),
+            (ActionKind::ModelInference, ActionStatus::TimedOut),
+            (ActionKind::Other, ActionStatus::Succeeded),
+        ] {
+            assert!(resolve("sandbox_trial:completed", Some(vec![]), "summary", kind, status).is_err());
+        }
     }
 }
 
