@@ -18,5 +18,11 @@ shared_antipatterns:
   - lesson: Do not use static bash heuristics (is_workspace_mutation) to detect workspace edits when runtime-observed action_writes or authority_suffix.action_writes is available.
     precondition: Checking whether the authority or a candidate branch modified workspace files in extent or match.
     unblock_when: Write tracking is absent, in which case fall back strictly to explicit succeeded edit/write tools rather than assuming unknown bash commands mutate files.
+  - lesson: Do not use single-command verification_entry_outcome() alone to judge sandbox_trial pass/fail; support compound verification commands (e.g. repro && pytest).
+    precondition: A trial-solve scout frequently chains a reproduction snippet with pytest in one bash command (such as python -c ... && python -m pytest ...), which single-command verification_entry_outcome() returns None for.
+    unblock_when: verification_outcome(..., compound=True) or an equivalent compound-aware verifier is used in both sandbox_trial_extent and sandbox_trial_match.
+  - lesson: Do not apply read-only exploration degradation stopping (should_stop_degraded) verbatim to write-edit-test trial solvers.
+    precondition: In a sandbox_trial branch, 1-2 consecutive non-zero reproduction or test commands during iterative debugging are normal and should not trigger premature Extent.STOP before pytest runs.
+    unblock_when: A solver-specific degradation guard stops only on repeated identical commands or excessive consecutive failures (e.g. >= 4) without progress.
 task_conditional: []
 model_conditional: []
