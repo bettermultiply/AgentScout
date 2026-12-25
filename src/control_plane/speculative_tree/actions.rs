@@ -1458,12 +1458,25 @@ impl SpeculativeTree {
         self.release_authority_continuation(&chance_id, actions)
     }
 
+    fn preserve_yielded_candidate_on_failed_model(&self, chance: &ChanceRecord, branch: &BranchRecord, why: DiscardedReason) -> bool {
+        why == DiscardedReason::Failed
+            && chance.speculation_kind == Some(ActionKind::ModelInference)
+            && !self.is_stopping()
+            && !self.task_finishing()
+            && self.authority_branch_id.as_deref() == Some(chance.parent_branch_id.as_str())
+            && self.branches.get(&chance.parent_branch_id).is_some_and(|parent| parent.status.is_live_authority())
+            && branch.yielded
+    }
+
     pub(super) fn discard_chance_candidates(
         &mut self, id: &str, why: DiscardedReason, reason: &str, actions: &mut ControlActions,
     ) -> io::Result<()> {
-        for branch in self.chance(id)?.branch_ids.clone() {
-            if self.branches.get(&branch).is_some_and(|b| b.status.is_live_candidate()) {
-                self.discard_candidate_and_release(&branch, why, reason, actions)?;
+        let chance = self.chance(id)?.clone();
+        for branch in &chance.branch_ids {
+            if self.branches.get(branch).is_some_and(|b| {
+                b.status.is_live_candidate() && !self.preserve_yielded_candidate_on_failed_model(&chance, b, why)
+            }) {
+                self.discard_candidate_and_release(branch, why, reason, actions)?;
             }
         }
         Ok(())

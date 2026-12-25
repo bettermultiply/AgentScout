@@ -611,6 +611,24 @@ impl SpeculativeTree {
             self.finish_chance_wait(&id)?;
             if !terminal {
                 self.change_chance_stage(&id, ChanceStage::Discarded(DiscardedReason::Failed), &reason)?;
+                if status == ActionStatus::Failed
+                    && !self.is_stopping()
+                    && !self.task_finishing()
+                    && self.authority_branch_id.as_deref() == Some(branch_id)
+                    && self.branch(branch_id)?.status.is_live_authority()
+                {
+                    let chance = self.chance(&id)?.clone();
+                    for candidate in chance.branch_ids {
+                        if self.branches.get(&candidate).is_some_and(|branch| {
+                            branch.status.is_live_candidate() && (branch.yielded || branch.reattached)
+                        }) {
+                            let branch = self.branch_mut(&candidate)?;
+                            branch.yielded = true;
+                            branch.reattached = true;
+                            branch.deferred_validation = None;
+                        }
+                    }
+                }
                 self.discard_chance_candidates(&id, DiscardedReason::Failed, &reason, &mut actions)?;
             }
         }
