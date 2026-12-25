@@ -5,7 +5,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 import ascout_policy as ap
-from ascout_policy.guards import is_scratch_write
+from ascout_policy.guards import is_workspace_write
 from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import entry_output, may_expose_environment
@@ -32,11 +32,11 @@ def _last_turn_tools(history: ap.History) -> Iterator[ap.ToolRecord]:
             break
 
 
-def _modified_files(entry: ap.ToolRecord, action_writes: ap.ActionWrites) -> bool:
+def _modified_files(entry: ap.ToolRecord, action_writes: ap.ActionWrites, workspace: str) -> bool:
     record = next((w for w in action_writes.by_action if w.action_id == entry.action_id), None)
     if record is None:
         return False
-    return record.truncated or any(not is_scratch_write(path) for path in record.paths)
+    return record.truncated or any(is_workspace_write(path, workspace) for path in record.published_paths)
 
 
 def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
@@ -69,20 +69,21 @@ def _candidate_verification(
     return None
 
 
-def _authority_modified(authority_suffix: ap.AuthoritySuffix) -> bool:
+def _authority_modified(authority_suffix: ap.AuthoritySuffix, workspace: str) -> bool:
     writes = authority_suffix.action_writes
     if writes is None:
         return False
-    return writes.truncated or any(not is_scratch_write(path) for path in writes.paths)
+    return writes.truncated or any(is_workspace_write(path, workspace) for path in writes.published_paths)
 
 
 def _check_premise(
     actions: Sequence[ap.ToolRecord],
     authority_suffix: ap.AuthoritySuffix,
     action_freshness: ap.ActionFreshness,
+    workspace: str,
 ) -> str:
     """Return 'unmodified', 'disjoint', or 'conflict'."""
-    if not _authority_modified(authority_suffix):
+    if not _authority_modified(authority_suffix, workspace):
         return 'unmodified'
     if (
         actions
@@ -147,9 +148,9 @@ def _fresh_verification_summary(
     return ap.DeliveredResult(id=action.action_id, notification=header + output, files=())
 
 
-def admit(history: ap.History, action_writes: ap.ActionWrites) -> bool:
+def admit(history: ap.History, action_writes: ap.ActionWrites, workspace: str = '') -> bool:
     return any(
-        _modified_files(entry, action_writes) or is_verification_entry(entry)
+        _modified_files(entry, action_writes, workspace) or is_verification_entry(entry)
         for entry in _last_turn_tools(history)
     )
 
@@ -180,7 +181,7 @@ def match(
     _ = history  # Requests authority_observations from context.rs.
     actions = _completed_tool_actions(candidate_results)
     cand = _candidate_verification(actions, candidate.active_tools)
-    premise = _check_premise(actions, authority_suffix, action_freshness)
+    premise = _check_premise(actions, authority_suffix, action_freshness, workspace)
     calls = authority.tool_calls
     latest = None
     if candidate.yielded and not candidate.tool_reuse_eligible:
@@ -194,8 +195,7 @@ def match(
     pending_authority = latest is None and authority.status is None and authority.result is None
     if premise == 'conflict' or any(
         (call.get('name') or call.get('tool_name')) in ('edit', 'write')
-        and isinstance(path := (call.get('arguments') or {}).get('path'), str)
-        and not is_scratch_write(path, workspace)
+        and is_workspace_write((call.get('arguments') or {}).get('path'), workspace)
         for call in authority_tools
     ):
         return ap.Match.incompatible({'premise': premise})

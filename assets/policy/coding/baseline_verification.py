@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import is_scratch_write
+from ascout_policy.guards import is_workspace_write
 from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.verification import verification_entry_outcome
 
@@ -24,7 +24,7 @@ def _has_non_scratch_edit(history: ap.History, action_writes: ap.ActionWrites, w
     for entry in reversed(history):
         record = writes_by_action.get(entry.action_id)
         if record is not None and (
-            record.truncated or any(not is_scratch_write(p, workspace) for p in record.published_paths)
+            record.truncated or any(is_workspace_write(p, workspace) for p in record.published_paths)
         ):
             return True
     return False

@@ -71,7 +71,7 @@ rules:
           an external scratch project. Only run a tiny inline repro if no existing test covers the
           bug; do not polish new tests. If the diff was not already printed, run git diff alone.
           Stop without a prose summary.
-    extent: {function: sandbox_trial_extent, max_steps: 14, action_io_scope: since_chance}
+    extent: {function: sandbox_trial_extent, max_steps: 22, action_io_scope: since_chance}
     effect: sandbox_trial_effect
     match:
       function: sandbox_trial_match

@@ -174,13 +174,25 @@ class TestAheadSalvageTest(unittest.TestCase):
 
     def test_edit_and_write_only_discard_for_workspace_paths(self):
         for tool in ('edit', 'write'):
-            for path, expected in (('app.py', ap.Discard()), ('/tmp/repro.py', ap.Yield())):
+            for path, expected in (
+                ('app.py', ap.Discard()), ('/workspace/app.py', ap.Discard()),
+                ('/tmp/repro.py', ap.Yield()), ('/var/tmp/repro.py', ap.Yield()),
+                ('/home/agent/.cache/repro.py', ap.Yield()),
+            ):
                 with self.subTest(tool=tool, path=path):
                     calls = [{'name': tool, 'arguments': {'path': path}}]
                     self.assertEqual(self.disposition(calls), expected)
                     self.assertEqual(self.disposition(calls, action=None, finished=False), expected)
                     self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False),
                                      expected)
+
+    def test_completed_external_writes_leave_the_verification_premise_unmodified(self):
+        for path, expected in (
+            ('/var/tmp/repro.py', ap.Yield()), ('/home/agent/.cache/repro.py', ap.Yield()),
+            ('/workspace/app.py', ap.Discard()),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.disposition([bash('git diff')], writes=[path]), expected)
 
     def test_write_combinations_wait_for_write_evidence(self):
         for command in WRITING_COMMANDS:

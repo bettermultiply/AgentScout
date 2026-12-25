@@ -112,8 +112,8 @@ def model_explore_dispose(
     return model_explore.dispose(candidates, workspace, policy_config)
 
 
-def test_ahead_admit(history: ap.History, action_writes: ap.ActionWrites) -> bool:
-    return test_ahead.admit(history, action_writes)
+def test_ahead_admit(history: ap.History, action_writes: ap.ActionWrites, workspace: str) -> bool:
+    return test_ahead.admit(history, action_writes, workspace)
 
 
 def test_ahead_extent(

@@ -2,12 +2,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from posixpath import isabs, normpath, relpath
+from posixpath import normpath
 import re
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import check_workspace_effect, is_scratch_write
+from ascout_policy.guards import check_workspace_effect, is_workspace_write
 from ascout_policy.readonly_salvage import truncate_text
 from ascout_policy.shell_parse import split_shell_commands
 from ascout_policy.verification import verification_entry_outcome, verification_outcome, verification_tail
@@ -92,16 +92,8 @@ def _extract_git_diff(entry: ap.ToolRecord) -> str:
     return '\n'.join(line for start, end in _git_diff_spans(entry, lines) for line in lines[start:end])
 
 
-def _workspace_write(path: str, workspace: str) -> bool:
-    if isabs(path) and isabs(workspace):
-        relative = relpath(path, workspace)
-        if relative == '..' or relative.startswith('../'):
-            return False
-    return not is_scratch_write(path, workspace)
-
-
 def _wrote_workspace(paths: Sequence[str], truncated: bool, workspace: str) -> bool:
-    return truncated or any(_workspace_write(path, workspace) for path in paths)
+    return truncated or any(is_workspace_write(path, workspace) for path in paths)
 
 
 def _entry_mutated(
@@ -109,11 +101,11 @@ def _entry_mutated(
 ) -> tuple[bool, tuple[str, ...]]:
     record = writes_by_action.get(entry.action_id)
     if record is not None:
-        paths = tuple(path for path in record.published_paths if _workspace_write(path, workspace))
+        paths = tuple(path for path in record.published_paths if is_workspace_write(path, workspace))
         return record.truncated or bool(paths), paths
     if entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED:
         path = entry.arguments.get('path')
-        if isinstance(path, str) and path and _workspace_write(path, workspace):
+        if is_workspace_write(path, workspace):
             return True, (path,)
     return False, ()
 
@@ -211,7 +203,7 @@ def sandbox_trial_match(
             paths[normpath(path).removeprefix(workspace_prefix)] = None
         summaries.append(f'{edit.tool_name}: {truncate_text(str(dict(edit.arguments)), 300)}')
     for line in diff.splitlines():
-        if line.startswith(('+++ b/', '--- a/')) and not is_scratch_write(line[6:], workspace):
+        if line.startswith(('+++ b/', '--- a/')) and is_workspace_write(line[6:], workspace):
             paths[line[6:]] = None
 
     changes = diff or '\n'.join(summaries) or 'not captured'

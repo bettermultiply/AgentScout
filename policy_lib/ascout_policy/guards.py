@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 import shlex
 from collections.abc import Iterable, Iterator
-from posixpath import normpath, relpath
+from posixpath import isabs, normpath, relpath
 from typing import Any
 
 from ascout_policy.schema import Effect, EffectAction
@@ -52,6 +52,21 @@ def is_scratch_write(path: Any, workspace: str = '', *, directory: bool = False)
         or any(part in _SCRATCH_DIRS for part in normalized.split('/'))
         or (first.startswith('.') and first not in ('.', '..') and bool(sep or directory))
     )
+
+
+def is_workspace_write(path: Any, workspace: str = '') -> bool:
+    """Return whether a write path is in the workspace and is not scratch."""
+    if not isinstance(path, str) or not path:
+        return False
+    normalized = normpath(path)
+    if isabs(normalized):
+        if workspace and isabs(workspace):
+            relative = relpath(normalized, normpath(workspace))
+            if relative == '..' or relative.startswith('../'):
+                return False
+    elif normalized == '..' or normalized.startswith('../'):
+        return False
+    return not is_scratch_write(path, workspace)
 
 
 def shell_words(segment: str) -> list[str]:
