@@ -16,9 +16,11 @@ from ascout_policy.verification import (
     is_verification_call,
     is_verification_entry,
     match_verification_calls,
+    tool_succeeded,
     verification_entry_outcome,
     verification_output_covers,
     verification_ran_all_commands,
+    verification_remainder,
 )
 
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
@@ -230,10 +232,24 @@ def match(
     target_id = next((action_id for action_id, auth_cmd in matching_calls
                       if verification_output_covers(cand_cmd, auth_cmd)
                       and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
+    remainder = {}
+    if target_id is None and action is not None and action.action_id.strip() and candidate.tool_reuse_eligible:
+        succeeded = tool_succeeded(action) and verification_entry_outcome(action) == 0
+        for call in calls:
+            if (not isinstance(call.get('id'), str) or not call['id'].strip() or call['id'] in claimed
+                    or (call.get('name') or call.get('tool_name')) != 'bash'):
+                continue
+            command = (call.get('arguments') or {}).get('command')
+            if split := verification_remainder(cand_cmd, command, workspace, succeeded=succeeded):
+                target_id = call['id']
+                rest, position = split
+                remainder = {'arguments': {'command': rest}, 'output_position': position}
+                break
     details = {'premise': premise, 'command_matched': target_id is not None}
     if target_id is not None:
         if (
-            premise == 'unmodified'
+            not remainder
+            and premise == 'unmodified'
             and len(calls) == 1
             and not candidate.yielded
             and candidate.full_acceptance_eligible
@@ -246,7 +262,8 @@ def match(
                 })
             return ap.Match.incompatible(
                 details,
-                reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id)],
+                reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
+                                             **remainder)],
                 salvageable_results=[
                     ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
                 ],
