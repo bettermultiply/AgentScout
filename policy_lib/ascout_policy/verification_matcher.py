@@ -606,7 +606,13 @@ class PytestAdapter:
             prefix, segments = compound
             if not _readonly_segments(segments):
                 return False
-            command = prefix + segments[0][0]
+            # Compound commands may put verification after setup, status output,
+            # or a stash boundary. Match the verification segment in context.
+            for segment, _ in segments:
+                b = _parse(prefix + segment, workspace)
+                if b is not None and '>' not in b.suffix.replace('2>&1', '') and _pytest_overlap(a, b):
+                    return True
+            return False
         b = _parse(command, workspace)
         return b is not None and '>' not in b.suffix.replace('2>&1', '') and _pytest_overlap(a, b)
 
