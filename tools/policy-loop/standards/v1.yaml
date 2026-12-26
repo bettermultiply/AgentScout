@@ -67,3 +67,18 @@ orchestrator:
     min_pass_samples: 2
     max_consecutive_unmasked: 2
     max_extra_cost_without_mask: 0.25
+  analysis:
+    fact_table_version: "1.0"
+    require_claim: false
+    min_global_gain_ratio: 0.01
+    min_potential_saved_seconds: 0.1
+    distribution_shift_threshold: 0.15
+    single_step_eval:
+      enabled: false
+      command: null
+      max_samples: 3
+    formal_verification:
+      z3: true
+      hypothesis: true
+      max_examples: 25
+      external_verifiers: []

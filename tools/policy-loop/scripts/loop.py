@@ -75,6 +75,15 @@ def parser():
     diagnose.add_argument('--goal', help='top-level goal override')
     diagnose.add_argument('--priority', help='current priority override')
     diagnose.add_argument('--policy', help='policy name to diagnose (default from standards)')
+    facts = commands.add_parser('facts', help='emit the versioned authority-action fact table')
+    facts.add_argument('--focus', choices=('tool','model','all'), default='all')
+    facts.add_argument('--run-dir', type=Path, help='extract one run directory instead of indexed runs')
+    facts.add_argument('--run-id')
+    facts.add_argument('--instance')
+    evaluate = commands.add_parser('evaluate-claim', help='evaluate a planner claim on the historical fact table')
+    evaluate.add_argument('--claim', help='claim JSON string or path to a JSON file')
+    evaluate.add_argument('--claim-file', type=Path)
+    evaluate.add_argument('--focus', choices=('tool','model','all'), default='all')
     orchestrate = commands.add_parser('orchestrate', help='drive policy-loop rounds with headless agents')
     orchestrate.add_argument('--max-rounds', type=int, default=1)
     orchestrate.add_argument('--focus', choices=('tool','model','all'), default='all')
@@ -239,6 +248,37 @@ def main():
                 state, standards, focus=a.focus,
                 goals=orchestrate.goals(standards, a.goal, a.priority),
                 policy=orchestrate.resolve_policy(standards, a.policy))
+        elif cmd == 'facts':
+            import orchestrate
+            result = orchestrate.fact_table(
+                state, standards, focus=a.focus, run_dir=a.run_dir,
+                run_id=a.run_id, instance=a.instance)
+        elif cmd == 'evaluate-claim':
+            import analysis
+            import formal_verify
+            import orchestrate
+            raw = None
+            if a.claim_file is not None:
+                raw = a.claim_file.read_text()
+            elif a.claim:
+                candidate = Path(a.claim)
+                try:
+                    is_file = candidate.is_file()
+                except OSError:
+                    is_file = False
+                raw = candidate.read_text() if is_file else a.claim
+            if raw is None:
+                raise ValueError('provide --claim JSON/file or --claim-file')
+            claim = json.loads(raw)
+            table = orchestrate.fact_table(state, standards, focus=a.focus)
+            analysis_cfg = orchestrate._cfg(standards).get('analysis')
+            result = analysis.evaluate_claim(
+                claim, table['rows'], analysis_cfg=analysis_cfg)
+            result['counterexamples'] = analysis.select_counterexamples(claim, table['rows'])
+            result['formal_verification'] = formal_verify.verify_claim(
+                claim, rows=table['rows'], standards=standards,
+                analysis_cfg=analysis_cfg,
+                policy=orchestrate.resolve_policy(standards), cwd=corpus.ROOT)
         elif cmd == 'orchestrate':
             import orchestrate
             result = orchestrate.orchestrate(a, state, standards)
