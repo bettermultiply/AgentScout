@@ -62,7 +62,7 @@ def _baseline_trigger(
     prompt_count = len(user_task.prompts)
     checked = (policy_state.get('baseline_checked_keys', [])
                if policy_state.get('baseline_checked_prompt_count') == prompt_count else [])
-    if len(checked) < 2:
+    if checked is not None:
         last_turn = [entry for entry in last_turn_authority_tools(history) if entry.tool_name == 'bash']
         if not any(_mutating_git_command(entry.arguments.get('command')) for entry in last_turn):
             for entry in last_turn:

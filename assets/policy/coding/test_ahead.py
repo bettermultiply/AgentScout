@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from typing import Any
 
 import ascout_policy as ap
+from ascout_policy.repo_profile import RepoProfile
+from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
+
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
 from ascout_policy.info_match import is_readonly_action
 from ascout_policy.readonly_salvage import truncate_text
@@ -28,6 +32,35 @@ from ascout_policy.verification import (
 )
 
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
+
+
+def _test_guidance(history: ap.History, action_writes: ap.ActionWrites, workspace: str) -> str:
+    try:
+        profile = RepoProfile.load(Path.cwd())
+    except (OSError, ValueError, RuntimeError):
+        return ''
+    changed = []
+    for record in action_writes.by_action:
+        mounts = getattr(record, 'mounts', {}) or {}
+        mount = mounts.get('workspace', {}) if isinstance(mounts, Mapping) else {}
+        paths = mount.get('paths', ()) if isinstance(mount, Mapping) else ()
+        changed.extend(str(path) for path in paths)
+    if not changed:
+        return ''
+    ranked = profile.index.affected_tests(changed)
+    recent = []
+    for entry in reversed(history):
+        if entry.tool_name in ('read', 'grep'):
+            path = entry.arguments.get('path')
+            if isinstance(path, str) and path in profile.index.test_files and path not in recent:
+                recent.append(path)
+    tests = [item.path for item in sorted(ranked, key=lambda item: (item.path not in recent, item.path))]
+    tests.extend(path for path in sorted(profile.index.test_files) if path not in tests)
+    if not tests:
+        return ''
+    return ('\nRepository test index candidates (recent read/grep files are weighted first):\n'
+            + '\n'.join(f'- {path}' for path in tests)
+            + '\nSuggested first command: pytest -v ' + tests[0])
 
 
 def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
@@ -159,7 +192,7 @@ def _edit_epoch(history: ap.History, action_writes: ap.ActionWrites, workspace: 
         if record_wrote_workspace(writes_by_action.get(entry.action_id), workspace):
             epoch_id = entry.action_id or 'none'
             break
-        if cmd and len(checks) < 6 and (is_verification_entry(entry) or contains_verification(cmd)):
+        if cmd and (is_verification_entry(entry) or contains_verification(cmd)):
             checks[verification_tail(cmd) or cmd] = None
     return epoch_id, list(reversed(checks))
 
@@ -180,8 +213,7 @@ def admit(
     ):
         return False
     epoch_id, _ = _edit_epoch(history, action_writes, workspace)
-    return not (policy_state is not None and policy_state.get('test_ahead_epoch_edit_id') == epoch_id
-                and (policy_state.get('test_ahead_epoch_count') or 0) >= 2)
+    return True
 
 
 def predict(
@@ -190,8 +222,6 @@ def predict(
     epoch_id, already_ran = _edit_epoch(history, action_writes, workspace)
     prior_count = ((policy_state.get('test_ahead_epoch_count') or 0)
                    if policy_state.get('test_ahead_epoch_edit_id') == epoch_id else 0)
-    if prior_count >= 2:
-        return ap.WithState(ap.PredictBatch([]), {})
     if not already_ran:
         guidance = (
             'If verification is next, emit one bash call with no extra text. Run the targeted '
@@ -211,6 +241,7 @@ def predict(
             'Emit one bash call running it directly without piping or redirecting. '
             'Do not edit or repeat any check listed above. Otherwise stop immediately without a tool call.'
         )
+    guidance += _test_guidance(history, action_writes, workspace)
     return ap.WithState(ap.PredictBatch([
         ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'), candidate_guidance=guidance),
     ]), {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1})
@@ -311,6 +342,7 @@ def match(
                       if verification_output_covers(cand_cmd, auth_cmd)
                       and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
     remainder = {}
+    reuse_sources = None
     if target_id is None and candidate.tool_reuse_eligible and (action is None or action.action_id.strip()):
         exit_code = verification_entry_outcome(action) if action is not None else None
         succeeded = action is None or (tool_succeeded(action) and exit_code == 0)
@@ -358,10 +390,19 @@ def match(
                 **details, 'verification_running': True, 'target_action_id': target_id,
             })
         if action is not None and candidate.tool_reuse_eligible:
+            source_runs = [CachedRun(
+                command=_verification_command(item) or cand_cmd,
+                output_text=entry_output(item),
+                exit_code=verification_entry_outcome(item) or 0,
+            ) for item in actions if _verification_command(item) is not None
+              and verification_entry_outcome(item) is not None]
+            if len(source_runs) > 1 and DEFAULT_REGISTRY.match(source_runs, cand_cmd, workspace):
+                reuse_sources = tuple(ap.ToolReuseSource(item.action_id) for item in actions
+                                      if _verification_command(item) is not None)
             return ap.Match.incompatible(
                 details,
                 reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id,
-                                             **remainder)],
+                                             sources=reuse_sources, **remainder)],
                 salvageable_results=[
                     ap.DeliveredResult(id=action.action_id, notification='Reused fresh verification.', files=())
                 ],
