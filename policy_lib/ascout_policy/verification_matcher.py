@@ -74,15 +74,24 @@ class AdapterRegistry:
             command = authority[0] + authority[2]
         elif (compound := _split_compound(command, workspace)) is not None:
             prefix, segments = compound
-            if not _readonly_segments(segments):
+            stash_at = next((index for index, (segment, _) in enumerate(segments)
+                             if re.match(r'\s*git stash(?: push)?(?:\s|$)', segment)), len(segments))
+            active = segments[:stash_at]
+            after_stash = segments[stash_at + 1:]
+            from .verification import is_non_mutating_verification
+            if (not active or not _readonly_segments(active)
+                    or (stash_at < len(segments) - 1
+                        and not any(is_non_mutating_verification(segment.strip())
+                                    for segment, _ in after_stash))):
                 return None
-            plans = [self.match(cached, prefix + segment, workspace) for segment, _ in segments]
+            plans = [self.match(cached, prefix + segment, workspace) for segment, _ in active]
             matched = [plan for plan in plans if plan and plan.category != 'legacy exact']
             if not matched:
                 return None
             multiple = len(matched) > 1
             parts = []
-            for (segment, separator), plan in zip(segments, plans):
+            for index, (segment, separator) in enumerate(segments):
+                plan = plans[index] if index < len(plans) else None
                 if plan in matched:
                     segment = plan.command[len(prefix):]
                     if multiple:
