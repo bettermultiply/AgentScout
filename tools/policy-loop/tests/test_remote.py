@@ -84,6 +84,37 @@ class RemoteRunnerTest(unittest.TestCase):
                     self.assertEqual(proc.returncode == 0, allowed)
                     self.assertEqual(proc.stdout, b'received\n' if allowed else b'')
 
+    def test_live_installs_tool_network_wrapper_before_starting_adapter(self):
+        body = remote.live_script('/tmp/run', 'label')
+        wrapper_install = 'install -m 0755 tools/policy-loop/scripts/tool-network.sh ./ascout-fs-holder'
+        self.assertLess(body.index('mv ./ascout-fs-holder ./ascout-fs-holder.real'), body.index(wrapper_install))
+        self.assertLess(body.index(wrapper_install), body.index('./ascout-runtime-adapter --caller'))
+        self.assertIn('\npython3 tools/policy-loop/scripts/remote_runner.py live /tmp/run\n', body)
+
+    def test_tool_network_wrapper_preserves_holder_protocol_and_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            wrapper = root/'ascout-fs-holder'
+            wrapper.write_bytes(Path(remote.__file__).with_name('tool-network.sh').read_bytes())
+            for name, body in {
+                'unshare': '[ "$1" = --net ] && [ "$2" = -- ] || exit 1\n'
+                           'shift 2\n[ "$UNSHARE_ERROR" = 0 ] || exit 1\nexport ISOLATED=yes\nexec "$@"',
+                'ip': '[ "$ISOLATED:$*" = "yes:link set lo up" ] && [ "$IP_ERROR" = 0 ]',
+                'ascout-fs-holder.real': '[ "$ISOLATED" = yes ] || exit 1\n'
+                                         'printf "%s\\n" "$@"\n/bin/cat',
+            }.items():
+                path = root/name
+                path.write_text('#!/bin/sh\n'+body+'\n')
+                path.chmod(0o700)
+            for unshare_error, ip_error in [('0', '0'), ('1', '0'), ('0', '1')]:
+                with self.subTest(unshare_error=unshare_error, ip_error=ip_error):
+                    proc = subprocess.run(['/bin/sh', str(wrapper), '--overlay'], input=b'holder request\n',
+                                          env=dict(PATH=temp, UNSHARE_ERROR=unshare_error, IP_ERROR=ip_error),
+                                          capture_output=True)
+                    allowed = unshare_error == ip_error == '0'
+                    self.assertEqual(proc.returncode == 0, allowed)
+                    self.assertEqual(proc.stdout, b'--overlay\nholder request\n' if allowed else b'')
+
     def test_pi_files_exclude_host_settings(self):
         self.assertEqual(remote.PI_FILES, ('auth.json', 'models.json'))
 
