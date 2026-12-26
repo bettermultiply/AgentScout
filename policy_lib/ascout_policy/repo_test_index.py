@@ -124,6 +124,23 @@ class RepoTestIndex:
             index._relink(path)
         return index
 
+    def to_data(self) -> dict:
+        """JSON-compatible graph inputs; reverse links are derived on load."""
+        return {path: [list(map(list, facts.modules)), [list(m) for m in sorted(facts.imports)], facts.is_test]
+                for path, facts in self._files.items()}
+
+    @classmethod
+    def from_data(cls, repo_root: _Path, data: dict) -> RepoTestIndex:
+        index = cls(repo_root)
+        for path, (modules, imports, is_test) in data.items():
+            relative = index._path(path)
+            if relative is None or relative.as_posix() != path or relative.suffix not in _PARSERS:
+                raise ValueError('invalid cached index path')
+            index._register(relative, _File(tuple(map(tuple, modules)), frozenset(map(tuple, imports)), is_test))
+        for path in index._files:
+            index._relink(path)
+        return index
+
     @property
     def test_files(self) -> frozenset[str]:
         return frozenset(test for tests in self._tests_by_directory.values() for test in tests)
