@@ -174,8 +174,8 @@ def test_ahead_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
     return test_ahead.dispose(candidates)
 
 
-def verification_admit(op: ap.AdmitOp) -> bool | dict[str, Any]:
-    return verification.admit(op)
+def verification_admit(op: ap.AdmitOp, workspace: str = '') -> bool | dict[str, Any]:
+    return verification.admit(op, workspace)
 
 
 def verification_predict(
