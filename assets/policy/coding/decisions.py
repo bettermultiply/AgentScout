@@ -44,8 +44,18 @@ def baseline_admit(
     return baseline_verification.admit(user_task, policy_state, history, action_writes, workspace)
 
 
-def baseline_predict(user_task: ap.UserTask) -> ap.WithState[ap.PredictBatch]:
-    return baseline_verification.predict(user_task)
+def baseline_predict(
+    user_task: ap.UserTask,
+    policy_state: ap.PolicyState,
+    history: ap.History,
+    action_writes: ap.ActionWrites,
+    workspace: str,
+) -> ap.WithState[ap.PredictBatch]:
+    return baseline_verification.predict(user_task, policy_state, history, action_writes, workspace)
+
+
+def baseline_effect(effect: ap.EffectAction) -> ap.Effect:
+    return baseline_verification.effect(effect)
 
 
 def baseline_extent(
@@ -56,8 +66,10 @@ def baseline_extent(
     return baseline_verification.extent(progress, result_facts, semantic_facts)
 
 
-def baseline_match(candidate_results: Sequence[ap.ToolRecord]) -> ap.Match:
-    return baseline_verification.match(candidate_results)
+def baseline_match(
+    candidate_results: Sequence[ap.ToolRecord], action_writes: ap.ActionWrites, workspace: str,
+) -> ap.Match:
+    return baseline_verification.match(candidate_results, action_writes, workspace)
 
 
 def baseline_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
@@ -112,8 +124,20 @@ def model_explore_dispose(
     return model_explore.dispose(candidates, workspace, policy_config)
 
 
-def test_ahead_admit(history: ap.History, action_writes: ap.ActionWrites) -> bool:
-    return test_ahead.admit(history, action_writes)
+def test_ahead_admit(
+    history: ap.History, action_writes: ap.ActionWrites, workspace: str, policy_state: ap.PolicyState,
+) -> bool:
+    return test_ahead.admit(history, action_writes, workspace, policy_state)
+
+
+def test_ahead_predict(
+    history: ap.History, action_writes: ap.ActionWrites, workspace: str, policy_state: ap.PolicyState,
+) -> ap.WithState[ap.PredictBatch]:
+    return test_ahead.predict(history, action_writes, workspace, policy_state)
+
+
+def test_ahead_effect(effect: ap.EffectAction) -> ap.Effect:
+    return test_ahead.effect(effect)
 
 
 def test_ahead_extent(
@@ -171,6 +195,10 @@ def verification_extent(
     return verification.extent(progress, result_facts, semantic_facts)
 
 
+def verification_effect(effect: ap.EffectAction) -> ap.Effect:
+    return verification.effect(effect)
+
+
 def verification_match(
     proposal: ap.ProposalView,
     candidate: ap.CandidateFacts,
@@ -183,6 +211,7 @@ def verification_match(
     workspace: str,
     policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState,
+    action_writes: ap.ActionWrites,
 ) -> ap.Match:
     return verification.match(
         proposal,
@@ -196,6 +225,7 @@ def verification_match(
         workspace,
         policy_config,
         policy_state,
+        action_writes=action_writes,
     )
 
 
@@ -206,6 +236,12 @@ def verification_dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
 def global_dispose(
     candidates: list[ap.DisposeCandidate], workspace: str, policy_config: Mapping[str, Any],
 ) -> ap.Dispose:
+    # Promotion retires the parent continuation, including a live pre-edit trial.
+    preserve_trial = any(
+        isinstance(candidate.local_disposition, ap.Yield)
+        and candidate.proposal.label == 'sandbox_trial'
+        for candidate in candidates
+    )
     promoted_chances: set[str] = set()
     batch = ReadonlySalvageBatch(workspace, policy_config.get('max_batch_chars', 16000))
     dispositions: dict[str, ap.Disposition] = {}
@@ -213,7 +249,7 @@ def global_dispose(
         disposition = candidate.local_disposition or ap.Discard()
         if isinstance(disposition, ap.Promote):
             # Keep the first locally approved promotion for each Chance.
-            if candidate.chance_id in promoted_chances:
+            if preserve_trial or candidate.chance_id in promoted_chances:
                 disposition = ap.Discard()
             else:
                 promoted_chances.add(candidate.chance_id)
@@ -223,6 +259,7 @@ def global_dispose(
             and (not isinstance(disposition, ap.Salvage) or disposition.model_output is None)
             and all(not result.files for result in disposition.results)
         ):
+            # Includes notification-only results whose synthetic IDs have no candidate action.
             kept = batch.select(candidate, disposition.results)
             if isinstance(disposition, ap.Yield):
                 disposition = ap.Yield(results=kept)

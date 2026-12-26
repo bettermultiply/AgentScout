@@ -163,7 +163,7 @@ def _parse_shell_commands(command):
                     raise ValueError('unsupported shell glob')
             if (re.search(r'[$?\[\]{}]', unquoted) or unquoted.startswith('#')
                     or unquoted.startswith('~') and not raw.startswith('~/')
-                    or any(re.search(r'[`$]', re.sub(r'\\.', '', span.group()[1:-1]))
+                    or any(re.search(r'`|\$(?![ \t\n]|$)', re.sub(r'\\.', '', span.group()[1:-1]))
                            for span in _UNQUOTED.finditer(remainder) if span.group().startswith('"'))):
                 raise ValueError('unsupported shell expansion or comment')
             word, = shlex.split(raw)
@@ -403,6 +403,7 @@ _GIT_FLAGS = {
              '--no-ext-diff', '--no-textconv', '--no-color', '--quiet', '--exit-code', '--numstat', '--no-index'),
     'log': ('--oneline', '--stat', '--no-color', '--all', '--decorate'),
     'show': ('--oneline', '--stat', '--no-color', '--no-ext-diff', '--no-textconv', '--name-only', '--name-status'),
+    'rev-parse': ('--verify', '--short', '--show-toplevel', '--git-dir', '--is-inside-work-tree', '--abbrev-ref'),
 }
 
 

@@ -12,6 +12,7 @@ SHELL_OPERATOR_RE = re.compile(
 )
 _SHELL_WORD_PART = re.compile(r"""\\.|'[^']*'|"(?:\\.|[^"\\])*"|(?P<substitution>`|\$\()""")
 _DOUBLE_QUOTED_SUBSTITUTION = re.compile(r"\\.|(?P<substitution>`|\$\()")
+_ANSI_ESCAPE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
 
 
 SHELL_RESERVED = {
@@ -26,6 +27,10 @@ class Command:
     lines: list[int]
     before: str | None
     start: int
+
+
+def strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE.sub('', text)
 
 
 def _has_command_substitution(word):

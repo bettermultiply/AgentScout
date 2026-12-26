@@ -1,10 +1,9 @@
 """Standalone bash verification policy.
 
 Admits verification bash executions (including mid-action deferred forks on
-compound commands), asks a fast model to predict pass/fail/both, speculates the
-authority continuation on predicted pass and/or a fast-model read-only fault
-inspection on predicted fail, and settles with single-winner Promote or
-deduplicated read-only Salvage.
+compound commands), always speculates the authority continuation on pass, adds
+fast-model read-only fault inspection when failure is predicted or uncertain,
+and settles with single-winner Promote or deduplicated read-only Salvage.
 """
 from __future__ import annotations
 
@@ -13,24 +12,15 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
+from ascout_policy.guards import check_workspace_effect
 from ascout_policy.readonly_salvage import collect_readonly_salvage
-from ascout_policy.shell_split import top_level_statements
 from ascout_policy.verification import (
     admit_verification,
-    is_verification_command,
-    is_workspace_mutation,
-    verification_entry_outcome,
+    has_verification_stage,
+    is_workspace_shell_mutation,
     verification_outcome,
-    verification_stage_index,
 )
 from ascout_policy.verification_predict import predict_outcomes_by_model
-
-
-def _has_verification_stage(command: Any) -> bool:
-    if is_verification_command(command):
-        return True
-    stmts = top_level_statements(command)
-    return any(verification_stage_index(stmt) is not None for _, stmt in stmts or ())
 
 
 def admit(op: ap.AdmitOp) -> bool | dict[str, Any]:
@@ -51,22 +41,19 @@ def predict(
         model_spec=policy_config['predictor_model'],
     )
 
-    on_failure = policy_config['on_failure']
-    proposals = []
-    for outcome in outcomes:
-        if outcome == 'pass':
-            proposals.append(ap.Proposal(
-                payload=ap.ToolOutput('All tests passed.'),
-                provenance=ap.Provenance(source='fast_model', label='verification_pass'),
-            ))
-        else:
-            proposals.append(ap.Proposal(
-                payload=ap.ToolOutput('The command failed.', is_error=True),
-                provenance=ap.Provenance(source='fast_model', label='expected_test_failure'),
-                model=on_failure['model'],
-                thinking=on_failure['thinking'],
-                candidate_guidance=on_failure['guidance'],
-            ))
+    proposals = [ap.Proposal(
+        payload=ap.ToolOutput('Command succeeded (exit code 0). All tests passed.'),
+        provenance=ap.Provenance(source='fast_model', label='verification_pass'),
+    )]
+    if 'fail' in outcomes:
+        on_failure = policy_config['on_failure']
+        proposals.append(ap.Proposal(
+            payload=ap.ToolOutput('The command failed.', is_error=True),
+            provenance=ap.Provenance(source='fast_model', label='expected_test_failure'),
+            model=on_failure['model'],
+            thinking=on_failure['thinking'],
+            candidate_guidance=on_failure['guidance'],
+        ))
     return ap.PredictBatch(proposals)
 
 
@@ -80,23 +67,19 @@ def extent(
     next_tool = semantic_facts.next_action_name
     next_args = semantic_facts.arguments
 
-    if progress.phase is ap.Phase.TOOL_EXECUTION:
-        checks = next_tool == 'bash' and _has_verification_stage(next_args.get('command'))
-        if label == 'expected_test_failure':
-            if next_tool in ('edit', 'write') or checks:
-                return ap.Extent.STOP
-        elif checks:
-            workspace = semantic_facts.workspace
-            last_mut_idx = next(
-                (i for i in range(len(completed) - 1, -1, -1) if is_workspace_mutation(completed[i], workspace)),
-                None,
-            )
-            if last_mut_idx is None or any(verification_entry_outcome(e) == 0 for e in completed[last_mut_idx + 1:]):
-                return ap.Extent.STOP
+    if progress.phase is ap.Phase.TOOL_EXECUTION and label == 'expected_test_failure':
+        if next_tool in ('edit', 'write') or (next_tool == 'bash' and (
+            has_verification_stage(next_args.get('command')) or is_workspace_shell_mutation(next_args.get('command'))
+        )):
+            return ap.Extent.STOP
 
     if completed and should_stop_degraded(completed, semantic_facts.next_action)[0]:
         return ap.Extent.STOP
     return ap.Extent.CONTINUE
+
+
+def effect(effect: ap.EffectAction) -> ap.Effect:
+    return check_workspace_effect(effect)
 
 
 def match(
@@ -111,6 +94,7 @@ def match(
     workspace: str,
     policy_config: Mapping[str, Any],
     policy_state: ap.PolicyState,
+    action_writes: ap.ActionWrites | None = None,
 ) -> ap.Match:
     if not isinstance(authority_outcome, Mapping):
         return ap.Match.incompatible({'has_authority_outcome': False})
@@ -129,6 +113,7 @@ def match(
             workspace=workspace,
             config=policy_config,
             policy_state=policy_state,
+            action_writes=action_writes,
         )
         return ap.Match.incompatible({'exit_code': code}, salvageable_results=salvageable)
 

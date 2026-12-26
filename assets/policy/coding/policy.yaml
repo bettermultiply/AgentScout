@@ -1,6 +1,6 @@
 version: 1
 language: python
-files: [decisions.py, baseline_verification.py, model_explore.py, test_ahead.py, verification.py]
+files: [decisions.py, baseline_verification.py, sandbox_trial.py, model_explore.py, test_ahead.py, verification.py]
 ignore_globs:
   - "**/__pycache__/**"
   - "**/.pytest_cache/**"
@@ -19,7 +19,7 @@ policy_model_grant:
 select:
   function: select
   max_active_candidates: 4
-  policy_config: {max_active_model_explore: 2}
+  policy_config: {max_active_model_explore: 1}
 rebalance: false
 
 dispose:
@@ -36,6 +36,8 @@ rules:
     launch: eager
     predict:
       function: baseline_predict
+      history: {mode: transcript_tail, max_entries: 64}
+      action_io_scope: full
       defaults:
         model: deepseek/deepseek-flash
         thinking: "low"
@@ -46,13 +48,38 @@ rules:
     extent:
       function: baseline_extent
       max_steps: 4
-    effect:
-      tools:
-        edit: deny
-        write: deny
-      default: allow
-    match: baseline_match
+    effect: baseline_effect
+    match:
+      function: baseline_match
+      action_io_scope: since_chance
     dispose: baseline_dispose
+  - name: sandbox_trial
+    admit:
+      include: [{kind: model_inference, max_depth: 1}]
+      history: {mode: transcript_tail, max_entries: 16}
+      action_io_scope: full
+      function: sandbox_trial_admit
+    launch: eager
+    predict:
+      function: sandbox_trial_predict
+      defaults:
+        model: deepseek/deepseek-flash
+        thinking: "low"
+        candidate_guidance: >-
+          Find the root cause and apply a minimal fix in this isolated sandbox. Run the relevant
+          existing test file directly with the project's test runner first, never the full suite or
+          an external scratch project. If unrelated failures interfere, narrow with -k or use a
+          tiny inline python -c check using assert (so it exits non-zero before the edit and 0
+          after). Use the inline check also when no existing test covers the bug; do not polish
+          new tests. Never run git stash. If the diff was not already printed, run git diff alone.
+          Stop immediately after verifying the fix and capturing the diff, without a prose summary.
+    extent: {function: sandbox_trial_extent, max_steps: 22, action_io_scope: since_chance}
+    effect: sandbox_trial_effect
+    match:
+      function: sandbox_trial_match
+      history: {mode: transcript_tail, max_entries: 32}
+      action_io_scope: since_chance
+    dispose: sandbox_trial_dispose
   - name: model_explore
     admit:
       include: [{kind: model_inference, max_depth: 1}]
@@ -87,24 +114,19 @@ rules:
   - name: test_ahead
     admit:
       include: [{kind: model_inference, max_depth: 1}]
-      history: {mode: transcript_tail, max_entries: 16}
+      history: {mode: transcript_tail, max_entries: 32}
       action_io_scope: full
       function: test_ahead_admit
     launch: eager
     predict:
-      draft:
+      function: test_ahead_predict
+      history: {mode: transcript_tail, max_entries: 32}
+      action_io_scope: full
+      defaults:
         model: deepseek/deepseek-flash
         thinking: "low"
-        candidate_guidance: >-
-          If the next step is to run a test, build, or type check, emit only that single clean bash
-          tool call now with no extra text. Run the verification command directly; do not truncate
-          or filter its output with pipes to tail, head, grep, or sed. Prefer covering the relevant
-          test files or modules rather
-          than a single narrow test case, without running the entire repository suite. Do not edit
-          files or run non-verification commands. If verification is not the next step (for example,
-          more edits or inspection are needed first), stop immediately without calling any tool.
     extent: test_ahead_extent
-    effect: allow
+    effect: test_ahead_effect
     match:
       function: test_ahead_match
       history: {mode: transcript_tail, max_entries: 16}
@@ -128,11 +150,12 @@ rules:
     extent:
       function: verification_extent
       max_steps: 12
-    effect: allow
+    effect: verification_effect
     match:
       function: verification_match
       outcome: tool_output
+      action_io_scope: since_chance
       history: {mode: transcript_tail, max_entries: 30}
       policy_config:
-        max_batch_chars: 24000
+        max_batch_chars: 16000
     dispose: verification_dispose
