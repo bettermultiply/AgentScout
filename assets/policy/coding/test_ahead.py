@@ -347,16 +347,18 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
         sources.append((CachedRun(source, output, code), ap.ToolReuseSource(item.action_id, branch), item.arguments))
     for call in calls:
         target = call.get('id')
-        command = _verification_command(call)
+        args = call.get('arguments') or {}
+        command = args.get('command') if (call.get('name') or call.get('tool_name')) == 'bash' else None
         if (not isinstance(target, str) or not target.strip() or target in claimed
-                or not command or not is_non_mutating_verification(command)
+                or not isinstance(command, str) or not command.strip()
                 or ('|' in command and '2>&1 |' not in command and 'pytest' not in command)):
             continue
-        selected = [(run, ref) for run, ref, args in sources if _same_shell_context(args, call.get('arguments') or {})]
+        selected = [(run, ref) for run, ref, source_args in sources if _same_shell_context(source_args, args)]
         if not selected:
             continue
         runs, refs = zip(*selected)
-        plan = DEFAULT_REGISTRY.match(runs, command, workspace)
+        plan = DEFAULT_REGISTRY.match(runs, command, workspace,
+                                      before_stash_only=not is_non_mutating_verification(command))
         if plan is None or plan.category == 'legacy exact':
             continue
         args = {'target_action_id': target, 'arguments': {'command': plan.command}, 'output_position': 'pipe'}

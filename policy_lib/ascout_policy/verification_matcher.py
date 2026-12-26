@@ -63,7 +63,8 @@ class AdapterRegistry:
     def prepare(self, command: str, workspace: str) -> str | None:
         return next((result for a in self.adapters if (result := a.prepare(command, workspace))), None)
 
-    def match(self, cached: CachedRun | Sequence[CachedRun], command: str, workspace: str) -> ReplayPlan | None:
+    def match(self, cached: CachedRun | Sequence[CachedRun], command: str, workspace: str,
+              *, before_stash_only: bool = False) -> ReplayPlan | None:
         runs = _sources(cached)
         if not any(_usable(run) for run in runs):
             return None
@@ -71,15 +72,24 @@ class AdapterRegistry:
             return None
         authority = _stash(command, workspace)
         if authority:
+            if before_stash_only:
+                return None
             command = authority[0] + authority[2]
         elif (compound := _split_compound(command, workspace)) is not None:
             prefix, segments = compound
             stash_at = next((index for index, (segment, _) in enumerate(segments)
-                             if re.match(r'\s*git stash(?: push)?(?:\s|$)', segment)), len(segments))
+                             if re.match(r'\s*git[ \t]+stash(?:[ \t]+push(?=[ \t]|$)|(?=[ \t]*(?:-|$)))',
+                                         segment)), len(segments))
             active = segments[:stash_at]
             after_stash = segments[stash_at + 1:]
             from .verification import is_non_mutating_verification
-            if (not active or not _readonly_segments(active)
+            if not active:
+                return None
+            if before_stash_only:
+                preamble = prefix + ''.join(segment + sep for segment, sep in active[:-1]) + active[-1][0]
+                if stash_at == len(segments) or not is_non_mutating_verification(preamble):
+                    return None
+            if (not _readonly_segments(active)
                     or (stash_at < len(segments) - 1
                         and not any(is_non_mutating_verification(segment.strip())
                                     for segment, _ in after_stash))):
@@ -104,6 +114,8 @@ class AdapterRegistry:
                           'cat > "$_ascout_input" || exit $?; ' + replay + ' )')
             return ReplayPlan(prefix + replay, 'compound', tuple(unit for plan in matched for unit in plan.units),
                               any(plan.needs_collection for plan in matched))
+        elif before_stash_only:
+            return None
         runs = tuple(replace(run, command=stash[0] + stash[2]) if (stash := _stash(run.command, workspace)) else run
                      for run in runs)
         fingerprints = tuple(_fingerprint(run) if _usable(run) else None for run in runs)
@@ -641,7 +653,9 @@ class PytestAdapter:
             if exact and a.verbosity == b.verbosity:
                 return ReplayPlan(_script(b, '_copy_replay', (fingerprints, (index,), b.argv)), 'exact', units or (), False)
             quiet = units is None
-            if quiet and set(counts) - {'passed', 'failed', 'deselected', 'warning', 'warnings'}:
+            # Without verbose rows, collection recovers node IDs but cannot
+            # tell which of those nodes was skipped, xfailed, or xpassed.
+            if quiet and any(counts[key] for key in ('skipped', 'xfailed', 'xpassed')):
                 continue
             if quiet and (not _subset(a, b) or not (counts['passed'] or counts['failed'])):
                 continue
@@ -1147,6 +1161,19 @@ def _render(units, verbosity, deselected, elapsed, *, first=False, warnings=(), 
     return 1 if failed else 0 if units else 5
 
 
+def _warnings(output):
+    lines = []
+    for line in _ANSI.sub('', output).splitlines():
+        section = _SECTION.fullmatch(line)
+        if section and section[1] == 'warnings summary':
+            lines.append(line)
+        elif lines:
+            if section or line.startswith('!!!') or _SUMMARY.fullmatch(line.strip('= ')):
+                break
+            lines.append(line)
+    return lines
+
+
 def _pytest_replay(config):
     start = time.monotonic()
     sources, specs, argv, verbosity, first = config
@@ -1165,7 +1192,8 @@ def _pytest_replay(config):
             code = source[0]
             counts, units = _report(output, code)
             if exact and units is not None:
-                sys.exit(_render(units, verbosity, counts['deselected'], time.monotonic() - start, first=first))
+                sys.exit(_render(units, verbosity, counts['deselected'], time.monotonic() - start, first=first,
+                                 warnings=_warnings(output), warning_count=counts['warning'] + counts['warnings']))
             if candidate_argv:
                 state.write_text('null', encoding='utf-8')
                 collect = subprocess.run((*candidate_argv, '--collect-only', '-p', plugin), stdin=subprocess.DEVNULL,
@@ -1206,14 +1234,6 @@ def _pytest_replay(config):
         combined.append(unit)
         if first and unit.status == 'FAILED':
             break
-    warning_lines = []
-    for line in _ANSI.sub('', process.stdout).splitlines():
-        section = _SECTION.fullmatch(line)
-        if section and section[1] == 'warnings summary':
-            warning_lines.append(line)
-        elif warning_lines:
-            if section or line.startswith('!!!') or _SUMMARY.fullmatch(line.strip('= ')):
-                break
-            warning_lines.append(line)
+    # A source's aggregate warning count cannot be attributed to a subset of its tests.
     sys.exit(_render(combined, verbosity, counts['deselected'], time.monotonic() - start, first=first,
-                     warnings=warning_lines, warning_count=counts['warning'] + counts['warnings']))
+                     warnings=_warnings(process.stdout), warning_count=counts['warning'] + counts['warnings']))

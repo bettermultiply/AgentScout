@@ -895,6 +895,27 @@ class TestAheadSalvageTest(unittest.TestCase):
 
 
 class TestAheadIntegrationRegression(unittest.TestCase):
+    def test_session_cache_replays_only_the_verification_before_stash(self):
+        command = 'python -m pytest tests/test_cache.py -v'
+        source = dict(bash(command), branch_id='released', action_id='old', status='succeeded',
+                      exit_code=0, output_text='rootdir: /ws\ntests/test_cache.py::test_cache PASSED\n'
+                                              '1 passed, 160 warnings in 0.10s\n')
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True, 'session_reusable_tools': [source]})
+        check = f'{command} -k cache 2>&1 | tail -1'
+        suffix = f'git stash -q -- app.py && {check}; git stash pop -q; git diff --stat'
+        for script, should_reuse in ((f'{check}; echo "before stash"; {suffix}', True),
+                                     (suffix, False), (f'touch app.py; {check}; {suffix}', False),
+                                     (f'echo "git stash"; {suffix}', False)):
+            with self.subTest(script=script):
+                matched = policy.match(ap.CandidateFacts._from_raw({'tool_calls': [bash(f'cd /ws && {script}')]}),
+                                       ap.AuthoritySuffix._from_raw({}), candidate, [],
+                                       ap.ActionFreshness._from_raw({}), '/ws', [], [])
+                self.assertEqual(bool(matched.reusable_tools), should_reuse)
+                if should_reuse:
+                    reuse, = matched.reusable_tools
+                    self.assertEqual(reuse.sources, (ap.ToolReuseSource('old', 'released'),))
+                    self.assertTrue(reuse.arguments['command'].endswith(suffix))
+
     def test_session_cache_matches_and_disposes_without_candidate_results(self):
         for suffix in ('tail -3', 'grep -B2 -A12 passed'):
             with self.subTest(suffix=suffix):

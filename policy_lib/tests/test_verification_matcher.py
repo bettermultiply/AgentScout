@@ -1,4 +1,6 @@
+import json
 import runpy
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -18,6 +20,49 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_verbose_pytest_replays_mixed_outcomes_from_warning_heavy_runs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tests = Path(directory, 'tests')
+            tests.mkdir()
+            (tests / 'test_sample.py').write_text(
+                'import pytest\n'
+                'def test_cached_pass(): raise AssertionError("should not run")\n'
+                'def test_cached_skip(): raise AssertionError("should not run")\n'
+                'def test_cached_xfail(): raise AssertionError("should not run")\n'
+                'def test_cached_xpass(): raise AssertionError("should not run")\n')
+            (tests / 'test_other.py').write_text('def test_other(): raise AssertionError("should not run")\n')
+            runner = f'{shlex.quote(sys.executable)} -m pytest -p no:cacheprovider'
+            check = f'{runner} tests/test_sample.py'
+            output = (f'rootdir: {directory}, configfile: pytest.ini\n'
+                      'tests/test_sample.py::test_cached_pass PASSED [ 25%]\n'
+                      'tests/test_sample.py::test_cached_skip SKIPPED (optional) [ 50%]\n'
+                      'tests/test_sample.py::test_cached_xfail XFAIL (known bug) [ 75%]\n'
+                      'tests/test_sample.py::test_cached_xpass XPASS (known bug) [100%]\n'
+                      '================ warnings summary ================\n'
+                      'tests/test_sample.py: 160 warnings\n'
+                      '1 passed, 1 skipped, 1 xfailed, 1 xpassed, 160 warnings in 0.31s\n')
+            source = CachedRun(check + ' -v', output, 0)
+            other = CachedRun(f'{runner} tests/test_other.py -v',
+                              f'rootdir: {directory}\ntests/test_other.py::test_other PASSED\n1 passed in 0.01s\n', 0)
+            for command, passes, sources in ((check + ' -q', 1, (source,)), (check + ' -k cached', 1, (source,)),
+                                             (f'{runner} tests --ignore tests/test_other.py', 1, (source,)),
+                                             (f'{runner} tests', 2, (source, other)),
+                                             (f'{check} -k cached 2>&1 | tail -1; echo done', 1, (source,))):
+                with self.subTest(command=command):
+                    plan = DEFAULT_REGISTRY.match(sources, command, directory)
+                    self.assertIsNotNone(plan)
+                    self.assertEqual({unit.status for unit in plan.units}, {'PASSED', 'SKIPPED', 'XFAIL', 'XPASS'})
+                    stdin = output if len(sources) == 1 else json.dumps({'sources': [
+                        {'text': run.output_text, 'exit_code': run.exit_code, 'is_error': False} for run in sources]})
+                    run = subprocess.run(['bash', '-o', 'pipefail', '-c', plan.command], cwd=directory,
+                                         input=stdin, capture_output=True, text=True)
+                    self.assertEqual(run.returncode, 0, (run.stdout, run.stderr))
+                    self.assertIn(f'{passes} passed, 1 skipped, 1 xfailed, 1 xpassed', run.stdout)
+                    if command == check + ' -q':
+                        self.assertIn('160 warnings in', run.stdout)
+                    if command.endswith('echo done'):
+                        self.assertTrue(run.stdout.endswith('done\n'))
+
     def test_replay_loads_embedded_source_from_virtual_policy_loader(self):
         runner = Path(__file__).parents[2] / 'src/control_plane/policy/runner.py'
         sources = runpy.run_path(str(runner))['Sources']
