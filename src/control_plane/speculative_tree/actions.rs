@@ -201,6 +201,8 @@ pub(super) struct ValidationVersions {
     chance: u64,
     #[serde(default)]
     reuse_claims: Option<usize>,
+    #[serde(default)]
+    reuse_pool: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -794,13 +796,23 @@ impl SpeculativeTree {
         let candidate = self.branches.get(id)?;
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
         let parent = self.branches.get(&chance.parent_branch_id)?;
+        let reuse_boundary = self.tool_reuse_boundary(candidate).is_some();
+        let reuse_pool = reuse_boundary.then(|| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            self.sibling_tool_sources(candidate).for_each(|(branch, fact)| {
+                (branch, &fact.action_id, fact.timestamp_ms).hash(&mut hash);
+            });
+            hash.finish()
+        });
         Some(ValidationVersions {
             authority: self.authority_version,
             candidate: candidate.version,
             parent: parent.version,
             chance: chance.version,
+            reuse_pool,
             reuse_claims: self.pending_tool_reuse.as_ref()
-                .filter(|_| candidate.yielded && self.tool_reuse_boundary(candidate).is_some())
+                .filter(|_| candidate.yielded && reuse_boundary)
                 .map(|pending| pending.claimed_targets.len()),
         })
     }
@@ -934,7 +946,7 @@ impl SpeculativeTree {
             }
             ControlOperation::SuspendAcceptance(candidate) => {
                 if result.is_ok() {
-                    let Some(PendingAcceptance { branch_id, interrupted, stage: AcceptanceStage::Suspending(request) }) = self.pending_acceptance.take()
+                    let Some(PendingAcceptance { branch_id, interrupted, reuse_source_branches, stage: AcceptanceStage::Suspending(request) }) = self.pending_acceptance.take()
                         .filter(|pending| pending.branch_id == candidate)
                     else {
                         return Err(io::Error::other("acceptance target paused without a pending acceptance"));
@@ -943,6 +955,7 @@ impl SpeculativeTree {
                     self.pending_acceptance = Some(PendingAcceptance {
                         branch_id,
                         interrupted,
+                        reuse_source_branches,
                         stage: AcceptanceStage::Preparing { request, acknowledged: false },
                     });
                     if !self.is_stopping() {
@@ -1684,14 +1697,24 @@ impl SpeculativeTree {
             return Ok(());
         }
 
-        // Apply non-transfer dispositions before any runtime-transfer Salvage/Yield.
-        outcomes.sort_by_key(|(_, res)| match res {
+        // Normally non-transfers go first. A cache donor must wait until its
+        // transfer has reserved the cache before its Discard can be applied.
+        let donors: BTreeSet<_> = outcomes.iter().flat_map(|(candidate, result)| {
+            let mappings = match result {
+                Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part), .. }) => part.reuse.as_deref().unwrap_or_default(),
+                _ => &[],
+            };
+            mappings.iter().flat_map(|mapping| mapping.source_ids(candidate))
+                .filter(move |(source, _)| *source != candidate).map(|(source, _)| source.to_owned())
+        }).collect();
+        outcomes.sort_by_key(|(candidate, res)| match res {
             Ok(ValidationOutcome {
                 intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part),
                 ..
             }) if part.reuse.is_some()
                 || part.model_output.is_some()
                 || part.results.iter().any(|r| !r.files.is_empty()) => 1u8,
+            _ if donors.contains(candidate) => 2,
             _ => 0u8,
         });
         for (candidate, outcome) in outcomes {
@@ -1758,12 +1781,14 @@ impl SpeculativeTree {
         if let DispositionIntent::Salvage(part) | DispositionIntent::Yield(part) = &mut intent {
             part.results.retain(|result| !branch.yielded_action_ids.contains(&result.id));
             if let Some(reuse) = &mut part.reuse {
-                reuse.retain(|mapping| !branch.yielded_action_ids.contains(&mapping.source_action_id));
+                reuse.retain(|mapping| !mapping.source_ids(&candidate).any(|(source, action)| {
+                    source == candidate && branch.yielded_action_ids.contains(action)
+                }));
                 if reuse.is_empty() {
                     part.reuse = None;
                 }
             }
-            if matches!(&intent, DispositionIntent::Salvage(part) if part.results.is_empty() && part.model_output.is_none()) {
+            if matches!(&intent, DispositionIntent::Salvage(part) if part.results.is_empty() && part.model_output.is_none() && part.reuse.is_none()) {
                 intent = DispositionIntent::Discard;
             }
         }
@@ -1935,7 +1960,8 @@ impl SpeculativeTree {
             // Reattachment changes arbitration, not the Runtime fork base or Pi history.
             DispositionIntent::Promote { .. } if branch.reattached => None,
             DispositionIntent::Promote { notification } => Some((AcceptanceKind::Full, notification)),
-            DispositionIntent::Salvage(part) => Some((AcceptanceKind::Part(part), None)),
+            DispositionIntent::Salvage(part) if part.reuse.as_deref().is_none_or(|reuse| self.valid_tool_reuse(branch, reuse)) => Some((AcceptanceKind::Part(part), None)),
+            DispositionIntent::Salvage(_) => None,
             DispositionIntent::Wait | DispositionIntent::Discard | DispositionIntent::Yield(_) => None,
         };
         let ancestor_unresolved = salvage && self.ancestor_assumptions_unresolved(branch);
@@ -1999,9 +2025,17 @@ impl SpeculativeTree {
         if let AcceptanceKind::Part(part) = &kind {
             self.record_reused_tool_durations(&candidate, part);
         }
+        let reuse_source_branches = match &kind {
+            AcceptanceKind::Part(part) => part.reuse.iter().flatten()
+                .flat_map(|mapping| mapping.source_ids(&candidate))
+                .filter(|(source, _)| *source != candidate)
+                .map(|(source, _)| source.to_owned()).collect(),
+            AcceptanceKind::Full => BTreeSet::new(),
+        };
         self.pending_acceptance = Some(PendingAcceptance {
             branch_id: candidate.clone(),
             interrupted: false,
+            reuse_source_branches,
             stage: AcceptanceStage::Parking {
                 request: Box::new(AcceptanceRequest { kind, previous_status, keep_candidate, record }),
                 acknowledged: false,
@@ -2297,7 +2331,9 @@ impl SpeculativeTree {
         }
         let reuse: Vec<_> = partial.and_then(|part| part.reuse.as_ref()).into_iter().flatten()
             .filter(|mapping| match &outcome {
-                Acceptance::PartResults { results } => results.contains(&mapping.source_action_id),
+                Acceptance::PartResults { results } => mapping.source_ids(&candidate).all(|(source, action)| {
+                    source != candidate || results.iter().any(|id| id == action)
+                }),
                 Acceptance::Full => false,
             }).cloned().collect();
         let mut command = self.make_promote_command(&candidate, notification, part)?;
@@ -2319,9 +2355,12 @@ impl SpeculativeTree {
         }
         record["disposition"] = json!(if part { disposition } else { "Promote" });
         record["outcome"] = json!(outcome);
+        let reuse_source_branches = reuse.iter().flat_map(|mapping| mapping.source_ids(&candidate))
+            .filter(|(source, _)| *source != candidate).map(|(source, _)| source.to_owned()).collect();
         self.pending_acceptance = Some(PendingAcceptance {
             branch_id: candidate,
             interrupted: false,
+            reuse_source_branches,
             stage: AcceptanceStage::Committing {
                 outcome,
                 kept_source_environment,
@@ -2577,7 +2616,7 @@ impl SpeculativeTree {
         }
         self.sweep_chances(&mut actions)?;
         let cleanup_ids: Vec<_> = self.branches.values()
-            .filter(|branch| branch.status.is_discarded())
+            .filter(|branch| branch.status.is_discarded() && !self.tool_source_pinned(&branch.branch_id))
             .filter_map(|branch| {
                 let command_pending = self.pending_commands.values().any(|command| {
                     command.branch_id == branch.branch_id
