@@ -1019,6 +1019,21 @@ class TestAheadIntegrationRegression(unittest.TestCase):
         self.assertEqual(zero.payload['tool_calls'][0]['arguments']['command'],
                          'python -m pytest -v -p no:cacheprovider tests/test_app.py')
 
+    def test_prediction_dispatches_next_test_and_parent_package_guidance(self):
+        history = [result(command='pytest tests/test_app.py -q')]
+        state = ap.PolicyState({'test_ahead_epoch_edit_id': 'none', 'test_ahead_epoch_count': 1,
+                                'test_ahead_epoch_targets': ['tests/test_app.py']})
+        tests = ['tests/test_app.py', 'tests/test_neighbor.py']
+        with patch('test_ahead._prediction_candidates', return_value=(tests, tests)):
+            prediction = policy.predict(history, ap.ActionWrites(), '/ws', state)
+        target, broader = prediction.result.proposals
+        self.assertEqual(target.payload['tool_calls'][0]['arguments']['command'],
+                         'python -m pytest -v -p no:cacheprovider tests/test_neighbor.py')
+        self.assertIn('immediate parent test subpackage', broader.candidate_guidance)
+        self.assertIn('pytest tests/test_app.py -q', broader.candidate_guidance)
+        self.assertIn('Do not repeat the standalone checks already dispatched: tests/test_neighbor.py',
+                      broader.candidate_guidance)
+
     def test_prediction_deduplicates_epoch_target_and_stops_extra_inference(self):
         writes = ap.ActionWrites._from_raw({'by_action': [
             {'action_id': 'edit-1', 'mounts': {'workspace': {'paths': ['src/app.py']}}},

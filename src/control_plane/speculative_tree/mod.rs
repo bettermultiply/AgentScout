@@ -217,6 +217,8 @@ pub(crate) struct PendingToolReuse {
     #[serde(default)]
     pub evaluated_candidates: BTreeSet<String>,
     #[serde(default)]
+    pub session_matched: bool,
+    #[serde(default)]
     pub release_needed: bool,
 }
 

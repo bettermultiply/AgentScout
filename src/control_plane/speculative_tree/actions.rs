@@ -408,24 +408,23 @@ impl SpeculativeTree {
         let parent = &pending.parent_branch_id;
         let live = !self.is_stopping() && self.authority_branch_id.as_ref() == Some(parent)
             && self.branches.get(parent).is_some_and(|branch| branch.status.is_live_authority());
-        let has_live_candidate = self.branches.values().any(BranchRecord::is_pending_candidate);
-        if live && !self.task_finishing() && !has_live_candidate
-            && !self.session_reusable_tools.is_empty()
-            && pending.tool_calls.iter().any(|call| call["name"] == "bash"
-                && call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
-        {
-            let work = ControlOperation::SessionToolMatch(parent.clone(), pending.model_action_id.clone());
-            if !self.work_operations().any(|operation| operation == &work) {
-                self.schedule(work, actions);
-            }
-            return Ok(());
-        }
-        if live && has_live_candidate && !self.task_finishing()
-            && (self.acceptance_busy()
+        if live && !self.task_finishing() {
+            if self.acceptance_busy()
                 || self.chances.values().any(|chance| pending.owns(chance) && self.chance_waiting_live(chance))
-                || self.branches.values().any(|branch| self.cross_boundary_tool_reuse_due(branch)))
-        {
-            return Ok(());
+                || self.branches.values().any(|branch| self.cross_boundary_tool_reuse_due(branch))
+            {
+                return Ok(());
+            }
+            if !pending.session_matched && !self.session_reusable_tools.is_empty()
+                && pending.tool_calls.iter().any(|call| call["name"] == "bash"
+                    && call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
+            {
+                let work = ControlOperation::SessionToolMatch(parent.clone(), pending.model_action_id.clone());
+                if !self.work_operations().any(|operation| operation == &work) {
+                    self.schedule(work, actions);
+                }
+                return Ok(());
+            }
         }
         let pending = self.pending_tool_reuse.take().unwrap();
         if live && pending.release_needed {
@@ -971,6 +970,11 @@ impl SpeculativeTree {
                             reuse.push(mapping);
                         }
                     }
+                }
+                self.pending_tool_reuse.as_mut().unwrap().session_matched = true;
+                if reuse.is_empty() {
+                    self.flush_tool_reuse(&mut actions)?;
+                    return Ok(actions);
                 }
                 let pending = self.pending_tool_reuse.take().unwrap();
                 if !self.is_stopping() && self.authority_branch_id.as_deref() == Some(&parent)
@@ -1739,8 +1743,8 @@ impl SpeculativeTree {
             return Ok(());
         }
 
-        // Normally non-transfers go first. A cache donor must wait until its
-        // transfer has reserved the cache before its Discard can be applied.
+        // Reserve real deliveries before a notification can release the shared
+        // Authority gate, and before a donor can discard its cached result.
         let donors: BTreeSet<_> = outcomes.iter().flat_map(|(candidate, result)| {
             let mappings = match result {
                 Ok(ValidationOutcome { intent: DispositionIntent::Salvage(part) | DispositionIntent::Yield(part), .. }) => part.reuse.as_deref().unwrap_or_default(),
@@ -1755,9 +1759,10 @@ impl SpeculativeTree {
                 ..
             }) if part.reuse.is_some()
                 || part.model_output.is_some()
-                || part.results.iter().any(|r| !r.files.is_empty()) => 1u8,
-            _ if donors.contains(candidate) => 2,
-            _ => 0u8,
+                || part.results.iter().any(|r| !r.files.is_empty()) => 0u8,
+            _ if donors.contains(candidate) => 3,
+            Ok(ValidationOutcome { intent: DispositionIntent::Salvage(_) | DispositionIntent::Yield(_), .. }) => 2,
+            _ => 1,
         });
         for (candidate, outcome) in outcomes {
             self.apply_single_disposition(
@@ -2166,7 +2171,8 @@ impl SpeculativeTree {
                 references.push(reference);
             }
         }
-        let continue_execution = release_tool || release_model && self.chance_releases_model_gate(chance);
+        let continue_execution = !self.acceptance_busy()
+            && (release_tool || release_model && self.chance_releases_model_gate(chance));
         if send_results && !part.results.is_empty() || continue_execution || loses_promotion {
             let results = if send_results { part.results.as_slice() } else { &[] };
             actions.commands.push(self.resolve_pending(&parent, &operation,
@@ -2178,11 +2184,11 @@ impl SpeculativeTree {
         if !references.is_empty() {
             self.branch_mut(&parent)?.yielded_results.extend(references);
         }
-        if release_model {
+        if continue_execution && release_model {
             self.finish_chance_wait(chance_id)?;
         }
         self.record_reused_tool_durations(candidate, part);
-        if release_model || release_tool {
+        if continue_execution {
             let chance = self.chance_mut(chance_id)?;
             chance.timing.finish_resolve_wait(std::time::Instant::now(), Some(candidate));
             chance.tool_continuation_pending = false;
@@ -2806,5 +2812,57 @@ impl SpeculativeTree {
             self.schedule(ControlOperation::Cleanup(branch), &mut actions);
         }
         Ok(actions)
+    }
+}
+
+#[cfg(test)]
+mod cohort_tests {
+    use super::*;
+
+    #[test]
+    fn cohort_reserves_tool_reuse_before_empty_yield() {
+        let mut tree = SpeculativeTree::new("agent".into());
+        tree.create_authority("authority", "").unwrap();
+        tree.handle_message(AgentMessage::BranchStarted { branch_id: "authority".into() }).unwrap();
+        let chance = tree.admit_chance("authority", "model", "model", None, json!({}), None, Some(100)).unwrap();
+        let proposal = json!({"kind":"predicted_tool_calls", "tool_calls":[{"name":"bash"}]});
+        let [yielding, salving] = std::array::from_fn(|_| {
+            let AgentCommand::StartCandidate { branch_id, .. } = tree.create_candidate(&chance, None, &proposal).unwrap() else { unreachable!() };
+            let branch = tree.branch_mut(&branch_id).unwrap();
+            branch.status = BranchStatus::Finished;
+            branch.execution_state.agent = AgentExecutionState::Stopped;
+            branch.environment_id = Some(format!("env-{branch_id}"));
+            branch_id
+        });
+        let c = tree.chance_mut(&chance).unwrap();
+        c.speculation_kind = Some(ActionKind::ModelInference);
+        c.authority = AuthorityState::Arrived;
+        c.authority_outcome = Some(json!({"tool_calls":[{"id":"target","name":"bash"}]}));
+        tree.branch_mut(&salving).unwrap().action_facts.insert("source".into(), ActionFinishedFact {
+            action_id: "source".into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+            timestamp_ms: 2, started_at_ms: None, result: Some(json!({"tool_name":"bash"})), evidence: None, tool_calls: None,
+        });
+        let reuse: ToolReuse = serde_json::from_value(json!({"source_action_id":"source","target_action_id":"target"})).unwrap();
+        assert!(tree.candidate_due(&yielding));
+        assert!(tree.candidate_due(&salving));
+        assert!(tree.valid_tool_reuse(tree.branch(&salving).unwrap(), &[reuse.clone()]));
+        let outcome = |branch_id, intent| BranchDispositionOutcome { branch_id, outcome: ValidationOutcome {
+            compatible: false, verdict: "incompatible".into(), validated_at_ms: None,
+            validation_duration_ms: None, intent, audit: None, policy_error: None,
+        }};
+        let result = ControlResult::Dispositions(vec![
+            outcome(yielding.clone(), DispositionIntent::Yield(PartialDisposition { results: vec![], reuse: None, model_output: None })),
+            outcome(salving.clone(), DispositionIntent::Salvage(PartialDisposition { results: vec![], reuse: Some(vec![reuse]), model_output: None })),
+        ]);
+        let mut actions = ControlActions::default();
+        tree.complete_dispose(1, "authority".into(), vec![yielding, salving.clone()], Ok(result), &mut actions).unwrap();
+        assert_eq!(tree.pending_acceptance.as_ref().map(|pending| &pending.branch_id), Some(&salving));
+        assert!(!tree.chance(&chance).unwrap().continuation_released_by_yield);
+        assert!(actions.commands.iter().any(|command| matches!(command,
+            AgentCommand::PrepareAcceptance { branch_id, reuse_tool_result: Some(reuse), .. }
+            if branch_id == &salving && reuse[0]["target_action_id"] == "target")));
+        assert!(!actions.commands.iter().any(|command| matches!(command,
+            AgentCommand::ResolvePending { operation_id, outcome: Some(outcome), .. }
+            if operation_id == "model" && outcome["phase"] == "continue")));
     }
 }

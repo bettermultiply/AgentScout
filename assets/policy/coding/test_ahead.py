@@ -251,32 +251,14 @@ def predict(
         }}]},
         provenance=ap.Provenance(source='rule', label='test_ahead'),
     ) for path in targets]
-    if not prior_count:
-        if tests:
-            guidance += ('\nOnly supplement dynamic or integration checks. Do not repeat dispatched tests: '
-                         + ', '.join(targets) + '\nRepository test files:\n' + '\n'.join(tests))
-        if not targets:
-            proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
-                                         candidate_guidance=guidance))
-            return ap.WithState(
-                ap.PredictBatch(proposals),
-                {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1},
-            )
+    if not prior_count and tests:
+        guidance += ('\nOnly supplement dynamic or integration checks. Do not repeat dispatched tests: '
+                     + ', '.join(targets) + '\nRepository test files:\n' + '\n'.join(tests))
+    elif 1 <= prior_count <= 2 and already_ran and targets:
+        guidance += '\nDo not repeat the standalone checks already dispatched: ' + ', '.join(targets) + '.'
+    if not prior_count or (1 <= prior_count <= 2 and already_ran) or not (already_ran or prior_targets or targets):
         proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
                                      candidate_guidance=guidance))
-    if prior_count and (not prior_targets or targets) and not any(
-        proposal.provenance.label == 'test_ahead' for proposal in proposals
-    ):
-        proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
-                                     candidate_guidance=guidance))
-    if not proposals:
-        if not prior_targets:
-            proposals.append(ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'),
-                                         candidate_guidance=guidance))
-        patch = {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1}
-        if prior_targets:
-            patch['test_ahead_epoch_targets'] = prior_targets
-        return ap.WithState(ap.PredictBatch([]), patch)
     patch = {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1}
     if prior_targets or targets:
         patch['test_ahead_epoch_targets'] = [*prior_targets, *targets]

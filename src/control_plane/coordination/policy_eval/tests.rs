@@ -888,6 +888,7 @@ fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
         }})],
         claimed_targets: Default::default(),
         evaluated_candidates: Default::default(),
+        session_matched: false,
         release_needed: true,
     });
     assert!(tree.pending_candidates().is_empty());

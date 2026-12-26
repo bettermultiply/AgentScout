@@ -521,7 +521,8 @@ impl SpeculativeTree {
                         .and_then(Value::as_array).cloned().unwrap_or_default();
                     self.pending_tool_reuse = Some(PendingToolReuse {
                         parent_branch_id: branch_id.clone(), model_action_id: action_id.clone(), tool_calls,
-                        claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(), release_needed: true,
+                        claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+                        session_matched: false, release_needed: true,
                     });
                 }
                 self.handle_model_outcome(
@@ -1606,7 +1607,8 @@ mod delivery_tests {
         tree.pending_tool_reuse = Some(PendingToolReuse {
             parent_branch_id: "authority".into(), model_action_id: "current".into(),
             tool_calls: vec![json!({"id":"target", "name":"bash"})],
-            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(), release_needed: false,
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+            session_matched: false, release_needed: false,
         });
         (tree, selected, donor)
     }
@@ -1669,7 +1671,8 @@ mod delivery_tests {
         tree.pending_tool_reuse = Some(PendingToolReuse {
             parent_branch_id: "authority".into(), model_action_id: "model".into(),
             tool_calls: vec![json!({"id":"target","name":"bash"})],
-            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(), release_needed: true,
+            claimed_targets: BTreeSet::new(), evaluated_candidates: BTreeSet::new(),
+            session_matched: false, release_needed: true,
         });
         let mut actions = ControlActions::default();
         tree.flush_tool_reuse(&mut actions).unwrap();
@@ -1686,6 +1689,12 @@ mod delivery_tests {
         tree.discard_candidate(&selected, DiscardedReason::NotSelected, "old turn").unwrap();
         tree.apply_cleanup(&selected).unwrap();
         assert!(tree.pending_candidates().is_empty());
+        let other = candidate(&mut tree, "unrelated-model");
+        let branch = tree.branch_mut(&other).unwrap();
+        branch.rule_name = Some("sandbox_trial".into());
+        branch.status = BranchStatus::Finished;
+        branch.yielded = true;
+        assert!(tree.pending_candidates().contains(&other));
         tree.session_reusable_tools.push_back(SessionReusableTool {
             branch_id: donor.clone(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: json!({"command":"pytest"}), exit_code: Some(0), is_error: false,
@@ -1701,6 +1710,9 @@ mod delivery_tests {
             tree.flush_tool_reuse(&mut actions).unwrap();
             let [(work, ControlOperation::SessionToolMatch(_, _))] = actions.operations.as_slice() else { panic!("expected session match") };
             assert!(actions.commands.is_empty());
+            let mut repeated = ControlActions::default();
+            tree.flush_tool_reuse(&mut repeated).unwrap();
+            assert!(repeated.operations.is_empty() && repeated.commands.is_empty());
             let mappings = if hit { json!([{"sources":[{"branch_id":donor,"action_id":"a"}], "target_action_id":"target"}]) } else { json!([]) };
             let outcome = serde_json::from_value(json!({"verdict":"incompatible", "reusable_tools":mappings})).unwrap();
             let actions = tree.complete_work(*work, Ok(ControlResult::Match(outcome))).unwrap();
@@ -1708,7 +1720,8 @@ mod delivery_tests {
             assert!(actions.commands.iter().any(|command| matches!(command,
                 AgentCommand::ResolvePending { branch_id, operation_id, outcome: Some(outcome), .. }
                 if branch_id == "authority" && operation_id == "current" && outcome["phase"] == "continue"
-                    && outcome["reuse_tool_result"].as_array().unwrap().len() == usize::from(hit))));
+                    && outcome["reuse_tool_result"].as_array().map_or(0, Vec::len) == usize::from(hit))));
+            assert!(actions.operations.iter().all(|(_, work)| !matches!(work, ControlOperation::SessionToolMatch(..))));
         }
     }
 
