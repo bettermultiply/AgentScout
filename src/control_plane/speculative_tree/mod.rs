@@ -34,7 +34,7 @@ use crate::control_plane::policy::{Launch, LaunchMode};
 use acceptance::{AcceptanceStage, PendingAcceptance};
 pub use acceptance::{
     AcceptanceKind, AcceptanceRequest, BranchDispositionOutcome, DispositionIntent, MatchOutcome,
-    NotifiedResult, PartialDisposition, PostPromoteFollowup, ToolReuse, ValidationOutcome,
+    NotifiedResult, OutputPosition, PartialDisposition, PostPromoteFollowup, ToolReuse, ToolReuseSource, ValidationOutcome,
     ValidationVerdict,
 };
 

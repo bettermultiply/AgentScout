@@ -69,6 +69,7 @@ pub(super) enum DispatchedOperation {
 
 pub(super) enum AcceptanceTransfer {
     Ineligible,
+    CacheOnly,
     Eligible {
         source: String,
         full: bool,
@@ -139,8 +140,14 @@ struct CohortCandidateMeta {
     full_acceptance_eligible: bool,
     action_writer_conflicts: BTreeMap<String, Vec<String>>,
     results: BTreeMap<String, ResultMetadata>,
-    tool_reuse: Option<(String, HashSet<String>)>,
+    tool_reuse: Option<ToolReuseBoundary>,
     model_output_eligible: bool,
+}
+
+struct ToolReuseBoundary {
+    model_action_id: String,
+    targets: HashSet<String>,
+    sibling_sources: BTreeMap<String, HashSet<String>>,
 }
 
 impl CohortCandidateMeta {
@@ -643,6 +650,9 @@ impl SpeculationCoordinator {
             {
                 return Ok(AcceptanceTransfer::Ineligible);
             }
+            if part.is_some_and(|part| part.results.is_empty() && part.reuse.is_some()) {
+                return Ok(AcceptanceTransfer::CacheOnly);
+            }
             let part = part.map(PartialDisposition::runtime_selection);
             if matches!(&part, Some(PartSelection { results }) if !PartSelection::valid_results(results)) {
                 return Err("invalid part result dependencies".into());
@@ -702,6 +712,11 @@ impl SpeculationCoordinator {
     ) -> Result<ControlResult, String> {
         let (source, full, part) = match transfer {
             Ok(AcceptanceTransfer::Eligible { source, full, part }) => (source, full, part),
+            Ok(AcceptanceTransfer::CacheOnly) => {
+                crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target)
+                    .map_err(|error| error.to_string())?;
+                return Ok(ControlResult::Acceptance(Some(Acceptance::PartResults { results: Vec::new() }), None, None));
+            }
             other => {
                 crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target)
                     .map_err(|error| error.to_string())?;
@@ -1247,8 +1262,17 @@ impl SpeculationCoordinator {
         let rule_name = tree.branch_rule_name(candidate_id);
         let chance_id = branch.chance_id.as_deref();
         let reuse_boundary = tree.tool_reuse_boundary(branch);
-        let (proposal_view, candidate_fact, candidate_facts, ..) =
+        let (proposal_view, candidate_fact, mut candidate_facts, ..) =
             build_candidate_facts_view(tree, branch, chance_id, operation_id, proposal, &policy.ignore_globs);
+        if reuse_boundary.is_some() {
+            let sources: Vec<_> = tree.sibling_tool_sources(branch).map(|(branch_id, fact)| {
+                let result = fact.result.as_ref().unwrap_or(&Value::Null);
+                json!({"branch_id": branch_id, "action_id": fact.action_id, "status": fact.status,
+                    "tool_name": result["tool_name"], "arguments": result["arguments"],
+                    "exit_code": crate::control_plane::action_exit_code(result)})
+            }).collect();
+            candidate_facts["sibling_reusable_tools"] = json!(sources);
+        }
         let cross_boundary = reuse_boundary.filter(|_| branch.yielded);
         let authority_action = cross_boundary.map_or(operation_id, |(id, _)| id);
         let reuse_outcome = cross_boundary.map(|(id, calls)| {
@@ -1642,14 +1666,18 @@ impl SpeculationCoordinator {
                         repeated.insert(target);
                     }
                 }
-                (
-                    id.to_owned(),
-                    targets
-                        .difference(&repeated)
+                let mut sibling_sources = BTreeMap::<String, HashSet<String>>::new();
+                for (source, fact) in tree.sibling_tool_sources(branch) {
+                    sibling_sources.entry(source.to_owned()).or_default().insert(fact.action_id.clone());
+                }
+                ToolReuseBoundary {
+                    model_action_id: id.to_owned(),
+                    targets: targets.difference(&repeated)
                         .filter(|target| tree.tool_reuse_target_available(id, target))
                         .map(|target| (*target).to_owned())
                         .collect(),
-                )
+                    sibling_sources,
+                }
             });
             candidates_meta.push(CohortCandidateMeta {
                 branch_id: candidate_id.clone(),
@@ -1801,9 +1829,10 @@ impl SpeculationCoordinator {
                     let is_salvage = intent == "Salvage";
                     let part = resolve_partial_acceptance(
                         &meta.results,
+                        &meta.branch_id,
                         action,
                         premise_ok && is_salvage,
-                        meta.tool_reuse.clone(),
+                        meta.tool_reuse.as_ref(),
                         is_salvage && meta.model_output_eligible,
                     )?;
                     if is_salvage { DispositionIntent::Salvage(part) } else { DispositionIntent::Yield(part) }
@@ -2095,9 +2124,10 @@ struct PolicyPartResult {
 
 fn resolve_partial_acceptance(
     facts: &BTreeMap<String, ResultMetadata>,
+    candidate: &str,
     action: &Value,
     accepted: bool,
-    tool_reuse: Option<(String, HashSet<String>)>,
+    tool_reuse: Option<&ToolReuseBoundary>,
     model_output_eligible: bool,
 ) -> Result<PartialDisposition, Box<dyn std::error::Error>> {
     let PolicyPartialSelection { results, reuse_tool_result, model_output } = PolicyPartialSelection::deserialize(action)?;
@@ -2144,28 +2174,34 @@ fn resolve_partial_acceptance(
         Ok::<_, &str>(NotifiedResult { id, files, notification })
     }).collect::<Result<Vec<_>, _>>()?;
     let reuse = if let Some(mut mappings) = reuse_tool_result {
-        let Some((model_action_id, targets)) = tool_reuse else {
+        let Some(ToolReuseBoundary { model_action_id, targets, sibling_sources }) = tool_reuse else {
             return Err("invalid tool reuse at the current Authority boundary".into());
         };
         for mapping in &mut mappings {
-            if !targets.contains(&mapping.target_action_id)
-                || !facts.get(&mapping.source_action_id).is_some_and(|fact| {
+            if !targets.contains(&mapping.target_action_id) || !mapping.valid_sources(candidate) {
+                return Err("invalid tool reuse at the current Authority boundary".into());
+            }
+            for (branch, action) in mapping.source_ids(candidate) {
+                if branch != candidate {
+                    if !sibling_sources.get(branch).is_some_and(|sources| sources.contains(action)) {
+                        return Err("invalid sibling tool reuse source".into());
+                    }
+                    continue;
+                }
+                let fact = facts.get(action).filter(|fact| {
                     fact.kind == ActionKind::ToolExecution
                         && matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
                         && fact.has_result
-                })
-            {
-                return Err("invalid tool reuse at the current Authority boundary".into());
-            }
-            if !results.iter().any(|result| result.id == mapping.source_action_id) {
-                let fact = &facts[&mapping.source_action_id];
-                let files = fact.default_files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
-                    path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
-                }).collect::<Result<_, _>>()?;
-                results.push(NotifiedResult {
-                    id: mapping.source_action_id.clone(), files,
-                    notification: "Matching tool result transferred.".into(),
-                });
+                }).ok_or("invalid tool reuse at the current Authority boundary")?;
+                if !results.iter().any(|result| result.id == action) {
+                    let files = fact.default_files.as_ref().map_err(|reason| *reason)?.iter().map(|path| {
+                        path.to_str().map(str::to_owned).ok_or("result file is not valid UTF-8")
+                    }).collect::<Result<_, _>>()?;
+                    results.push(NotifiedResult {
+                        id: action.to_owned(), files,
+                        notification: "Matching tool result transferred.".into(),
+                    });
+                }
             }
             mapping.model_action_id = Some(model_action_id.clone());
         }
@@ -2424,18 +2460,20 @@ fn prune_partial_for_cohort(
     let mut stripped_reuse_sources = std::collections::BTreeSet::new();
     if let Some(mut reuses) = part.reuse.take() {
         reuses.retain(|m| {
-            let source_writes_files = part
-                .results
-                .iter()
-                .any(|r| r.id == m.source_action_id && !r.files.is_empty());
-            let conflicts_writer = writer_branch
-                .as_deref()
-                .is_some_and(|w| w != branch_id && candidates[idx].conflicts_with(&m.source_action_id, w));
+            let source_writes_files = m.source_ids(branch_id).any(|(source, action)| {
+                source == branch_id && part.results.iter().any(|r| r.id == action && !r.files.is_empty())
+            });
+            let conflicts_writer = writer_branch.as_deref().is_some_and(|writer| {
+                m.source_ids(branch_id).any(|(source, action)| source != writer
+                    && candidates.iter().find(|meta| meta.branch_id == source)
+                        .is_some_and(|meta| meta.conflicts_with(action, writer)))
+            });
             let keep = !(source_writes_files && !can_write)
                 && !conflicts_writer
                 && claimed_reuse_targets.insert(m.target_action_id.clone());
             if !keep {
-                stripped_reuse_sources.insert(m.source_action_id.clone());
+                stripped_reuse_sources.extend(m.source_ids(branch_id)
+                    .filter(|(source, _)| *source == branch_id).map(|(_, action)| action.to_owned()));
             }
             keep
         });
@@ -2445,8 +2483,10 @@ fn prune_partial_for_cohort(
     }
 
     part.results.retain(|r| {
-        let auto_only_for_stripped_reuse =
-            stripped_reuse_sources.contains(&r.id) && !explicit_ids.contains(&r.id);
+        let retained_source = part.reuse.iter().flatten().any(|m| m.source_ids(branch_id)
+            .any(|(source, action)| source == branch_id && action == r.id));
+        let auto_only_for_stripped_reuse = stripped_reuse_sources.contains(&r.id)
+            && !explicit_ids.contains(&r.id) && !retained_source;
         let conflicts_writer = writer_branch
             .as_deref()
             .is_some_and(|w| w != branch_id && candidates[idx].conflicts_with(&r.id, w));
@@ -2458,7 +2498,11 @@ fn prune_partial_for_cohort(
     }
     if let Some(reuses) = &part.reuse {
         for m in reuses {
-            accepted_actions.push((idx, m.source_action_id.clone()));
+            for (source, action) in m.source_ids(branch_id) {
+                if let Some(source_idx) = candidates.iter().position(|meta| meta.branch_id == source) {
+                    accepted_actions.push((source_idx, action.to_owned()));
+                }
+            }
         }
     }
 }
@@ -2679,7 +2723,7 @@ mod partial_acceptance_tests {
         if let Some(files) = files {
             result["files"] = json!(files);
         }
-        resolve_partial_acceptance(&facts, &json!({"results": [result]}), true, None, false)
+        resolve_partial_acceptance(&facts, "candidate", &json!({"results": [result]}), true, None, false)
     }
 
     #[test]

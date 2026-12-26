@@ -408,7 +408,8 @@ impl SpeculativeTree {
             && !pending.evaluated_candidates.contains(&candidate.branch_id)
             && self.tool_reuse_boundary(candidate).is_some()
             && pending.tool_calls.iter().any(|call| call["id"].as_str().is_some_and(|id| !pending.claimed_targets.contains(id)))
-            && candidate.action_facts.values().any(|fact| Self::reusable_tool_source(candidate, fact))
+            && (candidate.action_facts.values().any(|fact| Self::reusable_tool_source(candidate, fact))
+                || self.sibling_tool_sources(candidate).next().is_some())
     }
 
     pub(crate) fn tool_reuse_boundary(&self, candidate: &BranchRecord) -> Option<(&str, &[Value])> {
@@ -458,18 +459,57 @@ impl SpeculativeTree {
             && !candidate.yielded_action_ids.contains(&fact.action_id)
     }
 
+    fn ready_tool_sibling(&self, candidate: &BranchRecord, source: &BranchRecord) -> bool {
+        source.is_pending_candidate() && source.is_decidable()
+            && self.chance_parent(candidate).is_some_and(|parent| self.chance_parent(source) == Some(parent))
+            && !matches!(source.execution_state.agent, AgentExecutionState::Released | AgentExecutionState::Failed)
+    }
+
+    fn unsafe_sibling_tool_sources(&self, source: &BranchRecord) -> BTreeSet<String> {
+        source.chance_id.as_deref()
+            .and_then(|id| self.deferred_fork_post_writes(id, &self.ignore_globs))
+            .map(|(paths, complete)| source.progress.deferred_reuse(&paths, complete).0)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn sibling_tool_sources<'a>(&'a self, candidate: &'a BranchRecord)
+        -> impl Iterator<Item = (&'a str, &'a ActionFinishedFact)> {
+        self.branches.values().filter(move |source| {
+            source.branch_id != candidate.branch_id && self.ready_tool_sibling(candidate, source)
+        }).flat_map(|source| {
+            let unsafe_sources = self.unsafe_sibling_tool_sources(source);
+            source.action_facts.values().filter(move |fact| {
+                !unsafe_sources.contains(&fact.action_id) && Self::reusable_tool_source(source, fact)
+            }).map(|fact| (source.branch_id.as_str(), fact))
+        })
+    }
+
+    pub(super) fn tool_source_pinned(&self, branch: &str) -> bool {
+        self.pending_acceptance.as_ref().is_some_and(|pending| pending.reuse_source_branches.contains(branch))
+    }
+
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
-        mappings.iter().all(|mapping| {
-            mapping.model_action_id.as_deref().is_none_or(|id| id == model_action_id)
+        let mut targets = BTreeSet::new();
+        !mappings.is_empty() && mappings.iter().all(|mapping| {
+            !mapping.target_action_id.trim().is_empty()
+                && targets.insert(&mapping.target_action_id)
+                && mapping.arguments.is_some() == mapping.output_position.is_some()
+                && mapping.model_action_id.as_deref().is_none_or(|id| id == model_action_id)
                 && self.tool_reuse_target_available(model_action_id, &mapping.target_action_id)
-                && candidate.action_facts.get(&mapping.source_action_id)
-                    .is_some_and(|fact| Self::reusable_tool_source(candidate, fact))
-                && calls
-                    .iter()
-                    .filter(|call| call["id"] == mapping.target_action_id)
-                    .count()
-                    == 1
+                && mapping.valid_sources(&candidate.branch_id)
+                && mapping.source_ids(&candidate.branch_id).all(|(branch, action)| {
+                    self.branches.get(branch).is_some_and(|source| {
+                        (branch == candidate.branch_id || self.ready_tool_sibling(candidate, source)
+                            || (source.status.is_discarded()
+                                && !matches!(source.execution_state.agent, AgentExecutionState::Released | AgentExecutionState::Failed)
+                                && self.pending_acceptance.as_ref().is_some_and(|pending| {
+                                    pending.branch_id == candidate.branch_id && pending.reuse_source_branches.contains(branch)
+                                }))) && (branch == candidate.branch_id || !self.unsafe_sibling_tool_sources(source).contains(action))
+                            && source.action_facts.get(action).is_some_and(|fact| Self::reusable_tool_source(source, fact))
+                    })
+                })
+                && calls.iter().filter(|call| call["id"] == mapping.target_action_id).count() == 1
         })
     }
 
@@ -603,7 +643,9 @@ impl SpeculativeTree {
             {
                 self.change_status(&id, BranchStatus::Discarded, reason)?;
                 self.branches.get_mut(&id).unwrap().deferred_validation = None;
-                commands.push(self.make_discard_command(&id)?);
+                if !self.tool_source_pinned(&id) {
+                    commands.push(self.make_discard_command(&id)?);
+                }
                 chance_ids.extend(self.branch(&id)?.chance_id.clone());
             }
         }
