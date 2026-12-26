@@ -77,18 +77,29 @@ class AdapterRegistry:
         source_arg = runs[0] if isinstance(cached, CachedRun) else runs
         plan = next((result for adapter in self.adapters
                      if (result := adapter.match(source_arg, command, workspace))), None)
-        # Combining sources can reject evidence because repeated executions
-        # differ in terminal timing or formatting. Preserve any plan available
-        # from an individual usable source.
+        combined_plan = plan
+        single_plans = []
         if len(runs) > 1:
-            # Select a single-source plan whenever one exists. This makes the
-            # multi-source path monotone: adding a source cannot invalidate a
-            # plan already available from an individual source.
             for run in runs:
-                single_plan = self.match(run, command, workspace)
-                if single_plan is not None:
-                    plan = single_plan
-                    break
+                if single_plan := self.match(run, command, workspace):
+                    single_plans.append(single_plan)
+
+        # Prefer the plan with the strongest evidence. An exact replay from a
+        # source is the safest option; otherwise a combined plan that covers
+        # more attributed units wins over a partial single-source replay.
+        if combined_plan and combined_plan.category == 'exact' and not combined_plan.needs_collection:
+            plan = combined_plan
+        elif combined_plan and (not single_plans or len(combined_plan.units) >= max(
+                len(candidate.units) for candidate in single_plans)):
+            plan = combined_plan
+        elif single_plans:
+            plan = max(single_plans, key=lambda candidate: (
+                candidate.category == 'exact' and not candidate.needs_collection,
+                len(candidate.units),
+                not candidate.needs_collection,
+            ))
+        else:
+            plan = combined_plan
         if plan is None:
             # Preserve the established command-level matcher as a conservative
             # compatibility floor. New adapters may add stricter attribution,

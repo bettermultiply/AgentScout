@@ -1,4 +1,5 @@
 import sys
+import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
@@ -49,6 +50,41 @@ def test_harmless_pytest_options_are_ignored_for_matching():
     assert DEFAULT_REGISTRY.match(source, authority, WORKSPACE) is not None
 
 
+def test_multi_source_combines_disjoint_test_files():
+    def output(name):
+        return (
+            "rootdir: /tmp/project\n"
+            f"tests/{name}.py::test_{name} PASSED\n"
+            "============================== 1 passed in 0.01s ===============================\n"
+        )
+
+    source_a = CachedRun("pytest tests/a.py -v", output("a"), 0)
+    source_b = CachedRun("pytest tests/b.py -v", output("b"), 0)
+    plan = DEFAULT_REGISTRY.match(
+        (source_a, source_b), "pytest tests/a.py tests/b.py -v", WORKSPACE
+    )
+    assert plan is not None
+    assert len(plan.units) == 2
+
+
 def test_unknown_pytest_option_remains_rejected():
     source = CachedRun("pytest tests/test_sample.py --do-not-reuse", OUTPUT, 0)
     assert DEFAULT_REGISTRY.match(source, COMMAND, WORKSPACE) is None
+
+
+class VerificationMatcherTest(unittest.TestCase):
+    def test_multi_source_combines_disjoint_test_files(self):
+        def output(name):
+            return (
+                "rootdir: /tmp/project\n"
+                f"tests/{name}.py::test_{name} PASSED\n"
+                "============================== 1 passed in 0.01s ===============================\n"
+            )
+
+        source_a = CachedRun("pytest tests/a.py -v", output("a"), 0)
+        source_b = CachedRun("pytest tests/b.py -v", output("b"), 0)
+        plan = DEFAULT_REGISTRY.match(
+            (source_a, source_b), "pytest tests/a.py tests/b.py -v", WORKSPACE
+        )
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan.units), 2)
