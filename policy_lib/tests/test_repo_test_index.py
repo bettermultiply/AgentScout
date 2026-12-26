@@ -114,6 +114,17 @@ class RepoTestIndexTests(unittest.TestCase):
         self.assertEqual(index.affected_tests([new_source]), [])
         self.assertEqual(index.affected_tests([new_test]), [AffectedTest('tests/test_added.py', 'changed_test', 0)])
 
+    def test_benchmark_directories_rank_after_regular_tests(self):
+        source = self.write('src/pkg/baseline.py')
+        regular = 'tests/test_baseline.py'
+        benchmarks = [f'tests/{directory}/test_baseline_benchmarks.py'
+                      for directory in ('benchmark', 'benchmarks')]
+        self.write(regular)
+        for path in benchmarks:
+            self.write(path, 'from pkg import baseline')
+        index = RepoTestIndex.build(self.root)
+        self.assertEqual([item.path for item in index.affected_tests([source])], [regular, *benchmarks])
+
     def test_never_returns_missing_files_or_symlinks(self):
         source = self.write('pkg/api.py')
         direct = self.write('tests/test_direct.py', 'import pkg.api')

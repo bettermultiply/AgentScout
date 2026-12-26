@@ -245,6 +245,7 @@ impl SpeculationCoordinator {
                     operation_id: Some(model), request: None, runtime_capabilities: None,
                     authority_outcome: None, candidate_id: None,
                 }, now_ms);
+                context.insert("operation_id".into(), json!(model));
                 context.insert("authority".into(), json!({"tool_calls":pending.tool_calls, "claimed_targets":pending.claimed_targets}));
                 context.insert("candidate".into(), json!({"tool_reuse_eligible":true, "session_reusable_tools":session_tool_facts(tree)}));
                 context.insert("authority_suffix".into(), json!({}));

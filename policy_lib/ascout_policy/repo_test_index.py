@@ -296,7 +296,8 @@ class RepoTestIndex:
                     suffix = max(suffix, length)
             tier = (0 if reason == 'changed_test' else 1 if same_directory or named else
                     2 if depth == 1 else 3 if depth else 4)
-            return tier, depth if tier == 3 else 0, -named, -common, -suffix, test
+            benchmark_penalty = any(part in {'benchmark', 'benchmarks'} for part in path.parts)
+            return benchmark_penalty, tier, depth if tier == 3 else 0, -named, -common, -suffix, test
 
         result = []
         if limit == 0:

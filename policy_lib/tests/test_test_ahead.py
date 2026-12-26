@@ -915,6 +915,22 @@ class TestAheadIntegrationRegression(unittest.TestCase):
                 self.assertEqual(reuse.target_action_id, 'target')
                 self.assertTrue(reuse.arguments['command'].endswith(suffix))
 
+    def test_session_cache_matches_with_empty_candidate_actions_and_tail_filter(self):
+        command = 'pytest tests/test_cache.py -k cache'
+        source = dict(bash(command), branch_id='released', action_id='old',
+                      status='succeeded', exit_code=0, output_text='1 passed in 0.10s\n')
+        candidate = ap.CandidateFacts._from_raw({
+            'tool_reuse_eligible': True,
+            'session_reusable_tools': [source],
+            'completed_tools': (),
+        })
+        matched = policy.match(
+            ap.CandidateFacts._from_raw({'tool_calls': [bash(command + ' 2>&1 | tail -3')]}),
+            ap.AuthoritySuffix._from_raw({}), candidate, [], ap.ActionFreshness._from_raw({}), '/ws', [], [],
+        )
+        self.assertTrue(matched.reusable_tools)
+        self.assertFalse(matched.salvageable_results)
+
     def test_running_prediction_waits_for_pytest_with_keyword_and_pipe(self):
         command = 'python -m pytest -v -p no:cacheprovider xarray/tests/test_merge.py'
         authority = ('cd /ws && python -m pytest xarray/tests/test_merge.py '
