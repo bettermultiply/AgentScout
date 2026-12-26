@@ -73,6 +73,7 @@ pub(super) enum AcceptanceTransfer {
         source: String,
         full: bool,
         part: Option<PartSelection>,
+        replace: bool,
     },
 }
 
@@ -651,6 +652,7 @@ impl SpeculationCoordinator {
                 source: source.into(),
                 full,
                 part,
+                replace: full && (branch.yielded || branch.reattached),
             })
         };
         Ok(DispatchedOperation::Accept {
@@ -700,8 +702,8 @@ impl SpeculationCoordinator {
         effect: Option<(String, crate::protocol::contract::DomainEffectRules)>,
         commit: Option<String>,
     ) -> Result<ControlResult, String> {
-        let (source, full, part) = match transfer {
-            Ok(AcceptanceTransfer::Eligible { source, full, part }) => (source, full, part),
+        let (source, full, part, replace) = match transfer {
+            Ok(AcceptanceTransfer::Eligible { source, full, part, replace }) => (source, full, part, replace),
             other => {
                 crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target)
                     .map_err(|error| error.to_string())?;
@@ -713,8 +715,8 @@ impl SpeculationCoordinator {
                 ));
             }
         };
-        let result = if commit.is_some() {
-            runtime.call(target, Operation::AcceptEnvironment { source_environment_id: source.clone(), full, part: part.clone(), target_suspended: true })
+        let result = if commit.is_some() || replace {
+            runtime.call(target, Operation::AcceptEnvironment { source_environment_id: source.clone(), full, part: part.clone(), replace, target_suspended: true })
         } else { runtime.accept_suspended(target, source.clone(), full, part.clone()) }
             .map_err(|error| error.to_string())?;
         match result.status {
@@ -722,7 +724,7 @@ impl SpeculationCoordinator {
                 let filesystem = result.filesystem.ok_or("Runtime acceptance data missing")?;
                 let kept_source = full && filesystem.acceptance == Some(Acceptance::Full)
                     && result.environment_id == source;
-                if result.environment_id != target && !kept_source {
+                if replace && !kept_source || !replace && result.environment_id != target && !kept_source {
                     return Err("Runtime accepted an unexpected Environment identity".into());
                 }
                 match &filesystem.acceptance {
@@ -754,7 +756,9 @@ impl SpeculationCoordinator {
                         && let Some(report) = self.commit_effects(runtime, &result.environment_id, branch) {
                         return Ok(ControlResult::EffectCommitFailed(report));
                     }
-                    crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target).map_err(|error| error.to_string())?;
+                    if !replace {
+                        crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target).map_err(|error| error.to_string())?;
+                    }
                 }
                 let reason = (!filesystem.conflicts.is_empty())
                     .then(|| format!("Filesystem conflicts: {:?}", filesystem.conflicts));
@@ -768,7 +772,7 @@ impl SpeculationCoordinator {
                 if result.filesystem.as_ref().is_some_and(|filesystem| filesystem.confirmation.published || filesystem.acceptance.is_some()) {
                     return Err("Runtime reported a failed acceptance with published state".into());
                 }
-                if commit.is_some() {
+                if commit.is_some() || replace {
                     crate::control_plane::gateway::runtime::resume_acceptance_target(runtime, target).map_err(|error| error.to_string())?;
                 }
                 Ok(ControlResult::Acceptance(None, None, result.reason))
@@ -1791,7 +1795,7 @@ impl SpeculationCoordinator {
                     .filter_map(|r| r["id"].as_str().map(str::to_owned))
                     .collect::<std::collections::BTreeSet<_>>(),
             );
-            let premise_ok = meta.verdict == "compatible" && !meta.yielded;
+            let premise_ok = meta.verdict == "compatible";
             let intent = match action["intent"].as_str() {
                 Some("Promote") if premise_ok && meta.full_acceptance_eligible => DispositionIntent::Promote {
                     notification: action["notification"].as_str().map(str::to_owned),
@@ -1806,7 +1810,20 @@ impl SpeculationCoordinator {
                         meta.tool_reuse.clone(),
                         is_salvage && meta.model_output_eligible,
                     )?;
-                    if is_salvage { DispositionIntent::Salvage(part) } else { DispositionIntent::Yield(part) }
+                    if is_salvage { DispositionIntent::Salvage(part) } else {
+                        DispositionIntent::Yield(part, crate::control_plane::speculative_tree::YieldOptions {
+                            model: action["model"].as_str().map(str::to_owned),
+                            thinking: action["thinking"].as_str().map(str::to_owned),
+                            candidate_guidance: action["candidate_guidance"].as_str().map(str::to_owned),
+                            authority_results: action["authority_results"].as_array().into_iter().flatten().filter_map(|result| {
+                                Some(NotifiedResult {
+                                    id: result["id"].as_str()?.to_owned(),
+                                    files: Vec::new(),
+                                    notification: result["notification"].as_str()?.to_owned(),
+                                })
+                            }).collect(),
+                        })
+                    }
                 }
                 Some("Discard") => DispositionIntent::Discard,
                 _ => DispositionIntent::Wait,
@@ -1822,9 +1839,9 @@ impl SpeculationCoordinator {
             match intent {
                 DispositionIntent::Promote { .. } => 0,
                 DispositionIntent::Salvage(p) if p.model_output.is_some() => 1,
-                DispositionIntent::Salvage(p) | DispositionIntent::Yield(p)
+                DispositionIntent::Salvage(p) | DispositionIntent::Yield(p, _)
                     if p.reuse.is_some() || p.results.iter().any(|r| !r.files.is_empty()) => 2,
-                DispositionIntent::Salvage(_) | DispositionIntent::Yield(_) => 3,
+                DispositionIntent::Salvage(_) | DispositionIntent::Yield(..) => 3,
                 DispositionIntent::Wait => 4,
                 DispositionIntent::Discard => 5,
             }
@@ -1846,7 +1863,7 @@ impl SpeculationCoordinator {
                     writer_branch = Some(wid);
                     DispositionIntent::Promote { notification }
                 }
-                DispositionIntent::Salvage(mut part) | DispositionIntent::Yield(mut part)
+                DispositionIntent::Salvage(mut part) | DispositionIntent::Yield(mut part, _)
                     if promote_winner.is_some() =>
                 {
                     let wid = promote_winner.as_deref().unwrap();
@@ -1875,12 +1892,12 @@ impl SpeculationCoordinator {
                         DispositionIntent::Salvage(part)
                     }
                 }
-                DispositionIntent::Yield(mut part) => {
+                DispositionIntent::Yield(mut part, options) => {
                     prune_partial_for_cohort(
                         idx, &mut part, &candidates, &explicit_result_ids[idx],
                         &mut writer_branch, &mut accepted_actions, &mut claimed_reuse_targets,
                     );
-                    DispositionIntent::Yield(part)
+                    DispositionIntent::Yield(part, options)
                 }
                 DispositionIntent::Wait
                     if promote_winner.is_none()
@@ -1912,9 +1929,9 @@ impl SpeculationCoordinator {
                 } else {
                     policy.builtin_dispose(meta.rule_name.as_deref())
                 };
-                let premise_ok = meta.verdict == "compatible" && !meta.yielded;
+                let premise_ok = meta.verdict == "compatible";
                 let full = matches!(intent, DispositionIntent::Promote { .. });
-                let partial = matches!(intent, DispositionIntent::Salvage(_) | DispositionIntent::Yield(_));
+                let partial = matches!(intent, DispositionIntent::Salvage(_) | DispositionIntent::Yield(..));
                 let accepted = premise_ok && (full || (!has_promote && matches!(intent, DispositionIntent::Salvage(_))));
                 let verdict = if matches!(intent, DispositionIntent::Wait) {
                     ValidationVerdict::Wait
@@ -2506,7 +2523,7 @@ fn build_candidate_facts_view<'a>(
         deferred_model_safe = model_safe && branch.active_actions.is_empty();
         deferred_unsalvageable = Some(unsalvageable);
     }
-    let full_eligible = !branch.reattached && !branch.preempted && tree.transfer_target(branch, false).is_some();
+    let full_eligible = !branch.preempted && tree.transfer_target(branch, false).is_some();
     let model_eligible = tree.model_output_boundary(branch).is_some() && deferred_model_safe && !branch.preempted;
     candidate_facts["full_acceptance_eligible"] = json!(full_eligible);
     candidate_facts["model_output_eligible"] = json!(model_eligible);

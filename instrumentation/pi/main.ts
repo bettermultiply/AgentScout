@@ -953,7 +953,7 @@ async function runCheckpointTools(session, branch, assistant) {
     }
 }
 
-function partialMessages(source, id) {
+function partialMessages(source, id, includeThinking = false) {
     const checkpoint = checkpoints.get(key(source,id));
     const history = sessions.get(source)?.messages ?? [];
     const tool = history.findLast(message => message.role === 'toolResult' && message.toolCallId === id)
@@ -965,8 +965,8 @@ function partialMessages(source, id) {
         if (call) return structuredClone([{...assistant, content:[call]}, tool]);
     }
     const assistant = checkpoint?.assistant;
-    const content = assistant?.content.filter(part => part.type === 'text');
-    return content?.some(part => part.text.trim()) ? structuredClone([{...assistant, content}]) : undefined;
+    const content = assistant?.content.filter(part => part.type === 'text' || (includeThinking && part.type === 'thinking'));
+    return content?.length ? structuredClone([{...assistant, content, stopReason:'stop'}]) : undefined;
 }
 
 function appendPartialResults(parent, command?, source?) {
@@ -976,7 +976,7 @@ function appendPartialResults(parent, command?, source?) {
         const reused = new Set((command.reuse_tool_result ?? []).map(mapping => mapping.source_action_id));
         for (const item of command.results ?? []) {
             if (!reused.has(item.id)) queue.push({id:item.id, notification:item.notification,
-                messages:partialMessages(source, item.id), commandId:command.command_id, source});
+                messages:partialMessages(source, item.id, command.includeThinking), commandId:command.command_id, source});
         }
     }
     if (!queue.length) return;
@@ -1150,6 +1150,8 @@ function completeTurn(branch) {
     return report({message:'turn_completed',branch_id:branch});
 }
 
+const restartingCandidates = new Set<string>();
+
 async function run(session,branch,operation,prompt) {
     let failure;
     const priorMessages = new Set(session.messages);
@@ -1159,6 +1161,7 @@ async function run(session,branch,operation,prompt) {
     } catch (error) {
         failure = String(error instanceof Error ? error.message : error);
     }
+    if (restartingCandidates.has(branch)) return;
     const last = session.messages.findLast(message => message.role === 'assistant');
     const nativeError = last?.stopReason === 'error' && !priorMessages.has(last);
     if (nativeError) failure = last.errorMessage ?? failure ?? 'Model failed';
@@ -1188,15 +1191,54 @@ async function handle(command) {
     if(!['start_candidate','promote'].includes(command.command))await access.control(command);
     switch(command.command){
         case 'model': {
+            const candidate = command.generation !== undefined;
+            const session = sessions.get(branch);
             try {
-                if(branch!==authority)throw Error('Only the authority accepts model changes');
-                const session=sessions.get(branch);if(!session)throw Error('Session missing');
-                if(branchTasks.has(branch)||host.hasPendingSetups)throw Error('Model change requires an idle authority');
-                const resolved=resolveCliModel({cliModel:command.model,cliThinking:session.thinkingLevel,modelRuntime:session.modelRuntime});
-                if(resolved.error||!resolved.model)throw Error(resolved.error??'Unknown model');
-                await session.setModel(resolved.model);model=resolved.model;
-                await report({message:'model_changed',branch_id:branch,model:command.model,error:null});
-            } catch(error){await report({message:'model_changed',branch_id:branch,model:command.model,error:String(error.message)});}
+                if (candidate === (branch === authority) || !session || cancelled.has(branch)) throw Error('Model change target unavailable');
+                const resolved = command.model === undefined ? undefined : resolveCliModel({
+                    cliModel:command.model, cliThinking:command.thinking ?? session.thinkingLevel, modelRuntime:session.modelRuntime,
+                });
+                if (resolved && (resolved.error || !resolved.model)) throw Error(resolved.error ?? 'Unknown model');
+                if (branchTasks.has(branch)) {
+                    if (!candidate) throw Error('Model change requires an idle authority');
+                    if (gate.has(branch, 'extent_reached')) {
+                        restartingCandidates.add(branch);
+                        aborting.add(branch);
+                        try {
+                            const stopped = session.abort();
+                            actions.cancel(branch);
+                            await stopped;
+                            await Promise.allSettled([...branchTasks.get(branch) ?? []]);
+                        } finally {
+                            aborting.delete(branch);
+                            restartingCandidates.delete(branch);
+                        }
+                    } else {
+                        await Promise.allSettled([...branchTasks.get(branch)]);
+                    }
+                }
+                if (resolved) await session.setModel(resolved.model);
+                if (command.thinking !== undefined) await session.setThinkingLevel(command.thinking);
+                if (candidate) {
+                    const fork = modelForks.get(branch);
+                    if (fork) {
+                        fork.candidateModel = session.model;
+                        fork.candidateThinking = session.thinkingLevel;
+                        fork.candidateGuidance = undefined;
+                        fork.operation_id = undefined;
+                    }
+                    gate.release(branch, 'extent_reached');
+                    executeTurn(session, branch, () => command.candidate_guidance === undefined
+                        ? continueSession(session)
+                        : session.prompt(command.candidate_guidance, {streamingBehavior:'followUp'}));
+                } else {
+                    model = session.model;
+                    await report({message:'model_changed',branch_id:branch,model:command.model,error:null});
+                }
+            } catch (error) {
+                if (candidate) throw error;
+                await report({message:'model_changed',branch_id:branch,model:command.model,error:String(error.message)});
+            }
             return;
         }
         case 'local_policy':
@@ -1387,6 +1429,12 @@ async function handle(command) {
         case 'pause':
         case 'resume':
             return;
+        case 'deliver_results': {
+            if (cancelled.has(branch) || !sessions.has(branch)) return;
+            appendPartialResults(branch, {results: command.results, command_id: command.command_id, includeThinking:true}, command.source_branch_id);
+            syncTranscript(branch);
+            return;
+        }
         case 'resolve_pending': {
             if (['suspend', 'deny', 'reuse_model_output'].includes(command.outcome?.phase)) return;
             if(command.outcome===undefined)return;
@@ -1523,11 +1571,14 @@ async function handle(command) {
                 if (inputs?.length) acceptanceInputs.set(branch, [...inputs, ...(acceptanceInputs.get(branch) ?? [])]);
                 acceptanceInputs.delete(parent);
             }
+            if (command.replace && (command.execution_access || parent !== authority || !gate.has(parent, 'acceptance'))) {
+                throw Error('Invalid full session replacement');
+            }
             const replacesAuthority = parent === authority;
-            tree.accept(branch, parent, replacesAuthority);
+            tree.accept(branch, parent, replacesAuthority, command.replace);
             if (replacesAuthority) {
                 authority = branch;
-                replacePredictedResults(branch, sessions.get(branch).messages);
+                if (!command.replace) replacePredictedResults(branch, sessions.get(branch).messages);
                 const fork = modelForks.get(branch);
                 if (fork) {
                     modelForks.delete(branch);

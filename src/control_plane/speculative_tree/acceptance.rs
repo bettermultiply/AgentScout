@@ -143,9 +143,17 @@ impl ValidationVerdict {
 pub enum DispositionIntent {
     Promote { notification: Option<String> },
     Salvage(PartialDisposition),
-    Yield(PartialDisposition),
+    Yield(PartialDisposition, YieldOptions),
     Wait,
     Discard,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct YieldOptions {
+    pub model: Option<String>,
+    pub thinking: Option<String>,
+    pub candidate_guidance: Option<String>,
+    pub authority_results: Vec<NotifiedResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,8 +180,9 @@ pub struct AcceptanceRequest {
     pub(super) previous_status: BranchStatus,
     pub(super) keep_candidate: bool,
     pub(super) record: ValidationRecord,
+    #[serde(default)]
+    pub(super) yield_options: YieldOptions,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct PendingAcceptance {
     pub(super) branch_id: String,
@@ -204,6 +213,8 @@ pub(super) enum AcceptanceStage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_output: Option<Value>,
         validation_id: u64,
+        #[serde(default)]
+        yield_options: YieldOptions,
     },
     ResumingTarget {
         parent_branch_id: String,

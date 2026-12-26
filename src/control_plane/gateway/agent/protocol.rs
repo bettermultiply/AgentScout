@@ -119,6 +119,7 @@ impl AgentCommand {
             | Self::Pause { branch_id }
             | Self::Resume { branch_id }
             | Self::StartCandidate { branch_id, .. }
+            | Self::DeliverResults { branch_id, .. }
             | Self::ResolvePending { branch_id, .. }
             | Self::ReleaseWriteResults { branch_id, .. }
             | Self::ActionEffectResolution { branch_id, .. }
@@ -168,7 +169,13 @@ pub enum AgentCommand {
     },
     Model {
         branch_id: String,
-        model: String,
+        model: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        generation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thinking: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate_guidance: Option<String>,
     },
     LocalPolicy {
         branch_id: String,
@@ -230,6 +237,15 @@ pub enum AgentCommand {
         generation: u64,
         resolution: ActionEffectResolution,
     },
+    DeliverResults {
+        branch_id: String,
+        source_branch_id: String,
+        results: Vec<crate::control_plane::speculative_tree::NotifiedResult>,
+        #[serde(default)]
+        command_id: String,
+        #[serde(default)]
+        generation: u64,
+    },
     ResolvePending {
         branch_id: String,
         operation_id: String,
@@ -272,6 +288,8 @@ pub enum AgentCommand {
     Promote {
         branch_id: String,
         parent_branch_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         execution_access: Option<crate::protocol::contract::ExecutionAccess>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]

@@ -185,6 +185,7 @@ impl SpeculativeTree {
         }
         if branch.yielded {
             return (branch.preempted && branch.is_decidable())
+                || (!branch.preempted && branch.status == BranchStatus::Running && self.authority_sync_due(candidate))
                 || self.cross_boundary_tool_reuse_due(branch)
                 || (branch.is_decidable()
                     || branch.status == BranchStatus::Blocked(BlockedReason::Rebalanced))
@@ -330,8 +331,19 @@ impl SpeculativeTree {
     }
 
     pub(crate) fn acceptance_target(&self, candidate: &BranchRecord) -> Option<&str> {
-        if candidate.yielded || !self.can_promote_unclosed(candidate) {
+        if !self.can_promote_unclosed(candidate) {
             return None;
+        }
+        if candidate.yielded || candidate.reattached {
+            let parent = self.chance_parent(candidate)?;
+            // A yielded candidate may take over the live Authority as a whole.
+            // Runtime replaces the Authority environment; it does not merge
+            // the Authority's uncommitted state into the candidate.
+            return (self.authority_branch_id.as_deref() == Some(parent)
+                && self.branches.get(parent)?.status.is_live_authority()
+                && !self.ancestor_assumptions_unresolved(candidate)
+                && self.can_promote_after_fork(candidate))
+                .then_some(parent);
         }
         let chance = self.chances.get(candidate.chance_id.as_ref()?)?;
         if chance.stage.is_terminal() || chance.continuation_released_by_yield {
@@ -396,7 +408,9 @@ impl SpeculativeTree {
                 && self.branches.get(parent)?.status.is_live_authority()
                 && !self.ancestor_assumptions_unresolved(candidate)).then_some(parent);
         }
-        self.acceptance_target(candidate).filter(|_| self.acceptance_progress_compatible(candidate))
+        let target = self.acceptance_target(candidate)?;
+        (!partial && (candidate.yielded || candidate.reattached)
+            || self.acceptance_progress_compatible(candidate)).then_some(target)
     }
 
     pub(super) fn cross_boundary_tool_reuse_due(&self, candidate: &BranchRecord) -> bool {

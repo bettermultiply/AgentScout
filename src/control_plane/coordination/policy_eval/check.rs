@@ -740,13 +740,19 @@ mod tests {
                 "claimed_target",
             ),
         ] {
-            let mutated = source.replace(guard, bypass);
+            // The premise rejects taint both explicitly and by requiring freshness
+            // after an Authority write. Bypass both checks, not the WAW guard.
+            let mutated = if case == "tainted" {
+                source.replace(guard, bypass).replace("action_freshness.is_tainted(a.action_id)", "False")
+            } else {
+                source.replace(guard, bypass)
+            };
             assert_ne!(mutated, source);
             fs::write(&script, mutated).unwrap();
             let bad = check(&path, None).unwrap();
             assert_eq!(bad["passed"], false, "{bad:#}");
             assert_eq!(row(&bad, "test_ahead/fresh_reuse")["passed"], true);
-            assert_eq!(row(&bad, &format!("test_ahead/{case}"))["passed"], false);
+            assert_eq!(row(&bad, &format!("test_ahead/{case}"))["passed"], false, "mutation {case}: {bad:#}");
         }
     }
 

@@ -71,7 +71,15 @@ export class SessionTree {
         this.authority=branchId;
     }
 
-    accept(branchId, parent, global) {
+    accept(branchId, parent, global, replace = false) {
+        if (replace) {
+            if (!global || parent !== this.authority) throw Error('Replacement requires the current Authority');
+            const manager = this.branches.get(branchId)?.manager;
+            if (!manager) throw Error('Replacement session is missing');
+            if (!this.readOnlyUntilPrompt) SessionTree.persist(manager);
+            this.promote(branchId);
+            return;
+        }
         this.accepted ??= new Set();
         let inherited = branchId;
         const manager = this.branches.get(branchId)?.manager;

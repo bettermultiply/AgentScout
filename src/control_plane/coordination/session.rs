@@ -379,7 +379,10 @@ impl Session {
             self.model_changing = true;
             actions.commands.push(AgentCommand::Model {
                 branch_id: tree.authority_branch_id.clone().unwrap(),
-                model,
+                model: Some(model),
+                generation: None,
+                thinking: None,
+                candidate_guidance: None,
             });
         }
         Ok(actions)

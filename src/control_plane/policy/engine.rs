@@ -221,7 +221,6 @@ fn declarative_decision(binding: &Binding, data: &Value) -> Option<Value> {
             if let Some(candidates) = data["candidates"].as_array() {
                 let can_promote = |entry: &Value| {
                     entry["match"]["verdict"].as_str() == Some("compatible")
-                        && entry["yielded"].as_bool() == Some(false)
                         && entry["candidate"]["full_acceptance_eligible"].as_bool() == Some(true)
                         && entry
                             .get("local_disposition")

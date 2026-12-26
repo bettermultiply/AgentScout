@@ -202,6 +202,9 @@ pub enum Operation {
         source_environment_id: String,
         full: bool,
         part: Option<PartSelection>,
+        /// Select the source environment wholesale instead of merging its delta.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        replace: bool,
         /// The caller owns a preceding SuspendEnvironment and the matching resume.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         target_suspended: bool,

@@ -235,6 +235,14 @@ impl Coordinator {
         Ok(())
     }
 
+    pub(crate) fn can_replace(&self, target: &str) -> bool {
+        self.0.lock().unwrap().branches.get(target).is_none_or(|branch| match &branch.publication {
+            Publication::Open => true,
+            Publication::Releasing { .. } => false,
+            Publication::Finished(report) => report.committed_ops.is_empty() && report.error.is_none(),
+        })
+    }
+
     pub fn accept(&self, source: &str, target: &str) {
         if source == target {
             return;
