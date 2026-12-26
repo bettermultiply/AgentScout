@@ -1,0 +1,348 @@
+"""Pre-run a verification after the preceding turn edits files or runs a check."""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import Any
+
+import ascout_policy as ap
+from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
+from ascout_policy.info_match import is_readonly_action
+from ascout_policy.readonly_salvage import truncate_text
+from ascout_policy.shell_parse import entry_output, iter_shell_tokens
+from ascout_policy.verification import (
+    _mutating_git_command,
+    contains_verification,
+    covers_verification_statement,
+    is_non_mutating_verification,
+    is_verification_call,
+    is_verification_entry,
+    tool_succeeded,
+    verification_entry_outcome,
+    verification_pipe_filter,
+    verification_ran_all_commands,
+    verification_remainder,
+    verification_tail,
+)
+
+def _completed_tool_actions(candidate_results: Sequence[ap.ToolRecord]) -> list[ap.ToolRecord]:
+    return [entry for entry in candidate_results if entry.tool_name is not None]
+
+
+def _verification_command(entry: ap.ToolRecord | Mapping[str, Any] | None) -> str | None:
+    if entry is None:
+        return None
+    name = entry.get('name') or entry.get('tool_name') if isinstance(entry, Mapping) else entry.tool_name
+    args = entry.get('arguments') if isinstance(entry, Mapping) else entry.arguments
+    return str(args.get('command') or '') if is_verification_call(name, args) else None
+
+
+def _candidate_verification(
+    actions: Sequence[ap.ToolRecord],
+    active_tools: Sequence[Mapping[str, Any]],
+) -> tuple[ap.ToolRecord | None, str, Mapping[str, Any]] | None:
+    if len(actions) == 1:
+        action = actions[0]
+        cmd = _verification_command(action)
+        code = verification_entry_outcome(action)
+        if cmd is None or code is None or not verification_ran_all_commands(cmd, code == 0):
+            return None
+        return action, cmd, action.arguments
+    if not actions:
+        for tool in active_tools:
+            if (cmd := _verification_command(tool)) is not None:
+                return None, cmd, tool.get('arguments') or {}
+    return None
+
+
+def _same_shell_context(source: Mapping[str, Any], target: Mapping[str, Any]) -> bool:
+    return (not (source.get('run_in_background') or target.get('run_in_background'))
+            and all(source.get(key) == target.get(key) for key in ('workdir', 'cwd', 'sandbox_permissions')))
+
+
+def _check_premise(
+    actions: Sequence[ap.ToolRecord],
+    authority_suffix: ap.AuthoritySuffix,
+    action_freshness: ap.ActionFreshness,
+    workspace: str,
+) -> str:
+    """Return 'unmodified', 'disjoint', or 'conflict'."""
+    if (
+        actions
+        and action_freshness.available
+        and any(
+            action_freshness.is_tainted(a.action_id) or action_freshness.has_waw_conflict(a.action_id)
+            for a in actions
+        )
+    ):
+        return 'conflict'
+    if not record_wrote_workspace(authority_suffix.action_writes, workspace):
+        return 'unmodified'
+    if (
+        actions
+        and action_freshness.available
+        and all(
+            action_freshness.is_fresh(a.action_id) and not action_freshness.has_waw_conflict(a.action_id)
+            for a in actions
+        )
+    ):
+        return 'disjoint'
+    return 'conflict'
+
+
+def _no_write_intent(tool: str | None, args: Mapping[str, Any] | None) -> bool:
+    if tool in ('read', 'grep', 'glob') or is_readonly_action(tool, args):
+        return True
+    command = args.get('command') if tool == 'bash' and isinstance(args, Mapping) else None
+    return isinstance(command, str) and is_non_mutating_verification(command)
+
+
+def _edit_epoch(history: ap.History, action_writes: ap.ActionWrites, workspace: str) -> tuple[str, list[str]]:
+    writes_by_action = {w.action_id: w for w in reversed(action_writes.by_action)}
+    epoch_id = 'none'
+    checks: dict[str, None] = {}
+    for entry in reversed(history):
+        if entry.source_branch_id is not None or not entry.tool_name:
+            continue
+        cmd = str(entry.arguments.get('command') or '') if entry.tool_name == 'bash' else ''
+        if cmd and _mutating_git_command(cmd):
+            continue
+        if record_wrote_workspace(writes_by_action.get(entry.action_id), workspace):
+            epoch_id = entry.action_id or 'none'
+            break
+        if cmd and len(checks) < 6 and (is_verification_entry(entry) or contains_verification(cmd)):
+            checks[verification_tail(cmd) or cmd] = None
+    return epoch_id, list(reversed(checks))
+
+
+def admit(
+    history: ap.History, action_writes: ap.ActionWrites, workspace: str = '',
+    policy_state: ap.PolicyState | None = None,
+) -> bool:
+    last_turn = list(last_turn_authority_tools(history))
+    writes_by_action = {w.action_id: w for w in reversed(action_writes.by_action)}
+    if any(entry.tool_name == 'bash' and _mutating_git_command(entry.arguments.get('command'))
+           for entry in last_turn):
+        return False
+    if not any(
+        record_wrote_workspace(writes_by_action.get(entry.action_id), workspace) or is_verification_entry(entry)
+        or (entry.tool_name == 'bash' and contains_verification(str(entry.arguments.get('command') or '')))
+        for entry in last_turn
+    ):
+        return False
+    epoch_id, _ = _edit_epoch(history, action_writes, workspace)
+    return not (policy_state is not None and policy_state.get('test_ahead_epoch_edit_id') == epoch_id
+                and (policy_state.get('test_ahead_epoch_count') or 0) >= 2)
+
+
+def predict(
+    history: ap.History, action_writes: ap.ActionWrites, workspace: str, policy_state: ap.PolicyState,
+) -> ap.WithState[ap.PredictBatch]:
+    epoch_id, already_ran = _edit_epoch(history, action_writes, workspace)
+    prior_count = ((policy_state.get('test_ahead_epoch_count') or 0)
+                   if policy_state.get('test_ahead_epoch_edit_id') == epoch_id else 0)
+    if prior_count >= 2:
+        return ap.WithState(ap.PredictBatch([]), {})
+    if not already_ran:
+        guidance = (
+            'If verification is next, emit one bash call with no extra text. Run the targeted '
+            'test file or test module covering the edited code directly, without piping or '
+            "redirecting, using the repository's own test runner (e.g. pytest -q -p no:cacheprovider "
+            'or python tests/runtests.py). Do not edit '
+            'or run other commands. If verification is not next, stop without a tool call.'
+        )
+    else:
+        checks = '\n'.join(f'- {truncate_text(cmd, 180)}' for cmd in already_ran)
+        guidance = (
+            'Already executed on this exact unchanged workspace (do NOT repeat these):\n'
+            f'{checks}\n'
+            'If broader verification is likely next, use the repository\'s own test runner to run the '
+            'immediate parent test subpackage or sibling test files (one level up, e.g. `astropy/nddata` '
+            'or `tests/config tests/lint` — NEVER the top-level package like `astropy` or `tests/`). '
+            'Emit one bash call running it directly without piping or redirecting. '
+            'Do not edit or repeat any check listed above. Otherwise stop immediately without a tool call.'
+        )
+    return ap.WithState(ap.PredictBatch([
+        ap.Proposal(provenance=ap.Provenance(source='rule', label='test_ahead'), candidate_guidance=guidance),
+    ]), {'test_ahead_epoch_edit_id': epoch_id, 'test_ahead_epoch_count': prior_count + 1})
+
+
+def effect(effect: ap.EffectAction) -> ap.Effect:
+    if effect.tool in ('edit', 'write'):
+        return ap.Effect.deny('test_ahead_readonly_verification')
+    if effect.tool == 'bash':
+        command = effect.arguments.get('command')
+        if _mutating_git_command(command):
+            return ap.Effect.deny('test_ahead_readonly_verification')
+        if isinstance(command, str) and any(
+            token['operator'] in ('|', '<', '>', '2>&1') for token in iter_shell_tokens(command)
+        ):
+            return ap.Effect.deny(
+                'test_ahead_must_run_unfiltered: run one verification command directly without pipes or redirects '
+                'so output can be reused'
+            )
+        if not is_verification_call('bash', effect.arguments):
+            return ap.Effect.deny('test_ahead_verification_only')
+    return check_workspace_effect(effect)
+
+
+def extent(
+    progress: ap.Progress,
+    result_facts: ap.ResultFacts,
+    semantic_facts: ap.SemanticFacts,
+) -> ap.Extent:
+    if result_facts.completed_tools:
+        return ap.Extent.STOP
+    if progress.phase is ap.Phase.TOOL_EXECUTION:
+        if not is_verification_call(semantic_facts.next_action_name, semantic_facts.arguments):
+            return ap.Extent.STOP
+    return ap.Extent.CONTINUE
+
+
+def match(
+    authority: ap.CandidateFacts,
+    authority_suffix: ap.AuthoritySuffix,
+    candidate: ap.CandidateFacts,
+    candidate_results: Sequence[ap.ToolRecord],
+    action_freshness: ap.ActionFreshness,
+    workspace: str,
+    history: ap.History,
+    authority_observations: Sequence[ap.ToolRecord],
+) -> ap.Match:
+    # Keep the last two parameters for the counterfactual probe's calling convention.
+    actions = _completed_tool_actions(candidate_results)
+    premise = _check_premise(actions, authority_suffix, action_freshness, workspace)
+    calls = authority.tool_calls
+    latest = None
+    if candidate.yielded and not candidate.tool_reuse_eligible:
+        # Outside a live reuse boundary, the authority facts may still describe the fork.
+        latest = next((entry for entry in reversed(authority_suffix.completed_actions)
+                       if entry.kind == 'model_inference' and isinstance(entry.result, Mapping)), None)
+        if latest is not None:
+            calls = tuple(latest.result.get('tool_calls') or ())
+
+    pending_authority = latest is None and authority.status is None and authority.result is None
+    details = {'premise': premise}
+    if premise == 'conflict' or any(
+        (call.get('name') or call.get('tool_name')) in ('edit', 'write')
+        and is_workspace_write((call.get('arguments') or {}).get('path'), workspace)
+        for call in (*calls, *authority.active_tools)
+    ) or (not calls and not pending_authority):
+        return ap.Match.incompatible(details)
+
+    cand = _candidate_verification(actions, candidate.active_tools)
+    if cand is None:
+        await_next = (
+            premise == 'unmodified'
+            and candidate.branch.status != ap.BranchStatusKind.FINISHED
+            and not actions and not candidate.active_tools
+            # Before the candidate's own model result, tool_calls can come from the authority's evidence.
+            and (candidate.status is None or (
+                candidate.status is ap.ActionStatus.SUCCEEDED and candidate.tool_calls
+                and all(_verification_command(call) is not None for call in candidate.tool_calls)
+            ))
+        )
+        return ap.Match.incompatible({**details, 'await_next': bool(await_next)})
+    if not calls:
+        return ap.Match.incompatible({**details, 'await_next': True})
+
+    action, cand_cmd, source_args = cand
+    claimed = set(authority.claimed_targets)
+    bash_calls = [
+        (call['id'], args) for call in calls
+        if isinstance(call.get('id'), str) and call['id'].strip() and call['id'] not in claimed
+        and (call.get('name') or call.get('tool_name')) == 'bash'
+        and _same_shell_context(source_args, args := call.get('arguments') or {})
+    ]
+    exact_target = next((target for target, args in bash_calls if args == source_args), None)
+    if (
+        exact_target is not None
+        and is_non_mutating_verification(cand_cmd)
+        and not any(token['operator'] in ('|', '<', '>', '2>&1') for token in iter_shell_tokens(cand_cmd))
+        and premise == 'unmodified'
+        and len(calls) == 1
+        and not candidate.yielded
+        and candidate.full_acceptance_eligible
+    ):
+        return ap.Match.compatible({**details, 'command_matched': True})
+
+    if not candidate.tool_reuse_eligible or (action is not None and not action.action_id.strip()):
+        return ap.Match.incompatible(details)
+
+    target_id = exact_target if is_non_mutating_verification(cand_cmd) else None
+    remainder = {}
+    if target_id is None:
+        exit_code = verification_entry_outcome(action) if action is not None else None
+        succeeded = action is not None and tool_succeeded(action) and exit_code == 0
+        for target, args in bash_calls:
+            if split := verification_remainder(cand_cmd, args.get('command'), workspace, succeeded=succeeded):
+                target_id = target
+                rest, position = split
+                remainder = {'arguments': {'command': rest}, 'output_position': position}
+                break
+        if target_id is None:
+            result = action.result if action is not None and isinstance(action.result, Mapping) else {}
+            truncated = any(isinstance(fields, Mapping) and fields.get('truncated')
+                            for fields in (result, result.get('details'), result.get('payload')))
+            # Before completion only match the command shape; recheck the actual output before reuse.
+            output = entry_output(action) if action is not None else ''
+            for target, args in bash_calls:
+                if filter_cmd := verification_pipe_filter(
+                    cand_cmd, args.get('command'), workspace, output_text=output, truncated=truncated,
+                    exit_code=exit_code, succeeded=action is None or succeeded,
+                ):
+                    target_id = target
+                    remainder = {'arguments': {'command': filter_cmd}, 'output_position': 'pipe'}
+                    break
+
+    details['command_matched'] = target_id is not None
+    if target_id is None:
+        return ap.Match.incompatible(details)
+    if action is None:
+        return ap.Match.incompatible({**details, 'verification_running': True, 'target_action_id': target_id})
+    return ap.Match.incompatible(
+        details,
+        reusable_tools=[ap.ToolReuse(source_action_id=action.action_id, target_action_id=target_id, **remainder)],
+        salvageable_results=[],
+    )
+
+
+def dispose(candidates: list[ap.DisposeCandidate]) -> ap.Dispose:
+    winner = min(
+        (cand for cand in candidates
+         if cand.match.verdict is ap.MatchVerdict.COMPATIBLE
+         and not cand.yielded and cand.candidate.full_acceptance_eligible),
+        key=lambda cand: not cand.is_finished,
+        default=None,
+    )
+    if winner is not None:
+        return ap.Dispose({
+            cand.branch_id: ap.Promote() if cand.branch_id == winner.branch_id else ap.Discard()
+            for cand in candidates
+        })
+
+    dispositions: dict[str, ap.Disposition] = {}
+    claimed_targets: set[str] = set()
+    # Prefer completed reuse over waiting for another candidate for the same target.
+    for cand in candidates:
+        if cand.candidate.tool_reuse_eligible:
+            reuses = [reuse for reuse in cand.match.reusable_tools if reuse.target_action_id not in claimed_targets]
+            if reuses:
+                claimed_targets.update(reuse.target_action_id for reuse in reuses)
+                dispositions[cand.branch_id] = ap.Salvage(results=[], reuse_tool_result=reuses)
+
+    for cand in candidates:
+        if cand.branch_id in dispositions:
+            continue
+        details = cand.match.details if isinstance(cand.match.details, Mapping) else {}
+        wait_target = details.get('target_action_id')
+        if (
+            not cand.is_finished and details.get('verification_running')
+            and isinstance(wait_target, str) and wait_target not in claimed_targets
+        ):
+            claimed_targets.add(wait_target)
+            dispositions[cand.branch_id] = ap.Wait()
+        elif details.get('await_next'):
+            dispositions[cand.branch_id] = ap.Yield()
+        else:
+            dispositions[cand.branch_id] = ap.Discard()
+    return ap.Dispose(dispositions)
