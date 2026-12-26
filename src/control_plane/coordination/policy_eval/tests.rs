@@ -875,9 +875,10 @@ fn session_tool_match_validates_and_delivers_reuse_without_live_candidates() {
         is_error: false,
         output_text: "1 passed in 0.10s\n".into(),
         truncated: false,
-        action_reads: json!({"paths": [], "truncated": false}),
+        action_reads: json!({"paths": [], "truncated": true}),
         read_paths: Default::default(),
         read_dirs: Default::default(),
+        reads_incomplete: true,
     });
     tree.pending_tool_reuse = Some(PendingToolReuse {
         parent_branch_id: "root".into(),

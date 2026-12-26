@@ -195,11 +195,13 @@ pub(crate) struct SessionReusableTool {
     pub read_paths: BTreeSet<String>,
     #[serde(skip)]
     pub read_dirs: BTreeSet<String>,
+    #[serde(skip)]
+    pub reads_incomplete: bool,
 }
 
 impl SessionReusableTool {
     fn conflicts_with(&self, writes: &BTreeSet<String>, truncated: bool) -> bool {
-        truncated || self.truncated
+        truncated || (!writes.is_empty() && self.reads_incomplete)
             || conflict::paths_overlap(&self.read_paths, writes)
             || conflict::dir_listings_overlap(&self.read_dirs, writes)
     }

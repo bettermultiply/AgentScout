@@ -1688,10 +1688,10 @@ mod delivery_tests {
         assert!(tree.pending_candidates().is_empty());
         tree.session_reusable_tools.push_back(SessionReusableTool {
             branch_id: donor.clone(), action_id: "a".into(), tool_name: "bash".into(),
-            arguments: json!({"command":"grep"}), exit_code: Some(0), is_error: false,
+            arguments: json!({"command":"pytest"}), exit_code: Some(0), is_error: false,
             output_text: "ok".into(), truncated: false,
-            action_reads: json!({"paths":["/work/a"],"truncated":false}),
-            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(),
+            action_reads: json!({"paths":["/work/a"],"truncated":true}),
+            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: true,
         });
         let pending = tree.pending_tool_reuse.as_mut().unwrap();
         pending.release_needed = true;
@@ -1717,21 +1717,17 @@ mod delivery_tests {
         use crate::control_plane::policy::PolicyMetric;
         let root = "/var/tmp/ascout-live/work/output";
         let workspace = format!("{root}/workspace");
-        let scratch = format!("{root}/tmp");
         let read = format!("{workspace}/test_app.py");
         let mut tree = SpeculativeTree::with_workspace_path("agent", format!("{root}/run"), &workspace).unwrap();
-        tree.agent_launch = Some(serde_json::from_value(json!({
-            "command":"node", "args":[], "cwd":workspace, "log":format!("{root}/run/agent.log"),
-            "env":{"TMPDIR":scratch},
-        })).unwrap());
+        tree.isolated_mounts = vec![MountSpec { target: workspace.clone(), publish: true }];
         tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
         tree.create_authority("authority", "").unwrap();
         let donor = candidate(&mut tree, "old-model");
-        let scratch_write = format!("{scratch}/pytest-of-nobody/");
+        let scratch_write = "/var/tmp/ascout-live/work/home/.cache/pylint/check.stats".to_owned();
         for (branch, id, writes, truncated, retained) in [
             (donor.as_str(), "test", vec![scratch_write.as_str()], false, vec!["test"]),
             ("authority", "disjoint", vec!["/tmp/other", &format!("{workspace}/unrelated.py")], false, vec!["test"]),
-            ("authority", "state", vec![&format!("{root}/run/state.json")], false, vec!["test"]),
+            ("authority", "state", vec![&format!("{root}/run/state.json")], false, vec!["test", "state"]),
             ("authority", "overlap", vec![scratch_write.as_str(), read.as_str()], false, vec![]),
             ("authority", "unknown", vec![scratch_write.as_str()], true, vec![]),
         ] {
@@ -1760,11 +1756,15 @@ mod delivery_tests {
         let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
         tree.metrics.extend([PolicyMetric::ActionReads, PolicyMetric::ActionWrites]);
         tree.create_authority("authority", "").unwrap();
-        let artifacts = ["/work/.pytest_cache/v/cache/nodeids", "/work/.benchmarks/", "/work/.git/index", "/work/tests/a.pyc"];
-        for (id, writes, expected) in [
-            ("first", artifacts.as_slice(), vec!["first"]),
-            ("second", artifacts.as_slice(), vec!["first", "second"]),
-            ("edit", ["/work/tests/test_app.py"].as_slice(), vec![]),
+        let artifacts = ["/work/.pytest_cache/v/cache/nodeids", "/work/.benchmarks/", "/work/.git/index", "/work/tests/a.pyc", "/work/.git/index/subpath"];
+        let full_reads = json!({"paths":["/work/tests/test_app.py", "/work/.git/index"], "truncated":false});
+        let capped_reads = json!({"paths":["/work/tests/test_app.py"], "truncated":true});
+        for (id, writes, reads, expected) in [
+            ("first", artifacts.as_slice(), full_reads, vec!["first"]),
+            ("second", artifacts.as_slice(), capped_reads, vec!["first", "second"]),
+            ("missing", artifacts.as_slice(), Value::Null, vec!["first", "second", "missing"]),
+            ("unrelated-edit", ["/work/unrelated.py"].as_slice(), Value::Null, vec!["first"]),
+            ("edit", ["/work/tests/test_app.py"].as_slice(), Value::Null, vec![]),
         ] {
             tree.handle_message(AgentMessage::ActionStarted {
                 task_id: String::new(), branch_id: "authority".into(), action_id: id.into(),
@@ -1776,7 +1776,7 @@ mod delivery_tests {
                 action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
                 result: json!({"tool_name":"bash", "arguments":{"command":"python -m pytest"}}),
                 timestamp_ms: 20, evidence: Some(json!({
-                    "action_reads":{"paths":["/work/tests/test_app.py", "/work/.git/index"], "truncated":false},
+                    "action_reads":reads,
                     "action_writes":{"paths":writes, "truncated":false},
                 })),
             }).unwrap();
@@ -1786,21 +1786,33 @@ mod delivery_tests {
 
     #[test]
     fn session_cache_evicts_intersecting_writes_but_keeps_disjoint_writes() {
-        let mut tree = SpeculativeTree::new("agent".into());
+        let mut tree = SpeculativeTree::with_workspace_path("agent", "/run", "/work").unwrap();
         tree.session_reusable_tools.push_back(SessionReusableTool {
             branch_id: "old".into(), action_id: "a".into(), tool_name: "bash".into(),
             arguments: Value::Null, exit_code: Some(0), is_error: false, output_text: "".into(),
             truncated: false, action_reads: json!({}),
-            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(),
+            read_paths: BTreeSet::from(["/work/a".into()]), read_dirs: BTreeSet::new(), reads_incomplete: false,
         });
         tree.create_authority("authority", "").unwrap();
-        let mounts = [MountSpec { target: "/".into(), publish: true }];
-        let resolver = metrics::MountResolver::new(&mounts);
-        for (path, retained) in [("/work/b", true), ("/work/a", false)] {
-            tree.branch_mut("authority").unwrap().progress.action_writes.get_or_insert_with(Default::default)
-                .record(path, Some(&json!({"action_writes":{"paths":[path],"truncated":false}})), &resolver);
-            tree.invalidate_session_tool_cache("authority", path);
-            assert_eq!(!tree.session_reusable_tools.is_empty(), retained);
+        let metadata = candidate(&mut tree, "metadata-model");
+        let disjoint = candidate(&mut tree, "disjoint-model");
+        let overlap = candidate(&mut tree, "overlap-model");
+        let mut incomplete = tree.session_reusable_tools[0].clone();
+        incomplete.action_id = "pytest".into();
+        incomplete.reads_incomplete = true;
+        tree.session_reusable_tools.push_back(incomplete);
+        for (donor, path, retained) in [
+            (metadata, "/work/.benchmarks/", vec!["a", "pytest"]),
+            (disjoint, "/work/b", vec!["a"]),
+            (overlap, "/work/a", vec![]),
+        ] {
+            tree.branch_mut(&donor).unwrap().action_facts.insert(path.into(), ActionFinishedFact {
+                action_id: path.into(), action_kind: ActionKind::ToolExecution, status: ActionStatus::Succeeded,
+                timestamp_ms: 20, started_at_ms: None, result: None, tool_calls: None,
+                evidence: Some(json!({"action_writes":{"paths":[path],"truncated":false}})),
+            });
+            tree.change_authority(&donor).unwrap();
+            assert_eq!(tree.session_reusable_tools.iter().map(|tool| tool.action_id.as_str()).collect::<Vec<_>>(), retained);
         }
     }
 

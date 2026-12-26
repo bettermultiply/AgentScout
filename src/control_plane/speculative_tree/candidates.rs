@@ -1,12 +1,36 @@
 
 use super::*;
 use serde_json::json;
-fn tool_artifact(workspace: &std::path::Path, path: &str) -> bool {
-    let Ok(relative) = std::path::Path::new(path).strip_prefix(workspace) else { return false };
-    relative == std::path::Path::new(".git/index")
-        || relative.extension().is_some_and(|ext| ext == "pyc")
-        || relative.iter().any(|part| part.to_str().is_some_and(|part| matches!(part,
-            ".pytest_cache" | "__pycache__" | ".benchmarks" | ".mypy_cache" | ".ruff_cache" | ".coverage")))
+// The session cache tracks only workspace changes. Mount attribution is stricter:
+// an unmounted write can make that summary incomplete even with complete raw evidence.
+fn workspace_writes(workspace: &std::path::Path, fact: &ActionFinishedFact) -> (BTreeSet<String>, bool) {
+    if fact.evidence.as_ref().is_some_and(|ev| ev["reused_tool_result"] == true) {
+        return (BTreeSet::new(), false);
+    }
+    let Some(writes) = fact.evidence.as_ref().and_then(|ev| ev.get("action_writes")) else {
+        return (BTreeSet::new(), true);
+    };
+    let Some(entries) = writes["paths"].as_array() else { return (BTreeSet::new(), true) };
+    let mut truncated = writes["truncated"].as_bool() != Some(false);
+    let paths = entries.iter().filter_map(|entry| {
+        let Some(path) = entry.as_str().filter(|path| metrics::valid_path(path, true)) else {
+            truncated = true;
+            return None;
+        };
+        let absolute = std::path::Path::new(path);
+        let Ok(relative) = absolute.strip_prefix(workspace) else {
+            // A folded directory prefix can hide writes inside the workspace.
+            truncated |= !workspace.is_absolute() || (path.ends_with('/') && workspace.starts_with(absolute));
+            return None;
+        };
+        let artifact = relative.starts_with(".git/index") || relative.iter().any(|part| {
+            std::path::Path::new(part).extension().is_some_and(|ext| ext == "pyc")
+                || part.to_str().is_some_and(|part| matches!(part,
+                    ".pytest_cache" | "__pycache__" | ".benchmarks" | ".mypy_cache" | ".ruff_cache" | ".coverage" | ".pyc"))
+        });
+        (!artifact).then(|| path.to_owned())
+    }).collect();
+    (paths, truncated)
 }
 
 impl SpeculativeTree {
@@ -501,41 +525,31 @@ impl SpeculativeTree {
             || !matches!(branch.role, BranchRole::Authority | BranchRole::Candidate)
         { return; }
         let Some(result) = fact.result.as_ref() else { return };
-        let Some(read) = branch.progress.action_read_entries().into_iter().find(|entry| entry.action_id == action_id) else { return };
-        if read.truncated { return; }
-        let writes = branch.progress.action_write_entries();
+        let read = branch.progress.action_read_entries().into_iter().find(|entry| entry.action_id == action_id);
+        let reads_incomplete = read.as_ref().is_none_or(|read| read.truncated);
+        let (read_paths, read_dirs) = read.map(|read| (read.paths, read.dir_listings)).unwrap_or_default();
         let workspace = self.workspace();
-        let scratch = self.agent_launch.as_ref().and_then(|launch| launch.env.get("TMPDIR"))
-            .map(std::path::Path::new);
-        let scratch_write = |path: &str| {
-            let path = std::path::Path::new(path);
-            workspace.is_absolute() && !path.starts_with(&workspace) && !workspace.starts_with(path)
-                && (path.starts_with("/tmp") && !path.starts_with(&self.workspace_root)
-                    || scratch.is_some_and(|root| {
-                        root.is_absolute() && !workspace.starts_with(root)
-                            && !self.workspace_root.starts_with(root) && path.starts_with(root)
-                    }))
-        };
-        if !writes.iter().find(|write| write.action_id == action_id).is_some_and(|write| {
-            !write.truncated && write.paths.iter().all(|path| tool_artifact(&workspace, path) || scratch_write(path))
-        }) { return; }
+        let (paths, truncated) = workspace_writes(&workspace, fact);
+        if truncated || !paths.is_empty() { return; }
         if branch.role == BranchRole::Candidate {
             let Some(authority) = self.authority_branch_id.as_ref().and_then(|id| self.branches.get(id)) else { return; };
-            let overlaps = |paths: &BTreeSet<String>| {
-                let paths = paths.iter().filter(|path| !tool_artifact(&workspace, path)).cloned().collect();
-                conflict::paths_overlap(&read.paths, &paths) || conflict::dir_listings_overlap(&read.dir_listings, &paths)
+            let fork_started_at = branch.env_fork_started_at_ms.filter(|_| self.chance_parent(branch) == Some(authority.branch_id.as_str()));
+            let conflicts = |other: &ActionFinishedFact| {
+                let (paths, truncated) = workspace_writes(&workspace, other);
+                truncated || (!paths.is_empty() && reads_incomplete)
+                    || conflict::paths_overlap(&read_paths, &paths)
+                    || conflict::dir_listings_overlap(&read_dirs, &paths)
             };
-            // The tool's own scratch writes are not evidence of divergence from Authority.
-            if writes.iter().any(|write| write.action_id != action_id && (write.truncated || overlaps(&write.paths)))
-                || authority.progress.write_summary().is_some_and(|(paths, truncated)| truncated || overlaps(&paths))
+            if branch.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
+                && other.action_id != action_id && conflicts(other))
+                || authority.action_facts.values().any(|other| other.action_kind == ActionKind::ToolExecution
+                    && fork_started_at.is_none_or(|fork| other.timestamp_ms >= fork) && conflicts(other))
             { return; }
         }
         let (output_text, truncated) = crate::control_plane::extract_output_text_with_truncated(
             result.get("content").unwrap_or(&result["payload"]));
         let truncated = truncated || [result, &result["details"], &result["payload"]].iter()
             .any(|fields| fields["truncated"] == true);
-        let read_paths = read.paths;
-        let read_dirs = read.dir_listings;
         let entry = SessionReusableTool {
             branch_id: branch_id.to_owned(), action_id: action_id.to_owned(),
             tool_name: result["tool_name"].as_str().unwrap_or_default().to_owned(),
@@ -544,10 +558,10 @@ impl SpeculativeTree {
             is_error: result["is_error"].as_bool().unwrap_or(fact.status == ActionStatus::Failed),
             output_text, truncated, action_reads: fact.evidence.as_ref()
                 .and_then(|e| e.get("action_reads")).cloned().unwrap_or(Value::Null),
-            read_paths, read_dirs,
+            read_paths, read_dirs, reads_incomplete,
         };
         self.session_reusable_tools.retain(|old| !(old.branch_id == entry.branch_id && old.action_id == entry.action_id));
-        if self.session_reusable_tools.len() == 64 { self.session_reusable_tools.pop_front(); }
+        if self.session_reusable_tools.len() == 128 { self.session_reusable_tools.pop_front(); }
         self.session_reusable_tools.push_back(entry);
         let tool = self.session_reusable_tools.back().unwrap();
         self.pending_records.push(json!({"message":"session_tool_cached", "branch_id":branch_id,
@@ -557,15 +571,19 @@ impl SpeculativeTree {
     pub(crate) fn invalidate_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
         let Some(branch) = self.branches.get(branch_id) else { return };
         if self.authority_branch_id.as_deref() != Some(branch_id) { return; }
-        let (write_paths, truncated) = branch.progress.action_write_entries().into_iter()
-            .find(|entry| entry.action_id == action_id)
-            .map_or_else(|| (BTreeSet::new(), true), |entry| (entry.paths, entry.truncated));
-        self.invalidate_session_tool_cache_for_writes(write_paths, truncated);
+        let (paths, truncated) = branch.action_facts.get(action_id)
+            .map_or_else(|| (BTreeSet::new(), true), |fact| workspace_writes(&self.workspace(), fact));
+        self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&paths, truncated));
     }
 
-    pub(super) fn invalidate_session_tool_cache_for_writes(&mut self, mut paths: BTreeSet<String>, truncated: bool) {
+    pub(super) fn invalidate_session_tool_cache_on_promote(&mut self, branch_id: &str) {
         let workspace = self.workspace();
-        paths.retain(|path| !tool_artifact(&workspace, path));
+        let (mut paths, mut truncated) = (BTreeSet::new(), false);
+        for fact in self.branches[branch_id].action_facts.values().filter(|fact| fact.action_kind == ActionKind::ToolExecution) {
+            let (writes, incomplete) = workspace_writes(&workspace, fact);
+            paths.extend(writes);
+            truncated |= incomplete;
+        }
         self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&paths, truncated));
     }
 
