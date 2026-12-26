@@ -1279,6 +1279,18 @@ impl SpeculationCoordinator {
                             .any(|fields| fields["truncated"].as_bool() == Some(true))}})
             }).collect();
             candidate_facts["sibling_reusable_tools"] = json!(sources);
+            let retained: Vec<_> = tree.session_tool_sources().map(|(branch_id, fact)| {
+                let result = fact.result.as_ref().unwrap_or(&Value::Null);
+                let (output_text, truncated) = content_with_truncated(
+                    result.get("content").unwrap_or(&result["payload"]),
+                );
+                let exit_code = crate::control_plane::action_exit_code(result);
+                json!({"branch_id": branch_id, "action_id": fact.action_id, "status": fact.status,
+                    "tool_name": result["tool_name"], "arguments": result["arguments"],
+                    "exit_code": exit_code, "is_error": result["is_error"], "output_text": output_text,
+                    "result": {"exit_code": exit_code, "truncated": truncated}})
+            }).collect();
+            candidate_facts["session_reusable_tools"] = json!(retained);
         }
         let cross_boundary = reuse_boundary.filter(|_| branch.yielded);
         let authority_action = cross_boundary.map_or(operation_id, |(id, _)| id);

@@ -488,6 +488,13 @@ impl SpeculativeTree {
         self.pending_acceptance.as_ref().is_some_and(|pending| pending.reuse_source_branches.contains(branch))
     }
 
+    pub(crate) fn session_tool_sources<'a>(&'a self) -> impl Iterator<Item = (&'a str, &'a ActionFinishedFact)> {
+        self.branches.values().flat_map(|source| {
+            source.action_facts.values().filter(move |fact| Self::reusable_tool_source(source, fact))
+                .map(|fact| (source.branch_id.as_str(), fact))
+        })
+    }
+
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
         let mut targets = BTreeSet::new();

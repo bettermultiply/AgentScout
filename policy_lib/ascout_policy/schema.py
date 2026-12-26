@@ -1045,6 +1045,7 @@ class CandidateFacts:
     arguments: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_MAP)
     claimed_targets: tuple[str, ...] = ()
     sibling_reusable_tools: tuple[Mapping[str, Any], ...] = ()
+    session_reusable_tools: tuple[Mapping[str, Any], ...] = ()
 
     @classmethod
     def _from_raw(cls, raw: Any) -> CandidateFacts:
@@ -1075,6 +1076,7 @@ class CandidateFacts:
             arguments=_freeze_map(raw.get('arguments')),
             claimed_targets=tuple(raw.get('claimed_targets') or ()),
             sibling_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('sibling_reusable_tools') or ())),
+            session_reusable_tools=tuple(_freeze_map(tool) for tool in (raw.get('session_reusable_tools') or ())),
         )
 
 

@@ -324,7 +324,9 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
     # Authority observations can inform summaries but are not live tool-reuse sources.
     if premise == 'unmodified':
         records.extend((ap.ToolRecord._from_raw(item), item['branch_id'])
-                       for item in candidate.sibling_reusable_tools if item.get('branch_id'))
+                       for item in (*candidate.sibling_reusable_tools,
+                                    *(getattr(candidate, 'session_reusable_tools', ()) or ()))
+                       if item.get('branch_id'))
     sources = []
     for item, branch in records:
         source = _verification_command(item)

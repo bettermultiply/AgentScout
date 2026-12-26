@@ -226,6 +226,10 @@ function clearToolBranches(branch: string) {
     }
 }
 const reusedToolResults = new Map<string, {source?: ToolResultMessage; packed?: string; remainder?: ToolReuse; origin: object}>();
+const retainedToolResults = new Map<string, ToolResultMessage>();
+let retainedToolBytes = 0;
+const RETAINED_TOOL_LIMIT = 64;
+const RETAINED_TOOL_BYTES = 64 * 1024 * 1024;
 let nextAction = 1;
 if (!socketPath) throw Error('usage: main.ts <socket> <agent> [--model provider/model] [--thinking level]');
 let modelPattern, modelsPath;
@@ -355,6 +359,21 @@ async function stopSession(branch) {
 function publishToolResult(resultKey: string, result: ToolResultMessage) {
     const checkpoint = checkpoints.get(resultKey);
     if (checkpoint) checkpoint.result = result;
+    const encoded = JSON.stringify(result);
+    const bytes = Buffer.byteLength(encoded);
+    if (bytes <= RETAINED_TOOL_BYTES) {
+        const previous = retainedToolResults.get(resultKey);
+        if (previous) retainedToolBytes -= Buffer.byteLength(JSON.stringify(previous));
+        retainedToolResults.set(resultKey, result);
+        retainedToolBytes += bytes;
+        while (retainedToolResults.size > RETAINED_TOOL_LIMIT || retainedToolBytes > RETAINED_TOOL_BYTES) {
+            const first = retainedToolResults.keys().next().value;
+            if (first === undefined) break;
+            const old = retainedToolResults.get(first);
+            retainedToolResults.delete(first);
+            if (old) retainedToolBytes -= Buffer.byteLength(JSON.stringify(old));
+        }
+    }
     return checkpoint;
 }
 function abortContinuation(branch?: string) {
@@ -918,7 +937,9 @@ function install(session,branch) {
                     const checkpoint = checkpoints.get(key(branch, action.action_id));
                     const hasLiveCandidate = branch === authority && tool_calls.length > 0
                         && [...sessions.keys()].some(id => id !== authority && !cancelled.has(id));
-                    const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped) || hasLiveCandidate);
+                    const arbitration_waiting = Boolean((checkpoint?.model && !checkpoint.speculationSkipped)
+                        || hasLiveCandidate
+                        || (retainedToolResults.size > 0 && tool_calls.some(call => call.name === 'bash')));
                     if (arbitration_waiting) gate.block(branch, 'result_arbitration', action.action_id);
                     const evidence = {tool_calls, arbitration_waiting, ...(action.reusedModelOutput ? {reused_model_output: true} : {})};
                     void report({message:'action_finished',task_id:taskId,branch_id:branch,action_id:action.action_id,action_kind:'model_inference',status,result:{content,tool_calls,model:`${event.message.provider}/${event.message.model}`},evidence,timestamp_ms:Date.now()});
@@ -1042,7 +1063,8 @@ function appendPartialResults(parent, command?, source?) {
 function reusedToolResult(branch: string, action: string): ToolResultMessage | undefined {
     return checkpoints.get(key(branch, action))?.result
         ?? sessions.get(branch)?.messages.findLast(
-            message => message.role === 'toolResult' && message.toolCallId === action);
+            message => message.role === 'toolResult' && message.toolCallId === action)
+        ?? retainedToolResults.get(key(branch, action));
 }
 
 function prepareReusedToolResult(branch: string, parent: string, mapping: ToolReuse, commandId: string) {
