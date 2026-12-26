@@ -153,6 +153,14 @@ pub(super) enum DispositionOutput {
         results: Vec<DeliveredResultOutput>,
         #[serde(default)]
         reuse_tool_result: Option<Vec<ToolReuseOutput>>,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        thinking: Option<String>,
+        #[serde(default)]
+        candidate_guidance: Option<String>,
+        #[serde(default)]
+        authority_results: Vec<DeliveredResultOutput>,
     },
     Discard,
     Wait,
@@ -488,9 +496,17 @@ fn validate_monotonic_downgrade(local: &DispositionOutput, global: &DispositionO
         (DispositionOutput::Wait, DispositionOutput::Wait) => true,
         (DispositionOutput::Promote { .. }, DispositionOutput::Promote { .. } | DispositionOutput::Salvage { .. }) => true,
         (
-            DispositionOutput::Yield { results: lr, reuse_tool_result: lreuse },
-            DispositionOutput::Yield { results: gr, reuse_tool_result: greuse }
-            | DispositionOutput::Salvage { results: gr, reuse_tool_result: greuse, model_output: None },
+            DispositionOutput::Yield { results: lr, reuse_tool_result: lreuse, model: lm,
+                thinking: lt, candidate_guidance: lg, authority_results: la },
+            DispositionOutput::Yield { results: gr, reuse_tool_result: greuse, model: gm,
+                thinking: gt, candidate_guidance: gg, authority_results: ga },
+        ) => results_within_ceiling(gr, lr)
+            && reuses_within_ceiling(greuse.as_deref(), lreuse.as_deref().unwrap_or(&[]))
+            && (gm.is_none() || gm == lm) && (gt.is_none() || gt == lt) && (gg.is_none() || gg == lg)
+            && ga.iter().all(|result| la.contains(result)),
+        (
+            DispositionOutput::Yield { results: lr, reuse_tool_result: lreuse, .. },
+            DispositionOutput::Salvage { results: gr, reuse_tool_result: greuse, model_output: None },
         ) => results_within_ceiling(gr, lr) && reuses_within_ceiling(greuse.as_deref(), lreuse.as_deref().unwrap_or(&[])),
         (
             DispositionOutput::Salvage { results: lr, reuse_tool_result: lreuse, model_output: lmo },
@@ -514,7 +530,7 @@ fn validate_entry_against_match_and_lifecycle(
         return Err(());
     }
     let is_finished = entry.get("is_finished").and_then(Value::as_bool).ok_or(())?;
-    let yielded = entry.get("yielded").and_then(Value::as_bool).ok_or(())?;
+    let _yielded = entry.get("yielded").and_then(Value::as_bool).ok_or(())?;
     let facts = &entry["candidate"];
     let full_eligible = facts.get("full_acceptance_eligible").and_then(Value::as_bool).unwrap_or(false);
     let model_eligible = facts.get("model_output_eligible").and_then(Value::as_bool).unwrap_or(false);
@@ -531,7 +547,6 @@ fn validate_entry_against_match_and_lifecycle(
         DispositionOutput::Promote { notification } => {
             if notification.as_deref().is_some_and(|s| !nonblank_str(s))
                 || match_out.verdict != MatchVerdict::Compatible
-                || yielded
                 || !full_eligible
                 || post_writes.zip(pw_flags).is_some_and(|(pw, (complete, empty))| {
                     !complete || !pw.get("promote_eligible").map_or(empty, |v| v.as_bool() == Some(true))
@@ -543,7 +558,15 @@ fn validate_entry_against_match_and_lifecycle(
         DispositionOutput::Salvage { results, reuse_tool_result, model_output } => {
             validate_partial_against_ceiling(true, results, reuse_tool_result.as_deref(), model_output.as_ref(), model_eligible, &match_out, entry, pw_flags)?;
         }
-        DispositionOutput::Yield { results, reuse_tool_result } => {
+        DispositionOutput::Yield { results, reuse_tool_result, model, thinking, candidate_guidance, authority_results } => {
+            if model.as_deref().is_some_and(|s| !nonblank_str(s))
+                || thinking.as_deref().is_some_and(|s| !nonblank_str(s))
+                || candidate_guidance.as_deref().is_some_and(|s| !nonblank_str(s))
+                || (!authority_results.is_empty() && !validate_delivered_results(authority_results))
+                || authority_results.iter().any(|result| result.files.as_ref().is_some_and(|files| !files.is_empty()))
+            {
+                return Err(());
+            }
             validate_partial_against_ceiling(false, results, reuse_tool_result.as_deref(), None, false, &match_out, entry, pw_flags)?;
         }
     }

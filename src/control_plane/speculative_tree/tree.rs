@@ -441,6 +441,7 @@ impl SpeculativeTree {
                 usage_totals: Default::default(),
                 tool_finished_at_ms: Default::default(),
                 policy_state,
+                synced_authority_actions: Default::default(),
                 yielded_results: Default::default(),
                 yield_boundary_results: Default::default(),
                 deferred_validation: Default::default(),
@@ -624,7 +625,7 @@ impl SpeculativeTree {
         part: bool,
     ) -> io::Result<AgentCommand> {
         let branch = self.branch(branch_id)?;
-        if (branch.yielded || !self.can_promote_unclosed(branch)) && !part {
+        if !part && !self.can_promote_unclosed(branch) {
             return Err(invalid_input("Branch cannot be promoted"));
         }
         let parent_branch_id = self
@@ -632,10 +633,12 @@ impl SpeculativeTree {
             .ok_or_else(|| invalid_input("missing acceptance parent"))?
             .to_owned();
         let generation = branch.generation;
+        let replace = !part && (branch.yielded || branch.reattached);
         let command_id = self.register(branch_id, CommandOperation::Promote, None, generation)?;
         Ok(AgentCommand::Promote {
             branch_id: branch_id.to_string(),
             parent_branch_id,
+            replace,
             notification,
             execution_access: None,
             part,

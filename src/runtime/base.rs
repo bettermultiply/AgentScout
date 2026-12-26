@@ -9,6 +9,10 @@ use super::backend::{
     CancelHandle,
 };
 use super::backend_registry::{BackendInterface, BackendRegistry};
+
+#[cfg(test)]
+#[path = "base_replacement_tests.rs"]
+mod replacement_tests;
 use super::coordination::{ActionAdmission, Control, ControlAdmission, Coordination};
 use super::launch_plan::LaunchFragment;
 use super::lifecycle::{Lifecycle, OperationGuard};
@@ -511,6 +515,7 @@ impl BaseRuntime {
         source: &'a str,
         full: bool,
         part: Option<&crate::protocol::contract::PartSelection>,
+        replace: bool,
         target_suspended: bool,
     ) -> Result<(&'a str, FilesystemResult), BackendError> {
         use crate::protocol::contract::{Acceptance, PartSelection};
@@ -526,6 +531,12 @@ impl BaseRuntime {
             && !PartSelection::valid_results(results)
         {
             return Err(BackendError::new("invalid part result dependencies"));
+        }
+        if replace {
+            if !full || part.is_some() || !target_suspended || source == target.environment_id {
+                return Err(BackendError::new("replacement requires a distinct, suspended target and full acceptance"));
+            }
+            self.ensure_materialized(source)?;
         }
         let notification_only = part.filter(|selection| !full && selection.is_notification_only());
         let environments = std::iter::once(target.environment_id.as_str())
@@ -550,6 +561,16 @@ impl BaseRuntime {
             }
         } else {
             self.ensure_available(target)?;
+        }
+        if replace {
+            if !self.eec.can_replace(&target.environment_id) {
+                return Err(BackendError::new("replacement target has published or uncertain external effects"));
+            }
+            if self.participants_for(&target.environment_id) != self.participants_for(source) {
+                return Err(BackendError::new("replacement requires matching Backend participants"));
+            }
+            self.promote(&source_context)?;
+            return Ok((source, full_receipt()));
         }
         if self.is_lazy(source) {
             let results_only = part.filter(|selection| selection.results_only());

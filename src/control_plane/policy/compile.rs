@@ -1733,25 +1733,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn coding_policy_does_not_bind_declarative_effects_to_model_explore() {
+    fn coding_policy_binds_each_rule_to_its_own_effect_function() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/policy/coding/policy.yaml");
         let policy = PolicyEngine::default().compile(&path).unwrap();
-        for name in ["baseline_verification", "test_ahead", "bash_verification"] {
+        for (name, function) in [
+            ("baseline_verification", "baseline_effect"),
+            ("test_ahead", "test_ahead_effect"),
+            ("bash_verification", "verification_effect"),
+            ("model_explore", "model_explore_effect"),
+        ] {
             let rule = policy.rules.iter().find(|rule| rule.name == name).unwrap();
-            let (options, custom) = rule.effect();
-            assert!(!custom, "{name} unexpectedly bound to Python");
-            assert_eq!(options.default, Some(EffectMode::Allow));
-            if name == "baseline_verification" {
-                assert_eq!(options.tools, BTreeMap::from([
-                    ("edit".into(), EffectMode::Deny),
-                    ("write".into(), EffectMode::Deny),
-                ]));
-            }
+            let python = rule.decisions[&Decision::Effect].python().unwrap();
+            assert_eq!(python.file, "decisions.py");
+            assert_eq!(python.function, function);
         }
-        let model_explore = policy.rules.iter().find(|rule| rule.name == "model_explore").unwrap();
-        let python = model_explore.decisions[&Decision::Effect].python().unwrap();
-        assert_eq!(python.file, "decisions.py");
-        assert_eq!(python.function, "model_explore_effect");
     }
 
     #[test]

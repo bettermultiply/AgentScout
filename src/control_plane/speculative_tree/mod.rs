@@ -34,7 +34,7 @@ use crate::control_plane::policy::{Launch, LaunchMode};
 use acceptance::{AcceptanceStage, PendingAcceptance};
 pub use acceptance::{
     AcceptanceKind, AcceptanceRequest, BranchDispositionOutcome, DispositionIntent, MatchOutcome,
-    NotifiedResult, PartialDisposition, PostPromoteFollowup, ToolReuse, ValidationOutcome,
+    NotifiedResult, PartialDisposition, PostPromoteFollowup, ToolReuse, ValidationOutcome, YieldOptions,
     ValidationVerdict,
 };
 
@@ -365,6 +365,8 @@ pub struct BranchRecord {
     #[serde(skip)]
     pub(crate) policy_state: serde_json::Map<String, Value>,
     #[serde(skip)]
+    #[serde(default)]
+    pub(super) synced_authority_actions: BTreeSet<(String, String)>,
     pub(crate) yielded_results: Vec<Value>,
     #[serde(skip)]
     pub(crate) yield_boundary_results: Option<BTreeSet<String>>,
