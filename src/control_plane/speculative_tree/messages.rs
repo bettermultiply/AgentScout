@@ -491,6 +491,8 @@ impl SpeculativeTree {
             .then(|| fact.task_end_summary(branch.active_actions.get(&action_id)));
         branch.action_facts.insert(action_id.clone(), fact);
         let active = branch.active_actions.contains_key(&action_id);
+        self.update_session_tool_cache(&branch_id, &action_id);
+        self.invalidate_session_tool_cache(&branch_id, &action_id);
         let arbitration_waiting = evidence.as_ref().and_then(|value| value["arbitration_waiting"].as_bool()) == Some(true);
         if let Some(summary) = authority_summary {
             let trace = self.task_end_trace.as_mut().unwrap();

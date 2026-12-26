@@ -484,16 +484,53 @@ impl SpeculativeTree {
         })
     }
 
+    pub(crate) fn update_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
+        let Some(branch) = self.branches.get(branch_id) else { return };
+        let Some(fact) = branch.action_facts.get(action_id) else { return };
+        if fact.action_kind != ActionKind::ToolExecution
+            || !matches!(fact.status, ActionStatus::Succeeded | ActionStatus::Failed)
+            || !matches!(branch.role, BranchRole::Authority | BranchRole::Candidate)
+        { return; }
+        let Some(result) = fact.result.as_ref() else { return };
+        let Some(read) = branch.progress.action_read_entries().into_iter().find(|entry| entry.action_id == action_id) else { return };
+        if read.truncated { return; }
+        let writes = branch.progress.action_write_entries().into_iter()
+            .find(|entry| entry.action_id == action_id);
+        if writes.as_ref().is_some_and(|write| write.truncated || !write.paths.is_empty()) { return; }
+        let (output_text, truncated) = crate::control_plane::extract_output_text_with_truncated(
+            result.get("content").unwrap_or(&result["payload"]));
+        if truncated { return; }
+        let read_paths = read.paths;
+        let read_dirs = read.dir_listings;
+        let entry = SessionReusableTool {
+            branch_id: branch_id.to_owned(), action_id: action_id.to_owned(),
+            tool_name: result["tool_name"].as_str().unwrap_or_default().to_owned(),
+            arguments: result["arguments"].clone(),
+            exit_code: crate::control_plane::action_exit_code(result).unwrap_or_default() as i32,
+            is_error: result["is_error"].as_bool().unwrap_or(fact.status == ActionStatus::Failed),
+            output_text, truncated, action_reads: fact.evidence.as_ref()
+                .and_then(|e| e.get("action_reads")).cloned().unwrap_or(Value::Null),
+            read_paths, read_dirs,
+        };
+        self.session_reusable_tools.retain(|old| !(old.branch_id == entry.branch_id && old.action_id == entry.action_id));
+        if self.session_reusable_tools.len() == 64 { self.session_reusable_tools.pop_front(); }
+        self.session_reusable_tools.push_back(entry);
+    }
+
+    pub(crate) fn invalidate_session_tool_cache(&mut self, branch_id: &str, action_id: &str) {
+        let Some(branch) = self.branches.get(branch_id) else { return };
+        if self.authority_branch_id.as_deref() != Some(branch_id) { return; }
+        let Some(writes) = branch.progress.action_write_entries().into_iter()
+            .find(|entry| entry.action_id == action_id) else { return };
+        let write_paths = writes.paths;
+        let truncated = writes.truncated;
+        self.session_reusable_tools.retain(|tool| !tool.conflicts_with(&write_paths, truncated));
+    }
+
     pub(super) fn tool_source_pinned(&self, branch: &str) -> bool {
         self.pending_acceptance.as_ref().is_some_and(|pending| pending.reuse_source_branches.contains(branch))
     }
 
-    pub(crate) fn session_tool_sources<'a>(&'a self) -> impl Iterator<Item = (&'a str, &'a ActionFinishedFact)> {
-        self.branches.values().flat_map(|source| {
-            source.action_facts.values().filter(move |fact| Self::reusable_tool_source(source, fact))
-                .map(|fact| (source.branch_id.as_str(), fact))
-        })
-    }
 
     pub(crate) fn valid_tool_reuse(&self, candidate: &BranchRecord, mappings: &[ToolReuse]) -> bool {
         let Some((model_action_id, calls)) = self.tool_reuse_boundary(candidate) else { return false };
@@ -506,10 +543,9 @@ impl SpeculativeTree {
                 && self.tool_reuse_target_available(model_action_id, &mapping.target_action_id)
                 && mapping.valid_sources(&candidate.branch_id)
                 && mapping.source_ids(&candidate.branch_id).all(|(branch, action)| {
-                    self.branches.get(branch).is_some_and(|source| {
+                    let pooled = self.session_reusable_tools.iter().any(|tool| tool.branch_id == branch && tool.action_id == *action);
+                    pooled || self.branches.get(branch).is_some_and(|source| {
                         (branch == candidate.branch_id || self.ready_tool_sibling(candidate, source)
-                            || self.session_tool_sources().any(|(source_branch, fact)|
-                                source_branch == branch && fact.action_id == *action)
                             || (source.status.is_discarded()
                                 && !matches!(source.execution_state.agent, AgentExecutionState::Released | AgentExecutionState::Failed)
                                 && self.pending_acceptance.as_ref().is_some_and(|pending| {
