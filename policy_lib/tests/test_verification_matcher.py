@@ -37,7 +37,13 @@ class CompoundReplayTests(unittest.TestCase):
                     self.assertEqual((replay.returncode, replay.stdout, replay.stderr),
                                      (0, 'FAILED tests/test_sample.py::test_x\n', ''))
                     for unsafe in ("sed -i 's/x/y/'", 'sed -f script.sed', "sed 's/x/y/w /tmp/out'", "sed 's/x/y/e'"):
-                        self.assertIsNone(DEFAULT_REGISTRY.match(source, command.replace("sed 's/ - .*//'", unsafe), directory))
+                        unsafe_command = command.replace("sed 's/ - .*//'", unsafe)
+                        if ';' in command:
+                            plan = DEFAULT_REGISTRY.match(source, unsafe_command, directory)
+                            # The later command is not replayed or classified as a stream filter.
+                            self.assertTrue(plan.command.endswith(unsafe_command[unsafe_command.index(';'):]))
+                        else:
+                            self.assertIsNone(DEFAULT_REGISTRY.match(source, unsafe_command, directory))
 
     def test_compound_projects_each_segments_compact_sources(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -178,7 +184,6 @@ class CompoundReplayTests(unittest.TestCase):
         source = CachedRun('python -m pytest tests/test_sample.py', OUTPUT, 0)
         commands = (
             'cd /tmp/project\npython -m pytest tests/test_sample.py -q 2>&1 | tail -2',
-            'python -c "print(\'a\\n b\')" && python -m pytest tests/test_sample.py -q 2>&1 | tail -2',
             'python -m pytest tests/test_sample.py -q 2>&1 > /tmp/pt.log; echo "exit=$?" > /tmp/pt.status; cat /tmp/pt.status; tail -3 /tmp/pt.log',
             'python -m pytest tests/test_sample.py -q 2>&1 | tail -1 > /tmp/broad.txt; cat /tmp/broad.txt',
         )
@@ -195,10 +200,36 @@ class CompoundReplayTests(unittest.TestCase):
 
         source = CachedRun(COMMAND, OUTPUT, 0)
         check = f'{COMMAND} 2>&1 | tail -1'
-        for suffix in ('git stash && git stash pop', 'git checkout main', 'cd other && git diff',
-                       'touch report', 'git diff >> report'):
-            with self.subTest(suffix=suffix):
-                self.assertIsNone(DEFAULT_REGISTRY.match(source, f'{check}; {suffix}', WORKSPACE))
+        self.assertIsNone(DEFAULT_REGISTRY.match(source, f'{check}; git diff >> report', WORKSPACE))
+
+    def test_compound_reuses_only_before_first_unknown_segment(self):
+        target = 'python -m pytest xarray/tests/test_merge.py -q 2>&1 | tail -3'
+        source = CachedRun(target.split(' 2>&1')[0], OUTPUT, 0)
+        probe = f'{shlex.quote(sys.executable)} -c "\nimport sys\nprint(\'probe ran\')\nsys.exit(3)\n"'
+        with tempfile.TemporaryDirectory() as workspace:
+            command = f'{target}; {probe}'
+            plan = DEFAULT_REGISTRY.match(source, command, workspace, require_unmodified_prefix=True)
+            self.assertIsNotNone(plan)
+            self.assertTrue(plan.command.endswith('; ' + probe))
+            replay = subprocess.run(['bash', '-c', plan.command], cwd=workspace, input=source.output_text,
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(replay.returncode, 3)
+            self.assertEqual(replay.stdout, OUTPUT + 'probe ran\n')
+            failed = CachedRun(source.command, '1 failed in 0.01s\n', 1)
+            guarded = DEFAULT_REGISTRY.match(failed, f'{target} && {probe}', workspace)
+            self.assertIsNotNone(guarded)
+            replay = subprocess.run(['bash', '-o', 'pipefail', '-c', guarded.command], cwd=workspace,
+                                    input=failed.output_text, capture_output=True, text=True, timeout=10)
+            self.assertEqual((replay.returncode, replay.stdout), (1, failed.output_text))
+            for opaque in (probe, 'git stash push -q', 'touch report', 'echo "$(touch report)"'):
+                with self.subTest(opaque=opaque):
+                    self.assertIsNone(DEFAULT_REGISTRY.match(source, f'{opaque}; {target}', workspace))
+                    self.assertIsNone(DEFAULT_REGISTRY.match(source, f'{opaque} && {target}', workspace))
+            self.assertIsNone(DEFAULT_REGISTRY.match(source, f'git stash -q && {target}; git stash pop -q', workspace))
+            after = f'{probe}; {target}'
+            plan = DEFAULT_REGISTRY.match(source, f'{target}; {after}', workspace)
+            self.assertIsNotNone(plan)
+            self.assertTrue(plan.command.endswith('; ' + after))
 
 
 def test_non_verbose_exact_run_is_reusable():

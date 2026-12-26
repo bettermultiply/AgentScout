@@ -443,7 +443,7 @@ def _registry_match(candidate, actions, calls, claimed, premise, workspace):
             continue
         runs, refs = zip(*selected)
         plan = DEFAULT_REGISTRY.match(runs, command, workspace,
-                                      before_stash_only=not is_non_mutating_verification(command))
+                                      require_unmodified_prefix=not is_non_mutating_verification(command))
         if plan is None or plan.category == 'legacy exact' or not plan.used_indices:
             continue
         refs = tuple(refs[i] for i in plan.used_indices)

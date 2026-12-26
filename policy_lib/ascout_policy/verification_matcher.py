@@ -65,35 +65,20 @@ class AdapterRegistry:
         return next((result for a in self.adapters if (result := a.prepare(command, workspace))), None)
 
     def match(self, cached: CachedRun | Sequence[CachedRun], command: str, workspace: str,
-              *, before_stash_only: bool = False) -> ReplayPlan | None:
+              *, require_unmodified_prefix: bool = False) -> ReplayPlan | None:
         runs = _sources(cached)
         if not any(_usable(run) for run in runs):
             return None
         if _unsafe_redirect(command, workspace):
             return None
-        authority = _stash(command, workspace)
-        if authority:
-            if before_stash_only:
-                return None
-            command = authority[0] + authority[2]
-        elif (compound := _split_compound(command, workspace)) is not None:
+        if (compound := _split_compound(command, workspace)) is not None:
             prefix, segments = compound
-            stash_at = next((index for index, (segment, _) in enumerate(segments)
-                             if re.match(r'\s*git[ \t]+stash(?:[ \t]+push(?=[ \t]|$)|(?=[ \t]*(?:-|$)))',
-                                         segment)), len(segments))
-            active = segments[:stash_at]
-            after_stash = segments[stash_at + 1:]
-            from .verification import is_non_mutating_verification
-            if not active:
-                return None
-            if before_stash_only:
-                preamble = prefix + ''.join(segment + sep for segment, sep in active[:-1]) + active[-1][0]
-                if stash_at == len(segments) or not is_non_mutating_verification(preamble):
-                    return None
-            if (not _readonly_segments(active)
-                    or (stash_at < len(segments) - 1
-                        and not any(is_non_mutating_verification(segment.strip())
-                                    for segment, _ in after_stash))):
+            # The original workspace is only proven for the prefix. Never
+            # inspect the suffix for donors, and keep its shell separators intact.
+            boundary = next((index for index, (segment, _) in enumerate(segments)
+                             if not _readonly_segment(segment)), len(segments))
+            active = segments[:boundary]
+            if not active or (require_unmodified_prefix and boundary == len(segments)):
                 return None
             plans = [self.match(cached, prefix + segment, workspace) for segment, _ in active]
             matched = [plan for plan in plans if plan and plan.category != 'legacy exact']
@@ -120,18 +105,18 @@ class AdapterRegistry:
                                 f'if isinstance(rows,list) and len(rows)=={len(used)}: '
                                 f'print(json.dumps({{"sources":[rows[i] for i in {positions!r}]}}))'))
                             segment = '{ ' + segment + '; } < <(' + project + ' < "$_ascout_input")'
+                if multiple and index == boundary - 1:
+                    segment += ' )'
                 parts.append(segment + separator)
             replay = ''.join(parts)
             if multiple:
                 replay = ('( _ascout_input=$(mktemp) || exit $?; '
                           'trap \'rm -f -- "$_ascout_input"\' EXIT; '
-                          'cat > "$_ascout_input" || exit $?; ' + replay + ' )')
+                          'cat > "$_ascout_input" || exit $?; ' + replay)
             return ReplayPlan(prefix + replay, 'compound', tuple(unit for plan in matched for unit in plan.units),
                               any(plan.needs_collection for plan in matched), used)
-        elif before_stash_only:
+        elif require_unmodified_prefix:
             return None
-        runs = tuple(replace(run, command=stash[0] + stash[2]) if (stash := _stash(run.command, workspace)) else run
-                     for run in runs)
         fingerprints = tuple(_fingerprint(run) if _usable(run) else None for run in runs)
         source_arg = runs[0] if isinstance(cached, CachedRun) else runs
         plan = next((result for adapter in self.adapters
@@ -159,10 +144,6 @@ class AdapterRegistry:
                                               ((fingerprints[index],), (0,), shell.argv)),
                                       'legacy exact', (), False, (index,))
                     break
-        if plan and authority:
-            if not plan.command.startswith(authority[0]):
-                return None
-            plan = replace(plan, command=_restore_stash(authority, plan.command[len(authority[0]):]))
         return plan
 
 
@@ -238,7 +219,7 @@ def _copy_replay(config):
 # A deliberately restricted shell grammar. Keep the exact authority suffix;
 # never reconstruct it from shlex (which loses quoting around operators).
 # Consume each unquoted character once: nesting two + quantifiers here
-# exponentially backtracks when a long cd prefix is followed by a non-stash command.
+# exponentially backtracks when a long cd prefix precedes an unrecognized segment.
 _WORD = r"(?:[\w./:@%+,=~-]|'[^'\n]*'|\"[^\"$`\\\n]*\")+"
 _TOKEN = re.compile(rf"2>&1|>>?|&&|;|\||\$\?|{_WORD}")
 _READONLY = {'grep', 'tail', 'head', 'sed'}
@@ -319,44 +300,24 @@ def _split_compound(command, workspace):
     return prefix, segments
 
 
-def _readonly_segments(segments):
+def _readonly_segment(segment):
     from .info_match import is_readonly_action
-    from .verification import is_non_mutating_verification
+    from .shell_split import split_pipeline_stages
+    from .verification import _readonly_pipe_stage, _stage_words, is_non_mutating_verification
 
-    for segment, _ in segments:
-        segment = segment.strip()
-        safe_segment, _ = _temporary_redirect(segment)
-        if is_non_mutating_verification(safe_segment):
-            continue
-        # A read-only observation may itself feed a stream-only filter.
-        from .shell_split import split_pipeline_stages
-        tokens = [word for word, _ in _words(safe_segment.strip())]
-        stages = split_pipeline_stages(safe_segment) if '|' in tokens else ()
-        if len(stages) > 1 and is_readonly_action('bash', {'command': stages[0]}):
-            from .verification import _readonly_pipe_stage, _stage_words
-            if all((words := _stage_words(stage)) and _readonly_pipe_stage(words[0], words[1:])
-                   for stage in stages[1:]):
-                continue
-        if not tokens:
-            stripped = safe_segment.strip()
-            if stripped.startswith('echo ') or stripped.startswith('python -c '):
-                continue
-            return False
-        if tokens and ('pytest' in tokens or tokens[0] == 'pytest'):
-            continue
-        if tokens and tokens[0] in {'cat', 'grep', 'tail', 'head', 'wc', 'cut', 'sort', 'tr'} and all(
-                token.startswith('-') or token.startswith('/') or token in {'--'}
-                for token in tokens[1:]):
-            continue
-        if tokens[0] in {'cat', 'tail', 'head'} and all(
-                token.startswith('-') or token.startswith('/tmp/') or token.startswith('/var/tmp/')
-                for token in tokens[1:]):
-            continue
-        if (tokens[0] == 'echo' and not any(word == '|' for word in tokens)
-                or is_readonly_action('bash', {'command': segment})):
-            continue
-        return False
-    return True
+    segment = segment.strip()
+    safe_segment, _ = _temporary_redirect(segment)
+    if is_non_mutating_verification(safe_segment) or is_readonly_action('bash', {'command': segment}):
+        return True
+    tokens = [word for word, _ in _words(safe_segment)]
+    stages = split_pipeline_stages(safe_segment) if '|' in tokens else ()
+    if len(stages) > 1 and is_readonly_action('bash', {'command': stages[0]}):
+        return all((words := _stage_words(stage)) and _readonly_pipe_stage(words[0], words[1:])
+                   for stage in stages[1:])
+    if tokens[:1] == ['echo'] and not any(token in {'>', '>>', '2>&1', '|', '&&', ';'} for token in tokens):
+        return True
+    return bool(re.fullmatch(r'echo[ \t]+(?:[\w.:-]+\s*)?=?\$\?|echo[ \t]+"[\w .:=/-]*\$\?[\w .:=/-]*"',
+                             safe_segment))
 
 
 @dataclass(frozen=True)
@@ -648,11 +609,9 @@ class PytestAdapter:
             return False
         if (compound := _split_compound(command, workspace)) is not None:
             prefix, segments = compound
-            if not _readonly_segments(segments):
-                return False
-            # Compound commands may put verification after setup, status output,
-            # or a stash boundary. Match the verification segment in context.
             for segment, _ in segments:
+                if not _readonly_segment(segment):
+                    break
                 b = _parse(prefix + segment, workspace)
                 if b is not None and '>' not in b.suffix.replace('2>&1', '') and _pytest_overlap(a, b):
                     return True
@@ -718,32 +677,6 @@ def _merge_units(groups):
             if (previous.status, previous.detail) != (unit.status, unit.detail):
                 conflicts.add(unit.nodeid)
     return {node: unit for node, unit in units.items() if node not in conflicts}
-
-
-def _stash(command, workspace):
-    # Only recognize a complete push/check/pop envelope, never a lone git mutation.
-    match = re.fullmatch(
-        rf'\s*(cd[ \t]+{_WORD}[ \t]*&&[ \t]*)?'
-        r'(git stash(?: push)?(?:[ \t]+(?:-q|--quiet|-u|--include-untracked))*)[ \t]*&&[ \t]*'
-        r'(.+?)[ \t]*(;|&&)[ \t]*(git stash pop(?:[ \t]+(?:-q|--quiet|--index))*)[ \t]*', command)
-    if match:
-        prefix, push, inner, separator, pop = match.groups()
-        if not prefix or _shell(prefix + 'true', workspace):
-            return prefix or '', push, inner, separator, pop
-    return None
-
-
-def _restore_stash(stash, command):
-    prefix, push, _, separator, pop = stash
-    return (prefix + "( _ascout_before=$(git rev-parse -q --verify refs/stash); "
-            f"{push} || exit $?; "
-            "_ascout_after=$(git rev-parse -q --verify refs/stash); "
-            f"( {command} ); _ascout_status=$?; _ascout_restore=0; "
-            "if [ \"$_ascout_before\" != \"$_ascout_after\" ]; then "
-            f"[ \"$(git rev-parse -q --verify refs/stash)\" = \"$_ascout_after\" ] && {pop}; "
-            "_ascout_restore=$?; fi; "
-            "[ \"$_ascout_restore\" -eq 0 ] || exit \"$_ascout_restore\"; "
-            + ('exit "$_ascout_status" )' if separator == '&&' else 'exit 0 )'))
 
 
 @lru_cache(maxsize=1024)

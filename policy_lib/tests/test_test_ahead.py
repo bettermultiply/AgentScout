@@ -794,14 +794,14 @@ class TestAheadSalvageTest(unittest.TestCase):
         )
         self.assertIs(match.details.get('verification_running'), True)
         self.assertEqual(match.details.get('target_action_id'), 'target')
-        for call in (pipe_call, bash('ls tests && ' + command)):
+        for call in (pipe_call, bash('ls tests && ' + command), bash(command + ' && touch report')):
             with self.subTest(call=call):
                 self.assertEqual(self.disposition([call], action=None, finished=False, eligible=True,
                                                   active_tools=running, candidate_calls=running), ap.Wait())
 
         self.assertEqual(self.disposition([bash(command + ' && ls tests')], action=None, finished=False,
                                           active_tools=running, candidate_calls=running), ap.Wait())
-        for call in (bash(command + ' && touch report'),
+        for call in (bash('touch report && ' + command),
                      bash('python -m pytest tests/test_other.py -q 2>&1 | tail -3')):
             with self.subTest(call=call):
                 self.assertEqual(self.disposition([call], action=None, finished=False,
@@ -918,6 +918,20 @@ class TestAheadIntegrationRegression(unittest.TestCase):
                 if command != check:
                     self.assertIn(lint, reuse.arguments['command'])
                     self.assertTrue(reuse.arguments['command'].endswith('echo "--- diff ---"; git diff'))
+
+    def test_registry_replays_pytest_before_opaque_probe_only(self):
+        check = 'python -m pytest xarray/tests/test_merge.py -q'
+        probe = 'python -c "\nprint(\'probe; still verbatim\')\n"'
+        source = result(command=check, action_id='source', output='. [100%]\n1 passed in 0.01s\n')
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        pipe = f'{check} 2>&1 | tail -3'
+        match = policy._registry_match(candidate, [source], [bash(f'{pipe}; {probe}')], set(), 'unmodified', '/ws')
+        self.assertIsNotNone(match)
+        reuse, = match.reusable_tools
+        self.assertEqual(reuse.source_action_id, 'source')
+        self.assertTrue(reuse.arguments['command'].endswith('; ' + probe))
+        self.assertIsNone(policy._registry_match(candidate, [source], [bash(f'{probe}; {pipe}')],
+                                                 set(), 'unmodified', '/ws'))
 
     def test_registry_deduplicates_local_sibling_and_session_source_identities(self):
         fast = 'python -m pytest tests/test_cache.py -v'
