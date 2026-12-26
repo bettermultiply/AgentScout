@@ -1,0 +1,90 @@
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
+
+
+WORKSPACE = "/tmp/project"
+COMMAND = "pytest tests/test_sample.py"
+OUTPUT = "============================== 1 passed in 0.01s ===============================\n"
+
+
+def test_non_verbose_exact_run_is_reusable():
+    plan = DEFAULT_REGISTRY.match(CachedRun(COMMAND, OUTPUT, 0), COMMAND, WORKSPACE)
+    assert plan is not None
+    assert plan.category == "exact"
+
+
+def test_extra_unrelated_source_does_not_reduce_exact_match():
+    source = CachedRun(COMMAND, OUTPUT, 0)
+    single = DEFAULT_REGISTRY.match(source, COMMAND, WORKSPACE)
+    combined = DEFAULT_REGISTRY.match((CachedRun("unrelated-check", "bad", 2), source), COMMAND, WORKSPACE)
+    assert single is not None
+    assert combined is not None
+    assert combined.category == single.category == "exact"
+
+
+def test_truncated_source_is_filtered_before_matching():
+    source = CachedRun(COMMAND, OUTPUT, 0)
+    plan = DEFAULT_REGISTRY.match((CachedRun(COMMAND, OUTPUT, 0, truncated=True), source), COMMAND, WORKSPACE)
+    assert plan is not None
+    assert plan.category == "exact"
+
+
+def test_multi_source_keeps_latest_when_output_timing_differs():
+    first = CachedRun(COMMAND, OUTPUT.replace("0.01s", "0.02s"), 0)
+    second = CachedRun(COMMAND, OUTPUT, 0)
+    assert DEFAULT_REGISTRY.match((first, second), COMMAND, WORKSPACE) is not None
+
+
+def test_harmless_pytest_options_are_ignored_for_matching():
+    source = CachedRun(
+        "pytest tests/test_sample.py -q -p no:warnings --capture=sys --tb=short -W ignore -ra",
+        OUTPUT,
+        0,
+    )
+    authority = "pytest tests/test_sample.py -q -p no:cacheprovider -s --capture=fd --tb=long --disable-warnings"
+    assert DEFAULT_REGISTRY.match(source, authority, WORKSPACE) is not None
+
+
+def test_multi_source_combines_disjoint_test_files():
+    def output(name):
+        return (
+            "rootdir: /tmp/project\n"
+            f"tests/{name}.py::test_{name} PASSED\n"
+            "============================== 1 passed in 0.01s ===============================\n"
+        )
+
+    source_a = CachedRun("pytest tests/a.py -v", output("a"), 0)
+    source_b = CachedRun("pytest tests/b.py -v", output("b"), 0)
+    plan = DEFAULT_REGISTRY.match(
+        (source_a, source_b), "pytest tests/a.py tests/b.py -v", WORKSPACE
+    )
+    assert plan is not None
+    assert len(plan.units) == 2
+
+
+def test_unknown_pytest_option_remains_rejected():
+    source = CachedRun("pytest tests/test_sample.py --do-not-reuse", OUTPUT, 0)
+    assert DEFAULT_REGISTRY.match(source, COMMAND, WORKSPACE) is None
+
+
+class VerificationMatcherTest(unittest.TestCase):
+    def test_multi_source_combines_disjoint_test_files(self):
+        def output(name):
+            return (
+                "rootdir: /tmp/project\n"
+                f"tests/{name}.py::test_{name} PASSED\n"
+                "============================== 1 passed in 0.01s ===============================\n"
+            )
+
+        source_a = CachedRun("pytest tests/a.py -v", output("a"), 0)
+        source_b = CachedRun("pytest tests/b.py -v", output("b"), 0)
+        plan = DEFAULT_REGISTRY.match(
+            (source_a, source_b), "pytest tests/a.py tests/b.py -v", WORKSPACE
+        )
+        self.assertIsNotNone(plan)
+        self.assertEqual(len(plan.units), 2)
