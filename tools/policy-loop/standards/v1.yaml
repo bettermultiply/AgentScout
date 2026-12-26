@@ -1,0 +1,41 @@
+version: 1.2
+matrix:
+  - pylint-dev__pylint-6386
+  - django__django-13195
+  - psf__requests-1142
+  - astropy__astropy-14995
+  - pydata__xarray-4629
+  - sphinx-doc__sphinx-8593
+offline:
+  max_added_errors: 0
+  max_incomplete: 0
+  advisory:
+    max_notification_growth: 0.10
+    max_candidate_growth: 0.20
+    max_notification_batch_chars: 16000
+  # Counts, rates, coverage and noise are evidence, not absolute hit floors.
+  require_absolute_hits_not_to_drop: false
+live:
+  baseline_policy: serial-baseline
+  tier_a:
+    target_and_guard_workloads: true
+    inspect_first_pass: true
+    decisions: [continue, early_stop]
+  tier_b:
+    min_pass_rate_delta: 0
+    min_matrix_speedup: 1.20
+    min_workload_speedup: 0.95
+    max_mean_cost_growth: 0.25
+    require_clean_patch_debt: true
+    require_improvement_over_main: true
+  general_refactor_requires_live_tier: [A, B]
+patch_debt:
+  max_open_patches: 5
+  max_consecutive_same_module: 3
+  require_clean_for_pr: true
+outer_review:
+  cycle_rounds: [3, 5]
+  same_direction_offline_failures: 2
+  live_rounds_without_gain: 2
+  consecutive_incomplete_checks: 2
+  revise_standard_on: [false_negative, false_positive, repeated_incomplete]

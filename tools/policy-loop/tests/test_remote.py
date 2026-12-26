@@ -1,0 +1,386 @@
+import argparse
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'scripts'))
+import remote_runner as remote
+from run_live import prepare_workspace
+
+
+class RemoteRunnerTest(unittest.TestCase):
+    def test_live_workspace_preserves_ancestor_history_and_tags_without_remotes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source = root/'source'
+            workspace = root/'workspace'
+            source.mkdir()
+
+            def git(repo, *args):
+                return subprocess.check_output(['git', '-C', str(repo), *args], text=True).strip()
+
+            git(source, 'init', '--quiet', '--template=')
+            git(source, 'config', 'user.name', 'Test')
+            git(source, 'config', 'user.email', 'test@example.invalid')
+            (source/'.gitignore').write_text('generated\n')
+            git(source, 'add', '.gitignore')
+            git(source, 'commit', '--quiet', '-m', 'ancestor')
+            git(source, 'tag', '-a', 'historical', '-m', 'historical')
+            git(source, 'commit', '--quiet', '--allow-empty', '-m', 'base')
+            base = git(source, 'rev-parse', 'HEAD')
+            git(source, 'remote', 'add', 'origin', source.as_uri())
+            (source/'generated').write_text('fixture')
+            (source/'untracked').touch()
+            (source/'.gitignore').write_text('dirty checkout')
+
+            prepare_workspace(source, workspace, dict(base_commit=base, test_generated_files=['generated']))
+
+            self.assertEqual(git(workspace, 'rev-parse', 'HEAD'), base)
+            self.assertEqual(git(workspace, 'rev-list', '--count', 'HEAD'), '2')
+            git(workspace, 'merge-base', '--is-ancestor', 'historical', 'HEAD')
+            self.assertEqual(git(workspace, 'remote'), '')
+            self.assertEqual(git(workspace, 'status', '--porcelain'), '')
+            self.assertEqual((workspace/'generated').read_text(), 'fixture')
+            self.assertEqual(git(source, 'remote'), 'origin')
+
+    def test_snapshot_excludes_worktree_git_file_and_generated_dirs(self):
+        patterns = (remote.corpus.ROOT/'.overstandignore').read_text().splitlines()
+        self.assertIn('.git', patterns)  # In a linked worktree .git is a file, not a directory.
+        self.assertTrue({'target/', '/tools/policy-loop/.state/', 'node_modules/', '/webui/dist/',
+                         '__pycache__/', '.pytest_cache/'} <= set(patterns))
+
+    def test_nested_guest_command_preserves_shell_quoting_and_stdin(self):
+        with tempfile.TemporaryDirectory() as temp:
+            shim = Path(temp)/'ssh'
+            shim.write_text('#!/bin/sh\nexec /bin/sh -c "$1"\n')
+            shim.chmod(0o700)
+            outer = remote.script([], remote.script([str(shim)], 'cat; printf "%s" "a\'b"'))
+            proc = subprocess.run(['/bin/sh', '-c', outer], input=b'payload\n', capture_output=True, check=True)
+            self.assertEqual(proc.stdout, b"payload\na'b")
+            self.assertNotIn('payload', outer)
+
+    def test_tmpfs_mount_and_swap_gate_fail_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name, body in [('findmnt', 'test "$*" = "-n -o FSTYPE --mountpoint /run" || exit 1; '
+                                           'printf "%s" "$MOCK_FS"'),
+                               ('swapon', '[ "$MOCK_SWAP" != unavailable ] || exit 1; '
+                                          'printf "%s" "$MOCK_SWAP"')]:
+                shim = root/name
+                shim.write_text('#!/bin/sh\n'+body+'\n')
+                shim.chmod(0o700)
+            for fs, swap, allowed in [('ext4', '', False), ('', '', False), ('tmpfs', 'disk', False),
+                                      ('tmpfs', 'unavailable', False), ('tmpfs', '', True)]:
+                with self.subTest(fs=fs, swap=swap):
+                    proc = subprocess.run(['/bin/bash', '-ec', remote.TMPFS_GUARD+'\necho received'],
+                                          env=dict(os.environ, PATH=temp, MOCK_FS=fs, MOCK_SWAP=swap),
+                                          capture_output=True)
+                    self.assertEqual(proc.returncode == 0, allowed)
+                    self.assertEqual(proc.stdout, b'received\n' if allowed else b'')
+
+    def test_pi_files_exclude_host_settings(self):
+        self.assertEqual(remote.PI_FILES, ('auth.json', 'models.json'))
+
+    def test_live_mounts_private_writable_tmpfs_before_writing_pi_files(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            credentials = folder/'credentials'
+            credentials.mkdir()
+            supplied = {'auth.json': '{}', 'models.json': '{"providers":{}}'}
+            remote.corpus.dump(folder/'live.json', dict(instance='a__b-1', smoke=False, policy='serial-baseline',
+                               model='fake', spec_model='fake', timeout=60, remote='193'))
+            mount = ['mount', '-t', 'tmpfs', '-o', 'mode=0700,uid=123,gid=456,size=4M',
+                     'tmpfs', str(credentials)]
+            mounts = []
+
+            def execute(argv, **kwargs):
+                if argv[0] == 'mount':
+                    self.assertEqual(list(credentials.iterdir()), [])
+                    self.assertTrue(kwargs['check'])
+                    mounts.append(argv)
+                return Mock(returncode=0)
+
+            with (patch.multiple(remote, CREDENTIAL_DIR=str(credentials), PI_STATE_DIR=str(folder/'pi-state')),
+                  patch.object(remote, 'assert_isolated'), patch.object(os, 'chown') as chown,
+                  patch.dict(os.environ, ASCOUT_CALLER='123:456', USER='root', LOGNAME='root'),
+                  patch.object(remote.pwd, 'getpwuid', return_value=Mock(pw_name='nobody')) as lookup,
+                  patch.object(sys, 'stdin', StringIO(json.dumps(supplied))),
+                  patch.object(remote.subprocess, 'run', side_effect=execute) as run):
+                self.assertEqual(remote.guest_live(folder), 0)
+            argv = run.call_args.args[0]
+            env = run.call_args.kwargs['env']
+            self.assertEqual((env['USER'], env['LOGNAME']), ('nobody', 'nobody'))
+            lookup.assert_called_once_with(123)
+            self.assertEqual(argv[argv.index('--policy') + 1], 'serial-baseline')
+            self.assertEqual(mounts, [mount])
+            for name, text in supplied.items():
+                path = credentials/name
+                self.assertEqual(path.read_text(), text)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                chown.assert_any_call(path, 123, 456)
+
+    def test_guest_live_rejects_host_settings(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            credentials = folder/'credentials'
+            credentials.mkdir()
+            remote.corpus.dump(folder/'live.json', {'instance': 'a__b-1'})
+            with (patch.object(remote, 'CREDENTIAL_DIR', str(credentials)), patch.object(remote, 'assert_isolated'),
+                  patch.dict(os.environ, ASCOUT_CALLER='123:456'), patch.object(os, 'chown'),
+                  patch.object(sys, 'stdin', StringIO('{"auth.json":"{}","settings.json":"{}"}')),
+                  patch.object(remote.subprocess, 'run') as execute):
+                with self.assertRaisesRegex(ValueError, 'invalid Pi credential payload'):
+                    remote.guest_live(folder)
+            execute.assert_not_called()
+            self.assertEqual(list(credentials.iterdir()), [])
+
+    def test_cache_fingerprint_changes_only_with_build_inputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ('Cargo.toml', 'Cargo.lock', 'build.rs', 'src/lib.rs', 'policy_lib/x.py',
+                         'webui/src/index.ts', 'webui/dist/app.js'):
+                file = root/name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(name)
+            key = remote.fingerprint(root)
+            (root/'webui/dist/app.js').write_text('generated')
+            self.assertEqual(key, remote.fingerprint(root))
+            with patch.object(remote.corpus, 'ROOT', root):
+                host = Mock(alias='193')
+                host.run.return_value.returncode = 0
+                self.assertTrue(remote.build(host)['cache_hit'])
+                host.up.assert_not_called()
+                self.assertIn(key, host.run.call_args.args[0])
+                (root/'policy_lib/x.py').write_text('source edit')
+                self.assertNotEqual(key, remote.fingerprint(root))
+                host.run.return_value.returncode = 1
+                host.guest.return_value = ['ssh', 'overstand']
+                report = remote.build(host)
+                self.assertFalse(report['cache_hit'])
+                host.up.assert_called_once_with('ascout-builder-193', 32, 32768, '30m', sync=True,
+                                                name='ascout-builder-193')
+                self.assertIn('mv -T', host.run.call_args.args[0])
+
+    def test_isolation_rejects_leftovers_and_removes_staged_metadata(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bench = root/'ascout-swebench'
+            instance = bench/'a__b-1'
+            other = bench/'x__y-2'
+            instance.mkdir(parents=True)
+            other.mkdir()
+            with self.assertRaisesRegex(RuntimeError, 'selected instance directory'):
+                remote.assert_isolated(bench, instance, root)
+            elsewhere = root/'meta.json'
+            elsewhere.write_text('answer elsewhere in the VM')
+            (instance/'meta.json').write_text('{"base_commit":"base","test_patch":"hidden"}')
+            remote.isolate_benchmark(bench, instance, root)
+            self.assertFalse(other.exists())
+            self.assertFalse(elsewhere.exists())
+            self.assertFalse((instance/'meta.json').exists())
+            self.assertEqual(remote.corpus.load(instance/'public.json'), {'base_commit': 'base'})
+            elsewhere.symlink_to('/missing')
+            with self.assertRaisesRegex(RuntimeError, 'residual metadata'):
+                remote.assert_isolated(bench, instance, root)
+
+    def test_isolation_preserves_only_valid_pi_provider_catalogs(self):
+        catalog = '{"openai-responses":{"chat:muse-spark-1.1":{"provider":"meta"}}}'
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bench = root/'bench'
+            instance = bench/'a__b-1'
+            remote.corpus.dump(instance/'public.json', {'base_commit': 'base'})
+            paths = [root/f'opt/ascout-suit/pi/packages/ai/{build}/providers/data/meta.json'
+                     for build in ('src', 'dist')]
+            for path in paths:
+                path.parent.mkdir(parents=True)
+                path.write_text(catalog)
+            elsewhere = root/'meta.json'
+            elsewhere.write_text(catalog)
+            with self.assertRaisesRegex(RuntimeError, 'residual metadata'):
+                remote.assert_isolated(bench, instance, root)
+            remote.isolate_benchmark(bench, instance, root)
+            self.assertFalse(elsewhere.exists())
+            remote.assert_isolated(bench, instance, root)
+
+            for path in paths:
+                self.assertTrue(path.is_file())
+                self.assertEqual(path.read_text(), catalog)
+                path.unlink()
+                for kind, content in [('symlink', catalog), ('directory', None),
+                                      ('invalid JSON', '{'), ('wrong provider', catalog.replace('"meta"', '"other"')),
+                                      ('benchmark metadata', '{"base_commit":"base","test_patch":"hidden"}'),
+                                      ('nested benchmark metadata', catalog.replace('"provider"',
+                                       '"nested":{"FAIL_TO_PASS":[]},"provider"'))]:
+                    with self.subTest(path=path, kind=kind):
+                        if kind == 'symlink':
+                            target = root/'catalog.json'
+                            target.write_text(content)
+                            path.symlink_to(target)
+                        elif kind == 'directory':
+                            path.mkdir()
+                        else:
+                            path.write_text(content)
+                        with self.assertRaisesRegex(RuntimeError, 'residual metadata'):
+                            remote.assert_isolated(bench, instance, root)
+                        remote.isolate_benchmark(bench, instance, root)
+                        self.assertFalse(os.path.lexists(path))
+                        if kind == 'symlink':
+                            self.assertEqual(target.read_text(), catalog)
+                path.write_text(catalog)
+
+    def test_guest_export_optional_startup_logs(self):
+        for state in ('present', 'absent', 'symlink', 'before run creation'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as temp:
+                folder = Path(temp)
+                run = folder/'run-1'
+                run.mkdir()
+                if state != 'before run creation':
+                    remote.corpus.dump(folder/'work/output/metrics.json', dict(run_id=run.name, run_dir=str(run)))
+                paths = (run/'agent.log', folder/'work/home/.local/share/ascout/ascout.log')
+                for path in paths:
+                    if state == 'before run creation' and path.name == 'agent.log':
+                        continue
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if state in ('present', 'before run creation'):
+                        path.write_text(path.name)
+                    elif state == 'symlink':
+                        target = folder/'not-exported.log'
+                        target.touch()
+                        path.symlink_to(target)
+                remote.guest_export(folder)
+                for path in paths:
+                    exported = folder/'export'/path.name
+                    if state in ('present', 'before run creation') and path.is_file():
+                        self.assertEqual(exported.read_text(), path.name)
+                    else:
+                        self.assertFalse(os.path.lexists(exported))
+
+    def test_postrun_metadata_install_and_official_score(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            bench = root/'bench'
+            instance = bench/'a__b-1'
+            instance.mkdir(parents=True)
+            remote.corpus.dump(instance/'public.json', {'base_commit': 'base'})
+            out = root/'work/output'
+            (out/'workspace').mkdir(parents=True)
+            remote.corpus.dump(root/'live.json', dict(instance=instance.name, smoke=False))
+            remote.corpus.dump(out/'metrics.json', dict(status='succeeded', acceptance_exit=None))
+            (bench/'run-tests.py').write_text(
+                'import json, pathlib, sys\n'
+                'assert sys.argv[2] == "--repo" and pathlib.Path(sys.argv[3]).is_dir()\n'
+                'assert json.loads((pathlib.Path(__file__).parent / sys.argv[1] / "meta.json").read_text())'
+                '["test_patch"] == "private"\n'
+                'print("fixture scored")\nsys.exit(1)\n')
+            guard = remote.assert_isolated
+            with (patch.multiple(remote, BENCH=bench, LIVE_CGROUP=str(root/'cgroup'),
+                                 CREDENTIAL_DIR=str(root/'credentials'), PI_STATE_DIR=str(root/'pi-state')),
+                  patch.object(remote, 'assert_isolated', side_effect=lambda b, i, r: guard(b, i, root)),
+                  patch.object(sys, 'stdin', StringIO('{"base_commit":"base","test_patch":"private"}'))):
+                with self.assertRaisesRegex(RuntimeError, 'not confirmed gone'):
+                    remote.guest_accept(root)
+                self.assertFalse((instance/'meta.json').exists())
+                for name in remote.LIFECYCLE_MARKERS:
+                    (root/name).touch()
+                (root/'credentials').mkdir()
+                with self.assertRaisesRegex(RuntimeError, 'not confirmed gone'):
+                    remote.guest_accept(root)
+                (root/'credentials').rmdir()
+                with patch.object(remote.subprocess, 'run') as launch:
+                    remote.guest_accept(root)
+                self.assertIn('score', launch.call_args.args[0])
+                remote.guest_score(root)
+            self.assertEqual(remote.corpus.load(out/'metrics.json')['acceptance_exit'], 1)
+            self.assertEqual(remote.corpus.load(out/'acceptance_exit'), 1)
+            self.assertIn('fixture scored', (out/'acceptance.log').read_text())
+
+    def test_live_stages_selected_policy_and_only_overrides_when_requested(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for rel in ('tools/policy-loop/scripts', 'instrumentation', 'assets/policy/coding',
+                        'assets/policy/serial-baseline', 'override'):
+                (root/rel).mkdir(parents=True)
+            for name in ('coding', 'serial-baseline'):
+                (root/'assets/policy'/name/'policy.yaml').write_text(name)
+            (root/'override/policy.yaml').write_text('replacement')
+            host = Mock(alias='193')
+            for policy, override, expected in (
+                ('serial-baseline', None, ('coding', 'serial-baseline')),
+                ('serial-baseline', root/'override', ('coding', 'replacement')),
+                ('coding', root/'override', ('replacement', 'serial-baseline')),
+                ('custom', root/'override', ('coding', 'serial-baseline')),
+            ):
+                with self.subTest(policy=policy, override=override):
+                    args = argparse.Namespace(policy=policy, policy_dir=override, parallel=1,
+                                              instances=['a__b-1'], timeout=60, smoke_no_model=True,
+                                              model='fake', spec_model='fake', out_dir=root/'out')
+
+                    def inspect_upload(_host, _session, staging, _target, **_kwargs):
+                        self.assertEqual(remote.corpus.load(staging/'live.json')['policy'], policy)
+                        staged = staging/'assets/policy'
+                        self.assertEqual(tuple((staged/name/'policy.yaml').read_text()
+                                               for name in ('coding', 'serial-baseline')), expected)
+                        if policy == 'custom':
+                            self.assertEqual((staged/'custom/policy.yaml').read_text(), 'replacement')
+                        raise OSError('stop after staging')
+
+                    with (patch.object(remote.corpus, 'ROOT', root),
+                          patch.object(remote, 'build', return_value={'path': '/tmp/bin'}),
+                          patch.object(remote, 'upload', side_effect=inspect_upload) as upload):
+                        _, info = remote.run_live(host, args)
+                    upload.assert_called_once()
+                    self.assertEqual(info['runs'][0]['error'], 'stop after staging')
+
+    def test_live_rejects_invalid_or_missing_policy_before_build(self):
+        for policy, override in (('../coding', remote.corpus.ROOT/'assets/policy/coding'),
+                                 ('missing-test-policy', None)):
+            with (self.subTest(policy=policy), patch.object(remote, 'build') as build):
+                args = argparse.Namespace(policy=policy, policy_dir=override, parallel=1,
+                                          timeout=60, instances=['a__b-1'], smoke_no_model=True)
+                with self.assertRaisesRegex(ValueError, 'policy'):
+                    remote.run_live(Mock(), args)
+                build.assert_not_called()
+
+    def test_live_scores_after_lifecycle_check_then_collects_and_destroys(self):
+        args = argparse.Namespace(parallel=1, instances=['a__b-1'], timeout=60, smoke_no_model=True,
+                                  policy='coding', policy_dir=None, model='fake', spec_model='fake')
+        for transfer_ok in (True, False):
+            with self.subTest(transfer_ok=transfer_ok), tempfile.TemporaryDirectory() as temp:
+                args.out_dir = Path(temp)
+                host = Mock(alias='193')
+                host.guest.return_value = ['ssh', 'overstand']
+                host.client_guest.return_value = ['ssh', 'overstand']
+                calls = []
+                host.down.side_effect = lambda _: calls.append('destroy')
+                host.run.return_value.returncode = 0
+
+                def collect(_host, _session, _target, _label, local):
+                    calls.append('collect')
+                    if not transfer_ok:
+                        raise OSError('transfer failed')
+                    for name in remote.LIFECYCLE_MARKERS:
+                        (local/name).touch()
+                    remote.corpus.dump(local/'metrics.json', {'acceptance_exit': 0})
+                    return dict(run_id='smoke', run_dir='/tmp/fake-run', experiment='/tmp/fake-experiment')
+
+                with (patch.object(remote, 'collect_live', side_effect=collect), patch.object(remote, 'upload'),
+                      patch.object(remote, 'accept_live', side_effect=lambda *args: calls.append('score')),
+                      patch.object(remote, 'build', return_value={'path': '/tmp/bin'}),
+                      patch.object(remote, 'command', return_value=Mock(returncode=0)) as execute):
+                    code, info = remote.run_live(host, args)
+                self.assertEqual(json.loads(execute.call_args.kwargs['data']), {'auth.json': '{}'})
+                self.assertEqual(calls, ['score', 'collect', 'destroy'])
+                self.assertIn('model-stopped', host.run.call_args_list[1].args[0])
+                self.assertEqual(code, 0 if transfer_ok else 2)
+                self.assertTrue(info['runs'][0].get('destroyed'))
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -18,3 +18,4 @@ node_modules/
 /docs/survey/[0-9]*.pdf
 /docs/survey/[0-9]*.txt
 __pycache__/
+tools/policy-loop/.state/

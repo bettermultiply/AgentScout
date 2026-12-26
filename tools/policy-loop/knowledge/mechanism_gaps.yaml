@@ -1,0 +1,46 @@
+version: 1
+# Entries link recurring observations to the GitHub issue for the underlying mechanism.
+gaps:
+  - id: curated-notification-id
+    status: resolved
+    summary: >-
+      controller.rs required DeliveredResult.id to match an existing action_id,
+      but Pi appendPartialResults prefers native tool and text-bearing model messages
+      over item.notification when the ID matches. Fixed in PR #205 with
+      `namespace:<source_action_id>` and explicit `files: []` across controller.rs,
+      policy_eval/check.rs, instrumentation/dsh/main.ts, and docs/design/branch-semantics.md.
+    files: [src/control_plane/coordination/controller.rs, src/control_plane/coordination/policy_eval/check.rs, instrumentation/dsh/main.ts, docs/design/branch-semantics.md]
+    issue: https://github.com/bettermultiply/AgentScout/pull/205
+  - id: transient-authority-inference-failure-discards-yielded-candidates
+    status: resolved
+    summary: >-
+      Recurred in run-SPV49R (t=25.85s) and run-0Jfu10 (t=14.4s) on sphinx-doc__sphinx-8593:
+      a transient upstream 429 rate-limit failure on authority model_inference (auto-retried
+      by Pi ~2s later) caused the control plane to discard an already-Yielding sandbox_trial
+      branch forked from model-1 with reason "Authority model inference Failed". Fixed in PR #204
+      by preserving yielded/reattached candidates across transient authority ModelInference
+      ActionStatus::Failed while still discarding on cancellation, turn failure, or fresh candidates.
+    files: [src/control_plane/speculative_tree/messages.rs, src/control_plane/speculative_tree/actions.rs, src/control_plane/speculative_tree/chances.rs]
+    issue: https://github.com/bettermultiply/AgentScout/pull/204
+  - id: discard-already-gated-candidate-aborts-run
+    status: resolved
+    summary: >-
+      In run-aNLFMo (sphinx-doc__sphinx-8593, t=420s), discarding candidate-22 while
+      its long-running tool was interrupted returned "environment execution is already
+      gated", triggering "Agent cleanup failed" and aborting the entire web run without
+      emitting task_completed. Fixed in PR #203 by making Runtime Control::Cleanup and
+      Control::Cancel wait for conflicting gates to drain, making cancel_environment
+      idempotent after cleanup, and scoping fatal cleanup_pending errors to authority.
+    files: [src/runtime/coordination.rs, src/runtime/base.rs, src/control_plane/speculative_tree/commands.rs]
+    issue: https://github.com/bettermultiply/AgentScout/pull/203
+  - id: failed-branch-cleanup-pending-blocks-materialization
+    status: resolved
+    summary: >-
+      In run-YQdXUc (psf__requests-1142), candidate-2 failed branch startup at t=4.17s
+      ("Agent did not acknowledge reception after 3 attempts") and stalled cleanup, blocking
+      authority materialization for 609s until 900s timeout. Fixed in PR #203 by sweeping
+      remaining live candidates on task_finishing, auto-reissuing missing cleanup commands,
+      boundedly retrying failed candidate cleanup (2 attempts), unblocking materialization once
+      candidate retries are exhausted, and raising send_cancellable receipt wait to 1000ms.
+    files: [src/control_plane/speculative_tree/actions.rs, src/control_plane/speculative_tree/tree.rs, src/control_plane/gateway/agent.rs]
+    issue: https://github.com/bettermultiply/AgentScout/pull/203

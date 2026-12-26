@@ -1,0 +1,10 @@
+.git
+.pi/
+auth.json
+.env
+target/
+/tools/policy-loop/.state/
+node_modules/
+/webui/dist/
+__pycache__/
+.pytest_cache/
