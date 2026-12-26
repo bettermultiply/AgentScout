@@ -1,11 +1,14 @@
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parents[1]))
 
+from ascout_policy import verification_matcher
 from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
 
 
@@ -15,6 +18,25 @@ OUTPUT = "============================== 1 passed in 0.01s =====================
 
 
 class CompoundReplayTests(unittest.TestCase):
+    def test_replay_loads_embedded_source_from_virtual_policy_loader(self):
+        runner = Path(__file__).parents[2] / 'src/control_plane/policy/runner.py'
+        sources = runpy.run_path(str(runner))['Sources']
+        relative = 'ascout_policy/verification_matcher.py'
+        source = Path(verification_matcher.__file__).read_text(encoding='utf-8')
+        loader = sources({relative: source})
+        path = loader.get_filename(verification_matcher.__name__)
+        self.assertEqual(path, '/policy/' + relative)
+        verification_matcher._script_source.cache_clear()
+        self.addCleanup(verification_matcher._script_source.cache_clear)
+        with tempfile.TemporaryDirectory() as workspace, patch.multiple(
+                verification_matcher, __file__=path, __loader__=loader):
+            plan = DEFAULT_REGISTRY.match(CachedRun(COMMAND, OUTPUT, 0), COMMAND + ' | tail -1', workspace)
+            self.assertIsNotNone(plan)
+            self.assertEqual(verification_matcher._script_source(), source)
+            replay = subprocess.run(['bash', '-o', 'pipefail', '-c', plan.command], input=OUTPUT,
+                                    capture_output=True, text=True, cwd=workspace)
+            self.assertEqual((replay.returncode, replay.stdout, replay.stderr), (0, OUTPUT, ''))
+
     def test_replays_each_matched_segment_with_the_original_pipeline_status(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = Path(directory, 'pytest')

@@ -11,6 +11,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -165,6 +166,18 @@ def _fingerprint(run):
 
 @lru_cache(maxsize=1)
 def _script_source():
+    get_source = getattr(globals().get('__loader__'), 'get_source', None)
+    if get_source is not None:
+        try:
+            if source := get_source(__name__):
+                return source
+        except (ImportError, OSError):
+            pass
+    if module := sys.modules.get(__name__):
+        try:
+            return inspect.getsource(module)
+        except (OSError, TypeError):
+            pass
     return Path(__file__).read_text(encoding='utf-8')
 
 
