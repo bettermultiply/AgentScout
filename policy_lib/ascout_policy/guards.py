@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import re
 import shlex
-from collections.abc import Iterable, Iterator
-from posixpath import normpath, relpath
+from collections.abc import Iterable, Iterator, Sequence
+from posixpath import isabs, normpath, relpath
 from typing import Any
 
-from ascout_policy.schema import Effect, EffectAction
+from ascout_policy.schema import ActionWriteRecord, ActionWrites, Effect, EffectAction, ToolRecord
 from ascout_policy.shell_parse import iter_shell_tokens
 
 _SCRATCH_DIRS = frozenset({'.pytest_cache', '__pycache__', '.mypy_cache', '.ruff_cache'})
@@ -45,13 +45,47 @@ def is_scratch_write(path: Any, workspace: str = '', *, directory: bool = False)
         relative = relpath(normalized, workspace)
         if relative != '..' and not relative.startswith('../'):
             normalized = relative
+    if normalized == '/tmp' or normalized.startswith('/tmp/'):
+        return True
+    parts = normalized.split('/')
+    if '.git' in parts:
+        return parts[parts.index('.git') + 1:] in (['index'], ['index.lock'])
     first, sep, _ = normalized.partition('/')
-    return (
-        normalized == '/tmp'
-        or normalized.startswith('/tmp/')
-        or any(part in _SCRATCH_DIRS for part in normalized.split('/'))
-        or (first.startswith('.') and first not in ('.', '..') and bool(sep or directory))
+    return any(part in _SCRATCH_DIRS for part in parts) or (
+        first.startswith('.') and first not in ('.', '..') and bool(sep or directory)
     )
+
+
+def is_workspace_write(path: Any, workspace: str = '') -> bool:
+    """Return whether a write path is in the workspace and is not scratch."""
+    if not isinstance(path, str) or not path:
+        return False
+    normalized = normpath(path)
+    if isabs(normalized):
+        if workspace and isabs(workspace):
+            relative = relpath(normalized, normpath(workspace))
+            if relative == '..' or relative.startswith('../'):
+                return False
+    elif normalized == '..' or normalized.startswith('../'):
+        return False
+    return not is_scratch_write(path, workspace)
+
+
+def record_wrote_workspace(record: ActionWriteRecord | ActionWrites | None, workspace: str) -> bool:
+    return record is not None and (
+        record.truncated or any(is_workspace_write(path, workspace) for path in record.published_paths)
+    )
+
+
+def last_turn_authority_tools(history: Sequence[ToolRecord]) -> Iterator[ToolRecord]:
+    """Yield the latest authority turn's tool records, newest first."""
+    for entry in reversed(history):
+        if entry.source_branch_id is not None:
+            continue
+        if entry.kind == 'model_inference' or entry.role == 'assistant':
+            break
+        if entry.tool_name:
+            yield entry
 
 
 def shell_words(segment: str) -> list[str]:

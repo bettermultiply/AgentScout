@@ -24,6 +24,37 @@ def candidate(branch, offset, text, *, finished=True, rule='model_explore'):
 
 
 class ModelExploreTest(unittest.TestCase):
+    def test_coding_admissions_distinguish_workspace_edits_from_temporary_writes(self):
+        workspace = '/workspace'
+        task = ap.UserTask(('Fix the issue',))
+        state = ap.PolicyState()
+        read = ap.ToolRecord._from_raw({
+            'name': 'read', 'status': 'succeeded', 'arguments': {'path': 'src/other.py'},
+        })
+        for path, edited in (
+            ('/var/tmp/ascout-live/work/output/tmp/repro.py', False),
+            ('/home/agent/.cache/repro.py', False),
+            ('/workspace/.pytest_cache/state', False),
+            ('src/../../repro.py', False),
+            ('/workspace/src/main.py', True),
+            ('src/main.py', True),
+        ):
+            edit = ap.ToolRecord._from_raw({
+                'action_id': 'write', 'name': 'edit', 'status': 'succeeded',
+                'arguments': {'path': path},
+            })
+            history = [edit, read]
+            writes = ap.ActionWrites._from_raw({'by_action': [{
+                'action_id': 'write', 'mounts': {'workspace': {'paths': [path]}},
+            }]})
+            with self.subTest(path=path, rule='baseline_verification'):
+                self.assertEqual(decisions.baseline_admit(task, state, history, writes, workspace), edited)
+            with self.subTest(path=path, rule='test_ahead'):
+                self.assertEqual(decisions.test_ahead_admit(history, writes, workspace, ap.PolicyState()), edited)
+            for records in (writes, ap.ActionWrites()):
+                with self.subTest(path=path, rule='model_explore', recorded=bool(records.by_action)):
+                    self.assertEqual(decisions.model_explore_admit(history, records, workspace, {}), not edited)
+
     def test_select_reserves_remaining_slots_for_other_rules(self):
         rules = ['model_explore'] * 3 + ['baseline_verification', 'bash_verification', 'test_ahead']
         pending = [ap.PendingChance._from_raw({'chance_id': str(i), 'rule_name': rule})

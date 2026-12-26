@@ -1,11 +1,13 @@
-import importlib.util
 from pathlib import Path
+import sys
 import unittest
+from unittest.mock import patch
 
 import ascout_policy as ap
 from ascout_policy.verification import (
     covers_verification, covers_verification_statement, is_verification_command,
-    match_verification_calls, verification_output_covers, verification_pipe_filter,
+    is_inline_python_verification, match_verification_calls, verification_output_covers, verification_pipe_filter,
+    verification_remainder,
 )
 
 
@@ -24,9 +26,10 @@ WRITING_COMMANDS = (
     'find . -exec touch report \\;', 'git diff --output=report',
 )
 POLICIES = Path(__file__).resolve().parents[2] / 'assets/policy'
-spec = importlib.util.spec_from_file_location('test_ahead_policy', POLICIES / 'coding/test_ahead.py')
-policy = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(policy)
+with patch.object(sys, 'path', [str(POLICIES / 'coding'), *sys.path]):
+    import decisions
+
+policy = decisions.test_ahead
 
 
 def bash(command):
@@ -51,6 +54,52 @@ class VerificationPrefixTest(unittest.TestCase):
                 self.assertTrue(is_verification_command(wrapped))
                 self.assertTrue(covers_verification(COMMAND, wrapped))
                 self.assertTrue(covers_verification(wrapped, COMMAND))
+
+    def test_python_interpreter_flags_match_plain_verification_and_pipe(self):
+        required = 'python -m pytest test_requests.py -q -p no:cacheprovider'
+        for flags in ('-W ignore', '-Wignore', '-u -B -W default', '-Bu -OO -Werror'):
+            with self.subTest(flags=flags):
+                check = f'python {flags} -m pytest test_requests.py -q'
+                self.assertTrue(covers_verification(required, check))
+                self.assertTrue(covers_verification(check, required))
+                self.assertTrue(covers_verification(required, check + ' 2>&1 | tail -3'))
+                self.assertIsNotNone(verification_pipe_filter(
+                    required, check + ' 2>&1 | tail -3', '/ws', output_text='1 passed\n', exit_code=0,
+                ))
+                inline = f'''python {flags} -c 'import pytest; raise SystemExit(pytest.main(["test_requests.py"]))' '''
+                self.assertTrue(is_inline_python_verification(inline))
+                self.assertTrue(is_verification_command(inline))
+                self.assertTrue(covers_verification(required, inline))
+
+    def test_pipe_filter_accepts_timeout_for_passing_and_failing_checks(self):
+        for candidate, required in (
+            ('python -m pytest tests/config -q -p no:cacheprovider',
+             'timeout 900 python -m pytest tests/config -q -p no:cacheprovider'),
+            ('python -m pytest tests/config -q -p no:cacheprovider',
+             'timeout 900 python -m pytest tests/config -q'),
+            ('python tests/runtests.py responses.test_cookie',
+             'timeout 300 python tests/runtests.py responses.test_cookie'),
+        ):
+            tail = 'tail -15' if 'runtests.py' in candidate else 'tail -4'
+            for code, output in ((0, '1 passed'), (1, '1 failed')):
+                with self.subTest(required=required, code=code):
+                    self.assertEqual(verification_pipe_filter(
+                        candidate, f'{required} 2>&1 | {tail}', '/ws', output_text=output,
+                        exit_code=code, succeeded=code == 0,
+                    ), tail)
+            self.assertIsNone(verification_pipe_filter(
+                candidate, 'PYTHONPATH=other ' + required + ' 2>&1 | tail -4', '/ws', output_text='1 passed',
+            ))
+
+    def test_pipe_filter_ignores_pytest_scratch_options_not_other_ini_overrides(self):
+        candidate = 'python -m pytest astropy/nddata -q -p no:cacheprovider'
+        grep = 'grep -E "passed|failed"'
+        for suffix in ('--basetemp=/tmp/ndd', '--basetemp /tmp/ndd', '-o cache_dir=/tmp/cache',
+                       '--override-ini=cache_dir=/tmp/cache', '-o addopts=-x', '--override-ini=addopts=-x'):
+            with self.subTest(suffix=suffix):
+                self.assertEqual(verification_pipe_filter(
+                    candidate, f'{candidate} {suffix} 2>&1 | {grep}', '/ws', output_text='1 passed',
+                ), None if 'addopts' in suffix else grep)
 
     def test_readonly_stream_filters(self):
         for suffix in (r"sed -n '/AssertionError\|E  /p' | head -40",
@@ -123,6 +172,107 @@ class VerificationPrefixTest(unittest.TestCase):
                 self.assertFalse(covers_verification(COMMAND, f'{prefix} {COMMAND}'))
 
 
+class TestAheadAdmissionTest(unittest.TestCase):
+    def test_effect_requires_unfiltered_readonly_verification(self):
+        for command in ('cd /ws && python -m pytest tests/a.py -q -p no:cacheprovider',
+                        'python tests/runtests.py responses.test_cookie', "pytest -k 'a | b > c'"):
+            with self.subTest(command=command):
+                self.assertIs(decisions.test_ahead_effect(
+                    ap.EffectAction('tool_execution', 'bash', {'command': command}),
+                ).mode, ap.EffectMode.ALLOW)
+        for tool, args, reason in (
+            ('bash', {'command': 'pytest tests/a.py 2>&1 | tail -15'}, 'test_ahead_must_run_unfiltered'),
+            ('bash', {'command': 'pytest tests/a.py > /tmp/out.log'}, 'test_ahead_must_run_unfiltered'),
+            ('bash', {'command': 'pytest tests/a.py >> /tmp/out.log'}, 'test_ahead_must_run_unfiltered'),
+            ('bash', {'command': 'pytest tests/a.py 2>&1'}, 'test_ahead_must_run_unfiltered'),
+            ('bash', {'command': 'git stash && pytest'}, 'test_ahead_readonly_verification'),
+            ('edit', {'path': 'foo.py'}, 'test_ahead_readonly_verification'),
+            ('write', {'path': 'foo.py'}, 'test_ahead_readonly_verification'),
+            ('bash', {'command': 'cat foo.py'}, 'test_ahead_verification_only'),
+            ('bash', {'command': 'cd .. && pytest'}, 'outside_workspace_boundary'),
+        ):
+            with self.subTest(tool=tool, args=args):
+                effect = decisions.test_ahead_effect(ap.EffectAction('tool_execution', tool, args))
+                self.assertIs(effect.mode, ap.EffectMode.DENY)
+                self.assertEqual(effect.reason.split(':')[0], reason)
+
+    def test_git_mutation_vetoes_other_tools_in_the_same_authority_turn(self):
+        stash = result(command='git stash push -u && pytest tests/test_app.py && git stash pop')
+        check = result(command='pytest tests/test_app.py')
+        for turn in ([stash], [check, stash], [stash, check]):
+            with self.subTest(turn=turn):
+                self.assertFalse(policy.admit(turn, ap.ActionWrites(), '/ws'))
+
+    def test_candidate_observations_neither_trigger_nor_interrupt_admission(self):
+        salvaged_check = ap.ToolRecord._from_raw(dict(bash('pytest'), source_branch_id='scout'))
+        self.assertFalse(policy.admit([salvaged_check], ap.ActionWrites(), '/ws'))
+        check = result(command='pytest')
+        for boundary in ({'role': 'assistant'}, {'kind': 'model_inference'}):
+            with self.subTest(boundary=boundary):
+                authority = ap.ToolRecord._from_raw(boundary)
+                scout = ap.ToolRecord._from_raw(dict(boundary, source_branch_id='scout'))
+                self.assertTrue(policy.admit([check, scout, salvaged_check], ap.ActionWrites(), '/ws'))
+                self.assertFalse(policy.admit([check, authority, salvaged_check], ap.ActionWrites(), '/ws'))
+
+    def test_predict_narrows_then_broadens_and_caps_until_a_new_edit(self):
+        writes = ap.ActionWrites._from_raw({'by_action': [
+            {'action_id': action, 'mounts': {'workspace': {'paths': [path]}}}
+            for action, path in [('edit-1', 'src/app.py'), ('scratch', '.pytest_cache/state'),
+                                 ('stash', 'src/app.py'), ('edit-2', 'src/app.py')]
+        ]})
+        edit = ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-1'})
+        pre_edit = result(command='pytest tests/test_old.py')
+        state = ap.PolicyState()
+        self.assertTrue(policy.admit([pre_edit, edit], writes, '/ws', state))
+        first = policy.predict([pre_edit, edit], writes, '/ws', state)
+        self.assertEqual(first.patch, {'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 1})
+        [proposal] = first.result.proposals
+        self.assertEqual(proposal.provenance, ap.Provenance(source='rule', label='test_ahead'))
+        self.assertIn('targeted test file', proposal.candidate_guidance)
+        self.assertIn('or python tests/runtests.py', proposal.candidate_guidance)
+        self.assertNotIn('pytest tests/test_old.py', proposal.candidate_guidance)
+
+        command = 'pytest tests/test_app.py -q'
+        turn = ap.ToolRecord._from_raw({'kind': 'model_inference'})
+        scratch = ap.ToolRecord._from_raw({'name': 'write', 'action_id': 'scratch'})
+        stash = result(command='git stash && pytest tests/test_stash.py && git stash pop', action_id='stash')
+        candidate = ap.ToolRecord._from_raw(dict(bash('pytest tests/test_scout.py'), source_branch_id='scout'))
+        history = [pre_edit, edit, turn, result(command=command), stash, turn,
+                   scratch, result(command=command), candidate]
+        state = ap.PolicyState(first.patch)
+        self.assertTrue(policy.admit(history, writes, '/ws', state))
+        second = policy.predict(history, writes, '/ws', state)
+        self.assertEqual(second.patch, {'test_ahead_epoch_edit_id': 'edit-1', 'test_ahead_epoch_count': 2})
+        [proposal] = second.result.proposals
+        self.assertIn('immediate parent test subpackage or sibling test files', proposal.candidate_guidance)
+        self.assertIn('NEVER the top-level package like `astropy` or `tests/`', proposal.candidate_guidance)
+        self.assertEqual(proposal.candidate_guidance.count(f'- {command}'), 1)
+        for excluded in ('test_old.py', 'test_stash.py', 'test_scout.py'):
+            self.assertNotIn(excluded, proposal.candidate_guidance)
+
+        state = ap.PolicyState(second.patch)
+        history.extend([turn, result(command='pytest tests/app')])
+        self.assertFalse(policy.admit(history, writes, '/ws', state))
+        capped = policy.predict(history, writes, '/ws', state)
+        self.assertFalse(capped.result.proposals)
+        self.assertEqual(capped.patch, {})
+
+        history.extend([turn, ap.ToolRecord._from_raw({'name': 'edit', 'action_id': 'edit-2'})])
+        self.assertTrue(policy.admit(history, writes, '/ws', state))
+        reset = policy.predict(history, writes, '/ws', state)
+        self.assertEqual(reset.patch, {'test_ahead_epoch_edit_id': 'edit-2', 'test_ahead_epoch_count': 1})
+        self.assertIn('targeted test file', reset.result.proposals[0].candidate_guidance)
+
+    def test_predict_lists_only_the_six_most_recent_distinct_checks(self):
+        commands = [f'pytest tests/test_{i}.py' for i in range(8)]
+        history = [result(command=cmd) for cmd in [*commands, commands[1]]]
+        prediction = policy.predict(history, ap.ActionWrites(), '/ws', ap.PolicyState())
+        self.assertEqual(prediction.patch['test_ahead_epoch_edit_id'], 'none')
+        guidance = prediction.result.proposals[0].candidate_guidance
+        self.assertEqual([line[2:] for line in guidance.splitlines() if line.startswith('- ')],
+                         [*commands[3:], commands[1]])
+
+
 class TestAheadSalvageTest(unittest.TestCase):
     def disposition(self, calls=(), *, action=result(), observations=(), eligible=False,
                     yielded_ids=(), finished=True, writes=(), freshness=None, authority_status='succeeded',
@@ -174,13 +324,37 @@ class TestAheadSalvageTest(unittest.TestCase):
 
     def test_edit_and_write_only_discard_for_workspace_paths(self):
         for tool in ('edit', 'write'):
-            for path, expected in (('app.py', ap.Discard()), ('/tmp/repro.py', ap.Yield())):
+            for path, expected in (
+                ('app.py', ap.Discard()), ('/workspace/app.py', ap.Discard()),
+                ('/tmp/repro.py', ap.Yield()), ('/var/tmp/repro.py', ap.Yield()),
+                ('/home/agent/.cache/repro.py', ap.Yield()),
+            ):
                 with self.subTest(tool=tool, path=path):
                     calls = [{'name': tool, 'arguments': {'path': path}}]
                     self.assertEqual(self.disposition(calls), expected)
                     self.assertEqual(self.disposition(calls, action=None, finished=False), expected)
                     self.assertEqual(self.disposition(calls, action=None, active_tools=[], finished=False),
                                      expected)
+
+    def test_explicit_freshness_conflict_blocks_reuse_without_authority_writes(self):
+        authority = ap.CandidateFacts._from_raw({'tool_calls': [bash(COMMAND)], 'status': 'succeeded'})
+        suffix = ap.AuthoritySuffix._from_raw({})
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True})
+        for hazard in ({'statuses': {'source': 'tainted'}}, {'waw_conflicts': ['source']}):
+            with self.subTest(hazard=hazard):
+                match = policy.match(authority, suffix, candidate, [result()],
+                                     ap.ActionFreshness._from_raw({'available': True, **hazard}),
+                                     '/workspace', (), ())
+                self.assertEqual(match, ap.Match.incompatible({'premise': 'conflict'}))
+                self.assertFalse(match.reusable_tools)
+
+    def test_completed_external_writes_leave_the_verification_premise_unmodified(self):
+        for path, expected in (
+            ('/var/tmp/repro.py', ap.Yield()), ('/home/agent/.cache/repro.py', ap.Yield()),
+            ('/workspace/app.py', ap.Discard()),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(self.disposition([bash('git diff')], writes=[path]), expected)
 
     def test_write_combinations_wait_for_write_evidence(self):
         for command in WRITING_COMMANDS:
@@ -217,7 +391,8 @@ class TestAheadSalvageTest(unittest.TestCase):
             (bash('mkdir -p .cache && ' + COMMAND), ap.Yield()),
         ):
             with self.subTest(call=call):
-                self.assertEqual(self.disposition([bash(COMMAND + '; git diff --check'), call]), expected)
+                self.assertEqual(self.disposition([bash(COMMAND + '; git diff --check'), call],
+                                                  reuse_eligible=False), expected)
 
     def test_yielded_candidate_uses_latest_turn_not_fork_calls(self):
         for calls, expected in (
@@ -275,7 +450,7 @@ class TestAheadSalvageTest(unittest.TestCase):
         ):
             with self.subTest(command=command):
                 self.assertTrue(covers_verification_statement(check, command, '/workspace'))
-                disp = self.disposition([bash(command)], action=action, eligible=True)
+                disp = self.disposition([bash(command)], action=action, eligible=True, reuse_eligible=False)
                 self.assertIsInstance(disp, ap.Salvage)
                 self.assertFalse(disp.reuse_tool_result)
                 self.assertIn(check, disp.results[0].notification)
@@ -347,12 +522,193 @@ class TestAheadSalvageTest(unittest.TestCase):
         self.assertEqual(disp.reuse_tool_result[0].target_action_id, 'target')
         self.assertNotIn('Fresh speculative verification', disp.results[0].notification)
 
+    def test_failed_check_after_cd_can_be_reused(self):
+        command = 'cd /ws && python -m pytest tests/test_self.py -q'
+        for code in (1, 4):
+            with self.subTest(code=code):
+                disposition = self.disposition([bash(command)], action=result(command=command, code=code),
+                                               workspace='/ws')
+                self.assertIsInstance(disposition, ap.Salvage)
+                self.assertEqual(disposition.reuse_tool_result[0].source_action_id, 'source')
+
+    def test_admit_after_compound_verification(self):
+        command = 'cd /ws && python -m pytest tests/test_self.py -q'
+        for suffix in (' 2>&1 | tail -4; echo "exit=${PIPESTATUS[0]}"',
+                       ' > /tmp/x.log 2>&1; echo "exit code: $?"; grep FAILED /tmp/x.log'):
+            with self.subTest(suffix=suffix):
+                self.assertTrue(policy.admit([result(command=command + suffix)], ap.ActionWrites(), '/ws'))
+
+    def test_pipe_normalizes_pytest_noise_and_interspersed_options(self):
+        command = 'cd /ws && python -m pytest tests/test_self.py tests/config/ -p no:cacheprovider -q'
+        for check in (
+            'cd /ws && python -m pytest -q tests/test_self.py -W ignore tests/config/ -p no:cacheprovider',
+            'cd /ws && python -m pytest -q -Wignore --disable-warnings --no-header --color=no tests/test_self.py tests/config',
+        ):
+            with self.subTest(check=check):
+                required = check + ' 2>&1 | grep -E "passed|failed|error" | tail -3'
+                self.assertEqual(verification_pipe_filter(command, required, '/ws', output_text='1 passed'),
+                                 'grep -E "passed|failed|error" | tail -3')
+                for flag in ('-v', '-s', '-rA', '--tb=short', '-k test_one', '-m smoke', '-x', '--maxfail=2'):
+                    with self.subTest(flag=flag):
+                        self.assertIsNone(verification_pipe_filter(
+                            command, f'{check} {flag} 2>&1 | tail -3', '/ws', output_text='1 passed'))
+
+    def test_pipe_replays_status_display_and_waits_while_running(self):
+        command = 'cd /ws && python -m pytest tests/test_self.py -q -p no:cacheprovider'
+        pipe = 'cd /ws && python -m pytest -W ignore tests/test_self.py -q 2>&1 | tail -4'
+        for display, expected in (
+            ('echo "exit=${PIPESTATUS[0]}"', 'echo "exit=4"'),
+            ('echo "${PIPESTATUS[0]}"', 'echo "4"'),
+            ('echo "exit code: $?"', 'echo "exit code: $?"'),
+            (r'''printf 'exit=%s\n' "${PIPESTATUS[0]}"''', r'''printf 'exit=%s\n' "4"'''),
+        ):
+            with self.subTest(display=display):
+                required = f'{pipe}; {display}'
+                self.assertIsNotNone(verification_pipe_filter(command, required, '/ws', output_text=''))
+                self.assertEqual(self.disposition([bash(required)], action=None, finished=False,
+                                                  active_tools=[bash(command)], workspace='/ws'), ap.Wait())
+                disposition = self.disposition([bash(required)], workspace='/ws',
+                                               action=result(command=command, code=4, output='no tests ran'))
+                self.assertIsInstance(disposition, ap.Salvage)
+                reuse, = disposition.reuse_tool_result
+                self.assertEqual((reuse.output_position, reuse.arguments),
+                                 ('pipe', {'command': f'tail -4; {expected}'}))
+        for display in ('echo "${PIPESTATUS[1]}"', 'echo "$? $(id)"', 'echo "$?" > /tmp/log',
+                        'echo "$?"; rm foo', 'printf -v name "%s" "$?"'):
+            with self.subTest(unsafe=display):
+                self.assertIsNone(verification_pipe_filter(command, f'{pipe}; {display}', '/ws',
+                                                           output_text='1 passed'))
+
+    def test_pipe_replays_readonly_prefix_and_waits_while_running(self):
+        check = 'python -m pytest astropy/nddata -q'
+        for prefix in ('git diff astropy/nddata/mixins/tests/test_ndarithmetic.py', 'echo "=== check ==="',
+                       'git status --short; git diff --stat'):
+            with self.subTest(prefix=prefix):
+                required = f'cd /ws && {prefix} && {check} 2>&1 | tail -2'
+                for running in (False, True):
+                    with self.subTest(running=running):
+                        disp = self.disposition([bash(required)], workspace='/ws', finished=not running,
+                                                action=None if running else result(command=check, output='23 passed'),
+                                                active_tools=[bash(check)] if running else [])
+                        if running:
+                            self.assertEqual(disp, ap.Wait())
+                        else:
+                            reuse, = disp.reuse_tool_result
+                            self.assertEqual(reuse.output_position, 'pipe')
+                            self.assertEqual(reuse.arguments, {
+                                'command': f'( cd /ws && {prefix} ) < /dev/null && ( tail -2 )',
+                            })
+
+    def test_pipe_replays_readonly_prefix_and_pipeline_status(self):
+        check = 'python -m pytest tests/test_self.py tests/config/ -p no:cacheprovider -W ignore -q'
+        required = f'cd /ws && ls tests/lint/ 2>/dev/null; {check} 2>&1 | tail -4; echo "exit=${{PIPESTATUS[0]}}"'
+        disp = self.disposition([bash(required)], workspace='/ws', action=result(command=check, output='23 passed'))
+        reuse, = disp.reuse_tool_result
+        self.assertEqual((reuse.output_position, reuse.arguments), ('pipe', {
+            'command': '( cd /ws && ls tests/lint/ 2>/dev/null ) < /dev/null ; ( tail -4; echo "exit=0" )',
+        }))
+
+    def test_pipe_replays_readonly_suffix_only_when_eligible(self):
+        check = 'python -m pytest astropy/nddata -q'
+        pipe = f'{check} 2>&1 | tail -2'
+        for sep, code in (('&&', 0), (';', 1)):
+            with self.subTest(sep=sep):
+                required = f'cd /ws && {pipe} {sep} git status --short'
+                disp = self.disposition([bash(required)], workspace='/ws', action=result(command=check, code=code))
+                reuse, = disp.reuse_tool_result
+                self.assertEqual((reuse.output_position, reuse.arguments), ('pipe', {
+                    'command': f'( tail -2 ) {sep} ( cd /ws && git status --short ) < /dev/null',
+                }))
+        required = f'cd /ws && {pipe} && git status --short'
+        self.assertEqual(self.disposition([bash(required)], workspace='/ws', action=None, finished=False,
+                                          active_tools=[bash(check)]), ap.Wait())
+        failed = self.disposition([bash(required)], workspace='/ws', action=result(command=check, code=1))
+        self.assertFalse(getattr(failed, 'reuse_tool_result', None))
+        for required in (f'rm foo && {pipe}', f'{pipe}; rm foo', f'git status || {pipe}',
+                         f'{pipe} || git status', f'ls > report; {pipe}', f'git status 2>/dev/null && {pipe}',
+                         f'{pipe}; git status < report', f'{pipe} && git status; git diff'):
+            with self.subTest(unsafe=required):
+                disp = self.disposition([bash(required)], action=result(command=check))
+                self.assertFalse(getattr(disp, 'reuse_tool_result', None))
+
+    def test_pipe_reuses_nddata_suite_before_unconditional_followup(self):
+        workspace = '/var/tmp/ascout-live/work/output/workspace'
+        check = 'python -m pytest astropy/nddata/ -q'
+        candidate = f'cd {workspace} && {check} -p no:cacheprovider'
+        pipe = f'{check} 2>&1 | tail -4'
+        followup = ('echo ---; python -m pytest astropy/nddata/tests/test_nddata.py -q -k "one_mask" '
+                    '2>&1 | tail -3; echo ---; git diff; git status --short')
+        required = f'cd {workspace}; {pipe}; {followup}'
+        running = [bash(candidate)]
+        self.assertEqual(self.disposition([bash(required)], workspace=workspace, action=None, finished=False,
+                                          active_tools=running, candidate_calls=running), ap.Wait())
+        for code in (0, 1):
+            with self.subTest(code=code):
+                disp = self.disposition([bash(required)], workspace=workspace,
+                                        action=result(command=candidate, code=code, output='summary'))
+                reuse, = disp.reuse_tool_result
+                self.assertEqual((reuse.output_position, reuse.arguments), ('pipe', {
+                    'command': f'( tail -4 ) ; ( cd {workspace} && {followup} ) < /dev/null',
+                }))
+        self.assertIsNone(verification_pipe_filter(
+            candidate, f'cd {workspace}; {pipe}; git stash -q && {check}; git stash pop -q',
+            workspace, output_text='summary',
+        ))
+
+    def test_pipe_matches_candidate_with_semicolon_cd_preamble(self):
+        check = 'python -m pytest a.py -q'
+        self.assertEqual(verification_pipe_filter(
+            f'cd /ws; {check}', f'cd /ws && {check} 2>&1 | tail -5', '/ws', output_text='summary',
+        ), 'tail -5')
+
+    def test_remainder_reuses_unconditional_followup_only_after_success(self):
+        check = 'python -m pytest a.py -q'
+        followup = 'python -m pytest b.py -q'
+        required = f'cd /ws; {check}; echo ---; {followup}'
+        disp = self.disposition([bash(required)], workspace='/ws', action=result(command=check))
+        reuse, = disp.reuse_tool_result
+        self.assertEqual((reuse.output_position, reuse.arguments), ('before', {
+            'command': f'cd /ws && echo ---; {followup}',
+        }))
+        # Pi cannot prepend a cached tool error to the replayed suffix.
+        failed = self.disposition([bash(required)], workspace='/ws', action=result(command=check, code=1))
+        self.assertFalse(getattr(failed, 'reuse_tool_result', None))
+        chain = f'{check}; echo --- && {followup}'
+        self.assertEqual(verification_remainder(check, chain, '/ws', succeeded=True),
+                         (f'echo --- && {followup}', 'before'))
+        self.assertIsNone(verification_remainder(check, chain, '/ws', succeeded=False))
+        self.assertIsNone(verification_remainder(check, f'{check} && {followup}', '/ws', succeeded=False))
+        self.assertIsNone(verification_remainder(check, f'ls missing; {check}', '/ws', succeeded=True))
+        for succeeded in (True, False):
+            self.assertIsNone(verification_remainder(
+                check, f'{check} && echo ---; {followup}', '/ws', succeeded=succeeded,
+            ))
+
+    def test_verification_suffix_rejects_status_and_redirects(self):
+        check = 'python -m pytest a.py -q'
+        for suffix in ('pytest b.py >>report', 'pytest b.py <report', 'pytest b.py -k "$?"'):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(verification_pipe_filter(
+                    check, f'{check} 2>&1 | tail -5; {suffix}', '/ws', output_text='',
+                ))
+                self.assertIsNone(verification_remainder(check, f'{check}; {suffix}', '/ws', succeeded=True))
+
+    def test_semicolon_cd_preambles_cannot_leave_workspace(self):
+        check = 'python -m pytest a.py -q'
+        for cd in ('cd /tmp', 'cd /ws/../tmp', 'cd foo; cd ../..'):
+            with self.subTest(cd=cd):
+                candidate = f'{cd}; {check}'
+                piped = f'{check} 2>&1 | tail -5'
+                self.assertIsNone(verification_pipe_filter(candidate, f'{cd}; {piped}', '/ws', output_text=''))
+                self.assertIsNone(verification_pipe_filter(check, f'{cd}; {piped}', '/ws', output_text=''))
+                self.assertIsNone(verification_remainder(check, f'{candidate}; git diff', '/ws', succeeded=True))
+
     def test_readonly_pipe_reuses_complete_success_or_failure_output(self):
         command = 'pytest tests/test_self.py tests/config -q -p no:warnings'
         for code, pipeline in ((0, 'tail -3'), (1, "grep -E '^FAILED' | sed 's/ - .*//'"),
                                (1, 'tail -3')):
             with self.subTest(code=code, pipeline=pipeline):
-                disp = self.disposition([bash(f'{command} 2>&1 | {pipeline}')], eligible=True,
+                disp = self.disposition([bash(f'timeout 900 {command} 2>&1 | {pipeline}')], eligible=True,
                                         action=result(command=command, code=code, output='FAILED test - reason\n'))
                 reuse, = disp.reuse_tool_result
                 self.assertEqual(reuse.output_position, 'pipe')
@@ -396,7 +752,7 @@ class TestAheadSalvageTest(unittest.TestCase):
             (' 2>&1 | tail -3', 'Output truncated'), (' 2>&1 | tail -3', '22 lines omitted'),
             (' 2>&1 | grep -r pattern', 'output'), (' 2>&1 | sort -o /tmp/out', 'output'),
             (' 2>&1 | uniq - /tmp/out', 'output'), (' 2>&1 | X=1 head', 'output'),
-            (' 2>&1 | head || true', 'output'), (' 2>&1 | tail -3; pwd', 'output'),
+            (' 2>&1 | head || true', 'output'), (' 2>&1 | tail -3; rm foo', 'output'),
             (' -v 2>&1 | tail -3', 'output'), ('2>&1 | tail -3', 'output'),
         ):
             with self.subTest(suffix=suffix, output=output):
@@ -478,6 +834,10 @@ class TestAheadSalvageTest(unittest.TestCase):
         }) for branch_id in ('first', 'second')]).by_branch
         self.assertTrue(dispositions['first'].reuse_tool_result)
         self.assertEqual(dispositions['second'], ap.Discard())
+
+    def test_whole_running_verification_prefers_promote_when_full_acceptance_is_eligible(self):
+        calls = [bash(COMMAND)]
+        self.assertEqual(self.disposition(calls, action=None, finished=False, eligible=True), ap.Promote())
 
     def test_waits_for_running_matching_verification_when_reuse_is_eligible(self):
         calls = [bash(COMMAND)]

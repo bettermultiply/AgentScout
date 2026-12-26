@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import ast
 import posixpath
 import re
@@ -6,21 +6,40 @@ import shlex
 from collections import Counter
 from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
+from typing import Any
 
 from . import info_match as shell
-from .guards import is_scratch_write
-from .schema import ActionStatus, Admit, ForkTrigger
-from .shell_parse import SHELL_TOKEN_RE
+from .guards import bash_commands, is_scratch_write, is_workspace_write, record_wrote_workspace
+from .schema import ActionStatus, ActionWriteRecord, Admit, ForkTrigger, ToolRecord
+from .shell_parse import SHELL_TOKEN_RE, entry_output, strip_ansi
 from .shell_split import match_or_fork_trigger, split_pipeline_stages, top_level_statements
 
 _PYTHON = r'python(?:[23](?:\.\d+)?)?'
 _FRAMEWORKS = {'pytest', 'unittest'}
 _VARIABLE = r'\$(?:[A-Za-z_][A-Za-z_0-9]*|\{[A-Za-z_][A-Za-z_0-9]*\})'
 _ENV_VALUE = rf'''(?:[\w./:+,@%=-]|{_VARIABLE}|'[^'\n]*'|"(?:[^"\\$`\n]|{_VARIABLE})*")*'''
+_PYTHON_SHORT_FLAGS = r'-[BuO]+'
+_WARNING_ARG = r'''(?:[\w.:,]+|'[^'\n]+'|"[^"\\$`\n]+")'''
+_PYTHON_FLAGS = rf'(?:(?:{_PYTHON_SHORT_FLAGS}|-W[ \t]*{_WARNING_ARG})[ \t]+)*'
 _PYTHON_PREFIX = re.compile(rf'(?:[A-Za-z_][A-Za-z_0-9]*={_ENV_VALUE}[ \t]+)*'
-                            r'python(?:3(?:\.\d+)?)?[ \t]+(?:-B[ \t]+)?')
+                            rf'python(?:3(?:\.\d+)?)?[ \t]+{_PYTHON_FLAGS}')
 _CODE = re.compile(r'''-c[ \t]+(?:'(?P<single>[^']*)'|"(?P<double>(?:\\[\s\S]|[^"\\$`])*)")[ \t\n]*''')
 _HEREDOC_HEADER = re.compile(r'''-[ \t]*<<[ \t]*(?P<quote>['"]?)(?P<delimiter>[\w.-]+)(?P=quote)[ \t]*''')
+
+
+def _strip_python_flags(args: Sequence[str]) -> list[str]:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == '-W':
+            if i + 1 == len(args) or not args[i + 1] or args[i + 1].startswith('-'):
+                break
+            i += 2
+        elif arg.startswith('-W') or re.fullmatch(_PYTHON_SHORT_FLAGS, arg):
+            i += 1
+        else:
+            break
+    return list(args[i:])
 
 
 def _python_source(command):
@@ -104,7 +123,7 @@ def is_inline_python_verification(command: str) -> bool:
 
 
 _HEREDOC = re.compile(
-    rf'''(?m)^(?P<head>[^\n]*\b{_PYTHON}[ \t]+(?:-B[ \t]+)?-)[ \t]*<<[ \t]*'''
+    rf'''(?m)^(?P<head>[^\n]*\b{_PYTHON}[ \t]+{_PYTHON_FLAGS}-)[ \t]*<<[ \t]*'''
     r'''(?P<quote>['"])(?P<delimiter>\w+)(?P=quote)[ \t]*\n(?P<body>[\s\S]*?)^(?P=delimiter)[ \t]*$'''
 )
 _ENVIRONMENT_NOISE = {'TMPDIR', 'PYTHONDONTWRITEBYTECODE', 'PYXIMPORT_BUILD_DIR',
@@ -409,18 +428,24 @@ def _verification_words(command, *, allow_setup=True, directories=None, cwd=()):
         directories.extend(local_dirs)
     words, _ = _verification_prefix(words)
     words = _unwrap_timeout(words)
-    if (len(words) >= 4 and re.fullmatch(r'python(?:[23](?:\.\d+)?)?', words[0].rsplit('/', 1)[-1])
-            and words[1] == '-B' and words[2] == '-m'):
-        # -B only disables writing Python bytecode caches.
-        del words[1]
+    if words and re.fullmatch(_PYTHON, posixpath.basename(words[0])):
+        return [words[0], *_strip_python_flags(words[1:])]
     return words
 
 
-_NON_RUN_FLAGS = {'--help', '-h', '--version', '--collect-only', '--collectonly', '--co', '--dry-run'}
-_LEGACY_WRITE_FLAGS = {'--fix', '--write', '-U', '--update-snapshots', '--updateSnapshot', '--snapshot-update'}
+_NON_RUN_FLAGS = {
+    '--help', '-h', '--version', '--collect-only', '--collectonly', '--co', '--dry-run', '--generate-rcfile',
+}
+_LEGACY_WRITE_FLAGS = {
+    '--fix', '--fix-only', '--write', '-U', '--update-snapshots', '--updateSnapshot', '--snapshot-update',
+}
 _RUNNERS = {
     'pytest', 'py.test', 'runtests', 'runtests.py', 'unittest', 'tox',
-    'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc',
+    'vitest', 'jest', 'mocha', 'ctest', 'rspec', 'mypy', 'pyright', 'eslint', 'tsc', 'pylint', 'flake8',
+}
+_CHECK_ONLY_FLAGS = {
+    'black': {'--check', '--diff'},
+    'isort': {'--check', '--check-only', '--diff', '-c'},
 }
 _PACKAGE_SCRIPTS = frozenset({'test', 'build', 'check', 'lint', 'typecheck'})
 _TARGETS = {
@@ -443,16 +468,25 @@ def _matches_verification_runner(words, *, skip_flags):
     runner, *args = words
     name = runner.rsplit('/', 1)[-1]
     if re.fullmatch(_PYTHON, name):
-        if args[:1] == ['-B']:
-            args = args[1:]
-        if args[:1] == ['-m']:
-            args = args[1:]
-            if len(args) > 1 and args[0] in ('py_compile', 'compileall'):
-                return True
-            return bool(args and args[0] in _RUNNERS)
-        return bool(args and (args[0].rsplit('/', 1)[-1] in _RUNNERS or args[0].split('/')[-2:] == ['bin', 'test']))
+        args = _strip_python_flags(args)
+        if args[:1] != ['-m']:
+            return bool(args and (args[0].rsplit('/', 1)[-1] in _RUNNERS
+                                  or args[0].split('/')[-2:] == ['bin', 'test']))
+        if len(args) < 2:
+            return False
+        name, *args = args[1:]
+        if name in ('py_compile', 'compileall'):
+            return bool(args)
+        if name not in _RUNNERS and name not in _CHECK_ONLY_FLAGS and name != 'ruff':
+            return False
+    options = args[:args.index('--')] if '--' in args else args
+    if name in _CHECK_ONLY_FLAGS:
+        return bool(_CHECK_ONLY_FLAGS[name].intersection(options))
+    if name == 'ruff':
+        # Stage detection can admit legacy write flags, but Ruff fixes are not checks.
+        return args[:1] == ['check'] and not {'--fix', '--fix-only'}.intersection(options)
     if name == 'cargo' and args[:1] == ['fmt']:
-        return '--check' in args[:args.index('--') if '--' in args else len(args)]
+        return '--check' in options
     if name in ('npm', 'pnpm', 'yarn') and args[:1] == ['run']:
         args = args[1:]
     return name in _RUNNERS or runner.split('/')[-2:] == ['bin', 'test'] or bool(args and args[0] in _TARGETS.get(name, ()))
@@ -578,7 +612,8 @@ def _normalize(words, environment=()):
     if not _is_verification_runner(words):
         return None
     name, *args = words
-    if re.fullmatch(_PYTHON, name) or re.fullmatch(_PYTHON, posixpath.basename(name)) and name.startswith('/'):
+    if re.fullmatch(_PYTHON, posixpath.basename(name)) and (name.startswith('/') or '/' not in name):
+        args = _strip_python_flags(args)
         if args[:2] == ['-m', 'pytest'] and name in ('python', 'python3'):
             name, args = 'pytest', args[2:]
         elif args and posixpath.basename(args[0]) == 'runtests.py':
@@ -653,8 +688,8 @@ def _signature(command, directories=None, *, cwd=()):
     except ValueError:
         return None
     argv, environment = _verification_prefix(first)
-    if argv and re.fullmatch(_PYTHON, argv[0]) and argv[1:3] == ['-B', '-c']:
-        del argv[1]
+    if argv and re.fullmatch(_PYTHON, argv[0]):
+        argv = [argv[0], *_strip_python_flags(argv[1:])]
     if argv and re.fullmatch(_PYTHON, argv[0]) and argv[1:2] == ['-c']:
         if (prefix != command.strip() or len(argv) != 3
                 or any(token['operator'] or token[0].startswith('"') and re.search(r'(?<!\\)[$`]', token[0])
@@ -742,7 +777,7 @@ def _parse_command(command):
         preamble = any(separator == '&' for _, separator in parts[:len(directories)])
         return Batch(checks=[(signature, tuple(directories))],
                      masks_exit=_masked_command(command),
-                     short_circuits=preamble, checks_first_in_chain=not preamble,
+                     short_circuits=preamble,
                      masks_short_circuit=preamble and any(sep == ';' for _, sep in parts[:-1]))
 
     wrappers = {}
@@ -750,7 +785,7 @@ def _parse_command(command):
     def substitute(match):
         head = match['head']
         python, _ = list(_parts(head))[-1]
-        if not re.fullmatch(rf'{_PYTHON}[ \t]+(?:-B[ \t]+)?-', python):
+        if not re.fullmatch(rf'{_PYTHON}[ \t]+{_PYTHON_FLAGS}-', python):
             raise ValueError('unsupported heredoc command')
         key = f'\0{len(wrappers)}\0'
         wrappers[key] = _normalize(_inline_argv(match['body']) or [])
@@ -771,7 +806,7 @@ def _parse_command(command):
             if separator == '&':
                 return None
             continue
-        first = index == 0
+        first = index == len(cwd)  # Only leading cd preambles precede this check.
         check = wrappers.get(part) or _signature(part, cwd=cwd)
         masked = part in wrappers or _masked_command(part)
         if (check is None and separator in (';', '&', '\n') and parts[index + 1][0]
@@ -820,7 +855,7 @@ def _parse_command(command):
 
 def _masked_command(command):
     return (not _exit_preserving_log_display(command)
-            and (bool(re.search(rf'\b{_PYTHON}\s+(?:-B\s+)?-c\s', command))
+            and (bool(re.search(rf'\b{_PYTHON}[ \t]+{_PYTHON_FLAGS}-c\s', command))
                  or any(token['operator'] in (';', '|') for token in shell._shell_tokens(command))))
 
 
@@ -880,7 +915,7 @@ def verification_outcome(command, result, *, compound=False):
         return overall
 
     # Shell status cannot reveal the outcome of a check inside inline Python.
-    if _HEREDOC.search(command) or re.search(rf'\b{_PYTHON}\s+(?:-B\s+)?-c\s', command):
+    if _HEREDOC.search(command) or re.search(rf'\b{_PYTHON}[ \t]+{_PYTHON_FLAGS}-c\s', command):
         return None
     details = result.get('details') or {}
     if not isinstance(details, Mapping):
@@ -1110,15 +1145,54 @@ def verification_stage_index(command):
     return next(_verification_stage_indices(split_pipeline_stages(command)), None)
 
 
+def has_verification_stage(command: Any) -> bool:
+    return is_verification_command(command) or any(
+        verification_stage_index(stmt) is not None for _, stmt in top_level_statements(command) or ()
+    )
+
+
+_CD_PREAMBLE = re.compile(r'cd[ \t]+([\w./][\w./-]*)')
+
+
+def _is_readonly_preamble(stmt: str) -> bool:
+    if _CD_PREAMBLE.fullmatch(stmt):
+        return True
+    if _mutating_git_command(stmt) or any(
+        token['operator'] not in (None, '|') or token[0].startswith('#') for token in shell._shell_tokens(stmt)
+    ):
+        return False
+    if _readonly_pipe_remainder(stmt):
+        return True
+    stages = split_pipeline_stages(stmt)
+    if len(stages) < 2 or not _readonly_pipe_remainder(stages[0]):
+        return False
+    try:
+        for stage in stages[1:]:
+            # The info parser rejects expansions that shlex would pass through as literals.
+            [((name, *args), separator)] = shell._shell_commands(stage)
+            if separator is not None or not _readonly_pipe_stage(name, args):
+                return False
+    except ValueError:
+        return False
+    return True
+
+
 def admit_verification(command) -> bool | dict:
     """Admit a whole verification batch or defer to a later verification statement."""
     batch = _command(command)
+    statements = top_level_statements(command) or ()
     if batch and batch.checks and not batch.has_scratch_setup:
         # Whole-command recognition can include inline checks invisible to the
         # Bash observer. Only bypass the trigger when it can see every check.
-        statements = top_level_statements(command) or ()
         if sum(verification_stage_index(stmt) is not None for _, stmt in statements) == len(batch.checks):
             return True
+    for before, stmt in statements:
+        if before not in (None, '&&', ';'):
+            break
+        if verification_stage_index(stmt) is not None:
+            return True
+        if not _is_readonly_preamble(stmt):
+            break
     trigger = match_or_fork_trigger(command, lambda stmt: verification_stage_index(stmt) is not None)
     return Admit.deferred(trigger) if isinstance(trigger, ForkTrigger) else trigger
 
@@ -1136,48 +1210,89 @@ def is_verification_entry(entry) -> bool:
     return is_verification_call(entry.tool_name, entry.arguments)
 
 
-def verification_entry_outcome(entry) -> int | None:
-    if entry.status not in (ActionStatus.SUCCEEDED, ActionStatus.FAILED) or not is_verification_entry(entry):
+def verification_entry_outcome(entry: ToolRecord, *, compound: bool = False) -> int | None:
+    if entry.tool_name != 'bash' or entry.status not in (ActionStatus.SUCCEEDED, ActionStatus.FAILED):
         return None
+    command = entry.arguments.get('command')
     result = entry.result if isinstance(entry.result, Mapping) and entry.result else {'exit_code': entry.exit_code}
-    return verification_outcome(entry.arguments.get('command'), result)
+    if compound and (code := verification_outcome(command, result, compound=True)) is not None:
+        return code
+    return verification_outcome(command, result) if is_verification_command(command) else None
 
 
-def is_workspace_mutation(entry, workspace: str | None = None) -> bool:
-    """Conservatively classify completed tools when no write record is used."""
+_MUTATING_GIT = frozenset({
+    'stash', 'checkout', 'reset', 'clean', 'apply', 'commit', 'restore', 'merge', 'rebase',
+    'cherry-pick', 'am', 'mv', 'rm',
+})
+_GIT_OPTIONS_WITH_VALUE = frozenset({'-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env'})
+
+
+def _mutating_git_command(command: str | None) -> bool:
+    for words in bash_commands(command):
+        if not words or posixpath.basename(words[0]) != 'git':
+            continue
+        operands = iter(words[1:])
+        for word in operands:
+            if word in _GIT_OPTIONS_WITH_VALUE:
+                next(operands, None)
+            elif not word.startswith('-'):
+                if word in _MUTATING_GIT:
+                    return True
+                break
+    return False
+
+
+def is_workspace_shell_mutation(command: str | None) -> bool:
+    return _mutating_git_command(command) or (
+        not shell.is_readonly_action('bash', {'command': command})
+        and not is_verification_command(command)
+    )
+
+
+def is_workspace_mutation(
+    entry, workspace: str | None = None, *, record: ActionWriteRecord | None = None,
+) -> bool:
+    """Use recorded writes and explicit Git mutations; otherwise classify the tool call."""
     tool, args = entry.tool_name, entry.arguments
-    if tool == 'bash' and entry.status in (ActionStatus.SUCCEEDED, ActionStatus.FAILED):
-        return not shell.is_readonly_action(tool, args) and not is_verification_command(args.get('command'))
-    path = args.get('path')
-    return tool in ('edit', 'write') and tool_succeeded(entry) and isinstance(path, str) and not is_scratch_write(
-        path, workspace or '')
+    if tool == 'bash':
+        command = args.get('command')
+        if record is None and entry.status in (ActionStatus.SUCCEEDED, ActionStatus.FAILED):
+            return is_workspace_shell_mutation(command)
+        if _mutating_git_command(command):
+            return True
+    if record is not None:
+        return record_wrote_workspace(record, workspace or '')
+    return tool in ('edit', 'write') and is_workspace_write(args.get('path'), workspace or '')
+
+
+def _directories_in_workspace(directories, workspace):
+    root = posixpath.normpath(workspace) if workspace else None
+    cwd: list[str] = []
+    for path in directories:
+        for variable in ('$PWD', '${PWD}'):
+            if path == variable or path.startswith(variable + '/'):
+                path = '.' + path[len(variable):]
+                break
+        if path.startswith('~') or any(char in path for char in '$*?[]{}'):
+            return False
+        if path.startswith('/'):
+            if root is None or not (path == root or path.startswith(root.rstrip('/') + '/')):
+                return False
+            cwd = []
+            path = path[len(root):].lstrip('/')
+        for component in path.split('/'):
+            if component == '..':
+                if not cwd:
+                    return False
+                cwd.pop()
+            elif component and component != '.':
+                cwd.append(component)
+    return True
 
 
 def workspace_verification(command: str | None, workspace: str | None = None) -> bool:
     checks = verification_directories(command)
-    root = posixpath.normpath(workspace) if workspace else None
-    for directories in checks:
-        cwd: list[str] = []
-        for path in directories:
-            for variable in ('$PWD', '${PWD}'):
-                if path == variable or path.startswith(variable + '/'):
-                    path = '.' + path[len(variable):]
-                    break
-            if path.startswith('~') or any(char in path for char in '$*?[]{}'):
-                return False
-            if path.startswith('/'):
-                if root is None or not (path == root or path.startswith(root.rstrip('/') + '/')):
-                    return False
-                cwd = []
-                path = path[len(root):].lstrip('/')
-            for component in path.split('/'):
-                if component == '..':
-                    if not cwd:
-                        return False
-                    cwd.pop()
-                elif component and component != '.':
-                    cwd.append(component)
-    return bool(checks)
+    return bool(checks) and all(_directories_in_workspace(dirs, workspace) for dirs in checks)
 
 
 def verification_output_covers(candidate: str, required: str) -> bool:
@@ -1261,17 +1376,20 @@ def _readonly_pipe_stage(name, args):
 
 def _pytest_output_argv(words):
     name, *args = words
-    if re.fullmatch(_PYTHON, posixpath.basename(name)) and args[:2] == ['-m', 'pytest']:
-        prefix, args = words[:3], args[2:]
+    if re.fullmatch(_PYTHON, posixpath.basename(name)):
+        args = _strip_python_flags(args)
+        if args[:2] != ['-m', 'pytest']:
+            return words
+        prefix, args = [name, '-m', 'pytest'], args[2:]
     elif posixpath.basename(name) in ('pytest', 'py.test'):
         prefix = words[:1]
     else:
         return words
 
-    # Keep option spelling, values and order. Stop on unknown options because
-    # their operands may look like paths or even like the cache-provider flag.
+    # Compare options separately from targets, preserving order within each.
+    # Unknown options may consume a target-looking argument: keep their argv exact.
     value_flags = VERIFICATION_SPEC.pytest_value_flags | VERIFICATION_SPEC.pytest_semantic_flags
-    argv = list(prefix)
+    options, targets = [], []
     positional = False
     i = 0
     while i < len(args):
@@ -1280,41 +1398,62 @@ def _pytest_output_argv(words):
         flag, equal, value = arg.partition('=')
         if positional or not arg.startswith('-'):
             path, node_sep, node = arg.partition('::')
-            argv.append((path.rstrip('/') or path) + node_sep + node)
+            targets.append((path.rstrip('/') or path) + node_sep + node)
         elif arg == '--':
             positional = True
-            argv.append(arg)
+            targets.append(arg)
         elif flag in value_flags:
             if not equal and i == len(args):
                 return words
             value = value if equal else args[i]
             if flag == '-p' and value == 'cacheprovider':
                 return words
-            if arg != '-p' or value != 'no:cacheprovider':
-                argv.extend([arg] if equal else [arg, value])
+            cache_override = flag in ('-o', '--override-ini') and value.startswith('cache_dir=')
+            if (flag not in ('-W', '--color', '--basetemp') and (flag, value) != ('-p', 'no:cacheprovider')
+                    and not cache_override):
+                options.extend([arg] if equal else [arg, value])
             i += not equal
-        elif arg == '-pno:cacheprovider':
+        elif arg in ('-pno:cacheprovider', '--disable-warnings', '--no-header') or arg.startswith('-W'):
             continue
-        elif (re.fullmatch(r'-[qvxs]+', arg) or flag in VERIFICATION_SPEC.pytest_ignored_flags
-              or arg == '--exitfirst' or arg.startswith(('-k', '-m', '-W'))):
-            argv.append(arg)
+        elif (re.fullmatch(r'-(?:[qvxs]+|r[\w]+)', arg) or flag in VERIFICATION_SPEC.pytest_ignored_flags
+              or arg == '--exitfirst' or arg.startswith(('-k', '-m'))):
+            options.append(arg)
         else:
             return words
-    return argv
+    return tuple(prefix), tuple(options), tuple(targets)
+
+
+def _split_verification_statements(command, workspace):
+    statements = top_level_statements(command) or ()
+    if not statements or statements[0][0] is not None or any(
+        sep not in ('&&', ';') for sep, _ in statements[1:]
+    ):
+        return None
+    if not re.fullmatch(re.escape(statements[0][1]) + ''.join(
+        rf'[ \t]*{sep}[ \t]*{re.escape(stmt)}' for sep, stmt in statements[1:]
+    ), command.strip(' \t')):
+        return None  # Do not drop shell syntax omitted by the statement parser.
+    cd, directories = [], []
+    while len(cd) + 1 < len(statements) and (preamble := _CD_PREAMBLE.fullmatch(statements[len(cd)][1])):
+        cd.append(preamble[0])
+        directories.append(preamble[1])
+    if _directories_in_workspace(directories, workspace):
+        return cd, directories, statements[len(cd):]
+    return None
+
+
+def _join_verification_statements(cd, statements):
+    first, *rest = statements
+    return ' && '.join([*cd, first[1]]) + ''.join(
+        ('; ' if sep == ';' else ' && ') + stmt for sep, stmt in rest
+    )
 
 
 def _unfiltered_check(command, workspace):
-    statements = top_level_statements(command) or ()
-    if not statements or any(before != '&&' for before, _ in statements[1:]):
+    split = _split_verification_statements(command, workspace)
+    if split is None or len(split[2]) != 1:
         return None
-    *preambles, check = [source for _, source in statements]
-    if not re.fullmatch(r'[ \t]*&&[ \t]*'.join(map(re.escape, [*preambles, check])), command.strip(' \t')):
-        return None
-    directories = []
-    for preamble in preambles:
-        if not (cd := re.fullmatch(r'cd[ \t]+([\w./][\w./-]*)', preamble)):
-            return None
-        directories.append(cd[1])
+    _, directories, [(_, check)] = split
     tokens = list(shell._shell_tokens(check))
     if tokens and tokens[-1]['operator'] == '2>&1' and tokens[-1].end() == len(check):
         check = check[:tokens.pop().start()].rstrip(' \t')
@@ -1328,60 +1467,142 @@ def _unfiltered_check(command, workspace):
         return None
     outputs = {'--junitxml', '--junit-xml', '--result-log', '--log-file', '--html', '--json-report',
                '--json-report-file', '--cov-report', '--output-file'}
-    if (separator is None and all(type(word) is str and not word.startswith(('~', '$')) for word in words)
-            and not any(word.partition('=')[0] in outputs for word in words)):
-        return _directory(directories, workspace), _pytest_output_argv(words)
+    if (separator is not None or any(type(word) is not str or word.startswith(('~', '$')) for word in words)
+            or any(word.partition('=')[0] in outputs for word in words)):
+        return None
+    # Keep environment prefixes intact; only unwrap a leading timeout.
+    words = _unwrap_timeout(words)
+    return (_directory(directories, workspace), _pytest_output_argv(words)) if words else None
 
 
-def verification_pipe_filter(candidate, required, workspace, *, output_text=None, truncated=False):
-    """Return an stdin-only filter for one complete, unfiltered check result."""
-    if (truncated or not isinstance(output_text, str) or _OUTPUT_TRUNCATION.search(output_text)
-            or not isinstance(candidate, str) or not isinstance(required, str)
-            or any(char in candidate or char in required for char in '\0\r\n')):
+_STATUS_VALUE = r'\$(?:\?|\{PIPESTATUS\[0\]\})'
+_STATUS_ECHO = rf'echo[ \t]+(?:{_STATUS_VALUE}|"[\w .:=/-]*{_STATUS_VALUE}[\w .:=/-]*")'
+_STATUS_PRINTF = rf'''printf[ \t]+(['"])(?:[\w .:=/]|%[sd%]|\\[nt])+\1[ \t]+(?:{_STATUS_VALUE}|"{_STATUS_VALUE}")'''
+
+
+def _pipe_filter(source, check, status, workspace, exit_code):
+    merge = next((t for t in shell._shell_tokens(check) if t['operator'] == '2>&1'), None)
+    if merge is None or not (pipe := re.fullmatch(r'[ \t]*\|[ \t]*(.+)', check[merge.end():])):
         return None
-    merge = next((t for t in shell._shell_tokens(required) if t['operator'] == '2>&1'), None)
-    if merge is None or not (pipe := re.fullmatch(r'[ \t]*\|[ \t]*(.+)', required[merge.end():])):
+    if source != _unfiltered_check(check[:merge.start()], workspace):
         return None
-    source = _unfiltered_check(candidate, workspace)
-    if source is None or source != _unfiltered_check(required[:merge.start()], workspace):
-        return None
-    filter_cmd = pipe[1].strip(' \t')
+    if status:
+        if exit_code is not None and not _valid_verification_code(exit_code):
+            return None
+        # $? is the status of the replayed filter, not the cached check.
+        status = '; ' + status.replace('${PIPESTATUS[0]}', str(exit_code if exit_code is not None else 0))
+    filter_cmd = pipe[1]
     try:
         stages = shell._shell_commands(filter_cmd)
-        if all(separator == ('|' if i < len(stages) - 1 else None) and _readonly_pipe_stage(name, args)
-               for i, ((name, *args), separator) in enumerate(stages)):
-            return filter_cmd
+        if stages and all(
+            separator == ('|' if i < len(stages) - 1 else None) and _readonly_pipe_stage(name, args)
+            for i, ((name, *args), separator) in enumerate(stages)
+        ):
+            return filter_cmd + status
     except (IndexError, ValueError):
         pass
     return None
 
 
-def verification_remainder(candidate, required, workspace, *, succeeded):
-    """Split an && chain around one check without changing output order."""
-    statements = top_level_statements(required) or ()
-    if len(statements) < 2 or any(before != '&&' for before, _ in statements[1:]):
+def _readonly_pipe_remainder(statement):
+    if redirect := re.fullmatch(r'(ls(?:[ \t]+.*?)?)[ \t]+2>[ \t]*/dev/null', statement):
+        statement = redirect[1]
+        if any(t['operator'] for t in shell._shell_tokens(statement)):
+            return False
+    if any(t['operator'] not in (None, '|') or t[0].startswith('#') for t in shell._shell_tokens(statement)):
+        return False
+    return (shell.is_readonly_action('bash', {'command': statement})
+            or (not re.search(_STATUS_VALUE, statement) and _readonly_statement(statement)))
+
+
+def _reusable_suffix_statement(statement):
+    return _readonly_pipe_remainder(statement) or (
+        not re.search(_STATUS_VALUE, statement) and not _mutating_git_command(statement)
+        and not any(t['operator'] in ('>', '>>', '<') or t[0].startswith('#')
+                    for t in shell._shell_tokens(statement))
+        and is_non_mutating_verification(statement)
+    )
+
+
+def verification_pipe_filter(
+    candidate, required, workspace, *, output_text=None, truncated=False, exit_code: int | None = None,
+    succeeded=True,
+):
+    """Replay one complete, unfiltered check with optional surrounding statements."""
+    if (truncated or not isinstance(output_text, str) or _OUTPUT_TRUNCATION.search(output_text)
+            or not isinstance(candidate, str) or not isinstance(required, str)
+            or any(char in candidate or char in required for char in '\0\r\n')):
         return None
-    parts = [statement for _, statement in statements]
-    if not re.fullmatch(r'[ \t]*&&[ \t]*'.join(map(re.escape, parts)), required.strip(' \t')):
-        return None  # Do not drop shell syntax omitted by the statement parser.
-    cd = []
-    while parts and re.fullmatch(r'cd[ \t]+[\w./][\w./-]*', parts[0]):
-        cd.append(parts.pop(0))
+    source = _unfiltered_check(candidate, workspace)
+    split = _split_verification_statements(required, workspace)
+    if source is None or split is None:
+        return None
+    cd, _, statements = split
+
+    for i in dict.fromkeys((0, len(statements) - 1, len(statements) - 2)):
+        if i < 0:
+            continue
+        before, check = statements[i]
+        prefix, suffix = statements[:i], statements[i + 1:]
+        status = ''
+        if len(suffix) == 1 and suffix[0][0] == ';':
+            display = suffix[0][1]
+            if re.fullmatch(_STATUS_ECHO, display) or re.fullmatch(_STATUS_PRINTF, display):
+                status, suffix = display, ()
+        if prefix and suffix:
+            continue
+        filter_cmd = _pipe_filter(source, ' && '.join([*cd, check]), status, workspace, exit_code)
+        if filter_cmd is None:
+            continue
+        if prefix:
+            if all(_readonly_pipe_remainder(stmt) for _, stmt in prefix):
+                prefix_cmd = _join_verification_statements(cd, prefix)
+                return f'( {prefix_cmd} ) < /dev/null {before} ( {filter_cmd} )'
+        elif suffix:
+            sep = suffix[0][0]
+            # Grouping must not move an unconditional statement behind an && gate.
+            if sep == '&&' and (not succeeded or exit_code not in (None, 0)
+                                or any(sep == ';' for sep, _ in suffix)):
+                continue
+            if all(_reusable_suffix_statement(stmt) for _, stmt in suffix):
+                suffix_cmd = _join_verification_statements(cd, suffix)
+                return f'( {filter_cmd} ) {sep} ( {suffix_cmd} ) < /dev/null'
+        else:
+            return filter_cmd
+    return None
+
+
+def verification_remainder(candidate, required, workspace, *, succeeded):
+    """Split a shell chain around one check without changing output order."""
+    split = _split_verification_statements(required, workspace)
+    if split is None or len(split[2]) < 2:
+        return None
+    cd, _, parts = split
     source = _command(candidate)
-    if (len(parts) < 2 or not source or len(source.checks) != 1 or source.observations
-            or source.has_scratch_setup or any(t['operator'] in ('>', '<') for t in shell._shell_tokens(candidate))):
+    if (not source or len(source.checks) != 1 or source.observations or source.has_scratch_setup
+            or not _directories_in_workspace(source.checks[0][1], workspace)
+            or any(t['operator'] in ('>', '>>', '<') for t in shell._shell_tokens(candidate))):
         return None
 
     for index in (0, len(parts) - 1):
         if index == 0 and not succeeded:
-            continue  # A failed cached check must not execute an && suffix.
-        check = ' && '.join([*cd, parts[index]])
+            continue  # Pi cannot prepend a cached tool error to the replayed suffix.
+        before, stmt = parts[index]
+        if index == 0:
+            rest = parts[1:]
+            if rest[0][0] == '&&' and any(sep == ';' for sep, _ in rest):
+                continue
+        else:
+            if before != '&&':
+                continue  # Prefix replay drops the cached result if the prefix fails.
+            rest = parts[:-1]
+        check = ' && '.join([*cd, stmt])
         if (is_non_mutating_verification(check) and covers_verification(candidate, check, workspace)
                 and covers_verification(check, candidate, workspace)
-                and verification_output_covers(candidate, check) and verification_output_covers(check, candidate)):
-            rest = parts[1:] if index == 0 else parts[:-1]
-            if all(shell.is_readonly_action('bash', {'command': statement}) for statement in rest):
-                return ' && '.join([*cd, *rest]), 'before' if index == 0 else 'after'
+                and verification_output_covers(candidate, check) and verification_output_covers(check, candidate)
+                and (all(_reusable_suffix_statement(stmt) for _, stmt in rest) if index == 0
+                     else all(shell.is_readonly_action('bash', {'command': stmt}) for _, stmt in rest))):
+            return _join_verification_statements(cd, rest), 'before' if index == 0 else 'after'
     return None
 
 
@@ -1480,10 +1701,7 @@ def contains_verification(source: str) -> bool:
             len(command.source),
         )
         for words in bash_commands(command.source[:redirect]):
-            stage = _unwrap_timeout(words)
-            if stage and stage[1:3] == ['-B', '-m']:
-                stage = [stage[0], *stage[2:]]
-            if _is_verification_runner(stage):
+            if _is_verification_runner(_unwrap_timeout(words)):
                 return True
     return False
 
@@ -1524,6 +1742,59 @@ def _debug_stage_key(stage):
     return tuple(tokens)
 
 
+def _is_missing_python_module(record, output_text) -> bool:
+    stages = record.get('pipeline_commands', [record['command']])
+    if not stages:
+        return False
+    exit_code = record.get('exit_code')
+    codes = record.get('pipestatus')
+    if codes is None:
+        codes = [exit_code]
+    if (not isinstance(codes, list) or len(codes) != len(stages)
+            or not all(map(_valid_verification_code, codes))
+            or codes[0] != 1 or any(codes[1:])
+            or exit_code is not None and (not _valid_verification_code(exit_code) or exit_code not in (1, codes[-1]))):
+        return False
+    words = _stage_words(stages[0])
+    if not words or not re.fullmatch(_PYTHON, posixpath.basename(words[0])):
+        return False
+    args = _strip_python_flags(words[1:])
+    if len(args) < 2 or args[0] != '-m' or args[1] in ('pytest', 'py.test', 'unittest'):
+        return False
+    root = re.escape(args[1].split('.')[0])
+    # Match the interpreter diagnostic, not a file/line diagnostic from the check itself.
+    return bool(root and re.search(
+        rf'''^(?:\S*{_PYTHON}: )?(?:Error while finding module specification for .* \(ModuleNotFoundError: )?'''
+        rf'''No module named (?:'{root}'|"{root}"|{root})\)?[ \t]*\r?$''', output_text, re.M,
+    ))
+
+
+def _only_ignorable_misses(records, output_text):
+    found = False
+    for record in records:
+        stages = record.get('pipeline_commands', [record['command']])
+        if _is_missing_python_module(record, output_text):
+            found |= len(stages) == 1 or record.get('exit_code') == 1
+            continue
+        pipeline = record.get('pipestatus')
+        statuses = []
+        if 'exit_code' in record:
+            statuses.append(record['exit_code'])
+        if pipeline is not None:
+            if (not isinstance(pipeline, list) or not pipeline or len(pipeline) != len(stages)
+                    or any(not _valid_verification_code(code) or code != 0 for code in pipeline[:-1])):
+                return False
+            statuses.append(pipeline[-1])
+        if not statuses or not all(map(_valid_verification_code, statuses)):
+            return False
+        if not any(statuses):
+            continue
+        if any(code != 1 for code in statuses) or not stages or _stage_words(stages[-1])[:1] not in (['grep'], ['rg']):
+            return False
+        found = True
+    return found
+
+
 def _observed_verification_outcome(command, outcome):
     statements = top_level_statements(command)
     overall = verification_exit_code(outcome)
@@ -1556,6 +1827,9 @@ def _observed_verification_outcome(command, outcome):
     # Match the observed command and all of its pipeline stages in execution order.
     next_check = 0
     verdict = 0
+    passed_primary = False
+    output_text = entry_output(outcome)
+    output_text = strip_ansi(output_text) if isinstance(output_text, str) else ''
     expected_commands = {stages for stages, _ in expected}
     for record in records:
         if not isinstance(record, Mapping) or not isinstance(source := record.get('command'), str):
@@ -1571,8 +1845,16 @@ def _observed_verification_outcome(command, outcome):
         codes = record.get('pipestatus')
         if not isinstance(codes, list) or len(codes) != len(stages) or not all(map(_valid_verification_code, codes)):
             return None
-        verdict = max(verdict, *(codes[i] for i in expected[next_check][1]))
+        code = max(codes[i] for i in expected[next_check][1])
+        if code == 0:
+            passed_primary = True
+        if not (code == 1 and passed_primary and _is_missing_python_module(record, output_text)):
+            verdict = max(verdict, code)
         next_check += 1
-    if next_check != len(expected) or (verdict == 0 and overall != 0):
+    if next_check != len(expected):
+        return None
+    if verdict == 0 and overall != 0 and (
+        overall != 1 or not passed_primary or not _only_ignorable_misses(records, output_text)
+    ):
         return None
     return verdict

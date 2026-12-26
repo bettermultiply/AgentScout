@@ -4,10 +4,18 @@ from types import SimpleNamespace
 from assets.policy.coding import specagent, verification
 from assets.policy.verification import decisions
 from ascout_policy import Admit, ForkTrigger, MatchVerdict, PolicyState
-from ascout_policy.verification import is_verification_command, verification_outcome
+from ascout_policy.info_match import is_readonly_action
+from ascout_policy.verification import admit_verification, is_verification_command, verification_outcome, verification_ran_all_commands
 
 
 class VerificationAdmissionTest(unittest.TestCase):
+    def test_failed_check_after_cd_preambles_counts_as_run(self):
+        check = 'python -m pytest tests/test_self.py -q'
+        self.assertTrue(verification_ran_all_commands(f'cd /ws && {check}', False))
+        self.assertTrue(verification_ran_all_commands(f'cd /ws && cd tests && {check}', False))
+        self.assertFalse(verification_ran_all_commands(f'make && {check}', False))
+        self.assertFalse(verification_ran_all_commands(f'cd /ws && ls tests && {check}', False))
+
     def test_verification_pipelines(self):
         root = '/home/ascout/workspace/AgentScout'
         cases = (
@@ -30,6 +38,155 @@ class VerificationAdmissionTest(unittest.TestCase):
                         self.assertEqual(verification_outcome(command, outcome), code)
                         self.assertEqual(verification_outcome(command, outcome, compound=True), code)
                         self.assert_match(command, outcome, compatible=code == 0)
+
+    def test_readonly_preamble_admits_compound_verification_immediately(self):
+        for check in (
+            'python -m pytest tests -q 2>&1 | tail -4; echo "exit=${PIPESTATUS[0]}"',
+            'python -m pytest tests -q > /tmp/nddata.log 2>&1; echo "exit code: $?"; grep failed /tmp/nddata.log',
+        ):
+            for prefix in ('cd /ws && ', 'cd /ws && cd tests && ', 'ls tests; ', 'cd /ws; ',
+                           'cd /ws && ls tests && '):
+                with self.subTest(prefix=prefix, check=check):
+                    self.assert_admission(prefix + check, True)
+            for prefix in ('echo x > a && ', 'mkdir -p tests && ', 'printf x >/dev/null; ',
+                           '(cd /ws) && ', 'git stash && ', 'ls tests 2>/dev/null; '):
+                with self.subTest(prefix=prefix, check=check):
+                    self.assert_admission(prefix + check, Admit.deferred(ForkTrigger(len(prefix))))
+
+    def test_sphinx_preamble_with_grep_pipeline(self):
+        path = 'sphinx/ext/autodoc/__init__.py'
+        grep = f'grep -nE " +$" {path}'
+        runner = 'python -m pytest tests/test_ext_autodoc.py -q'
+        command = (f'cd /ws && sed -n 725,745p {path} && echo "---" && {grep} | head -5; '
+                   f'echo "=== test ==="; echo "running" && {runner}')
+        self.assertTrue(is_readonly_action('bash', {'command': grep}))
+        self.assertIs(admit_verification(command), True)
+        self.assert_admission(command, True)
+        self.assertEqual(verification_outcome(command, {'exit_code': 0, 'subcommands': [
+            {'command': grep, 'pipeline_commands': [grep, 'head -5'], 'pipestatus': [1, 0]},
+            {'command': runner, 'pipestatus': [0]},
+        ]}, compound=True), 0)
+
+    def test_pylint_preamble_with_ls_pipeline(self):
+        self.assert_admission("cd /ws && ls tests/*.py | tr '\\n' ' '; echo; "
+                              'python -m pytest tests/test_self.py -q', True)
+
+    def test_double_quoted_expansions_are_not_readonly_preambles(self):
+        for expansion in ('$VAR', '${VAR}', '$(id)', '$?', '`id`'):
+            for preamble in (f'echo "{expansion}"', f'ls tests | tr "{expansion}" x'):
+                with self.subTest(preamble=preamble):
+                    self.assertFalse(is_readonly_action('bash', {'command': preamble}))
+                    prefix = preamble + '; '
+                    expected = (False if expansion in ('$(id)', '`id`')
+                                else Admit.deferred(ForkTrigger(len(prefix))))
+                    self.assert_admission(prefix + 'pytest', expected)
+
+    def test_trailing_search_miss_does_not_hide_observed_pytest_pass(self):
+        runner = 'python -m pytest tests -q'
+        log_runner = runner + ' > /tmp/nddata.log 2>&1'
+        display = 'echo "exit code: $?"'
+        for stages, codes, expected in (
+            ([(log_runner,), (display,), ('grep -aciE "failed" /tmp/nddata.log',)], [(0,), (0,), (1,)], 0),
+            ([(runner,), ("sed -n '1,40p' CHANGES.rst", 'grep foo')], [(0,), (0, 1)], 0),
+            ([(runner,), ('rg foo CHANGES.rst',)], [(0,), (1,)], 0),
+            ([(runner,), ('python -c "assert False"',)], [(0,), (1,)], None),
+            ([(runner,), ('git diff --exit-code',)], [(0,), (1,)], None),
+            ([(runner,), ('grep foo CHANGES.rst',)], [(0,), (2,)], None),
+            ([(runner,), ('git diff --exit-code',), ('grep foo CHANGES.rst',)], [(0,), (1,), (1,)], None),
+            ([(runner,), ('grep foo CHANGES.rst',)], [(0,), (0,)], None),
+        ):
+            command = (' && ' if len(stages[-1]) > 1 else '; ').join(' | '.join(stage) for stage in stages)
+            records = [dict(command=stage[0], pipeline_commands=list(stage), pipestatus=list(status),
+                            exit_code=status[-1]) for stage, status in zip(stages, codes)]
+            outcome = dict(exit_code=2 if codes[-1][-1] == 2 else 1, subcommands=records)
+            with self.subTest(command=command, codes=codes):
+                self.assert_match(command, outcome, compatible=expected == 0)
+                self.assertEqual(verification_outcome(command, outcome, compound=True), expected)
+
+    def test_python_interpreter_flags_admit_verification(self):
+        for flags in ('-W ignore', '-Wignore', '-u -B -W default', '-Bu -OO -W error::DeprecationWarning'):
+            with self.subTest(flags=flags):
+                command = f'python {flags} -m pytest test_requests.py -q 2>&1 | tail -3'
+                self.assertIs(admit_verification(command), True)
+                self.assertTrue(is_verification_command(command))
+                self.assert_admission(command, True)
+                self.assertIs(admit_verification(f'python {flags} tests/runtests.py'), True)
+        for flags in ('-W', '-W -u', '-X dev'):
+            with self.subTest(flags=flags):
+                self.assertFalse(is_verification_command(f'python {flags} -m pytest test_requests.py'))
+        self.assertFalse(is_verification_command('python -W'))
+
+    def test_readonly_python_linters_and_formatter_modes(self):
+        checks = (
+            'pylint pkg', 'flake8 pkg', 'ruff check foo.py', 'black --check foo.py',
+            'black --diff foo.py', 'isort --check-only foo.py', 'isort --check foo.py',
+            'isort --diff foo.py', 'isort -c foo.py',
+        )
+        non_checks = (
+            'pylint --generate-rcfile', 'black foo.py', 'black -- foo.py --check',
+            'isort foo.py', 'isort -- foo.py -c', 'ruff format foo.py',
+            'ruff check --fix foo.py', 'ruff check --fix-only foo.py',
+        )
+        for expected, commands in ((True, checks), (False, non_checks)):
+            for args in commands:
+                for prefix in ('', 'python -m '):
+                    command = prefix + args
+                    with self.subTest(command=command):
+                        self.assertIs(admit_verification(command), expected)
+                        self.assertIs(is_verification_command(command), expected)
+                        self.assert_admission(command, expected)
+
+    def test_trailing_uninstalled_mypy_does_not_hide_passing_checks(self):
+        stages = [
+            ('python -m pytest tests/test_self.py tests/config -q 2>&1', 'tail -2'),
+            ('python -m pylint pylint 2>&1', 'tail -3'),
+            ('python -W ignore -m mypy pylint 2>&1', 'tail -3'),
+        ]
+        command = 'cd /ws && ' + '; '.join(' | '.join(stage) for stage in stages)
+        records = [dict(command=stage[0], pipeline_commands=list(stage), pipestatus=[code, 0], exit_code=0)
+                   for stage, code in zip(stages, (0, 0, 1))]
+        for output, code in (('python: No module named mypy', 0), ('pylint/foo.py:1: error: bad type', 1),
+                             ('python: No module named mypy_extensions', 1),
+                             ('pylint/foo.py:1: error: No module named mypy', 1)):
+            with self.subTest(output=output):
+                outcome = dict(exit_code=0, subcommands=records, content=output)
+                self.assertEqual(verification_outcome(command, outcome, compound=True), code)
+                self.assert_match(command, outcome, compatible=code == 0)
+        for standalone, outcome in (
+            ('python -m mypy pylint', dict(exit_code=1, content='No module named mypy')),
+            (' | '.join(stages[-1]), dict(exit_code=0, subcommands=records[-1:], content='No module named mypy')),
+        ):
+            with self.subTest(standalone=standalone):
+                self.assertEqual(verification_outcome(standalone, outcome, compound=True), 1)
+                self.assert_match(standalone, outcome, compatible=False)
+
+        reordered = 'cd /ws && ' + '; '.join(' | '.join(stage) for stage in stages[::-1])
+        outcome = dict(exit_code=0, subcommands=records[::-1], content='No module named mypy')
+        self.assertEqual(verification_outcome(reordered, outcome, compound=True), 1)
+        self.assert_match(reordered, outcome, compatible=False)
+
+    def test_trailing_uninstalled_flakeqa_does_not_hide_django_pass(self):
+        runner = 'python tests/runtests.py queries 2>&1'
+        echo = 'echo "--- flake ---"'
+        for module, exit_code, output, expected in (
+            ('flakeqa', 1, 'python: No module named flakeqa', 0),
+            ('flakeqa.cli', 1, 'python: No module named \x1b[31m"flakeqa"\x1b[0m', 0),
+            ('flakeqa.cli', 1, "python: Error while finding module specification for 'flakeqa.cli' "
+                               "(ModuleNotFoundError: No module named 'flakeqa')", 0),
+            ('flakeqa', 1, 'flakeqa reported a lint error', None),
+            ('flakeqa', 2, 'python: No module named flakeqa', None),
+            ('unittest', 1, 'python: No module named unittest', 1),
+        ):
+            diagnostic = f'python -m {module} django'
+            command = f'cd /ws && {runner} | tail -3; {echo}; {diagnostic}'
+            outcome = dict(exit_code=exit_code, output_text=output, subcommands=[
+                dict(command=runner, pipeline_commands=[runner, 'tail -3'], pipestatus=[0, 0]),
+                dict(command=echo, pipestatus=[0]),
+                dict(command=diagnostic, pipestatus=[exit_code], exit_code=exit_code),
+            ])
+            with self.subTest(module=module, output=output, exit_code=exit_code):
+                self.assertEqual(verification_outcome(command, outcome, compound=True), expected)
+                self.assert_match(command, outcome, compatible=expected == 0)
 
     def test_mutating_prefix_still_defers(self):
         for prefix in ('echo x > a && ', 'mkdir -p .scratch && '):

@@ -11,7 +11,7 @@ from typing import Any
 
 import ascout_policy as ap
 from ascout_policy.degradation import should_stop_degraded
-from ascout_policy.guards import is_scratch_write, path_overlaps, workspace_shell_boundary
+from ascout_policy.guards import is_scratch_write, is_workspace_write, path_overlaps, workspace_shell_boundary
 from ascout_policy.info_match import _coverage, extract_info_set, is_readonly_action
 from ascout_policy.readonly_salvage import ReadonlySalvageBatch, collect_readonly_salvage
 
@@ -48,7 +48,7 @@ def _readonly_action(tool: str | None, arguments: Mapping[str, Any]) -> bool:
 def _write_paths(record: ap.ActionWriteRecord, workspace: str) -> set[str]:
     return {
         _normalize_path(path, workspace)
-        for path in record.published_paths if not is_scratch_write(path, workspace)
+        for path in record.published_paths if is_workspace_write(path, workspace)
     }
 
 
@@ -64,7 +64,7 @@ def _entry_write_paths(
 
     if entry.tool_name in ('edit', 'write') and entry.status is ap.ActionStatus.SUCCEEDED:
         path = entry.arguments.get('path')
-        if isinstance(path, str) and path and not is_scratch_write(path, workspace):
+        if is_workspace_write(path, workspace):
             return True, {_normalize_path(path, workspace)}
     return False, set()
 

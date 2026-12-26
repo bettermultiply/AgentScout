@@ -8,7 +8,7 @@ from typing import Any
 import ascout_policy as ap
 from ascout_policy.info_match import InfoSet, _has_facts, _match_info, _merge, extract_info_set, filter_novel_readonly
 from ascout_policy.shell_parse import entry_output
-from ascout_policy.verification import contains_verification, is_verification_command
+from ascout_policy.verification import contains_verification, is_verification_command, is_workspace_mutation
 
 _REFERENCE_HEADER = 'Additional message for reference:'
 
@@ -125,8 +125,15 @@ def collect_readonly_salvage(
     workspace: str | None,
     config: Mapping[str, Any] | None = None,
     policy_state: ap.PolicyState | None = None,
+    action_writes: ap.ActionWrites | None = None,
 ) -> list[ap.DeliveredResult]:
-    actions = [entry for entry in candidate_results if entry.tool_name]
+    writes_by_action = {record.action_id: record for record in action_writes.by_action} if action_writes else {}
+    actions = []
+    for entry in candidate_results:
+        if is_workspace_mutation(entry, workspace, record=writes_by_action.get(entry.action_id)):
+            break
+        if entry.tool_name:
+            actions.append(entry)
     if not actions:
         return []
     authority_entries = authority_observations if authority_observations is not None else history

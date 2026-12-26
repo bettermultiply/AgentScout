@@ -1,12 +1,64 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import ascout_policy as ap
+from assets.policy.coding import verification
 from ascout_policy.info_match import filter_novel_readonly
 from ascout_policy.readonly_salvage import collect_readonly_salvage
-from ascout_policy.verification import verification_outcome
+from ascout_policy.guards import is_workspace_write
+from ascout_policy.verification import is_workspace_mutation, verification_outcome
 
 
 class VerificationOutcomeTest(unittest.TestCase):
+    def test_expected_failure_stops_before_workspace_mutation(self):
+        for command, expected in (
+            ('git stash && git status --short && git stash list', ap.Extent.STOP),
+            ('git checkout -- module.py', ap.Extent.STOP),
+            ('git diff', ap.Extent.CONTINUE),
+            ('git status', ap.Extent.CONTINUE),
+            ('git log', ap.Extent.CONTINUE),
+            ('git show', ap.Extent.CONTINUE),
+            ('git rev-parse HEAD', ap.Extent.CONTINUE),
+            ('git branch --show-current', ap.Extent.CONTINUE),
+            ('grep foo module.py', ap.Extent.CONTINUE),
+        ):
+            with self.subTest(command=command):
+                facts = ap.SemanticFacts._from_raw({
+                    'workspace': '/workspace', 'proposal_provenance': {'label': 'expected_test_failure'},
+                    'next_action': {'name': 'bash', 'arguments': {'command': command}},
+                })
+                self.assertIs(verification.extent(ap.Progress(0, ap.Phase.TOOL_EXECUTION),
+                                                   ap.ResultFacts._from_raw({}), facts), expected)
+
+    def test_pass_continues_to_follow_up_verification_but_expected_failure_stops(self):
+        for label, expected in (('verification_pass', ap.Extent.CONTINUE),
+                                ('expected_test_failure', ap.Extent.STOP)):
+            with self.subTest(label=label):
+                facts = ap.SemanticFacts._from_raw({
+                    'proposal_provenance': {'label': label},
+                    'next_action': {'name': 'bash', 'arguments': {'command': 'python -m pytest tests -q'}},
+                })
+                self.assertIs(verification.extent(ap.Progress(0, ap.Phase.TOOL_EXECUTION),
+                                                   ap.ResultFacts._from_raw({}), facts), expected)
+
+    def test_predict_keeps_pass_proposal_even_when_model_predicts_failure(self):
+        for prediction, expected in (('fail', ['verification_pass', 'expected_test_failure']),
+                                     ('pass', ['verification_pass']),
+                                     ('both', ['verification_pass', 'expected_test_failure'])):
+            with self.subTest(prediction=prediction):
+                complete = Mock(return_value={'text': prediction})
+                batch = verification.predict(SimpleNamespace(arguments={'command': 'pytest -q'}), (), {
+                    'predictor_model': 'fake/model',
+                    'on_failure': {'model': 'fake/model', 'thinking': 'low', 'guidance': 'Find the cause.'},
+                }, SimpleNamespace(model_complete=complete))
+                complete.assert_called_once()
+                self.assertEqual([p.provenance.label for p in batch.proposals], expected)
+
+    def test_verification_effect_denies_workspace_traversal(self):
+        action = ap.EffectAction('tool', 'bash', {'command': 'cd .. && git status'})
+        self.assertEqual(verification.effect(action), ap.Effect.deny('outside_workspace_boundary'))
+
     def test_runner_exit_codes_with_and_without_pipeline(self):
         for runner, failure in [('cargo test --lib runtime::backends::filesystem::materialize', 101),
                                 ('tsc --noEmit', 2)]:
@@ -73,6 +125,45 @@ class VerificationOutcomeTest(unittest.TestCase):
 
 
 class ReadonlySalvageTest(unittest.TestCase):
+    def test_git_index_refresh_is_not_a_workspace_mutation(self):
+        for path in ('/workspace/.git/index', '.git/index.lock'):
+            with self.subTest(path=path):
+                record = ap.ActionWriteRecord._from_raw({'mounts': {'workspace': {'paths': [path]}}})
+                self.assertFalse(is_workspace_write(path, '/workspace'))
+                for command, expected in (('git status', False), ('git stash', True),
+                                          ('git stash pop', True), ('git reset HEAD', True)):
+                    entry = ap.ToolRecord._from_raw(dict(name='bash', status='succeeded',
+                                                         arguments={'command': command}))
+                    self.assertEqual(is_workspace_mutation(entry, '/workspace', record=record), expected)
+
+    def test_stops_salvage_at_first_workspace_mutation(self):
+        stash_paths = (None, [], ['/workspace/.git/index'], ['/workspace/.git/refs/stash'])
+        for command, path_cases in (
+            ('git stash && git status --short && git stash list', stash_paths),
+            ('git stash pop && git status --short', stash_paths),
+            # Read-only command classification must not hide recorded Git metadata mutations.
+            ('git status', tuple([f'/workspace/.git/{path}'] for path in (
+                'refs/stash', 'HEAD', 'ORIG_HEAD', 'objects/aa/bb', 'logs/HEAD', 'AUTO_MERGE',
+            ))),
+        ):
+            for paths in path_cases:
+                with self.subTest(command=command, paths=paths):
+                    entries = [ap.ToolRecord._from_raw(dict(
+                        action_id=action_id, tool_name='bash', status='succeeded', exit_code=0,
+                        arguments={'command': shell}, content=output,
+                    )) for action_id, shell, output in (
+                        ('before', 'cat module.py', 'original content'),
+                        ('mutation', command, 'Updated workspace'),
+                        ('after', 'git status --short', 'M module.py'),
+                    )]
+                    writes = {} if paths is None else {'action_writes': ap.ActionWrites._from_raw({'by_action': [
+                        {'action_id': 'mutation', 'mounts': {'workspace': {'paths': paths}}},
+                    ]})}
+                    delivered = collect_readonly_salvage(candidate_results=entries, history=(),
+                                                         authority_observations=None, action_freshness=None,
+                                                         workspace='/workspace', **writes)
+                    self.assertEqual([item.id for item in delivered], ['before'])
+
     def test_only_delivers_usable_bash_output(self):
         def bash(action_id, command, content, **fields):
             return dict(action_id=action_id, tool_name='bash', arguments={'command': command},
