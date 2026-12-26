@@ -9,7 +9,7 @@ from typing import Any
 import ascout_policy as ap
 from ascout_policy.repo_profile import RepoProfile
 from ascout_policy.repo_test_index import RepoTestIndex
-from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
+from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY, PytestAdapter
 
 from ascout_policy.guards import check_workspace_effect, is_workspace_write, last_turn_authority_tools, record_wrote_workspace
 from ascout_policy.info_match import is_readonly_action
@@ -33,6 +33,7 @@ from ascout_policy.verification import (
     verification_tail,
 )
 
+_PYTEST = PytestAdapter()
 _FRESH_VERIFICATION = 'Reference\nFresh speculative verification on current unmodified workspace'
 
 
@@ -314,6 +315,55 @@ def extent(
     return ap.Extent.CONTINUE
 
 
+def _registry_match(candidate, actions, calls, claimed, premise, workspace):
+    if not candidate.tool_reuse_eligible:
+        return None
+    records = [(item, None) for item in actions] if all(
+        _no_write_intent(item.tool_name, item.arguments) for item in actions
+    ) else []
+    # Authority observations can inform summaries but are not live tool-reuse sources.
+    if premise == 'unmodified':
+        records.extend((ap.ToolRecord._from_raw(item), item['branch_id'])
+                       for item in candidate.sibling_reusable_tools if item.get('branch_id'))
+    sources = []
+    for item, branch in records:
+        source = _verification_command(item)
+        if (not item.action_id.strip() or not source or '|' in source
+                or not is_non_mutating_verification(source)
+                or (code := verification_entry_outcome(item)) is None):
+            continue
+        result = item.result if isinstance(item.result, Mapping) else {}
+        is_error = result.get('is_error', item.is_error)
+        if ((type(is_error) is bool and is_error != (code != 0))
+                or any(isinstance(fields, Mapping) and fields.get('truncated')
+                       for fields in (result, result.get('details'), result.get('payload')))):
+            continue
+        # Local records expose both a capped summary and the original content.
+        output = entry_output(result) if 'content' in result else entry_output(item)
+        if code:
+            output = output.removesuffix(f'\n\nCommand exited with code {code}')
+        sources.append((CachedRun(source, output, code), ap.ToolReuseSource(item.action_id, branch), item.arguments))
+    for call in calls:
+        target = call.get('id')
+        command = _verification_command(call)
+        if (not isinstance(target, str) or not target.strip() or target in claimed
+                or not command or not is_non_mutating_verification(command)
+                or ('|' in command and '2>&1 |' not in command and 'pytest' not in command)):
+            continue
+        selected = [(run, ref) for run, ref, args in sources if _same_shell_context(args, call.get('arguments') or {})]
+        if not selected:
+            continue
+        runs, refs = zip(*selected)
+        plan = DEFAULT_REGISTRY.match(runs, command, workspace)
+        if plan is None or plan.category == 'legacy exact':
+            continue
+        args = {'target_action_id': target, 'arguments': {'command': plan.command}, 'output_position': 'pipe'}
+        reuse = (ap.ToolReuse(source_action_id=refs[0].action_id, **args)
+                 if len(refs) == 1 and refs[0].branch_id is None else ap.ToolReuse(sources=refs, **args))
+        return ap.Match.incompatible({'premise': premise, 'command_matched': True}, reusable_tools=[reuse])
+    return None
+
+
 def match(
     authority: ap.CandidateFacts,
     authority_suffix: ap.AuthoritySuffix,
@@ -348,7 +398,10 @@ def match(
     if not calls and not pending_authority:
         return ap.Match.incompatible({'premise': premise})
 
+    claimed = set(authority.claimed_targets)
     if cand is None:
+        if registry_match := _registry_match(candidate, actions, calls, claimed, premise, workspace):
+            return registry_match
         details = {'has_candidate_verification': False}
         if (
             premise == 'unmodified'
@@ -364,7 +417,6 @@ def match(
         return ap.Match.incompatible(details)
     action, cand_cmd, source_args = cand
 
-    claimed = set(authority.claimed_targets)
     source = {'name': 'bash', 'arguments': {'command': cand_cmd}}
     matching_calls = [
         (call['id'], auth_cmd)
@@ -377,17 +429,6 @@ def match(
                       if verification_output_covers(cand_cmd, auth_cmd)
                       and (action is not None or covers_verification(auth_cmd, cand_cmd, workspace))), None)
     remainder = {}
-    registry_reuse = None
-    source_records = []
-    source_runs = []
-    if action is not None and candidate.tool_reuse_eligible:
-        available = [*actions, *authority_observations]
-        source_records = [item for item in available
-                          if _verification_command(item) is not None
-                          and verification_entry_outcome(item) is not None]
-        source_runs = [CachedRun(_verification_command(item), entry_output(item),
-                                 verification_entry_outcome(item) or 0)
-                       for item in source_records]
 
     if target_id is None and candidate.tool_reuse_eligible and (action is None or action.action_id.strip()):
         exit_code = verification_entry_outcome(action) if action is not None else None
@@ -421,36 +462,19 @@ def match(
                     target_id = call['id']
                     remainder = {'arguments': {'command': filter_cmd}, 'output_position': 'pipe'}
                     break
-    if target_id is None and action is not None and candidate.tool_reuse_eligible and source_runs:
-        for call in calls:
-            auth_action_id = call.get('id')
-            auth_cmd = _verification_command(call)
-            if (not isinstance(auth_action_id, str) or not auth_action_id.strip()
-                    or auth_action_id in claimed or not auth_cmd or '|' in cand_cmd
-                    or ('|' in auth_cmd and '2>&1 |' not in auth_cmd)
-                    or ('pytest' in auth_cmd and '|' in auth_cmd
-                        and not any('rootdir:' in run.output_text for run in source_runs))
-                    or not is_non_mutating_verification(auth_cmd)):
-                continue
-            plan = DEFAULT_REGISTRY.match(source_runs, auth_cmd, workspace)
-            if plan is None or plan.category == 'legacy exact':
-                continue
-            source_refs = tuple(ap.ToolReuseSource(item.action_id, item.source_branch_id)
-                                for item in source_records if item.action_id)
-            registry_reuse = (ap.ToolReuse(target_action_id=auth_action_id,
-                                           arguments={'command': plan.command}, output_position='pipe',
-                                           sources=source_refs)
-                              if len(source_refs) > 1 else
-                              ap.ToolReuse(source_action_id=action.action_id, target_action_id=auth_action_id,
-                                           arguments={'command': plan.command}, output_position='pipe'))
-            break
-    if registry_reuse is not None:
-        return ap.Match.incompatible(
-            {'premise': premise, 'command_matched': True},
-            reusable_tools=[registry_reuse],
-            salvageable_results=[ap.DeliveredResult(
-                id=action.action_id, notification='Reused fresh verification.', files=())],
-        )
+    if target_id is None and action is None and candidate.tool_reuse_eligible:
+        for call in bash_calls:
+            args = call.get('arguments') or {}
+            command = args.get('command')
+            if (isinstance(command, str) and _same_shell_context(source_args, args)
+                    and _PYTEST.overlaps(cand_cmd, command, workspace)):
+                return ap.Match.incompatible({
+                    'premise': premise, 'command_matched': True,
+                    'verification_running': True, 'target_action_id': call['id'],
+                })
+    if target_id is None:
+        if registry_match := _registry_match(candidate, actions, calls, claimed, premise, workspace):
+            return registry_match
     details = {'premise': premise, 'command_matched': target_id is not None}
     if target_id is not None:
         if (

@@ -1,4 +1,6 @@
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -10,6 +12,37 @@ from ascout_policy.verification_matcher import CachedRun, DEFAULT_REGISTRY
 WORKSPACE = "/tmp/project"
 COMMAND = "pytest tests/test_sample.py"
 OUTPUT = "============================== 1 passed in 0.01s ===============================\n"
+
+
+class CompoundReplayTests(unittest.TestCase):
+    def test_replays_each_matched_segment_with_the_original_pipeline_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = Path(directory, 'pytest')
+            runner.write_text('#!/bin/sh\nprintf "uncached\\n"\n')
+            runner.chmod(0o755)
+            check = f'{runner} tests/test_sample.py -q'
+            missing = f'{runner} tests/test_other.py -q'
+            source = CachedRun(check, '1 failed in 0.01s\n', 1)
+            command = f'{check} 2>&1 | tail -1 && echo "quoted ; && text"; {missing}; {check} 2>&1 | tail -1'
+            plan = DEFAULT_REGISTRY.match(source, command, directory)
+            self.assertIsNotNone(plan)
+            self.assertEqual(plan.category, 'compound')
+            self.assertIn(missing, plan.command)
+            for options, status, expected in [
+                ([], 0, '1 failed in 0.01s\nquoted ; && text\nuncached\n1 failed in 0.01s\n'),
+                (['-o', 'pipefail'], 1, '1 failed in 0.01s\nuncached\n1 failed in 0.01s\n'),
+            ]:
+                run = subprocess.run(['bash', *options, '-c', plan.command], input=source.output_text,
+                                     text=True, capture_output=True, cwd=directory)
+                self.assertEqual((run.returncode, run.stdout, run.stderr), (status, expected, ''))
+
+    def test_never_splits_across_a_write_or_snapshot_boundary(self):
+        source = CachedRun(COMMAND, OUTPUT, 0)
+        check = f'{COMMAND} 2>&1 | tail -1'
+        for suffix in ('git stash && git stash pop', 'git checkout main', 'cd other && git diff',
+                       'touch report', 'git diff >> report'):
+            with self.subTest(suffix=suffix):
+                self.assertIsNone(DEFAULT_REGISTRY.match(source, f'{check}; {suffix}', WORKSPACE))
 
 
 def test_non_verbose_exact_run_is_reusable():

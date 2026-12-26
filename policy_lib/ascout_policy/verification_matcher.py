@@ -63,49 +63,49 @@ class AdapterRegistry:
         return next((result for a in self.adapters if (result := a.prepare(command, workspace))), None)
 
     def match(self, cached: CachedRun | Sequence[CachedRun], command: str, workspace: str) -> ReplayPlan | None:
-        if isinstance(cached, CachedRun) and not _usable(cached):
-            return None
-        sources = tuple(run for run in _sources(cached) if _usable(run))
-        if not sources:
+        runs = _sources(cached)
+        if not any(_usable(run) for run in runs):
             return None
         authority = _stash(command, workspace)
         if authority:
             command = authority[0] + authority[2]
+        elif (compound := _split_compound(command, workspace)) is not None:
+            prefix, segments = compound
+            if not _readonly_segments(segments):
+                return None
+            plans = [self.match(cached, prefix + segment, workspace) for segment, _ in segments]
+            matched = [plan for plan in plans if plan and plan.category != 'legacy exact']
+            if not matched:
+                return None
+            multiple = len(matched) > 1
+            parts = []
+            for (segment, separator), plan in zip(segments, plans):
+                if plan in matched:
+                    segment = plan.command[len(prefix):]
+                    if multiple:
+                        segment = '{ ' + segment + '; } < "$_ascout_input"'
+                parts.append(segment + separator)
+            replay = ''.join(parts)
+            if multiple:
+                replay = ('( _ascout_input=$(mktemp) || exit $?; '
+                          'trap \'rm -f -- "$_ascout_input"\' EXIT; '
+                          'cat > "$_ascout_input" || exit $?; ' + replay + ' )')
+            return ReplayPlan(prefix + replay, 'compound', tuple(unit for plan in matched for unit in plan.units),
+                              any(plan.needs_collection for plan in matched))
         runs = tuple(replace(run, command=stash[0] + stash[2]) if (stash := _stash(run.command, workspace)) else run
-                     for run in sources)
-        fingerprints = tuple(_fingerprint(run) for run in runs)
+                     for run in runs)
+        fingerprints = tuple(_fingerprint(run) if _usable(run) else None for run in runs)
         source_arg = runs[0] if isinstance(cached, CachedRun) else runs
         plan = next((result for adapter in self.adapters
                      if (result := adapter.match(source_arg, command, workspace))), None)
-        combined_plan = plan
-        single_plans = []
-        if len(runs) > 1:
-            for run in runs:
-                if single_plan := self.match(run, command, workspace):
-                    single_plans.append(single_plan)
-
-        # Prefer the plan with the strongest evidence. An exact replay from a
-        # source is the safest option; otherwise a combined plan that covers
-        # more attributed units wins over a partial single-source replay.
-        if combined_plan and combined_plan.category == 'exact' and not combined_plan.needs_collection:
-            plan = combined_plan
-        elif combined_plan and (not single_plans or len(combined_plan.units) >= max(
-                len(candidate.units) for candidate in single_plans)):
-            plan = combined_plan
-        elif single_plans:
-            plan = max(single_plans, key=lambda candidate: (
-                candidate.category == 'exact' and not candidate.needs_collection,
-                len(candidate.units),
-                not candidate.needs_collection,
-            ))
-        else:
-            plan = combined_plan
         if plan is None:
             # Preserve the established command-level matcher as a conservative
             # compatibility floor. New adapters may add stricter attribution,
             # but they must not reject a reuse the old matcher already proved.
             from .verification import match_verification_calls
             for index, run in reversed(tuple(enumerate(runs))):
+                if fingerprints[index] is None:
+                    continue
                 result = match_verification_calls(
                     [{'name': 'bash', 'arguments': {'command': run.command}}],
                     [{'name': 'bash', 'arguments': {'command': command}}],
@@ -190,7 +190,7 @@ def _copy_replay(config):
 # Consume each unquoted character once: nesting two + quantifiers here
 # exponentially backtracks when a long cd prefix is followed by a non-stash command.
 _WORD = r"(?:[\w./:@%+,=~-]|'[^'\n]*'|\"[^\"$`\\\n]*\")+"
-_TOKEN = re.compile(rf"2>&1|>>?|&&|\||\$\?|{_WORD}")
+_TOKEN = re.compile(rf"2>&1|>>?|&&|;|\||\$\?|{_WORD}")
 _READONLY = {'grep', 'tail', 'head'}
 _PATH = re.compile(r'[\w./+-]+')
 
@@ -204,11 +204,55 @@ def _words(text):
         raw = match[0]
         attached = tokens and match.start() == end
         if raw.startswith('~') or (attached and not (
-                tokens[-1][0] in {'>', '>>'} or tokens[-1][0] == 'EXIT=' and raw == '$?')):
+                raw in {';', '&&'} or tokens[-1][0] in {';', '&&', '>', '>>'}
+                or tokens[-1][0] == 'EXIT=' and raw == '$?')):
             return []
         tokens.append((raw, match.start()))
         end = match.end()
     return tokens if not text[end:].strip() else []
+
+
+def _split_compound(command, workspace):
+    tokens = _words(command)
+    if not tokens or '\n' in command or '\r' in command or '\0' in command:
+        return None
+    prefix = ''
+    if len(tokens) >= 4 and [tokens[0][0], tokens[2][0]] == ['cd', '&&']:
+        prefix = command[:tokens[3][1]]
+        if not _shell(prefix + 'true', workspace):
+            return None
+        tokens = tokens[3:]
+    if _shell(command, workspace) is not None:
+        return None
+    segments = []
+    start = len(prefix)
+    for index, (raw, pos) in enumerate(tokens):
+        if raw not in {'&&', ';'}:
+            continue
+        end = tokens[index + 1][1] if index + 1 < len(tokens) else len(command)
+        segment = command[start:pos].rstrip()
+        segments.append((segment, command[start + len(segment):end]))
+        start = end
+    if not segments:
+        return None
+    segments.append((command[start:], ''))
+    return prefix, segments
+
+
+def _readonly_segments(segments):
+    from .info_match import is_readonly_action
+    from .verification import is_non_mutating_verification
+
+    for segment, _ in segments:
+        tokens = [word for word, _ in _words(segment)]
+        if not tokens or tokens[0] == 'cd' or any(word in {'>', '>>', '$?'} for word in tokens):
+            return False
+        if (tokens[0] == 'echo' and not any(word == '|' for word in tokens)
+                or is_non_mutating_verification(segment)
+                or is_readonly_action('bash', {'command': segment})):
+            continue
+        return False
+    return True
 
 
 @dataclass(frozen=True)
@@ -247,7 +291,7 @@ def _shell(command, workspace):
             return None
         prefix = command[:tokens[3][1]]
         raw, tokens = raw[3:], tokens[3:]
-    operators = {'2>&1', '>', '>>', '|', '&&', '$?'}
+    operators = {'2>&1', '>', '>>', '|', '&&', ';', '$?'}
     split = next((i for i, x in enumerate(raw) if x in operators), len(raw))
     argv = tuple(shlex.split(' '.join(raw[:split])))
     rest = raw[split:]
@@ -444,6 +488,12 @@ def _subset(a, b):
     ))
 
 
+def _pytest_overlap(a, b):
+    return ((a.cwd, a.runner, a.options) == (b.cwd, b.runner, b.options)
+            and (not a.targets or not b.targets or any(
+                _covers(t, u) or _covers(u, t) for t in a.targets for u in b.targets)))
+
+
 class PytestAdapter:
     """Replay ordinary pytest runs; decline options or streams outside the supported grammar.
 
@@ -458,6 +508,18 @@ class PytestAdapter:
             return None
         return check.prefix + shlex.join((*check.argv, '-v')) + ' -v' * max(0, -check.verbosity) + check.suffix
 
+    def overlaps(self, source: str, command: str, workspace: str) -> bool:
+        a = _parse(source, workspace)
+        if a is None or a.suffix.strip() not in {'', '2>&1'}:
+            return False
+        if (compound := _split_compound(command, workspace)) is not None:
+            prefix, segments = compound
+            if not _readonly_segments(segments):
+                return False
+            command = prefix + segments[0][0]
+        b = _parse(command, workspace)
+        return b is not None and '>' not in b.suffix.replace('2>&1', '') and _pytest_overlap(a, b)
+
     def match(self, cached: CachedRun | Sequence[CachedRun], command: str, workspace: str) -> ReplayPlan | None:
         b = _parse(command, workspace)
         if b is None:
@@ -469,7 +531,7 @@ class PytestAdapter:
         category = ''
         for index, run in enumerate(runs):
             a = _parse(run.command, workspace) if fingerprints[index] else None
-            if not a or a.suffix.strip() not in {'', '2>&1'} or (a.cwd, a.runner, a.options) != (b.cwd, b.runner, b.options):
+            if not a or a.suffix.strip() not in {'', '2>&1'} or not _pytest_overlap(a, b):
                 continue
             if (report := _report(run.output_text, run.exit_code)) is None:
                 continue
@@ -477,9 +539,9 @@ class PytestAdapter:
             exact = _same(a, b)
             if exact and a.verbosity == b.verbosity:
                 return ReplayPlan(_script(b, '_copy_replay', (fingerprints, (index,), b.argv)), 'exact', units or (), False)
-            if set(counts) - {'passed', 'failed', 'deselected'}:
-                continue
             quiet = units is None
+            if quiet and set(counts) - {'passed', 'failed', 'deselected', 'warning', 'warnings'}:
+                continue
             if quiet and (not _subset(a, b) or not (counts['passed'] or counts['failed'])):
                 continue
             root = re.search(r'^rootdir: (/[^\n]+?)(?:, configfile:.*)?$', _ANSI.sub('', run.output_text), re.M)
@@ -609,7 +671,12 @@ class _GenericAdapter:
         runs = _sources(cached)
         sources = [None] * len(runs)
         indices = []
+        parsed = _parse(command, workspace)
         for index, run in enumerate(runs):
+            if parsed and _parse(run.command, workspace):
+                # A supported pytest invocation needs an attributable report,
+                # not a generic copy of an incomplete or inconsistent stream.
+                continue
             if not _usable(run) or _OUTPUT_TRUNCATION.search(run.output_text) or (previous := _legacy_command(run.command, workspace)) is None:
                 continue
             old_signature, shell = previous

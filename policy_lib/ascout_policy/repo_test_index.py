@@ -236,20 +236,20 @@ class RepoTestIndex:
 
     def affected_tests(self, changed_paths: Iterable[_Path], max_depth: int = 4,
                        limit: int | None = None) -> list[AffectedTest]:
-        """Rank changed tests, importers by hop count, then matching test names."""
+        """Rank changed tests, nearby name matches, and importers."""
         if max_depth < 0 or (limit is not None and limit < 0):
             raise ValueError('max_depth and limit must be nonnegative')
         paths = {p for value in changed_paths if (p := self._path(value)) is not None}
         seeds = {path.as_posix() for path in paths}
         queue = deque((path, 0) for path in seeds)
         seen = set(seeds)
-        ranks: dict[str, tuple[int, int, str]] = {}
+        ranks: dict[str, tuple[int, str]] = {}
         while queue:
             path, depth = queue.popleft()
             facts = self._files.get(path)
             if facts is not None and facts.is_test:
                 reason = 'changed_test' if depth == 0 else 'direct_import' if depth == 1 else 'transitive_import'
-                ranks[path] = (0, depth, reason)
+                ranks[path] = (depth, reason)
             if depth < max_depth:
                 dependents = self._dependents.get(path, ())
                 if depth == 0 and facts is None and path.endswith('.py'):
@@ -262,29 +262,48 @@ class RepoTestIndex:
                         seen.add(importer)
                         queue.append((importer, depth + 1))
 
-        for path in paths:
-            if path.suffix not in _PARSERS:
-                continue
-            source_dirs = [p for p in path.parent.parts if p not in {'src', 'tests', 'testing'}]
+        names = {path for path in paths if path.suffix in _PARSERS}
+        for path in names:
             for test in self._tests_by_name.get(_test_name(path), ()):
-                # Prefer the same module path once conventional layout segments
-                # are removed, e.g. src/pkg/api/auth.py -> tests/pkg/api/test_auth.py.
-                test_dirs = [p for p in PurePosixPath(test).parent.parts if p not in {'src', 'tests', 'testing'}]
-                common = 0
-                for a, b in zip(reversed(source_dirs), reversed(test_dirs)):
+                ranks.setdefault(test, (0, 'name_match'))
+
+        def dirs(path):
+            return tuple(p for p in path.parent.parts if p not in {'src', 'tests', 'testing'})
+
+        source_dirs = [(dirs(path), _test_name(path) if path in names else None) for path in paths]
+
+        def rank(row):
+            test, (depth, reason) = row
+            path = PurePosixPath(test)
+            test_dirs, name = dirs(path), _test_name(path)
+            common = named = suffix = 0
+            same_directory = False
+            for source, source_name in source_dirs:
+                prefix = 0
+                for a, b in zip(source, test_dirs):
                     if a != b:
                         break
-                    common += 1
-                rank = (1, -common, 'name_match')
-                if test not in ranks or rank < ranks[test]:
-                    ranks[test] = rank
+                    prefix += 1
+                common = max(common, prefix)
+                if name == source_name:
+                    same_directory |= source == test_dirs
+                    named = max(named, prefix)
+                    length = 0
+                    for a, b in zip(reversed(source), reversed(test_dirs)):
+                        if a != b:
+                            break
+                        length += 1
+                    suffix = max(suffix, length)
+            tier = (0 if reason == 'changed_test' else 1 if same_directory or named else
+                    2 if depth == 1 else 3 if depth else 4)
+            return tier, depth if tier == 3 else 0, -named, -common, -suffix, test
 
         result = []
         if limit == 0:
             return result
-        for test, (tier, depth, reason) in sorted(ranks.items(), key=lambda row: (row[1], row[0])):
+        for test, (depth, reason) in sorted(ranks.items(), key=rank):
             if self._is_file(PurePosixPath(test)):
-                result.append(AffectedTest(test, reason, depth if tier == 0 else None))
+                result.append(AffectedTest(test, reason, None if reason == 'name_match' else depth))
                 if len(result) == limit:
                     break
         return result

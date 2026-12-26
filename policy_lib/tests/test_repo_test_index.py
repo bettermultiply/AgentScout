@@ -36,22 +36,37 @@ class RepoTestIndexTests(unittest.TestCase):
 
         index = RepoTestIndex.build(self.root)
         ranked = [
+            AffectedTest('tests/pkg/api/test_auth.py', 'name_match', None),
             AffectedTest('src/pkg/api/tests/test_relative.py', 'direct_import', 1),
             AffectedTest(direct_test, 'direct_import', 1),
             AffectedTest('tests/test_public.py', 'transitive_import', 2),
             AffectedTest('tests/test_wrapper.py', 'transitive_import', 2),
-            AffectedTest('tests/pkg/api/test_auth.py', 'name_match', None),
             AffectedTest('other/test_auth.py', 'name_match', None),
         ]
         self.assertEqual(index.affected_tests([source]), ranked)
-        self.assertEqual(index.affected_tests([source], max_depth=1), ranked[:2] + ranked[4:])
+        self.assertEqual(index.affected_tests([source], max_depth=1), ranked[:3] + ranked[-1:])
         self.assertEqual(index.affected_tests([source, direct_test], limit=3),
-                         [AffectedTest(direct_test, 'changed_test', 0), ranked[0], ranked[2]])
+                         [AffectedTest(direct_test, 'changed_test', 0), *ranked[:2]])
         self.assertEqual(index.test_files, {test.path for test in ranked})
         self.assertEqual(index.tests_by_directory['tests'], {direct_test, 'tests/test_wrapper.py', 'tests/test_public.py'})
-        self.assertEqual(index.affected_tests(['src/pkg/api/__init__.py'], max_depth=1), ranked[:2])
+        self.assertEqual(index.affected_tests(['src/pkg/api/__init__.py'], max_depth=1), ranked[1:3])
         self.assertEqual(index.affected_tests([source], limit=0), [])
         self.assertEqual(index.affected_tests([self.root.parent / 'auth.py']), [])
+
+    def test_local_name_and_shared_directories_outrank_cross_package_imports(self):
+        source = self.write('astropy/nddata/mixins/ndarithmetic.py')
+        importer = 'from astropy.nddata.mixins import ndarithmetic\n'
+        expected = [
+            'astropy/nddata/mixins/tests/test_ndarithmetic.py',
+            'astropy/nddata/tests/test_api.py',
+            'astropy/convolution/tests/test_convolve_nddata.py',
+            'other/tests/test_ndarithmetic.py',
+        ]
+        for path in reversed(expected[:-1]):
+            self.write(path, importer)
+        self.write(expected[-1])
+        index = RepoTestIndex.build(self.root)
+        self.assertEqual([test.path for test in index.affected_tests([source])], expected)
 
     def test_update_matches_full_rebuild_at_each_step(self):
         source = self.write('pkg/api.py')

@@ -798,7 +798,9 @@ class TestAheadSalvageTest(unittest.TestCase):
                 self.assertEqual(self.disposition([call], action=None, finished=False, eligible=True,
                                                   active_tools=running, candidate_calls=running), ap.Wait())
 
-        for call in (bash(command + ' && ls tests'),
+        self.assertEqual(self.disposition([bash(command + ' && ls tests')], action=None, finished=False,
+                                          active_tools=running, candidate_calls=running), ap.Wait())
+        for call in (bash(command + ' && touch report'),
                      bash('python -m pytest tests/test_other.py -q 2>&1 | tail -3')):
             with self.subTest(call=call):
                 self.assertEqual(self.disposition([call], action=None, finished=False,
@@ -877,6 +879,35 @@ class TestAheadSalvageTest(unittest.TestCase):
 
 
 class TestAheadIntegrationRegression(unittest.TestCase):
+    def test_running_prediction_waits_for_pytest_with_keyword_and_pipe(self):
+        command = 'python -m pytest -v -p no:cacheprovider xarray/tests/test_merge.py'
+        authority = ('cd /ws && python -m pytest xarray/tests/test_merge.py '
+                     '-q -k attrs 2>&1 | tail -3 && git diff --stat')
+        active = [bash(command)]
+        match = policy.match(ap.CandidateFacts._from_raw({'tool_calls': [bash(authority)]}),
+                             ap.AuthoritySuffix._from_raw({}),
+                             ap.CandidateFacts._from_raw({'tool_reuse_eligible': True, 'active_tools': active}),
+                             [], ap.ActionFreshness._from_raw({}), '/ws', [], [])
+        self.assertIs(match.details.get('verification_running'), True)
+        self.assertEqual(match.details.get('target_action_id'), 'target')
+
+    def test_quiet_sibling_subset_reuses_with_exitfirst_and_tail(self):
+        paths = [f'xarray/tests/test_{name}.py' for name in ('dataset', 'variable', 'concat', 'combine', 'dataarray')]
+        authority = ap.CandidateFacts._from_raw({'tool_calls': [bash(
+            f'python -m pytest {" ".join(paths)} -q -x 2>&1 | tail -3')]})
+        sibling = dict(bash(f'python -m pytest {" ".join(paths[2:4])} -q -p no:cacheprovider'),
+                       branch_id='sibling', action_id='subset', status='succeeded',
+                       exit_code=0, output_text='2 passed in 0.10s\n')
+        candidate = ap.CandidateFacts._from_raw({'tool_reuse_eligible': True, 'sibling_reusable_tools': [sibling]})
+        match = policy.match(authority, ap.AuthoritySuffix._from_raw({}), candidate, [],
+                             ap.ActionFreshness._from_raw({}), '/ws', [], [])
+        reuse, = match.reusable_tools
+        self.assertEqual(reuse.sources, (ap.ToolReuseSource('subset', 'sibling'),))
+        self.assertEqual(reuse.target_action_id, 'target')
+        self.assertEqual(reuse.output_position, 'pipe')
+        self.assertTrue(reuse.arguments['command'].endswith(' 2>&1 | tail -3'))
+        self.assertIn('_pytest_replay(', reuse.arguments['command'].splitlines()[-1])
+
     def test_astropy_keyword_filter_pipe_reuses_predicted_pytest(self):
         source = result(
             command='python -m pytest -v astropy/nddata/mixins/tests/test_ndarithmetic.py',
