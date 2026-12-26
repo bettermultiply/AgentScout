@@ -31,7 +31,10 @@ export function packReuseSources(sources: readonly (Required<ToolReuseSource> & 
         const footer = `\n\nCommand exited with code ${exit_code}`;
         const text = result.isError && exit_code !== null && output.endsWith(footer) ? output.slice(0, -footer.length) : output;
         if (size + Buffer.byteLength(text) > limit) return undefined;
-        const entry = JSON.stringify({branch_id, action_id, exit_code, is_error: result.isError, text});
+        const details = result.details as {exitCode?: number; stdout?: string; stderr?: string} | undefined;
+        const entryValue = {branch_id, action_id, exit_code, is_error: result.isError, text,
+            ...(typeof details?.stdout === 'string' && typeof details?.stderr === 'string' ? {stdout: details.stdout, stderr: details.stderr} : {})};
+        const entry = JSON.stringify(entryValue);
         size += Buffer.byteLength(entry) + Number(entries.length > 0);
         if (size > limit) return undefined;
         entries.push(entry);
