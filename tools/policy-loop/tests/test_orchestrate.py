@@ -319,6 +319,70 @@ class OrchestrateTest(unittest.TestCase):
                 self.assertIn(parsed['decision'], ('stop', 'need_human'))
                 self.assertNotEqual(parsed['decision'], 'continue')
 
+    def test_invoke_agent_spills_only_oversized_prompts(self):
+        prompts_dir = self.state / 'prompts'
+        prefix = 'Read and follow the complete prompt and JSON context in '
+        suffix = '. Return only the required JSON object.'
+        with patch.object(corpus, 'STATE', self.state), patch.dict(os.environ, self.base_env()):
+            orchestrate._invoke_agent('planner', 'small prompt', {}, self.repo)
+            self.assertEqual(self.calls()[-1]['prompt'], 'small prompt')
+            self.assertFalse(prompts_dir.exists())
+            for template, prompt in [(False, 'x' * 140_000), (True, '测' * 33_000)]:
+                with self.subTest(template=template):
+                    command = [*self.planner, '{prompt}'] if template else self.planner
+                    with patch.dict(os.environ, POLICY_LOOP_PLANNER_CMD=json.dumps(command)):
+                        result = orchestrate._invoke_agent('planner', prompt, {}, self.repo)
+                    self.assertEqual(result['decision'], 'continue')
+                    pointer = self.calls()[-1]['prompt']
+                    self.assertTrue(pointer.startswith(prefix) and pointer.endswith(suffix))
+                    self.assertLess(len(pointer.encode('utf-8')), 1000)
+                    path = Path(pointer[len(prefix):-len(suffix)])
+                    self.assertEqual(path.parent, prompts_dir)
+                    self.assertEqual(path.read_text(encoding='utf-8'), prompt)
+
+    def test_selected_rows_prefers_latest_per_instance_only_without_round_records(self):
+        cursor = board.cursor(self.state)
+        folder = board.round_dir(self.state, cursor)
+        for n in range(20):
+            path = self.state / 'live' / f'{20 - n:02d}' / 'metrics.json'
+            corpus.dump(path, dict(run_id=f'local-{20 - n:02d}', instance='a', cost=n))
+            os.utime(path, (n + 1, n + 1))
+        live = orchestrate._live_metrics(self.state)
+        index = dict(runs=[
+            dict(run_id='local-01', instance='a', live_benchmark=True, recorded_at_ms=0),
+            dict(run_id='indexed-old', instance='a', live_benchmark=True, recorded_at_ms=15_000),
+            dict(run_id='indexed-only', instance='b', live_benchmark=True, recorded_at_ms=30_000),
+            dict(run_id='replay', instance='a', live_benchmark=False, recorded_at_ms=40_000),
+        ])
+        selected = orchestrate._selected_rows(self.state, index, cursor, live)
+        self.assertEqual({row['run_id'] for row in selected}, {'local-01', 'indexed-only'})
+        self.assertEqual(next(row['cost'] for row in selected if row['run_id'] == 'local-01'), 19)
+        corpus.dump(folder / 'first-pass.json', dict(run_ids=['local-02']))
+        corpus.dump(folder / 'actual.json', dict(run_ids=['local-03']))
+        selected = orchestrate._selected_rows(self.state, index, cursor, live)
+        self.assertEqual([row['run_id'] for row in selected], ['local-02', 'local-03'])
+        corpus.dump(folder / 'first-pass.json', dict(run_ids=[]))
+        corpus.dump(folder / 'actual.json', dict(run_ids=[]))
+        self.assertEqual(orchestrate._selected_rows(self.state, index, cursor, live), [])
+
+    def test_load_boards_summarizes_time_ledger_without_raw_samples(self):
+        path = self.state / 'reviews/01-time.json'
+        corpus.dump(path, dict(
+            matrix=['a'], baseline_policy='serial', main_policy_version='tool_only@test',
+            excluded_startup_failures=dict(count=0, run_ids=[]), cohorts=[dict(
+                model='mock', environment='mock', driver='mock', thinking='high',
+                baseline={'a': dict(runs=1, median_seconds=10, pass_rate=1, mean_cost=0.1)},
+                comparisons={'tool_only@test': dict(tier_b='PASS', metrics=dict(matrix_speedup=2),
+                                                    failed=[], incomplete=[],
+                                                    workloads={'a': dict(run_ids=['x' * 140_000])})},
+            )],
+        ))
+        snapshot = orchestrate._load_boards(self.state)['01-time']
+        self.assertEqual(snapshot['path'], str(path))
+        self.assertLess(len(json.dumps(snapshot).encode('utf-8')), 2000)
+        comparison = snapshot['summary']['cohorts'][0]['comparisons']['tool_only@test']
+        self.assertEqual((comparison['tier_b'], comparison['metrics']['matrix_speedup']), ('PASS', 2))
+
     def test_budget_guard_stops_mid_round_before_next_workload(self):
         live_calls = []
         fake_live = fake_live_factory(self.root, self.bench, self.experiments, live_calls, cost=0.6)
